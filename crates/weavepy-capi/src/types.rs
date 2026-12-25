@@ -1095,10 +1095,80 @@ pub(crate) mod tyflag {
     /// `PyType_GenericAlloc` has found that an instance is an inline body.
     pub const ALLOC_INLINE: usize = 1024;
 }
+const _: () = assert!(tyflag::ALLOC_INLINE < 1 << 16);
+
+/// Where a type keeps its [`tyflag`] bits for [`known_flags`]: the four
+/// bytes of padding after `tp_version_tag`, which no header names.
+const FLAG_WORD: usize = 388;
+const _: () = assert!(
+    std::mem::offset_of!(PyTypeObject, tp_version_tag) + 4 == FLAG_WORD
+        && std::mem::align_of::<PyTypeObject>() == 8
+);
+
+#[inline(always)]
+fn flag_word<'a>(ty: *mut PyTypeObject) -> &'a std::sync::atomic::AtomicU32 {
+    // SAFETY: `ty` is a type object, which is at least that large, and
+    // aligned for a pointer.
+    #[allow(clippy::cast_ptr_alignment)]
+    unsafe {
+        &*ty.cast::<u8>()
+            .add(FLAG_WORD)
+            .cast::<std::sync::atomic::AtomicU32>()
+    }
+}
+
+/// What the top half of `ty`'s flag word holds when the word is its own: a
+/// struct copied from another type's has the other's, and a new one zero.
+#[inline(always)]
+fn flag_tag(ty: *mut PyTypeObject) -> u32 {
+    (((ty as usize >> 4) as u32) << 16) | (1 << 16)
+}
+
+/// The [`tyflag`] bits of `ty`, the `ob_type` of an object (so a type
+/// object, or null): [`type_flags`]' first half, read from the type itself.
+#[inline]
+pub(crate) fn known_flags(ty: *mut PyTypeObject) -> usize {
+    if ty.is_null() {
+        return 0;
+    }
+    let w = flag_word(ty).load(std::sync::atomic::Ordering::Relaxed);
+    if w & 0xffff_0000 == flag_tag(ty) {
+        (w & 0xffff) as usize
+    } else {
+        type_flags(ty).0
+    }
+}
+
+/// Add `flags` to those of the type `ty`, with its data when one is given:
+/// whether any of them is new.
+fn add_type_flags(ty: *mut PyTypeObject, flags: usize, data: Option<usize>) -> bool {
+    let new = TYPE_FLAGS.add(ty as usize, flags, data);
+    if !ty.is_null() {
+        use std::sync::atomic::Ordering;
+        let word = flag_word(ty);
+        let tag = flag_tag(ty);
+        let all = TYPE_FLAGS.flags(ty as usize) as u32;
+        // (Flags are only ever added, here by several threads at once in a
+        // free-threaded run.)
+        let mut w = word.load(Ordering::Relaxed);
+        loop {
+            let had = if w & 0xffff_0000 == tag {
+                w & 0xffff
+            } else {
+                0
+            };
+            match word.compare_exchange(w, tag | had | all, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(now) => w = now,
+            }
+        }
+    }
+    new
+}
 
 /// Record `flag`, one of [`tyflag`]'s answers, for `ty`.
 pub(crate) fn note_type_flag(ty: *mut PyTypeObject, flag: usize) {
-    TYPE_FLAGS.add(ty as usize, flag, None);
+    add_type_flags(ty, flag, None);
 }
 
 static STATIC_FLAGS_SEEDED: std::sync::atomic::AtomicBool =
@@ -1112,7 +1182,7 @@ fn seed_static_flags() {
         if crate::mirror::type_is_faithful(p) {
             flags |= tyflag::FAITHFUL;
         }
-        TYPE_FLAGS.add(p as usize, flags, None);
+        add_type_flags(p, flags, None);
     }
     STATIC_FLAGS_SEEDED.store(true, std::sync::atomic::Ordering::Release);
 }
@@ -1122,7 +1192,7 @@ fn seed_static_flags() {
 /// from there. Asked of a type that has instances, so its bases are set.
 #[inline]
 pub(crate) fn has_native_value_base(ty: *mut PyTypeObject) -> bool {
-    let flags = type_flags(ty).0;
+    let flags = known_flags(ty);
     if flags & tyflag::VALUE_BASE_KNOWN != 0 {
         return flags & tyflag::VALUE_BASE != 0;
     }
@@ -1130,7 +1200,7 @@ pub(crate) fn has_native_value_base(ty: *mut PyTypeObject) -> bool {
         .iter()
         .any(|b| !std::ptr::eq(ty, b.as_ptr()) && unsafe { PyType_IsSubtype(ty, b.as_ptr()) } != 0);
     let add = tyflag::VALUE_BASE_KNOWN | if yes { tyflag::VALUE_BASE } else { 0 };
-    TYPE_FLAGS.add(ty as usize, add, None);
+    add_type_flags(ty, add, None);
     yes
 }
 
@@ -1138,7 +1208,7 @@ pub(crate) fn has_native_value_base(ty: *mut PyTypeObject) -> bool {
 /// or sets, which hold their contents in a native value of the VM's.
 #[inline]
 pub(crate) fn has_container_base(ty: *mut PyTypeObject, cls: &TypeObject) -> bool {
-    let flags = type_flags(ty).0;
+    let flags = known_flags(ty);
     if flags & tyflag::CONTAINER_BASE_KNOWN != 0 {
         return flags & tyflag::CONTAINER_BASE != 0;
     }
@@ -1147,7 +1217,7 @@ pub(crate) fn has_container_base(ty: *mut PyTypeObject, cls: &TypeObject) -> boo
         .iter()
         .any(|b| cls.is_subclass_of(b));
     let add = tyflag::CONTAINER_BASE_KNOWN | if yes { tyflag::CONTAINER_BASE } else { 0 };
-    TYPE_FLAGS.add(ty as usize, add, None);
+    add_type_flags(ty, add, None);
     yes
 }
 
@@ -1167,7 +1237,7 @@ pub fn register_heap_type(p: *mut PyTypeObject) {
     if p.is_null() {
         return;
     }
-    if TYPE_FLAGS.add(p as usize, tyflag::HEAP, None) {
+    if add_type_flags(p, tyflag::HEAP, None) {
         if let Ok(mut g) = HEAP_TYPES.lock() {
             g.push(p as usize);
         }
@@ -2476,6 +2546,15 @@ static STATIC_TYPE_TABLE: &[&StaticType] = &[
 /// statically- or heap-allocated type whose `bridge` has been
 /// initialised.
 pub unsafe fn bridge_type(ty: *mut PyTypeObject) -> Option<Rc<TypeObject>> {
+    unsafe { bridge_ref(ty) }.cloned()
+}
+
+/// [`bridge_type`] with no reference taken. (A type the bridge knows lives as
+/// long as the process.)
+///
+/// # Safety
+/// As [`bridge_type`]'s.
+pub(crate) unsafe fn bridge_ref<'a>(ty: *mut PyTypeObject) -> Option<&'a Rc<TypeObject>> {
     if ty.is_null() {
         return None;
     }
@@ -2484,7 +2563,7 @@ pub unsafe fn bridge_type(ty: *mut PyTypeObject) -> Option<Rc<TypeObject>> {
     // field to read. Check that first.
     if let Some(rt) = readied_for(ty) {
         adopt_ob_type_drift(rt);
-        return Some(rt.bridge.clone());
+        return Some(&rt.bridge);
     }
     // RFC 0046 (wave 4): the private `bridge` field sits at offset 424 —
     // *past* the 416-byte stock `PyTypeObject`. A foreign extension type
@@ -2499,7 +2578,7 @@ pub unsafe fn bridge_type(ty: *mut PyTypeObject) -> Option<Rc<TypeObject>> {
     if bridge.is_null() {
         return None;
     }
-    Some(unsafe { (*bridge).clone() })
+    Some(unsafe { &*bridge })
 }
 
 /// Adopt a raw `Py_SET_TYPE(&MyType, meta)` metaclass re-seat of a
@@ -3115,7 +3194,7 @@ pub fn maybe_register_inline_type(ty: *mut PyTypeObject) {
     let basicsize = unsafe { (*ty).tp_basicsize } as usize;
     let registered = basicsize > std::mem::size_of::<PyObject>();
     if registered {
-        TYPE_FLAGS.add(ty as usize, tyflag::INLINE, None);
+        add_type_flags(ty, tyflag::INLINE, None);
     }
     if env_flag!("WEAVEPY_TRACE_CTOR") {
         eprintln!(
@@ -3174,7 +3253,7 @@ pub(crate) fn maybe_register_container_body_type(ty: *mut PyTypeObject) {
     if flags & (tpflags::LIST_SUBCLASS | tpflags::TUPLE_SUBCLASS) == 0 {
         return;
     }
-    TYPE_FLAGS.add(ty as usize, tyflag::CONTAINER, None);
+    add_type_flags(ty, tyflag::CONTAINER, None);
 }
 
 /// True if instances of `ty` cross as faithful container bodies (list /
@@ -3301,6 +3380,11 @@ static STATIC_HIERARCHY_PUBLISHED: std::sync::atomic::AtomicBool =
 /// NULL `tp_mro` (fault at `0x10`, the `PyTupleObject::ob_size` offset).
 /// CPython walks a valid 1-element MRO and returns `dtype('O')`.
 #[inline]
+pub(crate) fn static_hierarchy_published() -> bool {
+    STATIC_HIERARCHY_PUBLISHED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Publish the static builtins' `tp_bases` and `tp_mro`, once.
 pub fn publish_static_type_hierarchy() {
     if !STATIC_HIERARCHY_PUBLISHED.load(std::sync::atomic::Ordering::Acquire) {
         publish_static_types();
@@ -4426,8 +4510,8 @@ pub unsafe extern "C" fn PyType_Ready(t: *mut PyTypeObject) -> c_int {
             Rc::as_ptr(&readied.bridge)
         );
     }
-    TYPE_FLAGS.add(
-        t as usize,
+    add_type_flags(
+        t,
         tyflag::READIED,
         Some(std::ptr::from_ref(readied) as usize),
     );

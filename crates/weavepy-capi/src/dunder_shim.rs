@@ -487,15 +487,14 @@ fn install_unary(
         let slf = primary_self(args, static_name, &tn)?;
         invoke_unary(func, &slf)
     };
-    out.push((
-        mname,
-        Object::Builtin(Rc::new(BuiltinFn {
-            name: static_name,
-            binds_instance: true,
-            call: Box::new(f),
-            call_kw: None,
-        })),
-    ));
+    let shim = Rc::new(BuiltinFn {
+        name: static_name,
+        binds_instance: true,
+        call: Box::new(f),
+        call_kw: None,
+    });
+    note_direct(&shim, run_unary, slot.0 as usize, false, type_name);
+    out.push((mname, Object::Builtin(shim)));
 }
 
 fn install_binary(
@@ -517,15 +516,14 @@ fn install_binary(
         let (a, b) = binary_args(args, static_name, &tn)?;
         invoke_binary(func, &a, &b)
     };
-    out.push((
-        mname,
-        Object::Builtin(Rc::new(BuiltinFn {
-            name: static_name,
-            binds_instance: true,
-            call: Box::new(f),
-            call_kw: None,
-        })),
-    ));
+    let shim = Rc::new(BuiltinFn {
+        name: static_name,
+        binds_instance: true,
+        call: Box::new(f),
+        call_kw: None,
+    });
+    note_direct(&shim, run_binary, slot.0 as usize, false, type_name);
+    out.push((mname, Object::Builtin(shim)));
 }
 
 /// Reflected sibling of [`install_binary`]: installs `__radd__`-style
@@ -554,15 +552,14 @@ fn install_binary_reflected(
         let (slf, other) = binary_args(args, static_name, &tn)?;
         invoke_binary(func, &other, &slf)
     };
-    out.push((
-        mname,
-        Object::Builtin(Rc::new(BuiltinFn {
-            name: static_name,
-            binds_instance: true,
-            call: Box::new(f),
-            call_kw: None,
-        })),
-    ));
+    let shim = Rc::new(BuiltinFn {
+        name: static_name,
+        binds_instance: true,
+        call: Box::new(f),
+        call_kw: None,
+    });
+    note_direct(&shim, run_binary, slot.0 as usize, true, type_name);
+    out.push((mname, Object::Builtin(shim)));
 }
 
 fn install_ternary(
@@ -686,15 +683,14 @@ fn install_inquiry(
         crate::interp::release_drops();
         Ok(Object::Bool(r != 0))
     };
-    out.push((
-        mname,
-        Object::Builtin(Rc::new(BuiltinFn {
-            name: static_name,
-            binds_instance: true,
-            call: Box::new(f),
-            call_kw: None,
-        })),
-    ));
+    let shim = Rc::new(BuiltinFn {
+        name: static_name,
+        binds_instance: true,
+        call: Box::new(f),
+        call_kw: None,
+    });
+    note_direct(&shim, run_inquiry, slot.0 as usize, false, type_name);
+    out.push((mname, Object::Builtin(shim)));
 }
 
 fn install_lenfunc(
@@ -722,15 +718,59 @@ fn install_lenfunc(
         crate::interp::release_drops();
         Ok(Object::Int(n as i64))
     };
-    out.push((
-        mname,
-        Object::Builtin(Rc::new(BuiltinFn {
-            name: static_name,
-            binds_instance: true,
-            call: Box::new(f),
-            call_kw: None,
-        })),
-    ));
+    let shim = Rc::new(BuiltinFn {
+        name: static_name,
+        binds_instance: true,
+        call: Box::new(f),
+        call_kw: None,
+    });
+    note_direct(&shim, run_length, slot.0 as usize, false, type_name);
+    out.push((mname, Object::Builtin(shim)));
+}
+
+/// The index that a sequence's C slot takes for `index`: a negative one
+/// counts from the end, by the type's `sq_length`, `length`, if it has one.
+fn sequence_index(
+    slf: *mut PyObject,
+    index: &Object,
+    length: SlotPtr,
+) -> Result<isize, RuntimeError> {
+    let i = match index {
+        Object::Int(i) => *i as isize,
+        Object::Bool(b) => isize::from(*b),
+        _ => {
+            let lent = Lent::new(index);
+            let i = crate::interp::ensure_active_released(|| unsafe {
+                if crate::wave4::PyIndex_Check(lent.ptr()) == 0 {
+                    return None;
+                }
+                let i = crate::abstract_::PyNumber_AsSsize_t(
+                    lent.ptr(),
+                    crate::errors::PyExc_IndexError,
+                );
+                Some(i)
+            });
+            match i {
+                None => {
+                    return Err(type_error(format!(
+                        "sequence index must be integer, not '{}'",
+                        index.type_name_owned()
+                    )))
+                }
+                Some(-1) if crate::errors::has_pending() => return Err(take_pending_or_default()),
+                Some(i) => i,
+            }
+        }
+    };
+    if i >= 0 || length.is_null() {
+        return Ok(i);
+    }
+    let func: LenFunc = unsafe { length.cast() };
+    let n = crate::interp::ensure_active_released(|| unsafe { func(slf) });
+    if n < 0 {
+        return Err(take_pending_or_default());
+    }
+    Ok(i + n)
 }
 
 fn install_ssize_arg(
@@ -744,6 +784,7 @@ fn install_ssize_arg(
     if slot.is_null() {
         return;
     }
+    let length = table.get(ids::Py_sq_length);
     let mname = name.to_owned();
     let static_name: &'static str = Box::leak(name.to_string().into_boxed_str());
     let tn = type_name.clone();
@@ -752,16 +793,7 @@ fn install_ssize_arg(
         check_num_args(args, 1)?;
         let slf = tn.receiver(args, static_name)?;
         let self_p = slf.ptr();
-        let idx = match &args[1] {
-            Object::Int(i) => *i as isize,
-            Object::Bool(b) => isize::from(*b),
-            _ => {
-                return Err(type_error(format!(
-                    "{}.{} requires int index",
-                    tn, static_name
-                )));
-            }
-        };
+        let idx = sequence_index(self_p, &args[1], length)?;
         let raw = crate::interp::ensure_active_released(|| unsafe { func(self_p, idx) });
         unwrap_pyobject(raw)
     };
@@ -787,6 +819,7 @@ fn install_ssize_obj_arg(
     if slot.is_null() {
         return;
     }
+    let length = table.get(ids::Py_sq_length);
     let mname = name.to_owned();
     let static_name: &'static str = Box::leak(name.to_string().into_boxed_str());
     let tn = type_name.clone();
@@ -795,16 +828,7 @@ fn install_ssize_obj_arg(
         check_num_args(args, 2)?;
         let slf = tn.receiver(args, static_name)?;
         let self_p = slf.ptr();
-        let idx = match &args[1] {
-            Object::Int(i) => *i as isize,
-            Object::Bool(b) => isize::from(*b),
-            _ => {
-                return Err(type_error(format!(
-                    "{}.{} requires int index",
-                    tn, static_name
-                )));
-            }
-        };
+        let idx = sequence_index(self_p, &args[1], length)?;
         let value_p = crate::object::into_owned(args[2].clone());
         let r = crate::interp::ensure_active_released(|| unsafe { func(self_p, idx, value_p) });
         unsafe {
@@ -893,15 +917,14 @@ fn install_obj_obj_arg(
         crate::interp::release_drops();
         Ok(Object::None)
     };
-    out.push((
-        mname,
-        Object::Builtin(Rc::new(BuiltinFn {
-            name: static_name,
-            binds_instance: true,
-            call: Box::new(f),
-            call_kw: None,
-        })),
-    ));
+    let shim = Rc::new(BuiltinFn {
+        name: static_name,
+        binds_instance: true,
+        call: Box::new(f),
+        call_kw: None,
+    });
+    note_direct(&shim, run_store, slot.0 as usize, false, type_name);
+    out.push((mname, Object::Builtin(shim)));
 }
 
 /// `__delitem__` from `mp_ass_subscript`: CPython's slot wrapper calls the
@@ -969,15 +992,14 @@ fn install_repr(
         let raw = crate::interp::ensure_active_released(|| unsafe { func(self_p) });
         unwrap_pyobject(raw)
     };
-    out.push((
-        mname,
-        Object::Builtin(Rc::new(BuiltinFn {
-            name: static_name,
-            binds_instance: true,
-            call: Box::new(f),
-            call_kw: None,
-        })),
-    ));
+    let shim = Rc::new(BuiltinFn {
+        name: static_name,
+        binds_instance: true,
+        call: Box::new(f),
+        call_kw: None,
+    });
+    note_direct(&shim, run_unary, slot.0 as usize, false, type_name);
+    out.push((mname, Object::Builtin(shim)));
 }
 
 fn install_get_iter(
@@ -1001,15 +1023,14 @@ fn install_get_iter(
         let raw = crate::interp::ensure_active_released(|| unsafe { func(self_p) });
         unwrap_pyobject(raw)
     };
-    out.push((
-        mname,
-        Object::Builtin(Rc::new(BuiltinFn {
-            name: static_name,
-            binds_instance: true,
-            call: Box::new(f),
-            call_kw: None,
-        })),
-    ));
+    let shim = Rc::new(BuiltinFn {
+        name: static_name,
+        binds_instance: true,
+        call: Box::new(f),
+        call_kw: None,
+    });
+    note_direct(&shim, run_unary, slot.0 as usize, false, type_name);
+    out.push((mname, Object::Builtin(shim)));
 }
 
 fn install_iter_next(
@@ -1118,11 +1139,7 @@ pub(crate) fn step(
 }
 
 /// See [`weavepy_vm::types::register_ext_item`].
-pub(crate) fn item(
-    seq: &Object,
-    index: i64,
-    known: bool,
-) -> Option<Result<Option<Object>, RuntimeError>> {
+pub(crate) fn item(seq: &Object, known: bool) -> Option<weavepy_vm::types::ExtDirect> {
     let Object::Instance(inst) = seq else {
         return None;
     };
@@ -1138,15 +1155,26 @@ pub(crate) fn item(
     if suite.is_null() || unsafe { (*suite).sq_item }.is_null() {
         return None;
     }
-    let func: SsizeArgFunc = unsafe { std::mem::transmute((*suite).sq_item) };
-    let lent = Lent::new(seq);
-    let raw = crate::interp::ensure_active_released(|| unsafe { func(lent.ptr(), index as isize) });
+    Some(weavepy_vm::types::ExtDirect {
+        run: run_item,
+        slot: unsafe { (*suite).sq_item } as usize,
+    })
+}
+
+/// The `sq_item` `slot` on a sequence and an index, `Unbound` past the end.
+fn run_item(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
+    let [seq, Object::Int(index)] = args else {
+        return Err(wrong_operands(args, 1));
+    };
+    let func: SsizeArgFunc = unsafe { slot_fn(slot) };
+    let lent = Lent::of(seq);
+    let raw = crate::interp::call_released(|| unsafe { func(lent.ptr(), *index as isize) });
     drop(lent);
     if raw.is_null() && crate::errors::clear_end_of_sequence() {
         crate::interp::release_drops();
-        return Some(Ok(None));
+        return Ok(Object::Unbound);
     }
-    Some(unwrap_pyobject(raw).map(Some))
+    made(raw)
 }
 
 /// The `tp_iternext` `slot` called on `args[0]`: `None` at the end, unless
@@ -1206,15 +1234,22 @@ fn install_richcmp(
             let raw = crate::interp::ensure_active_released(|| unsafe { func(a, b, op) });
             unwrap_pyobject(raw)
         };
-        out.push((
-            name.to_owned(),
-            Object::Builtin(Rc::new(BuiltinFn {
-                name: static_name,
-                binds_instance: true,
-                call: Box::new(f),
-                call_kw: None,
-            })),
-        ));
+        let shim = Rc::new(BuiltinFn {
+            name: static_name,
+            binds_instance: true,
+            call: Box::new(f),
+            call_kw: None,
+        });
+        let run = [
+            run_compare::<0>,
+            run_compare::<1>,
+            run_compare::<2>,
+            run_compare::<3>,
+            run_compare::<4>,
+            run_compare::<5>,
+        ][op as usize];
+        note_direct(&shim, run, slot.0 as usize, false, type_name);
+        out.push((name.to_owned(), Object::Builtin(shim)));
     }
 }
 
@@ -1293,12 +1328,14 @@ fn install_call(
             }
             unwrap_pyobject(raw)
         };
-    let shim = Object::Builtin(Rc::new(BuiltinFn {
+    let shim = Rc::new(BuiltinFn {
         name: static_name,
         binds_instance: true,
         call: Box::new(f_pos),
         call_kw: Some(Box::new(f_kw)),
-    }));
+    });
+    note_direct(&shim, run_call, slot.0 as usize, false, type_name);
+    let shim = Object::Builtin(shim);
     // CPython's slot wrapper for `tp_call` publishes the slotdef clinic
     // string, so `inspect.signature(np.ufunc.__call__)` resolves
     // (numpy test_ufunc_method_signatures — RFC 0075 WS8).
@@ -1393,15 +1430,14 @@ fn install_hash(
         crate::interp::release_drops();
         Ok(Object::Int(h as i64))
     };
-    out.push((
-        mname,
-        Object::Builtin(Rc::new(BuiltinFn {
-            name: static_name,
-            binds_instance: true,
-            call: Box::new(f),
-            call_kw: None,
-        })),
-    ));
+    let shim = Rc::new(BuiltinFn {
+        name: static_name,
+        binds_instance: true,
+        call: Box::new(f),
+        call_kw: None,
+    });
+    note_direct(&shim, run_hash, slot.0 as usize, false, type_name);
+    out.push((mname, Object::Builtin(shim)));
 }
 
 fn install_getattro(
@@ -2032,6 +2068,209 @@ fn invoke_unary(func: UnaryFunc, slf: &Lent<'_>) -> Result<Object, RuntimeError>
 fn invoke_binary(func: BinaryFunc, a: &Lent<'_>, b: &Lent<'_>) -> Result<Object, RuntimeError> {
     let raw = crate::interp::ensure_active_released(|| unsafe { func(a.ptr(), b.ptr()) });
     unwrap_pyobject(raw)
+}
+
+/// What the VM may call in a shim's place: the C slot by the function here
+/// for its shape, and the type it's of.
+struct Direct {
+    call: weavepy_vm::types::ExtDirect,
+    /// Whether the shim is a reflected operator's, whose instance is C's
+    /// second operand.
+    reflected: bool,
+    /// `None` where any instance will do.
+    owner: Option<ShimOwner>,
+}
+
+/// The [`Direct`] behind each shim that has one, as [`SLOT_OF`] keeps them.
+static DIRECT_OF: crate::ptrset::TypeTable = crate::ptrset::TypeTable::new();
+
+fn note_direct(
+    shim: &Rc<BuiltinFn>,
+    run: weavepy_vm::types::ExtRun,
+    slot: usize,
+    reflected: bool,
+    owner: &ShimOwner,
+) {
+    note_direct_for(shim, run, slot, reflected, Some(owner.clone()));
+}
+
+/// Note that `shim` is `run` of `slot` and of its arguments.
+pub(crate) fn note_getter(shim: &Rc<BuiltinFn>, run: weavepy_vm::types::ExtRun, slot: usize) {
+    note_direct_for(shim, run, slot, false, None);
+}
+
+fn note_direct_for(
+    shim: &Rc<BuiltinFn>,
+    run: weavepy_vm::types::ExtRun,
+    slot: usize,
+    reflected: bool,
+    owner: Option<ShimOwner>,
+) {
+    let known: &'static Direct = Box::leak(Box::new(Direct {
+        call: weavepy_vm::types::ExtDirect { run, slot },
+        reflected,
+        owner,
+    }));
+    DIRECT_OF.add(
+        Rc::as_ptr(shim) as usize,
+        1,
+        Some(std::ptr::from_ref(known) as usize),
+    );
+    std::mem::forget(shim.clone());
+}
+
+/// See [`weavepy_vm::types::register_ext_direct`].
+pub(crate) fn direct_of(
+    shim: &Rc<BuiltinFn>,
+    slf: &Object,
+) -> Option<(weavepy_vm::types::ExtDirect, bool)> {
+    let (flags, known) = DIRECT_OF.get(Rc::as_ptr(shim) as usize);
+    if flags == 0 {
+        return None;
+    }
+    // SAFETY: leaked by `note_direct_for`.
+    let known = unsafe { &*(known as *const Direct) };
+    if let Some(owner) = &known.owner {
+        // (The slot reads the fields of its instance without asking what it
+        // is. All instances of a class are of one C type.)
+        let cls = owner.class.load(Ordering::Relaxed);
+        let lent = Lent::new(slf);
+        if cls == 0 || !crate::module::receiver_ok(cls, lent.ptr(), slf) {
+            return None;
+        }
+    }
+    Some((known.call, known.reflected))
+}
+
+/// The error of a slot called with other than the operands of its shape.
+#[cold]
+#[inline(never)]
+fn wrong_operands(args: &[Object], n: usize) -> RuntimeError {
+    match check_num_args(args, n) {
+        Err(e) => e,
+        Ok(()) => type_error("descriptor needs an argument".to_owned()),
+    }
+}
+
+/// The C function `slot`, of the type `F`.
+///
+/// # Safety
+/// `slot` is a function of that type.
+#[inline(always)]
+unsafe fn slot_fn<F: Copy>(slot: usize) -> F {
+    unsafe { SlotPtr(slot as *mut std::os::raw::c_void).cast() }
+}
+
+/// What a C slot's status or number says: an error for `failed`.
+#[inline(always)]
+fn settled(failed: bool, value: Object) -> Result<Object, RuntimeError> {
+    if failed {
+        return Err(take_pending_or_default());
+    }
+    crate::interp::release_drops();
+    Ok(value)
+}
+
+#[inline(always)]
+pub(crate) fn made(raw: *mut PyObject) -> Result<Object, RuntimeError> {
+    if raw.is_null() {
+        return Err(take_pending_or_default());
+    }
+    let obj = unsafe { crate::object::take_object(raw) };
+    crate::interp::release_drops();
+    Ok(obj)
+}
+
+fn run_unary(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
+    let [a] = args else {
+        return Err(wrong_operands(args, 0));
+    };
+    let func: UnaryFunc = unsafe { slot_fn(slot) };
+    let a = Lent::of(a);
+    made(crate::interp::call_released(|| unsafe { func(a.ptr()) }))
+}
+
+fn run_binary(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
+    let [a, b] = args else {
+        return Err(wrong_operands(args, 1));
+    };
+    let func: BinaryFunc = unsafe { slot_fn(slot) };
+    let (a, b) = (Lent::of(a), Lent::of(b));
+    made(crate::interp::call_released(|| unsafe {
+        func(a.ptr(), b.ptr())
+    }))
+}
+
+fn run_compare<const OP: c_int>(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
+    let [a, b] = args else {
+        return Err(wrong_operands(args, 1));
+    };
+    let func: RichCmpFunc = unsafe { slot_fn(slot) };
+    let (a, b) = (Lent::of(a), Lent::of(b));
+    made(crate::interp::call_released(|| unsafe {
+        func(a.ptr(), b.ptr(), OP)
+    }))
+}
+
+fn run_inquiry(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
+    let [a] = args else {
+        return Err(wrong_operands(args, 0));
+    };
+    let func: Inquiry = unsafe { slot_fn(slot) };
+    let a = Lent::of(a);
+    let r = crate::interp::call_released(|| unsafe { func(a.ptr()) });
+    settled(r < 0, Object::Bool(r != 0))
+}
+
+fn run_length(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
+    let [a] = args else {
+        return Err(wrong_operands(args, 0));
+    };
+    let func: LenFunc = unsafe { slot_fn(slot) };
+    let a = Lent::of(a);
+    let n = crate::interp::call_released(|| unsafe { func(a.ptr()) });
+    settled(n < 0, Object::Int(n as i64))
+}
+
+fn run_hash(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
+    let [a] = args else {
+        return Err(wrong_operands(args, 0));
+    };
+    let func: HashFunc = unsafe { slot_fn(slot) };
+    let a = Lent::of(a);
+    let h = crate::interp::call_released(|| unsafe { func(a.ptr()) });
+    settled(h == -1, Object::Int(h as i64))
+}
+
+fn run_store(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
+    let [a, key, value] = args else {
+        return Err(wrong_operands(args, 2));
+    };
+    let func: ObjObjArgProc = unsafe { slot_fn(slot) };
+    let a = Lent::of(a);
+    let (key, value) = (Lent::new(key), Lent::new(value));
+    let r = crate::interp::call_released(|| unsafe { func(a.ptr(), key.ptr(), value.ptr()) });
+    drop((key, value));
+    settled(r < 0, Object::None)
+}
+
+/// `args[0](*args[1..])`.
+fn run_call(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
+    let Some((callee, args)) = args.split_first() else {
+        return Err(wrong_operands(args, 0));
+    };
+    let callee = Lent::of(callee);
+    let p = callee.ptr();
+    if let Some(f) = crate::vectorcall::behind_tp_call(slot as *mut std::os::raw::c_void, p) {
+        return call_vector(f, p, args, &[]);
+    }
+    let func: TernaryFunc = unsafe { slot_fn(slot) };
+    // (Its scalars pinned, as the shim has them.)
+    let tuple = crate::mirror::args_tuple_out(args);
+    let raw =
+        crate::interp::ensure_active_released(|| unsafe { func(p, tuple, std::ptr::null_mut()) });
+    unsafe { crate::object::Py_DecRef(tuple) };
+    made(raw)
 }
 
 /// The tuple of the arguments of a constructor or a slot.

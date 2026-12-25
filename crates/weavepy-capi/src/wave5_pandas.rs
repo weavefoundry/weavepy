@@ -308,6 +308,15 @@ pub unsafe extern "C" fn PyException_GetTraceback(exc: *mut PyObject) -> *mut Py
     if exc.is_null() {
         return ptr::null_mut();
     }
+    let raised = unsafe { crate::object::clone_object(exc) };
+    if matches!(&raised, Object::Instance(i)
+        if i.cls().is_subclass_of(&weavepy_vm::builtin_types::builtin_types().base_exception))
+        && unsafe { crate::object::raised_note(exc) }.is_some_and(|n| *n != 0)
+    {
+        // (It leaves one that's there alone.)
+        crate::interp::with_interp_mut(|interp| interp.attach_c_traceback(&raised));
+    }
+    drop(raised);
     let tb = unsafe { crate::abstract_::PyObject_GetAttrString(exc, c"__traceback__".as_ptr()) };
     if tb.is_null() {
         crate::errors::clear_thread_local();

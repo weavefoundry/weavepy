@@ -15,7 +15,10 @@ use weavepy_capi::initconfig::{
     PyConfig, PyConfig_Clear, PyConfig_InitPythonConfig, PyConfig_SetBytesArgv, PyStatus_Exception,
     Py_InitializeFromConfig,
 };
-use weavepy_capi::lifecycle::{Py_Finalize, Py_FinalizeEx, Py_Initialize, Py_IsInitialized};
+use weavepy_capi::lifecycle::{
+    PyEval_RestoreThread, PyEval_SaveThread, PyGILState_Check, Py_Finalize, Py_FinalizeEx,
+    Py_Initialize, Py_IsInitialized,
+};
 use weavepy_capi::pythonrun::{
     PyEval_EvalCode, PyRun_SimpleString, PyRun_String, Py_CompileString, Py_eval_input,
     Py_file_input,
@@ -92,6 +95,21 @@ fn embedding_lifecycle() {
         "restored bounds exceed the embedding stack ({stack_size} bytes): {remaining:?} bytes"
     );
 
+    // The thread that starts the interpreter holds the GIL, so that a
+    // Python thread runs only when this one gives it up.
+    lifecycle_step("the initializing thread's GIL");
+    assert_eq!(unsafe { PyGILState_Check() }, 1, "held after init");
+    let source = "import threading\nran = []\n\
+                  t = threading.Thread(target=ran.append, args=(1,))\nt.start()";
+    assert_eq!(run_simple(source), 0, "a thread starts");
+    assert_eq!(unsafe { PyGILState_Check() }, 1, "held after a run");
+    let state = unsafe { PyEval_SaveThread() };
+    assert_eq!(unsafe { PyGILState_Check() }, 0, "given up");
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    unsafe { PyEval_RestoreThread(state) };
+    assert_eq!(unsafe { PyGILState_Check() }, 1, "taken back");
+    assert_eq!(run_simple("t.join()\nassert ran == [1]"), 0, "it ran");
+
     lifecycle_step("simple execution");
     assert_eq!(run_simple("x = 20 + 22"), 0, "simple exec succeeds");
     assert_eq!(eval_int("x"), Some(42), "state visible across PyRun calls");
@@ -150,6 +168,7 @@ fn embedding_lifecycle() {
 
     lifecycle_step("first finalization");
     assert_eq!(unsafe { Py_FinalizeEx() }, 0, "finalize succeeds");
+    assert_eq!(unsafe { PyGILState_Check() }, 0, "given up at the end");
     assert_eq!(unsafe { Py_IsInitialized() }, 0, "uninitialized after fini");
     assert_eq!(
         ATEXIT_FIRED.load(std::sync::atomic::Ordering::SeqCst),

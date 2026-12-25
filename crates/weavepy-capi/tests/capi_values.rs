@@ -891,6 +891,241 @@ assert grows(Grown, True) == grows(Grown, False)
 for f in (slots, truths, dies, cycles, faults, of_c, reclassed): f()
 ";
 
+const ERRORS_THAT_END_LOOPS: &str = "
+class Seen(Exception): pass
+def end(r, i):
+    try: return r[i]
+    except IndexError as e: return e
+def drain(r):
+    n = 0
+    for x in r: n += 1
+    return n
+def looped(r):
+    try:
+        for x in r: pass
+        raise Seen(1)
+    except Seen as e: return e
+def nested(r, s): return [(x.item(), y.item()) for x in r for y in s]
+def depth(e):
+    n, t = 0, e.__traceback__
+    while t is not None: n, t = n + 1, t.tb_next
+    return n
+def handling(r):
+    try: r[7]
+    except IndexError as e:
+        assert drain(r) == 3 and drain(Row(1)) == 1
+        try: r[8]
+        except IndexError as f: return e, f
+rows, kept = [Row(n) for n in range(4)], []
+for i in range(400):
+    n = i % 4
+    assert drain(rows[n]) == n
+    e = end(rows[n], n)
+    assert type(e) is IndexError and e.args == (f'index {n} of {n}',) and depth(e) == 1
+    assert e.__context__ is e.__cause__ is None and vars(e) == {} and not e.__suppress_context__
+    if i % 3 == 0: e.extra = i
+    if i % 3 == 1: e.args = ('mine',)
+    if i % 5 == 0: e.add_note('noted')
+    if i % 7 == 0: e.__cause__ = Seen(i)
+    kept.append(e)
+    assert drain(rows[n]) == n and end(rows[n], n) is not e
+    assert looped(rows[n]).__context__ is None
+    a, b = handling(rows[3])
+    assert b.__context__ is a and (a.args, b.args) == (('index 7 of 3',), ('index 8 of 3',))
+    assert nested(rows[2], rows[3]) == [(x, y) for x in (0.0, 1.0) for y in (0.0, 1.0, 2.0)]
+    it = iter(rows[n])
+    assert len(list(it)) == n and next(it, 'end') == 'end' and list(it) == []
+    assert raised(next, it) == ('StopIteration', '')
+assert len({id(e) for e in kept}) == 400
+for i, e in enumerate(kept):
+    assert getattr(e, 'extra', None) == (i if i % 3 == 0 else None)
+    assert e.args == (('mine',) if i % 3 == 1 else (f'index {i % 4} of {i % 4}',))
+    assert getattr(e, '__notes__', None) == (['noted'] if i % 5 == 0 else None)
+    assert (e.__cause__ is not None) == (i % 7 == 0)
+def shared(r):
+    it, out = iter(r), []
+    for x in it:
+        out.append(x.item())
+        out.append(next(it, None) and 'more')
+    return out
+for i in range(300):
+    assert shared(rows[3]) == [0.0, 'more', 2.0, None] and shared(rows[0]) == []
+";
+
+const ONE_AFTER_ANOTHER: &str = "
+import gc, sys, weakref
+def churn(n):
+    out = []
+    for i in range(n):
+        a, b = Row(i % 5), Row(3)
+        out.append((len(a), len(b), a.shape, [x.item() for x in b]))
+        if i % 3 == 0: a = b
+        if i % 7 == 0: m.keep(b)
+        if i % 7 == 3: m.keep()
+    return out
+assert churn(400) == [(i % 5, 3, (i % 5, None), [0.0, 1.0, 2.0]) for i in range(400)]
+held = [Row(i % 9) for i in range(300)]
+assert len({id(r) for r in held}) == 300
+del held[::2]
+held += [Row(i % 9) for i in range(300)]
+assert len({id(r) for r in held}) == 450 and [len(r) for r in held[150:]] == [i % 9 for i in range(300)]
+class Sub(m.Base):
+    dead = 0
+class Noisy(m.Base):
+    dead = 0
+    def __del__(self): Noisy.dead += 1
+class Slotted(m.Base):
+    __slots__ = ('x',)
+def subs(cls, n):
+    for i in range(n):
+        o = cls()
+        assert o.n == 0 and not hasattr(o, 'x') and type(o) is cls
+        o.n = i
+        o.x = [o] if i % 5 == 0 and cls is not Slotted else i
+        assert o.double() == 2 * i
+        if cls is Sub:
+            w = weakref.ref(o)
+            assert w() is o
+            if i % 4 == 0: o.__class__ = Noisy
+            if i % 5:
+                noisy = Noisy.dead
+                del o
+                assert w() is None and Noisy.dead == noisy + (i % 4 == 0)
+for cls in (Sub, Noisy, Slotted, Sub): subs(cls, 300)
+gc.collect()
+assert Noisy.dead == 300 + 2 * 75
+assert not any(type(o) in (Sub, Noisy, Slotted) for o in gc.get_objects())
+def counts(r):
+    a = sys.getrefcount(r)
+    k = [r, r]
+    b = sys.getrefcount(r)
+    len(r), r.shape, r[0]
+    return b - a, sys.getrefcount(r) - b
+for i in range(300): assert counts(Row(2)) == (2, 0)
+";
+
+const SLOTS_FROM_COMPILED_CODE: &str = "
+import operator, sys
+def lengths(r): return len(r), r.__len__(), operator.length_hint(r)
+def at(r, i): return r[i]
+def shape(r): return r.shape
+def first(r): return r.first
+def nums(a, b): return a + b, a - b, a * b, a / b
+def signs(a): return -a, abs(a), bool(a), float(a), int(a), hash(a)
+def order(a, b): return a < b, a > b, a == b, a != b
+def store(r, i, v): r[i] = v
+def absent(a): return a.nope
+class Right:
+    def __radd__(self, o): return 'radd'
+    def __rsub__(self, o): return NotImplemented
+    def __eq__(self, o): return 'eq'
+    def __index__(self): return 1
+r, z, f, g = Row(4), Row(0), Num(6.0), Num(-4.0)
+def all_of(n):
+    for i in range(n):
+        assert lengths(r) == (4, 4, 4) and lengths(z) == (0, 0, 0)
+        assert at(r, 1).item() == at(r, True).item() == 1.0 and at(r, -1).item() == 3.0
+        assert raised(at, r, 4) == ('IndexError', 'index 4 of 4')
+        assert shape(r) == (4, None) and first(r).item() == 0.0
+        assert raised(first, z) == ('AttributeError', 'empty') and raised(absent, r)[0] == 'AttributeError'
+        assert [x.item() for x in nums(f, g)] == [2.0, 10.0, -24.0, -1.5]
+        assert [x.item() for x in nums(f, 2)] == [8.0, 4.0, 12.0, 3.0]
+        assert [x.item() for x in nums(9, f)] == [15.0, 3.0, 54.0, 1.5]
+        assert raised(nums, f, 0) == ('ZeroDivisionError', 'Num by zero')
+        assert raised(nums, f, 'x')[0] == raised(nums, None, f)[0] == 'TypeError'
+        assert f + Right() == 'radd' and raised(operator.sub, f, Right())[0] == 'TypeError'
+        x, y, *rest = signs(g)
+        assert (x.item(), y.item(), rest) == (4.0, 4.0, [True, -4.0, -4, -3])
+        assert [bool(x) for x in order(g, f)] == [True, False, False, True]
+        assert raised(order, f, 13) == ('ValueError', 'unlucky') and raised(order, f, 'x')[0] == 'TypeError'
+        assert raised(store, r, 0, 1)[0] == raised(len, f)[0] == raised(at, f, 0)[0] == 'TypeError'
+seen = []
+def trace(frame, event, arg):
+    if event == 'c_call': seen.append(arg.__name__)
+all_of(300)
+sys.setprofile(trace)
+try: all_of(3)
+finally: sys.setprofile(None)
+assert 'len' in seen or 'length_hint' in seen
+all_of(100)
+def kinds(o):
+    return m.compared() is not None, m.truth(o), m.same(o, 1), m.nested(o, 2)[2], m.many(len_of, o)
+def len_of(*a): return len(a)
+def wrong():
+    for f, args in ((m.compared, (1,)), (m.keep, (1, 2, 3)), (m.truth, ())):
+        try: f(*args)
+        except TypeError as e: assert e.args
+        else: assert f is m.keep
+def keyed(o):
+    try: m.truth(x=o)
+    except TypeError: return m.call(len_of, o)
+for i in range(400):
+    k = kinds(i)
+    assert k[0] and k[1] == (i > 0) and k[2] == (i, 1) and k[3] == i and k[4] == (1, 19, 0) and keyed(i) == 1
+    wrong()
+m.keep()
+";
+
+const KEPT_BETWEEN_CALLS: &str = "
+Caller = m.Caller
+log = []
+def seven(a, b, c, d, e, f, g): return a + g, (b, c), (d, e, f)
+def nine(a, b=1, c=2, d=3, e=4, f=5, g=6, h=7, i=8): return [a, b, c, d, e, f, g, h, i]
+def only(a, b=2, *, k=3, j): return a, b, k, j
+def kept(a, out=[]):
+    out.append(a)
+    return len(out), out is kept.__defaults__[0]
+def closes(a, b=0):
+    def inner(): return a, b
+    return inner
+def fails(a, b=1):
+    log.append(a)
+    if b: raise KeyError(a, b)
+    return b
+def again(a, b=0): return b if a == 0 else m.call(again, a - 1, b + a)
+def both(a, b=0): return b if a == 0 else both_c(a - 1, b=b + a)
+both_c = Caller(None, both)
+def shows(a, b=1): return sorted(locals().items())
+def drops(a, b=None):
+    a = None
+    return b
+fs = [Caller(None, f) for f in (seven, nine, only, kept, closes, fails, shows, drops)]
+c7, c9, co, ck, cc, cf, cs, cd = fs
+def calls(n):
+    for i in range(n):
+        assert c7(i, 1, 2, 3, 4, 5, 6) == c7(i, 1, 2, g=6, f=5, e=4, d=3) == (i + 6, (1, 2), (3, 4, 5))
+        assert c9(i) == [i, 1, 2, 3, 4, 5, 6, 7, 8] and c9(i, h=0, b='b') == [i, 'b', 2, 3, 4, 5, 6, 0, 8]
+        assert co(1, j=i) == (1, 2, 3, i) and co(1, 5, k=i, j=0) == (1, 5, i, 0) and co(j=1, a=i) == (i, 2, 3, 1)
+        for bad in (lambda: co(1), lambda: co(1, 2, 3, j=1), lambda: co(j=1), lambda: co(1, j=1, a=2),
+                    lambda: co(1, j=1, z=2), lambda: c7(1), lambda: c9(*range(10)), lambda: c7(1, 2, 3, 4, 5, 6, 7, 8)):
+            assert raised(bad)[0] == 'TypeError'
+        assert cc(i, 'b')() == (i, 'b') and cs(i) == [('a', i), ('b', 1)]
+        assert raised(cf, i) == ('KeyError', repr((i, 1))) and cf(i, 0) == 0
+        assert again(5) == 15 and both(6) == 21 and m.call(both, 3, b=1) == 7
+        o = Noted()
+        dead = Noted.dead
+        assert cd(o) is None and cd(a=o, b=i) == i
+        del o
+        assert Noted.dead == dead + 1
+calls(400)
+assert [ck(i) for i in range(300)] == [(i + 1, True) for i in range(300)]
+def swapped(a, b=1): return a, b
+cw = Caller(None, swapped)
+def old(a, b=1): return 'old', a, b
+def new(a, c=5, *, k=6): return 'new', a, c, k
+co = Caller(None, old)
+for i in range(300): assert cw(i) == (i, 1) and co(i) == ('old', i, 1)
+swapped.__defaults__ = (i,)
+old.__code__, old.__defaults__, old.__kwdefaults__ = new.__code__, (7,), {'k': 8}
+for i in range(300): assert cw(i) == (i, 299) and co(i) == ('new', i, 7, 8) and co(i, k=1, c=2) == ('new', i, 2, 1)
+swapped.__defaults__ = None
+old.__kwdefaults__ = None
+for i in range(50): assert raised(cw, i)[0] == raised(co, i)[0] == 'TypeError' and cw(i, 2) == (i, 2)
+def rec(a, b=0): return rec_c(a + 1)
+rec_c = Caller(None, rec)
+for i in range(3): assert raised(rec, 0)[0] == 'RecursionError' and cw(i, 2) == (i, 2)
+";
+
 #[test]
 fn values_that_an_extension_builds_and_keeps() {
     let Some(ext) = option_env!("WEAVEPY_CAPI_VALUES_EXTENSION").map(PathBuf::from) else {
@@ -928,6 +1163,10 @@ fn values_that_an_extension_builds_and_keeps() {
         ),
         ("probes_and_conversions", PROBES_AND_CONVERSIONS),
         ("objects_that_c_has_seen", OBJECTS_THAT_C_HAS_SEEN),
+        ("errors_that_end_loops", ERRORS_THAT_END_LOOPS),
+        ("one_after_another", ONE_AFTER_ANOTHER),
+        ("slots_from_compiled_code", SLOTS_FROM_COMPILED_CODE),
+        ("kept_between_calls", KEPT_BETWEEN_CALLS),
     ] {
         let source = format!("{PRELUDE}{body}");
         driver.push_str(&format!(

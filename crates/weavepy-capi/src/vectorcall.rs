@@ -232,7 +232,7 @@ pub unsafe extern "C" fn PyObject_Vectorcall(
 
     // 2) One of the VM's own callables: straight to the VM.
     if crate::object::is_weavepy_owned(callable)
-        && crate::types::type_flags(unsafe { (*callable).ob_type }).0 & crate::types::tyflag::INLINE
+        && crate::types::known_flags(unsafe { (*callable).ob_type }) & crate::types::tyflag::INLINE
             == 0
     {
         let nargs = nargsf & !PY_VECTORCALL_ARGUMENTS_OFFSET;
@@ -453,15 +453,24 @@ unsafe fn call_own(
     nargs: usize,
     kwnames: *mut PyObject,
 ) -> *mut PyObject {
-    let positional = unsafe { collect_positional(args, nargs) };
-    if kwnames.is_null() {
-        return crate::abstract_::invoke_callable(target, positional, Vec::new());
-    }
-    let names = unsafe { crate::object::clone_object(kwnames) };
+    let names = if kwnames.is_null() {
+        Object::None
+    } else {
+        unsafe { crate::object::clone_object(kwnames) }
+    };
     let names: &[Object] = match &names {
         Object::Tuple(items) => items,
         _ => &[],
     };
+    let kept = crate::interp::with_interp_mut(|interp| {
+        interp.call_vector_kept(&target, nargs, names, |k| unsafe {
+            crate::object::clone_object(*args.add(k))
+        })
+    });
+    if let Some(Some(result)) = kept {
+        return crate::abstract_::hand_result(result);
+    }
+    let positional = unsafe { collect_positional(args, nargs) };
     if names.is_empty() {
         return crate::abstract_::invoke_callable(target, positional, Vec::new());
     }

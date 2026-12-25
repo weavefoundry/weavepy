@@ -1276,6 +1276,10 @@ pub(crate) mod vm_key {
     pub(crate) const EXT_ONE: u32 = 290;
     pub(crate) const EXT_INT: u32 = 298;
     pub(crate) const EXT_STR: u32 = 299;
+    pub(crate) const EXT_CALL: u32 = 300;
+    /// The item at an index of an extension type's sequence (see
+    /// `Interpreter::ext_item_direct`).
+    pub(crate) const EXT_ITEM: u32 = 301;
 }
 
 /// A builtin type's pure constructor (see [`TypeObject::pure_new`]).
@@ -1341,6 +1345,8 @@ pub enum LeafAttrKind {
     /// (see `leaf_builtins::register_fast`): the half, which runs no Python
     /// code.
     LeafFast(crate::leaf_builtins::Fast),
+    /// A special method of an extension's type that its C slot answers for.
+    ExtSlot(ExtDirect),
     /// Anything else: the full path decides.
     Other,
 }
@@ -1760,6 +1766,8 @@ pub struct TypeObject {
     /// The leaf burst's per-class attribute-kind cache (see
     /// [`LeafAttrCache`]).
     pub leaf_attrs: LeafAttrCache,
+    /// The C slots behind an extension type's special methods.
+    pub(crate) ext_table: ExtTable,
     /// [`Self::display_names`]'s memo: the version, dict stamp and C
     /// `tp_name` it was computed under, the qualified name, and whether
     /// the module is `__main__`.
@@ -2335,6 +2343,7 @@ impl TypeObject {
             metaclass: RefCell::new(None),
             wrap_no: Cell::new(0),
             leaf_attrs: LeafAttrCache::new(),
+            ext_table: ExtTable::default(),
             display_name_memo: RefCell::new(None),
             name_objs: RefCell::new((None, None)),
             link_tuples: RefCell::new((None, None)),
@@ -4078,12 +4087,111 @@ pub(crate) fn ext_next() -> Option<ExtNext> {
     EXT_NEXT.get().copied()
 }
 
-/// The item at an index of an extension type's instance by the C slot that
-/// steps over a sequence (`sq_item`), `Ok(None)` past the last (an
-/// `IndexError` or a `StopIteration` of the slot's). `None`, nothing done,
-/// for a type without one, or whose `__getitem__` might be another's by now
-/// (never a static type's), unless the caller says that it isn't.
-type ExtItem = fn(&Object, i64, bool) -> Option<Result<Option<Object>, crate::error::RuntimeError>>;
+/// The C slot that steps over an extension type's instance as a sequence
+/// (`sq_item`), to call on it and an index: `Unbound` past the last item (an
+/// `IndexError` or a `StopIteration` of the slot's). `None` for a type
+/// without one, or whose `__getitem__` might be another's by now (never a
+/// static type's), unless the caller says that it isn't.
+type ExtItem = fn(&Object, bool) -> Option<ExtDirect>;
+static EXT_DIRECT: std::sync::OnceLock<ExtDirectOf> = std::sync::OnceLock::new();
+
+/// How the C-API layer calls a C slot on its operands, in the order that C
+/// takes them.
+pub type ExtRun = fn(usize, &[Object]) -> Result<Object, crate::error::RuntimeError>;
+
+/// A C slot behind a special method of an extension's type, for the VM to
+/// call without going through the method.
+#[derive(Clone, Copy, Debug)]
+pub struct ExtDirect {
+    pub run: ExtRun,
+    pub slot: usize,
+}
+
+impl ExtDirect {
+    #[inline(always)]
+    pub(crate) fn call(self, args: &[Object]) -> Result<Object, crate::error::RuntimeError> {
+        (self.run)(self.slot, args)
+    }
+}
+
+/// The [`ExtDirect`] behind a special method found in the class of an
+/// instance, the second argument, when it's the C-API layer's own for a slot
+/// and may be called on the instances of that class; and whether the method
+/// is a reflected operator's, whose instance is C's second operand.
+pub type ExtDirectOf = fn(&Rc<crate::object::BuiltinFn>, &Object) -> Option<(ExtDirect, bool)>;
+
+/// The keys of [`vm_key`]'s `EXT_` block, from its first.
+const EXT_KEYS: usize = (vm_key::EXT_ITEM - vm_key::EXT_BINOP + 1) as usize;
+
+/// The C slots found behind an extension type's special methods, by their
+/// `vm_key`, for the version of the class they were found in.
+#[derive(Default)]
+pub(crate) struct ExtTable(std::cell::Cell<Option<std::ptr::NonNull<ExtSlots>>>);
+
+struct ExtSlots {
+    ver: u64,
+    slots: [Option<ExtDirect>; EXT_KEYS],
+}
+
+impl ExtTable {
+    #[inline(always)]
+    pub(crate) fn get(&self, ver: Peeked, key: u32) -> Option<ExtDirect> {
+        // SAFETY: allocated by `note` and freed with the class; under the
+        // GIL, and `note` leaves no reference behind.
+        let t = unsafe { self.0.get()?.as_ref() };
+        if ver != t.ver {
+            return None;
+        }
+        t.slots[(key - vm_key::EXT_BINOP) as usize]
+    }
+
+    #[cold]
+    pub(crate) fn note(&self, ver: u64, key: u32, slot: ExtDirect) {
+        // (Threads that run at once would read it half written.)
+        if crate::sync::cells_unguarded() {
+            return;
+        }
+        let empty = || ExtSlots {
+            ver,
+            slots: [None; EXT_KEYS],
+        };
+        let mut t = self.0.get().unwrap_or_else(|| {
+            let t = std::ptr::NonNull::from(Box::leak(Box::new(empty())));
+            self.0.set(Some(t));
+            t
+        });
+        // SAFETY: as `get`.
+        let t = unsafe { t.as_mut() };
+        if t.ver != ver {
+            *t = empty();
+        }
+        t.slots[(key - vm_key::EXT_BINOP) as usize] = Some(slot);
+    }
+}
+
+// SAFETY: written under the GIL alone, and not at all once threads run
+// without it (see `note`), when what's there is only read.
+unsafe impl Send for ExtTable {}
+unsafe impl Sync for ExtTable {}
+
+impl Drop for ExtTable {
+    fn drop(&mut self) {
+        if let Some(t) = self.0.take() {
+            // SAFETY: `note` made it, and nothing else frees it.
+            drop(unsafe { Box::from_raw(t.as_ptr()) });
+        }
+    }
+}
+
+/// Register the C-API layer's [`ExtDirectOf`]. Idempotent.
+pub fn register_ext_direct(f: ExtDirectOf) {
+    let _ = EXT_DIRECT.set(f);
+}
+
+pub(crate) fn ext_direct() -> Option<ExtDirectOf> {
+    EXT_DIRECT.get().copied()
+}
+
 static EXT_ITEM: std::sync::OnceLock<ExtItem> = std::sync::OnceLock::new();
 
 /// Register the C-API layer's item slot. Idempotent.
@@ -6371,6 +6479,12 @@ impl PyInstance {
         }
     }
 
+    /// Leave a new instance to be tracked when it first holds a value that
+    /// could close a cycle.
+    pub fn defer_tracking(&self) {
+        self.deferred.set(true);
+    }
+
     /// Track a deferred instance now (no-op otherwise).
     pub fn ensure_gc_tracked(&self) {
         if !self.deferred.get() {
@@ -6619,6 +6733,35 @@ impl PyInstance {
             s.exc_tail_get(ExcTail::Context),
             s.exc_tail_get(ExcTail::Cause),
         ))
+    }
+
+    /// The message of an exception that has only that, and at most a
+    /// traceback, which it loses: an instance to raise again as if it were
+    /// new. `None`, with nothing done, for any other.
+    pub fn exception_renewed(&self) -> Option<Object> {
+        if self.dict.has_any() {
+            return None;
+        }
+        let mut slots = self.slots.try_borrow_mut().ok()?;
+        for (k, v) in slots.iter() {
+            let known = matches!(&k.0, Object::Str(s) if matches!(&**s, "args" | "__traceback__"));
+            if !known && !matches!(v, Object::Unbound) {
+                return None;
+            }
+        }
+        let text = match slots.exc_args_get() {
+            Some(Object::Tuple(args)) => match &args[..] {
+                [text @ Object::Str(_)] => text.clone(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let old = slots
+            .exc_tail_mut(ExcTail::Traceback)
+            .map(|tb| std::mem::replace(tb, Object::Unbound));
+        drop(slots);
+        drop(old);
+        Some(text)
     }
 
     /// [`Self::slot_get`] of an exception's `args` (see

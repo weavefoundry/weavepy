@@ -62,9 +62,11 @@ use crate::types::PyTypeObject;
 pub fn install() {
     weavepy_vm::types::register_instance_body_free(free_instance_body_hook);
     weavepy_vm::types::register_instance_body_keep(crate::object::keep_instance_for_c);
+    weavepy_vm::park::register_pair_free(free_parked_body);
     weavepy_vm::types::register_ext_construct(crate::dunder_shim::construct);
     weavepy_vm::types::register_ext_type_type(crate::types::PyType_Type.as_ptr() as usize);
     weavepy_vm::types::register_ext_next(crate::dunder_shim::step);
+    weavepy_vm::types::register_ext_direct(crate::dunder_shim::direct_of);
     weavepy_vm::types::register_ext_item(crate::dunder_shim::item);
     // RFC 0076 WS1: let `sys.getrefcount` discount clones held only by
     // the pin caches (parked identity boxes, dead scalar/tuple pins).
@@ -193,9 +195,15 @@ pub fn container_body_out(inst: &Rc<PyInstance>, ty: *mut PyTypeObject) -> Optio
 /// `tp_basicsize + nitems * tp_itemsize`-wide body (refcount 1), and pins
 /// C's ownership. Returns null if `ty` is not a bridged type.
 pub fn make_inline_instance(ty: *mut PyTypeObject, nitems: PySsizeT) -> *mut PyObject {
-    let Some(cls) = (unsafe { crate::types::bridge_type(ty) }) else {
+    let Some(cls) = (unsafe { crate::types::bridge_ref(ty) }) else {
         return std::ptr::null_mut();
     };
+    if nitems == 0 {
+        if let Some(body) = unparked(ty, cls) {
+            return body;
+        }
+    }
+    let cls = cls.clone();
     let basicsize =
         unsafe { (*ty).tp_basicsize }.max(std::mem::size_of::<PyObject>() as PySsizeT) as usize;
     let mut itemsize = unsafe { (*ty).tp_itemsize }.max(0) as usize;
@@ -242,6 +250,9 @@ pub fn make_inline_instance(ty: *mut PyTypeObject, nitems: PySsizeT) -> *mut PyO
             None => Rc::new(PyInstance::new(cls)),
         }
     };
+    if defers_tracking(ty) {
+        inst.defer_tracking();
+    }
     let body = attach_body(&inst, ty, body_bytes);
     // CPython's `PyType_GenericAlloc` initialises a var-sized instance with
     // `PyObject_InitVar`, which stamps `ob_size = nitems`. numpy's
@@ -304,8 +315,13 @@ enum Held<'a> {
 }
 
 impl<'a> Lent<'a> {
-    #[inline]
     pub(crate) fn new(value: &'a Object) -> Self {
+        Self::of(value)
+    }
+
+    /// [`Self::new`] in line.
+    #[inline(always)]
+    pub(crate) fn of(value: &'a Object) -> Self {
         if let Object::Instance(inst) = value {
             if inst.c_body.is_set() && !weavepy_vm::gil::free_threading_enabled() {
                 let ptr = inst.c_body.get() as *mut PyObject;
@@ -356,7 +372,7 @@ impl<'a> Lent<'a> {
 
 #[inline]
 fn is_inline(head: &PyObject) -> bool {
-    crate::types::type_flags(head.ob_type).0 & crate::types::tyflag::INLINE != 0
+    crate::types::known_flags(head.ob_type) & crate::types::tyflag::INLINE != 0
 }
 
 impl Drop for Lent<'_> {
@@ -580,6 +596,144 @@ fn free_instance_body_hook(body: usize) {
     unsafe { dealloc_and_free_body(p) };
 }
 
+/// The instance that C has just made and gives its only reference to,
+/// whose pointer is `p` and type `ty`: taken from its struct, where it's
+/// pinned, rather than copied and the pin then dropped. `None` for any
+/// other value.
+///
+/// # Safety
+/// `p` is one of ours, with a reference count of one, which goes with it.
+#[inline]
+pub(crate) unsafe fn take_pinned(p: *mut PyObject, ty: *mut PyTypeObject) -> Option<Object> {
+    use crate::types::tyflag;
+    const KIND: usize =
+        tyflag::FAITHFUL | tyflag::INLINE | tyflag::VALUE_BASE_KNOWN | tyflag::VALUE_BASE;
+    if crate::types::known_flags(ty) & KIND != tyflag::INLINE | tyflag::VALUE_BASE_KNOWN {
+        return None;
+    }
+    let pre = unsafe { &mut *crate::mirror::prefix_of(p) };
+    if pre.list_synced
+        || !matches!(pre.obj, Object::Instance(_))
+        || crate::mirror::watch_enabled()
+        || crate::mirror::body_trace_enabled()
+    {
+        return None;
+    }
+    crate::containers::invalidate_borrowed_cache(p);
+    crate::argparse::drop_tethered(p);
+    unsafe { (*p).ob_refcnt = 0 };
+    Some(std::mem::replace(&mut pre.obj, Object::None))
+}
+
+/// The bytes of `ty`'s instances' structs, when all are the same size.
+#[inline]
+fn fixed_size(ty: *mut PyTypeObject) -> Option<usize> {
+    let ty = unsafe { &*ty };
+    (ty.tp_itemsize == 0)
+        .then(|| (ty.tp_basicsize.max(0) as usize).max(std::mem::size_of::<PyObject>()))
+}
+
+/// The VM's last reference to `inst`, whose pointer C has is `p`, is going,
+/// and C has none: run its type's `tp_dealloc`, and keep the instance and
+/// its struct together for the type's next one ([`unparked`]). `Err` gives
+/// back an instance that dies as any other does.
+pub(crate) fn park_dead(p: *mut PyObject, inst: Rc<PyInstance>) -> Result<(), Rc<PyInstance>> {
+    use crate::types::tyflag;
+    const KIND: usize = tyflag::INLINE
+        | tyflag::CONTAINER
+        | tyflag::VALUE_BASE_KNOWN
+        | tyflag::VALUE_BASE
+        | tyflag::CONTAINER_BASE_KNOWN
+        | tyflag::CONTAINER_BASE;
+    const PLAIN: usize = tyflag::INLINE | tyflag::VALUE_BASE_KNOWN | tyflag::CONTAINER_BASE_KNOWN;
+    if !inst.c_body.is_struct() {
+        return Err(inst);
+    }
+    let ty = unsafe { (*p).ob_type };
+    if crate::types::known_flags(ty) & KIND != PLAIN {
+        return Err(inst);
+    }
+    let pre = unsafe { &*crate::mirror::prefix_of(p) };
+    if fixed_size(ty).is_none_or(|n| pre.alloc_size != crate::mirror::PREFIX_SIZE + n)
+        || pre.destructor.is_some()
+        || !pre.aux_ptr.is_null()
+        || !matches!(pre.obj, Object::None)
+        || crate::mirror::body_trace_enabled()
+        || tls_dead()
+        || !weavepy_vm::park::pair_may_park(&inst)
+    {
+        return Err(inst);
+    }
+    crate::containers::invalidate_borrowed_cache(p);
+    crate::argparse::drop_tethered(p);
+    if !unsafe { run_dealloc(p) } {
+        // The extension keeps the struct, which the instance gives up.
+        inst.c_body.set(0);
+        return Err(inst);
+    }
+    match weavepy_vm::park::park_pair(inst) {
+        Ok(()) => {
+            unsafe { (*p).ob_refcnt = 0 };
+            Ok(())
+        }
+        Err(inst) => {
+            if weavepy_vm::sync::Rc::strong_count(&inst) > 1 {
+                // Its own `tp_dealloc` gave it away: whatever has it now has
+                // an instance whose struct is spent, but not freed.
+                std::mem::forget(inst);
+                return Ok(());
+            }
+            inst.c_body.set(0);
+            unsafe { crate::mirror::free_instance_body(p) };
+            Err(inst)
+        }
+    }
+}
+
+/// A dead instance of `ty`, whose class is `cls`, with its struct
+/// ([`park_dead`]), both as new: the struct's pointer, with one reference.
+#[inline]
+fn unparked(
+    ty: *mut PyTypeObject,
+    cls: &Rc<weavepy_vm::types::TypeObject>,
+) -> Option<*mut PyObject> {
+    let size = fixed_size(ty)?;
+    let inst = weavepy_vm::park::take_pair(cls)?;
+    let p = inst.c_body.get() as *mut PyObject;
+    unsafe {
+        let pre = crate::mirror::prefix_of(p);
+        if (*pre).alloc_size != crate::mirror::PREFIX_SIZE + size {
+            // (The type's size has changed.)
+            inst.c_body.set(0);
+            crate::mirror::free_instance_body(p);
+            return None;
+        }
+        std::ptr::write_bytes(p.cast::<u8>(), 0, size);
+        (*p).ob_refcnt = 1;
+        (*p).ob_type = ty;
+        if defers_tracking(ty) {
+            inst.defer_tracking();
+        }
+        (*pre).renew(Object::Instance(inst));
+    }
+    Some(p)
+}
+
+/// Whether an instance of `ty` is tracked by the cycle collector from the
+/// first attribute it holds that could close a cycle: a class made in Python
+/// over an extension's type that the collector knows nothing of. (Its
+/// `tp_alloc` made the instance, and its own code tracks nothing.)
+#[inline]
+fn defers_tracking(ty: *mut PyTypeObject) -> bool {
+    crate::types::known_flags(ty) & crate::types::tyflag::HEAP != 0
+        && unsafe { (*ty).tp_traverse }.is_null()
+}
+
+/// Free the struct of a parked instance whose class is going.
+fn free_parked_body(body: usize) {
+    unsafe { crate::mirror::free_instance_body(body as *mut PyObject) };
+}
+
 /// Run the extension type's custom `tp_dealloc` (with the freelist
 /// neutralisation + consent protocol) and release the body's storage.
 /// Shared by [`free_instance_body_hook`] (instance collected, no C refs)
@@ -613,6 +767,19 @@ unsafe fn dealloc_and_free_body(p: *mut PyObject) {
         }
     }
     let _unmark = Unmark(p as usize);
+    unsafe {
+        if run_dealloc(p) {
+            crate::mirror::free_instance_body(p);
+        }
+    }
+}
+
+/// Call the `tp_dealloc` of the instance body `p`'s type, if it has one of
+/// its own: whether the body is for the caller to free.
+///
+/// # Safety
+/// As [`dealloc_and_free_body`]'s.
+unsafe fn run_dealloc(p: *mut PyObject) -> bool {
     unsafe {
         let ty = (*p).ob_type;
         if !ty.is_null() {
@@ -720,11 +887,11 @@ unsafe fn dealloc_and_free_body(p: *mut PyObject) {
                         if crate::mirror::body_trace_enabled() {
                             eprintln!("[ORPHAN] body=0x{:x} stashed by tp_dealloc", p as usize);
                         }
-                        return;
+                        return false;
                     }
                 }
             }
         }
-        crate::mirror::free_instance_body(p);
     }
+    true
 }

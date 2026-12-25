@@ -799,15 +799,21 @@ impl GilScope {
 impl Drop for GilScope {
     fn drop(&mut self) {
         if self.engaged {
-            // This thread may touch objects after its outermost scope
-            // (an embedder reading a result): with other threads
-            // running, counts are atomic from here on.
-            crate::sync::counts_leave_gil();
-            // The cooperative hand-off may have replaced the stack's
-            // guards meanwhile, but it restores as many as it took.
-            drop(GIL_GUARD_STACK.try_with(|cell| cell.borrow_mut().pop()));
+            leave_gil();
         }
     }
+}
+
+/// Give up the calling thread's innermost hold on the GIL, if it has one:
+/// what [`hold_gil`]'s scope does at its end, for one that was forgotten.
+pub fn leave_gil() {
+    // This thread may touch objects after its outermost scope (an embedder
+    // reading a result): with other threads running, counts are atomic from
+    // here on.
+    crate::sync::counts_leave_gil();
+    // The cooperative hand-off may have replaced the stack's guards
+    // meanwhile, but it restores as many as it took.
+    drop(GIL_GUARD_STACK.try_with(|cell| cell.borrow_mut().pop()));
 }
 
 /// A thread-local value that holds objects, released under the GIL when

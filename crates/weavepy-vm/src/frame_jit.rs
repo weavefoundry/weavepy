@@ -4277,6 +4277,177 @@ unsafe fn ext_operands(st: *const State, at: *const Object, n: usize) -> bool {
     }
 }
 
+/// What the answer of a C slot is taken as ([`ext_run`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ExtAfter {
+    /// The result.
+    Plain,
+    /// A binary operator's, unless it's `NotImplemented`.
+    Binary(BinOpKind),
+    /// A comparison's, likewise, or its truth.
+    Compare(CompareKind, bool),
+    /// `len()`'s, a truth test's and the like (by `__len__`).
+    One(crate::ExtOne, bool),
+}
+
+impl ExtAfter {
+    /// Whether `v` is the operation's result as it stands.
+    #[inline(always)]
+    fn takes(self, v: &Object) -> bool {
+        use crate::ExtOne as One;
+        // (`NotImplemented` is an instance.)
+        match self {
+            Self::Plain => true,
+            Self::Binary(_) | Self::Compare(_, false) => {
+                !matches!(v, Object::Instance(i) if !i.c_body.is_set())
+            }
+            Self::Compare(_, true) => matches!(v, Object::Bool(_)),
+            Self::One(One::Truth, false) => matches!(v, Object::Bool(_)),
+            Self::One(One::Len, _) => matches!(v, Object::Int(n) if *n >= 0),
+            Self::One(One::Repr, _) => matches!(v, Object::Str(_)),
+            Self::One(One::Abs, _) => true,
+            Self::One(..) => false,
+        }
+    }
+}
+
+/// The C slot `d` on the `n` operands from the slot `first` up, run as a
+/// builtin's body is ([`native_body_here`], whose results it has), its
+/// answer taken as `after` says: `BELOW` slots below `first`, those between
+/// released too.
+///
+/// # Safety
+///
+/// As [`native_body_here`]'s, but for the callee, `d` a slot for these
+/// operands.
+#[inline(never)]
+unsafe fn ext_run<const BELOW: usize>(
+    st: &mut State,
+    pc: usize,
+    first: usize,
+    n: usize,
+    d: crate::types::ExtDirect,
+    after: ExtAfter,
+) -> u32 {
+    // SAFETY: the caller's contract; the frame synced, or left lazy, as in
+    // `native_body_here`.
+    unsafe {
+        let start = first - BELOW;
+        let frame = &mut *st.frame;
+        let at = frame.stack.as_mut_ptr().add(first);
+        frame.stack.set_len(first + n);
+        frame.pc = pc as u32 + 1;
+        let interp = &mut *st.interp.cast_mut();
+        let lazy = !st.lazy.is_null() && !crate::sync::cells_unguarded();
+        let mut pending = None;
+        if lazy {
+            st.wait_pc = pc;
+        } else {
+            settle(st);
+            let sw = &mut *st.sw;
+            *sw.last = st.last;
+            pending = interp.core_pending_enter_fast(sw, frame, pc);
+        }
+        let args = std::slice::from_raw_parts(at, n);
+        let mut r = d.call(args);
+        if !matches!(&r, Ok(v) if after.takes(v)) || crate::stdlib::signal_mod::signals_pending() {
+            r = interp.ext_rest(args, r, after, lazy);
+        }
+        if lazy {
+            st.wait_pc = usize::MAX;
+            pending = st.wait_pending.take();
+        }
+        let sw = &mut *st.sw;
+        interp.core_pending_exit(sw, pending);
+        // The operands leave the stack, then are released, the first one
+        // last.
+        frame.stack.set_len(start);
+        let plain = crate::release_gates_clear();
+        let release = |at: *mut Object| {
+            if let Some(word) = (*at).strong_word() {
+                if !(plain && crate::rc::plain_release(word)) {
+                    crate::release_operands(interp, at, 1);
+                }
+            }
+        };
+        for k in 1..n {
+            release(at.add(k));
+        }
+        // (A call of no arguments has none: the slot is whatever was there.)
+        if n != 0 {
+            release(at);
+        }
+        for k in 1..=BELOW {
+            release(at.sub(k));
+        }
+        match r {
+            Ok(v) => {
+                at.sub(BELOW).write(v);
+                frame.stack.set_len(start + 1);
+                if sw.pending.is_none()
+                    && crate::hot_gates::loop_gen() == st.snap_gen
+                    && std::ptr::eq(sw.cur, st.frame)
+                {
+                    st.len = start + 1;
+                    return 0;
+                }
+                native_body_done(st, pc, start, None)
+            }
+            Err(e) => native_body_done(st, pc, start, Some(e)),
+        }
+    }
+}
+
+/// [`ext_run`] of the operator `op`, if one C slot answers for it.
+///
+/// # Safety
+///
+/// As [`ext_here`]'s.
+#[inline(always)]
+unsafe fn ext_operator(st: &mut State, pc: usize, slot: usize, op: &ExtOp) -> Option<u32> {
+    use crate::types::vm_key;
+    // SAFETY: the caller's contract.
+    unsafe {
+        let a = st.stack.add(slot);
+        let (n, d, after) = match *op {
+            ExtOp::Binary(arg) => {
+                if arg & weavepy_compiler::BINARY_OP_INPLACE_FLAG != 0 {
+                    return None;
+                }
+                // (A `BINARY_OP`'s own kind.)
+                let kind: BinOpKind = std::mem::transmute(arg as u8 & 15);
+                let d = Interpreter::ext_binary_direct(&*a, &*a.add(1), kind)?;
+                (2, d, ExtAfter::Binary(kind))
+            }
+            ExtOp::Compare(arg) => {
+                // (A `COMPARE_OP`'s.)
+                let kind: CompareKind = std::mem::transmute(arg as u8 & 7);
+                let d = Interpreter::ext_compare_direct(&*a, &*a.add(1), kind)?;
+                (
+                    2,
+                    d,
+                    ExtAfter::Compare(kind, arg & COMPARE_OP_TO_BOOL_FLAG != 0),
+                )
+            }
+            ExtOp::Item => {
+                let d = Interpreter::ext_direct(&*a, vm_key::EXT_GETITEM, "__getitem__")?;
+                (2, d, ExtAfter::Plain)
+            }
+            ExtOp::Unary(kind) => {
+                let name = match kind {
+                    0 => "__pos__",
+                    1 => "__neg__",
+                    3 => "__invert__",
+                    _ => return None,
+                };
+                let d = Interpreter::ext_direct(&*a, vm_key::EXT_UNARY + kind, name)?;
+                (1, d, ExtAfter::Plain)
+            }
+        };
+        Some(ext_run::<0>(st, pc, slot, n, d, after))
+    }
+}
+
 /// The operator `op` of the one or two (`n`) operands from `slot` up, an
 /// extension type's instance among them, run here as a builtin's body is
 /// (see [`op_builtin`]): its results, the answer at `slot`.
@@ -4287,6 +4458,22 @@ unsafe fn ext_operands(st: *const State, at: *const Object, n: usize) -> bool {
 /// nothing virtual below them.
 #[inline(never)]
 unsafe fn ext_here(st: &mut State, pc: usize, slot: usize, n: usize, op: ExtOp) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        match ext_operator(st, pc, slot, &op) {
+            Some(r) => r,
+            None => ext_here_rest(st, pc, slot, n, op),
+        }
+    }
+}
+
+/// [`ext_here`] of an operator that takes more than one C slot.
+///
+/// # Safety
+///
+/// As [`ext_here`]'s.
+#[inline(never)]
+unsafe fn ext_here_rest(st: &mut State, pc: usize, slot: usize, n: usize, op: ExtOp) -> u32 {
     // SAFETY: the caller's contract.
     unsafe {
         operator_here(st, pc, (slot, slot), slot + n, |interp, a| match op {
@@ -4325,7 +4512,7 @@ unsafe fn ext_one_here(
     st: &mut State,
     pc: usize,
     at: (usize, usize),
-    slot: (Rc<crate::object::BuiltinFn>, bool),
+    slot: (crate::ExtFn, bool),
     which: crate::ExtOne,
 ) -> u32 {
     // SAFETY: the caller's contract.
@@ -4977,8 +5164,11 @@ unsafe extern "C" fn h_for_iter_inst(
                 return for_iter_lane(&mut *st, it, pc);
             }
             // (Nor is one over an extension type's array.)
-            if !(*st).sw.is_null() && crate::ext_seqiter(inst) {
-                return ext_iter_here(&mut *st, it, pc);
+            if !(*st).sw.is_null() && crate::seqiter_kind(inst).is_some() {
+                let r = ext_iter_here(&mut *st, it, pc);
+                if r != CALL_DECLINED {
+                    return r;
+                }
             }
             // An array's iterator: its next item read off the buffer.
             match array_for_step(inst, droppable(&*it)) {
@@ -6547,7 +6737,8 @@ unsafe fn lazy_armed_resume(
 /// # Safety
 ///
 /// As [`chain_run`]'s, with the body's native code just returned, and
-/// `cst` not used again.
+/// `cst` not used again. A run that registered on the way (`cst.lazy` is
+/// null) may have finished `g` and dropped it: `g` isn't looked at then.
 #[inline(never)]
 unsafe fn lazy_armed_ran(
     st: &mut State,
@@ -6556,7 +6747,9 @@ unsafe fn lazy_armed_ran(
     status: u32,
     cst: &mut State,
 ) -> LazyGen {
-    g.armed.set(0);
+    if !cst.lazy.is_null() {
+        g.armed.set(0);
+    }
     // SAFETY: the caller's contract.
     unsafe {
         let interp = &mut *st.interp.cast_mut();
@@ -7891,6 +8084,9 @@ impl LazyGenRec {
             let gen_frame: *mut crate::Frame =
                 std::ptr::from_ref::<crate::Frame>(&boxed).cast_mut();
             Rc::increment_strong_count(self.gen);
+            // (The run is no longer an armed resume's, which leaves the
+            // generator to whoever goes on with it: see `lazy_armed_ran`.)
+            (*self.gen).armed.set(0);
             std::ptr::write(&raw mut act.gen, Some(Rc::from_raw(self.gen)));
             std::ptr::write(&raw mut act.gen_box, Some(boxed));
             std::ptr::write(&raw mut act.guard, Some(crate::recursion::Guard::adopt(dc)));
@@ -9300,7 +9496,7 @@ unsafe fn for_iter_lane(st: &mut State, it: *mut Object, pc: u64) -> u32 {
 /// instance ([`crate::ext_seqiter`]) for the `FOR_ITER` at `pc`: its C slot's
 /// next item, a lazily running activation left so unless something looks
 /// while the slot runs (see [`native_body_here`]). [`for_iter_lane`]'s
-/// results.
+/// results, or [`CALL_DECLINED`] for an iterator over anything else.
 ///
 /// # Safety
 ///
@@ -9310,15 +9506,28 @@ unsafe fn ext_iter_here(st: &mut State, it: *mut Object, pc: u64) -> u32 {
     // SAFETY: the caller's contract.
     unsafe {
         let Object::Instance(inst) = &*it else {
-            return 3;
+            return CALL_DECLINED;
         };
-        let Some((seq, index)) = crate::ext_seqiter_at(inst) else {
-            return for_iter_lane(st, it, pc);
+        let found = match crate::seqiter_fields(inst, false) {
+            Some([seq, Object::Int(index)])
+                if *index >= 0 && crate::seqiter_kind(inst) == Some(false) =>
+            {
+                Interpreter::ext_item_direct(seq).map(|d| (d, seq.clone(), *index))
+            }
+            _ => None,
         };
+        let Some((d, seq, index)) = found else {
+            if crate::ext_seqiter(inst) {
+                return for_iter_lane(st, it, pc);
+            }
+            return CALL_DECLINED;
+        };
+        let mut args = std::mem::ManuallyDrop::new([seq, Object::Int(index)]);
         let lazy = !st.lazy.is_null() && !crate::sync::cells_unguarded();
         if !lazy {
             settle(st);
             if !std::ptr::eq((*st.sw).cur, st.frame) {
+                drop(std::mem::ManuallyDrop::into_inner(args));
                 return 3;
             }
         }
@@ -9328,16 +9537,55 @@ unsafe fn ext_iter_here(st: &mut State, it: *mut Object, pc: u64) -> u32 {
         frame.stack.set_len(slot + 1);
         frame.pc = pc as u32 + 1;
         let sw = &mut *st.sw;
-        if !lazy {
-            *sw.last = st.last;
-        }
         let interp = &mut *st.interp.cast_mut();
-        let state = if lazy {
-            std::ptr::from_mut(st)
+        let mut pending = None;
+        if lazy {
+            st.wait_pc = at;
         } else {
-            std::ptr::null_mut()
+            *sw.last = st.last;
+            pending = interp.core_pending_enter_fast(sw, frame, at);
+        }
+        let mut next = d.call(&args[..]);
+        if crate::stdlib::signal_mod::signals_pending() {
+            if let Ok(v) = next {
+                next = match v {
+                    Object::Unbound => Ok(v),
+                    v => interp.signals_after_native(v, lazy),
+                };
+            }
+        }
+        if lazy {
+            st.wait_pc = usize::MAX;
+            pending = st.wait_pending.take();
+        }
+        interp.core_pending_exit(sw, pending);
+        // (The slots are read again: the item's code may have stepped the
+        // iterator, or ended it.)
+        let next = match (next, crate::seqiter_fields(inst, false)) {
+            (Ok(Object::Unbound), fields) => {
+                if let Some([held, _]) = fields {
+                    let old = std::mem::replace(held, Object::None);
+                    drop(old);
+                }
+                Ok(None)
+            }
+            (Ok(v), fields) => {
+                if let Some([_, Object::Int(now)]) = fields {
+                    *now = now.saturating_add(1);
+                }
+                Ok(Some(v))
+            }
+            (Err(e), _) => Err(e),
         };
-        let next = interp.core_ext_iter_step(sw, frame, at, state, &*it, seq, index);
+        // (The iterator holds the sequence too, mostly.)
+        let seq = &raw mut args[0];
+        let plain = crate::release_gates_clear()
+            && (*seq)
+                .strong_word()
+                .is_none_or(|w| crate::rc::plain_release(w));
+        if !plain {
+            crate::release_operands(interp, seq, 1);
+        }
         let quiet = sw.pending.is_none()
             && crate::hot_gates::loop_gen() == st.snap_gen
             && !(*st.maybe_dead).get();
@@ -13709,8 +13957,14 @@ unsafe fn truth_call(st: *mut State, s: &TruthSite) -> Option<u32> {
         let slot = s.slot as usize;
         let at = st.stack.add(slot);
         let truth = crate::ExtOne::Truth;
-        if let Some(by) = Interpreter::ext_one_slot(&*at, truth) {
-            let r = ext_one_here(st, s.pc as usize, (slot, slot), by, truth);
+        let ext = if let Some((d, by_len)) = Interpreter::ext_one_direct(&*at, truth) {
+            let after = ExtAfter::One(truth, by_len);
+            Some(ext_run::<0>(st, s.pc as usize, slot, 1, d, after))
+        } else {
+            Interpreter::ext_one_slot(&*at, truth)
+                .map(|by| ext_one_here(st, s.pc as usize, (slot, slot), by, truth))
+        };
+        if let Some(r) = ext {
             return Some(match &*at {
                 Object::Bool(b) if r == 0 => u32::from(*b),
                 _ => r,
@@ -17519,6 +17773,8 @@ pub(crate) struct AttrSite {
     /// The native getter of the property a receiver's class answers the
     /// site's name with, for the class's version (see [`native_getter`]).
     getter: std::cell::RefCell<Option<(u64, Rc<crate::object::BuiltinFn>)>>,
+    /// The C getter behind it, by the class version it was found under.
+    ext_getter: Cell<(u64, Option<crate::types::ExtDirect>)>,
     /// A class receiver's attribute the site read last (see
     /// [`type_attr_read`]).
     type_attr: std::cell::RefCell<Option<TypeMemo>>,
@@ -18418,6 +18674,13 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
             // A property whose getter is native (`raw.closed`): called
             // here, and from the slow paths' first lanes from now on.
             if let Some(g) = native_getter(site, inst.cls_raw(), true) {
+                if inst.c_body.is_struct() {
+                    if let Some((d, _)) = crate::types::ext_direct().and_then(|of| of(&g, &*at)) {
+                        site.ext_getter
+                            .set((inst.cls_raw().attr_version.stamp(), Some(d)));
+                        site.descr_live.set(true);
+                    }
+                }
                 let r = native_getter_call(st, site, at, local, g);
                 if r != CALL_DECLINED {
                     return r;
@@ -18753,6 +19016,49 @@ fn native_getter(
         *memo = Some((ver.quiet(), b.clone()));
     }
     Some(b)
+}
+
+/// The read at `site` of an extension type's attribute by the C getter it
+/// found there ([`AttrSite::ext_getter`]): [`native_getter_call`]'s results,
+/// or `None` with nothing done.
+///
+/// # Safety
+///
+/// As [`native_getter_call`]'s, `inst` the receiver at `at`.
+#[inline(always)]
+unsafe fn ext_getter_here(
+    st: &mut State,
+    site: &AttrSite,
+    inst: &crate::types::PyInstance,
+    at: *mut Object,
+    local: bool,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let (ver, Some(d)) = site.ext_getter.get() else {
+            return None;
+        };
+        if inst.cls_raw().attr_version.peek() != ver
+            || !inst.c_body.is_struct()
+            || st.sw.is_null()
+            || !std::ptr::eq(Rc::as_ptr(&(*st.frame).code), site.code)
+            || crate::trace::any_observers_active()
+        {
+            return None;
+        }
+        let slot = site.slot as usize;
+        if local {
+            st.stack.add(slot).write(crate::clone_hot(&*at));
+        }
+        Some(ext_run::<0>(
+            st,
+            site.pc as usize,
+            slot,
+            1,
+            d,
+            ExtAfter::Plain,
+        ))
+    }
 }
 
 /// [`native_getter`]'s getter called as `getter(receiver)` on operands
@@ -19767,6 +20073,11 @@ unsafe fn attr_local_descr(st: *mut State, site: *const AttrSite) -> u32 {
         let s = &*site;
         let at = (*st).locals.add(s.local as usize);
         if let Object::Instance(inst) = &*at {
+            if let Some(r) = ext_getter_here(&mut *st, s, inst, at, true) {
+                return r;
+            }
+        }
+        if let Object::Instance(inst) = &*at {
             // (A property's pure leaf getter: see `attr_stack_slow_in`.)
             if prop_leaf_held(s, inst) && site_property_leaf(&mut *st, s, at, true) {
                 return 0;
@@ -19800,6 +20111,11 @@ unsafe fn attr_stack_descr(st: *mut State, site: *const AttrSite) -> u32 {
         let s = &*site;
         let slot = s.slot as usize;
         let at = (*st).stack.add(slot);
+        if let Object::Instance(inst) = &*at {
+            if let Some(r) = ext_getter_here(&mut *st, s, inst, at, false) {
+                return r;
+            }
+        }
         if let Object::Instance(inst) = &*at {
             // (A property's pure leaf getter: see `attr_stack_slow_in`.)
             if prop_leaf_held(s, inst) && site_property_leaf(&mut *st, s, at, false) {
@@ -24162,6 +24478,10 @@ unsafe extern "C" fn h_iter_dunder(
         }
         // An extension type's `tp_iter` (`for x in array`).
         if !st.sw.is_null() {
+            if let Some((d, _)) = Interpreter::ext_one_direct(&*at, crate::ExtOne::Iter) {
+                let after = ExtAfter::One(crate::ExtOne::Iter, false);
+                return ext_run::<0>(st, pc, slot, 1, d, after);
+            }
             if let Some(f) = Interpreter::ext_one_slot(&*at, crate::ExtOne::Iter) {
                 return ext_one_here(st, pc, (slot, slot), f, crate::ExtOne::Iter);
             }
@@ -28597,6 +28917,12 @@ unsafe extern "C" fn h_call(
         ) {
             iterated_operands(st, start, argc);
         }
+        // An extension's object: its C slot, on the arguments in place.
+        if matches!(&*base.add(start), Object::Instance(_) | Object::Foreign(_)) {
+            if let Some(r) = ext_call_here(st, pc, start, len) {
+                return r;
+            }
+        }
         // The frame synced for a switch, as the core loop's arm syncs it.
         let sync = |st: &mut State| {
             let frame = &mut *st.frame;
@@ -29377,6 +29703,8 @@ pub(crate) struct BuiltinSite {
     /// method answered here last, asked first for the next instance; `0`
     /// none.
     method_first: std::sync::atomic::AtomicU8,
+    /// How to call the site's builtin when it's an extension's.
+    ext: Option<crate::types::ExtDirect>,
 }
 
 /// [`h_call`] at a site settled on a container's or string's leaf method
@@ -29599,6 +29927,7 @@ unsafe extern "C" fn h_call_leaf(
                     0
                 },
                 method_first: std::sync::atomic::AtomicU8::new(0),
+                ext: None,
             };
             return h_call_native(st, code, ext, pc, len, &raw const whole);
         }
@@ -30209,6 +30538,50 @@ enum OneArgDunder {
 /// direct-call cache.
 #[inline(never)]
 unsafe fn len_call(
+    s: &mut State,
+    site: &BuiltinSite,
+    pc: usize,
+    start: usize,
+    lenu: usize,
+    which: OneArgDunder,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let at = s.stack.add(start);
+        // An extension type's instance, by its C slot.
+        if lenu == start + 3
+            && matches!(&*at.add(1), Object::Unbound)
+            && matches!(&*at.add(2), Object::Instance(_) | Object::Foreign(_))
+            && !s.sw.is_null()
+        {
+            let one = match which {
+                OneArgDunder::Len => Some(crate::ExtOne::Len),
+                OneArgDunder::Repr => Some(crate::ExtOne::Repr),
+                OneArgDunder::Abs => Some(crate::ExtOne::Abs),
+                OneArgDunder::Iter => Some(crate::ExtOne::Iter),
+                OneArgDunder::Hash => Some(crate::ExtOne::Hash),
+                OneArgDunder::Format | OneArgDunder::Next => None,
+            };
+            if let Some(one) = one {
+                if let Some((d, _)) = Interpreter::ext_one_direct(&*at.add(2), one) {
+                    // (`[len, NULL, obj]` becomes `[len, obj]`.)
+                    at.add(1).write(at.add(2).read());
+                    let after = ExtAfter::One(one, false);
+                    return Some(ext_run::<1>(s, pc, start + 1, 1, d, after));
+                }
+            }
+        }
+        len_call_rest(s, site, pc, start, lenu, which)
+    }
+}
+
+/// [`len_call`] of any other instance.
+///
+/// # Safety
+///
+/// As [`len_call`]'s.
+#[inline(never)]
+unsafe fn len_call_rest(
     s: &mut State,
     site: &BuiltinSite,
     pc: usize,
@@ -31548,6 +31921,16 @@ unsafe extern "C" fn h_site_fn(st: *mut State, site: *const CallSite) -> u32 {
                 if c.last != NO_LAST {
                     s.last = c.last as usize;
                 }
+                // An extension's: straight to its C function.
+                if let Some(d) = b.ext {
+                    let (n, after) = (c.len as usize - first, ExtAfter::Plain);
+                    let r = if first == start + 1 {
+                        ext_run::<1>(s, pc, first, n, d, after)
+                    } else {
+                        ext_run::<2>(s, pc, first, n, d, after)
+                    };
+                    return call_status(st, c, r);
+                }
                 // (As `native_body_here` syncs the frame.)
                 let frame = &mut *s.frame;
                 frame.stack.set_len(c.len as usize);
@@ -31568,7 +31951,51 @@ unsafe extern "C" fn h_site_fn(st: *mut State, site: *const CallSite) -> u32 {
                 return call_status(st, c, r);
             }
         }
+        if matches!(&*at, Object::Instance(_) | Object::Foreign(_)) {
+            let (pc, last) = (c.pc as usize, s.last);
+            if c.last != NO_LAST {
+                s.last = c.last as usize;
+            }
+            if let Some(r) = ext_call_here(s, pc, start, c.len as usize) {
+                return call_status(st, c, r);
+            }
+            s.last = last;
+        }
         h_site_native(st, site)
+    }
+}
+
+/// The `CALL` at `pc`, whose operands run from `start` up the `len`-deep
+/// stack, of an extension's object that a C slot calls (a ufunc): the slot
+/// called on the arguments where they are, with [`h_call`]'s results.
+/// `None` for any other callee, with nothing done.
+///
+/// # Safety
+///
+/// As [`h_call_native`]'s.
+#[inline(never)]
+unsafe fn ext_call_here(st: &mut State, pc: usize, start: usize, len: usize) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if st.sw.is_null() {
+            return None;
+        }
+        let at = st.stack.add(start);
+        if !matches!(&*at.add(1), Object::Unbound) {
+            return None;
+        }
+        let d = Interpreter::ext_direct(&*at, crate::types::vm_key::EXT_CALL, "__call__")?;
+        // (`[f, NULL, args]` becomes `[None, f, args]`.)
+        at.add(1).write(at.read());
+        at.write(Object::None);
+        Some(ext_run::<1>(
+            st,
+            pc,
+            start + 1,
+            len - start - 1,
+            d,
+            ExtAfter::Plain,
+        ))
     }
 }
 
@@ -44444,6 +44871,7 @@ impl<'a> Lower<'a> {
             py_hook_call: Cell::new(0),
             hook: std::cell::RefCell::new(None),
             getter: std::cell::RefCell::new(None),
+            ext_getter: Cell::new((0, None)),
             type_attr: std::cell::RefCell::new(None),
             meta_ok: Cell::new(0),
             class_poly: Default::default(),
@@ -46528,6 +46956,7 @@ impl<'a> Lower<'a> {
         };
         let site = Box::new(BuiltinSite {
             f: Rc::as_ptr(&f),
+            ext: crate::extension_fn_direct(&f),
             argc,
             kind,
             kernel,

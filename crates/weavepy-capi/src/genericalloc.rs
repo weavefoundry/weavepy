@@ -51,7 +51,7 @@ pub unsafe extern "C" fn PyType_GenericAlloc(
         return ptr::null_mut();
     }
     use crate::types::tyflag;
-    if crate::types::type_flags(ty).0 & tyflag::ALLOC_INLINE != 0 {
+    if crate::types::known_flags(ty) & tyflag::ALLOC_INLINE != 0 {
         return inline_alloc(ty, nitems);
     }
     crate::interp::ensure_initialised();

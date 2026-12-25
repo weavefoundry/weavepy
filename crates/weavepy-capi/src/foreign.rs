@@ -61,9 +61,14 @@ pub(crate) unsafe fn adopt_foreign(p: *mut PyObject) -> Object {
 }
 
 /// How many types [`class_of`] remembers.
-const CLASSES_KEPT: usize = 64;
+const CLASSES_KEPT: usize = 256;
 
-/// The types whose instances were wrapped last, by their address.
+/// The types compiled into extensions whose instances were wrapped first at
+/// their place, by their address: read without a lock.
+static LASTING: [std::sync::atomic::AtomicPtr<(usize, Rc<ForeignClass>)>; CLASSES_KEPT] =
+    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; CLASSES_KEPT];
+
+/// The other types whose instances were wrapped last, by their address.
 static CLASSES: crate::lock::GilMutex<[Option<(usize, Rc<ForeignClass>)>; CLASSES_KEPT]> =
     crate::lock::GilMutex::new([const { None }; CLASSES_KEPT]);
 
@@ -73,12 +78,13 @@ unsafe fn class_of(p: *mut PyObject) -> Rc<ForeignClass> {
     let ty = unsafe { (*p).ob_type };
     let slot = (ty as usize >> 4) % CLASSES_KEPT;
     // (A type compiled into an extension: its memory is its own for good.)
-    if !ty.is_null() && unsafe { (*ty).tp_flags } & crate::layout::tpflags::HEAPTYPE == 0 {
-        if let Ok(known) = CLASSES.lock() {
-            if let Some((of, class)) = &known[slot] {
-                if *of == ty as usize {
-                    return class.clone();
-                }
+    let lasts = !ty.is_null() && unsafe { (*ty).tp_flags } & crate::layout::tpflags::HEAPTYPE == 0;
+    if lasts {
+        let kept = LASTING[slot].load(std::sync::atomic::Ordering::Acquire);
+        // SAFETY: a published entry is never freed.
+        if let Some((of, class)) = unsafe { kept.as_ref() } {
+            if *of == ty as usize {
+                return class.clone();
             }
         }
     }
@@ -100,6 +106,22 @@ unsafe fn class_of(p: *mut PyObject) -> Rc<ForeignClass> {
     // messages keep the full dotted string (see `ForeignClass::tp_name`).
     let type_name = SharedStr::from(tp_name.rsplit('.').next().unwrap_or(&tp_name));
     let class = Rc::new(ForeignClass::new(ty as usize, type_name, tp_name));
+    if lasts {
+        let entry = Box::into_raw(Box::new((ty as usize, class.clone())));
+        // (The first type at a place keeps it, or a program that uses two at
+        // one place by turns would leave an entry behind each time.)
+        let first = LASTING[slot].compare_exchange(
+            std::ptr::null_mut(),
+            entry,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        if first.is_ok() {
+            return class;
+        }
+        // SAFETY: made above, and published nowhere.
+        drop(unsafe { Box::from_raw(entry) });
+    }
     let old = CLASSES
         .lock()
         .ok()

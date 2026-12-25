@@ -36,6 +36,7 @@ use tracing_subscriber::EnvFilter;
 
 use weavepy::{InterpreterFlags, RunOptions};
 
+#[cfg_attr(weavepy_memcheck, allow(dead_code))]
 mod alloc;
 mod memory;
 mod text_trim;
@@ -43,7 +44,7 @@ mod text_trim;
 /// The process allocator. The interpreter allocates and frees small blocks
 /// constantly; mimalloc serves them from per-thread free lists, several
 /// times faster than the system allocator on macOS.
-#[cfg(not(all(feature = "alloc-profile", target_os = "macos")))]
+#[cfg(not(any(all(feature = "alloc-profile", target_os = "macos"), weavepy_memcheck)))]
 #[global_allocator]
 static GLOBAL_ALLOC: alloc::Mimalloc = alloc::Mimalloc;
 
@@ -778,7 +779,9 @@ fn run_on_large_stack(entry: fn() -> i32) -> i32 {
         .stack_size(STACK_BYTES)
         .spawn(vm_entry)
     {
-        Ok(handle) => handle.join().unwrap_or(1),
+        // (`Py_Main` after `Py_Initialize`: this thread holds the GIL, which
+        // the program needs.)
+        Ok(handle) => weavepy::vm::gil::allow_threads_then(|| handle.join()).unwrap_or(1),
         // Extremely unlikely, but if the OS refuses the thread, fall back
         // to running on the current thread — restore signal delivery here
         // first since we blocked it above.

@@ -353,6 +353,89 @@ impl Drop for ArgVector<'_> {
     }
 }
 
+/// [`ArgVector`] of a few positional arguments, in place.
+struct FewArgs<'a> {
+    args: &'a [Object],
+    /// Which of the pointers have a reference of the call's own to release,
+    held: u8,
+    /// and which are instances [`Lent`] unpinned. (The others are immortal.)
+    lent: u8,
+    at: [std::mem::MaybeUninit<*mut PyObject>; FewArgs::MOST],
+}
+
+impl<'a> FewArgs<'a> {
+    const MOST: usize = 8;
+
+    /// `args`, at most [`Self::MOST`], as C reads them.
+    #[inline(always)]
+    fn of(args: &'a [Object]) -> Self {
+        let mut v = FewArgs {
+            args: &[],
+            held: 0,
+            lent: 0,
+            at: [std::mem::MaybeUninit::uninit(); FewArgs::MOST],
+        };
+        for (i, (at, value)) in v.at.iter_mut().zip(args).enumerate() {
+            at.write(match value {
+                Object::None => crate::singletons::none_ptr(),
+                Object::Bool(true) => crate::singletons::true_ptr(),
+                Object::Bool(false) => crate::singletons::false_ptr(),
+                Object::Instance(_) => {
+                    let (p, unpinned) = Lent::of(value).into_raw();
+                    if unpinned {
+                        v.lent |= 1 << i;
+                    } else {
+                        v.held |= 1 << i;
+                    }
+                    p
+                }
+                Object::Foreign(soul) if soul.ptr != 0 => {
+                    let p = soul.ptr as *mut PyObject;
+                    unsafe { crate::object::Py_IncRef(p) };
+                    v.held |= 1 << i;
+                    p
+                }
+                _ => {
+                    // (See `ArgVector::new`.)
+                    let _pin = crate::mirror::enter_arg_pin();
+                    v.held |= 1 << i;
+                    crate::object::into_owned(value.clone())
+                }
+            });
+        }
+        v.args = args;
+        v
+    }
+
+    fn as_ptr(&self) -> *const *mut PyObject {
+        self.at.as_ptr().cast()
+    }
+
+    /// The only argument.
+    fn first(&self) -> *mut PyObject {
+        // SAFETY: there is one (see `ExtensionFn::run`).
+        unsafe { self.at[0].assume_init() }
+    }
+}
+
+impl Drop for FewArgs<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let mut left = self.held | self.lent;
+        while left != 0 {
+            let i = left.trailing_zeros() as usize;
+            left &= left - 1;
+            // SAFETY: written by `of`, which set the bit.
+            let p = unsafe { self.at[i].assume_init() };
+            if self.lent >> i & 1 != 0 {
+                Lent::give_back(p, &self.args[i]);
+            } else {
+                unsafe { crate::object::Py_DecRef(p) };
+            }
+        }
+    }
+}
+
 /// The tuple of the names of `kwargs`, with a reference for the caller. A
 /// call site passes the same names each time, so the tuples are kept: one
 /// for each of the first few sets of names a program uses.
@@ -507,8 +590,7 @@ impl ExtensionFn {
                 args.len(),
             );
         }
-        crate::interp::ensure_initialised();
-        crate::errors::clear_thread_local();
+        self.prepare();
         let mut lent = None;
         let (slf, rest, cls) = match &self.receiver {
             Receiver::Fixed {
@@ -532,22 +614,122 @@ impl ExtensionFn {
             }
         };
         let result = unsafe { self.invoke(func, slf, cls, rest, kwargs) }?;
+        self.finish(result)
+    }
+
+    /// Before a call.
+    #[inline(always)]
+    fn prepare(&self) {
+        crate::interp::ensure_initialised();
+        crate::errors::clear_thread_local();
+    }
+
+    /// What the C function's `result` is.
+    #[inline(always)]
+    fn finish(&self, result: *mut PyObject) -> Result<Object, RuntimeError> {
         if result.is_null() {
-            // The C function indicated failure. Pull the pending
-            // error and convert.
-            let err = match crate::errors::take_pending() {
-                Some(p) => crate::errors::to_runtime_error(p),
-                None => type_error(format!(
-                    "{} returned NULL without setting an exception",
-                    self.shown()
-                )),
-            };
-            crate::interp::release_drops();
-            return Err(err);
+            return Err(self.failed());
         }
         let out = unsafe { crate::object::take_object(result) };
         crate::interp::release_drops();
         Ok(out)
+    }
+
+    /// The error of a call that returned null.
+    #[cold]
+    fn failed(&self) -> RuntimeError {
+        // The C function indicated failure. Pull the pending error and
+        // convert.
+        let err = match crate::errors::take_pending() {
+            Some(p) => crate::errors::to_runtime_error(p),
+            None => type_error(format!(
+                "{} returned NULL without setting an exception",
+                self.shown()
+            )),
+        };
+        crate::interp::release_drops();
+        err
+    }
+
+    /// How compiled code calls the function on positional arguments alone
+    /// (the receiver first, for a method): [`Self::call`], for the
+    /// convention its flags name.
+    fn direct(self: &std::sync::Arc<Self>) -> weavepy_vm::types::ExtDirect {
+        const KINDS: c_int = METH_NOARGS | METH_O | METH_FASTCALL | METH_VARARGS;
+        let run: weavepy_vm::types::ExtRun = match self.flags & (KINDS | METH_METHOD) {
+            _ if self.func.is_none() || env_flag!("WEAVEPY_TRACE_CALL") => Self::run_any,
+            METH_NOARGS => Self::run::<{ METH_NOARGS }>,
+            METH_O => Self::run::<{ METH_O }>,
+            METH_FASTCALL => Self::run::<{ METH_FASTCALL }>,
+            _ => Self::run_any,
+        };
+        weavepy_vm::types::ExtDirect {
+            run,
+            slot: std::sync::Arc::as_ptr(self) as usize,
+        }
+    }
+
+    /// [`Self::call`] of the function at `slot`.
+    fn run_any(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
+        // SAFETY: see `direct`: the caller holds the function's object, and
+        // with it this.
+        let this = unsafe { &*(slot as *const Self) };
+        this.call(args, &[])
+    }
+
+    /// [`Self::run_any`] of a function of the convention `KIND`.
+    fn run<const KIND: c_int>(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
+        // SAFETY: as `run_any`'s.
+        let this = unsafe { &*(slot as *const Self) };
+        let mut lent = None;
+        let (slf, rest) = match &this.receiver {
+            Receiver::Fixed { slf: None, .. } => (ptr::null_mut(), args),
+            Receiver::Fixed { ptr, .. } if *ptr != 0 => (*ptr as *mut PyObject, args),
+            Receiver::Instance(cls) if !args.is_empty() => {
+                let slf = lent.insert(Lent::of(&args[0]));
+                let cls = cls.load(Ordering::Relaxed);
+                let same = unsafe { (*slf.ptr()).ob_type } as usize == cls;
+                if !same && !receiver_ok(cls, slf.ptr(), &args[0]) {
+                    return this.call(args, &[]);
+                }
+                (slf.ptr(), &args[1..])
+            }
+            _ => return this.call(args, &[]),
+        };
+        let Some(func) = this.func else {
+            return this.call(args, &[]);
+        };
+        this.prepare();
+        let result = match KIND {
+            METH_NOARGS if rest.is_empty() => {
+                // (The second argument is always null.)
+                crate::interp::call_released(|| unsafe { func(slf, ptr::null_mut()) })
+            }
+            METH_O if rest.len() == 1 => {
+                let arg = FewArgs::of(rest);
+                crate::interp::call_released(|| unsafe { func(slf, arg.first()) })
+            }
+            METH_FASTCALL if rest.len() <= FewArgs::MOST => {
+                let argv = FewArgs::of(rest);
+                let n = rest.len() as crate::object::PySsizeT;
+                // (A function that takes no keywords doesn't look at its
+                // fourth argument.)
+                let f: unsafe extern "C" fn(
+                    *mut PyObject,
+                    *const *mut PyObject,
+                    crate::object::PySsizeT,
+                    *mut PyObject,
+                ) -> *mut PyObject = unsafe { std::mem::transmute(func) };
+                crate::interp::call_released(|| unsafe {
+                    f(slf, argv.as_ptr(), n, ptr::null_mut())
+                })
+            }
+            _ => {
+                drop(lent);
+                return this.call(args, &[]);
+            }
+        };
+        this.finish(result)
     }
 
     /// The call itself, by the convention its flags name.
@@ -644,12 +826,12 @@ impl ExtensionFn {
     /// [`weavepy_vm::EXTENSION_FN`], so the VM's own handling of a builtin
     /// by its name (`len`, `sorted`, `__init__`) never takes it for one.
     fn into_object(self) -> Object {
-        let internal = format!("{}{}", weavepy_vm::EXTENSION_FN, self.name);
         let binds_instance = !matches!(self.receiver, Receiver::Fixed { .. });
         // Only `METH_KEYWORDS` functions get a kwargs-aware entry point; for
         // everyone else the VM keeps rejecting keyword arguments.
         let keywords = (self.flags & METH_KEYWORDS) != 0;
         let this = std::sync::Arc::new(self);
+        let internal = weavepy_vm::extension_fn_name(this.name, this.direct());
         let call_kw: Option<
             Box<
                 dyn Fn(&[Object], &[(String, Object)]) -> Result<Object, RuntimeError>
@@ -663,7 +845,7 @@ impl ExtensionFn {
             None
         };
         Object::Builtin(Rc::new(BuiltinFn {
-            name: Box::leak(internal.into_boxed_str()),
+            name: internal,
             // C-type method defs are method descriptors: they bind.
             binds_instance,
             call: Box::new(move |args| this.call(args, &[])),

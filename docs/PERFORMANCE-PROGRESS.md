@@ -11832,6 +11832,48 @@ branch and pull request.
   - Garbage cycles still cost more than CPython's: 1,895 (1,292) for a list
     that holds itself and 2,529 (2,091) for an instance. An empty container
     takes 1.5 to 2 times the memory.
+  - Batch 152 (2026-12-24) takes layers out of the calls between compiled
+    code and C extensions, and fixes several faults. Figures are instructions
+    an operation in the container, with CPython 3.14's in parentheses.
+  - Compiled code calls an extension's C function itself. A class keeps a
+    table of its C slots for operators, comparisons, `len`, subscripts, and
+    attributes; a built-in function keeps the address of its C function in
+    front of its name. One short routine makes each call, where a chain of
+    shims, look-ups, and locks did. `a + b` of two arrays goes from 3,792 to
+    2,412 (1,185), `a < b` from 3,869 to 2,461 (1,293), `a.shape` from 2,043
+    to 1,702 (785), `len(a)` from 1,075 to 709 (347), `a[3]` from 1,747 to
+    1,375 (527), and `a[1, 2]` from 3,144 to 2,713 (561).
+  - A dead instance of an extension's type is kept with its C struct for the
+    next one, as CPython's allocator would hand the same memory out again.
+    An array slice goes from 4,504 to 3,173 (682).
+  - C calls a Python function that has defaults, keywords, or keyword-only
+    parameters, or more than six of them, on an activation kept ready. NumPy
+    calls its own `_sum` that way: `a.sum()` goes from 7,570 to 4,491
+    (1,511), and a dispatcher over a constant function from 4,803 to 2,206
+    (934).
+  - A loop over an extension's array asks the C slot for each item from
+    compiled code, and the `IndexError` that ends the loop is raised again
+    from the last one, if nothing else holds it. A loop over ten items goes
+    from 30,645 to 20,139 (6,123).
+  - An error raised in C had its traceback's innermost entry twice. The
+    traceback C might ask for is made when it asks, not at every raise.
+  - `a[-1]` of an extension's type that has only an item slot passed -1 to
+    it. The length is added first, as in CPython.
+  - A reference cycle through an instance of a Python class that derives
+    from an extension's type was never freed. It is now, unless the type
+    has a traversal function of its own.
+  - In a program that embeds WeavePy, the thread that called
+    `Py_Initialize` didn't hold the GIL, so it ran beside the Python threads
+    it had started with nothing between them. It holds the GIL now until it
+    gives it up or calls `Py_FinalizeEx`, as in CPython.
+  - Two older faults wrote to freed memory, and both are fixed. A `for`
+    loop whose generator ended in a certain way in compiled code cleared a
+    byte in the generator after it was freed. A list that held itself, made
+    by C and then emptied in Python, was freed while its C copy was being
+    brought up to date.
+  - `tools/memcheck.sh` runs scripts under Valgrind's Memcheck, on an
+    interpreter that uses the system allocator and keeps no dead instances.
+    It found both of those, where every test passed.
 
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over

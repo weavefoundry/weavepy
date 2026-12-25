@@ -213,6 +213,10 @@ libmimalloc-sys = { path = "vendor/libmimalloc-sys" }
 unsafe_op_in_unsafe_fn = "warn"
 unreachable_pub        = "warn"
 missing_debug_implementations = "warn"
+# `--cfg weavepy_memcheck` builds an interpreter for Valgrind's Memcheck: the
+# system allocator, and no dead instances kept for reuse, so that a use of
+# freed memory shows (see tools/memcheck.sh).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(weavepy_memcheck)"] }
 
 [workspace.lints.clippy]
 # Sensible-but-strict default. Loosen per-crate as needed.

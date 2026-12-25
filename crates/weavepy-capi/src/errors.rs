@@ -173,10 +173,17 @@ pub fn set_pending(ty: Option<Rc<TypeObject>>, value: Object) {
     // Cython's `except X:` handler decrefs the fetched traceback *unguarded*,
     // so a NULL `__traceback__` there is a hard crash (see
     // `Interpreter::attach_c_traceback`).
-    if matches!(inst, Object::Instance(_)) {
-        crate::interp::with_interp_mut(|interp| interp.attach_c_traceback(&inst));
-    }
+    // (Made when C asks for it, wherever that can be told.)
+    let raised = matches!(inst, Object::Instance(_)).then(|| inst.clone());
     let p = crate::object::into_owned(inst);
+    if let Some(inst) = raised {
+        match unsafe { crate::object::raised_note(p) } {
+            Some(note) => *note = 1,
+            None => {
+                crate::interp::with_interp_mut(|interp| interp.attach_c_traceback(&inst));
+            }
+        }
+    }
     let slot = crate::pystate::current_exception_slot();
     unsafe {
         let old = *slot;
@@ -252,10 +259,99 @@ pub(crate) fn clear_end_of_sequence() -> bool {
         // SAFETY: the slot's own reference, which leaves with it.
         unsafe {
             *slot = ptr::null_mut();
-            crate::object::Py_DecRef(p);
+            if !keep_ended(p) {
+                crate::object::Py_DecRef(p);
+            }
         }
     }
     ends
+}
+
+/// An `IndexError` that ended a loop, with C's one reference to it, for the
+/// end of the next loop, which most often has the same message: making one
+/// costs more than ten items do.
+struct Ended {
+    /// Null while it's raised.
+    exc: *mut PyObject,
+    ty: *mut PyObject,
+    text: Vec<u8>,
+}
+
+/// The one kept, made once and never freed. (Read and written under the
+/// GIL, and left alone where there is none.)
+static ENDED: std::sync::atomic::AtomicPtr<Ended> =
+    std::sync::atomic::AtomicPtr::new(ptr::null_mut());
+
+/// Keep the exception at `p`, which nothing pends on any more, for
+/// [`raise_ended`], and with it the caller's reference: `false`, with
+/// nothing done, if it isn't a plain `IndexError` that nothing else has.
+///
+/// # Safety
+/// `p` is a live exception.
+unsafe fn keep_ended(p: *mut PyObject) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if weavepy_vm::gil::free_threading_enabled() || unsafe { (*p).ob_refcnt } != 1 {
+        return false;
+    }
+    let kept = ENDED.load(Relaxed);
+    // SAFETY: see `ENDED`.
+    if unsafe { kept.as_ref() }.is_some_and(|e| !e.exc.is_null()) {
+        return false;
+    }
+    let Object::Instance(inst) = (unsafe { crate::object::clone_object(p) }) else {
+        return false;
+    };
+    // (C's reference pins the instance, and this is another.)
+    if !Rc::ptr_eq(&inst.cls(), &builtin_types().index_error)
+        || Rc::strong_count(&inst) != 2
+        || !unsafe { crate::object::exception_links_unset(p) }
+    {
+        return false;
+    }
+    let Some(Object::Str(text)) = inst.exception_renewed() else {
+        return false;
+    };
+    let ty = unsafe { (*p).ob_type }.cast::<PyObject>();
+    // SAFETY: see `ENDED`.
+    if let Some(e) = unsafe { kept.as_mut() } {
+        if e.text != text.as_bytes() {
+            e.text.clear();
+            e.text.extend_from_slice(text.as_bytes());
+        }
+        (e.exc, e.ty) = (p, ty);
+    } else {
+        let text = text.as_bytes().to_vec();
+        ENDED.store(Box::into_raw(Box::new(Ended { exc: p, ty, text })), Relaxed);
+    }
+    true
+}
+
+/// Raise the exception [`keep_ended`] kept, if it's what `ty(text)` makes:
+/// `false`, with nothing done, if it isn't.
+///
+/// # Safety
+/// Called from C code that runs under the GIL.
+pub(crate) unsafe fn raise_ended(ty: *mut PyObject, text: &[u8]) -> bool {
+    let kept = ENDED.load(std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: see `ENDED`.
+    let Some(kept) = (unsafe { kept.as_mut() }) else {
+        return false;
+    };
+    if kept.exc.is_null()
+        || kept.ty != ty
+        || kept.text != text
+        || weavepy_vm::gil::free_threading_enabled()
+    {
+        return false;
+    }
+    let p = std::mem::replace(&mut kept.exc, ptr::null_mut());
+    let slot = crate::pystate::current_exception_slot();
+    // SAFETY: the thread's own slot, which takes the reference.
+    let old = unsafe { slot.replace(p) };
+    if !old.is_null() {
+        unsafe { crate::object::Py_DecRef(old) };
+    }
+    true
 }
 
 /// Shared failure tail for the C-API `*GetOptional*` probes (CPython 3.13
@@ -828,6 +924,9 @@ pub fn init_static_exceptions() {
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_SetString(ty: *mut PyObject, msg: *const c_char) {
     crate::interp::ensure_initialised();
+    if !msg.is_null() && unsafe { raise_ended(ty, CStr::from_ptr(msg).to_bytes()) } {
+        return;
+    }
     let cls = type_object_for(ty);
     let s = if msg.is_null() {
         String::new()

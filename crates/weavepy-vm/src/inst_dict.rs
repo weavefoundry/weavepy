@@ -1270,6 +1270,11 @@ impl InstDict {
         }
     }
 
+    /// Whether the instance has a dictionary or any attribute in one.
+    pub(crate) fn has_any(&self) -> bool {
+        self.lazy.get().is_some() || self.has_split()
+    }
+
     /// The dictionary, materializing a split layout; `None` when the
     /// instance has no attributes and never had a dictionary.
     #[inline]

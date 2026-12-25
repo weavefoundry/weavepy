@@ -317,7 +317,11 @@ fn test_bpo20891() -> i32 {
         let s = weavepy::capi::lifecycle::PyGILState_Ensure();
         weavepy::capi::lifecycle::PyGILState_Release(s);
     });
-    if t.join().is_err() {
+    // (This thread holds the GIL until it gives it up.)
+    let state = unsafe { weavepy::capi::lifecycle::PyEval_SaveThread() };
+    let joined = t.join();
+    unsafe { weavepy::capi::lifecycle::PyEval_RestoreThread(state) };
+    if joined.is_err() {
         eprintln!("PyGILState thread panicked");
         return 1;
     }

@@ -79,7 +79,7 @@ mod leaf_plan;
 pub mod linejump;
 pub mod malloc_stats;
 pub mod object;
-mod park;
+pub mod park;
 pub mod proc_init;
 mod ptrmap;
 pub mod py_errno;
@@ -19811,8 +19811,8 @@ impl Interpreter {
     /// the observers (`pdb.set_trace` installing its trace function, a
     /// monitoring tool's events) ends the burst, so the prologue sees them
     /// before the caller's next instruction runs.
-    #[inline]
-    fn core_pending_exit(&mut self, sw: &mut CoreSwitch, pending: Option<usize>) {
+    #[inline(always)]
+    pub(crate) fn core_pending_exit(&mut self, sw: &mut CoreSwitch, pending: Option<usize>) {
         self.lean_pending_exit(pending);
         if crate::trace::observer_gen() != sw.obs_gen && sw.pending.is_none() {
             sw.obs_gen = crate::trace::observer_gen();
@@ -20673,10 +20673,20 @@ impl Interpreter {
             // The operands leave the stack, then are released, the first
             // one last.
             frame.stack.set_len(start);
-            release_operands(self, base.add(first + 1), len - first - 1);
-            release_operands(self, base.add(first), 1);
+            let plain = release_gates_clear();
+            let release = |at: *const Object| {
+                if let Some(word) = (*at).strong_word() {
+                    if !(plain && crate::rc::plain_release(word)) {
+                        release_operands(self, at, 1);
+                    }
+                }
+            };
+            for k in first + 1..len {
+                release(base.add(k));
+            }
+            release(base.add(first));
             if start != first {
-                release_operands(self, base.add(start), 1);
+                release(base.add(start));
             }
             match result {
                 Ok(v) => {
@@ -22823,52 +22833,6 @@ impl Interpreter {
         // SAFETY: the running thread's own flag (see `quiet_run`).
         if sw.pending.is_none() && unsafe { (*sw.maybe_dead).get() } {
             sw.pending = Some(CoreExit::Stop(LeafStop::Marked));
-        }
-    }
-
-    /// [`Self::ext_seqiter_next`] for the `FOR_ITER` at `pc` of `frame`, the
-    /// activation waiting meanwhile as [`Self::core_native_operator`] has it
-    /// wait.
-    ///
-    /// # Safety
-    ///
-    /// As [`Self::core_native_operator`]'s, but for the operands.
-    #[cfg(feature = "jit")]
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn core_ext_iter_step(
-        &mut self,
-        sw: &mut CoreSwitch,
-        frame: &mut Frame,
-        pc: usize,
-        lazy: *mut frame_jit::State,
-        it: &Object,
-        seq: Object,
-        index: i64,
-    ) -> Result<Option<Object>, RuntimeError> {
-        // SAFETY: the caller's contract.
-        unsafe {
-            let pending = if lazy.is_null() {
-                self.core_pending_enter_fast(sw, frame, pc)
-            } else {
-                (*lazy).wait_pc = pc;
-                None
-            };
-            let mut next = self.ext_seqiter_next(it, &seq, index);
-            if crate::stdlib::signal_mod::signals_pending() {
-                if let Ok(Some(v)) = next {
-                    next = self.signals_after_native(v, !lazy.is_null()).map(Some);
-                }
-            }
-            let pending = if lazy.is_null() {
-                pending
-            } else {
-                (*lazy).wait_pc = usize::MAX;
-                (*lazy).wait_pending.take()
-            };
-            self.core_pending_exit(sw, pending);
-            self.release(seq);
-            next
         }
     }
 
@@ -39750,7 +39714,7 @@ impl Interpreter {
         probe: bool,
         default: Option<&Object>,
     ) -> Result<Object, RuntimeError> {
-        match Self::ext_call(getter, args) {
+        match Self::ext_method(getter, args) {
             Ok(v) if probe => {
                 self.release(v);
                 Ok(Object::Bool(true))
@@ -39830,7 +39794,8 @@ impl Interpreter {
     /// built-in base; remembered per class version at `key` (one of
     /// `types::vm_key`'s `EXT_` block). `None` while something observes
     /// calls.
-    fn ext_slot(o: &Object, key: u32, name: &str) -> Option<Rc<crate::object::BuiltinFn>> {
+    #[inline]
+    fn ext_slot(o: &Object, key: u32, name: &str) -> Option<ExtFn> {
         use crate::types::LeafAttrKind as K;
         let cls: &TypeObject = match o {
             Object::Instance(inst) if inst.c_body.is_struct() && inst.native.get().is_none() => {
@@ -39845,10 +39810,24 @@ impl Interpreter {
         let key = crate::types::AttrKey::vm(key);
         let ver = cls.attr_version.get();
         match cls.leaf_attrs.get(key, ver) {
-            Some(K::BuiltinMethod(b)) => return Some(b.clone()),
-            Some(_) => return None,
-            None => {}
+            Some(K::ExtSlot(d)) => Some(ExtFn::Direct(*d)),
+            Some(K::BuiltinMethod(b)) => Some(ExtFn::Method(b.clone())),
+            Some(_) => None,
+            None => Self::ext_slot_found(o, cls, key, ver, name),
         }
+    }
+
+    /// [`Self::ext_slot`]'s look-up, which it remembers.
+    #[cold]
+    #[inline(never)]
+    fn ext_slot_found(
+        o: &Object,
+        cls: &TypeObject,
+        key: crate::types::AttrKey,
+        ver: u64,
+        name: &str,
+    ) -> Option<ExtFn> {
+        use crate::types::LeafAttrKind as K;
         if crate::object::exotic_str_keys_possible() {
             return None;
         }
@@ -39860,17 +39839,179 @@ impl Interpreter {
             }
             _ => None,
         };
-        let kind = found
+        let direct = found
             .as_ref()
-            .map_or(K::Other, |b| K::BuiltinMethod(b.clone()));
+            // (`__next__` has a step of its own.)
+            .filter(|_| name != "__next__")
+            .and_then(|b| crate::types::ext_direct()?(b, o))
+            .filter(|(_, reflected)| *reflected == reflects(name))
+            .map(|(d, _)| d);
+        let (kind, found) = match (direct, found) {
+            (Some(d), _) => (K::ExtSlot(d), Some(ExtFn::Direct(d))),
+            (None, Some(b)) => (K::BuiltinMethod(b.clone()), Some(ExtFn::Method(b))),
+            (None, None) => (K::Other, None),
+        };
         cls.leaf_attrs.set(key, ver, kind);
         found
     }
 
-    /// The body of the special method `b` ([`Self::ext_slot`]'s) on `args`,
-    /// the instance first.
+    /// The C slot behind the special method `name` of `o` (see
+    /// [`Self::ext_slot`]), where the VM can call it itself.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub(crate) fn ext_direct(o: &Object, key: u32, name: &str) -> Option<crate::types::ExtDirect> {
+        let cls: &TypeObject = match o {
+            Object::Instance(inst) if inst.c_body.is_struct() && inst.native.get().is_none() => {
+                inst.cls_raw()
+            }
+            Object::Foreign(soul) => crate::foreign::class(soul)?,
+            _ => return None,
+        };
+        if crate::trace::any_observers_active() {
+            return None;
+        }
+        match cls.ext_table.get(cls.attr_version.peek(), key) {
+            Some(d) => Some(d),
+            None => Self::ext_direct_found(o, cls, key, name),
+        }
+    }
+
+    /// [`Self::ext_direct`]'s look-up, which it remembers.
+    #[cfg(feature = "jit")]
+    #[inline(never)]
+    fn ext_direct_found(
+        o: &Object,
+        cls: &TypeObject,
+        key: u32,
+        name: &str,
+    ) -> Option<crate::types::ExtDirect> {
+        match Self::ext_slot(o, key, name)? {
+            ExtFn::Direct(d) => {
+                cls.ext_table.note(cls.attr_version.stamp(), key, d);
+                Some(d)
+            }
+            ExtFn::Method(_) => None,
+        }
+    }
+
+    /// The C slot of the operator `op` that [`Self::ext_binary`] calls on
+    /// `a` and `b`.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub(crate) fn ext_binary_direct(
+        a: &Object,
+        b: &Object,
+        op: BinOpKind,
+    ) -> Option<crate::types::ExtDirect> {
+        use crate::types::vm_key;
+        let (dunder, rdunder) = binop_dunders(op);
+        let k = op as u32;
+        match (a, b) {
+            (Object::Instance(ia), Object::Instance(ib)) => {
+                if !std::ptr::eq(ia.cls_raw(), ib.cls_raw()) {
+                    return None;
+                }
+                Self::ext_direct(a, vm_key::EXT_BINOP + k, dunder)
+            }
+            (
+                Object::Instance(_),
+                Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::Str(_) | Object::None,
+            ) => Self::ext_direct(a, vm_key::EXT_BINOP + k, dunder),
+            (Object::Int(_) | Object::Float(_) | Object::Bool(_), Object::Instance(_)) => {
+                Self::ext_direct(b, vm_key::EXT_RBINOP + k, rdunder)
+            }
+            _ => None,
+        }
+    }
+
+    /// The C slot of the comparison `op` that [`Self::ext_compare`] calls on
+    /// `a` and `b`.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub(crate) fn ext_compare_direct(
+        a: &Object,
+        b: &Object,
+        op: CompareKind,
+    ) -> Option<crate::types::ExtDirect> {
+        let ours = match (a, b) {
+            (Object::Instance(ia), Object::Instance(ib)) => {
+                std::ptr::eq(ia.cls_raw(), ib.cls_raw())
+            }
+            (Object::Instance(_), b) => matches!(
+                b,
+                Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::Str(_) | Object::None
+            ),
+            _ => false,
+        };
+        if !ours {
+            return None;
+        }
+        let key = crate::types::vm_key::EXT_CMP + op as u32;
+        Self::ext_direct(a, key, cmp_dunder(op).0)
+    }
+
+    /// The error of `a op b` where no operand's slot takes the other.
+    fn ext_unsupported(op: BinOpKind, a: &Object, b: &Object) -> RuntimeError {
+        type_error(format!(
+            "unsupported operand type(s) for {}: '{}' and '{}'",
+            operator_shown(op),
+            a.type_name_owned(),
+            b.type_name_owned()
+        ))
+    }
+
+    /// What a C slot answered (`r`) on `args`, where it isn't at once the
+    /// result of the operation `after` names (see `frame_jit::ExtAfter`):
+    /// the rest of that operation, and the handlers of the signals that
+    /// arrived meanwhile.
+    #[cfg(feature = "jit")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn ext_rest(
+        &mut self,
+        args: &[Object],
+        r: Result<Object, RuntimeError>,
+        after: frame_jit::ExtAfter,
+        lazy: bool,
+    ) -> Result<Object, RuntimeError> {
+        use frame_jit::ExtAfter as After;
+        let mut v = r?;
+        let declined = v.is_same(&crate::vm_singletons::not_implemented());
+        match after {
+            After::Plain => {}
+            After::Binary(op) => {
+                if declined {
+                    return Err(Self::ext_unsupported(op, &args[0], &args[1]));
+                }
+            }
+            After::Compare(op, truth) => {
+                let globals = self.builtins.clone();
+                if declined {
+                    v = self.rich_compare_rest(&args[0], &args[1], op, &globals, true)?;
+                }
+                if truth && !matches!(v, Object::Bool(_)) {
+                    v = Object::Bool(self.obj_truthy(&v, &globals)?);
+                }
+            }
+            After::One(which, by_len) => v = self.ext_one_result(v, which, by_len)?,
+        }
+        if crate::stdlib::signal_mod::signals_pending() {
+            v = self.signals_after_native(v, lazy)?;
+        }
+        Ok(v)
+    }
+
+    /// `f` ([`Self::ext_slot`]'s) on `args`, the instance first.
     #[inline]
-    fn ext_call(b: &crate::object::BuiltinFn, args: &[Object]) -> Result<Object, RuntimeError> {
+    fn ext_call(f: &ExtFn, args: &[Object]) -> Result<Object, RuntimeError> {
+        match f {
+            ExtFn::Direct(d) => d.call(args),
+            ExtFn::Method(b) => Self::ext_method(b, args),
+        }
+    }
+
+    /// The body of the special method `b` on `args`, the instance first.
+    fn ext_method(b: &crate::object::BuiltinFn, args: &[Object]) -> Result<Object, RuntimeError> {
         match b.call_kw.as_ref() {
             Some(call_kw) => call_kw(args, &[]),
             None => (b.call)(args),
@@ -39925,17 +40066,14 @@ impl Interpreter {
             if !matches!(a, Object::Int(_) | Object::Float(_) | Object::Bool(_)) {
                 return None;
             }
-            let f = Self::ext_slot(b, vm_key::EXT_RBINOP + k, rdunder)?;
-            Self::ext_call(&f, &[b.clone(), a.clone()])
+            match Self::ext_slot(b, vm_key::EXT_RBINOP + k, rdunder)? {
+                ExtFn::Direct(d) => d.call(args),
+                ExtFn::Method(f) => Self::ext_method(&f, &[b.clone(), a.clone()]),
+            }
         };
         Some(match r {
             Ok(v) if v.is_same(&crate::vm_singletons::not_implemented()) => {
-                Err(type_error(format!(
-                    "unsupported operand type(s) for {}: '{}' and '{}'",
-                    operator_shown(op),
-                    a.type_name_owned(),
-                    b.type_name_owned()
-                )))
+                Err(Self::ext_unsupported(op, a, b))
             }
             r => r,
         })
@@ -40057,10 +40195,7 @@ impl Interpreter {
     /// The slot [`Self::ext_one`] calls for `which` of `v`, and whether it's
     /// `__len__` answering for a truth test.
     #[inline]
-    pub(crate) fn ext_one_slot(
-        v: &Object,
-        which: ExtOne,
-    ) -> Option<(Rc<crate::object::BuiltinFn>, bool)> {
+    pub(crate) fn ext_one_slot(v: &Object, which: ExtOne) -> Option<(ExtFn, bool)> {
         use crate::types::vm_key;
         if !Self::is_ext(v) && !matches!(v, Object::Foreign(_)) {
             return None;
@@ -40087,6 +40222,36 @@ impl Interpreter {
         };
         let f = Self::ext_slot(v, vm_key::EXT_ONE + which as u32, name)?;
         Some((f, false))
+    }
+
+    /// [`Self::ext_one_slot`] where the VM can call the C slot itself.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub(crate) fn ext_one_direct(
+        v: &Object,
+        which: ExtOne,
+    ) -> Option<(crate::types::ExtDirect, bool)> {
+        use crate::types::vm_key;
+        let name = match which {
+            ExtOne::Truth => {
+                if let Some(d) = Self::ext_direct(v, vm_key::EXT_BOOL, "__bool__") {
+                    return Some((d, false));
+                }
+                return match Self::ext_one_slot(v, ExtOne::Truth)? {
+                    (ExtFn::Direct(d), by_len) => Some((d, by_len)),
+                    _ => None,
+                };
+            }
+            ExtOne::Len => "__len__",
+            ExtOne::Abs => "__abs__",
+            ExtOne::Iter => "__iter__",
+            ExtOne::Hash => "__hash__",
+            ExtOne::Repr => "__repr__",
+        };
+        Some((
+            Self::ext_direct(v, vm_key::EXT_ONE + which as u32, name)?,
+            false,
+        ))
     }
 
     /// The conversion `cls(v)` runs for an extension's value: `bool`,
@@ -40132,11 +40297,21 @@ impl Interpreter {
     /// [`Self::ext_one`] by the slot found for it.
     pub(crate) fn ext_one_with(
         &mut self,
-        (f, by_len): (Rc<crate::object::BuiltinFn>, bool),
+        (f, by_len): (ExtFn, bool),
         v: &Object,
         which: ExtOne,
     ) -> Result<Object, RuntimeError> {
         let r = Self::ext_call(&f, std::slice::from_ref(v))?;
+        self.ext_one_result(r, which, by_len)
+    }
+
+    /// The answer `r` of the slot called for `which`, checked.
+    fn ext_one_result(
+        &mut self,
+        r: Object,
+        which: ExtOne,
+        by_len: bool,
+    ) -> Result<Object, RuntimeError> {
         match which {
             ExtOne::Truth if by_len => coerce_len_result(r).map(|n| Object::Bool(n != 0)),
             ExtOne::Truth => match r {
@@ -40157,7 +40332,10 @@ impl Interpreter {
     /// The next item of an extension type's iterator, as
     /// [`Self::iter_step`] gives it. `None` touches nothing.
     pub(crate) fn ext_next(it: &Object) -> Option<Result<Option<Object>, RuntimeError>> {
-        let f = Self::ext_slot(it, crate::types::vm_key::EXT_NEXT, "__next__")?;
+        let ExtFn::Method(f) = Self::ext_slot(it, crate::types::vm_key::EXT_NEXT, "__next__")?
+        else {
+            return None;
+        };
         crate::types::ext_next().and_then(|step| step(&f, it))
     }
 
@@ -40176,12 +40354,43 @@ impl Interpreter {
         if index < 0 || !Self::is_ext(seq) {
             return None;
         }
-        let item = crate::types::ext_item()?;
-        if let Some(r) = item(seq, index, false) {
-            return Some(r);
+        let d = Self::ext_item_direct(seq)?;
+        let r = d.call(&[seq.clone(), Object::Int(index)]);
+        Some(r.map(|v| (!matches!(v, Object::Unbound)).then_some(v)))
+    }
+
+    /// The C slot for that, which takes the sequence and the index:
+    /// `Unbound` past the last item.
+    #[inline(always)]
+    pub(crate) fn ext_item_direct(seq: &Object) -> Option<crate::types::ExtDirect> {
+        use crate::types::vm_key::EXT_ITEM;
+        let Object::Instance(inst) = seq else {
+            return None;
+        };
+        let cls = inst.cls_raw();
+        if !inst.c_body.is_struct() {
+            return None;
         }
-        Self::ext_slot(seq, crate::types::vm_key::EXT_GETITEM, "__getitem__")?;
-        item(seq, index, true)
+        match cls.ext_table.get(cls.attr_version.peek(), EXT_ITEM) {
+            Some(d) => Some(d),
+            None => Self::ext_item_found(seq, cls),
+        }
+    }
+
+    /// [`Self::ext_item_direct`]'s look-up, which it remembers.
+    #[inline(never)]
+    fn ext_item_found(seq: &Object, cls: &TypeObject) -> Option<crate::types::ExtDirect> {
+        let slot = crate::types::ext_item()?;
+        let d = match slot(seq, false) {
+            Some(d) => d,
+            None => {
+                Self::ext_slot(seq, crate::types::vm_key::EXT_GETITEM, "__getitem__")?;
+                slot(seq, true)?
+            }
+        };
+        let ver = cls.attr_version.stamp();
+        cls.ext_table.note(ver, crate::types::vm_key::EXT_ITEM, d);
+        Some(d)
     }
 
     /// `args[0][args[1]] = args[2]`, as [`Self::ext_getitem`].
@@ -45891,7 +46100,7 @@ impl Interpreter {
             }
             K::Property(w) => Some(LeafAttr::Property(w.upgrade()?)),
             K::TupleField(ix) => Some(LeafAttr::TupleField(*ix)),
-            K::DataDescr { .. } | K::LeafFast(_) | K::Other => None,
+            K::DataDescr { .. } | K::LeafFast(_) | K::ExtSlot(_) | K::Other => None,
         }
     }
 
@@ -46026,7 +46235,7 @@ impl Interpreter {
             }
             K::Property(w) => w.upgrade().map(LeafAttr::Property),
             K::TupleField(ix) => Some(LeafAttr::TupleField(*ix)),
-            K::DataDescr { .. } | K::LeafFast(_) | K::Other => None,
+            K::DataDescr { .. } | K::LeafFast(_) | K::ExtSlot(_) | K::Other => None,
         };
         // A plain value the cache would hold (or a container's weak
         // handle, which a replaced one may outlive) marks the version
@@ -84421,6 +84630,10 @@ impl Interpreter {
         self.call_pure_leaf_with(f, None, args)
     }
 
+    /// The most parameters a pure leaf has that a native caller's call
+    /// evaluates in place.
+    const NATIVE_LEAF_ARGS: usize = 6;
+
     /// [`Self::call_pure_leaf`] with `recv`, when given, as the first
     /// argument (a bound method's receiver).
     #[inline]
@@ -84430,7 +84643,7 @@ impl Interpreter {
         recv: Option<&Object>,
         args: &[Object],
     ) -> Option<Object> {
-        const MAX_ARGS: usize = 6;
+        const MAX_ARGS: usize = Interpreter::NATIVE_LEAF_ARGS;
         // (A warm general leaf called with exactly its parameters: its
         // native code, every check made once.)
         #[cfg(feature = "jit")]
@@ -85350,42 +85563,69 @@ impl Interpreter {
     #[inline]
     fn kept_call<const N: usize>(
         &mut self,
-        mut keep: Box<KeptRun>,
+        keep: Box<KeptRun>,
         f: &Rc<PyFunction>,
         args: [Object; N],
     ) -> Result<Result<Object, RuntimeError>, [Object; N]> {
+        let mut args = std::mem::ManuallyDrop::new(args);
+        let r = self.kept_call_with(keep, f, |code, base| {
+            let total = code.arg_count as usize;
+            // (Trailing parameters the call leaves out take the function's
+            // own defaults, `lambda x, k=k: ...` under `map`; any other
+            // count of arguments is the binder's: the error to raise.)
+            let exact = total == N && code.kwonly_count == 0;
+            // SAFETY: see `kept_call_with`; the arguments move, once.
+            unsafe {
+                if !exact && (total < N || !kept_defaults(f, code, base, N, 0)) {
+                    return false;
+                }
+                for (k, a) in args.iter_mut().enumerate() {
+                    base.add(k).write(std::ptr::read(a));
+                }
+            }
+            true
+        });
+        // (Not bound: the arguments are still here.)
+        r.ok_or_else(|| std::mem::ManuallyDrop::into_inner(args))
+    }
+
+    /// Run `f` in the kept activation `keep` of its code, `bind` writing
+    /// the arguments to the frame's locals from the address it's given: a
+    /// slot, unbound, for each of the code's locals. `None`, with nothing
+    /// done, if it says no, having written nothing it doesn't take back, or
+    /// if the loop isn't quiet.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    fn kept_call_with(
+        &mut self,
+        mut keep: Box<KeptRun>,
+        f: &Rc<PyFunction>,
+        bind: impl FnOnce(&CodeObject, *mut Object) -> bool,
+    ) -> Option<Result<Object, RuntimeError>> {
         // (Not quiet, or free threading, which shares no code reads.)
         // (What makes a loop not quiet moves the generation.)
         let mut snap_gen = crate::hot_gates::loop_gen();
         if snap_gen != keep.quiet_gen {
             let Some(gen) = self.lean_snapshot() else {
                 self.lean_keep_store(keep);
-                return Err(args);
+                return None;
             };
             snap_gen = gen;
             keep.quiet_gen = gen;
         }
         debug_assert_eq!(self.lean_snapshot(), Some(snap_gen));
         // (The kept frame's code is `f`'s: see `kept_take`.)
-        let total = keep.frame.code.arg_count as usize;
-        // (Trailing parameters the call leaves out take the function's
-        // own defaults, `lambda x, k=k: ...` under `map`; any other count
-        // of arguments is the binder's: the error to raise.)
-        if total != N
-            && (total < N || f.defaults.len() < total - N || f.defaults_maybe_overridden())
-        {
-            self.lean_keep_store(keep);
-            return Err(args);
-        }
         let cells = if keep.closed && f.closure.is_empty() {
             Some(Cells::none())
         } else {
             f.lean_cells_ref(&keep.frame.code)
         };
         // (Cells of its own come once the arguments are bound.)
-        if cells.is_none() && !Self::binds_own_cells(f, &keep.frame.code) {
+        if cells.is_none() && !Self::binds_own_cells(f, &keep.frame.code)
+            || !bind(&keep.frame.code, keep.frame.locals.as_mut_ptr())
+        {
             self.lean_keep_store(keep);
-            return Err(args);
+            return None;
         }
         let own = cells.is_none();
         {
@@ -85393,23 +85633,10 @@ impl Interpreter {
             // SAFETY: the caller holds `f` across the call, and `cells` is
             // its lean cells handle: the frame borrows the three for this
             // activation (the handles they replace are stale borrows,
-            // overwritten undropped). The kept locals are solely owned,
-            // with a slot (unbound) for each of the code's `total`
-            // parameters.
+            // overwritten undropped). The kept locals are solely owned.
             unsafe {
                 std::ptr::write(&raw mut frame.globals, borrowed_rc(&f.globals));
                 std::ptr::write(&raw mut frame.builtins, borrowed_rc(&f.builtins));
-                let base = frame.locals.as_mut_ptr();
-                for (k, a) in args.into_iter().enumerate() {
-                    base.add(k).write(a);
-                }
-                if total != N {
-                    let defs = &f.defaults;
-                    let from = defs.len() - (total - N);
-                    for (k, d) in defs[from..].iter().enumerate() {
-                        base.add(N + k).write(d.clone());
-                    }
-                }
                 // (Fresh cells are the frame's own until it is done.)
                 let cells = match cells {
                     Some(cells) => cells.borrowed(),
@@ -85484,7 +85711,98 @@ impl Interpreter {
         } else {
             self.lean_keep_retire(keep);
         }
-        Ok(result)
+        Some(result)
+    }
+
+    /// There is no compiled code to keep an activation for.
+    #[cfg(not(feature = "jit"))]
+    pub fn call_vector_kept(
+        &mut self,
+        _callable: &Object,
+        _nargs: usize,
+        _names: &[Object],
+        _arg: impl Fn(usize) -> Object,
+    ) -> Option<Result<Object, RuntimeError>> {
+        None
+    }
+
+    /// A call from C of the Python function or bound method `callable`, in
+    /// the activation its code's last call left (see [`Self::lean_callback`]):
+    /// `nargs` positionals and then one value for each of `names`, all made
+    /// by `arg` from their place. `None`, with nothing done, for anything
+    /// else, errors in the arguments included.
+    #[cfg(feature = "jit")]
+    pub fn call_vector_kept(
+        &mut self,
+        callable: &Object,
+        nargs: usize,
+        names: &[Object],
+        arg: impl Fn(usize) -> Object,
+    ) -> Option<Result<Object, RuntimeError>> {
+        let (f, recv) = match callable {
+            Object::Function(f) => (f, None),
+            Object::BoundMethod(bm) if !bm.redispatch_descriptor => match &bm.function {
+                Object::Function(f) => (f, Some(&bm.receiver)),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        // (See `call_object`.)
+        if crate::vm_singletons::current_interpreter_ptr() != Some(std::ptr::from_mut::<Self>(self))
+            || !crate::vm_singletons::thread_handles_are(&self.frame_stack)
+        {
+            return None;
+        }
+        let npos = nargs + usize::from(recv.is_some());
+        let keep = match self.kept_take(f) {
+            Some(k) => k,
+            None => self.lean_keep_for(f, npos)?,
+        };
+        self.kept_call_with(keep, f, |code, base| {
+            let total = code.arg_count as usize;
+            let all = total + code.kwonly_count as usize;
+            if npos > total || all > 64 {
+                return false;
+            }
+            // Where each keyword's value goes.
+            let mut to = [0u8; 8];
+            let mut named = 0u64;
+            if names.len() > to.len() {
+                return false;
+            }
+            for (to, name) in to.iter_mut().zip(names) {
+                let Object::Str(name) = name else {
+                    return false;
+                };
+                let from = npos.max(code.posonly_count as usize);
+                let Some(at) = (from..all).find(|&k| code.varnames[k].as_str() == &**name) else {
+                    return false;
+                };
+                if named >> at & 1 != 0 {
+                    return false;
+                }
+                named |= 1 << at;
+                *to = at as u8;
+            }
+            // SAFETY: `kept_call_with`'s slots, each written once.
+            unsafe {
+                if npos + names.len() != all && !kept_defaults(f, code, base, npos, named) {
+                    return false;
+                }
+                let mut at = base;
+                if let Some(recv) = recv {
+                    at.write(recv.clone());
+                    at = at.add(1);
+                }
+                for k in 0..nargs {
+                    at.add(k).write(arg(k));
+                }
+                for (k, to) in to[..names.len()].iter().enumerate() {
+                    base.add(*to as usize).write(arg(nargs + k));
+                }
+            }
+            true
+        })
     }
 
     /// Run the kept activation `keep`, bound to its call: its compiled body
@@ -85802,15 +86120,17 @@ impl Interpreter {
             && code.arg_count as usize >= nargs
             && !code.has_varargs
             && !code.has_varkeywords
-            && code.kwonly_count == 0
-            && code.arg_count as usize <= nlocals
+            && (code.arg_count + code.kwonly_count) as usize <= nlocals
             && crate::tier2::takes_no_calls(code)
             && Self::lean_code_ok(code)
             // (A pure leaf's calls, a forwarding wrapper's and a part
             // reader's are their frameless evaluations', which a kept
             // activation's calls go ahead of; but not those of a leaf whose
-            // evaluations mostly give up.)
-            && (!code_is_pure_leaf(code) || leaf_gave_up(code))
+            // evaluations mostly give up, or that has more parameters than
+            // they take from a native caller.)
+            && (!code_is_pure_leaf(code)
+                || leaf_gave_up(code)
+                || leaf_arity(code) > Self::NATIVE_LEAF_ARGS)
             && !code_forwards(code)
             && !code_reads_part(code)
             && (f.lean_cells_ref(code).is_some() || Self::binds_own_cells(f, code))
@@ -97152,6 +97472,34 @@ pub(crate) fn truth_result(r: Object, from_len: bool) -> Result<bool, RuntimeErr
 pub(crate) type ExtConversion =
     fn(&mut Interpreter, &[Object], &Rc<RefCell<DictData>>) -> Result<Object, RuntimeError>;
 
+/// What answers a special method of an extension's type
+/// (`Interpreter::ext_slot`): its C slot, or the method that calls it.
+pub(crate) enum ExtFn {
+    Direct(crate::types::ExtDirect),
+    Method(Rc<crate::object::BuiltinFn>),
+}
+
+/// Whether `name` is a reflected operator's method (`__radd__`).
+fn reflects(name: &str) -> bool {
+    matches!(
+        name,
+        "__radd__"
+            | "__rsub__"
+            | "__rmul__"
+            | "__rmatmul__"
+            | "__rtruediv__"
+            | "__rfloordiv__"
+            | "__rmod__"
+            | "__rdivmod__"
+            | "__rpow__"
+            | "__rlshift__"
+            | "__rrshift__"
+            | "__rand__"
+            | "__rxor__"
+            | "__ror__"
+    )
+}
+
 /// What [`Interpreter::ext_one`] asks of an extension type's instance.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ExtOne {
@@ -101283,7 +101631,7 @@ fn seqiter_new(seq: &Object) -> Option<Object> {
 /// class [`note_seqiter_class`] noted, unchanged since: `false` a
 /// `_SeqIter` (`iter(seq)`), `true` a `_ReversedIter` (`reversed(seq)`).
 #[inline]
-fn seqiter_kind(inst: &PyInstance) -> Option<bool> {
+pub(crate) fn seqiter_kind(inst: &PyInstance) -> Option<bool> {
     use std::sync::atomic::Ordering;
     let cls = inst.cls_raw();
     let at = std::ptr::from_ref(cls) as usize;
@@ -101326,7 +101674,7 @@ thread_local! {
 /// instance's slots (no Python code runs while they're used).
 #[inline(always)]
 #[allow(clippy::mut_from_ref)]
-unsafe fn seqiter_fields(inst: &PyInstance, rev: bool) -> Option<[&mut Object; 2]> {
+pub(crate) unsafe fn seqiter_fields(inst: &PyInstance, rev: bool) -> Option<[&mut Object; 2]> {
     let memo = &SEQITER_LAYOUT[usize::from(rev)];
     // SAFETY: the caller's contract.
     if let Some(fields) = unsafe { inst.slots.peek_mut() }?.leading_memo_hit_mut(memo) {
@@ -105134,6 +105482,48 @@ fn format_missing_arguments(func_name: &str, kind: &str, names: &[&str]) -> Stri
 /// starts with: the dispatch knows many builtins by name, and an
 /// extension's own `len` or `sorted` isn't one of them.
 pub const EXTENSION_FN: &str = "_capi:";
+
+/// The internal name of an extension's function shown as `name`: text that
+/// lasts, with the way to call the function just ahead of it, for compiled
+/// code to go there without the function object's closure.
+///
+/// Only the C-API layer makes one, for a function whose `direct` holds for
+/// as long as its object does.
+pub fn extension_fn_name(name: &str, direct: types::ExtDirect) -> &'static str {
+    #[repr(C)]
+    struct Head(types::ExtDirect);
+    let text = format!("{EXTENSION_FN}{name}");
+    let layout = std::alloc::Layout::from_size_align(
+        size_of::<Head>() + text.len(),
+        std::mem::align_of::<Head>(),
+    )
+    .expect("a name is short");
+    // SAFETY: the allocation is that large, aligned for the head, and never
+    // freed; the text is copied from a string.
+    unsafe {
+        let head = std::alloc::alloc(layout);
+        assert!(!head.is_null(), "out of memory");
+        #[allow(clippy::cast_ptr_alignment)]
+        head.cast::<Head>().write(Head(direct));
+        let at = head.add(size_of::<Head>());
+        std::ptr::copy_nonoverlapping(text.as_ptr(), at, text.len());
+        std::str::from_utf8_unchecked(std::slice::from_raw_parts(at, text.len()))
+    }
+}
+
+/// The way to call `f` that [`extension_fn_name`] noted, for an extension's
+/// function.
+#[cfg(feature = "jit")]
+pub(crate) fn extension_fn_direct(f: &crate::object::BuiltinFn) -> Option<types::ExtDirect> {
+    // SAFETY: every such name was made by `extension_fn_name`.
+    #[allow(clippy::cast_ptr_alignment)]
+    is_extension_fn(f.name).then(|| unsafe {
+        *f.name
+            .as_ptr()
+            .sub(size_of::<types::ExtDirect>())
+            .cast::<types::ExtDirect>()
+    })
+}
 
 /// Whether `name` is the internal name of an extension module's function or
 /// method, which the C-API layer runs.
@@ -115532,6 +115922,56 @@ pub(crate) fn lambda_part(f: &crate::object::PyFunction) -> Option<PartShape> {
     ext.part_shape
         .get_or_init(|| part_shape_of(code, ext))
         .clone()
+}
+
+/// The defaults of `f` (its code `code`) written to its locals, from `base`
+/// up, for the parameters a call leaves out: those past its `npos`
+/// positionals but for the ones whose bit `named` has. `false`, with nothing
+/// written, if one has none, or the program replaced them.
+///
+/// # Safety
+///
+/// `base` is a slot for each of the code's locals, those named unbound.
+#[cfg(feature = "jit")]
+#[inline(never)]
+unsafe fn kept_defaults(
+    f: &PyFunction,
+    code: &CodeObject,
+    base: *mut Object,
+    npos: usize,
+    named: u64,
+) -> bool {
+    let total = code.arg_count as usize;
+    let left = |k: usize| k >= 64 || named >> k & 1 == 0;
+    let Some(first) = total.checked_sub(f.defaults.len()) else {
+        return false;
+    };
+    let kwonly = total..total + code.kwonly_count as usize;
+    let default = |k: usize| {
+        let name = code.varnames[k].as_str();
+        f.kw_defaults.iter().find(|(n, _)| n == name)
+    };
+    if f.defaults_maybe_overridden()
+        || (npos..first).any(left)
+        || !kwonly.clone().all(|k| !left(k) || default(k).is_some())
+    {
+        return false;
+    }
+    for k in npos.max(first)..total {
+        if left(k) {
+            // SAFETY: the caller's contract.
+            unsafe { base.add(k).write(f.defaults[k - first].clone()) };
+        }
+    }
+    for k in kwonly {
+        if left(k) {
+            if let Some((_, v)) = default(k) {
+                // SAFETY: as above.
+                unsafe { base.add(k).write(v.clone()) };
+            }
+        }
+    }
+    true
 }
 
 /// Whether `code`'s whole body passes its arguments on to its one free

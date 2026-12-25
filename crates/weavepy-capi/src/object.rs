@@ -119,7 +119,9 @@ pub struct ExcFields {
     pub context: *mut PyObject,   // +48
     pub cause: *mut PyObject,     // +56
     pub suppress_context: u8,     // +64
-    _pad: [u8; 7],
+    /// Whether C raised the exception: see [`note_raised`].
+    pub raised: u8, // +65
+    _pad: [u8; 6],
     pub value: *mut PyObject, // +72
 }
 
@@ -133,7 +135,8 @@ impl Default for ExcFields {
             context: std::ptr::null_mut(),
             cause: std::ptr::null_mut(),
             suppress_context: 0,
-            _pad: [0; 7],
+            raised: 0,
+            _pad: [0; 6],
             value: std::ptr::null_mut(),
         }
     }
@@ -763,7 +766,7 @@ fn stable_module_box(m: &weavepy_vm::sync::Rc<weavepy_vm::object::PyModule>) -> 
 fn recross_instance(inst: &weavepy_vm::sync::Rc<weavepy_vm::types::PyInstance>) -> *mut PyObject {
     let p = inst.c_body.get() as *mut PyObject;
     let head = unsafe { &mut *p };
-    let body = crate::types::type_flags(head.ob_type).0
+    let body = crate::types::known_flags(head.ob_type)
         & (crate::types::tyflag::INLINE | crate::types::tyflag::CONTAINER)
         != 0;
     if head.ob_refcnt <= 0 {
@@ -809,7 +812,7 @@ fn give_box_to_instance(
 pub(crate) fn box_has_home(p: *mut PyObject) -> bool {
     use crate::types::tyflag;
     let ty = unsafe { (*p).ob_type };
-    crate::types::type_flags(ty).0 & (tyflag::INLINE | tyflag::CONTAINER) == 0
+    crate::types::known_flags(ty) & (tyflag::INLINE | tyflag::CONTAINER) == 0
         && unsafe { &*(p as *mut PyObjectBox) }.payload.home.is_some()
 }
 
@@ -883,7 +886,7 @@ pub(crate) fn keep_instance_for_c(
 ) -> Result<(), weavepy_vm::sync::Rc<weavepy_vm::types::PyInstance>> {
     let p = p as *mut PyObject;
     if unsafe { (*p).ob_refcnt } <= 0 {
-        return Err(inst);
+        return crate::instance::park_dead(p, inst);
     }
     let slot = if unsafe { crate::mirror::is_instance_body(p) } {
         let pre = unsafe { crate::mirror::prefix_of(p) };
@@ -959,6 +962,45 @@ fn mint_instance_box(
         }
     }
     raw
+}
+
+/// Where the exception at `p`, which C raises, notes that it did: `None` for
+/// one whose struct is its own type's.
+///
+/// `PyException_GetTraceback` makes a traceback for such an exception (see
+/// `Interpreter::attach_c_traceback`) if it has none by then. Most never
+/// ask, and the interpreter adds the frame's entry as the exception leaves C.
+///
+/// # Safety
+/// `p` is a live exception instance.
+pub(crate) unsafe fn raised_note<'a>(p: *mut PyObject) -> Option<&'a mut u8> {
+    use crate::types::tyflag;
+    let ty = unsafe { (*p).ob_type };
+    if !is_weavepy_owned(p)
+        || crate::types::known_flags(ty) & (tyflag::INLINE | tyflag::CONTAINER) != 0
+    {
+        return None;
+    }
+    Some(unsafe { &mut (*p.cast::<PyObjectBox>()).exc.raised })
+}
+
+/// Whether the exception at `p` is in an identity box whose C-visible tail
+/// has no more than [`fill_exception_tail`] put there.
+///
+/// # Safety
+/// `p` is a live exception instance.
+pub(crate) unsafe fn exception_links_unset(p: *mut PyObject) -> bool {
+    use crate::types::tyflag;
+    let ty = unsafe { (*p).ob_type };
+    if !is_weavepy_owned(p)
+        || crate::types::known_flags(ty) & (tyflag::INLINE | tyflag::CONTAINER) != 0
+    {
+        return false;
+    }
+    let exc = unsafe { &(*p.cast::<PyObjectBox>()).exc };
+    [exc.dict, exc.notes, exc.traceback, exc.context, exc.cause]
+        .iter()
+        .all(|p| p.is_null())
 }
 
 /// Fill the C-visible exception tail of a freshly minted identity box
@@ -1202,7 +1244,7 @@ pub(crate) unsafe fn inline_prefix<'a>(
         return None;
     }
     let ty = unsafe { (*p).ob_type };
-    if crate::types::type_flags(ty).0 & crate::types::tyflag::INLINE == 0 {
+    if crate::types::known_flags(ty) & crate::types::tyflag::INLINE == 0 {
         return None;
     }
     let pre = unsafe { &*crate::mirror::prefix_of(p) };
@@ -1260,6 +1302,8 @@ pub(crate) unsafe fn take_object(p: *mut PyObject) -> Object {
             if let Some(v) = unsafe { crate::bare::take_list(p) } {
                 return v;
             }
+        } else if let Some(v) = unsafe { crate::instance::take_pinned(p, ty) } {
+            return v;
         }
     }
     let value = unsafe { clone_object(p) };
@@ -1275,7 +1319,7 @@ pub(crate) unsafe fn is_own_object(p: *mut PyObject) -> bool {
     let ty = unsafe { (*p).ob_type };
     let plain = unsafe { is_plain_instance(ty) };
     plain
-        && crate::types::type_flags(ty).0 & crate::types::tyflag::FAITHFUL == 0
+        && crate::types::known_flags(ty) & crate::types::tyflag::FAITHFUL == 0
         && !std::ptr::eq(p, crate::singletons::_Py_NoneStruct.as_ptr())
         && !std::ptr::eq(p, crate::singletons::_Py_NotImplementedStruct.as_ptr())
         && !std::ptr::eq(p, crate::singletons::_Py_EllipsisObject.as_ptr())
@@ -1342,7 +1386,7 @@ pub unsafe fn clone_object(p: *mut PyObject) -> Object {
     let owned = is_weavepy_owned(p);
     if owned {
         use crate::types::tyflag;
-        let flags = crate::types::type_flags(head.ob_type).0;
+        let flags = crate::types::known_flags(head.ob_type);
         if flags & tyflag::FAITHFUL != 0 {
             let raw = unsafe { crate::mirror::native_of(p) };
             return if matches!(raw, Object::List(_)) {
@@ -1677,7 +1721,9 @@ pub(crate) unsafe fn free_box(p: *mut PyObject) {
     // A value mirror that's pinned stays as it is, and one that isn't goes
     // straight to its own path.
     // (An instance's body or box is unpinned: it belongs to the instance.)
-    if is_weavepy_owned(p) && !crate::mirror::watch_enabled() {
+    let owned = is_weavepy_owned(p);
+    let watching = crate::mirror::watch_enabled();
+    if owned && !watching {
         use crate::types::tyflag;
         let ty = unsafe { (*p).ob_type };
         if crate::mirror::is_leaf_type(ty) {
@@ -1700,7 +1746,7 @@ pub(crate) unsafe fn free_box(p: *mut PyObject) {
                 return;
             }
         }
-        let flags = crate::types::type_flags(ty).0;
+        let flags = crate::types::known_flags(ty);
         if flags & tyflag::FAITHFUL != 0 {
             // A dict takes the boxes C borrowed from it along.
             if std::ptr::eq(ty, crate::types::PyDict_Type.as_ptr())
@@ -1738,8 +1784,8 @@ pub(crate) unsafe fn free_box(p: *mut PyObject) {
         }
     }
     // An extension's own object goes to its type's `tp_dealloc`.
-    if !is_weavepy_owned(p)
-        && !crate::mirror::watch_enabled()
+    if !owned
+        && !watching
         && !freebox_trace_enabled()
         && !track_souls_enabled()
         && unsafe { is_plain_instance((*p).ob_type) }

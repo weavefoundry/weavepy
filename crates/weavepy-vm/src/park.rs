@@ -13,6 +13,10 @@
 //! A parked instance holds no counted reference to its class (the class
 //! would never die), and is freed with it.
 //!
+//! The instances of an extension's type have a C struct each, whose making
+//! costs more than the instance's. A class keeps some of its dead ones too,
+//! each with its struct ([`park_pair`]), for the C-API layer to renew.
+//!
 //! Everything here runs under the GIL with the reference-count bias held
 //! (see [`crate::rc`]): when it isn't, nothing parks and nothing is taken.
 
@@ -92,6 +96,8 @@ pub(crate) struct ClassPark {
     /// The class version and number of arguments a call was last found to
     /// have no [`QuickInit`] for.
     refused: std::cell::Cell<(u64, usize)>,
+    /// An extension type's dead instances, each with its struct.
+    pairs: UnsafeCell<Vec<*const PyInstance>>,
 }
 
 // SAFETY: touched only with the GIL held (see the module docs); a class
@@ -109,6 +115,22 @@ impl std::fmt::Debug for ClassPark {
 impl Drop for ClassPark {
     fn drop(&mut self) {
         self.rack.get_mut().empty();
+        for inst in std::mem::take(self.pairs.get_mut()) {
+            // SAFETY: as in `Rack::empty`; the struct's own deallocation
+            // has run.
+            unsafe {
+                (*inst)
+                    .class
+                    .as_ptr()
+                    .write(crate::builtin_types::builtin_types().object_.clone());
+                let body = (*inst).c_body.get();
+                (*inst).c_body.set(0);
+                if let Some(free) = PAIR_FREE.get() {
+                    free(body);
+                }
+                crate::rc::drop_arc(std::sync::Arc::from_raw(inst));
+            }
+        }
     }
 }
 
@@ -166,6 +188,9 @@ fn open() -> bool {
 /// reference and, on `true`, never uses it again.
 #[inline]
 pub(crate) unsafe fn park(inst: *const PyInstance) -> bool {
+    if cfg!(weavepy_memcheck) {
+        return false;
+    }
     if !open() {
         return false;
     }
@@ -255,6 +280,108 @@ pub(crate) unsafe fn park(inst: *const PyInstance) -> bool {
             return false;
         }
         true
+    }
+}
+
+/// How many dead instances an extension's type keeps.
+const PAIRS: usize = 32;
+
+/// What frees the struct of a kept instance whose class is going.
+static PAIR_FREE: std::sync::OnceLock<fn(usize)> = std::sync::OnceLock::new();
+
+/// Register the C-API layer's [`PAIR_FREE`]. Idempotent.
+pub fn register_pair_free(f: fn(usize)) {
+    let _ = PAIR_FREE.set(f);
+}
+
+/// Whether `i`, an instance with a C struct which only the caller's
+/// reference and the struct's weak one name, is as its class makes them but
+/// for what the struct holds.
+///
+/// # Safety
+///
+/// The GIL is held.
+#[inline]
+unsafe fn bare_pair(i: &PyInstance) -> bool {
+    // SAFETY: the caller's contract; the reads run no code.
+    unsafe {
+        let ty = Rc::as_ptr(&*i.class.as_ptr());
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        let owners = crate::rc::strong_word(std::ptr::from_ref(i));
+        (*(*ty).park.pairs.get()).len() < PAIRS
+            && (*crate::rc::strong_word(ty)).load(relaxed) >= 2
+            && (*owners).load(relaxed) == 1
+            // (The struct's weak reference, and `Arc`'s own implicit one.)
+            && (*owners.add(1)).load(relaxed) == 2
+            && i.c_body.is_struct()
+            && i.inline_values.get()
+            && !i.finalize_ran.get()
+            && i.native.get().is_none()
+            && i.dict.published().is_none()
+            && !(*i.dict.split_cell().as_ptr()).has_block()
+            && (*i.slots.as_ptr()).is_empty_default()
+            && !(*ty).instances_need_finalize()
+            && !crate::weakref_registry::may_have_weakrefs(
+                std::ptr::from_ref(i) as usize as u64,
+            )
+            && !crate::stdlib::handle_table::may_own(ty as usize)
+    }
+}
+
+/// Whether `inst`, whose last reference is going and which has a C struct,
+/// can be kept with it ([`park_pair`]) once the struct's own deallocation
+/// has run. An instance that may leaves the collector's young set.
+#[must_use]
+pub fn pair_may_park(inst: &Rc<PyInstance>) -> bool {
+    // SAFETY: the bias `open` asks for is only ever held with the GIL.
+    if !open() || !unsafe { bare_pair(inst) } {
+        return false;
+    }
+    let slot = inst.gc_slot.get();
+    if slot != crate::gc_trace::NO_SLOT {
+        if !inst.gc_slot.is_young() {
+            return false;
+        }
+        crate::gc_trace::forget_instance(inst, slot);
+    }
+    true
+}
+
+/// Keep `inst`, which [`pair_may_park`] accepted and whose struct is spent,
+/// for its class's next instance. `Err` gives back one that something has
+/// come to refer to, or for which there's no room.
+#[allow(clippy::missing_errors_doc)]
+pub fn park_pair(inst: Rc<PyInstance>) -> Result<(), Rc<PyInstance>> {
+    // SAFETY: as in `pair_may_park`.
+    unsafe {
+        if !open() || !bare_pair(&inst) || inst.gc_slot.get() != crate::gc_trace::NO_SLOT {
+            return Err(inst);
+        }
+        inst.hash_cache.clear();
+        inst.deferred.set(false);
+        let ty = Rc::as_ptr(&*inst.class.as_ptr());
+        // (Not the last: `bare_pair` counted another.)
+        if !crate::rc::plain_release(crate::rc::strong_word(ty)) {
+            return Err(inst);
+        }
+        (*(*ty).park.pairs.get()).push(Rc::into_raw(inst));
+        Ok(())
+    }
+}
+
+/// A dead instance of `cls` with its struct ([`park_pair`]).
+#[inline]
+#[must_use]
+pub fn take_pair(cls: &Rc<TypeObject>) -> Option<Rc<PyInstance>> {
+    if !open() {
+        return None;
+    }
+    // SAFETY: as in `pair_may_park`; a kept instance is whole but for its
+    // class's count, which this restores.
+    unsafe {
+        let inst = (*cls.park.pairs.get()).pop()?;
+        crate::rc::plain_increment(crate::rc::strong_word(Rc::as_ptr(cls)));
+        Some(Rc::from_raw(inst))
     }
 }
 

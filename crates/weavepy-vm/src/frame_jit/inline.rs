@@ -4469,6 +4469,7 @@ impl<'a> Lower<'a> {
         self.flush();
         let site = Box::new(BuiltinSite {
             f: Rc::as_ptr(&f),
+            ext: None,
             argc,
             kind: Some(kind),
             kernel,

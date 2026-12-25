@@ -287,6 +287,26 @@ pub struct MirrorPrefix {
     pub obj: Object,
 }
 
+impl MirrorPrefix {
+    /// The prefix of an instance body made anew, over that of a dead one
+    /// with nothing of its own left (no buffer and no destructor): `obj` is
+    /// the instance, which the `Weak` still names.
+    #[inline]
+    pub(crate) fn renew(&mut self, obj: Object) {
+        let dead = std::mem::replace(&mut self.obj, obj);
+        debug_assert!(matches!(dead, Object::None));
+        self.list_mint = None;
+        self.plain = None;
+        self.user_data = ptr::null_mut();
+        self.str_buffer = false;
+        self.bytes_buffer = false;
+        self.list_synced = false;
+        self.scalar_pinned = false;
+        self.shared = false;
+        self.plain_pinned = false;
+    }
+}
+
 /// Sentinel stamped into every [`MirrorPrefix::magic`].
 pub const MIRROR_MAGIC: u64 = 0x5742_504d_5252_5230; // "WBPMRR0"
 
@@ -338,7 +358,7 @@ pub unsafe fn is_mirror(p: *mut PyObject) -> bool {
     }
     let ty = unsafe { (*p).ob_type };
     use types::tyflag;
-    types::type_flags(ty).0 & (tyflag::FAITHFUL | tyflag::INLINE | tyflag::CONTAINER) != 0
+    types::known_flags(ty) & (tyflag::FAITHFUL | tyflag::INLINE | tyflag::CONTAINER) != 0
 }
 
 /// The set of built-in types whose instances are minted as faithful
@@ -1504,10 +1524,26 @@ pub unsafe fn sync_set_used(p: *mut PyObject) {
 ///
 /// # Safety
 /// `p` may be null; if non-null it must have a readable `ob_type`.
+#[inline]
 pub unsafe fn sync_container_size(p: *mut PyObject) {
-    if p.is_null() || !unsafe { is_mirror(p) } {
+    // (An extension type's instance, by far the most common argument, is
+    // none of the containers unless its type is a list's subclass.)
+    use types::tyflag;
+    if p.is_null() {
         return;
     }
+    let ty = unsafe { (*p).ob_type };
+    let kind = types::known_flags(ty) & (tyflag::FAITHFUL | tyflag::INLINE | tyflag::CONTAINER);
+    if kind == 0
+        || kind == tyflag::INLINE && unsafe { (*ty).tp_flags } & layout::tpflags::LIST_SUBCLASS == 0
+    {
+        return;
+    }
+    unsafe { sync_container(p) };
+}
+
+#[inline(never)]
+unsafe fn sync_container(p: *mut PyObject) {
     if unsafe { is_faithful_dict(p) } {
         unsafe { sync_dict_ma_used(p) };
     } else if unsafe { is_faithful_set(p) } {
@@ -3238,6 +3274,23 @@ pub fn unregister_seeded_list(p: *mut PyObject) {
 /// # Safety
 /// `p` must be a live pointer.
 pub unsafe fn sync_list_ob_item(p: *mut PyObject) {
+    // (Held meanwhile: a slot's old item may have the list's last
+    // reference, a list that held itself has.)
+    let held = !p.is_null() && unsafe { (*p).ob_refcnt } > 0;
+    if held {
+        unsafe { crate::object::Py_IncRef(p) };
+    }
+    unsafe { sync_held_list(p) };
+    if held {
+        unsafe { crate::object::Py_DecRef(p) };
+    }
+}
+
+/// [`sync_list_ob_item`] of a list that outlives the call.
+///
+/// # Safety
+/// As [`sync_list_ob_item`]'s.
+unsafe fn sync_held_list(p: *mut PyObject) {
     if !unsafe { is_faithful_list(p) } {
         return;
     }
@@ -3453,6 +3506,15 @@ pub(crate) unsafe fn republish_list(p: *mut PyObject) {
 /// May only be called when no C code is mid-read of a seeded list's
 /// `ob_item` (i.e. at a VM→C transition).
 #[inline]
+pub(crate) fn any_seeded_lists() -> bool {
+    SEEDED_LIST_COUNT.load(Ordering::Relaxed) != 0
+}
+
+/// Bring every seeded list's buffer up to date with its list.
+///
+/// # Safety
+/// No C code is in the middle of reading one.
+#[inline]
 pub unsafe fn flush_seeded_lists() {
     let c = SEEDED_LIST_COUNT.load(Ordering::Relaxed);
     if c != 0 {
@@ -3517,8 +3579,17 @@ unsafe fn flush_lists(c: usize) {
         },
         Err(_) => return,
     };
+    // (All held first: the sync of one may release the last reference to
+    // another.)
+    for &pu in &dirty {
+        unsafe { crate::object::Py_IncRef(pu as *mut PyObject) };
+    }
     for pu in dirty {
-        unsafe { sync_list_ob_item(pu as *mut PyObject) };
+        let p = pu as *mut PyObject;
+        unsafe {
+            sync_list_ob_item(p);
+            crate::object::Py_DecRef(p);
+        }
     }
 }
 

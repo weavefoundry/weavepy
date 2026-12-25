@@ -190,6 +190,26 @@ unsafe fn show_blocks(slf: *mut PyObject, raw: *mut PyObject, out: &Object) {
     }
 }
 
+/// A getter of C's, and the closure it's called with.
+type Getter = (
+    unsafe extern "C" fn(*mut PyObject, *mut std::ffi::c_void) -> *mut PyObject,
+    usize,
+);
+
+/// The [`Getter`] at `slot` of `args[0]`, for the VM to call in place of
+/// [`make_getter`]'s function.
+fn run_getter(slot: usize, args: &[Object]) -> Result<Object, RuntimeError> {
+    // SAFETY: leaked by `make_getter`.
+    let (get, closure) = unsafe { *(slot as *const Getter) };
+    let [slf] = args else {
+        return Err(type_error("getter expects 1 argument".to_owned()));
+    };
+    let slf = crate::instance::Lent::of(slf);
+    crate::dunder_shim::made(crate::interp::call_released(|| unsafe {
+        get(slf.ptr(), closure as *mut std::ffi::c_void)
+    }))
+}
+
 fn make_getter(
     name: &'static str,
     g: unsafe extern "C" fn(*mut PyObject, *mut std::ffi::c_void) -> *mut PyObject,
@@ -222,12 +242,17 @@ fn make_getter(
         crate::interp::release_drops();
         Ok(out)
     };
-    let getter = Object::Builtin(Rc::new(BuiltinFn {
+    let getter = Rc::new(BuiltinFn {
         name,
         binds_instance: false,
         call: Box::new(body),
         call_kw: None,
-    }));
+    });
+    if !(name == "blocks" && (blocks_diag_enabled() || crate::mirror::watch_enabled())) {
+        let known: &'static Getter = Box::leak(Box::new((g, closure)));
+        crate::dunder_shim::note_getter(&getter, run_getter, std::ptr::from_ref(known) as usize);
+    }
+    let getter = Object::Builtin(getter);
     // A getset getter is named after the C attribute (`numpy.dtype.str`);
     // tag it so the VM invokes this closure directly rather than routing a
     // `BuiltinFn { name: "str" }` through the `str(obj)` builtin fast-path.

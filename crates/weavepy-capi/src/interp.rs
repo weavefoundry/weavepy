@@ -188,6 +188,29 @@ pub(crate) fn ensure_active_released<R>(body: impl FnOnce() -> R) -> R {
     run_active(weavepy_vm::vm_singletons::enter_released_cext_call(), body)
 }
 
+/// [`ensure_active_released`] in line, for the calls made most: the slots of
+/// an extension's type. The common case, a call that no other call into C
+/// is under way around, sets up only what the C code can ask for.
+#[inline(always)]
+pub(crate) fn call_released<R>(body: impl Fn() -> R) -> R {
+    let top = weavepy_vm::vm_singletons::current_interpreter_ptr().unwrap_or(std::ptr::null_mut());
+    let outermost = ACTIVE_INTERP.try_with(Cell::get).is_ok_and(|p| p.is_null());
+    if !outermost
+        || top.is_null()
+        || top != LAST_INTERPRETER.load(Ordering::Relaxed)
+        || crate::mirror::any_seeded_lists()
+        || !crate::types::static_hierarchy_published()
+    {
+        return ensure_active_released(body);
+    }
+    let _guard = weavepy_vm::vm_singletons::enter_released_cext_call();
+    let _scope = InterpScope(ACTIVE_INTERP.with(|c| c.replace(top)));
+    let r = body();
+    unsafe { crate::mirror::reconcile_seeded_lists() };
+    crate::mirror::clear_watched_lists();
+    r
+}
+
 fn run_active<R>(
     _cext_guard: weavepy_vm::vm_singletons::CextCallGuard,
     body: impl FnOnce() -> R,
@@ -259,13 +282,18 @@ fn run_active<R>(
 /// What the C code that just returned dropped, it can't be borrowing from
 /// any more: let it go, unless another call into C is under way. (See
 /// `Interpreter::release_cext_drops`.)
-#[inline]
+#[inline(always)]
 pub(crate) fn release_drops() {
     if weavepy_vm::vm_singletons::has_pending_cext_drops() {
-        if let Some(p) = weavepy_vm::vm_singletons::current_interpreter_ptr() {
-            if !p.is_null() {
-                unsafe { &*p }.release_cext_drops();
-            }
+        release_parked_drops();
+    }
+}
+
+#[inline(never)]
+fn release_parked_drops() {
+    if let Some(p) = weavepy_vm::vm_singletons::current_interpreter_ptr() {
+        if !p.is_null() {
+            unsafe { &*p }.release_cext_drops();
         }
     }
 }
