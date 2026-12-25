@@ -177,15 +177,65 @@ pub(crate) struct CtorSite {
     /// How its instances are laid out (see `park::ClassPark::blank`).
     shape: Cell<usize>,
     argc: usize,
-    /// Whether the call leaves parameters to the function's defaults.
-    defaults: bool,
+    /// The defaults the call leaves parameters to, burned into the body.
+    defaults: Option<BurnedDefaults>,
+}
+
+/// The defaults a body inlined for one function has burned in: where they
+/// lie, and the values of those that are numbers. The code holds no count of
+/// the function (its class does, while the guards hold), so a guard that
+/// takes a new class for the function's address asks these too: once the
+/// function is gone, another of the same code may live at its address, with
+/// other defaults (`lambda self, i=i: i` of a class made in a loop).
+pub(crate) struct BurnedDefaults {
+    at: *const Object,
+    scalars: Box<[Option<(u8, u64)>]>,
+}
+
+impl BurnedDefaults {
+    /// Of the call's `missing` trailing parameters, all of which `f` has
+    /// defaults for.
+    fn of(f: &crate::object::PyFunction, missing: usize) -> Self {
+        let taken = &f.defaults[f.defaults.len() - missing..];
+        BurnedDefaults {
+            at: taken.as_ptr(),
+            scalars: taken.iter().map(Self::scalar).collect(),
+        }
+    }
+
+    /// What the body compiled `v` as, where that is its value.
+    fn scalar(v: &Object) -> Option<(u8, u64)> {
+        match *v {
+            Object::Int(x) => Some((0, x as u64)),
+            Object::Float(x) => Some((1, x.to_bits())),
+            Object::Bool(x) => Some((2, u64::from(x))),
+            _ => None,
+        }
+    }
+
+    /// Whether `f`'s defaults are the ones burned in.
+    fn stand(&self, f: &crate::object::PyFunction) -> bool {
+        let n = self.scalars.len();
+        f.defaults.len() >= n && {
+            let taken = &f.defaults[f.defaults.len() - n..];
+            std::ptr::eq(taken.as_ptr(), self.at)
+                && taken
+                    .iter()
+                    .zip(&self.scalars)
+                    .all(|(v, s)| Self::scalar(v) == *s)
+        }
+    }
 }
 
 /// What a fused method call's slow path remembers for its guards: for each
-/// callee, its function and the caches its guards read (see
-/// [`h_inline_method_note`]).
+/// callee, its function, the defaults its body has burned in, and the caches
+/// its guards read (see [`h_inline_method_note`]).
 pub(crate) struct MethodNotes {
-    entries: Vec<(*const crate::object::PyFunction, Vec<*mut MethodCache>)>,
+    entries: Vec<(
+        *const crate::object::PyFunction,
+        Option<BurnedDefaults>,
+        Vec<*mut MethodCache>,
+    )>,
     ext: *const CodeConstObjects,
     name: u32,
 }
@@ -494,6 +544,15 @@ impl Plan {
     /// The callee's function (a generator expression's body has none).
     fn func(&self) -> &Rc<crate::object::PyFunction> {
         self.func.as_ref().expect("a callee's function")
+    }
+
+    /// Whether a body that is one function's (not every function's of its
+    /// code) takes its defaults as constants (see [`BurnedDefaults`]).
+    fn burns_defaults(&self) -> bool {
+        self.kw_map.is_none()
+            && self.kwonly == 0
+            && self.missing > 0
+            && self.func().defaults.len() >= self.missing
     }
 
     fn inner_at(&self, pc: usize) -> Option<&[Plan]> {
@@ -2558,7 +2617,12 @@ impl<'a> Lower<'a> {
                 self.method_caches.push(cache);
             }
             let addrs: Vec<i64> = caches.iter().map(|&c| c as i64).collect();
-            notes.entries.push((Rc::as_ptr(plan.func()), caches));
+            let burned = plan
+                .burns_defaults()
+                .then(|| BurnedDefaults::of(plan.func(), plan.missing));
+            notes
+                .entries
+                .push((Rc::as_ptr(plan.func()), burned, caches));
             self.vs.clear();
             self.depth = start;
             self.last_pc = call_last;
@@ -2863,7 +2927,9 @@ impl<'a> Lower<'a> {
                 gen: Cell::new(0),
                 shape: Cell::new(0),
                 argc,
-                defaults: plan.missing > 0,
+                defaults: plan
+                    .burns_defaults()
+                    .then(|| BurnedDefaults::of(plan.func(), plan.missing)),
             }),
         });
         let site_at = std::ptr::from_ref::<InlineSite>(&site) as i64;
@@ -2978,11 +3044,7 @@ impl<'a> Lower<'a> {
             self.branch_out(r, slow);
         }
         // The defaults (`__defaults__` may have been rebound).
-        let fixed_defaults = method_at.is_some()
-            && plan.kw_map.is_none()
-            && plan.kwonly == 0
-            && plan.missing > 0
-            && plan.func().defaults.len() >= plan.missing;
+        let fixed_defaults = method_at.is_some() && plan.burns_defaults();
         if let Some(map) = &plan.kw_map {
             // (Before any argument is written: they bind to other slots.)
             if map.defaults != 0 {
@@ -5109,7 +5171,7 @@ unsafe extern "C" fn h_inline_new(st: *mut State, at: *mut Object, site: *const 
             return 1;
         };
         if init.code.as_ptr().cast::<u64>().read() != s.key.get()
-            || (c.defaults && init.defaults_maybe_overridden())
+            || (c.defaults.is_some() && init.defaults_maybe_overridden())
             // (The class leaves its slot below, never its last reference.)
             || Rc::strong_count(ty) < 2
         {
@@ -5149,10 +5211,10 @@ unsafe fn ctor_known(
             return false;
         };
         if !crate::ctor_runs_in_line(ty, plan)
-            || !plan
-                .lean_init
-                .as_ref()
-                .is_some_and(|(init, _)| std::ptr::eq(Rc::as_ptr(init), Rc::as_ptr(f)))
+            || !plan.lean_init.as_ref().is_some_and(|(init, _)| {
+                std::ptr::eq(Rc::as_ptr(init), Rc::as_ptr(f))
+                    && c.defaults.as_ref().is_none_or(|d| d.stand(init))
+            })
         {
             return false;
         }
@@ -5201,7 +5263,12 @@ unsafe extern "C" fn h_inline_method_note(callee: *const Object, notes: *const M
         };
         let notes = &*notes;
         let at = Rc::as_ptr(f);
-        let Some((_, caches)) = notes.entries.iter().find(|(p, _)| std::ptr::eq(*p, at)) else {
+        // (The function noted may be gone, and `f` another at its address:
+        // the body is `f`'s too when its code is, which the guards ask, and
+        // the defaults it has burned in are.)
+        let Some((_, _, caches)) = notes.entries.iter().find(|(p, burned, _)| {
+            std::ptr::eq(*p, at) && burned.as_ref().is_none_or(|d| d.stand(f))
+        }) else {
             return;
         };
         let cls = inst.cls_raw();

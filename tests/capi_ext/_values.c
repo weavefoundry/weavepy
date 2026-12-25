@@ -12,6 +12,7 @@
  */
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -26,6 +27,7 @@ typedef struct {
 
 static PyTypeObject Num_Type;
 static PyTypeObject Row_Type;
+static PyObject *num_kind_object = NULL;
 static long compared = 0;
 
 static PyObject *
@@ -173,6 +175,16 @@ num_half(PyObject *a, void *closure)
 }
 
 static PyObject *
+num_kind(PyObject *a, void *closure)
+{
+    if (((Num *)a)->v == 13.0) {
+        PyErr_SetString(PyExc_ValueError, "unlucky");
+        return NULL;
+    }
+    return Py_NewRef(num_kind_object);
+}
+
+static PyObject *
 num_item(PyObject *a, PyObject *unused)
 {
     return PyFloat_FromDouble(((Num *)a)->v);
@@ -192,6 +204,19 @@ num_plus(PyObject *a, PyObject *const *args, Py_ssize_t n)
     return num_make(total);
 }
 
+static PyObject *
+num_negative(PyObject *o)
+{
+    return num_make(-((Num *)o)->v);
+}
+
+static PyObject *
+num_absolute(PyObject *o)
+{
+    double v = ((Num *)o)->v;
+    return num_make(v < 0 ? -v : v);
+}
+
 static PyNumberMethods num_number = {
     .nb_add = num_add,
     .nb_subtract = num_sub,
@@ -200,6 +225,8 @@ static PyNumberMethods num_number = {
     .nb_float = num_float,
     .nb_int = num_int,
     .nb_bool = num_bool,
+    .nb_negative = num_negative,
+    .nb_absolute = num_absolute,
 };
 
 static PyMethodDef num_methods[] = {
@@ -210,6 +237,7 @@ static PyMethodDef num_methods[] = {
 
 static PyGetSetDef num_getset[] = {
     {"half", num_half, NULL, NULL, NULL},
+    {"kind", num_kind, NULL, NULL, NULL},
     {NULL},
 };
 
@@ -321,8 +349,27 @@ static PySequenceMethods row_sequence = {
     .sq_item = (ssizeargfunc)row_item,
 };
 
+static PyObject *
+row_kind(PyObject *r, void *closure)
+{
+    return Py_NewRef(num_kind_object);
+}
+
+/* The first item, which an empty row doesn't have. */
+static PyObject *
+row_first(PyObject *r, void *closure)
+{
+    if (((Row *)r)->n == 0) {
+        PyErr_SetString(PyExc_AttributeError, "empty");
+        return NULL;
+    }
+    return row_item((Row *)r, 0);
+}
+
 static PyGetSetDef row_getset[] = {
     {"shape", row_shape, NULL, NULL, NULL},
+    {"kind", row_kind, NULL, NULL, NULL},
+    {"first", row_first, NULL, NULL, NULL},
     {NULL},
 };
 
@@ -337,6 +384,78 @@ static PyTypeObject Row_Type = {
     .tp_richcompare = row_compare,
     .tp_iter = row_iter,
     .tp_getset = row_getset,
+};
+
+/* ---- Kind and Hook ---- */
+
+/* What a number is made by: `type` is its type, or missing. */
+typedef struct {
+    PyObject_HEAD
+    PyObject *type;
+    int size;
+} Kind;
+
+static PyMemberDef kind_members[] = {
+    {"type", Py_T_OBJECT_EX, offsetof(Kind, type), Py_READONLY, NULL},
+    {"size", Py_T_INT, offsetof(Kind, size), Py_READONLY, NULL},
+    {NULL},
+};
+
+static PyObject *
+kind_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
+{
+    PyObject *of = NULL;
+    if (!PyArg_ParseTuple(args, "|O", &of)) {
+        return NULL;
+    }
+    Kind *k = (Kind *)type->tp_alloc(type, 0);
+    if (k != NULL) {
+        k->type = Py_XNewRef(of);
+        k->size = 8;
+    }
+    return (PyObject *)k;
+}
+
+static void
+kind_dealloc(PyObject *k)
+{
+    Py_XDECREF(((Kind *)k)->type);
+    Py_TYPE(k)->tp_free(k);
+}
+
+static PyTypeObject Kind_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "_values.Kind",
+    .tp_basicsize = sizeof(Kind),
+    .tp_flags = Py_TPFLAGS_DEFAULT,
+    .tp_new = kind_new,
+    .tp_dealloc = kind_dealloc,
+    .tp_members = kind_members,
+};
+
+/* An object whose type looks its attributes up itself. */
+static long hook_reads = 0;
+
+static PyObject *
+hook_getattro(PyObject *o, PyObject *name)
+{
+    const char *s = PyUnicode_AsUTF8(name);
+    if (s == NULL) {
+        return NULL;
+    }
+    if (strcmp(s, "sometimes") == 0 && ++hook_reads % 2) {
+        return PyLong_FromLong(hook_reads);
+    }
+    return PyObject_GenericGetAttr(o, name);
+}
+
+static PyTypeObject Hook_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "_values.Hook",
+    .tp_basicsize = sizeof(PyObject),
+    .tp_flags = Py_TPFLAGS_DEFAULT,
+    .tp_new = PyType_GenericNew,
+    .tp_getattro = hook_getattro,
 };
 
 /* ---- Link ---- */
@@ -672,7 +791,203 @@ values_message(PyObject *m, PyObject *args)
                         (unsigned long)size, (long long)size, n, text, 255, 'z');
 }
 
+/* named(*args, **kwargs) and quick(*args, **kwargs): what each convention
+ * for keywords hands the function. */
+static PyObject *
+values_named(PyObject *m, PyObject *args, PyObject *kwargs)
+{
+    return PyTuple_Pack(2, args, kwargs == NULL ? Py_None : kwargs);
+}
+
+static PyObject *
+values_quick(PyObject *m, PyObject *const *a, Py_ssize_t n, PyObject *names)
+{
+    Py_ssize_t count = names == NULL ? 0 : PyTuple_GET_SIZE(names);
+    PyObject *args = PyTuple_New(n), *kwargs = PyDict_New();
+    if (args == NULL || kwargs == NULL) {
+        goto fail;
+    }
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyTuple_SET_ITEM(args, i, Py_NewRef(a[i]));
+    }
+    for (Py_ssize_t i = 0; i < count; i++) {
+        if (PyDict_SetItem(kwargs, PyTuple_GET_ITEM(names, i), a[n + i]) < 0) {
+            goto fail;
+        }
+    }
+    return Py_BuildValue("(NN)", args, kwargs);
+fail:
+    Py_XDECREF(args);
+    Py_XDECREF(kwargs);
+    return NULL;
+}
+
+/* A callable with a vectorcall of its own, reached through `tp_call` as
+ * `PyVectorcall_Call`: calls `first` with the arguments where it has one and
+ * looks for the attribute `hook` on each item of its answer, then answers
+ * `then`'s call with the same arguments. */
+typedef struct {
+    PyObject_HEAD
+    vectorcallfunc vectorcall;
+    PyObject *first, *then;
+} Caller;
+
+static PyObject *
+caller_vectorcall(PyObject *self, PyObject *const *args, size_t nargsf, PyObject *names)
+{
+    Caller *c = (Caller *)self;
+    if (c->first != Py_None) {
+        PyObject *answer = PyObject_Vectorcall(c->first, args, nargsf, names);
+        if (answer == NULL) {
+            return NULL;
+        }
+        PyObject *items = PySequence_Fast(answer, "no sequence");
+        Py_DECREF(answer);
+        if (items == NULL) {
+            return NULL;
+        }
+        PyObject *hook = PyUnicode_InternFromString("hook");
+        for (Py_ssize_t i = 0; i < PySequence_Fast_GET_SIZE(items); i++) {
+            PyObject *found;
+            int r = PyObject_GetOptionalAttr(PySequence_Fast_GET_ITEM(items, i), hook, &found);
+            if (r != 0) {
+                Py_DECREF(hook);
+                Py_DECREF(items);
+                return r < 0 ? NULL : found;
+            }
+        }
+        Py_DECREF(hook);
+        Py_DECREF(items);
+    }
+    return PyObject_Vectorcall(c->then, args, nargsf, names);
+}
+
+static PyObject *
+caller_make(PyTypeObject *type, PyObject *args, PyObject *kwargs)
+{
+    PyObject *first, *then;
+    if (!PyArg_ParseTuple(args, "OO", &first, &then)) {
+        return NULL;
+    }
+    Caller *c = (Caller *)type->tp_alloc(type, 0);
+    if (c != NULL) {
+        c->vectorcall = caller_vectorcall;
+        c->first = Py_NewRef(first);
+        c->then = Py_NewRef(then);
+    }
+    return (PyObject *)c;
+}
+
+static void
+caller_dealloc(PyObject *o)
+{
+    Py_XDECREF(((Caller *)o)->first);
+    Py_XDECREF(((Caller *)o)->then);
+    Py_TYPE(o)->tp_free(o);
+}
+
+static PyTypeObject Caller_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "_values.Caller",
+    .tp_basicsize = sizeof(Caller),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_VECTORCALL,
+    .tp_new = caller_make,
+    .tp_dealloc = caller_dealloc,
+    .tp_call = PyVectorcall_Call,
+    .tp_vectorcall_offset = offsetof(Caller, vectorcall),
+};
+
+/* `f(*args, **kwargs)`, by a vectorcall. */
+static PyObject *
+values_call(PyObject *m, PyObject *const *a, Py_ssize_t n, PyObject *names)
+{
+    if (n < 1) {
+        PyErr_SetString(PyExc_TypeError, "a callable");
+        return NULL;
+    }
+    return PyObject_Vectorcall(a[0], a + 1, n - 1, names);
+}
+
+/* `f(*args)`, `args` dropped by C right after the call, and `f(*args)`
+ * again with the first answer: `(first, second)`. */
+static PyObject *
+values_twice(PyObject *m, PyObject *const *a, Py_ssize_t n)
+{
+    PyObject *one = PyObject_Vectorcall(a[0], a + 1, n - 1, NULL);
+    if (one == NULL) {
+        return NULL;
+    }
+    PyObject *two = PyObject_CallOneArg(a[0], one);
+    if (two == NULL) {
+        Py_DECREF(one);
+        return NULL;
+    }
+    return Py_BuildValue("(NN)", one, two);
+}
+
+/* Whether the object has the attribute, by each function that says so. One
+ * that raises answers the exception's type, which it leaves unset. */
+static PyObject *
+probe_answer(int r, PyObject *found)
+{
+    if (r < 0) {
+        PyObject *e = PyErr_GetRaisedException();
+        PyObject *t = Py_NewRef((PyObject *)Py_TYPE(e));
+        Py_DECREF(e);
+        return t;
+    }
+    if (found != NULL) {
+        return Py_BuildValue("(iN)", r, found);
+    }
+    return PyLong_FromLong(r);
+}
+
+static PyObject *
+values_probe(PyObject *m, PyObject *const *a, Py_ssize_t n)
+{
+    const char *name = PyUnicode_AsUTF8(a[1]);
+    if (name == NULL) {
+        return NULL;
+    }
+    PyObject *out = PyList_New(4);
+    PyObject *found = NULL;
+    int r = PyObject_HasAttrWithError(a[0], a[1]);
+    PyList_SET_ITEM(out, 0, probe_answer(r, NULL));
+    r = PyObject_HasAttrStringWithError(a[0], name);
+    PyList_SET_ITEM(out, 1, probe_answer(r, NULL));
+    r = PyObject_GetOptionalAttr(a[0], a[1], &found);
+    PyList_SET_ITEM(out, 2, probe_answer(r, found));
+    found = NULL;
+    r = PyObject_GetOptionalAttrString(a[0], name, &found);
+    PyList_SET_ITEM(out, 3, probe_answer(r, found));
+    return out;
+}
+
+/* Whether the mapping has the key, likewise. */
+static PyObject *
+values_haskey(PyObject *m, PyObject *const *a, Py_ssize_t n)
+{
+    const char *name = PyUnicode_AsUTF8(a[1]);
+    if (name == NULL) {
+        return NULL;
+    }
+    PyObject *out = PyList_New(2);
+    PyList_SET_ITEM(out, 0, probe_answer(PyMapping_HasKeyWithError(a[0], a[1]), NULL));
+    PyList_SET_ITEM(out, 1, probe_answer(PyMapping_HasKeyStringWithError(a[0], name), NULL));
+    return out;
+}
+
+/* The object's truth as C asks for it. */
+static PyObject *
+values_truth(PyObject *m, PyObject *o)
+{
+    int r = PyObject_IsTrue(o);
+    return r < 0 ? NULL : PyLong_FromLong(r);
+}
+
 static PyMethodDef values_methods[] = {
+    {"named", FAST(values_named), METH_VARARGS | METH_KEYWORDS, NULL},
+    {"quick", FAST(values_quick), METH_FASTCALL | METH_KEYWORDS, NULL},
     {"message", values_message, METH_VARARGS, NULL},
     {"compared", values_compared, METH_NOARGS, NULL},
     {"keep", values_keep, METH_VARARGS, NULL},
@@ -692,6 +1007,11 @@ static PyMethodDef values_methods[] = {
     {"many", FAST(values_many), METH_FASTCALL, NULL},
     {"method", FAST(values_method), METH_FASTCALL, NULL},
     {"context", FAST(values_context), METH_FASTCALL, NULL},
+    {"call", FAST(values_call), METH_FASTCALL | METH_KEYWORDS, NULL},
+    {"twice", FAST(values_twice), METH_FASTCALL, NULL},
+    {"probe", FAST(values_probe), METH_FASTCALL, NULL},
+    {"haskey", FAST(values_haskey), METH_FASTCALL, NULL},
+    {"truth", values_truth, METH_O, NULL},
     {NULL},
 };
 
@@ -706,13 +1026,21 @@ PyMODINIT_FUNC
 PyInit__values(void)
 {
     if (PyType_Ready(&Num_Type) < 0 || PyType_Ready(&Row_Type) < 0 ||
-        PyType_Ready(&Link_Type) < 0) {
+        PyType_Ready(&Link_Type) < 0 || PyType_Ready(&Kind_Type) < 0 ||
+        PyType_Ready(&Hook_Type) < 0 || PyType_Ready(&Caller_Type) < 0) {
+        return NULL;
+    }
+    num_kind_object = PyObject_CallOneArg((PyObject *)&Kind_Type, (PyObject *)&Num_Type);
+    if (num_kind_object == NULL) {
         return NULL;
     }
     PyObject *m = PyModule_Create(&values_module);
     if (m != NULL && (PyModule_AddObjectRef(m, "Num", (PyObject *)&Num_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Row", (PyObject *)&Row_Type) < 0 ||
-                      PyModule_AddObjectRef(m, "Link", (PyObject *)&Link_Type) < 0)) {
+                      PyModule_AddObjectRef(m, "Link", (PyObject *)&Link_Type) < 0 ||
+                      PyModule_AddObjectRef(m, "Kind", (PyObject *)&Kind_Type) < 0 ||
+                      PyModule_AddObjectRef(m, "Hook", (PyObject *)&Hook_Type) < 0 ||
+                      PyModule_AddObjectRef(m, "Caller", (PyObject *)&Caller_Type) < 0)) {
         Py_CLEAR(m);
     }
     return m;

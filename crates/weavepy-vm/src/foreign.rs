@@ -165,6 +165,9 @@ pub struct ForeignHooks {
     pub call: fn(usize, &[Object], &[(String, Object)]) -> Result<Object, RuntimeError>,
     /// `PyObject_GetAttrString(ptr, name)`.
     pub getattr: fn(usize, &str) -> Result<Object, RuntimeError>,
+    /// Whether an attribute read of an instance of the type at this address
+    /// is the generic one, on a type whose instances have no dictionary.
+    pub plain_getattr: fn(usize) -> bool,
     /// `PyObject_SetAttrString(ptr, name, value)` (value `None` ⇒ delete).
     pub setattr: fn(usize, &str, Option<&Object>) -> Result<(), RuntimeError>,
     /// `PyObject_GetItem(ptr, key)`.
@@ -419,6 +422,32 @@ pub fn call(
 
 pub fn getattr(s: &PyForeignSoul, name: &str) -> Result<Object, RuntimeError> {
     (hooks()?.getattr)(s.ptr, name)
+}
+
+/// The class of `obj`, an object of an extension's own or an instance of an
+/// extension's own type (not of a Python class that derives from one) that
+/// is read by the generic lookup.
+#[inline]
+pub(crate) fn ext_class(obj: &Object) -> Option<&TypeObject> {
+    match obj {
+        Object::Foreign(s) => class(s).map(|c| &**c),
+        Object::Instance(inst) if inst.c_body.is_set() && inst.native.get().is_none() => {
+            Some(inst.cls_raw())
+                .filter(|c| c.c_ext_ptr.get() != 0 && crate::Interpreter::default_getattribute(c))
+        }
+        _ => None,
+    }
+}
+
+/// The class of `obj`, [`ext_class`]'s, when it alone decides what an
+/// attribute read of `obj` finds: the read is the generic one, no
+/// `__getattr__` waits behind it, and `obj` has no dictionary.
+pub(crate) fn plain_class(obj: &Object) -> Option<&TypeObject> {
+    let cls = ext_class(obj)?;
+    (hooks().is_ok_and(|h| (h.plain_getattr)(cls.c_ext_ptr.get()))
+        && crate::Interpreter::default_getattribute(cls)
+        && !cls.dunder(crate::types::Dunder::GetAttr).present())
+    .then_some(cls)
 }
 
 pub fn setattr(s: &PyForeignSoul, name: &str, value: Option<&Object>) -> Result<(), RuntimeError> {

@@ -93,6 +93,26 @@ unsafe fn instance_vectorcall_func(callable: *mut PyObject) -> *mut std::ffi::c_
     unsafe { *slot }
 }
 
+/// The function behind `callable`'s `tp_call` when that is
+/// `PyVectorcall_Call`, which would only unpack the arguments for it.
+pub(crate) fn behind_tp_call(
+    tp_call: *mut std::ffi::c_void,
+    callable: *mut PyObject,
+) -> Option<VectorcallFunc> {
+    let unpacks: unsafe extern "C" fn(
+        *mut PyObject,
+        *mut PyObject,
+        *mut PyObject,
+    ) -> *mut PyObject = PyVectorcall_Call;
+    if tp_call as usize != unpacks as usize {
+        return None;
+    }
+    // SAFETY: the caller's `callable` is live, of the type `tp_call` is of.
+    let f = unsafe { instance_vectorcall_func(callable) };
+    (!f.is_null())
+        .then(|| unsafe { std::mem::transmute::<*mut std::ffi::c_void, VectorcallFunc>(f) })
+}
+
 /// `PyVectorcall_Function(callable)` — return the vectorcall entry point
 /// for `callable`, or null if it doesn't support vectorcall. Prefers the
 /// per-instance `vectorcallfunc` (the `tp_vectorcall_offset` projection),
@@ -217,12 +237,7 @@ pub unsafe extern "C" fn PyObject_Vectorcall(
     {
         let nargs = nargsf & !PY_VECTORCALL_ARGUMENTS_OFFSET;
         let target = unsafe { crate::object::clone_object(callable) };
-        let (positional, kwargs) = unsafe { decode_vectorcall(args, nargsf, kwnames) };
-        let kwargs = kwargs
-            .iter()
-            .map(|(k, v)| (k.0.to_str(), v.clone()))
-            .collect();
-        let result = crate::abstract_::invoke_callable(target, positional, kwargs);
+        let result = unsafe { call_own(target, args, nargs, kwnames) };
         for i in 0..nargs {
             let arg = unsafe { *args.add(i) };
             if !arg.is_null() && !crate::mirror::is_leaf_type(unsafe { (*arg).ob_type }) {
@@ -426,6 +441,44 @@ fn obj_kind(o: &Object) -> &'static str {
         Object::BoundMethod(_) => "BoundMethod",
         _ => "other",
     }
+}
+
+/// Call the VM's own callable `target` with a vectorcall's arguments.
+///
+/// # Safety
+/// `args` must hold `nargs` pointers and then one for each of `kwnames`.
+unsafe fn call_own(
+    target: Object,
+    args: *const *mut PyObject,
+    nargs: usize,
+    kwnames: *mut PyObject,
+) -> *mut PyObject {
+    let positional = unsafe { collect_positional(args, nargs) };
+    if kwnames.is_null() {
+        return crate::abstract_::invoke_callable(target, positional, Vec::new());
+    }
+    let names = unsafe { crate::object::clone_object(kwnames) };
+    let names: &[Object] = match &names {
+        Object::Tuple(items) => items,
+        _ => &[],
+    };
+    if names.is_empty() {
+        return crate::abstract_::invoke_callable(target, positional, Vec::new());
+    }
+    let values = unsafe { collect_positional(args.add(nargs), names.len()) };
+    let ran = crate::interp::with_interp_mut(|interp| {
+        interp.call_function_vector(&target, positional, names, values)
+    });
+    let (positional, values) = match ran {
+        Some(Ok(result)) => return crate::abstract_::hand_result(result),
+        Some(Err(given)) => given,
+        None => {
+            crate::errors::set_type_error("PyObject_Vectorcall: no active interpreter");
+            return ptr::null_mut();
+        }
+    };
+    let kwargs = names.iter().map(Object::to_str).zip(values).collect();
+    crate::abstract_::invoke_callable(target, positional, kwargs)
 }
 
 unsafe fn decode_vectorcall(

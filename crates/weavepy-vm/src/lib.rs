@@ -17668,6 +17668,8 @@ impl Interpreter {
                         len -= 1;
                         last = pc;
                         pc += 1;
+                        // (The old value may have a finalizer to run.)
+                        after_release!();
                     }
                     // The same two in front of a plain namespace (a class
                     // body's, or `exec`'s locals): the namespace, then the
@@ -17740,6 +17742,8 @@ impl Interpreter {
                         len -= 1;
                         last = pc;
                         pc += 1;
+                        // (The old value may have a finalizer to run.)
+                        after_release!();
                     }
                     // A keyword call of a pure leaf through the site's cached
                     // keyword permutation (the full handler's `CallPyKwNames`
@@ -22795,7 +22799,7 @@ impl Interpreter {
     /// the running activation's stack, whose end takes the loop's exhaustion
     /// jump, `arg` on, and whose error leaves the core loop.
     #[inline]
-    fn for_iter_landed(
+    pub(crate) fn for_iter_landed(
         &mut self,
         sw: &mut CoreSwitch,
         pc: usize,
@@ -22822,6 +22826,52 @@ impl Interpreter {
         // SAFETY: the running thread's own flag (see `quiet_run`).
         if sw.pending.is_none() && unsafe { (*sw.maybe_dead).get() } {
             sw.pending = Some(CoreExit::Stop(LeafStop::Marked));
+        }
+    }
+
+    /// [`Self::ext_seqiter_next`] for the `FOR_ITER` at `pc` of `frame`, the
+    /// activation waiting meanwhile as [`Self::core_native_operator`] has it
+    /// wait.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::core_native_operator`]'s, but for the operands.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn core_ext_iter_step(
+        &mut self,
+        sw: &mut CoreSwitch,
+        frame: &mut Frame,
+        pc: usize,
+        lazy: *mut frame_jit::State,
+        it: &Object,
+        seq: Object,
+        index: i64,
+    ) -> Result<Option<Object>, RuntimeError> {
+        // SAFETY: the caller's contract.
+        unsafe {
+            let pending = if lazy.is_null() {
+                self.core_pending_enter_fast(sw, frame, pc)
+            } else {
+                (*lazy).wait_pc = pc;
+                None
+            };
+            let mut next = self.ext_seqiter_next(it, &seq, index);
+            if crate::stdlib::signal_mod::signals_pending() {
+                if let Ok(Some(v)) = next {
+                    next = self.signals_after_native(v, !lazy.is_null()).map(Some);
+                }
+            }
+            let pending = if lazy.is_null() {
+                pending
+            } else {
+                (*lazy).wait_pc = usize::MAX;
+                (*lazy).wait_pending.take()
+            };
+            self.core_pending_exit(sw, pending);
+            self.release(seq);
+            next
         }
     }
 
@@ -39630,11 +39680,11 @@ impl Interpreter {
             || (matches!(b, Object::Foreign(_)) && plain(a))
     }
 
-    /// The built-in function of the property `co_names[name]` of `s`'s class, or a
-    /// method there (`true`) that binds `s` as any instance: what a read of
-    /// the name calls, or loads for a call.
+    /// The built-in function of the property `co_names[name]` of the extension's
+    /// class `cls`, or a method there (`true`) that binds its instance: what a
+    /// read of the name on one calls, or loads for a call.
     pub(crate) fn foreign_member(
-        s: &crate::foreign::PyForeignSoul,
+        cls: &TypeObject,
         code: &CodeObject,
         name_idx: u32,
     ) -> Option<(Rc<crate::object::BuiltinFn>, bool)> {
@@ -39642,7 +39692,6 @@ impl Interpreter {
         let Some(Object::Str(name)) = code_vm_ext(code)?.name_objs.get(name_idx as usize) else {
             return None;
         };
-        let cls = crate::foreign::class(s)?;
         let key = crate::types::AttrKey::name(name);
         let ver = cls.attr_version.get();
         match cls.leaf_attrs.get(key, ver) {
@@ -39668,28 +39717,135 @@ impl Interpreter {
             _ => return None,
         };
         cls.leaf_attrs.set(key, ver, kind);
-        Self::foreign_member(s, code, name_idx)
+        Self::foreign_member(cls, code, name_idx)
+    }
+
+    /// The C getter that a read of `name` on the extension's object `obj`
+    /// calls, when its class has one, and nothing observes calls.
+    #[cfg(feature = "jit")]
+    pub(crate) fn foreign_getter_named(
+        obj: &Object,
+        name: &str,
+    ) -> Option<Rc<crate::object::BuiltinFn>> {
+        if crate::object::exotic_str_keys_possible() || crate::trace::any_observers_active() {
+            return None;
+        }
+        let Some(Object::Property(p)) = crate::foreign::ext_class(obj)?.lookup(name) else {
+            return None;
+        };
+        let getter = match &*p.fget.try_borrow().ok()? {
+            Object::Builtin(b) if crate::descr_registry::is_native_descr_accessor(b) => {
+                Some(b.clone())
+            }
+            _ => None,
+        };
+        getter
+    }
+
+    /// `getter`, a C getter, called on `args[0]`: with `probe`, the answer
+    /// of `hasattr(args[0], ...)`, or with a `default` that of
+    /// `getattr(args[0], ..., default)`.
+    #[cfg(feature = "jit")]
+    pub(crate) fn foreign_get(
+        &mut self,
+        getter: &crate::object::BuiltinFn,
+        args: &[Object],
+        probe: bool,
+        default: Option<&Object>,
+    ) -> Result<Object, RuntimeError> {
+        match Self::ext_call(getter, args) {
+            Ok(v) if probe => {
+                self.release(v);
+                Ok(Object::Bool(true))
+            }
+            Err(e) if (probe || default.is_some()) && self.is_attribute_error(&e) => {
+                Ok(default.cloned().unwrap_or(Object::Bool(false)))
+            }
+            r => r,
+        }
+    }
+
+    /// The memoized plan of `cls` when it is an extension's type that a call
+    /// constructs through the C slot behind its own `__new__`, with nothing
+    /// for `instantiate` to look at first and nothing observing calls.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn ext_ctor_plan(cls: &TypeObject) -> Option<Rc<crate::types::InstancePlan>> {
+        if cls.c_ext_ptr.get() == 0 || cls.flags.is_builtin {
+            return None;
+        }
+        // SAFETY: a guard-free read of the memoized plan, taken before
+        // anything runs.
+        let (ver, plan) = unsafe { cls.instance_plan.peek() }?.as_ref()?;
+        (*ver == cls.attr_version.peek()
+            && matches!(plan.user_new, Some(Object::Builtin(_)))
+            && plan.abstract_error.is_none()
+            && plan.tuple_new.is_none()
+            && cls.native_kind.get() == 0
+            && cls.lazy_ctor.get() == 0
+            && cls.native_ext.get().is_none()
+            && !cls.is_type_subclass()
+            && !crate::trace::any_observers_active()
+            && !crate::stdlib::tracemalloc_real::is_tracking())
+        .then(|| plan.clone())
+    }
+
+    /// `cls(*args)` by `plan`, [`Self::ext_ctor_plan`]'s: its C slots called
+    /// at once, or the general call where the C-API layer declines (a class
+    /// with a metaclass of its own, a slot written in Python).
+    #[cfg(feature = "jit")]
+    pub(crate) fn ext_construct_here(
+        &mut self,
+        cls: &Rc<TypeObject>,
+        plan: &Rc<crate::types::InstancePlan>,
+        args: &[Object],
+    ) -> Result<Object, RuntimeError> {
+        if let (Some(Object::Builtin(new)), Some(construct), true) = (
+            &plan.user_new,
+            crate::types::ext_construct(),
+            crate::types::ext_plain_call(cls),
+        ) {
+            let init = match &plan.init_fn {
+                Some(_) if plan.init_from_object => Some(None),
+                Some(Object::Builtin(b)) => Some(Some(b)),
+                Some(_) => None,
+                None => Some(None),
+            };
+            if let Some(init) = init {
+                match construct(cls, new, init, args, &[]) {
+                    Some(Ok(crate::types::ExtBuilt::Done(obj))) => return Ok(obj),
+                    Some(Ok(crate::types::ExtBuilt::Made(obj))) => {
+                        return self.init_constructed(cls, plan, obj, args, &[]);
+                    }
+                    Some(Err(e)) => return Err(e),
+                    None => {}
+                }
+            }
+        }
+        let globals = self.builtins.clone();
+        self.call(&Object::Type(cls.clone()), args, &[], &globals)
     }
 
     /// The native `name` special method of `o`'s class when `o` is an
-    /// extension type's instance ([`Self::is_ext`]) with no native payload
-    /// and the class takes the method from a C slot or method, rather than
-    /// from Python code or from a built-in base; remembered per class
-    /// version at `key` (one of `types::vm_key`'s `EXT_` block). `None`
-    /// while something observes calls.
+    /// extension type's instance ([`Self::is_ext`]) with no native payload,
+    /// or an object of an extension's own, and the class takes the method
+    /// from a C slot or method, rather than from Python code or from a
+    /// built-in base; remembered per class version at `key` (one of
+    /// `types::vm_key`'s `EXT_` block). `None` while something observes
+    /// calls.
     fn ext_slot(o: &Object, key: u32, name: &str) -> Option<Rc<crate::object::BuiltinFn>> {
         use crate::types::LeafAttrKind as K;
-        let Object::Instance(inst) = o else {
-            return None;
+        let cls: &TypeObject = match o {
+            Object::Instance(inst) if inst.c_body.is_set() && inst.native.get().is_none() => {
+                inst.cls_raw()
+            }
+            Object::Foreign(soul) => crate::foreign::class(soul)?,
+            _ => return None,
         };
-        if !inst.c_body.is_set()
-            || inst.native.get().is_some()
-            || crate::trace::any_observers_active()
-        {
+        if crate::trace::any_observers_active() {
             return None;
         }
         let key = crate::types::AttrKey::vm(key);
-        let cls = inst.cls_raw();
         let ver = cls.attr_version.get();
         match cls.leaf_attrs.get(key, ver) {
             Some(K::BuiltinMethod(b)) => return Some(b.clone()),
@@ -39909,7 +40065,7 @@ impl Interpreter {
         which: ExtOne,
     ) -> Option<(Rc<crate::object::BuiltinFn>, bool)> {
         use crate::types::vm_key;
-        if !Self::is_ext(v) {
+        if !Self::is_ext(v) && !matches!(v, Object::Foreign(_)) {
             return None;
         }
         let name = match which {
@@ -39934,6 +40090,34 @@ impl Interpreter {
         };
         let f = Self::ext_slot(v, vm_key::EXT_ONE + which as u32, name)?;
         Some((f, false))
+    }
+
+    /// The conversion `cls(v)` runs for an extension's value: `bool`,
+    /// `float`, `int` or `str` of one whose C slot answers it (as the
+    /// constructor's own call converts it). `None` for anything else.
+    pub(crate) fn ext_conversion(cls: &Rc<TypeObject>, v: &Object) -> Option<ExtConversion> {
+        use crate::types::vm_key;
+        if !matches!(v, Object::Foreign(_)) && !Self::is_ext(v) {
+            return None;
+        }
+        let bt = builtin_types();
+        if Rc::ptr_eq(cls, &bt.bool_) {
+            return Self::ext_one_slot(v, ExtOne::Truth).map(|_| Self::do_bool_call as _);
+        }
+        let (run, key, name): (ExtConversion, _, _) = if Rc::ptr_eq(cls, &bt.float_) {
+            (Self::do_float_call, vm_key::EXT_FLOAT, "__float__")
+        } else if Rc::ptr_eq(cls, &bt.int_) {
+            (Self::do_int_call, vm_key::EXT_INT, "__int__")
+        } else if Rc::ptr_eq(cls, &bt.str_) {
+            (
+                |interp, args, globals| interp.do_str_call(&args[0], globals),
+                vm_key::EXT_STR,
+                "__str__",
+            )
+        } else {
+            return None;
+        };
+        Self::ext_slot(v, key, name).map(|_| run)
     }
 
     /// `len(v)` (a truth test, `abs(v)`, `iter(v)`, `hash(v)` or `repr(v)`,
@@ -43569,6 +43753,17 @@ impl Interpreter {
                 return Some(if probe { Object::Bool(true) } else { v });
             }
         }
+        // (An extension's own type may answer for all its instances, as for
+        // the values of the last arm below.)
+        if matches!(recv, Object::Instance(inst) if inst.c_body.is_set()) {
+            if let Some(c) = crate::foreign::plain_class(recv) {
+                match c.verdict_cached(crate::types::Verdict::ValueAttrMissing, name) {
+                    Some(true) if default.is_some() => return default.cloned(),
+                    Some(false) if probe => return Some(Object::Bool(true)),
+                    _ => {}
+                }
+            }
+        }
         let inst = match recv {
             Object::Instance(inst) => inst,
             // A Python function's bound method, the function storing
@@ -43726,8 +43921,9 @@ impl Interpreter {
             // A built-in value's class the full path found has no such
             // attribute (`enum`'s `hasattr(1, "__get__")`), or, for
             // `hasattr`, found to have it (`hasattr(xs, "__iter__")`).
+            // (So of an extension's own object whose class alone answers.)
             _ => {
-                let c = builtin_value_class(recv)?;
+                let c = builtin_value_class(recv).or_else(|| foreign_attr_class(recv))?;
                 return match c.verdict_cached(crate::types::Verdict::ValueAttrMissing, name) {
                     Some(true) => default.cloned(),
                     Some(false) if probe => Some(Object::Bool(true)),
@@ -48371,6 +48567,14 @@ impl Interpreter {
                 } else if matches!(v, Object::Foreign(_))
                     && matches!(kind, UnaryKind::Neg | UnaryKind::Pos | UnaryKind::Invert)
                 {
+                    // (Compiled code calls the C slot itself at a site known
+                    // to see an extension's value.)
+                    if let Some(ext) = code_vm_ext_existing(&frame.code) {
+                        let pc = cache_pc as usize;
+                        if !instance_site(ext, pc) {
+                            instance_site_note(ext, frame.code.instructions.len(), pc);
+                        }
+                    }
                     // A faithful foreign numeric scalar (numpy `int64`/`float64`)
                     // reaches its unary op only through the bridged C-slot dunder
                     // (`nb_negative`/`nb_positive`/`nb_invert`); `unary_op` knows
@@ -62603,41 +62807,74 @@ impl Interpreter {
         if args.len() < 3 {
             return self.load_attr(&args[0], &name);
         }
-        if attr_certainly_missing(&args[0], &name)
-            || matches!(&args[0], Object::Type(t) if type_attr_certainly_missing(t, &name))
+        Ok(self
+            .load_attr_if_any(&args[0], &name)?
+            .unwrap_or_else(|| args[2].clone()))
+    }
+
+    /// `obj.name` for C's `PyObject_GetOptionalAttr` and its like: `None`
+    /// where the read would raise an `AttributeError`, which is built only
+    /// the first time a class of values is found to lack the name.
+    pub fn optional_attr(
+        &mut self,
+        obj: &Object,
+        name: &str,
+    ) -> Result<Option<Object>, RuntimeError> {
+        self.load_attr_if_any(obj, name)
+    }
+
+    /// The part of [`Self::optional_attr`] that runs no code and asks no
+    /// interpreter: `None` leaves the answer to it.
+    pub fn optional_attr_quick(obj: &Object, name: &Object) -> Option<Option<Object>> {
+        // (No attribute's value is ever `Unbound`.)
+        match Self::leaf_getattr_parts(obj, name, Some(&Object::Unbound), false)? {
+            Object::Unbound => Some(None),
+            v => Some(Some(v)),
+        }
+    }
+
+    /// `obj.name`, or `None` where that raises an `AttributeError`.
+    fn load_attr_if_any(
+        &mut self,
+        obj: &Object,
+        name: &str,
+    ) -> Result<Option<Object>, RuntimeError> {
+        if attr_certainly_missing(obj, name)
+            || matches!(obj, Object::Type(t) if type_attr_certainly_missing(t, name))
         {
-            return Ok(args[2].clone());
+            return Ok(None);
         }
         // A class's miss, remembered per class version, as `hasattr`
         // remembers it.
-        let builtin_type = match &args[0] {
-            Object::Type(t) if type_miss_memo_ok(t, &name) => Some(t),
+        let builtin_type = match obj {
+            Object::Type(t) if type_miss_memo_ok(t, name) => Some(t),
             _ => None,
         };
         if let Some(t) = builtin_type {
-            if t.verdict_cached(crate::types::Verdict::TypeAttrMissing, &name) == Some(true) {
-                return Ok(args[2].clone());
+            if t.verdict_cached(crate::types::Verdict::TypeAttrMissing, name) == Some(true) {
+                return Ok(None);
             }
         }
-        let value_class = builtin_value_class(&args[0])
-            .or_else(|| function_miss_class(&args[0], &name, None))
-            .or_else(|| method_miss_class(&args[0], &name, None));
+        let value_class = builtin_value_class(obj)
+            .or_else(|| foreign_attr_class(obj))
+            .or_else(|| function_miss_class(obj, name, None))
+            .or_else(|| method_miss_class(obj, name, None));
         if let Some(c) = &value_class {
-            if c.verdict_cached(crate::types::Verdict::ValueAttrMissing, &name) == Some(true) {
-                return Ok(args[2].clone());
+            if c.verdict_cached(crate::types::Verdict::ValueAttrMissing, name) == Some(true) {
+                return Ok(None);
             }
         }
-        match self.load_attr(&args[0], &name) {
-            Ok(v) => Ok(v),
+        match self.load_attr(obj, name) {
+            Ok(v) => Ok(Some(v)),
             Err(e) if self.is_attribute_error(&e) => {
                 if let Some(t) = builtin_type {
-                    t.verdict_record(crate::types::Verdict::TypeAttrMissing, &name, true);
+                    t.verdict_record(crate::types::Verdict::TypeAttrMissing, name, true);
                 }
-                if let Some(c) = value_class {
-                    c.verdict_record(crate::types::Verdict::ValueAttrMissing, &name, true);
+                if let Some(c) = value_class.filter(|c| misses_for_all(obj, c, name)) {
+                    c.verdict_record(crate::types::Verdict::ValueAttrMissing, name, true);
                 }
-                record_probed_miss(&args[0], &name);
-                Ok(args[2].clone())
+                record_probed_miss(obj, name);
+                Ok(None)
             }
             Err(e) => Err(e),
         }
@@ -62693,14 +62930,18 @@ impl Interpreter {
         // (A builtin value's attributes are its class's: one found there
         // is remembered too, as present, for `hasattr` alone.)
         let present_class = builtin_value_class(&args[0]);
+        let foreign = foreign_attr_class(&args[0]);
         let value_class = present_class
             .clone()
+            .or_else(|| foreign.clone())
             .or_else(|| function_miss_class(&args[0], &name, None))
             .or_else(|| method_miss_class(&args[0], &name, None));
         if let Some(c) = &value_class {
             match c.verdict_cached(crate::types::Verdict::ValueAttrMissing, &name) {
                 Some(true) => return Ok(Object::Bool(false)),
-                Some(false) if present_class.is_some() => return Ok(Object::Bool(true)),
+                Some(false) if present_class.is_some() || foreign.is_some() => {
+                    return Ok(Object::Bool(true));
+                }
                 _ => {}
             }
         }
@@ -62708,6 +62949,13 @@ impl Interpreter {
             Ok(_) => {
                 if let Some(c) = present_class {
                     c.verdict_record(crate::types::Verdict::ValueAttrMissing, &name, false);
+                }
+                // (An extension's method is there whatever the object; a
+                // getter may answer differently each time.)
+                if let Some(c) = foreign {
+                    if matches!(c.lookup(&name), Some(Object::Builtin(b)) if b.binds_instance) {
+                        c.verdict_record(crate::types::Verdict::ValueAttrMissing, &name, false);
+                    }
                 }
                 if let Object::Instance(inst) = &args[0] {
                     note_method_present(inst, &name);
@@ -62718,7 +62966,7 @@ impl Interpreter {
                 if let Some(t) = builtin_type {
                     t.verdict_record(crate::types::Verdict::TypeAttrMissing, &name, true);
                 }
-                if let Some(c) = value_class {
+                if let Some(c) = value_class.filter(|c| misses_for_all(&args[0], c, &name)) {
                     c.verdict_record(crate::types::Verdict::ValueAttrMissing, &name, true);
                 }
                 record_probed_miss(&args[0], &name);
@@ -85775,6 +86023,49 @@ impl Interpreter {
         self.call_python_owned(f, args, kwargs)
     }
 
+    /// A call from C of the Python function or bound method `callable`: the
+    /// positionals, then the values that `names` (the `str` objects of a
+    /// vectorcall's tuple) name. `Err` gives the arguments back, nothing
+    /// having run, for any other callable.
+    pub fn call_function_vector(
+        &mut self,
+        callable: &Object,
+        args: Vec<Object>,
+        names: &[Object],
+        vals: Vec<Object>,
+    ) -> Result<Result<Object, RuntimeError>, (Vec<Object>, Vec<Object>)> {
+        let (f, recv) = match callable {
+            Object::Function(f) => (f, None),
+            Object::BoundMethod(bm) if !bm.redispatch_descriptor => match &bm.function {
+                Object::Function(f) => (f, Some(&bm.receiver)),
+                _ => return Err((args, vals)),
+            },
+            _ => return Err((args, vals)),
+        };
+        if names.len() != vals.len() || !names.iter().all(|n| matches!(n, Object::Str(_))) {
+            return Err((args, vals));
+        }
+        let args = match recv {
+            None => args,
+            Some(recv) => {
+                let mut all = Vec::with_capacity(args.len() + 1);
+                all.push(recv.clone());
+                all.extend(args);
+                all
+            }
+        };
+        // (See `call_object`.)
+        if crate::vm_singletons::current_interpreter_ptr() == Some(std::ptr::from_mut::<Self>(self))
+            && crate::vm_singletons::thread_handles_are(&self.frame_stack)
+        {
+            return Ok(self.call_python_kw_names(f, args, names, vals));
+        }
+        let _interp_guard =
+            crate::vm_singletons::publish_interpreter_ptr(std::ptr::from_mut::<Self>(self));
+        let _handles = self.activate_thread_handles();
+        Ok(self.call_python_kw_names(f, args, names, vals))
+    }
+
     /// Run `f` (whose code is `code`) on its bound fast locals
     /// `positional` (see [`Self::call_python_owned`]).
     fn call_python_bound(
@@ -96841,6 +97132,10 @@ pub(crate) fn truth_result(r: Object, from_len: bool) -> Result<bool, RuntimeErr
     }
 }
 
+/// How [`Interpreter::ext_conversion`] converts its argument.
+pub(crate) type ExtConversion =
+    fn(&mut Interpreter, &[Object], &Rc<RefCell<DictData>>) -> Result<Object, RuntimeError>;
+
 /// What [`Interpreter::ext_one`] asks of an extension type's instance.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ExtOne {
@@ -100049,6 +100344,25 @@ fn builtin_value_class(obj: &Object) -> Option<Rc<TypeObject>> {
     .then(|| crate::builtins::class_of(obj))
 }
 
+/// The class of an extension's object `obj` when it alone decides what
+/// an attribute read of `obj` finds (see [`crate::foreign::plain_class`]): a
+/// name the full read found missing is missing for all its objects.
+fn foreign_attr_class(obj: &Object) -> Option<Rc<TypeObject>> {
+    crate::foreign::plain_class(obj)?;
+    match obj {
+        Object::Foreign(s) => crate::foreign::class(s).cloned(),
+        Object::Instance(inst) => Some(inst.cls()),
+        _ => None,
+    }
+}
+
+/// Whether the full read's miss of `name` on `obj`, of the class `cls`, stands
+/// for every object of the class: not an extension's that has a getter of the
+/// name, which raised for this one.
+fn misses_for_all(obj: &Object, cls: &TypeObject, name: &str) -> bool {
+    foreign_attr_class(obj).is_none() || cls.lookup(name).is_none()
+}
+
 /// The class a full read's miss of the dunder `name` on `obj` may be
 /// remembered on (see `Verdict::ProbedMissing`): a Python class's
 /// instance, with no C body and no payload but a builtin value (whose
@@ -101010,7 +101324,7 @@ unsafe fn seqiter_fields(inst: &PyInstance, rev: bool) -> Option<[&mut Object; 2
 
 /// The extension type's instance that `inst` iterates over by index, and the
 /// next index: `None` for any other iterator, and one that has ended.
-fn ext_seqiter_at(inst: &PyInstance) -> Option<(Object, i64)> {
+pub(crate) fn ext_seqiter_at(inst: &PyInstance) -> Option<(Object, i64)> {
     if seqiter_kind(inst)? {
         return None;
     }

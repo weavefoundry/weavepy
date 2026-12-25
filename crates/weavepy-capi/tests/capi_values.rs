@@ -145,6 +145,112 @@ for i in range(300):
         'TypeError', \"cannot set 'item' attribute of immutable type '_values.Num'\")
 ";
 
+const ATTRIBUTES_AND_CLASSES: &str = "
+Kind, Hook = m.Kind, m.Hook
+def has(o): return hasattr(o, 'nope'), hasattr(o, 'half'), hasattr(o, 'kind'), hasattr(o, 'first')
+def get(o): return getattr(o, 'nope', None), getattr(o, 'item', None) is None, getattr(o, 'half', 5)
+def of(o, v): return o.kind.type(v)
+def size(o): return o.kind.size
+def kind(o): return o.kind
+def made(k, v): return k.type(v)
+def new(T, *a): return T(*a)
+def one(v): return Num(v)
+def sometimes(o): return hasattr(o, 'sometimes'), getattr(o, 'sometimes', None)
+row, none, num, low, bad = Row(3), Row(0), Num(4.0), Num(-4.0), Num(13.0)
+class Mine:
+    nope, half = 1, 2
+mine = Mine()
+hook, empty = Hook(), Kind()
+for i in range(400):
+    assert has(row) == (False, False, True, True) and has(none) == (False, False, True, False)
+    assert has(num) == (False, True, True, False) and has(low) == (False, False, True, False)
+    assert has(mine) == (True, True, False, False)
+    assert raised(has, bad) == raised(kind, bad) == ('ValueError', 'unlucky')
+    a, b, half = get(num)
+    assert (a, b, half.item()) == (None, False, 2.0) and get(low) == (None, False, 5)
+    assert get(row) == (None, True, 5) and get(mine) == (1, True, 2)
+    x = of(row, i)
+    assert type(x) is Num and x.item() == i and of(num, 2.5).item() == 2.5
+    assert raised(of, num, 'x')[0] == 'TypeError' and raised(of, bad, 1) == ('ValueError', 'unlucky')
+    assert size(row) == size(num) == 8 and kind(row) is kind(num) and kind(row).type is Num
+    assert raised(made, empty, 1)[0] == 'AttributeError' and hasattr(empty, 'type') is False
+    assert made(Kind(Row), 3).shape == (3, None) and made(Kind(str), 3) == '3'
+    assert one(i).item() == i and raised(one, 'x')[0] == 'TypeError'
+    assert new(Num).item() == 0.0 and raised(new, Num, 1, 2)[0] == 'TypeError'
+    assert raised(new, Row)[0] == raised(new, Row, 1.5)[0] == 'TypeError' and len(new(Row, 4)) == 4
+    x, y = sometimes(hook)
+    assert x is True and y is None
+    assert raised(lambda: hook.nope)[0] == raised(lambda: num.nope)[0] == 'AttributeError'
+";
+
+const KEYWORDS: &str = "
+def named(a, b, c): return m.named(a, b, None, key=c, where=True, out=None)
+def quick(a, b, c): return m.quick(a, b, None, key=c, where=True, out=None)
+def only(c): return m.named(key=c), m.quick(key=c)
+def none(a): return m.named(a), m.quick(a)
+def spread(a, k): return m.named(*a, **k), m.quick(*a, **k)
+def wrong(): return m.same(1, key=2)
+row, num = Row(2), Num(1.0)
+for i in range(400):
+    for v in (i, i * 0.5, 'k%d' % i, None, False, row, num, Num, [i], (i, None), {i: i}, Noted):
+        want = ((row, v, None), {'key': num, 'where': True, 'out': None})
+        a, b = named(row, v, num), quick(row, v, num)
+        assert a == b == want and list(a[1]) == list(b[1]) == ['key', 'where', 'out']
+        assert all(p is q for p, q in zip(a[0], want[0])) and a[1]['key'] is num
+        assert only(v) == (((), {'key': v}), ((), {'key': v}))
+        assert none(v) == (((v,), None), ((v,), {}))
+        assert spread([v, 1], {'a': v, 'b': True}) == (((v, 1), {'a': v, 'b': True}),) * 2
+    was, o = Noted.dead, Noted()
+    a = quick(o, o, o), named(o, o, o)
+    del o
+    assert Noted.dead == was
+    del a
+    assert Noted.dead == was + 1
+    many = {'k%d' % j: j for j in range(12)}
+    assert spread(range(9), many) == ((tuple(range(9)), many),) * 2
+    assert raised(wrong) is not None and raised(wrong)[0] == 'TypeError'
+";
+
+const LOOPS_OVER_AN_ARRAY: &str = "
+def total(r):
+    t = 0.0
+    for x in r: t += x.item()
+    return t
+def pairs(r, s):
+    out = []
+    for x in r:
+        for y in s:
+            if y.item() > 1.0: break
+            out.append((x.item(), y.item()))
+    return out
+def caught(r):
+    n = 0
+    try:
+        for x in r: n += 1
+    except ValueError as e: return n, str(e), e.__context__
+    else: return n, None, None
+def yielded(r):
+    for x in r: yield x.half
+def inside(r):
+    try: raise KeyError('k')
+    except KeyError as e:
+        for x in r: pass
+        return e.args, e.__context__
+def last(r):
+    for x in r: pass
+    return x
+rows = [Row(n) for n in range(6)]
+for i in range(300):
+    n = i % 6
+    assert total(rows[n]) == sum(range(n)) and total([num for num in rows[n]]) == total(rows[n])
+    assert pairs(rows[2], rows[4]) == [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)]
+    assert caught(rows[n]) == (n, None, None) and caught(Row(15)) == (13, 'unlucky', None)
+    assert [x.item() for x in yielded(rows[n])] == [k / 2 for k in range(n)]
+    assert inside(rows[n]) == (('k',), None) and last(rows[5]).item() == 4.0
+    assert raised(last, rows[0])[0] == 'UnboundLocalError'
+    assert raised(total, Num(1.0)) == ('TypeError', \"'_values.Num' object is not iterable\")
+";
+
 const CALLS_THROUGH_A_NAME: &str = "
 plus, same, message = Num(2.0).plus, m.same, m.message
 def saved(x): return plus(x)
@@ -350,6 +456,258 @@ for i in range(200):
     assert m.context(contextvars.ContextVar('new')) == 'nothing'
 ";
 
+const CALLABLES_OF_THE_EXTENSIONS_OWN: &str = "
+import gc, sys, weakref
+Caller = m.Caller
+def rel(a, b=None): return (a, b)
+def same(a, b=None): return a, b
+def loop(a, b=0):
+    t = 0
+    for i in range(30): t += i * a + b
+    return t
+def make(a, b=None):
+    if b is None: b = [a]
+    c = {'a': a, 'b': b}
+    return len(c) + len(b)
+def deep(a, b=None): return make(a, b)
+def boom(a, b=None): raise ValueError(a)
+def names(*args, **kwargs): return args, sorted(kwargs.items())
+def only(a, *, k, j=2): return a, k, j
+def gen(a, b=1):
+    yield a
+    yield b
+class Hooked:
+    hook = 'here'
+class Raises:
+    @property
+    def hook(self): raise KeyError('hook')
+class Quiet:
+    @property
+    def hook(self): raise AttributeError('hook')
+class Asked:
+    def __getattr__(self, name): return 'asked ' + name
+class K:
+    def m(self, a, b=3): return a, b
+    @classmethod
+    def c(cls, a, b=4): return cls, a, b
+    @staticmethod
+    def s(a, b=5): return a, b
+    def __call__(self, a, b=6): return a, b
+plain, disp = Caller(None, same), Caller(rel, same)
+fast, body, down = Caller(rel, loop), Caller(rel, make), Caller(rel, deep)
+def calls(n):
+    for i in range(n):
+        assert plain(i) == (i, None) and plain(i, 2) == (i, 2) and plain(i, b=2) == (i, 2)
+        assert plain(b=i, a=1) == (1, i) and plain(*(1, 2)) == (1, 2) and plain(**{'a': i}) == (i, None)
+        assert disp(i) == (i, None) and disp(1, b=i) == (1, i)
+        assert fast(2, 1) == 900 and body(i) == 3 and body([1], [2]) == 3 and down(i, 'ab') == 4
+        assert disp(Hooked()) == 'here' and disp(1, Hooked()) == 'here' and disp(Asked()) == 'asked hook'
+        q = Quiet()
+        assert disp(q) == (q, None)
+calls(400)
+for i in range(100):
+    assert raised(disp, Raises()) == ('KeyError', repr('hook'))
+    assert raised(Caller(None, boom), i) == ('ValueError', str(i))
+    assert raised(Caller(boom, same), i) == ('ValueError', str(i))
+    assert raised(Caller(len, same), 5)[0] == 'TypeError'
+    assert raised(plain)[0] == 'TypeError' and raised(plain, 1, 2, 3)[0] == 'TypeError'
+def keywords(n):
+    k = K()
+    for i in range(n):
+        assert m.call(names, 1, z=i, a=2) == ((1,), [('a', 2), ('z', i)])
+        assert m.call(only, i, k=1) == (i, 1, 2) and m.call(only, i, j=3, k=1) == (i, 1, 3)
+        assert m.call(k.m, i) == (i, 3) and m.call(k.m, i, b=1) == (i, 1) and m.call(k.m, b=i, a=2) == (2, i)
+        assert m.call(K.c, i, b=1) == (K, i, 1) and m.call(K.s, i, b=1) == (i, 1)
+        assert m.call(k, i, b=1) == (i, 1) and m.call(K.m, k, i, b=1) == (i, 1)
+        assert list(m.call(gen, i, b=2)) == [i, 2] and m.call(dict, a=i) == {'a': i}
+        assert m.call(lambda x, y=1: x + y, i, y=2) == i + 2
+        assert m.call(sorted, [2, 1, i + 3], reverse=True) == [i + 3, 2, 1]
+        assert m.call(plain, i, b=2) == (i, 2) and m.call(m.call, same, i, b=2) == (i, 2)
+keywords(300)
+for i in range(60):
+    assert 'k' in raised(lambda: m.call(only, 1))[1]
+    assert raised(lambda: m.call(only, 1, k=1, q=2))[0] == 'TypeError'
+    assert raised(lambda: m.call(same, 1, a=2))[0] == 'TypeError'
+    assert raised(lambda: m.call(K().m, 1, self=2))[0] == 'TypeError'
+    assert raised(lambda: m.call(boom, i, b=1)) == ('ValueError', str(i))
+# What a callback drops goes when it would without C in between.
+order = []
+class Drop:
+    def __init__(self, n): self.n = n
+    def __del__(self): order.append(self.n)
+def drops(a, b=None):
+    x = Drop('x')
+    order.append('in')
+    x = None
+    order.append('out')
+    y = Drop('y')
+    return a
+def held(a, b=None):
+    order.append('then')
+    return a
+for i in range(300):
+    del order[:]
+    assert m.call(drops, i) == i
+    order.append('after')
+    assert order == ['in', 'x', 'out', 'y', 'after'], order
+    del order[:]
+    r = m.call(held, Drop('arg'))
+    assert order == ['then']
+    r = None
+    assert order == ['then', 'arg']
+    del order[:]
+    assert m.twice(held, Drop('t'))[1].n == 't'
+    order.append('after')
+    assert order == ['then', 'then', 't', 'after'], order
+def refs(o):
+    r = weakref.ref(o, lambda _: order.append('gone'))
+    del o
+    return r
+def dies(a):
+    o = Drop('o')
+    r = weakref.ref(o, lambda _: order.append('gone'))
+    del o
+    assert r() is None
+    return len(order)
+for i in range(300):
+    del order[:]
+    assert m.call(dies, 1) == 2 and order == ['o', 'gone'], order
+class Cycle:
+    dead = 0
+    def __init__(self): self.me = self
+    def __del__(self): Cycle.dead += 1
+def cycles(n):
+    for i in range(n): Cycle()
+    gc.collect()
+    return Cycle.dead
+for i in range(5): assert m.call(cycles, 50) == 50 * (i + 1)
+def recurse(n): return 0 if n == 0 else 1 + m.call(recurse, n - 1)
+for i in range(50): assert m.call(recurse, 20) == 20
+def endless(a): return m.call(endless, a)
+assert raised(m.call, endless, 1)[0] == 'RecursionError'
+def frames(a): return sys._getframe().f_code.co_name, sys._getframe(1).f_code.co_name
+def outer(): return m.call(frames, 1)
+for i in range(200): assert outer() == ('frames', 'outer')
+seen = []
+def tracer(frame, event, arg):
+    if frame.f_code.co_name in ('rel', 'same'): seen.append((event, frame.f_code.co_name))
+    return None
+sys.setprofile(tracer)
+try: disp(1)
+finally: sys.setprofile(None)
+assert seen == [('call', 'rel'), ('return', 'rel'), ('call', 'same'), ('return', 'same')], seen
+";
+
+const PROBES_AND_CONVERSIONS: &str = "
+import types
+class Plain: pass
+class Slots: __slots__ = ('x', 'y')
+class Has:
+    def __init__(self): self.name = 1
+class Hook:
+    def __getattr__(self, name):
+        if name == 'yes': return 'hooked'
+        if name == 'bad': raise KeyError(name)
+        raise AttributeError(name)
+class Every:
+    def __getattribute__(self, name):
+        if name == 'yes': return 'every'
+        raise AttributeError(name)
+class Tells:
+    def __getattribute__(self, name): return 'told ' + name
+class Shadow:
+    def __init__(self): self.__dict__['x'] = 'own'
+    @property
+    def x(self): return 'property'
+class Prop:
+    @property
+    def none(self): raise AttributeError('none')
+    @property
+    def bad(self): raise ValueError('bad')
+    @property
+    def good(self): return 7
+class Meta(type):
+    def __getattr__(cls, name):
+        if name == 'meta': return 'meta'
+        raise AttributeError(name)
+class Under(metaclass=Meta): pass
+slots = Slots()
+slots.x = 1
+mod = types.ModuleType('mod')
+mod.there = 3
+def yes(v): return [1, 1, (1, v), (1, v)]
+no = [0, 0, 0, 0]
+def bad(t): return [t] * 4
+def probes(n):
+    has, own = Has(), Plain()
+    for i in range(n):
+        own.late = i
+        assert m.probe(own, 'late') == yes(i)
+        del own.late
+        assert m.probe(own, 'late') == no
+        for o in (1, 'a', 2.5, None, [], {}, (), own, Plain, slots, has, mod, len, Num(1.0), Num, Hook(), Every(), Under):
+            assert m.probe(o, 'nothing') == no, o
+        assert m.probe(has, 'name') == yes(1) and m.probe(slots, 'x') == yes(1) and m.probe(slots, 'y') == no
+        assert m.probe(Hook(), 'yes') == yes('hooked') and m.probe(Hook(), 'bad') == bad(KeyError)
+        assert m.probe(Every(), 'yes') == yes('every') and m.probe(Every(), '__class__') == no
+        assert m.probe(Prop(), 'none') == no and m.probe(Prop(), 'bad') == bad(ValueError)
+        assert m.probe(Prop(), 'good') == yes(7) and m.probe(Under, 'meta') == yes('meta')
+        assert m.probe(mod, 'there') == yes(3) and m.probe(Num(3.0), 'kind') == yes(Num(3.0).kind)
+        assert m.probe({'there': 1}, 'there') == no and m.probe(Tells(), '__class__') == yes('told __class__')
+        assert m.probe(Shadow(), 'x') == yes('property')
+        assert m.probe(int, 'real') == yes(int.real) and m.probe(5, 'real') == yes(5)
+probes(200)
+# A class that gains the attribute, and loses it.
+class Late: pass
+late = Late()
+for i in range(400):
+    assert m.probe(late, 'new') == no
+    if i % 50 == 49:
+        Late.new = i
+        assert m.probe(late, 'new') == yes(i)
+        del Late.new
+class Map(dict):
+    def __missing__(self, k):
+        if k == 'bad': raise ValueError(k)
+        raise KeyError(k)
+for i in range(100):
+    d = {'a': i}
+    assert m.haskey(d, 'a') == [1, 1] and m.haskey(d, 'b') == [0, 0]
+    assert m.haskey(Map(d), 'b') == [0, 0] and m.haskey(Map(d), 'bad') == [ValueError] * 2
+    assert m.haskey([1], 'a') == [TypeError] * 2
+class Truth:
+    def __init__(self, v): self.v = v
+    def __bool__(self):
+        if self.v == 'raise': raise ValueError('truth')
+        return self.v
+class Sized:
+    def __init__(self, n): self.n = n
+    def __len__(self): return self.n
+def test(x):
+    if x: return 1
+    return 0
+def nots(x): return not x
+def both(x, y): return bool(x), bool(y)
+def conv(x): return float(x), int(x), str(x), repr(x)
+def signs(x): return (-x).item(), abs(x).item(), -abs(x).item()
+one, zero = Num(1.5), Num(0.0)
+for i in range(400):
+    assert test(one) == 1 and test(zero) == 0 and nots(zero) and not nots(one)
+    assert both(one, zero) == (True, False) and type(bool(one)) is bool
+    assert m.truth(one) == 1 and m.truth(zero) == 0
+    assert conv(one) == (1.5, 1, str(one), repr(one)) and type(conv(one)[0]) is float
+    assert signs(Num(-2.0)) == (2.0, 2.0, -2.0) and signs(one) == (-1.5, 1.5, -1.5)
+    assert [bool(Num(float(k))) for k in range(3)] == [False, True, True]
+    for v in (True, False): assert m.truth(Truth(v)) == v == test(Truth(v))
+    assert m.truth(Sized(0)) == 0 and m.truth(Sized(3)) == 1 and m.truth([]) == 0 and m.truth('a') == 1
+    assert raised(m.truth, Truth('raise')) == ('ValueError', 'truth') == raised(test, Truth('raise'))
+    assert raised(m.truth, Truth(3))[0] == 'TypeError' and raised(m.truth, Sized(-1))[0] == 'ValueError'
+def mixed(xs): return [bool(x) for x in xs], [-x for x in xs]
+for i in range(200):
+    a, b = mixed([one, 1, 0, 2.5, zero, True])
+    assert a == [True, True, False, True, False, True] and b[1:4] == [-1, 0, -2.5] and b[0].item() == -1.5
+";
+
 #[test]
 fn values_that_an_extension_builds_and_keeps() {
     let Some(ext) = option_env!("WEAVEPY_CAPI_VALUES_EXTENSION").map(PathBuf::from) else {
@@ -371,6 +729,9 @@ fn values_that_an_extension_builds_and_keeps() {
             A_NUMBER_OF_THE_EXTENSIONS_OWN,
         ),
         ("an_array_of_them", AN_ARRAY_OF_THEM),
+        ("attributes_and_classes", ATTRIBUTES_AND_CLASSES),
+        ("keywords", KEYWORDS),
+        ("loops_over_an_array", LOOPS_OVER_AN_ARRAY),
         ("calls_through_a_name", CALLS_THROUGH_A_NAME),
         ("tuples", TUPLES),
         ("lists", LISTS),
@@ -378,6 +739,11 @@ fn values_that_an_extension_builds_and_keeps() {
         ("objects_that_own_others", OBJECTS_THAT_OWN_OTHERS),
         ("numbers_text_sets_and_dicts", NUMBERS_TEXT_SETS_AND_DICTS),
         ("calls_from_c", CALLS_FROM_C),
+        (
+            "callables_of_the_extensions_own",
+            CALLABLES_OF_THE_EXTENSIONS_OWN,
+        ),
+        ("probes_and_conversions", PROBES_AND_CONVERSIONS),
     ] {
         let source = format!("{PRELUDE}{body}");
         driver.push_str(&format!(

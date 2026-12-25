@@ -889,6 +889,20 @@ pub unsafe extern "C" fn PyObject_GetOptionalAttr(
     name: *mut PyObject,
     result: *mut *mut PyObject,
 ) -> c_int {
+    let (found, v) = match unsafe { crate::abstract_::probe_attr_named(obj, name) } {
+        crate::abstract_::Probe::Found(v) => (1, v),
+        crate::abstract_::Probe::Missing => (0, ptr::null_mut()),
+        crate::abstract_::Probe::Raised => (-1, ptr::null_mut()),
+        crate::abstract_::Probe::Unknown => (2, ptr::null_mut()),
+    };
+    if found != 2 {
+        if !result.is_null() {
+            unsafe { *result = v };
+        } else if !v.is_null() {
+            unsafe { crate::object::Py_DecRef(v) };
+        }
+        return found;
+    }
     let v = unsafe { crate::abstract_::PyObject_GetAttr(obj, name) };
     if !v.is_null() {
         if !result.is_null() {

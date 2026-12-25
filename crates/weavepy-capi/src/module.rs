@@ -251,11 +251,13 @@ pub unsafe fn collect_methods(mut defs: *mut PyMethodDef) -> Vec<MethodEntry> {
 /// borrows, released when the call is over. The positional arguments come
 /// first, then the values of the keyword arguments, `kwnames` (null with
 /// none) naming the latter in order.
-struct ArgVector<'a> {
+pub(crate) struct ArgVector<'a> {
     /// The positional arguments, and which of the first of them are
     /// [`Lent`] unpinned.
     args: &'a [Object],
     unpinned: u64,
+    /// Which of the first pointers are immortal, with nothing to release.
+    immortal: u64,
     few: [*mut PyObject; ArgVector::FEW],
     many: Vec<*mut PyObject>,
     len: usize,
@@ -265,11 +267,12 @@ struct ArgVector<'a> {
 impl<'a> ArgVector<'a> {
     const FEW: usize = 8;
 
-    fn new(args: &'a [Object], kwargs: &[(String, Object)]) -> Self {
+    pub(crate) fn new(args: &'a [Object], kwargs: &[(String, Object)]) -> Self {
         let len = args.len() + kwargs.len();
         let mut v = ArgVector {
             args,
             unpinned: 0,
+            immortal: 0,
             few: [ptr::null_mut(); ArgVector::FEW],
             many: if len > ArgVector::FEW {
                 vec![ptr::null_mut(); len]
@@ -294,18 +297,36 @@ impl<'a> ArgVector<'a> {
         };
         let values = args.iter().chain(kwargs.iter().map(|(_, value)| value));
         for (i, (slot, value)) in slots.iter_mut().zip(values).enumerate() {
-            *slot = if matches!(value, Object::Instance(_)) && i < args.len().min(64) {
-                let (p, unpinned) = Lent::new(value).into_raw();
-                v.unpinned |= u64::from(unpinned) << i;
-                p
-            } else {
-                crate::object::into_owned(value.clone())
+            *slot = match value {
+                Object::None | Object::Bool(_) if i < 64 => {
+                    v.immortal |= 1 << i;
+                    match value {
+                        Object::Bool(true) => crate::singletons::true_ptr(),
+                        Object::Bool(_) => crate::singletons::false_ptr(),
+                        _ => crate::singletons::none_ptr(),
+                    }
+                }
+                Object::Instance(_) if i < args.len().min(64) => {
+                    let (p, unpinned) = Lent::new(value).into_raw();
+                    v.unpinned |= u64::from(unpinned) << i;
+                    p
+                }
+                Object::Foreign(soul) if soul.ptr != 0 => {
+                    let p = soul.ptr as *mut PyObject;
+                    unsafe { crate::object::Py_IncRef(p) };
+                    p
+                }
+                _ => crate::object::into_owned(value.clone()),
             };
         }
         v
     }
 
-    fn as_slice(&self) -> &[*mut PyObject] {
+    pub(crate) fn kwnames(&self) -> *mut PyObject {
+        self.kwnames
+    }
+
+    pub(crate) fn as_slice(&self) -> &[*mut PyObject] {
         if self.len > ArgVector::FEW {
             &self.many
         } else {
@@ -317,6 +338,9 @@ impl<'a> ArgVector<'a> {
 impl Drop for ArgVector<'_> {
     fn drop(&mut self) {
         for (i, &a) in self.as_slice().iter().enumerate() {
+            if i < 64 && self.immortal >> i & 1 != 0 {
+                continue;
+            }
             if self.unpinned != 0 && i < 64 && self.unpinned >> i & 1 != 0 {
                 Lent::give_back(a, &self.args[i]);
             } else {
@@ -539,7 +563,7 @@ impl ExtensionFn {
         args: &[Object],
         kwargs: &[(String, Object)],
     ) -> Result<*mut PyObject, RuntimeError> {
-        use crate::interp::ensure_active;
+        use crate::interp::ensure_active_released as ensure_active;
         let flags = self.flags;
         if (flags & METH_NOARGS) != 0 {
             if !args.is_empty() {

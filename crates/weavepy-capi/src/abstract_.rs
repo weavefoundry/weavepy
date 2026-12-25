@@ -362,14 +362,110 @@ pub unsafe extern "C" fn PyObject_GetAttr(o: *mut PyObject, attr: *mut PyObject)
     if c_stack_exhausted(" while getting an attribute") {
         return ptr::null_mut();
     }
-    let key = match unsafe { crate::object::clone_object(attr) } {
-        Object::Str(s) => s.to_string(),
-        _ => {
-            crate::errors::set_type_error("attribute name must be string");
-            return ptr::null_mut();
-        }
+    let name = unsafe { crate::object::clone_object(attr) };
+    let Object::Str(key) = &name else {
+        crate::errors::set_type_error("attribute name must be string");
+        return ptr::null_mut();
     };
-    do_getattr(o, &key)
+    let obj = unsafe { crate::object::clone_object(o) };
+    if matches!(obj, Object::Instance(_)) {
+        if let Some(Some(v)) = weavepy_vm::Interpreter::optional_attr_quick(&obj, &name) {
+            return crate::object::into_owned(v);
+        }
+    }
+    do_getattr(o, key)
+}
+
+/// What a probe for an attribute found.
+pub(crate) enum Probe {
+    Found(*mut PyObject),
+    Missing,
+    /// Another exception than `AttributeError` is set.
+    Raised,
+    /// `o` or its name is one that only [`PyObject_GetAttr`] reads.
+    Unknown,
+}
+
+/// The attribute `name` of `o`, for the C API's probes: that `o` has none is
+/// an answer, for which no exception is made.
+fn probe_attr(o: *mut PyObject, name: &Object) -> Probe {
+    let Object::Str(key) = name else {
+        return Probe::Unknown;
+    };
+    if o.is_null() || c_stack_exhausted(" while getting an attribute") {
+        return if o.is_null() {
+            Probe::Unknown
+        } else {
+            Probe::Raised
+        };
+    }
+    let obj = unsafe { crate::object::clone_object(o) };
+    if matches!(obj, Object::Foreign(_)) && own_getattro(o).is_some() {
+        return Probe::Unknown;
+    }
+    if let Some(found) = weavepy_vm::Interpreter::optional_attr_quick(&obj, name) {
+        return match found {
+            Some(v) => Probe::Found(crate::object::into_owned(v)),
+            None => Probe::Missing,
+        };
+    }
+    if let Some(v) = attr_of_namespace(&obj, key) {
+        return Probe::Found(crate::object::into_owned(v));
+    }
+    match crate::interp::ensure_active(|| {
+        crate::interp::with_interp_mut(|interp| interp.optional_attr(&obj, key))
+    }) {
+        Some(Ok(Some(v))) => Probe::Found(crate::object::into_owned(v)),
+        Some(Ok(None)) => Probe::Missing,
+        Some(Err(e)) => {
+            crate::errors::set_pending_from_runtime(e);
+            Probe::Raised
+        }
+        None => Probe::Unknown,
+    }
+}
+
+/// [`probe_attr`] of a name that C holds as an object.
+///
+/// # Safety
+/// `o` and `name` must each be null or a live object.
+pub(crate) unsafe fn probe_attr_named(o: *mut PyObject, name: *mut PyObject) -> Probe {
+    if name.is_null() {
+        return Probe::Unknown;
+    }
+    probe_attr(o, &unsafe { crate::object::clone_object(name) })
+}
+
+/// [`probe_attr`] of a name that C holds as text.
+///
+/// # Safety
+/// `o` must be null or a live object, and `name` null or a C string.
+pub(crate) unsafe fn probe_attr_text(o: *mut PyObject, name: *const c_char) -> Probe {
+    if name.is_null() {
+        return Probe::Unknown;
+    }
+    match unsafe { CStr::from_ptr(name) }.to_str() {
+        Ok(name) => probe_attr(o, &Object::from_str(name)),
+        Err(_) => Probe::Unknown,
+    }
+}
+
+type GetAttrO = unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject;
+
+/// The `tp_getattro` of `o`'s type, if the extension wrote it itself.
+fn own_getattro(o: *mut PyObject) -> Option<GetAttrO> {
+    let tp = unsafe { (*o).ob_type };
+    if tp.is_null() {
+        return None;
+    }
+    let getattro = unsafe { (*tp).tp_getattro };
+    let generic = crate::genericalloc::PyObject_GenericGetAttr
+        as unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject
+        as usize;
+    if getattro.is_null() || getattro as usize == generic {
+        return None;
+    }
+    Some(unsafe { std::mem::transmute::<*mut std::ffi::c_void, GetAttrO>(getattro) })
 }
 
 #[no_mangle]
@@ -424,9 +520,9 @@ fn do_getattr(o: *mut PyObject, key: &str) -> *mut PyObject {
     if matches!(obj, Object::Foreign(_)) {
         return foreign_getattr_dispatch(o, &obj, key);
     }
-    // Fast path: the handful of container/instance shapes `attr_lookup`
-    // resolves without re-entering the interpreter.
-    if let Some(v) = attr_lookup(&obj, key) {
+    // Fast path: a module's or a class's attribute, found without
+    // re-entering the interpreter.
+    if let Some(v) = attr_of_namespace(&obj, key) {
         trace_resolved(key, &v);
         return crate::object::into_owned(v);
     }
@@ -450,6 +546,9 @@ fn do_getattr(o: *mut PyObject, key: &str) -> *mut PyObject {
             ptr::null_mut()
         }
         None => {
+            if let Some(v) = attr_lookup(&obj, key) {
+                return crate::object::into_owned(v);
+            }
             crate::errors::set_pending(
                 Some(
                     weavepy_vm::builtin_types::builtin_types()
@@ -478,20 +577,11 @@ fn do_getattr(o: *mut PyObject, key: &str) -> *mut PyObject {
 ///    getters / binds methods with the foreign object as `self`, and never
 ///    re-enters the foreign getattr hook — so there is no recursion.
 fn foreign_getattr_dispatch(o: *mut PyObject, obj: &Object, key: &str) -> *mut PyObject {
-    let tp = unsafe { (*o).ob_type };
-    if !tp.is_null() {
-        let getattro = unsafe { (*tp).tp_getattro };
-        let generic = crate::genericalloc::PyObject_GenericGetAttr
-            as unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject
-            as usize;
-        if !getattro.is_null() && getattro as usize != generic {
-            let name_obj = crate::object::into_owned(Object::from_str(key));
-            let f: unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject =
-                unsafe { std::mem::transmute(getattro) };
-            let r = unsafe { f(o, name_obj) };
-            unsafe { crate::object::Py_DecRef(name_obj) };
-            return r;
-        }
+    if let Some(f) = own_getattro(o) {
+        let name_obj = crate::object::into_owned(Object::from_str(key));
+        let r = unsafe { f(o, name_obj) };
+        unsafe { crate::object::Py_DecRef(name_obj) };
+        return r;
     }
     match crate::interp::ensure_active(|| {
         crate::interp::with_interp_mut(|interp| interp.resolve_foreign_via_type(obj, key))
@@ -536,15 +626,21 @@ fn bind_type_attr(t: &weavepy_vm::sync::Rc<weavepy_vm::types::TypeObject>, raw: 
     }
 }
 
+/// [`attr_lookup`] of a module or a class. An instance's attributes are the
+/// interpreter's to find: its class may have a `__getattribute__`, and a
+/// property's getter may raise.
+fn attr_of_namespace(o: &Object, key: &str) -> Option<Object> {
+    match o {
+        Object::Module(_) | Object::Type(_) => attr_lookup(o, key),
+        _ => None,
+    }
+}
+
 fn attr_lookup(o: &Object, key: &str) -> Option<Object> {
     match o {
         Object::Module(m) => {
             let kk = DictKey(Object::from_str(key));
             m.dict.borrow().get(&kk).cloned()
-        }
-        Object::Dict(rc) => {
-            let kk = DictKey(Object::from_str(key));
-            rc.borrow().get(&kk).cloned()
         }
         Object::Type(t) => {
             // Mirror `type.__getattribute__`: a class/static method found
@@ -796,6 +892,18 @@ fn do_setattr(o: *mut PyObject, key: &str, value: *mut PyObject) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_HasAttr(o: *mut PyObject, attr: *mut PyObject) -> c_int {
+    match unsafe { probe_attr_named(o, attr) } {
+        Probe::Found(v) => {
+            unsafe { crate::object::Py_DecRef(v) };
+            return 1;
+        }
+        Probe::Missing => return 0,
+        Probe::Raised => {
+            crate::errors::clear_thread_local();
+            return 0;
+        }
+        Probe::Unknown => {}
+    }
     let p = unsafe { PyObject_GetAttr(o, attr) };
     if p.is_null() {
         crate::errors::clear_thread_local();
@@ -814,6 +922,15 @@ pub unsafe extern "C" fn PyObject_HasAttr(o: *mut PyObject, attr: *mut PyObject)
 /// for the names in a `from … import …`.
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_HasAttrWithError(o: *mut PyObject, attr: *mut PyObject) -> c_int {
+    match unsafe { probe_attr_named(o, attr) } {
+        Probe::Found(v) => {
+            unsafe { crate::object::Py_DecRef(v) };
+            return 1;
+        }
+        Probe::Missing => return 0,
+        Probe::Raised => return -1,
+        Probe::Unknown => {}
+    }
     let p = unsafe { PyObject_GetAttr(o, attr) };
     if !p.is_null() {
         unsafe { crate::object::Py_DecRef(p) };
@@ -832,6 +949,18 @@ pub unsafe extern "C" fn PyObject_HasAttrWithError(o: *mut PyObject, attr: *mut 
 
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_HasAttrString(o: *mut PyObject, attr: *const c_char) -> c_int {
+    match unsafe { probe_attr_text(o, attr) } {
+        Probe::Found(v) => {
+            unsafe { crate::object::Py_DecRef(v) };
+            return 1;
+        }
+        Probe::Missing => return 0,
+        Probe::Raised => {
+            crate::errors::clear_thread_local();
+            return 0;
+        }
+        Probe::Unknown => {}
+    }
     let p = unsafe { PyObject_GetAttrString(o, attr) };
     if p.is_null() {
         crate::errors::clear_thread_local();
@@ -1164,6 +1293,12 @@ pub(crate) fn invoke_callable(
             }
         }
     };
+    hand_result(result)
+}
+
+/// What C gets of a call into the VM: the result, or null with the
+/// exception set.
+pub(crate) fn hand_result(result: Result<Object, RuntimeError>) -> *mut PyObject {
     // The call may have mutated a C-resident bytearray through the VM
     // (aiohttp's parser: `self._buf.extend(...)` then macro-reads the
     // buffer); re-publish the struct fields before C code resumes.

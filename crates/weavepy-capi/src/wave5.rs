@@ -86,6 +86,20 @@ pub unsafe extern "C" fn PyObject_GetOptionalAttrString(
     name: *const c_char,
     result: *mut *mut PyObject,
 ) -> c_int {
+    let (found, v) = match unsafe { crate::abstract_::probe_attr_text(obj, name) } {
+        crate::abstract_::Probe::Found(v) => (1, v),
+        crate::abstract_::Probe::Missing => (0, ptr::null_mut()),
+        crate::abstract_::Probe::Raised => (-1, ptr::null_mut()),
+        crate::abstract_::Probe::Unknown => (2, ptr::null_mut()),
+    };
+    if found != 2 {
+        if !result.is_null() {
+            unsafe { *result = v };
+        } else if !v.is_null() {
+            unsafe { crate::object::Py_DecRef(v) };
+        }
+        return found;
+    }
     let v = unsafe { crate::abstract_::PyObject_GetAttrString(obj, name) };
     unsafe {
         optional_result(
@@ -110,6 +124,48 @@ pub unsafe extern "C" fn PyMapping_GetOptionalItem(
             &weavepy_vm::builtin_types::builtin_types().key_error,
         )
     }
+}
+
+/// `PyMapping_HasKeyWithError(o, key)` (3.13): `1` or `0`, or `-1` with the
+/// exception set where the lookup raises anything but `KeyError`.
+#[no_mangle]
+pub unsafe extern "C" fn PyMapping_HasKeyWithError(o: *mut PyObject, key: *mut PyObject) -> c_int {
+    let mut found = std::ptr::null_mut();
+    let r = unsafe { PyMapping_GetOptionalItem(o, key, &mut found) };
+    if !found.is_null() {
+        unsafe { crate::object::Py_DecRef(found) };
+    }
+    r
+}
+
+/// [`PyMapping_HasKeyWithError`] by a C string.
+#[no_mangle]
+pub unsafe extern "C" fn PyMapping_HasKeyStringWithError(
+    o: *mut PyObject,
+    key: *const c_char,
+) -> c_int {
+    let mut found = std::ptr::null_mut();
+    let r = unsafe { PyMapping_GetOptionalItemString(o, key, &mut found) };
+    if !found.is_null() {
+        unsafe { crate::object::Py_DecRef(found) };
+    }
+    r
+}
+
+/// `PyObject_HasAttrStringWithError(o, name)` (3.13): `PyObject_HasAttrString`
+/// with `-1`, the exception set, where the lookup raises anything but
+/// `AttributeError`.
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_HasAttrStringWithError(
+    o: *mut PyObject,
+    name: *const c_char,
+) -> c_int {
+    let mut found = std::ptr::null_mut();
+    let r = unsafe { PyObject_GetOptionalAttrString(o, name, &mut found) };
+    if !found.is_null() {
+        unsafe { crate::object::Py_DecRef(found) };
+    }
+    r
 }
 
 #[no_mangle]

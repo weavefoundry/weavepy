@@ -11749,6 +11749,50 @@ branch and pull request.
   - Making a named tuple still trails (3,885 against 2,898), as do a
     singleton's `__new__` (1,669 against 1,342) and iterating over an enum
     (1,790 against 1,396).
+  - Batch 150 (2026-12-24) fixes a bug that compiled code had since batch
+    144 and makes calls between Python and C extensions cheaper. Figures are
+    instructions an operation in the container, with CPython 3.14's in
+    parentheses.
+  - The bug: a method or an `__init__` that runs in line has its missing
+    arguments' defaults written into the code. The code knew the function by
+    its address and its code object alone, so when a function was freed and
+    another of the same code, with other defaults, was made at its address,
+    the new one ran with the old one's defaults, or crashed. CI's
+    `test_megamorphic_method_table` found it. The code now also asks whether
+    the defaults are the same.
+  - A Python function that C calls back runs on an activation kept ready
+    between calls. A dispatcher in the style of NumPy's, which asks one Python
+    function for the relevant arguments and then calls another, goes from
+    29,497 to 7,239 (1,735), and from 42,436 to 11,657 (3,498) when the
+    second function calls a third.
+  - C's question whether an object has an attribute builds no exception for
+    the answer "no": 12,357 to 2,150 for a class (610). In Python,
+    `hasattr(a, name)` of an array without the attribute goes from 12,664 to
+    947 (518), and `getattr(a, name, None)` from 5,613 to 710 (567).
+  - Calls with keywords into an extension's callables pass C the names and
+    the values where they stand: 10,811 to 5,527 (929). `np.float32`-like
+    types called through their vectorcall slot go from 5,703 to 3,864
+    (1,010).
+  - `-x`, `abs(x)`, and `bool(x)` of an extension's scalar call its C slot
+    from compiled code: 2,938 to 1,490 (438), 3,012 to 1,740 (524), and
+    2,798 to 1,208 (414).
+  - On macOS, `a @ b` in an extension crashed since batch 147. The linker
+    drops a C API function that nothing in the binary refers to, and
+    `PyNumber_MatrixMultiply` was missing from the table that refers to them
+    all. CI's run of SciPy's own tests found it. The table names all of them
+    now, and a test compares it with the sources.
+  - A name bound again in a module's or a class's body runs its old value's
+    finalizer at once, as in a function. It used to wait for a later
+    instruction.
+  - C's attribute reads of an instance go through its class's
+    `__getattribute__`, and an error in a property's getter reaches C.
+    `PyObject_HasAttrStringWithError`, `PyMapping_HasKeyWithError`, and
+    `PyMapping_HasKeyStringWithError` exist.
+  - Calls into extensions still trail by 2 to 6 times. A Python object that
+    was once passed to C also keeps a mark that sends its attribute stores to
+    the general path: 525 instructions against 135 before (229). C's
+    `hasattr(p, "__class__")` got slower, 3,191 to 3,923 (635), for asking
+    `__getattribute__` first.
 
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over

@@ -71,21 +71,26 @@ static CLASSES: crate::lock::GilMutex<[Option<(usize, Rc<ForeignClass>)>; CLASSE
 /// uses in error messages, and its last component, which is `__name__`.
 unsafe fn class_of(p: *mut PyObject) -> Rc<ForeignClass> {
     let ty = unsafe { (*p).ob_type };
+    let slot = (ty as usize >> 4) % CLASSES_KEPT;
+    // (A type compiled into an extension: its memory is its own for good.)
+    if !ty.is_null() && unsafe { (*ty).tp_flags } & crate::layout::tpflags::HEAPTYPE == 0 {
+        if let Ok(known) = CLASSES.lock() {
+            if let Some((of, class)) = &known[slot] {
+                if *of == ty as usize {
+                    return class.clone();
+                }
+            }
+        }
+    }
     let name = if ty.is_null() || unsafe { (*ty).tp_name }.is_null() {
         c"object"
     } else {
         unsafe { CStr::from_ptr((*ty).tp_name) }
     };
-    let slot = (ty as usize >> 4) % CLASSES_KEPT;
     if let Ok(known) = CLASSES.lock() {
         if let Some((of, class)) = &known[slot] {
-            // (A type's memory can become another's.)
-            // (Not a type compiled into an extension: its memory is
-            // its own for good.)
-            if *of == ty as usize
-                && (unsafe { (*ty).tp_flags } & crate::layout::tpflags::HEAPTYPE == 0
-                    || class.tp_name.as_bytes() == name.to_bytes())
-            {
+            // (Another type's memory can become a heap type's.)
+            if *of == ty as usize && class.tp_name.as_bytes() == name.to_bytes() {
                 return class.clone();
             }
         }
@@ -259,6 +264,18 @@ fn fwd_getattr(p: usize, name: &str) -> Result<Object, RuntimeError> {
         crate::abstract_::PyObject_GetAttrString(p as *mut PyObject, cname.as_ptr())
     });
     unwrap(raw)
+}
+
+fn fwd_plain_getattr(ty: usize) -> bool {
+    let generic = crate::genericalloc::PyObject_GenericGetAttr
+        as unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject
+        as usize;
+    // SAFETY: the type of a live object.
+    let t = unsafe { &*(ty as *const crate::types::PyTypeObject) };
+    t.tp_dictoffset == 0
+        && t.tp_getattr.is_null()
+        && (t.tp_getattro.is_null() || t.tp_getattro as usize == generic)
+        && t.tp_flags & (1 << 4) == 0
 }
 
 fn fwd_setattr(p: usize, name: &str, value: Option<&Object>) -> Result<(), RuntimeError> {
@@ -599,6 +616,7 @@ pub fn install() {
         is_true: fwd_is_true,
         call: fwd_call,
         getattr: fwd_getattr,
+        plain_getattr: fwd_plain_getattr,
         setattr: fwd_setattr,
         getitem: fwd_getitem,
         setitem: fwd_setitem,

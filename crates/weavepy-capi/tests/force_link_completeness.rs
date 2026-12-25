@@ -198,3 +198,32 @@ fn every_no_mangle_export_survives_dead_strip() {
         missing.join("\n  ")
     );
 }
+
+/// The table names every function itself. (What survives in a binary with a
+/// gap in the table depends on what else refers to the function there, so
+/// this test's own exports can be whole while the release binary's aren't:
+/// `PyNumber_MatrixMultiply` went missing that way, and scipy's `a @ b` in C
+/// jumped to address zero on macOS.)
+#[test]
+fn the_table_names_every_no_mangle_function() {
+    let table = std::fs::read_to_string(src_dir().join("force_link_table.rs"))
+        .expect("read force_link_table.rs");
+    let entries: BTreeSet<&str> = table
+        .lines()
+        .map(str::trim)
+        .filter_map(|line| line.strip_prefix("addr!("))
+        .filter_map(|rest| rest.split(')').next())
+        .filter_map(|path| path.rsplit("::").next())
+        .collect();
+    let defined = defined_symbols();
+    let missing: Vec<&str> = defined
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !entries.contains(name))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "\nnot in `src/force_link_table.rs`:\n  {}\n",
+        missing.join("\n  ")
+    );
+}

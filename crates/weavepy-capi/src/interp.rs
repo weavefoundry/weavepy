@@ -178,6 +178,20 @@ pub fn effective_interpreter_mut() -> Option<*mut Interpreter> {
 /// live for the duration of the call), then `LAST_INTERPRETER`
 /// (best-effort, may be stale).
 pub fn ensure_active<R>(body: impl FnOnce() -> R) -> R {
+    run_active(weavepy_vm::vm_singletons::enter_cext_call(), body)
+}
+
+/// [`ensure_active`] for a caller that calls [`release_drops`] as soon as it has
+/// taken the result: the interpreter's loop never hears of what C dropped,
+/// so compiled code around the call goes on.
+pub(crate) fn ensure_active_released<R>(body: impl FnOnce() -> R) -> R {
+    run_active(weavepy_vm::vm_singletons::enter_released_cext_call(), body)
+}
+
+fn run_active<R>(
+    _cext_guard: weavepy_vm::vm_singletons::CextCallGuard,
+    body: impl FnOnce() -> R,
+) -> R {
     // RFC 0047 (wave 5): mark a C-extension call live on this thread for
     // the duration of `body`. Every bridged C invocation (dunder shims,
     // `PyCFunction`s, descriptors, tp_call, foreign hooks) funnels through
@@ -185,7 +199,6 @@ pub fn ensure_active<R>(body: impl FnOnce() -> R) -> R {
     // (`depth == 0` — releasing objects C dropped is as safe as CPython's
     // own `tp_dealloc`) from "inside a C call that may hold borrowed body
     // pointers" (`depth > 0` — keep them parked).
-    let _cext_guard = weavepy_vm::vm_singletons::enter_cext_call();
     if current_interpreter_mut().is_some() {
         if env_flag!("WEAVEPY_TRACE_EA") {
             eprintln!("[EA] nested (skip flush)");

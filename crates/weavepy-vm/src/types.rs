@@ -1270,6 +1270,8 @@ pub(crate) mod vm_key {
     pub(crate) const EXT_FLOAT: u32 = 289;
     /// Per `ExtOne`, from here.
     pub(crate) const EXT_ONE: u32 = 290;
+    pub(crate) const EXT_INT: u32 = 298;
+    pub(crate) const EXT_STR: u32 = 299;
 }
 
 /// A builtin type's pure constructor (see [`TypeObject::pure_new`]).
@@ -3990,6 +3992,24 @@ static EXT_CONSTRUCT: std::sync::OnceLock<ExtConstruct> = std::sync::OnceLock::n
 /// Register the C-API layer's constructor. Idempotent.
 pub fn register_ext_construct(f: ExtConstruct) {
     let _ = EXT_CONSTRUCT.set(f);
+}
+
+/// Whether the extension type `cls`'s own type is exactly `type`, as the C
+/// struct has it now (an extension may give it another at any time).
+#[cfg(feature = "jit")]
+pub(crate) fn ext_plain_call(cls: &TypeObject) -> bool {
+    let p = cls.c_ext_ptr.get();
+    // SAFETY: a readied type, which lives as long as its class; its second
+    // word is its type.
+    p != 0 && Some(unsafe { *(p as *const usize).add(1) }) == EXT_TYPE_TYPE.get().copied()
+}
+
+/// The address of the C-API layer's `PyType_Type`.
+static EXT_TYPE_TYPE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// Register [`EXT_TYPE_TYPE`]. Idempotent.
+pub fn register_ext_type_type(p: usize) {
+    let _ = EXT_TYPE_TYPE.set(p);
 }
 
 pub(crate) fn ext_construct() -> Option<ExtConstruct> {

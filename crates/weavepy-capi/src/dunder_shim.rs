@@ -430,7 +430,7 @@ fn install_buffer_dunders(
         };
         let slf = tn.receiver(args, "__buffer__")?;
         let self_p = slf.ptr();
-        let raw = crate::interp::ensure_active(|| unsafe {
+        let raw = crate::interp::ensure_active_released(|| unsafe {
             crate::memoryview::PyMemoryView_FromObjectAndFlags(self_p, flags)
         });
         unwrap_pyobject(raw)
@@ -596,7 +596,7 @@ fn install_ternary(
             unsafe { crate::object::Py_IncRef(crate::singletons::none_ptr()) };
             crate::singletons::none_ptr()
         };
-        let raw = crate::interp::ensure_active(|| unsafe { func(self_p, b_p, c_p) });
+        let raw = crate::interp::ensure_active_released(|| unsafe { func(self_p, b_p, c_p) });
         unsafe {
             crate::object::Py_DecRef(b_p);
             crate::object::Py_DecRef(c_p);
@@ -644,7 +644,7 @@ fn install_ternary_reflected(
         let (self_p, other_p) = (slf.ptr(), other.ptr());
         let none = crate::singletons::none_ptr();
         unsafe { crate::object::Py_IncRef(none) };
-        let raw = crate::interp::ensure_active(|| unsafe { func(other_p, self_p, none) });
+        let raw = crate::interp::ensure_active_released(|| unsafe { func(other_p, self_p, none) });
         unsafe {
             crate::object::Py_DecRef(none);
         }
@@ -679,7 +679,7 @@ fn install_inquiry(
         let func: Inquiry = unsafe { slot.cast() };
         let slf = primary_self(args, static_name, &tn)?;
         let self_p = slf.ptr();
-        let r = crate::interp::ensure_active(|| unsafe { func(self_p) });
+        let r = crate::interp::ensure_active_released(|| unsafe { func(self_p) });
         if r < 0 {
             return Err(take_pending_or_default());
         }
@@ -715,7 +715,7 @@ fn install_lenfunc(
         let func: LenFunc = unsafe { slot.cast() };
         let slf = primary_self(args, static_name, &tn)?;
         let self_p = slf.ptr();
-        let n = crate::interp::ensure_active(|| unsafe { func(self_p) });
+        let n = crate::interp::ensure_active_released(|| unsafe { func(self_p) });
         if n < 0 {
             return Err(take_pending_or_default());
         }
@@ -762,7 +762,7 @@ fn install_ssize_arg(
                 )));
             }
         };
-        let raw = crate::interp::ensure_active(|| unsafe { func(self_p, idx) });
+        let raw = crate::interp::ensure_active_released(|| unsafe { func(self_p, idx) });
         unwrap_pyobject(raw)
     };
     out.push((
@@ -806,7 +806,7 @@ fn install_ssize_obj_arg(
             }
         };
         let value_p = crate::object::into_owned(args[2].clone());
-        let r = crate::interp::ensure_active(|| unsafe { func(self_p, idx, value_p) });
+        let r = crate::interp::ensure_active_released(|| unsafe { func(self_p, idx, value_p) });
         unsafe {
             crate::object::Py_DecRef(value_p);
         }
@@ -845,7 +845,7 @@ fn install_obj_obj(
         let func: ObjObjProc = unsafe { slot.cast() };
         let (slf, other) = binary_args(args, static_name, &tn)?;
         let (a, b) = (slf.ptr(), other.ptr());
-        let r = crate::interp::ensure_active(|| unsafe { func(a, b) });
+        let r = crate::interp::ensure_active_released(|| unsafe { func(a, b) });
         if r < 0 {
             return Err(take_pending_or_default());
         }
@@ -884,7 +884,8 @@ fn install_obj_obj_arg(
         let self_p = slf.ptr();
         let key = Lent::new(&args[1]);
         let val = Lent::new(&args[2]);
-        let r = crate::interp::ensure_active(|| unsafe { func(self_p, key.ptr(), val.ptr()) });
+        let r =
+            crate::interp::ensure_active_released(|| unsafe { func(self_p, key.ptr(), val.ptr()) });
         drop((key, val));
         if r < 0 {
             return Err(take_pending_or_default());
@@ -924,8 +925,9 @@ fn install_delitem(
         let slf = tn.receiver(args, "__delitem__")?;
         let self_p = slf.ptr();
         let key_p = crate::object::into_owned(args[1].clone());
-        let r =
-            crate::interp::ensure_active(|| unsafe { func(self_p, key_p, std::ptr::null_mut()) });
+        let r = crate::interp::ensure_active_released(|| unsafe {
+            func(self_p, key_p, std::ptr::null_mut())
+        });
         unsafe {
             crate::object::Py_DecRef(key_p);
         }
@@ -964,7 +966,7 @@ fn install_repr(
         let func: ReprFunc = unsafe { slot.cast() };
         let slf = primary_self(args, static_name, &tn)?;
         let self_p = slf.ptr();
-        let raw = crate::interp::ensure_active(|| unsafe { func(self_p) });
+        let raw = crate::interp::ensure_active_released(|| unsafe { func(self_p) });
         unwrap_pyobject(raw)
     };
     out.push((
@@ -996,7 +998,7 @@ fn install_get_iter(
         let func: GetIterFunc = unsafe { slot.cast() };
         let slf = primary_self(args, static_name, &tn)?;
         let self_p = slf.ptr();
-        let raw = crate::interp::ensure_active(|| unsafe { func(self_p) });
+        let raw = crate::interp::ensure_active_released(|| unsafe { func(self_p) });
         unwrap_pyobject(raw)
     };
     out.push((
@@ -1138,7 +1140,7 @@ pub(crate) fn item(
     }
     let func: SsizeArgFunc = unsafe { std::mem::transmute((*suite).sq_item) };
     let lent = Lent::new(seq);
-    let raw = crate::interp::ensure_active(|| unsafe { func(lent.ptr(), index as isize) });
+    let raw = crate::interp::ensure_active_released(|| unsafe { func(lent.ptr(), index as isize) });
     drop(lent);
     if raw.is_null() && crate::errors::clear_end_of_sequence() {
         crate::interp::release_drops();
@@ -1158,7 +1160,7 @@ fn iter_step(
     let func: IterNextFunc = unsafe { slot.cast() };
     let slf = owner.receiver(args, name)?;
     let self_p = slf.ptr();
-    let raw = crate::interp::ensure_active(|| unsafe { func(self_p) });
+    let raw = crate::interp::ensure_active_released(|| unsafe { func(self_p) });
     if raw.is_null() {
         let raised = crate::errors::take_pending().map(crate::errors::to_runtime_error);
         crate::interp::release_drops();
@@ -1201,7 +1203,7 @@ fn install_richcmp(
                     return Ok(weavepy_vm::vm_singletons::not_implemented());
                 }
             }
-            let raw = crate::interp::ensure_active(|| unsafe { func(a, b, op) });
+            let raw = crate::interp::ensure_active_released(|| unsafe { func(a, b, op) });
             unwrap_pyobject(raw)
         };
         out.push((
@@ -1214,6 +1216,22 @@ fn install_richcmp(
             })),
         ));
     }
+}
+
+/// `callable(*args, **kwargs)` through its vectorcall function `f`: C reads
+/// the arguments where they are, with no tuple or dictionary of them.
+fn call_vector(
+    f: crate::vectorcall::VectorcallFunc,
+    callable: *mut PyObject,
+    args: &[Object],
+    kwargs: &[(String, Object)],
+) -> Result<Object, RuntimeError> {
+    let v = crate::module::ArgVector::new(args, kwargs);
+    let raw = crate::interp::ensure_active_released(|| unsafe {
+        f(callable, v.as_slice().as_ptr(), args.len(), v.kwnames())
+    });
+    drop(v);
+    unwrap_pyobject(raw)
 }
 
 fn install_call(
@@ -1236,13 +1254,16 @@ fn install_call(
         let func: TernaryFunc = unsafe { slot.cast() };
         let slf = tn.receiver(args, static_name)?;
         let self_p = slf.ptr();
+        if let Some(f) = crate::vectorcall::behind_tp_call(slot.0, self_p) {
+            return call_vector(f, self_p, &args[1..], &[]);
+        }
         // RFC 0047 (wave 5): argument scalars mint through the canonical
         // pin cache — the callee may store a pointer borrowed (pandas'
         // khash keys); see `mirror::ScalarPinKey`.
         let arg_tuple = crate::mirror::args_tuple_out(&args[1..]);
         // No keyword arguments → CPython hands the slot a NULL `kwds`.
         let kw: *mut PyObject = std::ptr::null_mut();
-        let raw = crate::interp::ensure_active(|| unsafe { func(self_p, arg_tuple, kw) });
+        let raw = crate::interp::ensure_active_released(|| unsafe { func(self_p, arg_tuple, kw) });
         unsafe {
             crate::object::Py_DecRef(arg_tuple);
         }
@@ -1256,9 +1277,13 @@ fn install_call(
             let func: TernaryFunc = unsafe { slot.cast() };
             let slf = tn_kw.receiver(args, static_name)?;
             let self_p = slf.ptr();
+            if let Some(f) = crate::vectorcall::behind_tp_call(slot.0, self_p) {
+                return call_vector(f, self_p, &args[1..], kwargs);
+            }
             let arg_tuple = crate::mirror::args_tuple_out(&args[1..]);
             let kw_p = kwds_ptr(kwargs);
-            let raw = crate::interp::ensure_active(|| unsafe { func(self_p, arg_tuple, kw_p) });
+            let raw =
+                crate::interp::ensure_active_released(|| unsafe { func(self_p, arg_tuple, kw_p) });
             unsafe {
                 crate::object::Py_DecRef(arg_tuple);
                 crate::object::Py_DecRef(kw_p);
@@ -1302,7 +1327,7 @@ fn install_init(
         let arg_tuple = args_out(&args[1..]);
         // No keyword arguments → CPython hands `tp_init` a NULL `kwds`.
         let kw: *mut PyObject = std::ptr::null_mut();
-        let r = crate::interp::ensure_active(|| unsafe { func(self_p, arg_tuple, kw) });
+        let r = crate::interp::ensure_active_released(|| unsafe { func(self_p, arg_tuple, kw) });
         unsafe {
             crate::object::Py_DecRef(arg_tuple);
         }
@@ -1312,24 +1337,25 @@ fn install_init(
         crate::interp::release_drops();
         Ok(Object::None)
     };
-    let f_kw =
-        move |args: &[Object], kwargs: &[(String, Object)]| -> Result<Object, RuntimeError> {
-            let func: InitProc = unsafe { slot.cast() };
-            let slf = tn_kw.receiver(args, static_name)?;
-            let self_p = slf.ptr();
-            let arg_tuple = args_out(&args[1..]);
-            let kw_p = kwds_ptr(kwargs);
-            let r = crate::interp::ensure_active(|| unsafe { func(self_p, arg_tuple, kw_p) });
-            unsafe {
-                crate::object::Py_DecRef(arg_tuple);
-                crate::object::Py_DecRef(kw_p);
-            }
-            if r < 0 {
-                return Err(take_pending_or_default());
-            }
-            crate::interp::release_drops();
-            Ok(Object::None)
-        };
+    let f_kw = move |args: &[Object],
+                     kwargs: &[(String, Object)]|
+          -> Result<Object, RuntimeError> {
+        let func: InitProc = unsafe { slot.cast() };
+        let slf = tn_kw.receiver(args, static_name)?;
+        let self_p = slf.ptr();
+        let arg_tuple = args_out(&args[1..]);
+        let kw_p = kwds_ptr(kwargs);
+        let r = crate::interp::ensure_active_released(|| unsafe { func(self_p, arg_tuple, kw_p) });
+        unsafe {
+            crate::object::Py_DecRef(arg_tuple);
+            crate::object::Py_DecRef(kw_p);
+        }
+        if r < 0 {
+            return Err(take_pending_or_default());
+        }
+        crate::interp::release_drops();
+        Ok(Object::None)
+    };
     let shim = Rc::new(BuiltinFn {
         name: static_name,
         binds_instance: true,
@@ -1360,7 +1386,7 @@ fn install_hash(
         let func: HashFunc = unsafe { slot.cast() };
         let slf = primary_self(args, static_name, &tn)?;
         let self_p = slf.ptr();
-        let h = crate::interp::ensure_active(|| unsafe { func(self_p) });
+        let h = crate::interp::ensure_active_released(|| unsafe { func(self_p) });
         if h == -1 {
             return Err(take_pending_or_default());
         }
@@ -1413,7 +1439,7 @@ fn install_getattro(
         let slf = tn.receiver(args, static_name)?;
         let self_p = slf.ptr();
         let name_p = crate::object::into_owned(args[1].clone());
-        let raw = crate::interp::ensure_active(|| unsafe { func(self_p, name_p) });
+        let raw = crate::interp::ensure_active_released(|| unsafe { func(self_p, name_p) });
         unsafe {
             crate::object::Py_DecRef(name_p);
         }
@@ -1460,7 +1486,7 @@ fn install_setattro(
         let self_p = slf.ptr();
         let name_p = crate::object::into_owned(args[1].clone());
         let val_p = crate::object::into_owned(args[2].clone());
-        let r = crate::interp::ensure_active(|| unsafe { func(self_p, name_p, val_p) });
+        let r = crate::interp::ensure_active_released(|| unsafe { func(self_p, name_p, val_p) });
         unsafe {
             crate::object::Py_DecRef(name_p);
             crate::object::Py_DecRef(val_p);
@@ -1513,8 +1539,9 @@ fn install_delattro(
         let slf = tn.receiver(args, static_name)?;
         let self_p = slf.ptr();
         let name_p = crate::object::into_owned(args[1].clone());
-        let r =
-            crate::interp::ensure_active(|| unsafe { func(self_p, name_p, std::ptr::null_mut()) });
+        let r = crate::interp::ensure_active_released(|| unsafe {
+            func(self_p, name_p, std::ptr::null_mut())
+        });
         unsafe {
             crate::object::Py_DecRef(name_p);
         }
@@ -1562,7 +1589,7 @@ fn install_descr_get(
             Some(Object::None) | None => std::ptr::null_mut(),
             Some(o) => crate::object::into_owned(o.clone()),
         };
-        let raw = crate::interp::ensure_active(|| unsafe { func(self_p, obj_p, type_p) });
+        let raw = crate::interp::ensure_active_released(|| unsafe { func(self_p, obj_p, type_p) });
         unsafe {
             if !obj_p.is_null() {
                 crate::object::Py_DecRef(obj_p);
@@ -1645,7 +1672,7 @@ fn install_anext(
         let func: IterNextFunc = unsafe { slot.cast() };
         let slf = primary_self(args, static_name, &tn)?;
         let self_p = slf.ptr();
-        let raw = crate::interp::ensure_active(|| unsafe { func(self_p) });
+        let raw = crate::interp::ensure_active_released(|| unsafe { func(self_p) });
         if raw.is_null() {
             if let Some(p) = crate::errors::take_pending() {
                 return Err(crate::errors::to_runtime_error(p));
@@ -1763,7 +1790,7 @@ pub(crate) fn construct(
     let func: NewFunc = unsafe { effective_new_slot(ty, captured).cast() };
     let arg_tuple = args_out(args);
     let kw = kwds_ptr(kwargs);
-    let (raw, ran) = crate::interp::ensure_active(|| unsafe {
+    let (raw, ran) = crate::interp::ensure_active_released(|| unsafe {
         let raw = func(ty, arg_tuple, kw);
         // (An instance of another class has its own `tp_init`.)
         match init {
@@ -1880,43 +1907,46 @@ fn install_new(
         let arg_tuple = args_out(&args[1..]);
         // No keyword arguments → CPython hands `tp_new` a NULL `kwds`.
         let kw: *mut PyObject = std::ptr::null_mut();
-        let raw = crate::interp::ensure_active(|| unsafe { func(type_ptr, arg_tuple, kw) });
+        let raw =
+            crate::interp::ensure_active_released(|| unsafe { func(type_ptr, arg_tuple, kw) });
         unsafe {
             crate::object::Py_DecRef(arg_tuple);
         }
         unwrap_pyobject(raw)
     };
     let tn_kw = type_name.clone();
-    let f_kw =
-        move |args: &[Object], kwargs: &[(String, Object)]| -> Result<Object, RuntimeError> {
-            if slot.0.is_null() {
-                return Err(type_error(format!(
-                    "{tn_kw}.__new__: tp_new slot is NULL (unbound base constructor)"
-                )));
-            }
-            if env_flag!("WEAVEPY_TRACE_NEW") {
-                eprintln!(
-                    "[NEW-KW] type={tn_kw:?} slot={:p} nargs={}",
-                    slot.0,
-                    args.len()
-                );
-            }
-            if args.is_empty() {
-                return Err(type_error(
-                    "__new__() requires the type as its first argument",
-                ));
-            }
-            let type_ptr = cls_ptr(&args[0], &tn_kw)?;
-            let func: NewFunc = unsafe { effective_new_slot(type_ptr, slot).cast() };
-            let arg_tuple = args_out(&args[1..]);
-            let kw_p = kwds_ptr(kwargs);
-            let raw = crate::interp::ensure_active(|| unsafe { func(type_ptr, arg_tuple, kw_p) });
-            unsafe {
-                crate::object::Py_DecRef(arg_tuple);
-                crate::object::Py_DecRef(kw_p);
-            }
-            unwrap_pyobject(raw)
-        };
+    let f_kw = move |args: &[Object],
+                     kwargs: &[(String, Object)]|
+          -> Result<Object, RuntimeError> {
+        if slot.0.is_null() {
+            return Err(type_error(format!(
+                "{tn_kw}.__new__: tp_new slot is NULL (unbound base constructor)"
+            )));
+        }
+        if env_flag!("WEAVEPY_TRACE_NEW") {
+            eprintln!(
+                "[NEW-KW] type={tn_kw:?} slot={:p} nargs={}",
+                slot.0,
+                args.len()
+            );
+        }
+        if args.is_empty() {
+            return Err(type_error(
+                "__new__() requires the type as its first argument",
+            ));
+        }
+        let type_ptr = cls_ptr(&args[0], &tn_kw)?;
+        let func: NewFunc = unsafe { effective_new_slot(type_ptr, slot).cast() };
+        let arg_tuple = args_out(&args[1..]);
+        let kw_p = kwds_ptr(kwargs);
+        let raw =
+            crate::interp::ensure_active_released(|| unsafe { func(type_ptr, arg_tuple, kw_p) });
+        unsafe {
+            crate::object::Py_DecRef(arg_tuple);
+            crate::object::Py_DecRef(kw_p);
+        }
+        unwrap_pyobject(raw)
+    };
     let shim = Rc::new(BuiltinFn {
         name: "__new__",
         binds_instance: false,
@@ -1995,12 +2025,12 @@ fn binary_args<'a>(
 }
 
 fn invoke_unary(func: UnaryFunc, slf: &Lent<'_>) -> Result<Object, RuntimeError> {
-    let raw = crate::interp::ensure_active(|| unsafe { func(slf.ptr()) });
+    let raw = crate::interp::ensure_active_released(|| unsafe { func(slf.ptr()) });
     unwrap_pyobject(raw)
 }
 
 fn invoke_binary(func: BinaryFunc, a: &Lent<'_>, b: &Lent<'_>) -> Result<Object, RuntimeError> {
-    let raw = crate::interp::ensure_active(|| unsafe { func(a.ptr(), b.ptr()) });
+    let raw = crate::interp::ensure_active_released(|| unsafe { func(a.ptr(), b.ptr()) });
     unwrap_pyobject(raw)
 }
 
@@ -2035,6 +2065,7 @@ fn take_pending_or_default() -> RuntimeError {
                 std::backtrace::Backtrace::force_capture()
             );
         }
+        crate::interp::release_drops();
         weavepy_vm::error::runtime_error(
             "C extension reported failure without setting an exception",
         )

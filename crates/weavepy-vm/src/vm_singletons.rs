@@ -579,6 +579,7 @@ pub fn clear_thread_python_tls() {
     let dropped_cext =
         PENDING_CEXT_DROPS.try_with(|cell| std::mem::take(&mut *cell.borrow_mut()).len());
     if let Ok(n) = dropped_cext {
+        let n = n.saturating_sub(take_held_drops());
         if n > 0 {
             PENDING_CEXT_COUNT.fetch_sub(n, std::sync::atomic::Ordering::Release);
         }
@@ -1063,7 +1064,13 @@ thread_local! {
     /// is executing plain bytecode with no extension frame below it, no
     /// borrow can be in flight, and reclaiming is exactly as safe as
     /// CPython's own refcount-driven `tp_dealloc` at the same point.
-    static CEXT_CALL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    ///
+    /// The low half is the depth. The high half counts the objects that
+    /// were parked at `depth > 0` and that the interpreter's loop hasn't been
+    /// told of: none of them can go before the outermost call ends, and to
+    /// raise the gate for one sooner would keep every loop beneath that call,
+    /// the Python functions that C calls, on its slow path to no end.
+    static CEXT_CALL_DEPTH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 thread_local! {
@@ -1197,10 +1204,40 @@ pub fn queue_parked_drop(obj: &Object) {
         })
         .unwrap_or(false);
     if pushed {
-        let _ = PENDING_CEXT_FLAG.try_with(|c| c.set(true));
-        PENDING_CEXT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
-        crate::hot_gates::set(crate::hot_gates::PENDING_CEXT);
+        let held = CEXT_CALL_DEPTH
+            .try_with(|c| {
+                let v = c.get();
+                let inside = v & DEPTH_MASK != 0;
+                if inside {
+                    c.set(v + HELD_ONE);
+                }
+                inside
+            })
+            .unwrap_or(false);
+        if !held {
+            announce_cext_drops(1);
+        }
     }
+}
+
+/// The depth in a [`CEXT_CALL_DEPTH`], and one object more in its count.
+const DEPTH_MASK: u64 = 0xffff_ffff;
+const HELD_ONE: u64 = 1 << 32;
+
+/// Tell the interpreter's loop of `n` objects in this thread's queue.
+#[cold]
+fn announce_cext_drops(n: usize) {
+    let _ = PENDING_CEXT_FLAG.try_with(|c| c.set(true));
+    PENDING_CEXT_COUNT.fetch_add(n, std::sync::atomic::Ordering::Release);
+    crate::hot_gates::set(crate::hot_gates::PENDING_CEXT);
+}
+
+/// How many objects of this thread's queue the loop hasn't been told of,
+/// which the caller answers for from now on.
+fn take_held_drops() -> usize {
+    CEXT_CALL_DEPTH
+        .try_with(|c| (c.replace(c.get() & DEPTH_MASK) >> 32) as usize)
+        .unwrap_or(0)
 }
 
 /// Process-wide count of parked C-dropped objects (RFC 0058 WS2): the
@@ -1211,7 +1248,15 @@ static PENDING_CEXT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::A
 
 /// Cheap probe for the eval-loop safe point: are any C-dropped objects
 /// awaiting a prompt-reap pass on this thread?
+#[inline]
 pub fn has_pending_cext_drops() -> bool {
+    // (Parked by a call that has ended, whose caller asks at once.)
+    if CEXT_CALL_DEPTH
+        .try_with(|c| c.get() & DEPTH_MASK == 0 && c.get() != 0)
+        .unwrap_or(false)
+    {
+        return true;
+    }
     if PENDING_CEXT_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return false;
     }
@@ -1223,8 +1268,13 @@ pub fn has_pending_cext_drops() -> bool {
 /// Drain this thread's queue of C-dropped objects.
 pub fn drain_pending_cext_drops() -> Vec<Object> {
     // Clear-drain-recheck (RFC 0059 WS2): see `drain_pending_finalizers`.
-    crate::hot_gates::clear(crate::hot_gates::PENDING_CEXT);
-    let _ = PENDING_CEXT_FLAG.try_with(|c| c.set(false));
+    let held = take_held_drops();
+    let announced = PENDING_CEXT_FLAG
+        .try_with(|c| c.replace(false))
+        .unwrap_or(false);
+    if announced {
+        crate::hot_gates::clear(crate::hot_gates::PENDING_CEXT);
+    }
     let taken: Vec<Object> = PENDING_CEXT_DROPS
         .try_with(|cell| {
             cell.try_borrow_mut()
@@ -1232,10 +1282,10 @@ pub fn drain_pending_cext_drops() -> Vec<Object> {
                 .unwrap_or_default()
         })
         .unwrap_or_default();
-    if !taken.is_empty() {
-        PENDING_CEXT_COUNT.fetch_sub(taken.len(), std::sync::atomic::Ordering::Release);
+    if taken.len() > held {
+        PENDING_CEXT_COUNT.fetch_sub(taken.len() - held, std::sync::atomic::Ordering::Release);
     }
-    if PENDING_CEXT_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
+    if announced && PENDING_CEXT_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
         crate::hot_gates::set(crate::hot_gates::PENDING_CEXT);
     }
     taken
@@ -1243,26 +1293,55 @@ pub fn drain_pending_cext_drops() -> Vec<Object> {
 
 /// RAII guard for one VM→C-extension transition; see [`enter_cext_call`].
 #[derive(Debug)]
-pub struct CextCallGuard(());
+pub struct CextCallGuard {
+    /// Whether the caller releases what the call dropped (with
+    /// `Interpreter::release_cext_drops`) before any bytecode runs, so that
+    /// the loop need not be told of it.
+    released: bool,
+}
 
 impl Drop for CextCallGuard {
+    #[inline]
     fn drop(&mut self) {
-        let _ = CEXT_CALL_DEPTH.try_with(|c| c.set(c.get().saturating_sub(1)));
+        let _ = CEXT_CALL_DEPTH.try_with(|c| {
+            let v = c.get();
+            if v & DEPTH_MASK == 0 {
+                return;
+            }
+            let v = v - 1;
+            if v != 0 && v & DEPTH_MASK == 0 && !self.released {
+                c.set(0);
+                announce_cext_drops((v >> 32) as usize);
+            } else {
+                c.set(v);
+            }
+        });
     }
 }
 
 /// Record that a C-extension call is now live on this thread's stack.
 /// The returned guard decrements the depth when dropped.
+#[inline]
 pub fn enter_cext_call() -> CextCallGuard {
     let _ = CEXT_CALL_DEPTH.try_with(|c| c.set(c.get() + 1));
-    CextCallGuard(())
+    CextCallGuard { released: false }
+}
+
+/// [`enter_cext_call`] by a caller that releases what the call dropped as soon
+/// as it has the call's result.
+#[inline]
+pub fn enter_released_cext_call() -> CextCallGuard {
+    let _ = CEXT_CALL_DEPTH.try_with(|c| c.set(c.get() + 1));
+    CextCallGuard { released: true }
 }
 
 /// Is any C-extension call live on this thread's stack? `false` means
 /// the VM is executing plain bytecode and no extension can hold a
 /// borrowed pointer across the current instruction.
 pub fn cext_call_active() -> bool {
-    CEXT_CALL_DEPTH.try_with(|c| c.get() > 0).unwrap_or(true)
+    CEXT_CALL_DEPTH
+        .try_with(|c| c.get() & DEPTH_MASK != 0)
+        .unwrap_or(true)
 }
 
 /// `True` once interpreter shutdown (finalizer sweep) has begun —

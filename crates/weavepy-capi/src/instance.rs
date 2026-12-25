@@ -63,6 +63,7 @@ pub fn install() {
     weavepy_vm::types::register_instance_body_free(free_instance_body_hook);
     weavepy_vm::types::register_instance_body_keep(crate::object::keep_instance_for_c);
     weavepy_vm::types::register_ext_construct(crate::dunder_shim::construct);
+    weavepy_vm::types::register_ext_type_type(crate::types::PyType_Type.as_ptr() as usize);
     weavepy_vm::types::register_ext_next(crate::dunder_shim::step);
     weavepy_vm::types::register_ext_item(crate::dunder_shim::item);
     // RFC 0076 WS1: let `sys.getrefcount` discount clones held only by
