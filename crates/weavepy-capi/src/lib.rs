@@ -98,6 +98,7 @@ pub mod ptrset;
 pub mod abi313;
 pub mod abi314;
 pub mod abstract_;
+mod addrmap;
 pub mod argparse;
 mod bare;
 mod boxes;

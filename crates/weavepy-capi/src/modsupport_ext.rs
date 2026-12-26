@@ -12,6 +12,7 @@ use weavepy_vm::sync::RefCell;
 use weavepy_vm::object::{DictData, DictKey, Object, PyModule};
 use weavepy_vm::sync::Rc;
 
+use crate::addrmap::AddrMap;
 use crate::object::{PyObject, PySsizeT};
 
 // ---------------------------------------------------------------------------
@@ -23,28 +24,14 @@ use crate::object::{PyObject, PySsizeT};
 /// `Rc` identity — the same key `MODULE_STATE` uses. Backs
 /// [`PyModule_GetDef`], which `_testsinglephase` uses to prove the def is
 /// process-global across re-imports.
-static DEF_BY_MODULE: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+static DEF_BY_MODULE: AddrMap = AddrMap::new();
 
 /// Record `module → def` (idempotent per module).
 pub(crate) fn register_module_def(module_key: usize, def: *mut c_void) {
     if def.is_null() {
         return;
     }
-    if let Ok(mut g) = DEF_BY_MODULE.lock() {
-        if !g.iter().any(|(k, _)| *k == module_key) {
-            g.push((module_key, def as usize));
-        }
-    }
-}
-
-fn module_native_key(module: *mut PyObject) -> Option<usize> {
-    if module.is_null() {
-        return None;
-    }
-    match unsafe { crate::object::clone_object(module) } {
-        Object::Module(rc) => Some(Rc::as_ptr(&rc) as usize),
-        _ => None,
-    }
+    DEF_BY_MODULE.get_or_insert(module_key, || def as usize);
 }
 
 /// `PyModule_GetDef(m)` — the `PyModuleDef` the module was created from,
@@ -52,19 +39,13 @@ fn module_native_key(module: *mut PyObject) -> Option<usize> {
 /// behaviour for modules created by `PyModule_New`.
 #[no_mangle]
 pub unsafe extern "C" fn PyModule_GetDef(module: *mut PyObject) -> *mut c_void {
-    let Some(key) = module_native_key(module) else {
+    let Some(key) = crate::wave5_pandas::module_state_key(module) else {
         crate::errors::set_type_error("PyModule_GetDef() argument must be a module");
         return core::ptr::null_mut();
     };
     DEF_BY_MODULE
-        .lock()
-        .ok()
-        .and_then(|g| {
-            g.iter()
-                .find(|(k, _)| *k == key)
-                .map(|&(_, d)| d as *mut c_void)
-        })
-        .unwrap_or(core::ptr::null_mut())
+        .get(key)
+        .map_or(core::ptr::null_mut(), |def| def as *mut c_void)
 }
 
 /// `PyModule_New(name)` — a bare module object with only `__name__` set.

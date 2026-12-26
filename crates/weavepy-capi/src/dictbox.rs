@@ -124,7 +124,7 @@ impl DictBoxes {
 
 /// Whether `o` is a value whose release no program can observe, and that
 /// refers to no other object.
-fn is_plain(o: &Object) -> bool {
+pub(crate) fn is_plain(o: &Object) -> bool {
     matches!(
         o,
         Object::None

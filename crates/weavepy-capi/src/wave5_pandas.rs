@@ -23,6 +23,7 @@ use std::ptr;
 
 use weavepy_vm::object::Object;
 
+use crate::addrmap::AddrMap;
 use crate::object::{PyObject, PySsizeT};
 use crate::types::PyTypeObject;
 
@@ -109,21 +110,31 @@ pub extern "C" fn PyThreadState_GetFrame(_tstate: *mut c_void) -> *mut PyObject 
 // `threading.Thread` — pandas' ujson encoder does both at run time — so a
 // per-thread registry would hand workers NULL state and re-run the
 // registration.
-static MODULE_STATE: std::sync::Mutex<Option<std::collections::HashMap<usize, Box<[u8]>>>> =
-    std::sync::Mutex::new(None);
+static MODULE_STATE: AddrMap = AddrMap::new();
 /// `PyState_FindModule` index: `PyModuleDef*` → a stable immortal C box
 /// for the module created from that def. CPython keys its
 /// `interp->modules_by_index` by `def->m_base.m_index`; the def pointer is
 /// the equivalent stable per-extension singleton and avoids mutating the
 /// caller's def. See [`register_find_module`] / [`PyState_FindModule`].
-static FIND_MODULE: std::sync::Mutex<Option<std::collections::HashMap<usize, usize>>> =
-    std::sync::Mutex::new(None);
+static FIND_MODULE: AddrMap = AddrMap::new();
 
 /// The native-identity key for a module's C pointer, or `None` if `module`
 /// does not resolve to a WeavePy `Object::Module`.
-fn module_state_key(module: *mut PyObject) -> Option<usize> {
+#[inline]
+pub(crate) fn module_state_key(module: *mut PyObject) -> Option<usize> {
     if module.is_null() {
         return None;
+    }
+    if crate::object::is_weavepy_owned(module)
+        && ptr::eq(
+            unsafe { (*module).ob_type },
+            crate::types::PyModule_Type.as_ptr(),
+        )
+    {
+        // SAFETY: a box of ours has its prefix.
+        if let Object::Module(rc) = unsafe { &(*crate::mirror::prefix_of(module)).obj } {
+            return Some(weavepy_vm::sync::Rc::as_ptr(rc) as usize);
+        }
     }
     match unsafe { crate::object::clone_object(module) } {
         Object::Module(rc) => Some(weavepy_vm::sync::Rc::as_ptr(&rc) as usize),
@@ -140,34 +151,18 @@ pub(crate) fn ensure_module_state(key: usize, size: usize) -> *mut c_void {
     if size == 0 {
         return ptr::null_mut();
     }
-    MODULE_STATE
-        .lock()
-        .ok()
-        .map(|mut g| {
-            let buf = g
-                .get_or_insert_with(std::collections::HashMap::new)
-                .entry(key)
-                .or_insert_with(|| vec![0u8; size].into_boxed_slice());
-            buf.as_mut_ptr() as *mut c_void
-        })
-        .unwrap_or(ptr::null_mut())
+    MODULE_STATE.get_or_insert(key, || {
+        Box::leak(vec![0u8; size].into_boxed_slice()).as_mut_ptr() as usize
+    }) as *mut c_void
 }
 
 /// `PyModule_GetState(module)` — the `m_size` state buffer allocated at module
 /// creation (see [`ensure_module_state`]), or NULL for a stateless module.
 #[no_mangle]
 pub extern "C" fn PyModule_GetState(module: *mut PyObject) -> *mut c_void {
-    let Some(key) = module_state_key(module) else {
-        return ptr::null_mut();
-    };
-    MODULE_STATE
-        .lock()
-        .ok()
-        .and_then(|mut g| {
-            g.as_mut()
-                .and_then(|m| m.get_mut(&key).map(|buf| buf.as_mut_ptr() as *mut c_void))
-        })
-        .unwrap_or(ptr::null_mut())
+    module_state_key(module)
+        .and_then(|key| MODULE_STATE.get(key))
+        .map_or(ptr::null_mut(), |at| at as *mut c_void)
 }
 
 /// Register the module created from single-phase `def` so a later
@@ -188,10 +183,7 @@ pub(crate) fn register_find_module(def: *mut c_void, module: Object) {
         return;
     }
     let key = def as usize;
-    if FIND_MODULE
-        .lock()
-        .is_ok_and(|g| g.as_ref().is_some_and(|m| m.contains_key(&key)))
-    {
+    if FIND_MODULE.get(key).is_some() {
         return;
     }
     let boxed = crate::object::into_owned(module);
@@ -202,10 +194,7 @@ pub(crate) fn register_find_module(def: *mut c_void, module: Object) {
     unsafe {
         (*boxed).ob_refcnt = crate::object::IMMORTAL_REFCNT;
     }
-    if let Ok(mut g) = FIND_MODULE.lock() {
-        g.get_or_insert_with(std::collections::HashMap::new)
-            .insert(key, boxed as usize);
-    }
+    FIND_MODULE.get_or_insert(key, || boxed as usize);
 }
 
 /// Drop the `PyState_FindModule` registration for `def`
@@ -215,11 +204,7 @@ pub(crate) fn unregister_find_module(def: *mut c_void) {
     if def.is_null() {
         return;
     }
-    if let Ok(mut g) = FIND_MODULE.lock() {
-        if let Some(m) = g.as_mut() {
-            m.remove(&(def as usize));
-        }
-    }
+    FIND_MODULE.remove(def as usize);
 }
 
 /// `PyState_FindModule(def)` — the module previously created from `def`
@@ -233,13 +218,8 @@ pub extern "C" fn PyState_FindModule(def: *mut c_void) -> *mut PyObject {
         return ptr::null_mut();
     }
     FIND_MODULE
-        .lock()
-        .ok()
-        .and_then(|g| {
-            g.as_ref()
-                .and_then(|m| m.get(&(def as usize)).map(|&p| p as *mut PyObject))
-        })
-        .unwrap_or(ptr::null_mut())
+        .get(def as usize)
+        .map_or(ptr::null_mut(), |m| m as *mut PyObject)
 }
 
 // ---------------------------------------------------------------------------

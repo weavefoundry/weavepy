@@ -174,8 +174,8 @@ pub unsafe fn slot_table_for(ty: *mut crate::types::PyTypeObject) -> Option<&'st
         return None;
     }
     let bx = ty as *const crate::types::PyTypeObjectBox;
-    let table_ptr = unsafe { &(*bx).slot_table };
-    Some(unsafe { &*(table_ptr as *const SlotTable) })
+    let table: &SlotTable = unsafe { &(*bx).slot_table };
+    Some(unsafe { &*(table as *const SlotTable) })
 }
 
 // ----------------------------------------------------------------

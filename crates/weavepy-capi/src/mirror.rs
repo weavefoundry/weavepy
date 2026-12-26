@@ -3391,6 +3391,9 @@ unsafe fn reconcile_lists() {
             let calls = CALLS.try_with(|c| c.replace((c.get() + 1) % CALLS_BETWEEN_NAPS));
             if calls == Ok(0) {
                 unsafe { lists.doze() };
+                if listsync_trace_enabled() {
+                    unsafe { lists.show() };
+                }
             }
             unsafe { lists.back_to_sleep() };
             return;
@@ -3518,16 +3521,22 @@ unsafe fn sync_held_list(p: *mut PyObject) {
     // flush and the buffer is already coherent — leave it untouched (no
     // allocation, no refcount churn). This is what keeps a flush at *every*
     // VM→C boundary affordable; only a genuinely mutated list pays to rebuild.
-    let fp = digest_objects(rc.borrow().iter());
-    if let Ok(g) = SEEDED_LISTS.lock() {
-        if let Some(map) = g.as_ref() {
-            if let Some(st) = map.get(p as usize) {
-                if st.rc_fp == Some(fp) {
+    //
+    // One that agrees is settled: C code that looks a list up in a
+    // dictionary, over and over in one call, comes here each time until it is.
+    let fp = {
+        let items = rc.borrow();
+        let fp = digest_objects(items.iter());
+        if let Ok(mut g) = SEEDED_LISTS.lock() {
+            if let Some(map) = g.as_mut() {
+                if map.get(p as usize).is_some_and(|st| st.rc_fp == Some(fp)) {
+                    unsafe { map.settle(p, &items) };
                     return;
                 }
             }
         }
-    }
+        fp
+    };
     let items: Vec<Object> = rc.borrow().clone();
     let n = items.len();
     let old_n = unsafe { list_size(p) }.max(0) as usize;
@@ -3709,9 +3718,14 @@ pub(crate) unsafe fn flush_other_lengths() {
         return;
     }
     let grown: Vec<usize> = match SEEDED_LISTS.lock() {
-        Ok(g) => match g.as_ref() {
-            Some(lists) if !unsafe { lists.lengths_agree() } => unsafe { lists.other_lengths() },
-            _ => return,
+        Ok(mut g) => match g.as_mut() {
+            None => return,
+            Some(lists) => {
+                if unsafe { lists.lengths_agree() } {
+                    return;
+                }
+                unsafe { lists.other_lengths() }
+            }
         },
         Err(()) => return,
     };

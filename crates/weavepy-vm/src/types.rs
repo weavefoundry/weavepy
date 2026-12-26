@@ -1295,6 +1295,10 @@ pub(crate) mod vm_key {
     /// The item at an index of an extension type's sequence (see
     /// `Interpreter::ext_item_direct`).
     pub(crate) const EXT_ITEM: u32 = 301;
+    /// An extension type's own attribute read.
+    pub(crate) const EXT_GETATTR: u32 = 302;
+    /// An extension type's own attribute store.
+    pub(crate) const EXT_SETATTR: u32 = 303;
 }
 
 /// A builtin type's pure constructor (see [`TypeObject::pure_new`]).
@@ -4081,6 +4085,120 @@ pub fn register_ext_construct(f: ExtConstruct) {
     let _ = EXT_CONSTRUCT.set(f);
 }
 
+/// The C struct sizes that a class tells of itself: `__basicsize__`,
+/// `__itemsize__`, `__dictoffset__`, and `__weakrefoffset__`.
+#[derive(Clone, Copy, Debug)]
+pub struct StructSizes {
+    pub basic: i64,
+    pub item: i64,
+    pub dict: i64,
+    pub weak: i64,
+}
+
+/// The sizes of a class that an extension defines.
+type ExtSizes = fn(&Rc<TypeObject>) -> Option<StructSizes>;
+static EXT_SIZES: std::sync::OnceLock<ExtSizes> = std::sync::OnceLock::new();
+
+/// Register the C-API layer's [`ExtSizes`]. Idempotent.
+pub fn register_ext_sizes(f: ExtSizes) {
+    let _ = EXT_SIZES.set(f);
+}
+
+/// CPython 3.14's sizes of the built-in class `name`.
+fn builtin_sizes(name: &str) -> Option<StructSizes> {
+    let (basic, item, dict, weak) = match name {
+        "object" => (16, 0, 0, 0),
+        "type" => (936, 40, 264, 368),
+        "int" | "bool" => (24, 4, 0, 0),
+        "float" => (24, 0, 0, 0),
+        "complex" => (32, 0, 0, 0),
+        "tuple" => (32, 8, 0, 0),
+        "str" => (64, 0, 0, 0),
+        "bytes" => (33, 1, 0, 0),
+        "bytearray" => (56, 0, 0, 0),
+        "list" | "slice" | "super" => (40, 0, 0, 0),
+        "dict" | "range" => (48, 0, 0, 0),
+        "set" | "frozenset" => (200, 0, 0, 192),
+        "property" => (64, 0, 0, 0),
+        "staticmethod" | "classmethod" => (32, 0, 24, 0),
+        "memoryview" => (144, 8, 0, 136),
+        "BaseException" => (72, 0, 16, 0),
+        "OSError" => (112, 0, 16, 0),
+        _ => return None,
+    };
+    Some(StructSizes {
+        basic,
+        item,
+        dict,
+        weak,
+    })
+}
+
+/// What the instances of `t` would take in CPython.
+pub fn struct_sizes(t: &Rc<TypeObject>) -> StructSizes {
+    if t.from_c_spec.get() || t.c_ext_ptr.get() != 0 {
+        if let Some(sizes) = EXT_SIZES.get().and_then(|f| f(t)) {
+            return sizes;
+        }
+    }
+    if t.flags.is_builtin {
+        if let Some(sizes) = builtin_sizes(&t.name) {
+            return sizes;
+        }
+    }
+    // (The base with the largest struct is the one that the class extends.)
+    let mut sizes = StructSizes {
+        basic: 16,
+        item: 0,
+        dict: 0,
+        weak: 0,
+    };
+    for base in t.bases.borrow().iter() {
+        let of = struct_sizes(base);
+        if of.basic > sizes.basic {
+            sizes = StructSizes {
+                dict: if of.dict == 0 { sizes.dict } else { of.dict },
+                weak: if of.weak == 0 { sizes.weak } else { of.weak },
+                ..of
+            };
+        } else {
+            sizes.dict = if sizes.dict == 0 { of.dict } else { sizes.dict };
+            sizes.weak = if sizes.weak == 0 { of.weak } else { sizes.weak };
+        }
+    }
+    if t.flags.is_builtin {
+        sizes.basic = sizes.basic.max(32);
+        return sizes;
+    }
+    let slots = t.slot_names.borrow();
+    let named = slots
+        .iter()
+        .filter(|n| *n != "__dict__" && *n != "__weakref__")
+        .count();
+    sizes.basic += 8 * named as i64;
+    if sizes.dict == 0 && t.has_managed_dict() {
+        sizes.dict = -1;
+    }
+    if sizes.weak == 0 && sizes.item == 0 && t.adds_own_weakref() {
+        sizes.weak = -32;
+    }
+    sizes
+}
+
+/// Whether a `__new__` is an extension's own `tp_new`.
+type ExtNew = fn(&Rc<crate::object::BuiltinFn>) -> bool;
+static EXT_NEW: std::sync::OnceLock<ExtNew> = std::sync::OnceLock::new();
+
+/// Register the C-API layer's [`ExtNew`]. Idempotent.
+pub fn register_ext_new(f: ExtNew) {
+    let _ = EXT_NEW.set(f);
+}
+
+/// See [`ExtNew`].
+pub(crate) fn is_ext_new(b: &Rc<crate::object::BuiltinFn>) -> bool {
+    EXT_NEW.get().is_some_and(|f| f(b))
+}
+
 /// Whether the extension type `cls`'s own type is exactly `type`, as the C
 /// struct has it now (an extension may give it another at any time).
 #[cfg(feature = "jit")]
@@ -4181,7 +4299,7 @@ pub(crate) fn ext_call_kw() -> Option<ExtCallKw> {
 }
 
 /// The keys of [`vm_key`]'s `EXT_` block, from its first.
-const EXT_KEYS: usize = (vm_key::EXT_ITEM - vm_key::EXT_BINOP + 1) as usize;
+const EXT_KEYS: usize = (vm_key::EXT_SETATTR - vm_key::EXT_BINOP + 1) as usize;
 
 /// The C slots found behind an extension type's special methods, by their
 /// `vm_key`, for the version of the class they were found in.
@@ -6795,16 +6913,22 @@ impl PyInstance {
         ))
     }
 
-    /// The message (`None` without one) of an exception that has only that, and at most a
-    /// traceback, which it loses: an instance to raise again as if it were
-    /// new. `None`, with nothing done, for any other.
+    /// The message (`None` without one) of an exception that has only that, and
+    /// at most a traceback and an `AttributeError`'s `name` and `obj`, which it
+    /// loses: an instance to raise again as if it were new. `None`, with
+    /// nothing done, for any other.
     pub fn exception_renewed(&self) -> Option<Object> {
         if self.dict.has_any() {
             return None;
         }
+        let about = std::ptr::eq(
+            self.cls_raw(),
+            Rc::as_ptr(&crate::builtin_types::builtin_types().attribute_error),
+        );
         let mut slots = self.slots.try_borrow_mut().ok()?;
         for (k, v) in slots.iter() {
-            let known = matches!(&k.0, Object::Str(s) if matches!(&**s, "args" | "__traceback__"));
+            let known = matches!(&k.0, Object::Str(s)
+                if matches!(&**s, "args" | "__traceback__") || about && matches!(&**s, "name" | "obj"));
             // (A `StopIteration()` has a `value` of `None`.)
             let empty =
                 matches!(v, Object::None) && matches!(&k.0, Object::Str(s) if &**s == "value");
@@ -6820,11 +6944,17 @@ impl PyInstance {
             },
             _ => return None,
         };
+        let of = if about {
+            let (name, obj) = slots.laid_out_pair_mut("name", "obj")?;
+            Some([name, obj].map(|v| std::mem::replace(v, Object::Unbound)))
+        } else {
+            None
+        };
         let old = slots
             .exc_tail_mut(ExcTail::Traceback)
             .map(|tb| std::mem::replace(tb, Object::Unbound));
         drop(slots);
-        drop(old);
+        drop((old, of));
         Some(text)
     }
 

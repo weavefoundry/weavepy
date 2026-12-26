@@ -244,7 +244,123 @@ pub struct PyTypeObjectBox {
     pub head: PyTypeObject,
     pub owned_name: Vec<u8>,
     /// O(1)-lookup table of slot pointers populated at FromSpec time.
-    pub slot_table: SlotTable,
+    /// (Out of line: a class's block is `type`'s size to C, and a metaclass
+    /// of C's keeps fields of its own past that.)
+    pub slot_table: Box<SlotTable>,
+}
+
+const _: () = assert!(std::mem::size_of::<PyTypeObjectBox>() <= HEAP_TYPE_BYTES);
+
+/// `sizeof(PyHeapTypeObject)`: `type.__basicsize__`.
+pub(crate) const HEAP_TYPE_BYTES: usize = 936;
+
+/// Put `bx`, a class whose metaclass is `meta`, where it stays: in a block as
+/// large as the metaclass says, or one of those it derives from, zeroed past
+/// what `bx` takes.
+fn leak_type(bx: PyTypeObjectBox, meta: &Rc<TypeObject>) -> &'static mut PyTypeObjectBox {
+    let of_meta = meta
+        .mro
+        .borrow()
+        .iter()
+        .filter_map(find_type_ptr)
+        .map(|p| unsafe { (*p).tp_basicsize }.max(0) as usize)
+        .max()
+        .unwrap_or(0);
+    let layout = std::alloc::Layout::from_size_align(of_meta.max(HEAP_TYPE_BYTES), 16)
+        .expect("a class's size");
+    // SAFETY: at least as large as `bx`, and aligned for it.
+    unsafe {
+        let at = std::alloc::alloc_zeroed(layout).cast::<PyTypeObjectBox>();
+        if at.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        at.write(bx);
+        &mut *at
+    }
+}
+
+/// `type.__new__`, C's: the class of the metaclass `mcs` from the name, the
+/// bases, and the dictionary in `args`. (protobuf's metaclass calls it for
+/// each class of messages.)
+unsafe extern "C" fn type_tp_new(
+    mcs: *mut PyTypeObject,
+    args: *mut PyObject,
+    kwds: *mut PyObject,
+) -> *mut PyObject {
+    let (Object::Type(meta), Object::Tuple(items)) = (unsafe {
+        (
+            crate::object::clone_object(mcs.cast()),
+            crate::object::clone_object(args),
+        )
+    }) else {
+        crate::errors::set_type_error("type.__new__(X): X is not a type object");
+        return ptr::null_mut();
+    };
+    let kwargs = unsafe { keyword_pairs(kwds) };
+    let made = crate::interp::ensure_active(|| {
+        crate::interp::with_interp_mut(|interp| interp.type_new_public(meta, &items, &kwargs))
+    });
+    match made {
+        Some(Ok(cls)) => crate::object::into_owned(cls),
+        Some(Err(e)) => {
+            crate::errors::set_pending_from_runtime(e);
+            ptr::null_mut()
+        }
+        None => {
+            crate::errors::set_type_error("type.__new__: no active interpreter");
+            ptr::null_mut()
+        }
+    }
+}
+
+/// See [`weavepy_vm::types::register_ext_sizes`].
+pub(crate) fn sizes_of_ext(t: &Rc<TypeObject>) -> Option<weavepy_vm::types::StructSizes> {
+    let p = find_type_ptr(t)?;
+    // SAFETY: a class's struct isn't freed.
+    let p = unsafe { &*p };
+    Some(weavepy_vm::types::StructSizes {
+        basic: p.tp_basicsize as i64,
+        item: p.tp_itemsize as i64,
+        dict: p.tp_dictoffset as i64,
+        weak: p.tp_weaklistoffset as i64,
+    })
+}
+
+/// Whether `slot`, a `tp_new`, is [`type_tp_new`].
+pub(crate) fn is_type_new(slot: *mut c_void) -> bool {
+    slot == type_tp_new as *mut c_void
+}
+
+/// The `tp_new` that a class of the program's derived from `type` has: that of
+/// the first of its bases with one of C's own, or `type`'s.
+fn metaclass_new(t: &Rc<TypeObject>) -> *mut c_void {
+    let of_base = t
+        .mro
+        .borrow()
+        .iter()
+        .skip(1)
+        .filter_map(find_type_ptr)
+        .map(|p| unsafe { (*p).tp_new })
+        .find(|new| !new.is_null());
+    of_base.unwrap_or(type_tp_new as *mut c_void)
+}
+
+/// The keyword arguments in the dictionary `kwds`, which may be null.
+unsafe fn keyword_pairs(kwds: *mut PyObject) -> Vec<(String, Object)> {
+    if kwds.is_null() {
+        return Vec::new();
+    }
+    match unsafe { crate::object::clone_object(kwds) } {
+        Object::Dict(rc) => rc
+            .borrow()
+            .iter()
+            .filter_map(|(k, v)| match &k.0 {
+                Object::Str(s) => Some((s.to_string(), v.clone())),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Convenience cast.
@@ -602,6 +718,7 @@ pub fn init_static_types() {
         // metaclasses that chain `PyType_Type.tp_init(...)` off the
         // struct (torch's `THPVariableMetaType_init`).
         (*PyType_Type.as_ptr()).tp_init = type_tp_init as *mut c_void;
+        (*PyType_Type.as_ptr()).tp_new = type_tp_new as *mut c_void;
         (*PyBaseObject_Type.as_ptr()).tp_init = object_tp_init as *mut c_void;
     }
 
@@ -1314,21 +1431,7 @@ unsafe extern "C" fn type_tp_call(
                 other => vec![other],
             }
         };
-        let kw_pairs: Vec<(String, Object)> = if kwds.is_null() {
-            Vec::new()
-        } else {
-            match unsafe { crate::object::clone_object(kwds) } {
-                Object::Dict(rc) => rc
-                    .borrow()
-                    .iter()
-                    .filter_map(|(k, v)| match &k.0 {
-                        Object::Str(s) => Some((s.to_string(), v.clone())),
-                        _ => None,
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            }
-        };
+        let kw_pairs = unsafe { keyword_pairs(kwds) };
         if env_flag!("WEAVEPY_TRACE_CALL") {
             eprintln!(
                 "[TYPE_TP_CALL] cls={} nargs={} nkw={}",
@@ -2545,12 +2648,12 @@ pub(crate) fn synth_type_for_class(cls: &Rc<TypeObject>) -> Option<*mut PyTypeOb
 
     synth_protocol_slots(&mut ty, cls);
 
-    let bx = Box::new(PyTypeObjectBox {
+    let bx = PyTypeObjectBox {
         head: ty,
         owned_name,
-        slot_table: SlotTable::empty(),
-    });
-    let leaked = Box::leak(bx);
+        slot_table: Box::new(SlotTable::empty()),
+    };
+    let leaked = leak_type(bx, &cls.metaclass_or_type());
     let p = &mut leaked.head as *mut PyTypeObject;
     register_heap_type(p);
     // RFC 0069 WS5: publish faithful `tp_bases` / `tp_mro` post-
@@ -3011,7 +3114,9 @@ pub fn install_user_type(t: &Rc<TypeObject>) -> *mut PyTypeObject {
     // carry a faithful C `tp_new` worth inheriting; a non-inline base keeps
     // the generic allocator (the shim still forwards to the base's captured
     // slot for those, unchanged).
-    let tp_new_slot: *mut c_void = if base_inline {
+    let tp_new_slot: *mut c_void = if t.is_type_subclass() {
+        metaclass_new(t)
+    } else if base_inline {
         let inherited = base_ptr
             .filter(|bp| !bp.is_null())
             .map(|bp| unsafe { (*bp).tp_new })
@@ -3024,7 +3129,7 @@ pub fn install_user_type(t: &Rc<TypeObject>) -> *mut PyTypeObject {
     } else {
         new_fp as *mut c_void
     };
-    let bx = Box::new(PyTypeObjectBox {
+    let bx = PyTypeObjectBox {
         head: PyTypeObject {
             head: PyObject {
                 ob_refcnt: IMMORTAL_REFCNT,
@@ -3042,9 +3147,9 @@ pub fn install_user_type(t: &Rc<TypeObject>) -> *mut PyTypeObject {
             ..PyTypeObject::new_zeroed()
         },
         owned_name,
-        slot_table: SlotTable::empty(),
-    });
-    let p = Box::leak(bx);
+        slot_table: Box::new(SlotTable::empty()),
+    };
+    let p = leak_type(bx, &t.metaclass_or_type());
     // Derive the C-level protocol slots (`tp_as_mapping`/`mp_subscript`,
     // `tp_call`, `tp_iter`, …) from the class's dunders so an extension that
     // reads them straight off `Py_TYPE(obj)` (Cython's inlined subscript /
@@ -3549,7 +3654,7 @@ pub unsafe extern "C" fn PyType_FromSpecWithBases(
 
 #[no_mangle]
 pub unsafe extern "C" fn PyType_FromMetaclass(
-    _metaclass: *mut PyTypeObject,
+    metaclass: *mut PyTypeObject,
     _module: *mut PyObject,
     spec: *mut PyType_Spec,
     bases: *mut PyObject,
@@ -3762,6 +3867,11 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
         }
     };
     ty.from_c_spec.set(true);
+    if let Some(meta) = unsafe { bridge_or_ready(metaclass) } {
+        ty.set_metaclass(meta);
+    }
+    let meta = ty.metaclass_or_type();
+    let meta_ptr = metaclass_ptr(&ty);
     if spec_ref.flags & PY_TPFLAGS_METHOD_DESCRIPTOR != 0 {
         weavepy_vm::types::note_ext_methods(&ty);
     }
@@ -3793,11 +3903,11 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
     // classified correctly by an extension's inlined `tp_flags` reads.
     let subclass_flags = fast_subclass_flags(&ty);
     register_methods(&ty, &methods);
-    let bx = Box::new(PyTypeObjectBox {
+    let bx = PyTypeObjectBox {
         head: PyTypeObject {
             head: PyObject {
                 ob_refcnt: IMMORTAL_REFCNT,
-                ob_type: PyType_Type.as_ptr(),
+                ob_type: meta_ptr,
             },
             tp_name: owned_name.as_ptr() as *const c_char,
             tp_basicsize: spec_ref.basicsize as PySsizeT,
@@ -3811,9 +3921,9 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
             ..PyTypeObject::new_zeroed()
         },
         owned_name,
-        slot_table,
-    });
-    let leaked = Box::leak(bx);
+        slot_table: Box::new(slot_table),
+    };
+    let leaked = leak_type(bx, &meta);
     let ty_ptr = &mut leaked.head as *mut PyTypeObject;
     defining_class.store(ty_ptr as usize, std::sync::atomic::Ordering::Relaxed);
     register_heap_type(ty_ptr);

@@ -3130,14 +3130,14 @@ fn slot_sizeof(args: &[Object]) -> Result<Object, RuntimeError> {
         Object::Int(_) | Object::Long(_) | Object::Bool(_) => {
             let bits = o.as_bigint().expect("int-like").bits();
             let ndigits = (bits.max(1)).div_ceil(30) as i64;
-            28 + 4 * ndigits
+            24 + 4 * ndigits
         }
         Object::Instance(inst) => {
             if let Some(native) = inst.native.get() {
                 if native.is_int_like() {
                     let bits = native.as_bigint().expect("int-like").bits();
                     let ndigits = (bits.max(1)).div_ceil(30) as i64;
-                    return Ok(Object::Int(28 + 4 * ndigits));
+                    return Ok(Object::Int(24 + 4 * ndigits));
                 }
             }
             16 + 8 * inst.attr_count() as i64

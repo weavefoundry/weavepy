@@ -1201,6 +1201,12 @@ impl InstDict {
         self.lazy.get()
     }
 
+    /// How many split values there are: `None` while they are borrowed.
+    #[inline]
+    pub(crate) fn split_len(&self) -> Option<usize> {
+        self.split.try_borrow().ok().map(|s| s.len())
+    }
+
     /// The split values, exclusively.
     #[inline]
     pub fn split_mut(&mut self) -> &mut SplitValues {

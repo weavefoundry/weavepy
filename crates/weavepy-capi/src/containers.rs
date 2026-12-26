@@ -937,6 +937,22 @@ pub unsafe extern "C" fn PyDict_GetItem(d: *mut PyObject, k: *mut PyObject) -> *
 /// `d` and `k` must be null or live.
 #[inline]
 pub(crate) unsafe fn dict_item(d: *mut PyObject, k: *mut PyObject) -> Option<*mut PyObject> {
+    unsafe { dict_item_as::<false>(d, k) }
+}
+
+/// [`dict_item`], but for a value found that isn't a borrowed reference if
+/// `OWNED`: the dictionary keeps no box then for a number or a text. (For
+/// anything else it does: C may know an object that is in the dictionary by
+/// its address, as pydantic does in walking a schema, and no other object can
+/// have that as long as this one is there.)
+///
+/// # Safety
+/// `d` and `k` must be null or live.
+#[inline]
+pub(crate) unsafe fn dict_item_as<const OWNED: bool>(
+    d: *mut PyObject,
+    k: *mut PyObject,
+) -> Option<*mut PyObject> {
     if d.is_null() || k.is_null() {
         unsafe { crate::errors::PyErr_BadInternalCall() };
         return None;
@@ -946,21 +962,43 @@ pub(crate) unsafe fn dict_item(d: *mut PyObject, k: *mut PyObject) -> Option<*mu
         return None;
     };
     let key = unsafe { Arg::new(k) };
-    let p = dict_lend(d, &dict, &key).ok()?;
+    let p = match in_dict(d, &dict, &key).ok()? {
+        InDict::Missing => ptr::null_mut(),
+        InDict::Boxed(p) if OWNED => {
+            unsafe { crate::object::Py_IncRef(p) };
+            p
+        }
+        InDict::Boxed(p) => p,
+        InDict::Value(_, _, value) if OWNED && crate::dictbox::is_plain(&value) => {
+            crate::object::into_owned(value)
+        }
+        InDict::Value(at, own, value) => {
+            let p = dict_new_value(d, at, own.as_ref().unwrap_or(&key), value);
+            if OWNED {
+                unsafe { crate::object::Py_IncRef(p) };
+            }
+            p
+        }
+    };
     engine_dict_trace("GET", d, &key, !p.is_null(), p);
     Some(p)
 }
 
-/// The box of what `dict`, the dictionary behind `d`, holds under `key`: a
-/// *borrowed* reference, null if there's no such key, and `Err` with the
+/// What a dictionary holds under a key.
+enum InDict {
+    Missing,
+    /// A box that lasts, or that is kept with the dictionary: borrowed.
+    Boxed(*mut PyObject),
+    /// The entry's place, its key if that isn't the one looked for, and the
+    /// value, for which there's no box yet.
+    Value(usize, Option<Object>, Object),
+}
+
+/// What `dict`, the dictionary behind `d`, holds under `key`: `Err` with the
 /// error set.
 #[inline]
-fn dict_lend(
-    d: *mut PyObject,
-    dict: &RefCell<DictData>,
-    key: &Object,
-) -> Result<*mut PyObject, ()> {
-    let (at, value) = {
+fn in_dict(d: *mut PyObject, dict: &RefCell<DictData>, key: &Object) -> Result<InDict, ()> {
+    let (at, own, value) = {
         let table = dict.borrow();
         let found = match key {
             // A class (`dtype_of[type(x)]`): no other key is equal to it.
@@ -975,27 +1013,50 @@ fn dict_lend(
                 // SAFETY: an entry the lookup gave, of a table still borrowed.
                 let value = unsafe { table.value_at_unchecked(at) };
                 if let Some(p) = crate::mirror::immortal_box(value) {
-                    return Ok(p);
+                    return Ok(InDict::Boxed(p));
                 }
                 if !matches!(value, Object::List(_)) {
                     if let Some(p) = crate::dictbox::lent(d, at, key, value) {
-                        return Ok(p);
+                        return Ok(InDict::Boxed(p));
                     }
+                    return Ok(InDict::Value(at, None, value.clone()));
                 }
-                (at, value.clone())
+                (at, None, value.clone())
             }
-            Some(Err(_)) => return Ok(ptr::null_mut()),
+            Some(Err(_)) => return Ok(InDict::Missing),
             None => {
                 drop(table);
                 // (The dict's own key names the entry.)
-                return Ok(match crate::peek::dict_find_slow(dict, key)? {
-                    Some((at, own, value)) => dict_borrowed_box(d, at, &own, value),
-                    None => ptr::null_mut(),
-                });
+                match crate::peek::dict_find_slow(dict, key)? {
+                    Some((at, own, value)) => (at, Some(own), value),
+                    None => return Ok(InDict::Missing),
+                }
             }
         }
     };
-    Ok(dict_borrowed_box(d, at, key, value))
+    Ok(
+        match boxed_value(d, at, own.as_ref().unwrap_or(key), &value) {
+            Some(p) => InDict::Boxed(p),
+            None => InDict::Value(at, own, value),
+        },
+    )
+}
+
+/// The box that lasts, or that is kept, for `value`, the entry `at`'s.
+fn boxed_value(
+    dict: *mut PyObject,
+    at: usize,
+    key: &Object,
+    value: &Object,
+) -> Option<*mut PyObject> {
+    if let Some(p) = crate::mirror::immortal_box(value) {
+        return Some(p);
+    }
+    let p = crate::dictbox::lent(dict, at, key, value)?;
+    Some(match value {
+        Object::List(_) => reuse_box(p),
+        _ => p,
+    })
 }
 
 /// Return a *borrowed* (non-incref'd) box for a dict value: the canonical
@@ -1003,16 +1064,14 @@ fn dict_lend(
 /// kept with the dict so it lives as long (the borrowed-reference
 /// contract). RFC 0046, wave 4.
 fn dict_borrowed_box(dict: *mut PyObject, at: usize, key: &Object, value: Object) -> *mut PyObject {
-    if let Some(p) = crate::mirror::immortal_box(&value) {
-        return p;
+    match boxed_value(dict, at, key, &value) {
+        Some(p) => p,
+        None => dict_new_value(dict, at, key, value),
     }
-    if let Some(p) = crate::dictbox::lent(dict, at, key, &value) {
-        return if matches!(value, Object::List(_)) {
-            reuse_box(p)
-        } else {
-            p
-        };
-    }
+}
+
+/// A box for `value`, the entry `at`'s, which is kept with the dictionary.
+fn dict_new_value(dict: *mut PyObject, at: usize, key: &Object, value: Object) -> *mut PyObject {
     dict_new_box(dict, at, key, crate::dictbox::Side::Value, value)
 }
 
@@ -1088,7 +1147,13 @@ pub unsafe extern "C" fn PyDict_GetItemString(d: *mut PyObject, k: *const c_char
         return ptr::null_mut();
     };
     let key = unsafe { text_key(k) };
-    dict_lend(d, &dict, &key).unwrap_or(ptr::null_mut())
+    match in_dict(d, &dict, &key) {
+        Ok(InDict::Boxed(p)) => p,
+        Ok(InDict::Value(at, own, value)) => {
+            dict_new_value(d, at, own.as_ref().unwrap_or(&key), value)
+        }
+        Ok(InDict::Missing) | Err(()) => ptr::null_mut(),
+    }
 }
 
 #[no_mangle]

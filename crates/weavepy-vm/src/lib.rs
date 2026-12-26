@@ -40324,6 +40324,74 @@ impl Interpreter {
         }
     }
 
+    /// The C slot that reads the attributes of `obj`, an instance of an
+    /// extension's type with one of its own (a wrapt proxy, a Cython class
+    /// with a `__getattr__`, a structure of cffi's), when nothing between the
+    /// two redefines it.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub(crate) fn ext_getattr(obj: &Object) -> Option<crate::types::ExtDirect> {
+        let kind = match obj {
+            Object::Instance(inst) if inst.c_body.is_struct() => &inst.cls_raw().getattribute_kind,
+            Object::Foreign(soul) => &crate::foreign::class(soul)?.getattribute_kind,
+            _ => return None,
+        };
+        if kind.get() == 1 {
+            return None;
+        }
+        Self::ext_direct(obj, crate::types::vm_key::EXT_GETATTR, "__getattribute__")
+    }
+
+    /// The C slot that stores the attributes of `obj`, as
+    /// [`Self::ext_getattr`]'s reads them.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn ext_setattr(obj: &Object) -> Option<crate::types::ExtDirect> {
+        Self::ext_direct(obj, crate::types::vm_key::EXT_SETATTR, "__setattr__")
+    }
+
+    /// `getattr(obj, name, default)` by [`Self::ext_getattr`]'s slot, or with
+    /// an `Unbound` default `hasattr(obj, name)`. (Not where a Python class
+    /// derived from the type has a `__getattr__`.)
+    #[cfg(feature = "jit")]
+    pub(crate) fn ext_getattr_or(
+        slot: crate::types::ExtDirect,
+        obj: &Object,
+        name: &Object,
+        default: &Object,
+    ) -> Result<Object, RuntimeError> {
+        let v = slot.call(&[obj.clone(), name.clone(), default.clone()])?;
+        Ok(match default {
+            Object::Unbound => Object::Bool(!matches!(v, Object::Unbound)),
+            _ => v,
+        })
+    }
+
+    /// `obj.name` by [`Self::ext_getattr`]'s slot, and then by a
+    /// `__getattr__` that a Python class derived from the type has.
+    #[cfg(feature = "jit")]
+    pub(crate) fn ext_getattr_with(
+        &mut self,
+        slot: crate::types::ExtDirect,
+        obj: &Object,
+        name: &Object,
+    ) -> Result<Object, RuntimeError> {
+        let r = slot.call(&[obj.clone(), name.clone()]);
+        match (&r, obj, name) {
+            (Err(e), Object::Instance(inst), Object::Str(n)) if self.is_attribute_error(e) => {
+                let cls = inst.cls_raw();
+                let hook = cls.dunder(crate::types::Dunder::GetAttr).present();
+                match hook.then(|| cls.lookup("__getattr__")).flatten() {
+                    Some(hook) if !matches!(hook, Object::Builtin(_)) => {
+                        self.call_getattr_hook(obj, hook, n)
+                    }
+                    _ => r,
+                }
+            }
+            _ => r,
+        }
+    }
+
     /// The memoized plan of `cls` when it is an extension's type that a call
     /// constructs through the C slot behind its own `__new__`, with nothing
     /// for `instantiate` to look at first and nothing observing calls.
@@ -47611,6 +47679,7 @@ impl Interpreter {
             "__basicsize__",
             "__class__",
             "__dict__",
+            "__dictoffset__",
             "__dir__",
             "__doc__",
             "__flags__",
@@ -47623,6 +47692,7 @@ impl Interpreter {
             "__text_signature__",
             "__type_params__",
             "__weakref__",
+            "__weakrefoffset__",
         ];
         static KNOWN: std::sync::OnceLock<crate::fasthash::FxHashMap<&'static str, bool>> =
             std::sync::OnceLock::new();
@@ -57148,46 +57218,12 @@ impl Interpreter {
             // reads stay live.
             "__dict__" => return Ok(Object::MappingProxy(ty.dict.clone())),
             "__flags__" => return Ok(Object::Int(type_dunder_flags(ty))),
-            // CPython `tp_basicsize`/`tp_itemsize`. Only `int` reports a
-            // nonzero itemsize among the types tests interrogate
-            // (`test_long.test___sizeof__` cross-checks it against
-            // `sys.int_info.sizeof_digit`); the generic basicsize is the
-            // `object` header. These are advisory on WeavePy (no C layout),
-            // but the invariants tests assert must hold.
-            "__itemsize__" => {
-                // Inherited from `int` like CPython's tp_itemsize
-                // (test_long asserts `MyInt.__itemsize__ ==
-                // sys.int_info.sizeof_digit` for an int subclass).
-                let int_like = ty.name == "int" || ty.mro.borrow().iter().any(|b| b.name == "int");
-                if int_like {
-                    return Ok(Object::Int(4));
-                }
-                // Variable-length builtins carry a per-item stride
-                // (CPython: one pointer for tuple, one byte for bytes, …),
-                // inherited by subclasses like tp_itemsize is.
-                // test_types.test_internal_sizes asserts tuple's is > 0.
-                let derives = |n: &str| ty.name == n || ty.mro.borrow().iter().any(|b| b.name == n);
-                let itemsize: i64 = if derives("tuple") || derives("frozenset") {
-                    8
-                } else {
-                    i64::from(derives("bytes") || derives("str"))
-                };
-                return Ok(Object::Int(itemsize));
-            }
-            "__basicsize__" => {
-                let int_like = ty.name == "int" || ty.mro.borrow().iter().any(|b| b.name == "int");
-                let size: i64 = if int_like {
-                    // Keep `MyInt(v).__sizeof__() == MyInt.__basicsize__ +
-                    // 4 * ndigits` self-consistent with slot_sizeof's 28.
-                    28
-                } else {
-                    match ty.name.as_str() {
-                        "object" => 16,
-                        _ => 32,
-                    }
-                };
-                return Ok(Object::Int(size));
-            }
+            // (No layout of WeavePy's own; but C code finds its fields
+            // with these.)
+            "__basicsize__" => return Ok(Object::Int(crate::types::struct_sizes(ty).basic)),
+            "__itemsize__" => return Ok(Object::Int(crate::types::struct_sizes(ty).item)),
+            "__dictoffset__" => return Ok(Object::Int(crate::types::struct_sizes(ty).dict)),
+            "__weakrefoffset__" => return Ok(Object::Int(crate::types::struct_sizes(ty).weak)),
             "__subclasses__" => {
                 // On `type` itself the lookup lands in the type's *own*
                 // MRO, so CPython returns the raw descriptor unbound —
@@ -77198,6 +77234,21 @@ impl Interpreter {
         name: &str,
         value: Option<Object>,
     ) -> Result<(), RuntimeError> {
+        // (`object`'s own `__class__` setter would come back here. An
+        // object of C's making has a class that can't be changed, unless C
+        // does it itself.)
+        if name == "__class__" {
+            return Err(type_error(match &value {
+                None => "can't delete __class__ attribute".to_owned(),
+                Some(Object::Type(_)) => "__class__ assignment only supported for mutable types \
+                                          or ModuleType subclasses"
+                    .to_owned(),
+                Some(v) => format!(
+                    "__class__ must be set to a class, not '{}' object",
+                    v.type_name_owned()
+                ),
+            }));
+        }
         let cls = crate::builtins::class_of(obj);
         let attr = cls.lookup(name);
         match &attr {
@@ -79150,10 +79201,13 @@ impl Interpreter {
                     // `type.__new__(mcs, name, bases, ns)` — invoked from
                     // user metaclasses via `super().__new__(...)`. Route
                     // to the actual type-construction path so the class
-                    // ends up wired with the right metaclass.
+                    // ends up wired with the right metaclass. (Not for the
+                    // `tp_new` that a metaclass of C's has.)
                     if b.name == "__new__" && args.len() == 4 && !is_object_new(b) {
                         if let Object::Type(mcs) = &args[0] {
-                            if mcs.is_subclass_of(&builtin_types().type_) {
+                            if mcs.is_subclass_of(&builtin_types().type_)
+                                && !crate::types::is_ext_new(b)
+                            {
                                 // Bare `type.__new__`: build the class but do
                                 // not run the metaclass `__init__` (the
                                 // caller's `type.__call__` / `build_class`
@@ -81906,8 +81960,10 @@ impl Interpreter {
             // Run `__init__` if a user `__new__` was used (the
             // dynamic_type_call_with_meta path already invokes
             // __init__ when it falls through to the default).
+            // (And, as `type.__call__` has it, only on a class that is an
+            // instance of the metaclass: C's may build one of another.)
             if let Some(new_fn) = new_method.as_ref() {
-                if !is_type_new_sentinel {
+                if !is_type_new_sentinel && ty.metaclass_or_type().is_subclass_of(&metaclass) {
                     let _ = new_fn;
                     if let Some(init) = metaclass.lookup("__init__") {
                         // Only a Python metaclass `__init__` consumes the
@@ -82206,6 +82262,23 @@ impl Interpreter {
         self.dynamic_type_call_with_meta(winner, args, kwargs, true)
     }
 
+    /// C's `PyType_Type.tp_new(mcs, args, kwargs)`: the class alone, no
+    /// `__init__` run.
+    pub fn type_new_public(
+        &mut self,
+        mcs: Rc<TypeObject>,
+        args: &[Object],
+        kwargs: &[(String, Object)],
+    ) -> Result<Object, RuntimeError> {
+        if args.len() != 3 {
+            return Err(type_error(format!(
+                "type.__new__() takes exactly 3 arguments ({} given)",
+                args.len()
+            )));
+        }
+        self.dynamic_type_call_with_meta(mcs, args, kwargs, false)
+    }
+
     /// `metaclass(name, bases, ns)` — the three-arg form that
     /// builds a new class. Used by `type(name, bases, ns)`, by
     /// custom metaclasses, and by the build_class path when the
@@ -82238,7 +82311,7 @@ impl Interpreter {
                     "surrogates not allowed",
                 ))
             }
-            _ => return Err(type_error("type() arg 1 must be str")),
+            other => return Err(type_new_argument(1, "str", other)),
         };
         // Embedded NULs are a ValueError (CPython `type_new_set_name`).
         if name.contains('\0') {
@@ -82273,13 +82346,22 @@ impl Interpreter {
                                      use types.new_class()",
                                 ));
                             }
+                            // (Its class counts among the metaclasses.)
+                            let of = crate::builtins::class_of(other);
+                            if !builtin_types().type_.is_subclass_of(&of) {
+                                return Err(type_error(
+                                    "metaclass conflict: the metaclass of a derived class \
+                                     must be a (non-strict) subclass of the metaclasses of \
+                                     all its bases",
+                                ));
+                            }
                             return Err(type_error("bases must be types".to_owned()));
                         }
                     }
                 }
                 resolved
             }
-            _ => return Err(type_error("type() arg 2 must be tuple of bases")),
+            _ => return Err(type_new_argument(2, "tuple", &args[1])),
         };
         let ns_dict_obj = args[2].clone();
         let mut ns = match &args[2] {
@@ -82310,9 +82392,9 @@ impl Interpreter {
                         d.borrow().clone()
                     }
                 }
-                _ => return Err(type_error("type() arg 3 must be a dict")),
+                _ => return Err(type_new_argument(3, "dict", &args[2])),
             },
-            _ => return Err(type_error("type() arg 3 must be a dict")),
+            _ => return Err(type_new_argument(3, "dict", &args[2])),
         };
         // CPython `type_new_set_attrs` validation on the incoming
         // namespace (test_builtin TestType):
@@ -86766,9 +86848,13 @@ impl Interpreter {
         {
             return None;
         }
-        let (InstGetattrClass::Shadowed, _) = instance_getattr_entry(cls, name)? else {
-            return None;
-        };
+        match instance_getattr_entry(cls, name) {
+            Some((InstGetattrClass::Shadowed, _)) => {}
+            Some(_) => return None,
+            // (What is found below, a function, is what a plain read binds.)
+            None if !Self::default_getattribute(cls) || cls.is_super_proxy_type() => return None,
+            None => {}
+        }
         // SAFETY: a read that runs no code.
         if unsafe { inst.attr_peek_has(name, SharedStr::hash_cached(name)) } != Some(false) {
             return None;
@@ -86779,6 +86865,42 @@ impl Interpreter {
             Object::Builtin(b) => Self::builtin_lane_of(b, Some(obj)) == Some(false),
             _ => false,
         })
+    }
+
+    /// `obj.name(*args)`, with the values of the keywords `names` (a tuple)
+    /// after those, where the method is a function object of an extension's:
+    /// its C slot called directly. `None`, nothing having happened, where it
+    /// isn't, or where the VM can't.
+    pub(crate) fn ext_method_call(
+        obj: &Object,
+        name: &str,
+        hash: i64,
+        args: &[Object],
+        names: Option<&Object>,
+    ) -> Option<Result<Object, RuntimeError>> {
+        #[cfg(feature = "jit")]
+        {
+            const MOST: usize = 6;
+            if args.len() > MOST {
+                return None;
+            }
+            let f = Self::ext_method_named(obj, name, hash)?;
+            let d = Self::ext_direct(&f, crate::types::vm_key::EXT_CALL, "__call__")?;
+            let mut all = [const { Object::None }; MOST + 2];
+            all[0] = f;
+            all[1] = obj.clone();
+            all[2..2 + args.len()].clone_from_slice(args);
+            let all = &all[..2 + args.len()];
+            Some(match names {
+                None => d.call(all),
+                Some(names) => crate::types::ext_call_kw()?(&all[0], d.slot, &all[1..], names),
+            })
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            let _ = (obj, name, hash, args, names);
+            None
+        }
     }
 
     /// The function object of an extension's (Cython's) that a call of the
@@ -102350,6 +102472,8 @@ fn type_attr_certainly_missing(t: &Rc<TypeObject>, name: &str) -> bool {
                 | "__flags__"
                 | "__itemsize__"
                 | "__basicsize__"
+                | "__dictoffset__"
+                | "__weakrefoffset__"
                 | "__subclasses__"
                 | "__module__"
                 | "__dir__"
@@ -102393,6 +102517,156 @@ fn type_attr_certainly_missing(t: &Rc<TypeObject>, name: &str) -> bool {
 /// when neither is set. `true` once settled; `false` leaves the decision
 /// to the general path (any other storage, or attributes in a `__dict__`).
 fn attr_error_context_laid_out(exc: &PyInstance, obj: &Object, name: &str) -> bool {
+    attribute_error_about(exc, obj, || Object::from_str(name))
+}
+
+/// `isinstance(obj, cls)` for an `obj` of the class `of`, where the two
+/// classes settle it: `cls`'s metaclass has `type`'s own check, and an `obj`
+/// that isn't one has no `__class__` of its own to say otherwise, as with a
+/// `plain` one, a built-in's. `None` where they don't.
+pub fn instance_by_class(of: &TypeObject, cls: &Rc<TypeObject>, plain: bool) -> Option<bool> {
+    let meta = cls.metaclass_or_type();
+    if !Rc::ptr_eq(&meta, &builtin_types().type_) && !meta_check_is_type(&meta, false) {
+        return None;
+    }
+    if of.is_subclass_of(cls) {
+        return Some(true);
+    }
+    ((plain || of.class_attr_is_plain()) && !Rc::ptr_eq(cls, &crate::stdlib::os::path_like_type()))
+        .then_some(false)
+}
+
+/// The error for argument `at` of `type.__new__`, which must be a `must`.
+fn type_new_argument(at: usize, must: &str, got: &Object) -> RuntimeError {
+    let got = match got {
+        Object::None => "None".to_owned(),
+        other => other.type_name_owned(),
+    };
+    type_error(format!(
+        "type.__new__() argument {at} must be {must}, not {got}"
+    ))
+}
+
+/// `PyObject_GenericSetAttr` of a slot of the instance `obj` that is unset or
+/// holds a value with nothing to run when it goes: `false`, having done
+/// nothing, for anything else.
+pub fn generic_set_slot(obj: &Object, name: &SharedStr, value: &Object) -> bool {
+    let Object::Instance(inst) = obj else {
+        return false;
+    };
+    match &**name {
+        "__weakref__" | "__class__" => return false,
+        "__dict__" => return first_dict(inst, value),
+        _ => {}
+    }
+    match inst.cls_raw().lookup(name) {
+        Some(Object::SlotDescriptor(sd)) if !sd.readonly && sd.default.is_none() => {}
+        _ => return false,
+    }
+    inst.note_slot_store(value);
+    let Ok(mut slots) = inst.slots.try_borrow_mut() else {
+        return false;
+    };
+    if slots.get(name).is_some_and(|old| !old.is_gc_atomic()) {
+        return false;
+    }
+    slots.insert_shared(name, value.clone());
+    true
+}
+
+/// `inst.__dict__ = value`, a dictionary, on an instance that has had no
+/// attribute in one (what pydantic does with a model that it has checked):
+/// `false`, having done nothing, for anything else.
+fn first_dict(inst: &Rc<PyInstance>, value: &Object) -> bool {
+    let Object::Dict(dict) = value else {
+        return false;
+    };
+    let cls = inst.cls_raw();
+    if cls.forbids_dict
+        || cls.flags.is_builtin
+        || inst.dict.published().is_some()
+        || inst.dict.split_len() != Some(0)
+        || crate::gil::free_threading_enabled()
+        || crate::capi_watchers::dicts_active()
+        || cls.is_subclass_of(&builtin_types().module_)
+    {
+        return false;
+    }
+    inst.ensure_gc_tracked();
+    // SAFETY: only the atomic record is read.
+    let owner = unsafe { (*dict.as_ptr()).take_deferred_owner() };
+    gc_trace::track_deferred_owner(owner);
+    gc_trace::track(value);
+    if !inst.adopt_dict(dict.clone()) {
+        return false;
+    }
+    inst.inline_values.set(false);
+    true
+}
+
+/// What [`struct_attr`] found.
+#[derive(Debug)]
+pub enum StructAttr {
+    Value(Object),
+    Missing,
+    /// The interpreter must look: a descriptor, say.
+    Unknown,
+}
+
+/// The default look-up of `name` on `obj`, an instance with a C struct, where
+/// it runs nothing and makes nothing.
+pub fn struct_attr(obj: &Object, name: &str) -> StructAttr {
+    let Object::Instance(inst) = obj else {
+        return StructAttr::Unknown;
+    };
+    let cls = inst.cls_raw();
+    if !inst.c_body.is_struct()
+        || inst.native.get().is_some()
+        || name.starts_with("__")
+        || cls.native_kind.get() != 0
+        || cls.is_super_proxy_type()
+        || crate::capi_watchers::types_active()
+    {
+        return StructAttr::Unknown;
+    }
+    let of_class = cls.lookup(name);
+    if !matches!(
+        of_class,
+        None | Some(
+            Object::None
+                | Object::Bool(_)
+                | Object::Int(_)
+                | Object::Float(_)
+                | Object::Str(_)
+                | Object::Tuple(_)
+                | Object::List(_)
+                | Object::Dict(_)
+        )
+    ) {
+        return StructAttr::Unknown;
+    }
+    match inst.attr_get_str(name).or(of_class) {
+        Some(v) => StructAttr::Value(v),
+        None => StructAttr::Missing,
+    }
+}
+
+/// The version of the class of `obj`, an instance: a number that no other
+/// class has, nor this one once anything about it has changed. Zero for none.
+pub fn class_stamp(obj: &Object) -> u64 {
+    match obj {
+        Object::Instance(inst) => inst.cls_raw().attr_version.get(),
+        _ => 0,
+    }
+}
+
+/// Give the `AttributeError` `exc` its `name` and `obj` (see
+/// [`attr_error_context_laid_out`]).
+pub fn attribute_error_about(
+    exc: &PyInstance,
+    obj: &Object,
+    name: impl FnOnce() -> Object,
+) -> bool {
     if exc.attr_count() != 0 {
         return false;
     }
@@ -102410,7 +102684,7 @@ fn attr_error_context_laid_out(exc: &PyInstance, obj: &Object, name: &str) -> bo
         return true;
     }
     // (A `str` needs no note.)
-    let name = Object::from_str(name);
+    let name = name();
     let old = [
         std::mem::replace(name_at, name),
         std::mem::replace(obj_at, obj.clone()),
@@ -121622,9 +121896,14 @@ pub(crate) fn meta_check_is_type(meta: &TypeObject, subclass: bool) -> bool {
         Some(_) => return false,
         None => {}
     }
-    let is_type = meta
-        .lookup_with_owner(name)
-        .is_some_and(|(_, owner)| Rc::ptr_eq(&owner, &builtin_types().type_));
+    // (`type`'s own, or the same function under the metaclass's own name, as
+    // pydantic's has it to undo `ABCMeta`'s.)
+    let of_type = &builtin_types().type_;
+    let is_type = meta.lookup_with_owner(name).is_some_and(|(found, owner)| {
+        Rc::ptr_eq(&owner, of_type)
+            || matches!(found, Object::Builtin(_))
+                && of_type.lookup(name).is_some_and(|own| own.is_same(&found))
+    });
     if !crate::object::exotic_str_keys_possible() {
         meta.leaf_attrs.set(
             key,

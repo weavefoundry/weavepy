@@ -371,6 +371,8 @@ struct Names {
     task: AttrName,
     futures: AttrName,
     future: AttrName,
+    /// The names of `call_soon`'s one keyword.
+    context: Object,
 }
 
 fn names() -> &'static Names {
@@ -388,6 +390,7 @@ fn names() -> &'static Names {
         task: AttrName::new("Task"),
         futures: AttrName::new("futures"),
         future: AttrName::new("Future"),
+        context: Object::new_tuple(vec![Object::from_static("context")]),
     })
 }
 
@@ -735,6 +738,20 @@ pub(crate) fn call_soon(
     let ctx = crate::stdlib::asyncio_mod::context_for_python(&cb, ctx)?;
     // An extension's loop (`uvloop`'s): its method, given the loop.
     let n = &names().call_soon;
+    if let [] | [_] = cb_args {
+        let all = [
+            cb.clone(),
+            cb_args.first().unwrap_or(&ctx).clone(),
+            ctx.clone(),
+        ];
+        let context = &names().context;
+        let all = &all[..cb_args.len() + 2];
+        if let Some(r) =
+            crate::Interpreter::ext_method_call(loop_, n.name, n.hash, all, Some(context))
+        {
+            return r;
+        }
+    }
     let (m, own) = match crate::Interpreter::ext_method_named(loop_, n.name, n.hash) {
         Some(m) => (m, Some(loop_.clone())),
         None => (interp()?.load_attr_public(loop_, "call_soon")?, None),
@@ -762,6 +779,10 @@ pub(crate) fn get_debug(loop_: &Object) -> Result<bool, RuntimeError> {
                 return Ok(b);
             }
         }
+    }
+    let n = &names().get_debug;
+    if let Some(r) = crate::Interpreter::ext_method_call(loop_, n.name, n.hash, &[], None) {
+        return Ok(r?.is_truthy());
     }
     let interp = interp()?;
     let m = interp.load_attr_public(loop_, "get_debug")?;

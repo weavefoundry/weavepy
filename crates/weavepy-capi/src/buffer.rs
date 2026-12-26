@@ -360,6 +360,14 @@ unsafe fn foreign_bf_releasebuffer(ty: *mut crate::types::PyTypeObject) -> *mut 
     ptr::null_mut()
 }
 
+/// Whether the type of `o` has a `bf_releasebuffer`.
+///
+/// # Safety
+/// `o` must be live.
+pub(crate) unsafe fn has_releasebuffer(o: *mut PyObject) -> bool {
+    !unsafe { foreign_bf_releasebuffer((*o).ob_type) }.is_null()
+}
+
 /// `PyBuffer_Release(view)` — release the resources backing `view`.
 ///
 /// CPython's contract: a release for a `Py_buffer` whose `obj` slot

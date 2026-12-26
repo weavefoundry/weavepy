@@ -7,10 +7,9 @@
  * unit, and dispatch to a non-variadic Rust helper that does the
  * actual conversion.
  *
- * Format-string compatibility is a strict subset of CPython's
- * documented surface. The supported units are:
+ * PyArg_ParseTuple / PyArg_ParseTupleAndKeywords take every unit that CPython
+ * documents, and word their errors as it does. The most used:
  *
- *   PyArg_ParseTuple / PyArg_ParseTupleAndKeywords:
  *     i      → int*
  *     I      → unsigned int*
  *     l      → long*
@@ -28,8 +27,8 @@
  *
  *   Format-string control characters:
  *     |      separator: subsequent units are optional
- *     :name  trailing message-context for error reports (parsed but ignored)
- *     ;text  trailing message-context (parsed but ignored)
+ *     :name  the function's name, for its errors
+ *     ;text  the message of its errors
  *
  *   Py_BuildValue:
  *     i / I / l / L / n   → int family
@@ -44,12 +43,13 @@
  *     {...}              → dict (alternating key, value pairs)
  *     z / z#             → str-or-None (None if pointer is NULL)
  *
- *   Py_BuildValue is forgiving — unknown units yield None.
+ *   An unknown unit of Py_BuildValue's is a SystemError, as in CPython.
  */
 
 #include "../include/Python.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -175,13 +175,21 @@ void weavepy_install_crash_handler(void) {}
 
 extern int _WeavePy_Arg_Length(PyObject *args);
 extern PyObject *_WeavePy_Arg_Item(PyObject *args, int i);
-extern int _WeavePy_Arg_Long(PyObject *arg, long long *dest);
-extern int _WeavePy_Arg_Int(PyObject *arg, int *dest);
-extern int _WeavePy_Arg_Double(PyObject *arg, double *dest);
-extern int _WeavePy_Arg_String(PyObject *arg, const char **dest);
-extern int _WeavePy_Arg_StringAndSize(PyObject *arg, const char **dest, Py_ssize_t *len);
-extern int _WeavePy_Arg_Object(PyObject *arg, PyObject **dest);
-extern int _WeavePy_Arg_Bool(PyObject *arg, int *dest);
+extern long long _WeavePy_Arg_LongLong(PyObject *arg);
+extern Py_ssize_t _WeavePy_Arg_Ssize(PyObject *arg);
+extern int _WeavePy_Arg_Complex(PyObject *arg, double *dest);
+extern int _WeavePy_Arg_ReleasesBuffer(PyObject *arg);
+extern const char *_WeavePy_Arg_TypeName(PyObject *arg);
+extern const char *_WeavePy_Type_CName(PyTypeObject *type);
+
+/* Not in the local single-header Python.h. */
+#ifndef Py_CLEANUP_SUPPORTED
+#define Py_CLEANUP_SUPPORTED 0x20000
+#endif
+extern int PyIndex_Check(PyObject *o);
+extern unsigned long long PyLong_AsUnsignedLongLongMask(PyObject *o);
+extern uint32_t PyUnicode_ReadChar(PyObject *o, Py_ssize_t i);
+extern int PyErr_WarnFormat(PyObject *category, Py_ssize_t level, const char *fmt, ...);
 extern PyObject *_WeavePy_Kwargs_Pop(PyObject *kwargs, const char *key);
 extern int _WeavePy_Kwargs_Len(PyObject *kwargs);
 extern int _WeavePy_Kwargs_Match(PyObject *kwargs, char **kwlist, int n, PyObject **found);
@@ -214,37 +222,94 @@ extern PyObject *_WeavePy_TuplePackFromArray(Py_ssize_t n, PyObject **items);
  * PyArg_ParseTupleAndKeywords.
  * -------------------------------------------------------------- */
 
+/* What was made for the caller, and goes again if a later argument is of no
+ * use: a `Py_buffer` (no `free` and no `again`), the text of an `es`, or what
+ * an `O&`'s function said that it cleans up. */
+typedef int (*converter_fn)(PyObject *, void *);
+typedef struct {
+    void *at;
+    converter_fn again;
+    bool text;
+} made;
+
+#define MOST_MADE 24
+#define MOST_LEVELS 16
+
 typedef struct {
     const char *fmt;          /* pointer into the format string */
     bool optional;            /* set once we've crossed `|` */
-    int min_count;            /* args required so far */
-    int total_count;          /* slots seen so far */
+    int n_made;
+    int n_levels;             /* items within items, the innermost first */
+    int levels[MOST_LEVELS];
+    made made[MOST_MADE];
+    /* What an argument had to be, and isn't, if there is no exception. */
+    char msg[256];
 } fmt_state;
 
 static void fmt_init(fmt_state *st, const char *fmt) {
     st->fmt = fmt;
     st->optional = false;
-    st->min_count = 0;
-    st->total_count = 0;
+    st->n_made = 0;
+    st->n_levels = 0;
+    st->msg[0] = '\0';
 }
 
-/* Skip over format meta-characters (`:`, `;`, whitespace). The
- * trailing `:funcname` / `;message` are reported in errors but we
- * don't propagate them — yet. */
-static void fmt_skip_meta(fmt_state *st) {
-    while (*st->fmt) {
-        char c = *st->fmt;
-        if (c == ' ' || c == '\t') {
-            st->fmt++;
-            continue;
-        }
-        if (c == ':' || c == ';') {
-            /* Consume the rest of the format string silently. */
-            while (*st->fmt) st->fmt++;
-            return;
-        }
-        return;
+static void fmt_made(fmt_state *st, void *at, converter_fn again, bool text) {
+    if (st->n_made < MOST_MADE) {
+        made m = {at, again, text};
+        st->made[st->n_made++] = m;
     }
+}
+
+/* `arg` isn't what the unit takes: `must` says what is. (In parentheses, a
+ * message of its own.) */
+static int not_a(fmt_state *st, const char *must, PyObject *arg) {
+    if (must[0] == '(') {
+        snprintf(st->msg, sizeof(st->msg), "%.100s", must);
+    } else {
+        snprintf(st->msg, sizeof(st->msg), "must be %.50s, not %.50s", must,
+                 _WeavePy_Arg_TypeName(arg));
+    }
+    return -1;
+}
+
+/* Argument `at` (none, if 0) couldn't be converted: the error, and what was
+ * made for the arguments before it goes. Always 0. */
+static int parse_failed(fmt_state *st, int at, const char *fname, const char *message) {
+    if (!PyErr_Occurred()) {
+        char buf[700];
+        if (!message) {
+            size_t n = 0;
+            if (fname) n += snprintf(buf, sizeof(buf), "%.200s() ", fname);
+            n += snprintf(buf + n, sizeof(buf) - n, "argument");
+            if (at != 0) n += snprintf(buf + n, sizeof(buf) - n, " %d", at);
+            for (int i = st->n_levels; i-- > 0 && n < 220;) {
+                n += snprintf(buf + n, sizeof(buf) - n, ", item %d", st->levels[i]);
+            }
+            snprintf(buf + n, sizeof(buf) - n, " %.256s", st->msg);
+            message = buf;
+        }
+        PyErr_SetString(st->msg[0] == '(' ? PyExc_SystemError : PyExc_TypeError, message);
+    }
+    while (st->n_made > 0) {
+        made *m = &st->made[--st->n_made];
+        if (m->again) {
+            m->again(NULL, m->at);
+        } else if (m->text) {
+            PyMem_Free(*(char **)m->at);
+            *(char **)m->at = NULL;
+        } else {
+            PyBuffer_Release((Py_buffer *)m->at);
+        }
+    }
+    return 0;
+}
+
+/* The name of the function in `fmt` (`:name`), or its message (`;text`). */
+static void fmt_names(const char *fmt, const char **fname, const char **message) {
+    const char *p = strpbrk(fmt, ":;");
+    *fname = p && *p == ':' ? p + 1 : NULL;
+    *message = p && *p == ';' ? p + 1 : NULL;
 }
 
 /* Pull one argument from the args tuple at `index`, returning a
@@ -260,375 +325,378 @@ static int parse_group(fmt_state *st, PyObject *arg, va_list *ap);
 static int count_group_units(const char *p);
 
 /* The `s*`/`z*`/`y*`/`w*` units fill a caller-owned `Py_buffer` through
- * the buffer protocol (CPython's `getbuffer`). Pillow's codec loop is
- * the canonical consumer — `ImagingDecoder.decode` parses its bytes
- * argument with "y*". `s*`/`z*` additionally accept a str (a read-only
- * view over its UTF-8 bytes), `z*` maps None to a NULL buffer, and `w*`
- * demands a writable exporter. The caller releases the view with
- * `PyBuffer_Release`, exactly the CPython contract. */
-static int parse_star_buffer(char unit, PyObject *arg, va_list *ap) {
+ * the buffer protocol (CPython's `getbuffer`). `s*`/`z*` additionally accept
+ * a str (a read-only view over its UTF-8 bytes), `z*` maps None to a NULL
+ * buffer, and `w*` demands a writable exporter. The caller releases the view
+ * with `PyBuffer_Release`, exactly the CPython contract. */
+static int parse_star_buffer(fmt_state *st, char unit, PyObject *arg, va_list *ap) {
     Py_buffer *view = va_arg(*ap, Py_buffer *);
+    int rc;
     if (unit == 'z' && arg == Py_None) {
-        return PyBuffer_FillInfo(view, NULL, NULL, 0, 1, PyBUF_SIMPLE);
-    }
-    if ((unit == 's' || unit == 'z') && PyUnicode_Check(arg)) {
+        rc = PyBuffer_FillInfo(view, NULL, NULL, 0, 1, PyBUF_SIMPLE);
+    } else if (unit == 'w') {
+        if (PyObject_GetBuffer(arg, view, PyBUF_WRITABLE) != 0) {
+            PyErr_Clear();
+            return not_a(st, "read-write bytes-like object", arg);
+        }
+        rc = 0;
+    } else if (unit != 'y' && PyUnicode_Check(arg)) {
         Py_ssize_t len = 0;
         const char *p = PyUnicode_AsUTF8AndSize(arg, &len);
-        if (p == NULL) {
-            return -1;
-        }
-        return PyBuffer_FillInfo(view, arg, (void *)p, len, 1, PyBUF_SIMPLE);
+        if (p == NULL) return not_a(st, "(unicode conversion error)", arg);
+        rc = PyBuffer_FillInfo(view, arg, (void *)p, len, 1, PyBUF_SIMPLE);
+    } else {
+        rc = PyObject_GetBuffer(arg, view, PyBUF_SIMPLE);
+        if (rc != 0) return not_a(st, "bytes-like object", arg);
     }
-    return PyObject_GetBuffer(arg, view, unit == 'w' ? PyBUF_WRITABLE : PyBUF_SIMPLE);
+    if (rc != 0) return -1;
+    if (unit == 'w' && !PyBuffer_IsContiguous(view, 'C')) {
+        PyBuffer_Release(view);
+        return not_a(st, "contiguous buffer", arg);
+    }
+    fmt_made(st, view, NULL, false);
+    return 0;
 }
 
-/* Convert a single format unit into the va_arg destination(s).
- * Returns 0 on success, -1 on failure (with an exception set). */
-static int parse_one(fmt_state *st, PyObject *arg, va_list *ap) {
-    char unit = *st->fmt;
-    if (unit == 0) return -1;
+/* The bytes of `arg`, which stay as long as it does. */
+static int read_only_bytes(fmt_state *st, PyObject *arg, const char **p, Py_ssize_t *len) {
+    if (PyBytes_Check(arg)) {
+        return PyBytes_AsStringAndSize(arg, (char **)p, len);
+    }
+    if (_WeavePy_Arg_ReleasesBuffer(arg)) {
+        return not_a(st, "read-only bytes-like object", arg);
+    }
+    Py_buffer view;
+    if (PyObject_GetBuffer(arg, &view, PyBUF_SIMPLE) != 0) {
+        return not_a(st, "bytes-like object", arg);
+    }
+    *p = (const char *)view.buf;
+    *len = view.len;
+    PyBuffer_Release(&view);
+    return 0;
+}
 
-    /* A `(...)` group binds to *one* argument that must itself be a
-     * sequence; its units are unpacked against that sequence's items
-     * (CPython `converttuple`). Extensions lean on this heavily —
-     * numpy's `array_setstate` parses its pickle state with
-     * `"(iO!O!iO):__setstate__"`, so without group support every
-     * ndarray (hence Index/Series/DataFrame) failed to unpickle with
-     * "function requires more arguments than were given". */
-    if (unit == '(') {
-        return parse_group(st, arg, ap);
+/* `es`, `et`, and those with `#`: a copy of the text in the encoding that the
+ * caller names, in memory that the caller frees, or in its own with `#` and a
+ * buffer that isn't NULL. */
+static int parse_encoded(fmt_state *st, PyObject *arg, va_list *ap) {
+    char sub = st->fmt[1];
+    if (sub != 's' && sub != 't') {
+        return not_a(st, "(unknown parser marker combination)", arg);
+    }
+    bool with_len = st->fmt[2] == '#';
+    const char *encoding = va_arg(*ap, const char *);
+    char **buffer = va_arg(*ap, char **);
+    Py_ssize_t *plen = with_len ? va_arg(*ap, Py_ssize_t *) : NULL;
+    if (buffer == NULL) return not_a(st, "(buffer is NULL)", arg);
+    if (with_len && plen == NULL) return not_a(st, "(buffer_len is NULL)", arg);
+
+    const char *src = NULL;
+    Py_ssize_t len = 0;
+    PyObject *encoded = NULL;
+    if (sub == 't' && PyBytes_Check(arg)) {
+        if (PyBytes_AsStringAndSize(arg, (char **)&src, &len) != 0) return -1;
+    } else if (sub == 't' && PyByteArray_Check(arg)) {
+        src = PyByteArray_AsString(arg);
+        len = PyByteArray_Size(arg);
+        if (src == NULL) return -1;
+    } else if (PyUnicode_Check(arg)) {
+        encoded = PyUnicode_AsEncodedString(arg, encoding ? encoding : "utf-8", NULL);
+        if (!encoded) return not_a(st, "(encoding failed)", arg);
+        if (!PyBytes_Check(encoded)) {
+            Py_DECREF(encoded);
+            return not_a(st, "(encoder failed to return bytes)", arg);
+        }
+        if (PyBytes_AsStringAndSize(encoded, (char **)&src, &len) != 0) {
+            Py_DECREF(encoded);
+            return -1;
+        }
+    } else {
+        return not_a(st, sub == 't' ? "str, bytes or bytearray" : "str", arg);
     }
 
-    /* The 's#'/'y#'/'z#' family takes both a buffer pointer and a length. */
-    bool has_len_flag = (st->fmt[1] == '#');
-    /* The 's*'/'z*'/'y*'/'w*' family fills a caller-owned `Py_buffer`. */
-    bool has_buf_flag = (st->fmt[1] == '*');
+    /* With no length to give, a NUL in the text would cut it short. */
+    if (!with_len && strlen(src) != (size_t)len) {
+        Py_XDECREF(encoded);
+        return not_a(st, "encoded string without null bytes", arg);
+    }
+    char *out = with_len ? *buffer : NULL;
+    if (out && len + 1 > *plen) {
+        PyErr_Format(PyExc_ValueError, "encoded string too long (%zd, maximum length %zd)",
+                     len, *plen - 1);
+        Py_XDECREF(encoded);
+        return -1;
+    }
+    if (!out) {
+        out = (char *)PyMem_Malloc((size_t)len + 1);
+        if (!out) {
+            Py_XDECREF(encoded);
+            PyErr_NoMemory();
+            return -1;
+        }
+        *buffer = out;
+        fmt_made(st, buffer, NULL, true);
+    }
+    memcpy(out, src, (size_t)len);
+    out[len] = '\0';
+    if (plen) *plen = len;
+    Py_XDECREF(encoded);
+    st->fmt += with_len ? 3 : 2;
+    return 0;
+}
+
+/* A signed integer from `least` to `most`; what it is called is `kind`. */
+static int ranged(PyObject *arg, long long least, long long most, const char *kind,
+                  long long *out) {
+    long long v = _WeavePy_Arg_LongLong(arg);
+    if (v == -1 && PyErr_Occurred()) return -1;
+    if (v < least || v > most) {
+        PyErr_Format(PyExc_OverflowError, "%s is %s", kind,
+                     v < least ? "less than minimum" : "greater than maximum");
+        return -1;
+    }
+    *out = v;
+    return 0;
+}
+
+/* Convert a single format unit into the va_arg destination(s), as CPython's
+ * `convertsimple`. Returns 0 on success, and -1 on failure, with an exception
+ * set or `st->msg` saying what the argument had to be. */
+static int parse_one(fmt_state *st, PyObject *arg, va_list *ap) {
+    char unit = *st->fmt;
+    char modifier = st->fmt[1];
+    long long v;
 
     switch (unit) {
-        case 'i': {
-            int *dest = va_arg(*ap, int *);
-            if (_WeavePy_Arg_Int(arg, dest) != 0) return -1;
-            st->fmt++;
-            return 0;
-        }
-        case 'I': {
-            unsigned int *dest = va_arg(*ap, unsigned int *);
-            long long tmp = 0;
-            if (_WeavePy_Arg_Long(arg, &tmp) != 0) return -1;
-            *dest = (unsigned int)tmp;
-            st->fmt++;
-            return 0;
+        case 0:
+            return -1;
+        /* A `(...)` group binds to *one* argument that must itself be a
+         * sequence; its units are unpacked against that sequence's items
+         * (CPython `converttuple`): numpy's `array_setstate` parses its
+         * pickle state with `"(iO!O!iO):__setstate__"`. */
+        case '(':
+            return parse_group(st, arg, ap);
+        case 'b': {
+            unsigned char *dest = va_arg(*ap, unsigned char *);
+            if (ranged(arg, 0, UCHAR_MAX, "unsigned byte integer", &v) != 0) return -1;
+            *dest = (unsigned char)v;
+            break;
         }
         case 'h': {
             short *dest = va_arg(*ap, short *);
-            int tmp = 0;
-            if (_WeavePy_Arg_Int(arg, &tmp) != 0) return -1;
-            *dest = (short)tmp;
-            st->fmt++;
-            return 0;
+            if (ranged(arg, SHRT_MIN, SHRT_MAX, "signed short integer", &v) != 0) return -1;
+            *dest = (short)v;
+            break;
         }
-        case 'H': {
-            unsigned short *dest = va_arg(*ap, unsigned short *);
-            long long tmp = 0;
-            if (_WeavePy_Arg_Long(arg, &tmp) != 0) return -1;
-            *dest = (unsigned short)tmp;
-            st->fmt++;
-            return 0;
+        case 'i': {
+            int *dest = va_arg(*ap, int *);
+            if (ranged(arg, INT_MIN, INT_MAX, "signed integer", &v) != 0) return -1;
+            *dest = (int)v;
+            break;
         }
-        case 'b': case 'B': {
-            unsigned char *dest = va_arg(*ap, unsigned char *);
-            int tmp = 0;
-            if (_WeavePy_Arg_Int(arg, &tmp) != 0) return -1;
-            *dest = (unsigned char)tmp;
-            st->fmt++;
-            return 0;
-        }
-        case 'l': {
-            long *dest = va_arg(*ap, long *);
-            long long tmp = 0;
-            if (_WeavePy_Arg_Long(arg, &tmp) != 0) return -1;
-            *dest = (long)tmp;
-            st->fmt++;
-            return 0;
+        /* These wrap. */
+        case 'B': case 'H': case 'I': {
+            unsigned long long bits;
+            void *dest = va_arg(*ap, void *);
+            bits = PyLong_AsUnsignedLongLongMask(arg);
+            if (bits == (unsigned long long)-1 && PyErr_Occurred()) return -1;
+            if (unit == 'B') *(unsigned char *)dest = (unsigned char)bits;
+            else if (unit == 'H') *(unsigned short *)dest = (unsigned short)bits;
+            else *(unsigned int *)dest = (unsigned int)bits;
+            break;
         }
         case 'k': {
-            /* unsigned long. numpy's `arraydescr_setstate` parses its
-             * pickle state with `"(iOOOOnnkO)"` — the `k` slot is the
-             * dtype's `flags` word. A missing case here fell through to
-             * `default` WITHOUT consuming the `unsigned long *`, which
-             * desynced the trailing `O` (datetime `metadata`) onto the
-             * flags pointer and left numpy dereferencing an uninitialised
-             * `metadata` — SIGSEGV unpickling any `datetime64`/`timedelta64`
-             * dtype (hence every DatetimeIndex/TimedeltaIndex/Period). */
             unsigned long *dest = va_arg(*ap, unsigned long *);
-            long long tmp = 0;
-            if (_WeavePy_Arg_Long(arg, &tmp) != 0) return -1;
-            *dest = (unsigned long)tmp;
-            st->fmt++;
-            return 0;
-        }
-        case 'L': case 'q': {
-            long long *dest = va_arg(*ap, long long *);
-            if (_WeavePy_Arg_Long(arg, dest) != 0) return -1;
-            st->fmt++;
-            return 0;
+            if (!PyIndex_Check(arg)) return not_a(st, "int", arg);
+            unsigned long long bits = PyLong_AsUnsignedLongLongMask(arg);
+            if (bits == (unsigned long long)-1 && PyErr_Occurred()) return -1;
+            *dest = (unsigned long)bits;
+            break;
         }
         case 'K': case 'Q': {
             unsigned long long *dest = va_arg(*ap, unsigned long long *);
-            long long tmp = 0;
-            if (_WeavePy_Arg_Long(arg, &tmp) != 0) return -1;
-            *dest = (unsigned long long)tmp;
-            st->fmt++;
-            return 0;
+            if (!PyIndex_Check(arg)) return not_a(st, "int", arg);
+            unsigned long long bits = PyLong_AsUnsignedLongLongMask(arg);
+            if (bits == (unsigned long long)-1 && PyErr_Occurred()) return -1;
+            *dest = bits;
+            break;
+        }
+        case 'l': {
+            long *dest = va_arg(*ap, long *);
+            v = _WeavePy_Arg_LongLong(arg);
+            if (v == -1 && PyErr_Occurred()) return -1;
+            if (v < LONG_MIN || v > LONG_MAX) {
+                PyErr_SetString(PyExc_OverflowError, "Python int too large to convert to C long");
+                return -1;
+            }
+            *dest = (long)v;
+            break;
+        }
+        case 'L': case 'q': {
+            long long *dest = va_arg(*ap, long long *);
+            v = PyLong_AsLongLong(arg);
+            if (v == -1 && PyErr_Occurred()) return -1;
+            *dest = v;
+            break;
         }
         case 'n': {
             Py_ssize_t *dest = va_arg(*ap, Py_ssize_t *);
-            long long tmp = 0;
-            if (_WeavePy_Arg_Long(arg, &tmp) != 0) return -1;
-            *dest = (Py_ssize_t)tmp;
-            st->fmt++;
-            return 0;
+            Py_ssize_t n = _WeavePy_Arg_Ssize(arg);
+            if (n == -1 && PyErr_Occurred()) return -1;
+            *dest = n;
+            break;
         }
         case 'f': {
             float *dest = va_arg(*ap, float *);
-            double tmp = 0.0;
-            if (_WeavePy_Arg_Double(arg, &tmp) != 0) return -1;
-            *dest = (float)tmp;
-            st->fmt++;
-            return 0;
+            double d = PyFloat_AsDouble(arg);
+            if (d == -1.0 && PyErr_Occurred()) return -1;
+            *dest = (float)d;
+            break;
         }
         case 'd': {
             double *dest = va_arg(*ap, double *);
-            if (_WeavePy_Arg_Double(arg, dest) != 0) return -1;
-            st->fmt++;
-            return 0;
+            double d = PyFloat_AsDouble(arg);
+            if (d == -1.0 && PyErr_Occurred()) return -1;
+            *dest = d;
+            break;
         }
-        case 's': case 'z': {
-            if (has_buf_flag) {
-                if (parse_star_buffer(unit, arg, ap) != 0) return -1;
-                st->fmt += 2;
-                return 0;
-            }
-            const char **dest = va_arg(*ap, const char **);
-            /* `z`/`z#` map None to a NULL pointer (CPython `convertsimple`);
-             * Pillow's jpeg encoder parses its optional comment/EXIF tail
-             * with "…Oz#y#" and passes None when absent. */
-            if (unit == 'z' && arg == Py_None) {
-                *dest = NULL;
-                if (has_len_flag) {
-                    Py_ssize_t *plen = va_arg(*ap, Py_ssize_t *);
-                    *plen = 0;
-                    st->fmt += 2;
-                } else {
-                    st->fmt++;
-                }
-                return 0;
-            }
-            if (has_len_flag) {
-                Py_ssize_t *plen = va_arg(*ap, Py_ssize_t *);
-                if (_WeavePy_Arg_StringAndSize(arg, dest, plen) != 0) return -1;
-                st->fmt += 2;
+        case 'D': {
+            double *dest = va_arg(*ap, double *);
+            if (_WeavePy_Arg_Complex(arg, dest) != 0) return -1;
+            break;
+        }
+        case 'c': {
+            char *dest = va_arg(*ap, char *);
+            const char *p;
+            Py_ssize_t len;
+            const char *kind;
+            if (PyBytes_Check(arg)) {
+                if (PyBytes_AsStringAndSize(arg, (char **)&p, &len) != 0) return -1;
+                kind = "bytes";
+            } else if (PyByteArray_Check(arg)) {
+                p = PyByteArray_AsString(arg);
+                len = PyByteArray_Size(arg);
+                kind = "bytearray";
             } else {
-                if (_WeavePy_Arg_String(arg, dest) != 0) return -1;
-                st->fmt++;
+                return not_a(st, "a byte string of length 1", arg);
             }
-            return 0;
+            if (len != 1) {
+                snprintf(st->msg, sizeof(st->msg),
+                         "must be a byte string of length 1, not a %s object of length %lld",
+                         kind, (long long)len);
+                return -1;
+            }
+            *dest = p[0];
+            break;
         }
-        case 'y': {
-            if (has_buf_flag) {
-                if (parse_star_buffer(unit, arg, ap) != 0) return -1;
-                st->fmt += 2;
-                return 0;
+        case 'C': {
+            int *dest = va_arg(*ap, int *);
+            if (!PyUnicode_Check(arg)) return not_a(st, "a unicode character", arg);
+            Py_ssize_t len = PyUnicode_GetLength(arg);
+            if (len != 1) {
+                snprintf(st->msg, sizeof(st->msg),
+                         "must be a unicode character, not a string of length %lld",
+                         (long long)len);
+                return -1;
             }
-            const char **dest = va_arg(*ap, const char **);
-            if (has_len_flag) {
-                Py_ssize_t *plen = va_arg(*ap, Py_ssize_t *);
-                if (_WeavePy_Arg_StringAndSize(arg, dest, plen) != 0) return -1;
-                st->fmt += 2;
-            } else {
-                if (_WeavePy_Arg_String(arg, dest) != 0) return -1;
-                st->fmt++;
-            }
-            return 0;
-        }
-        case 'w': {
-            /* Only `w*` exists in CPython 3.13 (writable buffer). */
-            if (has_buf_flag) {
-                if (parse_star_buffer(unit, arg, ap) != 0) return -1;
-                st->fmt += 2;
-                return 0;
-            }
-            PyErr_SetString(PyExc_SystemError, "invalid use of 'w' format unit");
-            return -1;
+            *dest = (int)PyUnicode_ReadChar(arg, 0);
+            break;
         }
         case 'p': {
             int *dest = va_arg(*ap, int *);
-            if (_WeavePy_Arg_Bool(arg, dest) != 0) return -1;
-            st->fmt++;
-            return 0;
+            int truth = PyObject_IsTrue(arg);
+            if (truth < 0) return -1;
+            *dest = truth;
+            break;
         }
+        case 's': case 'z': case 'y': {
+            if (modifier == '*') {
+                if (parse_star_buffer(st, unit, arg, ap) != 0) return -1;
+                st->fmt += 2;
+                return 0;
+            }
+            const char **dest = va_arg(*ap, const char **);
+            const char *p = NULL;
+            Py_ssize_t len = 0;
+            if (unit == 'z' && arg == Py_None) {
+                /* A NULL. */
+            } else if (unit != 'y' && PyUnicode_Check(arg)) {
+                p = PyUnicode_AsUTF8AndSize(arg, &len);
+                if (p == NULL) return not_a(st, "(unicode conversion error)", arg);
+            } else if (unit == 'y' || modifier == '#') {
+                if (read_only_bytes(st, arg, &p, &len) != 0) return -1;
+            } else {
+                return not_a(st, unit == 'z' ? "str or None" : "str", arg);
+            }
+            if (modifier == '#') {
+                Py_ssize_t *plen = va_arg(*ap, Py_ssize_t *);
+                *dest = p;
+                *plen = len;
+                st->fmt += 2;
+                return 0;
+            }
+            if (p && strlen(p) != (size_t)len) {
+                PyErr_SetString(PyExc_ValueError, unit == 'y' ? "embedded null byte"
+                                                              : "embedded null character");
+                return -1;
+            }
+            *dest = p;
+            break;
+        }
+        case 'w':
+            if (modifier != '*') {
+                (void)va_arg(*ap, void *);
+                return not_a(st, "(invalid use of 'w' format character)", arg);
+            }
+            if (parse_star_buffer(st, unit, arg, ap) != 0) return -1;
+            st->fmt += 2;
+            return 0;
+        case 'e':
+            return parse_encoded(st, arg, ap);
         case 'O': {
-            char modifier = st->fmt[1];
             if (modifier == '!') {
-                /* O! takes a type and an object pointer. CPython's
-                 * `convertsimple` REJECTS a mismatched argument with a
-                 * TypeError — silently accepting it hands the callee a
-                 * pointer it will treat as its own struct. Pillow's
-                 * `profile_tobytes` parses "O!" against CmsProfile_Type
-                 * and immediately reads `profile->profile`; an `int`
-                 * passed through crashed inside liblcms
-                 * (test_profile_typesafety — literally named "does not
-                 * segfault"; RFC 0075 WS9, Pillow selftest lane). */
+                /* A mismatched argument mustn't reach the caller, which takes
+                 * what it's given for its own struct. */
                 PyTypeObject *type = va_arg(*ap, PyTypeObject *);
                 PyObject **dest = va_arg(*ap, PyObject **);
                 if (type != NULL && !PyObject_TypeCheck(arg, type)) {
-                    /* `PyTypeObject` is opaque to this TU; go through
-                     * `PyType_GetName` for the message names. */
-                    PyObject *want = PyType_GetName(type);
-                    PyObject *got = PyType_GetName(Py_TYPE(arg));
-                    PyErr_Format(PyExc_TypeError, "must be %S, not %S",
-                                 want ? want : Py_None, got ? got : Py_None);
-                    Py_XDECREF(want);
-                    Py_XDECREF(got);
-                    return -1;
+                    return not_a(st, _WeavePy_Type_CName(type), arg);
                 }
-                if (_WeavePy_Arg_Object(arg, dest) != 0) return -1;
+                *dest = arg;
                 st->fmt += 2;
-            } else if (modifier == '&') {
-                /* O& takes a converter function plus a void* dest.
-                 * MSVC's `va_arg` cannot accept a parenthesised
-                 * function-pointer type directly, so we route through
-                 * a typedef. */
-                typedef int (*converter_fn)(PyObject *, void *);
+                return 0;
+            }
+            if (modifier == '&') {
+                /* MSVC's `va_arg` cannot accept a parenthesised
+                 * function-pointer type directly, hence the typedef. */
                 converter_fn converter = va_arg(*ap, converter_fn);
                 void *dest = va_arg(*ap, void *);
-                if (converter(arg, dest) == 0) return -1;
+                int res = converter(arg, dest);
+                if (res == 0) return not_a(st, "(unspecified)", arg);
+                if (res == Py_CLEANUP_SUPPORTED) fmt_made(st, dest, converter, false);
                 st->fmt += 2;
-            } else {
-                PyObject **dest = va_arg(*ap, PyObject **);
-                if (_WeavePy_Arg_Object(arg, dest) != 0) return -1;
-                st->fmt++;
+                return 0;
             }
-            return 0;
+            /* A borrowed reference. What keeps it is the tuple that the
+             * argument came from (see `_WeavePy_Arg_Tether`). */
+            *va_arg(*ap, PyObject **) = arg;
+            break;
         }
-        case 'U': {
+        case 'U': case 'S': case 'Y': {
             PyObject **dest = va_arg(*ap, PyObject **);
-            if (!PyUnicode_Check(arg)) {
-                PyErr_SetString(PyExc_TypeError, "expected str");
-                return -1;
+            if (!(unit == 'U'   ? PyUnicode_Check(arg)
+                  : unit == 'S' ? PyBytes_Check(arg)
+                                : PyByteArray_Check(arg))) {
+                return not_a(st, unit == 'U' ? "str" : unit == 'S' ? "bytes" : "bytearray", arg);
             }
-            if (_WeavePy_Arg_Object(arg, dest) != 0) return -1;
-            st->fmt++;
-            return 0;
-        }
-        case 'S': case 'Y': {
-            /* CPython `convertsimple`: 'S' stores a *bytes* object (and
-             * 'Y' a bytearray) through `PyObject **`, rejecting anything
-             * else. Falling to `default` consumed the destination slot
-             * without writing it, so Pillow's `_anim_decoder_new`
-             * ("S" → `PyBytesObject *webp_string`) read uninitialised
-             * stack and every webp decode failed with "could not create
-             * decoder object" (RFC 0075 WS9, Pillow selftest lane). */
-            PyObject **dest = va_arg(*ap, PyObject **);
-            bool ok = (unit == 'S') ? PyBytes_Check(arg) : PyByteArray_Check(arg);
-            if (!ok) {
-                PyErr_SetString(PyExc_TypeError,
-                                unit == 'S' ? "expected bytes"
-                                            : "expected bytearray");
-                return -1;
-            }
-            if (_WeavePy_Arg_Object(arg, dest) != 0) return -1;
-            st->fmt++;
-            return 0;
-        }
-        case 'e': {
-            /* CPython's encoded-string converters `es`/`et` (+`#`)
-             * (getargs.c `convertsimple`): two C varargs — the encoding
-             * *by value* (NULL = default) and a `char **` destination
-             * that receives a NUL-terminated PyMem_Malloc'd copy the
-             * CALLER must PyMem_Free; `#` adds a `Py_ssize_t *` length.
-             * `es` accepts only str; `et` passes bytes/bytearray through
-             * untouched (assumed already in the requested encoding).
-             * Pillow's getfont parses "etf|nsy#n" and frees the filename
-             * with PyMem_Free — before this case existed the unit fell
-             * to `default`, desyncing every later slot (RFC 0075 WS9,
-             * Pillow selftest lane). */
-            char sub = st->fmt[1];
-            if (sub != 's' && sub != 't') {
-                PyErr_SetString(PyExc_SystemError,
-                                "unknown parser marker combination");
-                return -1;
-            }
-            bool e_len = (st->fmt[2] == '#');
-            const char *encoding = va_arg(*ap, const char *);
-            char **buffer = va_arg(*ap, char **);
-            Py_ssize_t *plen = e_len ? va_arg(*ap, Py_ssize_t *) : NULL;
-            if (buffer == NULL) {
-                PyErr_SetString(PyExc_SystemError, "(buffer is NULL)");
-                return -1;
-            }
-            const char *src = NULL;
-            Py_ssize_t srclen = 0;
-            PyObject *encoded = NULL;
-            if (sub == 't' && PyBytes_Check(arg)) {
-                if (PyBytes_AsStringAndSize(arg, (char **)&src, &srclen) != 0) {
-                    return -1;
-                }
-            } else if (sub == 't' && PyByteArray_Check(arg)) {
-                src = PyByteArray_AsString(arg);
-                srclen = PyByteArray_Size(arg);
-                if (src == NULL) return -1;
-            } else if (PyUnicode_Check(arg)) {
-                encoded = PyUnicode_AsEncodedString(
-                    arg, encoding ? encoding : "utf-8", NULL);
-                if (!encoded) return -1;
-                if (PyBytes_AsStringAndSize(encoded, (char **)&src, &srclen) != 0) {
-                    Py_DECREF(encoded);
-                    return -1;
-                }
-            } else {
-                PyErr_SetString(PyExc_TypeError,
-                                sub == 't'
-                                    ? "argument must be str, bytes or bytearray"
-                                    : "argument must be str");
-                return -1;
-            }
-            /* Without `#` there is no length out-slot, so an embedded
-             * NUL would silently truncate — CPython raises. */
-            if (!e_len && srclen > 0 && memchr(src, '\0', (size_t)srclen) != NULL) {
-                Py_XDECREF(encoded);
-                PyErr_SetString(PyExc_ValueError, "embedded null character");
-                return -1;
-            }
-            char *out = (char *)PyMem_Malloc((size_t)srclen + 1);
-            if (!out) {
-                Py_XDECREF(encoded);
-                PyErr_SetString(PyExc_MemoryError, "out of memory");
-                return -1;
-            }
-            memcpy(out, src, (size_t)srclen);
-            out[srclen] = '\0';
-            Py_XDECREF(encoded);
-            *buffer = out;
-            if (plen) *plen = srclen;
-            st->fmt += e_len ? 3 : 2;
-            return 0;
+            *dest = arg;
+            break;
         }
         default:
-            /* Unknown *conversion* code. Every CPython single-letter
-             * conversion writes through exactly one pointer destination,
-             * so consume one `void *` to keep the `va_list` in sync — a
-             * silent skip here desyncs every later unit and segfaults the
-             * caller (this is exactly how the missing `k` above corrupted
-             * numpy's dtype `__setstate__`). Punctuation (which carries no
-             * va_arg) is filtered out before we reach the switch, so only
-             * alpha codes hit this branch. */
-            if (isalpha((unsigned char)unit)) {
-                (void)va_arg(*ap, void *);
-            }
-            st->fmt++;
-            return 0;
+            return not_a(st, "(impossible<bad format char>)", arg);
     }
+    st->fmt++;
+    return 0;
 }
 
 /* Count the top-level format units inside a `(...)` group. `p` points
@@ -670,17 +738,24 @@ static int count_group_units(const char *p) {
 static int parse_group(fmt_state *st, PyObject *arg, va_list *ap) {
     int n = count_group_units(st->fmt + 1);
     int len = _WeavePy_Arg_Length(arg);
-    if (len < 0) {
-        char buf[96];
-        snprintf(buf, sizeof(buf), "expected a sequence (%d-tuple)", n);
-        PyErr_SetString(PyExc_TypeError, buf);
+    if (len < 0 && PySequence_Check(arg) && !PyBytes_Check(arg)) {
+        len = (int)PySequence_Size(arg);
+        if (len < 0) return -1;
+    }
+    if (len < 0 || PyUnicode_Check(arg)) {
+        snprintf(st->msg, sizeof(st->msg), "must be %d-item tuple, not %.50s", n,
+                 _WeavePy_Arg_TypeName(arg));
+        return -1;
+    }
+    bool tuple = PyTuple_Check(arg);
+    if (!tuple && PyErr_WarnFormat(PyExc_DeprecationWarning, 0,
+                                   "argument must be %d-item tuple, not %.50s", n,
+                                   _WeavePy_Arg_TypeName(arg)) < 0) {
         return -1;
     }
     if (len != n) {
-        char buf[96];
-        snprintf(buf, sizeof(buf),
-                 "must be sequence of length %d, not %d", n, len);
-        PyErr_SetString(PyExc_TypeError, buf);
+        snprintf(st->msg, sizeof(st->msg), "must be %s of length %d, not %d",
+                 tuple ? "tuple" : "sequence", n, len);
         return -1;
     }
     st->fmt++; /* consume '(' */
@@ -693,14 +768,15 @@ static int parse_group(fmt_state *st, PyObject *arg, va_list *ap) {
             continue;
         }
         PyObject *elem = fetch_arg(arg, i);
+        if (!elem && !PyErr_Occurred()) elem = PySequence_GetItem(arg, i);
         if (!elem) {
-            PyErr_SetString(PyExc_RuntimeError,
-                            "PyArg_ParseTuple: NULL group element");
-            return -1;
+            PyErr_Clear();
+            snprintf(st->msg, sizeof(st->msg), "is not retrievable");
         }
-        int rc = parse_one(st, elem, ap);
+        int rc = elem ? parse_one(st, elem, ap) : -1;
         if (rc != 0) {
-            Py_DECREF(elem);
+            Py_XDECREF(elem);
+            if (st->n_levels < MOST_LEVELS) st->levels[st->n_levels++] = i;
             return -1;
         }
         /* An inner `O` unit stored `elem` borrowed (CPython semantics);
@@ -742,10 +818,27 @@ static void skip_one(fmt_state *st, va_list *ap) {
                 st->fmt++;
             }
             return;
-        case 's': case 'z': case 'y':
+        case '(': {
+            /* What its units would be given. */
+            int level = 0;
+            do {
+                char c = *st->fmt;
+                if (c == '(') level++;
+                if (c == ')') level--;
+                if (c != '(' && isalpha((unsigned char)c)) {
+                    skip_one(st, ap);
+                } else {
+                    st->fmt++;
+                }
+            } while (level > 0 && *st->fmt);
+            return;
+        }
+        case 's': case 'z': case 'y': case 'w':
             (void)va_arg(*ap, void *); /* buffer pointer */
             if (modifier == '#') {
                 (void)va_arg(*ap, void *); /* length pointer */
+                st->fmt += 2;
+            } else if (modifier == '*') {
                 st->fmt += 2;
             } else {
                 st->fmt++;
@@ -754,7 +847,7 @@ static void skip_one(fmt_state *st, va_list *ap) {
         case 'i': case 'I': case 'h': case 'H': case 'b': case 'B':
         case 'l': case 'k': case 'L': case 'q': case 'K': case 'Q':
         case 'n': case 'f': case 'd': case 'p': case 'U':
-        case 'S': case 'Y': case 'c': case 'C':
+        case 'S': case 'Y': case 'c': case 'C': case 'D':
             (void)va_arg(*ap, void *);
             st->fmt++;
             return;
@@ -795,91 +888,93 @@ static void skip_one(fmt_state *st, va_list *ap) {
  * pointer** all the way down so the pointer arithmetic stays
  * type-correct.
  */
-static int parse_args_from(PyObject *args, const char *fmt, va_list *ap) {
+static int parse_args_from(PyObject *args, const char *fmt, va_list *ap, bool compat) {
     fmt_state st;
     fmt_init(&st, fmt);
-    int n_args = _WeavePy_Arg_Length(args);
-    int idx = 0;
-    PyObject *const *slots = n_args > 0 ? _WeavePy_Arg_Slots(args) : NULL;
-    int min_required = 0;
-    /* First pass: count required slots (units before `|`). A `(...)`
-     * group is a *single* argument (a nested sequence), so its inner
-     * unit-letters must not be counted individually — otherwise a
-     * format like numpy's `"(iO!O!iO)"` demands 5 args when the caller
-     * legitimately passes 1 (the state tuple). Track paren depth and
-     * count only depth-0 units. */
-    int max_slots = 0;
-    {
-        int level = 0;
-        int optional = 0;
-        for (const char *p = fmt; *p; p++) {
-            char c = *p;
-            if (level == 0 && c == '|') { optional = 1; continue; }
-            if (c == ':' || c == ';') break;
-            if (c == '(') {
-                if (level == 0) { if (!optional) min_required++; max_slots++; }
-                level++;
-                continue;
-            }
-            if (c == ')') {
-                if (level > 0) level--;
-                continue;
-            }
-            /* CPython `vgetargs1`: every alphabetic unit is one argument,
-             * except the `e` encoding prefix (its trailing `s`/`t` is the
-             * counted unit). Modifiers like `#`, `!`, `&`, `*` consume
-             * extra C varargs but no extra Python arguments. */
-            if (level > 0) continue;
-            if (isalpha((unsigned char)c) && c != 'e') { if (!optional) min_required++; max_slots++; }
+    /* First pass: count the units, and those before `|`. A `(...)` group is a
+     * *single* argument (a nested sequence), so its inner unit-letters
+     * aren't counted: numpy's `"(iO!O!iO)"` takes one, the state tuple. And
+     * every alphabetic unit is one argument, except the `e` encoding prefix
+     * (its trailing `s`/`t` is the counted unit). Modifiers like `#`, `!`,
+     * `&`, `*` consume extra C varargs but no extra Python arguments. */
+    int min = -1, max = 0, level = 0;
+    const char *p = fmt;
+    for (; *p && *p != ':' && *p != ';'; p++) {
+        char c = *p;
+        if (c == '(') {
+            if (level++ == 0) max++;
+        } else if (c == ')') {
+            if (level > 0) level--;
+        } else if (level > 0) {
+            continue;
+        } else if (c == '|') {
+            min = max;
+        } else if (isalpha((unsigned char)c) && c != 'e') {
+            max++;
         }
     }
-    if (n_args < 0 || n_args < min_required) {
-        PyErr_SetString(PyExc_TypeError, "function requires more arguments than were given");
+    const char *fname = *p == ':' ? p + 1 : NULL;
+    const char *message = *p == ';' ? p + 1 : NULL;
+    if (min < 0) min = max;
+
+    if (compat) {
+        /* `PyArg_Parse`: the one argument itself. */
+        if (max == 0 && !args) return 1;
+        if (max != 1 || min != 1) {
+            PyErr_SetString(PyExc_SystemError, "old style getargs format uses new features");
+            return 0;
+        }
+        if (!args) {
+            PyErr_Format(PyExc_TypeError, "%.150s%s takes at least one argument",
+                         fname ? fname : "function", fname ? "()" : "");
+            return 0;
+        }
+        return parse_one(&st, args, ap) == 0 ? 1 : parse_failed(&st, 0, fname, message);
+    }
+
+    int n_args = _WeavePy_Arg_Length(args);
+    if (n_args < 0) {
+        PyErr_SetString(PyExc_SystemError,
+                        "new style getargs format but argument is not a tuple");
         return 0;
     }
-    /* CPython `vgetargs1`: surplus positional arguments are a TypeError
-     * ("function takes at most N arguments (M given)") — `_testbuffer`'s
-     * `get_contiguous(1,2,3,4,5)` and `staticarray(1,2,3)` rely on it. */
-    if (n_args > max_slots) {
-        PyErr_Format(PyExc_TypeError,
-                     "function takes at most %d argument%s (%d given)",
-                     max_slots, max_slots == 1 ? "" : "s", n_args);
+    if (n_args < min || n_args > max) {
+        if (message) {
+            PyErr_SetString(PyExc_TypeError, message);
+        } else {
+            int bound = n_args < min ? min : max;
+            PyErr_Format(PyExc_TypeError, "%.150s%s takes %s %d argument%s (%d given)",
+                         fname ? fname : "function", fname ? "()" : "",
+                         min == max       ? "exactly"
+                         : n_args < min ? "at least"
+                                        : "at most",
+                         bound, bound == 1 ? "" : "s", n_args);
+        }
         return 0;
     }
 
-    while (*st.fmt) {
+    PyObject *const *slots = n_args > 0 ? _WeavePy_Arg_Slots(args) : NULL;
+    for (int i = 0; i < n_args;) {
         char c = *st.fmt;
-        if (c == '|') { st.optional = true; st.fmt++; continue; }
-        if (c == ':' || c == ';') { fmt_skip_meta(&st); break; }
-        if (c == ' ' || c == '\t') { st.fmt++; continue; }
-        if (idx >= n_args) {
-            if (!st.optional) {
-                PyErr_SetString(PyExc_TypeError, "missing required argument");
-                return 0;
-            }
-            /* CPython `skipitem`: advance over the missing unit AND its
-             * va_arg destination slots (multi-char units like `et#`
-             * carry several; a bare `st.fmt++` would leave the trailing
-             * `t`/`#` to be re-parsed as fresh units). */
-            skip_one(&st, ap);
+        if (c == '|' || c == ' ' || c == '\t') {
+            st.fmt++;
             continue;
         }
-        PyObject *arg = slots ? slots[idx] : fetch_arg(args, idx);
+        PyObject *arg = slots ? slots[i] : fetch_arg(args, i);
         if (!arg) {
-            PyErr_SetString(PyExc_RuntimeError, "PyArg_ParseTuple: NULL arg");
-            return 0;
+            PyErr_SetString(PyExc_SystemError, "PyArg_ParseTuple: NULL arg");
+            return parse_failed(&st, i + 1, fname, message);
         }
-        int rc = parse_one(&st, arg, ap);
-        if (rc != 0) {
+        if (parse_one(&st, arg, ap) != 0) {
             if (!slots) Py_DECREF(arg);
-            return 0;
+            return parse_failed(&st, i + 1, fname, message);
         }
         /* An `O`/`U` unit stored `arg` borrowed (CPython semantics);
          * transfer the fetch reference to the args tuple's lifetime so
          * the borrow stays valid until the bridge releases the tuple
          * after the C call returns — exactly CPython's contract. */
         if (!slots) _WeavePy_Arg_Tether(args, arg);
-        idx++;
+        i++;
     }
     return 1;
 }
@@ -887,7 +982,7 @@ static int parse_args_from(PyObject *args, const char *fmt, va_list *ap) {
 int PyArg_ParseTuple(PyObject *args, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    int rc = parse_args_from(args, fmt, &ap);
+    int rc = parse_args_from(args, fmt, &ap, false);
     va_end(ap);
     return rc;
 }
@@ -895,7 +990,7 @@ int PyArg_ParseTuple(PyObject *args, const char *fmt, ...) {
 int PyArg_Parse(PyObject *args, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    int rc = parse_args_from(args, fmt, &ap);
+    int rc = parse_args_from(args, fmt, &ap, true);
     va_end(ap);
     return rc;
 }
@@ -906,7 +1001,7 @@ int PyArg_VaParse(PyObject *args, const char *fmt, va_list ap) {
      * note above `parse_args_from`. */
     va_list local;
     va_copy(local, ap);
-    int rc = parse_args_from(args, fmt, &local);
+    int rc = parse_args_from(args, fmt, &local, false);
     va_end(local);
     return rc;
 }
@@ -928,6 +1023,23 @@ int PyArg_VaParse(PyObject *args, const char *fmt, va_list ap) {
  * subsequent units keyword-only. We honour it.
  * -------------------------------------------------------------- */
 #define MATCHED 40
+
+/* How many arguments `fmt` takes, and how many it needs at `least`. */
+static void count_units(const char *fmt, int *least, int *all) {
+    int level = 0;
+    bool past = false;
+    *least = *all = 0;
+    for (const char *p = fmt; *p && *p != ':' && *p != ';'; p++) {
+        char c = *p;
+        if (c == '|' || c == '$') past = true;
+        bool one = level == 0 && (c == '(' || (isalpha((unsigned char)c) && c != 'e'));
+        if (c == '(') level++;
+        if (c == ')') level--;
+        *all += one;
+        *least += one && !past;
+    }
+}
+
 static int parse_args_kw_from(PyObject *args, PyObject *kwargs, const char *fmt,
                               char **kwlist, va_list *ap) {
     fmt_state st;
@@ -938,15 +1050,19 @@ static int parse_args_kw_from(PyObject *args, PyObject *kwargs, const char *fmt,
     int slot_idx = 0;
     bool keyword_only = false;
     int n_consumed_kw = 0;
+    int twice = -1;
     /* What `args` has, when it can be read in place: each item then lasts as
      * long as `args` does. And what `kwargs` has under each name, looked up
      * together, which `kwargs` keeps. */
     PyObject *const *slots = n_args > 0 ? _WeavePy_Arg_Slots(args) : NULL;
     PyObject *found[MATCHED];
     bool matched = false;
-    const char *fname = strchr(fmt, ':');
-    fname = fname && fname[1] ? fname + 1 : NULL;
+    const char *fname, *message;
+    fmt_names(fmt, &fname, &message);
     const char *parens = fname ? "()" : "";
+    /* How many come first that have no name. */
+    int unnamed = 0;
+    while (kwlist && kwlist[unnamed] && !*kwlist[unnamed]) unnamed++;
 
     if (kwlist) {
         int len = 0;
@@ -979,11 +1095,11 @@ static int parse_args_kw_from(PyObject *args, PyObject *kwargs, const char *fmt,
                              fname ? fname : "function", parens,
                              st.optional ? "at most" : "exactly", slot_idx,
                              slot_idx == 1 ? "" : "s", n_args);
-                return 0;
+                return parse_failed(&st, 0, fname, message);
             }
             keyword_only = true; st.optional = true; st.fmt++; continue;
         }
-        if (c == ':' || c == ';') { fmt_skip_meta(&st); break; }
+        if (c == ':' || c == ';') break;
         if (c == ' ' || c == '\t') { st.fmt++; continue; }
 
         const char *name = kwlist ? kwlist[slot_idx] : NULL;
@@ -1006,9 +1122,16 @@ static int parse_args_kw_from(PyObject *args, PyObject *kwargs, const char *fmt,
                     PyErr_Format(PyExc_TypeError, "%.200s%s missing required argument '%s' (pos %d)",
                                  fname ? fname : "function", parens, name, slot_idx + 1);
                 } else {
-                    PyErr_SetString(PyExc_TypeError, "missing required argument");
+                    int least = 0, all = 0;
+                    count_units(fmt, &least, &all);
+                    if (unnamed < least) least = unnamed;
+                    PyErr_Format(PyExc_TypeError,
+                                 "%.200s%s takes %s %d positional argument%s (%d given)",
+                                 fname ? fname : "function", parens,
+                                 least < all ? "at least" : "exactly", least,
+                                 least == 1 ? "" : "s", n_args);
                 }
-                return 0;
+                return parse_failed(&st, 0, fname, message);
             }
             /* Optional slot not supplied: advance the format AND consume
              * the matching va_arg destination(s) (CPython's skipitem),
@@ -1018,25 +1141,16 @@ static int parse_args_kw_from(PyObject *args, PyObject *kwargs, const char *fmt,
             slot_idx++;
             continue;
         }
-        /* If a name was provided AND a positional arg is consumed,
-         * CPython treats a kw with the same name as TypeError. We
-         * implement that by additionally popping the kw and erroring
-         * out if present. */
-        if (got_positional && name && n_consumed_kw < kw_remaining) {
+        /* An argument given by its place and by its name, too: an error once
+         * the others are converted. */
+        if (twice < 0 && got_positional && name && n_consumed_kw < kw_remaining) {
             PyObject *dup = matched ? Py_XNewRef(found[slot_idx]) : _WeavePy_Kwargs_Pop(kwargs, name);
-            if (dup) {
-                PyErr_Format(PyExc_TypeError,
-                             "argument for %.200s%s given by name ('%s') and position (%d)",
-                             fname ? fname : "function", parens, name, slot_idx + 1);
-                Py_DECREF(dup);
-                if (!lent) Py_DECREF(arg);
-                return 0;
-            }
+            if (dup) twice = slot_idx;
+            Py_XDECREF(dup);
         }
-        int rc = parse_one(&st, arg, ap);
-        if (rc != 0) {
+        if (parse_one(&st, arg, ap) != 0) {
             if (!lent) Py_DECREF(arg);
-            return 0;
+            return parse_failed(&st, slot_idx + 1, fname, message);
         }
         /* Same borrowed-`O` contract as the positional loop: park the
          * fetch reference on what it came from. (Never a keyword's on the
@@ -1051,7 +1165,14 @@ static int parse_args_kw_from(PyObject *args, PyObject *kwargs, const char *fmt,
         PyErr_Format(PyExc_TypeError,
                      "function takes at most %d positional argument%s (%d given)",
                      positional_idx, positional_idx == 1 ? "" : "s", n_args);
-        return 0;
+        return parse_failed(&st, 0, fname, message);
+    }
+
+    if (twice >= 0) {
+        PyErr_Format(PyExc_TypeError,
+                     "argument for %.200s%s given by name ('%s') and position (%d)",
+                     fname ? fname : "function", parens, kwlist[twice], twice + 1);
+        return parse_failed(&st, 0, fname, message);
     }
 
     /* A keyword that `kwlist` doesn't have, with CPython 3.14's text, which
@@ -1067,7 +1188,7 @@ static int parse_args_kw_from(PyObject *args, PyObject *kwargs, const char *fmt,
         }
         PyErr_Format(PyExc_TypeError, "%.200s%s got an unexpected keyword argument '%s'",
                      fname ? fname : "this function", parens, bad ? bad : "?");
-        return 0;
+        return parse_failed(&st, 0, fname, message);
     }
     return 1;
 }
@@ -1093,10 +1214,19 @@ int PyArg_VaParseTupleAndKeywords(PyObject *args, PyObject *kwargs, const char *
 
 int PyArg_UnpackTuple(PyObject *args, const char *name, Py_ssize_t min,
                       Py_ssize_t max, ...) {
-    (void)name;
     int n = _WeavePy_Arg_Length(args);
+    if (n < 0) {
+        PyErr_SetString(PyExc_SystemError,
+                        "PyArg_UnpackTuple() argument list is not a tuple");
+        return 0;
+    }
     if (n < min || (max >= 0 && n > max)) {
-        PyErr_SetString(PyExc_TypeError, "PyArg_UnpackTuple: arg count mismatch");
+        Py_ssize_t bound = n < min ? min : max;
+        PyErr_Format(PyExc_TypeError,
+                     name ? "%s expected %s%zd argument%s, got %d"
+                          : "%sunpacked tuple should have %s%zd element%s, but has %d",
+                     name ? name : "", min == max ? "" : n < min ? "at least " : "at most ",
+                     bound, bound == 1 ? "" : "s", n);
         return 0;
     }
     va_list ap;
@@ -1126,6 +1256,9 @@ int PyArg_UnpackTuple(PyObject *args, const char *name, Py_ssize_t min,
 
 static PyObject *build_one(const char **fmt, va_list *ap);
 
+/* What may stand between two units, and means nothing. */
+static bool is_separator(char c) { return c == ',' || c == ' ' || c == ':' || c == '\t'; }
+
 static int collect_until(const char **fmt, char terminator,
                          PyObject ***out_items, Py_ssize_t *out_n,
                          va_list *ap) {
@@ -1133,7 +1266,9 @@ static int collect_until(const char **fmt, char terminator,
     Py_ssize_t n = 0;
     PyObject **items = (PyObject **)malloc(cap * sizeof(PyObject *));
     if (!items) return -1;
-    while (**fmt && **fmt != terminator) {
+    for (;;) {
+        while (is_separator(**fmt)) (*fmt)++;
+        if (**fmt == 0 || **fmt == terminator) break;
         if (n == cap) {
             cap *= 2;
             PyObject **resized = (PyObject **)realloc(items, cap * sizeof(PyObject *));
@@ -1205,6 +1340,14 @@ static PyObject *build_one(const char **fmt, va_list *ap) {
             double v = va_arg(*ap, double);
             return _WeavePy_Build_FromDouble(v);
         }
+        case 'D': {
+            const double *v = va_arg(*ap, const double *); /* a Py_complex */
+            return PyComplex_FromDoubles(v[0], v[1]);
+        }
+        case 'p': {
+            int v = va_arg(*ap, int);
+            return PyBool_FromLong(v);
+        }
         case 'c': {
             /* C int → bytes of length 1. numpy's `array_reduce` builds
              * the `_reconstruct(subtype, (0,), b'b')` pickle args with
@@ -1240,49 +1383,35 @@ static PyObject *build_one(const char **fmt, va_list *ap) {
             }
             return _WeavePy_Build_FromStringAndSize(utf8, n8);
         }
-        case 's': {
+        case 's': case 'z': case 'U': case 'y': {
             const char *s = va_arg(*ap, const char *);
+            Py_ssize_t n = -1;
             if (has_len) {
-                Py_ssize_t n = va_arg(*ap, Py_ssize_t);
+                n = va_arg(*ap, Py_ssize_t);
                 (*fmt)++;
-                return _WeavePy_Build_FromStringAndSize(s, n);
-            }
-            return _WeavePy_Build_FromString(s);
-        }
-        case 'z': {
-            const char *s = va_arg(*ap, const char *);
-            if (has_len) {
-                Py_ssize_t n = va_arg(*ap, Py_ssize_t);
-                (*fmt)++;
-                if (!s) return _WeavePy_Build_None();
-                return _WeavePy_Build_FromStringAndSize(s, n);
             }
             if (!s) return _WeavePy_Build_None();
-            return _WeavePy_Build_FromString(s);
+            if (n < 0) n = (Py_ssize_t)strlen(s);
+            return unit == 'y' ? _WeavePy_Build_FromBytesAndSize(s, n)
+                               : _WeavePy_Build_FromStringAndSize(s, n);
         }
-        case 'y': {
-            const char *s = va_arg(*ap, const char *);
-            if (has_len) {
-                Py_ssize_t n = va_arg(*ap, Py_ssize_t);
+        case 'O': case 'N': case 'S': {
+            if (**fmt == '&') {
+                typedef PyObject *(*maker_fn)(void *);
                 (*fmt)++;
-                return _WeavePy_Build_FromBytesAndSize(s, n);
+                maker_fn maker = va_arg(*ap, maker_fn);
+                void *of = va_arg(*ap, void *);
+                return maker(of);
             }
-            return _WeavePy_Build_FromBytesAndSize(s, (Py_ssize_t)strlen(s ? s : ""));
-        }
-        case 'O': case 'N': {
             PyObject *p = va_arg(*ap, PyObject *);
             if (!p) {
-                /* CPython would set an exception here; for the
-                 * foundation we substitute None. */
-                return _WeavePy_Build_None();
+                /* What made it failed, and most likely said why. */
+                if (!PyErr_Occurred()) {
+                    PyErr_SetString(PyExc_SystemError, "NULL object passed to Py_BuildValue");
+                }
+                return NULL;
             }
-            if (unit == 'O') Py_INCREF(p);
-            return p;
-        }
-        case 'S': case 'U': {
-            PyObject *p = va_arg(*ap, PyObject *);
-            if (!p) return _WeavePy_Build_None();
-            Py_INCREF(p);
+            if (unit != 'N') Py_INCREF(p);
             return p;
         }
         case '(': {
@@ -1317,10 +1446,11 @@ static PyObject *build_one(const char **fmt, va_list *ap) {
             free(items);
             return d;
         }
-        case ',': case ' ': case ':':
+        case ',': case ' ': case ':': case '\t':
             return build_one(fmt, ap);
         default:
-            return _WeavePy_Build_None();
+            PyErr_SetString(PyExc_SystemError, "bad format char passed to Py_BuildValue");
+            return NULL;
     }
 }
 
@@ -1354,6 +1484,9 @@ static int weavepy_top_units(const char *fmt) {
 static PyObject *build_value_impl(const char *fmt, va_list *ap) {
     const char *p = fmt;
     int top_units = weavepy_top_units(fmt);
+    if (top_units == 0) {
+        return _WeavePy_Build_None();
+    }
     if (top_units == 1) {
         return build_one(&p, ap);
     }
@@ -1364,7 +1497,9 @@ static PyObject *build_value_impl(const char *fmt, va_list *ap) {
     if (!items) {
         return NULL;
     }
-    while (*p) {
+    for (;;) {
+        while (is_separator(*p)) p++;
+        if (!*p) break;
         PyObject *one = build_one(&p, ap);
         if (!one) {
             for (Py_ssize_t i = 0; i < n; i++) Py_DECREF(items[i]);

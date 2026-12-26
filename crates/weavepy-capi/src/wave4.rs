@@ -337,11 +337,8 @@ pub unsafe extern "C" fn PyDict_GetItemRef(
     key: *mut PyObject,
     result: *mut *mut PyObject,
 ) -> c_int {
-    let found = unsafe { crate::containers::dict_item(d, key) };
+    let found = unsafe { crate::containers::dict_item_as::<true>(d, key) };
     let v = found.unwrap_or(ptr::null_mut());
-    if !v.is_null() {
-        unsafe { crate::object::Py_IncRef(v) };
-    }
     if !result.is_null() {
         unsafe { *result = v };
     }

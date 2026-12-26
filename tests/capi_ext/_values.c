@@ -458,6 +458,97 @@ static PyTypeObject Hook_Type = {
     .tp_getattro = hook_getattro,
 };
 
+/* ---- Pair ---- */
+
+/* An object whose type both reads and stores its attributes itself: `x` and
+ * `y` hold whatever is stored there, storing `call` calls the value with the
+ * object, and the rest goes the generic way. A `Pair` is C's own memory, a
+ * `PairOwn` what `tp_alloc` gives. */
+typedef struct {
+    PyObject_HEAD
+    PyObject *of[2];
+} Pair;
+
+static PyObject **
+pair_field(PyObject *o, PyObject *name)
+{
+    if (PyUnicode_GET_LENGTH(name) == 1) {
+        Py_UCS4 c = PyUnicode_READ_CHAR(name, 0);
+        if (c == 'x' || c == 'y') {
+            return &((Pair *)o)->of[c - 'x'];
+        }
+    }
+    return NULL;
+}
+
+static PyObject *
+pair_getattro(PyObject *o, PyObject *name)
+{
+    PyObject **at = pair_field(o, name);
+    if (at != NULL && *at != NULL) {
+        return Py_NewRef(*at);
+    }
+    return PyObject_GenericGetAttr(o, name);
+}
+
+static int
+pair_setattro(PyObject *o, PyObject *name, PyObject *value)
+{
+    PyObject **at = pair_field(o, name);
+    if (at != NULL) {
+        Py_XSETREF(*at, Py_XNewRef(value));
+        return 0;
+    }
+    if (value != NULL && PyUnicode_EqualToUTF8(name, "call")) {
+        PyObject *r = PyObject_CallOneArg(value, o);
+        Py_XDECREF(r);
+        return r == NULL ? -1 : 0;
+    }
+    return PyObject_GenericSetAttr(o, name, value);
+}
+
+static PyObject *
+pair_alloc(PyTypeObject *type, Py_ssize_t n)
+{
+    Pair *p = PyObject_New(Pair, type);
+    if (p != NULL) {
+        p->of[0] = p->of[1] = NULL;
+    }
+    return (PyObject *)p;
+}
+
+static void
+pair_dealloc(PyObject *o)
+{
+    Py_CLEAR(((Pair *)o)->of[0]);
+    Py_CLEAR(((Pair *)o)->of[1]);
+    Py_TYPE(o)->tp_free(o);
+}
+
+static PyTypeObject Pair_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "_values.Pair",
+    .tp_basicsize = sizeof(Pair),
+    .tp_flags = Py_TPFLAGS_DEFAULT,
+    .tp_new = PyType_GenericNew,
+    .tp_alloc = pair_alloc,
+    .tp_free = PyObject_Free,
+    .tp_dealloc = pair_dealloc,
+    .tp_getattro = pair_getattro,
+    .tp_setattro = pair_setattro,
+};
+
+static PyTypeObject PairOwn_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "_values.PairOwn",
+    .tp_basicsize = sizeof(Pair),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_new = PyType_GenericNew,
+    .tp_dealloc = pair_dealloc,
+    .tp_getattro = pair_getattro,
+    .tp_setattro = pair_setattro,
+};
+
 /* ---- Link ---- */
 
 /* An object that owns another, which goes before its own memory does or
@@ -2016,6 +2107,352 @@ values_api(PyObject *self, PyObject *const *args, Py_ssize_t n)
     return NULL;
 }
 
+/* ---- Formats: what each unit takes, and what it says of the rest ---- */
+
+static long converted = 0; /* objects that `keep_object` made and still has */
+
+static int
+keep_object(PyObject *o, void *at)
+{
+    if (o == NULL) {
+        converted--;
+        Py_CLEAR(*(PyObject **)at);
+        return 1;
+    }
+    if (o == Py_None) {
+        return 0;
+    }
+    converted++;
+    *(PyObject **)at = Py_NewRef(o);
+    return Py_CLEANUP_SUPPORTED;
+}
+
+static PyObject *
+from_view(Py_buffer *view)
+{
+    PyObject *r = Py_BuildValue("y#i", view->buf, view->len, view->readonly);
+    PyBuffer_Release(view);
+    return r;
+}
+
+/* The rest of the arguments, converted as the first says. */
+static PyObject *
+values_convert(PyObject *m, PyObject *args)
+{
+    const char *f = PyUnicode_AsUTF8(PyTuple_GET_ITEM(args, 0));
+    PyObject *rest = PyTuple_GetSlice(args, 1, PyTuple_GET_SIZE(args));
+    if (f == NULL || rest == NULL) {
+        return NULL;
+    }
+    PyObject *r = NULL;
+    /* `rest` lives as long as the module: what `O` gives is borrowed. */
+    PyModule_Add(m, "last", rest);
+#define AS(type, first, made)                       \
+    {                                               \
+        type v = first;                             \
+        if (PyArg_ParseTuple(rest, f, &v)) {        \
+            r = made;                               \
+        }                                           \
+        return r;                                   \
+    }
+    const char *unit = f + strspn(f, "|");
+    switch (unit[1] != '\0' && strchr("*#!&", unit[1]) ? unit[1] : unit[0]) {
+        case '*': AS(Py_buffer, {0}, from_view(&v))
+        case '#': {
+            const char *p = "none";
+            Py_ssize_t n = 4;
+            return PyArg_ParseTuple(rest, f, &p, &n) ? Py_BuildValue("y#", p, n) : NULL;
+        }
+        case '!': {
+            PyObject *o = Py_None;
+            return PyArg_ParseTuple(rest, f, &PyDict_Type, &o) ? Py_NewRef(o) : NULL;
+        }
+        case '&': {
+            PyObject *o = NULL;
+            if (!PyArg_ParseTuple(rest, f, keep_object, &o)) {
+                return NULL;
+            }
+            converted--;
+            return o;
+        }
+        case 'e': {
+            char *p = NULL;
+            if (!PyArg_ParseTuple(rest, f, "latin-1", &p)) {
+                return NULL;
+            }
+            r = PyBytes_FromString(p);
+            PyMem_Free(p);
+            return r;
+        }
+        case 'b': case 'B': AS(unsigned char, 7, Py_BuildValue("i", v))
+        case 'h': AS(short, 7, Py_BuildValue("h", v))
+        case 'H': AS(unsigned short, 7, Py_BuildValue("H", v))
+        case 'i': AS(int, 7, Py_BuildValue("i", v))
+        case 'I': AS(unsigned int, 7, Py_BuildValue("I", v))
+        case 'l': AS(long, 7, Py_BuildValue("l", v))
+        case 'k': AS(unsigned long, 7, Py_BuildValue("k", v))
+        case 'L': AS(long long, 7, Py_BuildValue("L", v))
+        case 'K': AS(unsigned long long, 7, Py_BuildValue("K", v))
+        case 'n': AS(Py_ssize_t, 7, Py_BuildValue("n", v))
+        case 'd': AS(double, 7, Py_BuildValue("d", v))
+        case 'D': {
+            Py_complex v = {7, 7};
+            return PyArg_ParseTuple(rest, f, &v) ? Py_BuildValue("D", &v) : NULL;
+        }
+        case 'c': AS(char, 'x', Py_BuildValue("c", v))
+        case 'C': AS(int, 'x', Py_BuildValue("C", v))
+        case 'p': AS(int, 7, Py_BuildValue("i", v))
+        case 's': case 'z': AS(const char *, "none", Py_BuildValue("s", v))
+        case 'y': AS(const char *, "none", Py_BuildValue("y", v))
+        case '(': {
+            int a = 0, c = 0;
+            const char *s = NULL;
+            return PyArg_ParseTuple(rest, f, &a, &s, &c) ? Py_BuildValue("(i(si))", a, s, c)
+                                                         : NULL;
+        }
+        default: AS(PyObject *, Py_None, Py_NewRef(v))
+    }
+#undef AS
+}
+
+/* What is left of five conversions of which one may fail. */
+static PyObject *
+values_cleaned(PyObject *Py_UNUSED(m), PyObject *args)
+{
+    PyObject *first = NULL, *second = NULL;
+    Py_buffer view = {0};
+    char *text = NULL;
+    int n = 0;
+    if (PyArg_ParseTuple(args, "O&y*esO&i:cleaned", keep_object, &first, &view, "utf-8", &text,
+                         keep_object, &second, &n)) {
+        PyErr_SetString(PyExc_AssertionError, "nothing to clean up");
+        return NULL;
+    }
+    PyObject *type = Py_NewRef(PyErr_Occurred());
+    PyErr_Clear();
+    return Py_BuildValue("N(liii)", type, converted, first == NULL, view.obj == NULL,
+                         text == NULL);
+}
+
+static PyObject *
+values_by_name(PyObject *Py_UNUSED(m), PyObject *args, PyObject *kwargs)
+{
+    static char *names[] = {"", "b", "c", "d", NULL};
+    int a = -1, b = -1, d = -1;
+    const char *c = "-";
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "ii|s$i:by_name", names, &a, &b, &c, &d)) {
+        return NULL;
+    }
+    return Py_BuildValue("iisi", a, b, c, d);
+}
+
+/* `es#` into a buffer of five bytes; `PyArg_Parse` of the object itself; and
+ * `PyArg_UnpackTuple`. */
+static PyObject *
+values_parse(PyObject *Py_UNUSED(m), PyObject *args)
+{
+    const char *how = PyUnicode_AsUTF8(PyTuple_GET_ITEM(args, 0));
+    PyObject *o = PyTuple_GET_ITEM(args, 1), *x = NULL, *y = NULL;
+    int i, j;
+    if (how == NULL) {
+        return NULL;
+    }
+    switch (how[0]) {
+        case 'r': {
+            char room[5], *p = room;
+            Py_ssize_t n = sizeof(room);
+            return PyArg_Parse(o, "es#", "utf-8", &p, &n) ? Py_BuildValue("y#i", p, n, p == room)
+                                                          : NULL;
+        }
+        case 'i': return PyArg_Parse(o, "i", &i) ? PyLong_FromLong(i) : NULL;
+        case '(': return PyArg_Parse(o, "(ii)", &i, &j) ? Py_BuildValue("ii", i, j) : NULL;
+        case '2': return PyArg_Parse(o, "ii:old", &i, &j) ? Py_BuildValue("ii", i, j) : NULL;
+        default:
+            return PyArg_UnpackTuple(o, "few", 1, 2, &x, &y) ? Py_BuildValue("OO", x, y ? y : x)
+                                                             : NULL;
+    }
+}
+
+static PyObject *
+shout(void *text)
+{
+    return PyUnicode_FromFormat("%s!", (const char *)text);
+}
+
+static PyObject *
+values_built(PyObject *Py_UNUSED(m), PyObject *Py_UNUSED(ignored))
+{
+    return Py_BuildValue("[N, z, y, (i i ), {s:p}, O&, U, ()]", Py_BuildValue(""), NULL, NULL, 1, 2,
+                         "k", 5, shout, "hey", "u");
+}
+
+/* Where each of the values that `d` has under `keys` is, with no reference to
+ * it kept in between. */
+static PyObject *
+values_places(PyObject *Py_UNUSED(m), PyObject *args)
+{
+    PyObject *d, *keys, *v;
+    if (!PyArg_ParseTuple(args, "O!O!", &PyDict_Type, &d, &PyTuple_Type, &keys)) {
+        return NULL;
+    }
+    PyObject *places = PyList_New(0);
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(keys); i++) {
+        if (PyDict_GetItemRef(d, PyTuple_GET_ITEM(keys, i), &v) != 1) {
+            Py_CLEAR(places);
+            break;
+        }
+        PyObject *place = PyLong_FromVoidPtr(v);
+        Py_DECREF(v);
+        PyList_Append(places, place);
+        Py_DECREF(place);
+    }
+    return places;
+}
+
+/* The functions that turn an `int` into C's numbers. */
+static PyObject *
+values_number(PyObject *Py_UNUSED(m), PyObject *args)
+{
+    int which;
+    PyObject *o;
+    unsigned long long v = 0;
+    if (!PyArg_ParseTuple(args, "iO", &which, &o)) {
+        return NULL;
+    }
+    switch (which) {
+        case 0: v = (unsigned long long)PyLong_AsLong(o); break;
+        case 1: v = (unsigned long long)PyLong_AsLongLong(o); break;
+        case 2: v = PyLong_AsUnsignedLong(o); break;
+        case 3: v = PyLong_AsUnsignedLongLong(o); break;
+        case 4: v = (unsigned long long)PyLong_AsSsize_t(o); break;
+        case 5: v = PyLong_AsSize_t(o); break;
+        case 6: v = PyLong_AsUnsignedLongLongMask(o); break;
+        case 7: v = (unsigned long long)PyNumber_AsSsize_t(o, NULL); break;
+        case 8: v = (unsigned long long)PyNumber_AsSsize_t(o, PyExc_IndexError); break;
+        default: v = (unsigned long long)PyLong_AsInt(o); break;
+    }
+    return PyErr_Occurred() ? NULL : PyLong_FromLongLong((long long)v);
+}
+
+/* ---- A metaclass that keeps more in each class than `type` does ---- */
+
+typedef struct {
+    long mark;
+    PyObject *tag;
+    long rest[14];
+} Extra;
+
+static PyTypeObject *Tagged = NULL;
+static PyTypeObject *Message = NULL;
+static newfunc type_new = NULL;
+static getattrofunc type_getattro = NULL;
+static Py_ssize_t type_size = 0;
+
+static Extra *
+extra_of(void *cls)
+{
+    return (Extra *)((char *)cls + type_size);
+}
+
+static PyObject *
+tagged_new(PyTypeObject *Py_UNUSED(type), PyObject *args, PyObject *kwargs)
+{
+    static char *names[] = {"name", "bases", "dict", NULL};
+    const char *name;
+    PyObject *bases, *dict;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "sO!O!:type", names, &name, &PyTuple_Type,
+                                     &bases, &PyDict_Type, &dict)) {
+        return NULL;
+    }
+    PyObject *tag = PyDict_GetItemString(dict, "TAG");
+    if (tag == NULL) {
+        return PyErr_Format(PyExc_TypeError, "no TAG in %s", name);
+    }
+    PyObject *given = Py_BuildValue("s(O)O", name, Message, dict);
+    PyObject *cls = given ? type_new(Tagged, given, NULL) : NULL;
+    Py_XDECREF(given);
+    if (cls != NULL) {
+        Extra *e = extra_of(cls);
+        e->mark = 77;
+        e->tag = Py_NewRef(tag);
+        for (int i = 0; i < 14; i++) {
+            e->rest[i] = -1;
+        }
+    }
+    return cls;
+}
+
+static PyObject *
+tagged_getattro(PyObject *cls, PyObject *name)
+{
+    if (PyUnicode_CompareWithASCIIString(name, "c_tag") == 0 && extra_of(cls)->mark == 77) {
+        return Py_NewRef(extra_of(cls)->tag);
+    }
+    return type_getattro(cls, name);
+}
+
+typedef struct {
+    PyObject_HEAD
+    long mark;
+} MessageObject;
+
+static PyObject *
+message_new(PyTypeObject *type, PyObject *Py_UNUSED(args), PyObject *Py_UNUSED(kwargs))
+{
+    MessageObject *o = (MessageObject *)PyType_GenericAlloc(type, 0);
+    if (o != NULL) {
+        o->mark = extra_of(type)->mark;
+    }
+    return (PyObject *)o;
+}
+
+static PyObject *
+message_mark(PyObject *o, PyObject *Py_UNUSED(ignored))
+{
+    return PyLong_FromLong(((MessageObject *)o)->mark);
+}
+
+static PyMethodDef message_methods[] = {
+    {"mark", message_mark, METH_NOARGS, NULL},
+    {NULL, NULL, 0, NULL},
+};
+static PyType_Slot message_slots[] = {
+    {Py_tp_new, message_new}, {Py_tp_methods, message_methods}, {0, NULL}};
+static PyType_Spec message_spec = {"_values.Message", sizeof(MessageObject), 0,
+                                   Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, message_slots};
+static PyType_Slot tagged_slots[] = {
+    {Py_tp_new, tagged_new}, {Py_tp_getattro, tagged_getattro}, {0, NULL}};
+static PyType_Spec tagged_spec = {"_values.Tagged", 0, 0,
+                                  Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, tagged_slots};
+
+/* As protobuf has it: `type`'s own slots come from a class made for that, and
+ * what each class keeps goes after `type.__basicsize__`. */
+static int
+add_tagged(PyObject *m)
+{
+    PyType_Slot none[] = {{0, NULL}};
+    PyType_Spec spec = {"_values.Dummy", 0, 0, Py_TPFLAGS_DEFAULT, none};
+    PyObject *bases = Py_BuildValue("(O)", &PyType_Type);
+    PyTypeObject *dummy = (PyTypeObject *)PyType_FromSpecWithBases(&spec, bases);
+    PyObject *size = PyObject_GetAttrString((PyObject *)&PyType_Type, "__basicsize__");
+    if (dummy == NULL || size == NULL) {
+        return -1;
+    }
+    type_new = (newfunc)PyType_GetSlot(dummy, Py_tp_new);
+    type_getattro = (getattrofunc)PyType_GetSlot(dummy, Py_tp_getattro);
+    type_size = PyLong_AsSsize_t(size);
+    Py_DECREF(size);
+    Py_DECREF(dummy);
+    tagged_spec.basicsize = (int)(type_size + sizeof(Extra));
+    Tagged = (PyTypeObject *)PyType_FromSpecWithBases(&tagged_spec, bases);
+    Message = (PyTypeObject *)PyType_FromSpec(&message_spec);
+    Py_DECREF(bases);
+    return PyModule_AddObjectRef(m, "Tagged", (PyObject *)Tagged) < 0 ||
+                   PyModule_AddObjectRef(m, "Message", (PyObject *)Message) < 0
+               ? -1
+               : 0;
+}
+
 static PyMethodDef values_methods[] = {
     {"named", FAST(values_named), METH_VARARGS | METH_KEYWORDS, NULL},
     {"quick", FAST(values_quick), METH_FASTCALL | METH_KEYWORDS, NULL},
@@ -2053,6 +2490,13 @@ static PyMethodDef values_methods[] = {
     {"host", FAST(values_host), METH_FASTCALL, NULL},
     {"special", FAST(values_special), METH_FASTCALL, NULL},
     {"with_dict", FAST(values_with_dict), METH_FASTCALL, NULL},
+    {"convert", values_convert, METH_VARARGS, NULL},
+    {"cleaned", values_cleaned, METH_VARARGS, NULL},
+    {"by_name", FAST(values_by_name), METH_VARARGS | METH_KEYWORDS, NULL},
+    {"parse", values_parse, METH_VARARGS, NULL},
+    {"built", values_built, METH_NOARGS, NULL},
+    {"number", values_number, METH_VARARGS, NULL},
+    {"places", values_places, METH_VARARGS, NULL},
     {NULL},
 };
 
@@ -2072,7 +2516,8 @@ PyInit__values(void)
         PyType_Ready(&Opts_Type) < 0 ||
         (Meta_Type.tp_base = &PyType_Type, PyType_Ready(&Meta_Type) < 0) ||
         PyType_Ready(&Made_Type) < 0 || PyType_Ready(&MadeSub_Type) < 0 ||
-        PyType_Ready(&Hook_Type) < 0 || PyType_Ready(&Caller_Type) < 0 ||
+        PyType_Ready(&Hook_Type) < 0 || PyType_Ready(&Pair_Type) < 0 ||
+        PyType_Ready(&PairOwn_Type) < 0 || PyType_Ready(&Caller_Type) < 0 ||
         PyType_Ready(&Base_Type) < 0 || PyType_Ready(&Host_Type) < 0) {
         return NULL;
     }
@@ -2091,9 +2536,12 @@ PyInit__values(void)
                       PyModule_AddObjectRef(m, "Made", (PyObject *)&Made_Type) < 0 ||
                       PyModule_AddObjectRef(m, "MadeSub", (PyObject *)&MadeSub_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Hook", (PyObject *)&Hook_Type) < 0 ||
+                      PyModule_AddObjectRef(m, "Pair", (PyObject *)&Pair_Type) < 0 ||
+                      PyModule_AddObjectRef(m, "PairOwn", (PyObject *)&PairOwn_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Caller", (PyObject *)&Caller_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Base", (PyObject *)&Base_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Host", (PyObject *)&Host_Type) < 0 ||
+                      add_tagged(m) < 0 ||
                       PyModule_Add(m, "Func", PyType_FromSpec(&func_spec)) < 0 ||
                       PyModule_Add(m, "Bare", PyType_FromSpec(&bare_spec)) < 0)) {
         Py_CLEAR(m);

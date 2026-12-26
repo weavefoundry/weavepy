@@ -14777,6 +14777,11 @@ unsafe extern "C" fn h_setter_store(
     unsafe {
         let (r, v) = (&*recv, &*value);
         let pc = pc as usize;
+        if matches!(r, Object::Foreign(_)) || Interpreter::is_ext(r) {
+            if let Some(r) = ext_store_here(st, &*code, pc, recv, value, release_recv != 0, site) {
+                return r;
+            }
+        }
         if !matches!(r, Object::Instance(_)) || !droppable(v) || !droppable(r) {
             return store_step(st, pc, recv, value, release_recv != 0, site);
         }
@@ -14796,6 +14801,51 @@ unsafe extern "C" fn h_setter_store(
             crate::drop_hot_at(recv);
         }
         0
+    }
+}
+
+/// [`h_setter_store`]'s store into an extension's object whose type has a C
+/// slot of its own for it (a structure of cffi's, a message of protobuf's):
+/// the slot, called here. The results are [`h_setter_store`]'s, or `None`
+/// with nothing changed.
+///
+/// # Safety
+///
+/// As [`h_setter_store`]'s.
+#[inline(never)]
+unsafe fn ext_store_here(
+    st: *mut State,
+    code: &CodeObject,
+    pc: usize,
+    recv: *mut Object,
+    value: *mut Object,
+    stack_recv: bool,
+    site: *mut DirectSite,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        // (An inlined body has no direct call.)
+        if site.is_null() || (*st).sw.is_null() {
+            return None;
+        }
+        let d = Interpreter::ext_setattr(&*recv)?;
+        let name = crate::code_name_obj(code, code.instructions[pc].arg)?;
+        // `[value, recv]` becomes the call `[_, recv, name, value]`.
+        let slot = value.offset_from((*st).stack) as usize;
+        if !stack_recv {
+            value.add(1).write(crate::clone_hot(&*recv));
+        }
+        value.add(2).write(name.clone());
+        value.add(3).write(value.read());
+        value.write(Object::None);
+        let r = ext_run::<1>(&mut *st, pc, slot + 1, 3, d, ExtAfter::Plain);
+        // (The call's `None` isn't the store's.)
+        if r == 0 {
+            (*st).len = slot;
+        } else if r == RELOAD {
+            (*(*st).frame).stack.truncate(slot);
+        }
+        Some(r)
     }
 }
 
@@ -17096,6 +17146,30 @@ unsafe fn method_own_hit(
     }
 }
 
+/// The value that [`operator_here`] put in `top`, the slot `slot`, with its
+/// results `r`, is what a method load of the site found: an empty self slot
+/// goes above it.
+///
+/// # Safety
+///
+/// As [`h_method`]'s, right after the call.
+#[inline]
+unsafe fn under_empty_self(st: *mut State, top: *mut Object, slot: usize, r: u32) -> u32 {
+    // SAFETY: the caller's contract: the load has room for both.
+    unsafe {
+        if r == 0 {
+            top.add(1).write(Object::Unbound);
+        } else if r == RELOAD {
+            // (The interpreter goes on past the load.)
+            let frame = &mut *(*st).frame;
+            if frame.stack.len() == slot + 1 {
+                frame.stack.push(Object::Unbound);
+            }
+        }
+        r
+    }
+}
+
 /// [`h_method`] for a receiver the site's first cache doesn't know.
 #[inline(never)]
 unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
@@ -17103,6 +17177,22 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
     unsafe {
         let s = &mut *site;
         let top = (*st).stack.add(s.len as usize - 1);
+        // (Its type's own C slot reads it: the value, under an empty self
+        // slot.)
+        if let Some(d) = Interpreter::ext_getattr(&*top) {
+            let code = &*s.code;
+            let name = code
+                .instructions
+                .get(s.pc as usize)
+                .and_then(|i| crate::code_name_obj(code, i.arg));
+            if let Some(name) = name.filter(|_| foreign_getter_runs(st, s.code)) {
+                let (pc, slot) = (s.pc as usize, s.len as usize - 1);
+                let r = operator_here(&mut *st, pc, (slot, slot), slot + 1, |interp, a| {
+                    interp.ext_getattr_with(d, &a[0], name)
+                });
+                return under_empty_self(st, top, slot, r);
+            }
+        }
         // A method of an extension's object (`x.item()`).
         if let Some(cls) = crate::foreign::ext_class(&*top) {
             let code = &*s.code;
@@ -17137,16 +17227,7 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
                     let r = operator_here(&mut *st, pc, (slot, slot), slot + 1, |interp, a| {
                         interp.foreign_get(&g, a, false, None)
                     });
-                    if r == 0 {
-                        top.add(1).write(Object::Unbound);
-                    } else if r == RELOAD {
-                        // (The interpreter goes on past the load.)
-                        let frame = &mut *(*st).frame;
-                        if frame.stack.len() == slot + 1 {
-                            frame.stack.push(Object::Unbound);
-                        }
-                    }
-                    return r;
+                    return under_empty_self(st, top, slot, r);
                 }
                 _ => {}
             }
@@ -18909,6 +18990,45 @@ unsafe fn foreign_getter_runs(st: *const State, code: *const CodeObject) -> bool
         !(*st).sw.is_null()
             && std::ptr::eq(Rc::as_ptr(&(*(*st).frame).code), code)
             && !crate::trace::any_observers_active()
+    }
+}
+
+/// The attribute that an instance's own C slot reads (see
+/// [`Interpreter::ext_getattr`]), for the site's receiver at `at`.
+///
+/// # Safety
+///
+/// As [`attr_miss`]'s, `at` holding an extension's object.
+#[inline(never)]
+unsafe fn ext_getattr_here(
+    st: *mut State,
+    site: &AttrSite,
+    at: *mut Object,
+    local: bool,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let d = Interpreter::ext_getattr(&*at)?;
+        let code = &*site.code;
+        let name = code
+            .instructions
+            .get(site.pc as usize)
+            .filter(|i| i.op == OpCode::LoadAttr)
+            .and_then(|i| crate::code_name_obj(code, i.arg))?;
+        if !foreign_getter_runs(st, site.code) {
+            return None;
+        }
+        let (pc, slot) = (site.pc as usize, site.slot as usize);
+        if local {
+            (*st).stack.add(slot).write(crate::clone_hot(&*at));
+        }
+        Some(operator_here(
+            &mut *st,
+            pc,
+            (slot, slot),
+            slot + 1,
+            |interp, a| interp.ext_getattr_with(d, &a[0], name),
+        ))
     }
 }
 
@@ -20778,6 +20898,11 @@ unsafe fn attr_local_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
         let site = &*site;
         let at = (*st).locals.add(site.local as usize);
         let slot = site.slot as usize;
+        if matches!(&*at, Object::Foreign(_)) || Interpreter::is_ext(&*at) {
+            if let Some(r) = ext_getattr_here(st, site, at, true) {
+                return r;
+            }
+        }
         match &*at {
             Object::Type(cls) => {
                 // (A name the class answers by its own memo, at a site
@@ -22372,6 +22497,11 @@ unsafe fn attr_stack_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
         let site = &*site;
         let at = (*st).stack.add(site.slot as usize);
         let slot = site.slot as usize;
+        if matches!(&*at, Object::Foreign(_)) || Interpreter::is_ext(&*at) {
+            if let Some(r) = ext_getattr_here(st, site, at, false) {
+                return r;
+            }
+        }
         match &*at {
             Object::Frame(_) | Object::Code(_) => {
                 if let Some(v) = frame_code_attr(st, site, &*at) {
@@ -31714,6 +31844,31 @@ unsafe fn attr_probe_call(
                 lenu,
                 |interp, a| interp.foreign_get(&g, &a[1..2], probe, a.get(3)),
             ));
+        }
+        // An object whose type has a C slot for reads: that.
+        if let (Some(d), Object::Str(_), Object::Builtin(b), Object::Instance(inst)) = (
+            Interpreter::ext_getattr(&*at.add(2)),
+            &*at.add(3),
+            &*at,
+            &*at.add(2),
+        ) {
+            if b.name != if probe { "hasattr" } else { "getattr" }
+                || !foreign_getter_runs(s, Rc::as_ptr(&(*s.frame).code))
+                || inst
+                    .cls_raw()
+                    .dunder(crate::types::Dunder::GetAttr)
+                    .present()
+                    && !matches!(
+                        inst.cls_raw().lookup("__getattr__"),
+                        Some(Object::Builtin(_))
+                    )
+            {
+                return None;
+            }
+            return Some(operator_here(s, pc, (start, start + 1), lenu, |_, a| {
+                let default = if probe { &Object::Unbound } else { &a[3] };
+                Interpreter::ext_getattr_or(d, &a[1], &a[2], default)
+            }));
         }
         let Object::Instance(inst) = &*at.add(2) else {
             return None;

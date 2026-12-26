@@ -246,15 +246,10 @@ pub unsafe extern "C" fn _PyDict_NewPresized(_minused: isize) -> *mut PyObject {
 /// `int` conversion Cython reaches for (`__Pyx_PyInt_As_int`).
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_AsInt(obj: *mut PyObject) -> c_int {
-    let v = unsafe { crate::numbers::PyLong_AsLong(obj) };
-    // A pending error from the inner `long` conversion (overflow, wrong
-    // type) propagates unchanged.
-    if !unsafe { crate::errors::PyErr_Occurred() }.is_null() {
-        return -1;
-    }
-    // `v` is the raw 64-bit value (`PyLong_AsLong` returns `i64` on every
-    // platform, unlike C's `long`), so bounds-check in `i64`.
-    if v < i64::from(c_int::MIN) || v > i64::from(c_int::MAX) {
+    let mut overflow = 0;
+    let v = unsafe { crate::numbers::PyLong_AsLongAndOverflow(obj, &raw mut overflow) };
+    // (`v` is 64 bits wide on every platform, unlike C's `long`.)
+    if overflow != 0 || c_int::try_from(v).is_err() {
         crate::errors::set_overflow_error("Python int too large to convert to C int");
         return -1;
     }

@@ -109,7 +109,7 @@ pub unsafe extern "C" fn PyType_GenericAlloc(
         // the block. Clamp for a metaclass whose struct under-reports its
         // size (e.g. never readied, so `tp_basicsize` was never
         // inherited); a short block here is silent heap corruption.
-        const HEAPTYPE_SIZE: PySsizeT = 936;
+        const HEAPTYPE_SIZE: PySsizeT = crate::types::HEAP_TYPE_BYTES as PySsizeT;
         let total = basicsize.max(HEAPTYPE_SIZE) + nitems.max(0) * itemsize.max(0);
         let raw = unsafe { crate::memory::PyObject_Calloc(1, total as usize) } as *mut PyObject;
         if raw.is_null() {
@@ -366,19 +366,30 @@ pub unsafe extern "C" fn PyObject_GenericGetAttr(
     // dispatch (and so its `__getattr__` fallback, special getsets, …).
     if matches!(obj, Object::Instance(_)) {
         let key = match unsafe { crate::object::clone_object(name) } {
-            Object::Str(s) => s.to_string(),
-            _ => {
+            Object::Str(s) => s,
+            other => {
                 crate::errors::set_pending(
                     Some(
                         weavepy_vm::builtin_types::builtin_types()
                             .type_error
                             .clone(),
                     ),
-                    Object::from_str("attribute name must be string"),
+                    Object::from_str(format!(
+                        "attribute name must be string, not '{}'",
+                        other.type_name_owned()
+                    )),
                 );
                 return ptr::null_mut();
             }
         };
+        match weavepy_vm::struct_attr(&obj, &key) {
+            weavepy_vm::StructAttr::Value(v) => return crate::object::into_owned(v),
+            weavepy_vm::StructAttr::Missing => {
+                unsafe { crate::errors::raise_missing(&obj, name, &key) };
+                return ptr::null_mut();
+            }
+            weavepy_vm::StructAttr::Unknown => {}
+        }
         if let Some(res) = crate::interp::ensure_active(|| {
             crate::interp::with_interp_mut(|interp| interp.generic_getattr_public(&obj, &key))
         }) {
@@ -417,15 +428,18 @@ pub unsafe extern "C" fn PyObject_GenericSetAttr(
     let obj = unsafe { crate::object::clone_object(o) };
     if matches!(obj, Object::Instance(_) | Object::Foreign(_)) {
         let key = match unsafe { crate::object::clone_object(name) } {
-            Object::Str(s) => s.to_string(),
-            _ => {
+            Object::Str(s) => s,
+            other => {
                 crate::errors::set_pending(
                     Some(
                         weavepy_vm::builtin_types::builtin_types()
                             .type_error
                             .clone(),
                     ),
-                    Object::from_str("attribute name must be string"),
+                    Object::from_str(format!(
+                        "attribute name must be string, not '{}'",
+                        other.type_name_owned()
+                    )),
                 );
                 return -1;
             }
@@ -435,6 +449,12 @@ pub unsafe extern "C" fn PyObject_GenericSetAttr(
         } else {
             Some(unsafe { crate::object::clone_object(value) })
         };
+        if val
+            .as_ref()
+            .is_some_and(|v| weavepy_vm::generic_set_slot(&obj, &key, v))
+        {
+            return 0;
+        }
         if let Some(res) = crate::interp::ensure_active(|| {
             crate::interp::with_interp_mut(|interp| {
                 interp.generic_setattr_public(&obj, &key, val.clone())

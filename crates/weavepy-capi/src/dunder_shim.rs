@@ -1481,15 +1481,14 @@ fn install_getattro(
         }
         unwrap_pyobject(raw)
     };
-    out.push((
-        mname,
-        Object::Builtin(Rc::new(BuiltinFn {
-            name: static_name,
-            binds_instance: true,
-            call: Box::new(f),
-            call_kw: None,
-        })),
-    ));
+    let shim = Rc::new(BuiltinFn {
+        name: static_name,
+        binds_instance: true,
+        call: Box::new(f),
+        call_kw: None,
+    });
+    note_direct(&shim, run_getattro, slot.0 as usize, false, type_name);
+    out.push((mname, Object::Builtin(shim)));
 }
 
 fn install_setattro(
@@ -1533,15 +1532,14 @@ fn install_setattro(
         crate::interp::release_drops();
         Ok(Object::None)
     };
-    out.push((
-        mname,
-        Object::Builtin(Rc::new(BuiltinFn {
-            name: static_name,
-            binds_instance: true,
-            call: Box::new(f),
-            call_kw: None,
-        })),
-    ));
+    let shim = Rc::new(BuiltinFn {
+        name: static_name,
+        binds_instance: true,
+        call: Box::new(f),
+        call_kw: None,
+    });
+    note_direct(&shim, run_setattro, slot.0 as usize, false, type_name);
+    out.push((mname, Object::Builtin(shim)));
 }
 
 /// `tp_setattro` → `__delattr__(self, name)`: the delete half of the
@@ -1782,6 +1780,7 @@ fn effective_new_slot(type_ptr: *mut crate::types::PyTypeObject, captured: SlotP
     if own_addr != 0
         && own_addr != captured.0 as usize
         && own_addr != generic as usize
+        && !crate::types::is_type_new(own)
         && crate::types::is_inline_instance_type(type_ptr)
     {
         SlotPtr(own)
@@ -1807,6 +1806,11 @@ fn slot_of(shim: &Rc<BuiltinFn>, name: &str) -> Option<SlotPtr> {
         (0, _) => None,
         (_, slot) => Some(SlotPtr(slot as *mut std::os::raw::c_void)),
     }
+}
+
+/// See [`weavepy_vm::types::register_ext_new`].
+pub(crate) fn is_new_shim(b: &Rc<BuiltinFn>) -> bool {
+    slot_of(b, "__new__").is_some()
 }
 
 /// See [`weavepy_vm::types::register_ext_construct`].
@@ -1930,6 +1934,11 @@ fn install_new(
     new_null_raises: bool,
 ) {
     let slot = table.get(slot_id);
+    // (`type`'s own, which a metaclass of C's names or has inherited, is the
+    // VM's to run.)
+    if crate::types::is_type_new(slot.0) {
+        return;
+    }
     if slot.is_null() {
         // CPython inherits `tp_new` from the base only when the base is
         // *not* `object` (`inherit_special` in `Objects/typeobject.c`), so
@@ -2246,6 +2255,42 @@ fn run_binary(slot: usize, args: &[Object], own: bool) -> Result<Object, Runtime
     made(crate::interp::call_released(|| unsafe {
         func(a.ptr(), b.ptr())
     }))
+}
+
+/// `tp_getattro`, with the object, the name, and perhaps what to answer in
+/// place of raising an `AttributeError`.
+fn run_getattro(slot: usize, args: &[Object], own: bool) -> Result<Object, RuntimeError> {
+    let (a, name, default) = match args {
+        [a, name] => (a, name, None),
+        [a, name, default] => (a, name, Some(default)),
+        _ => return Err(wrong_operands(args, 1)),
+    };
+    let func: GetAttroFunc = unsafe { slot_fn(slot) };
+    let (a, name) = (Lent::of(a), Lent::given(name, own));
+    let raw = crate::interp::call_released(|| unsafe { func(a.ptr(), name.ptr()) });
+    if let Some(default) = default.filter(|_| raw.is_null()) {
+        // SAFETY: called under the GIL, as the slot was.
+        unsafe {
+            if crate::errors::PyErr_ExceptionMatches(crate::errors::PyExc_AttributeError) == 1 {
+                crate::errors::PyErr_Clear();
+                crate::interp::release_drops();
+                return Ok(default.clone());
+            }
+        }
+    }
+    made(raw)
+}
+
+/// `tp_setattro`, with the object, the name, and the value.
+fn run_setattro(slot: usize, args: &[Object], own: bool) -> Result<Object, RuntimeError> {
+    let [a, name, value] = args else {
+        return Err(wrong_operands(args, 2));
+    };
+    let func: SetAttroFunc = unsafe { slot_fn(slot) };
+    let (a, name) = (Lent::of(a), Lent::given(name, own));
+    let value = Lent::given(value, own);
+    let r = crate::interp::call_released(|| unsafe { func(a.ptr(), name.ptr(), value.ptr()) });
+    settled(r < 0, Object::None)
 }
 
 fn run_compare<const OP: c_int>(

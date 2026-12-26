@@ -2911,6 +2911,230 @@ parsed(400)
 assert m.blocks() == 49
 "#;
 
+const FORMATS_NUMBERS_AND_METACLASSES: &str = r#"
+import array, sys, warnings
+
+class Ix:
+    def __init__(self, v): self.v = v
+    def __index__(self): return self.v
+
+def units(n):
+    c = m.convert
+    big, arr = 2 ** 64 + 5, array.array('b', [1, 2])
+    def says(unit, *args): return raised(c, unit, *args)
+    int_error = "'%s' object cannot be interpreted as an integer"
+    for i in range(n):
+        # Those with a range, and those that wrap.
+        for unit, least, most in (('b', 0, 255), ('h', -2 ** 15, 2 ** 15 - 1), ('i', -2 ** 31, 2 ** 31 - 1)):
+            assert c(unit, least) == least and c(unit, Ix(most)) == most
+            kind = {'b': 'unsigned byte', 'h': 'signed short', 'i': 'signed'}[unit]
+            assert says(unit, least - 1) == ('OverflowError', kind + ' integer is less than minimum')
+            assert says(unit, most + 1) == ('OverflowError', kind + ' integer is greater than maximum')
+            assert says(unit, 1.5) == ('TypeError', int_error % 'float')
+        for unit, bits in (('B', 8), ('H', 16), ('I', 32), ('K', 64)):
+            assert c(unit, -1) == 2 ** bits - 1 and c(unit, big) == 5 and c(unit, Ix(big)) == 5
+        assert says('K', 1.5) == ('TypeError', 'argument 1 must be int, not float')
+        assert c('L', -2 ** 63) == -2 ** 63 and says('L', 2 ** 63) == ('OverflowError', 'int too big to convert')
+        assert c('n', 9) == 9 and says('n', 2 ** 63) == ('OverflowError', 'Python int too large to convert to C ssize_t')
+        assert c('d', 3) == 3.0 and c('D', 3) == 3 + 0j and c('D', 1 + 2j) == 1 + 2j
+        assert says('d', 'x') == says('D', 'x') == ('TypeError', 'must be real number, not str')
+        assert c('p', []) == 0 and c('p', 'x') == 1
+        # One character.
+        assert c('c', b'q') == b'q' == c('c', bytearray(b'q')) and c('C', '\u20ac') == '\u20ac'
+        assert says('c', 'q') == ('TypeError', 'argument 1 must be a byte string of length 1, not str')
+        assert says('c', b'qq')[1] == 'argument 1 must be a byte string of length 1, not a bytes object of length 2'
+        assert says('C', 'qq')[1] == 'argument 1 must be a unicode character, not a string of length 2'
+        # Text and bytes.
+        assert c('s', 'text') == 'text' and c('z', None) is None and c('y', b'ab') == b'ab'
+        assert says('s:name', b'x') == ('TypeError', 'name() argument 1 must be str, not bytes')
+        assert says('z', 5)[1] == 'argument 1 must be str or None, not int' and says('s;own words', 5) == ('TypeError', 'own words')
+        assert says('s', 'a\0b') == ('ValueError', 'embedded null character')
+        assert says('y', b'a\0b') == ('ValueError', 'embedded null byte')
+        for unit in 's#', 'y#':
+            assert c(unit, b'a\0b') == b'a\0b'
+            assert says(unit, 5) == ('TypeError', "a bytes-like object is required, not 'int'")
+            assert says(unit, bytearray(b'x'))[1] == 'argument 1 must be read-only bytes-like object, not bytearray'
+            assert says(unit, arr)[0] == 'TypeError'
+        assert c('s#', '\xe9') == b'\xc3\xa9' and says('y', 'x') == ('TypeError', "a bytes-like object is required, not 'str'")
+        assert c('y*', b'ab') == (b'ab', 1) and c('y*', arr) == (b'\1\2', 0) and c('s*', 'ab') == (b'ab', 1)
+        assert c('w*', bytearray(b'ab')) == (b'ab', 0)
+        assert says('w*', b'ab')[1] == 'argument 1 must be read-write bytes-like object, not bytes'
+        assert says('y*', memoryview(b'abcd')[::2])[0] == 'BufferError'
+        assert c('es', '\xe9') == b'\xe9' and says('es', 'a\0')[1] == 'argument 1 must be encoded string without null bytes, not str'
+        assert says('es', b'x')[1] == 'argument 1 must be str, not bytes' and c('et', b'x') == b'x'
+        assert says('et', 5)[1] == 'argument 1 must be str, bytes or bytearray, not int'
+        # Objects.
+        d = {}
+        assert c('O!', d) is d and says('O!', [])[1] == 'argument 1 must be dict, not list'
+        assert c('O&', d) is d and says('O&', None) == ('SystemError', 'argument 1 (unspecified)')
+        assert says('U', 5)[1] == 'argument 1 must be str, not int' and says('S', 'x')[1] == 'argument 1 must be bytes, not str'
+        assert says('Y', b'x')[1] == 'argument 1 must be bytearray, not bytes' and c('O', d) is d
+        # How many.
+        assert c('|s') == 'none' and says('s:f') == ('TypeError', 'f() takes exactly 1 argument (0 given)')
+        assert says('|s:f', 1, 2)[1] == 'f() takes at most 1 argument (2 given)' and says('s')[1] == 'function takes exactly 1 argument (0 given)'
+        # Items within items.
+        assert c('(i(si))', (1, ('a', 3))) == (1, ('a', 3))
+        assert says('(i(si)):g', (1, ('a', 'b'))) == ('TypeError', "'str' object cannot be interpreted as an integer")
+        assert says('(i(si)):g', (1, (2, 3)))[1] == 'g() argument 1, item 1, item 0 must be str, not int'
+        assert says('(i(si)):g', 5)[1] == 'g() argument 1 must be 2-item tuple, not int'
+        assert says('(i(si)):g', (1,))[1] == 'g() argument 1 must be tuple of length 2, not 1'
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter('always')
+        assert c('(i(si))', [1, ('a', 3)]) == (1, ('a', 3))
+    assert [str(w.message) for w in seen] == ['argument must be 2-item tuple, not list']
+units(60)
+
+def cleaned_up(n):
+    a = Noted()
+    before = sys.getrefcount(a)
+    for i in range(n):
+        for args, e in (
+            ((a, b'x', 'y', a, 'z'), TypeError), ((a, b'x', 'y', None, 3), SystemError), ((a, 5, 'y', a, 3), TypeError),
+            ((a, b'x', 5, a, 3), TypeError), ((None, b'x', 'y', a, 3), SystemError),
+        ):
+            assert m.cleaned(*args) == (e, (0, 1, 1, 1))
+    del args
+    assert sys.getrefcount(a) == before
+cleaned_up(60)
+
+def names_and_old_ways(n):
+    f, p = m.by_name, m.parse
+    for i in range(n):
+        assert f(1, 2) == f(1, b=2) == (1, 2, '-', -1) and f(1, 2, 's', d=4) == (1, 2, 's', 4)
+        assert raised(f) == ('TypeError', 'by_name() takes at least 1 positional argument (0 given)')
+        assert raised(f, 1) == ('TypeError', "by_name() missing required argument 'b' (pos 2)")
+        assert raised(f, 1, 2, 's', 4) == ('TypeError', 'by_name() takes at most 3 positional arguments (4 given)')
+        assert raised(f, 1, 2, 5) == ('TypeError', 'by_name() argument 3 must be str, not int')
+        assert raised(lambda: f(1, 2, b=5)) == ('TypeError', "argument for by_name() given by name ('b') and position (2)")
+        assert raised(lambda: f(1, 2, z=5)) == ('TypeError', "by_name() got an unexpected keyword argument 'z'")
+        assert p('room', 'abcd') == (b'abcd', 1)
+        assert raised(p, 'room', 'abcde') == ('ValueError', 'encoded string too long (5, maximum length 4)')
+        assert p('i', 5) == 5 and raised(p, 'i', (5,)) == ('TypeError', "'tuple' object cannot be interpreted as an integer")
+        assert p('(', (1, 2)) == (1, 2) and raised(p, '(', 5) == ('TypeError', 'argument must be 2-item tuple, not int')
+        assert raised(p, '2', (1, 2)) == ('SystemError', 'old style getargs format uses new features')
+        assert p('few', (1,)) == (1, 1) and p('few', (1, 2)) == (1, 2)
+        assert raised(p, 'few', ()) == ('TypeError', 'few expected at least 1 argument, got 0')
+        assert raised(p, 'few', (1, 2, 3)) == ('TypeError', 'few expected at most 2 arguments, got 3')
+        assert m.built() == [None, None, None, (1, 2), {'k': True}, 'hey!', 'u', ()]
+names_and_old_ways(60)
+
+def numbers_of_c(n):
+    f = m.number
+    for i in range(n):
+        for which, name, small in ((0, 'C long', 0), (4, 'C ssize_t', 0)):
+            assert f(which, -5) == -5 and raised(f, which, 2 ** 70) == ('OverflowError', 'Python int too large to convert to ' + name)
+        assert f(0, Ix(3)) == f(1, Ix(3)) == f(6, Ix(3)) == f(7, Ix(3)) == f(9, Ix(3)) == 3 == f(5, 3)
+        assert raised(f, 0, 1.5) == ('TypeError', "'float' object cannot be interpreted as an integer")
+        for which in 2, 3, 4, 5:
+            assert raised(f, which, 1.5) == raised(f, which, Ix(3)) == ('TypeError', 'an integer is required')
+        assert raised(f, 2, -1) == ('OverflowError', "can't convert negative value to unsigned int")
+        assert raised(f, 3, -1) == ('OverflowError', "can't convert negative int to unsigned")
+        assert raised(f, 5, -1) == ('OverflowError', "can't convert negative value to size_t")
+        assert raised(f, 3, 2 ** 64) == ('OverflowError', 'int too big to convert') and f(3, 2 ** 64 - 1) == -1
+        assert f(6, 2 ** 64 + 7) == 7 and f(6, -2 ** 64 - 7) == -7
+        assert f(7, 2 ** 70) == 2 ** 63 - 1 and f(7, -2 ** 70) == -2 ** 63
+        assert raised(f, 8, 2 ** 70) == ('IndexError', "cannot fit 'int' into an index-sized integer")
+        assert raised(f, 9, 2 ** 31) == ('OverflowError', 'Python int too large to convert to C int')
+numbers_of_c(60)
+
+def classes_of_c():
+    # A metaclass of C's makes the class, with bases and data of its own.
+    Tagged, Message = m.Tagged, m.Message
+    ran = []
+    class Python:
+        pass
+    class A(metaclass=Tagged):
+        TAG = 'a'
+    assert type(A) is Tagged and A.__bases__ == (Message,) and A.c_tag == 'a' == A.TAG
+    assert A().mark() == 77 and isinstance(A(), Message)
+    assert raised(lambda: Tagged('B', (), {})) == ('TypeError', 'no TAG in B')
+    class Sub(Tagged):
+        def __init__(cls, *args): ran.append(args[0])
+    class C(metaclass=Sub):
+        TAG = 'c'
+    # (What C makes is a `Tagged`, so `Sub.__init__` has no part in it.)
+    assert type(C) is Tagged and C.c_tag == 'c' and ran == []
+    keep = [Tagged('K%d' % i, (Python,), {'TAG': i}) for i in range(300)]
+    assert [k.c_tag for k in keep] == list(range(300)) and all(k().mark() == 77 for k in keep)
+    assert Tagged.__basicsize__ > type.__basicsize__ > object.__basicsize__ and Message.__basicsize__ == 24
+classes_of_c()
+
+def places_in_a_dictionary():
+    # While C has a dictionary, what is in it stays where it is, and nothing
+    # else is there.
+    class Own: pass
+    for make in dict, list, set, Own, lambda: (Own(),), lambda: Own().__init__:
+        for i in range(50):
+            d = {k: make() for k in 'abcde'}
+            places = m.places(d, tuple(d) * 2)
+            assert len(set(places)) == 5 and places[:5] == places[5:]
+places_in_a_dictionary()
+
+def attributes_by_slots(n):
+    # A type's own slots read and store the attributes of its objects.
+    dead = []
+    class Dies:
+        def __init__(self, tag): self.tag = tag
+        def __del__(self): dead.append(self.tag)
+    class Sub(m.PairOwn):
+        def __setattr__(self, name, value):
+            super().__setattr__(name, (value,))
+    class Fall(m.PairOwn):
+        def __getattr__(self, name): return name * 2
+    def store(p, v):
+        p.x = v
+        p.y = p.x
+        return p.y
+    def fail(p, name):
+        try:
+            if name == 'read': p.nothing
+            elif name == 'store': p.nothing = 1
+            else: p.call = fails
+        except (AttributeError, KeyError) as e:
+            return type(e).__name__, str(e)
+    def fails(p): raise KeyError('no')
+    def swap(p):
+        p.x = 'swapped'
+    for make in m.Pair, m.PairOwn, Fall:
+        for i in range(n):
+            p = make()
+            v = [i]
+            assert store(p, v) is v and p.x is v and store(p, i * 0.5) == i * 0.5 and store(p, 's%d' % i) == 's%d' % i
+            p.x = Dies(i)
+            assert p.x.tag == i and dead == []
+            make_y = p.y = Dies(-i)
+            del make_y
+            p.y = None
+            assert dead == [-i]
+            p.call = swap
+            assert dead == [-i, i] and p.x == 'swapped' and p.y is None
+            dead.clear()
+            assert fail(p, 'call') == ('KeyError', "'no'")
+            if make is not Fall:
+                assert fail(p, 'read') == ('AttributeError', "'_values.%s' object has no attribute 'nothing'" % make.__name__)
+            else:
+                assert p.nothing == 'nothingnothing'
+            for q in (p, make()):
+                for k in range(4):
+                    q.x = q.y = k
+                assert (q.x, q.y) == (3, 3)
+            del p.x
+            assert raised(getattr, p, 'x')[0] == 'AttributeError' if make is not Fall else p.x == 'xx'
+        s = Sub()
+        s.x = 1
+        assert s.x == (1,)
+attributes_by_slots(60)
+
+def classes_stay():
+    # The class of an object that C made.
+    for i in range(60):
+        n = m.Num(i)
+        assert raised(setattr, n, '__class__', 1) == ('TypeError', "__class__ must be set to a class, not 'int' object")
+        assert raised(setattr, n, '__class__', m.Row) == ('TypeError', '__class__ assignment only supported for mutable types or ModuleType subclasses')
+        assert raised(delattr, n, '__class__')[0] == 'TypeError' and type(n) is m.Num is n.__class__
+classes_stay()
+"#;
+
 #[test]
 fn values_that_an_extension_builds_and_keeps() {
     let Some(ext) = option_env!("WEAVEPY_CAPI_VALUES_EXTENSION").map(PathBuf::from) else {
@@ -2989,6 +3213,10 @@ fn values_that_an_extension_builds_and_keeps() {
         ),
         ("numbers_that_c_works_out", NUMBERS_THAT_C_WORKS_OUT),
         ("maps_over_c_functions", MAPS_OVER_C_FUNCTIONS),
+        (
+            "formats_numbers_and_metaclasses",
+            FORMATS_NUMBERS_AND_METACLASSES,
+        ),
     ] {
         let source = format!("{PRELUDE}{body}");
         driver.push_str(&format!(

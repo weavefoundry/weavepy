@@ -12118,6 +12118,52 @@ branch and pull request.
     end for threads made with `_thread.start_new_thread`.
   - Still behind: calls with keywords, 7,193 (2,687) for one, and reading a
     method of `object`'s own from an instance, 9,224 (745).
+  - Batch 158 (2026-12-26) runs 33 workloads of compiled packages: pydantic,
+    PyYAML, MarkupSafe, httptools, wrapt, nh3, charset-normalizer,
+    cryptography, Pillow, cffi, websockets, protobuf, uvloop, and coverage.
+    They take 2.07 times CPython 3.14's instructions by the geometric mean,
+    and 3.0 times its cycles. Counts below are instructions on the Mac, with
+    CPython's in parentheses.
+  - protobuf works. Its message classes come from a metaclass written in C,
+    whose own constructor was never called; what such a metaclass keeps of
+    each class also has its place now, after `type.__basicsize__`. A message
+    that is filled in, written out, and read back takes 95,198 (38,527).
+  - charset-normalizer goes from 30,320,000 to 3,081,000 (710,000). Its C
+    code keeps 74 lists of 256 constants, and each call from Python compared
+    all of them with Python's copies, element by element. Only the lists
+    that C has touched lately stand in the way now, a list that nothing has
+    changed for a while isn't looked at, and the lengths of the others are
+    only checked once Python has written to a list that C has.
+  - An extension type that reads or stores its attributes itself, as wrapt's
+    proxies, cffi's structures, and Cython's classes do, has its C slot
+    called by compiled code. A cffi structure made, filled in, and read goes
+    from 21,338 to 13,105 (5,775), calls through a wrapt proxy from 26,417
+    to 17,810 (7,615), and `BaseModel.model_validate` of pydantic from
+    65,025 to 56,173 (19,130). C's own generic lookups, `isinstance` calls,
+    and look-ups of a module's state take direct routes as well.
+  - uvloop's `call_soon` is called directly, as asyncio's own was before: a
+    thousand callbacks go from 4,521,000 to 3,974,000 (1,669,000), and tasks
+    that wait for each other from 2,581,000 to 2,124,000 (684,000).
+  - `PyArg_ParseTuple` and `Py_BuildValue` are written anew to CPython's
+    rules. Every `bytes` argument read with `s#` or `y#` was copied, and the
+    copy never freed. `k` and `K` refused values above 2**63; `c`, `C`, and
+    `D` wrote nothing; text with a null in it went to C, where it looked
+    shorter; `PyArg_Parse` took its object for a tuple; what a converter had
+    made wasn't given back when a later argument failed; and
+    `Py_BuildValue("")` gave an empty tuple.
+  - Other faults are fixed. `PyLong_AsLong(1.5)` gave 1. A metaclass's
+    `__init__` ran for classes that weren't its instances. `type` had the
+    wrong `__basicsize__`. Assigning to `__class__` of an object that C had
+    allocated overflowed the stack. Two more of NumPy's own tests pass.
+  - `tools/capibench` has about 150 cases that end in a C extension, one for
+    each common C API function and operation, and compares two interpreters.
+    By the geometric mean they take 2.8 times CPython's time. The worst are
+    a dictionary look-up by an extension's object, 15 times;
+    `PyList_SetItem`, 12; `==` of an extension's type that has no comparison
+    of its own, 10; and `PyDict_SetItem`, 7.5.
+  - Tried and not kept: an order for the linker that puts the C API's
+    functions beside each other, as the hot functions of the interpreter
+    stand already. Cycles stayed the same in all 33 workloads.
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over
   CPython's.

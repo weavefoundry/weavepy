@@ -922,6 +922,16 @@ pub unsafe extern "C" fn PyUnicode_Equal(a: *mut PyObject, b: *mut PyObject) -> 
         unsafe { crate::errors::PyErr_BadInternalCall() };
         return -1;
     }
+    let read = (unsafe { crate::peek::value_of(a) }, unsafe {
+        crate::peek::value_of(b)
+    });
+    match read {
+        (Some(Object::Str(x)), Some(Object::Str(y))) => {
+            return c_int::from(x.as_bytes() == y.as_bytes());
+        }
+        (Some(Object::WStr(x)), Some(Object::WStr(y))) => return c_int::from(x[..] == y[..]),
+        _ => {}
+    }
     let (Some(x), Some(y)) = (
         unsafe { clone_object_value(a) }.str_codepoints(),
         unsafe { clone_object_value(b) }.str_codepoints(),

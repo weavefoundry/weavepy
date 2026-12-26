@@ -1322,7 +1322,9 @@ pub(crate) fn invoke_callable(
                 None => invoke_builtin(&bf, args, kwargs),
             }
         }
-        Object::Type(_) | Object::Function(_) | Object::BoundMethod(_) => {
+        // (An instance is one of a class of Python's, whose `__call__` the
+        // VM knows how to find: an extension type's went to its slot.)
+        Object::Type(_) | Object::Function(_) | Object::BoundMethod(_) | Object::Instance(_) => {
             // For non-Builtin callables we need the VM to do the
             // dispatch (locals, frame setup, etc.).
             let r =
@@ -2383,6 +2385,11 @@ pub unsafe extern "C" fn PyObject_IsInstance(o: *mut PyObject, cls: *mut PyObjec
     }
     let ob = unsafe { crate::object::clone_object(o) };
     let classinfo = unsafe { crate::object::clone_object(cls) };
+    if let (Object::Instance(inst), Object::Type(cls)) = (&ob, &classinfo) {
+        if let Some(answer) = weavepy_vm::instance_by_class(&inst.cls(), cls, false) {
+            return c_int::from(answer);
+        }
+    }
     // Route through the interpreter's full `isinstance()` protocol so ABCMeta
     // virtual subclasses (`numbers.Number`, `collections.abc`, pandas'
     // `ABCSeries`/`ABCIndex`), tuples of classinfos and PEP 604 unions all
@@ -2631,7 +2638,11 @@ unsafe fn instance_by_type(
         return Some(false);
     }
     if !is(kind, &crate::types::PyType_Type) {
-        return None;
+        // (A class with a metaclass, pydantic's models': unless that has a
+        // check of its own.)
+        let of = unsafe { crate::types::bridge_ref(ty) }?;
+        let cls = unsafe { crate::types::bridge_ref(cls as *mut _) }?;
+        return weavepy_vm::instance_by_class(of, cls, true);
     }
     // (Every base of theirs is `object`.)
     Some(is(
@@ -4971,7 +4982,7 @@ pub unsafe extern "C" fn PyNumber_Index(o: *mut PyObject) -> *mut PyObject {
                     // asserts the exact text).
                     crate::errors::set_type_error(format!(
                         "'{}' object cannot be interpreted as an integer",
-                        other.type_name()
+                        unsafe { crate::numbers::debug_type_name(o) }
                     ));
                     return ptr::null_mut();
                 }
@@ -4996,18 +5007,30 @@ pub unsafe extern "C" fn PyNumber_Index(o: *mut PyObject) -> *mut PyObject {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn PyNumber_AsSsize_t(o: *mut PyObject, _exc: *mut PyObject) -> PySsizeT {
-    if o.is_null() {
-        crate::errors::set_type_error("PyNumber_AsSsize_t: NULL");
-        return -1;
+pub unsafe extern "C" fn PyNumber_AsSsize_t(o: *mut PyObject, exc: *mut PyObject) -> PySsizeT {
+    let mut overflow = 0;
+    let v = unsafe { crate::numbers::PyLong_AsLongAndOverflow(o, &raw mut overflow) };
+    if overflow == 0 {
+        return v as PySsizeT;
     }
-    let idx = unsafe { PyNumber_Index(o) };
-    if idx.is_null() {
-        return -1;
+    // Past what fits, the nearest that does, or `exc`.
+    if exc.is_null() {
+        return if overflow < 0 {
+            PySsizeT::MIN
+        } else {
+            PySsizeT::MAX
+        };
     }
-    let v = unsafe { crate::numbers::PyLong_AsLong(idx) };
-    unsafe { crate::object::Py_DecRef(idx) };
-    v as PySsizeT
+    let text = Object::from_str(format!(
+        "cannot fit '{}' into an index-sized integer",
+        unsafe { crate::numbers::debug_type_name(o) }
+    ));
+    let text = crate::object::into_owned(text);
+    unsafe {
+        crate::errors::PyErr_SetObject(exc, text);
+        crate::object::Py_DecRef(text);
+    }
+    -1
 }
 
 #[no_mangle]

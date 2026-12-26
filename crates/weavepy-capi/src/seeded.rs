@@ -21,7 +21,9 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use weavepy_vm::fasthash::FxHashMap;
 use weavepy_vm::object::Object;
-use weavepy_vm::sync::{note_watched_written, take_watched_written, watched_written};
+use weavepy_vm::sync::{
+    note_watched_written, take_watched_written, take_watched_written_since, watched_written,
+};
 
 use crate::layout::PyListObject;
 use crate::mirror::prefix_of;
@@ -45,7 +47,7 @@ pub(crate) struct ListSync {
 }
 
 /// The longest list whose words are kept.
-const LONGEST: usize = 1024;
+const LONGEST: usize = 1 << 16;
 
 /// How many elements' words stand in the row itself.
 const FEW: usize = 4;
@@ -164,7 +166,22 @@ impl Settled {
         let list = unsafe { &*(self.p as *const PyListObject) };
         list.ob_base.ob_size == self.len as PySsizeT
             && list.ob_item as usize == self.base
-            && unsafe { same_words(self.base as *const u64, &self.words()[..self.len]) }
+            && unsafe { self.same_pointers() }
+    }
+
+    /// Whether the buffer has the pointers it had: `len` of them.
+    ///
+    /// # Safety
+    /// The buffer must be live, and as long.
+    #[inline(always)]
+    unsafe fn same_pointers(&self) -> bool {
+        let (at, words) = (self.base as *const u64, &self.words()[..self.len]);
+        if self.len <= FEW {
+            return unsafe { same_words(at, words) };
+        }
+        // (A module may keep pages of some hundred items for good. These are
+        // pointers, every byte of them, so one can compare them in bulk.)
+        words == unsafe { std::slice::from_raw_parts(at, self.len) }
     }
 
     /// Whether the VM's list is as long as it was, as far as one can tell.
@@ -201,12 +218,17 @@ impl Settled {
 #[derive(Default)]
 pub(crate) struct Seeded {
     lists: FxHashMap<usize, ListSync>,
+    /// Those that are awake come first, `awake` of them: the others needn't
+    /// be looked at after a call.
     settled: Vec<Settled>,
     /// The others, whose digests have to be worked out to compare them.
     loose: Vec<usize>,
     /// How many of the settled ones aren't watched, and aren't asleep.
     unwatched: usize,
     awake: usize,
+    /// The settled lists that the VM had written in when their lengths were
+    /// last compared: a write to one of the others is told.
+    written: Vec<usize>,
     /// Those that were asleep and went out to C again since the last call
     /// into C returned.
     woken: Vec<usize>,
@@ -280,10 +302,15 @@ impl Seeded {
 
     /// Take the list at `place` out of its row; the last one takes its place.
     fn leave(&mut self, place: usize, settled: bool) {
+        let mut place = place;
         let moved = if settled {
+            if !self.settled[place].asleep {
+                self.awake -= 1;
+                self.trade(place, self.awake);
+                place = self.awake;
+            }
             let gone = self.settled.swap_remove(place);
             self.unwatched -= usize::from(!gone.watched);
-            self.awake -= usize::from(!gone.asleep);
             if gone.asleep {
                 // SAFETY: a list is forgotten before its struct goes.
                 unsafe { (*prefix_of(gone.p as *mut PyObject)).asleep = false };
@@ -297,6 +324,30 @@ impl Seeded {
             st.place = place;
         }
         self.publish();
+    }
+
+    /// Have two settled lists change places.
+    fn trade(&mut self, a: usize, b: usize) {
+        if a == b {
+            return;
+        }
+        self.settled.swap(a, b);
+        for place in [a, b] {
+            if let Some(st) = self.lists.get_mut(&self.settled[place].p) {
+                st.place = place;
+            }
+        }
+    }
+
+    /// Put the settled list at `place` to sleep if it may.
+    ///
+    /// # Safety
+    /// As [`Self::items_agree`]'s.
+    unsafe fn may_sleep(&mut self, place: usize) {
+        if unsafe { self.settled[place].may_sleep() } {
+            self.awake -= 1;
+            self.trade(place, self.awake);
+        }
     }
 
     /// Keep both sides of the list `p`, `items` and its buffer, which agree
@@ -354,12 +405,13 @@ impl Seeded {
             return;
         }
         self.leave(place, false);
-        self.unwatched += usize::from(!kept.watched);
-        self.awake += 1;
         if let Some(st) = self.lists.get_mut(&(p as usize)) {
+            self.unwatched += usize::from(!kept.watched);
             st.settled = true;
             st.place = self.settled.len();
             self.settled.push(kept);
+            self.trade(self.settled.len() - 1, self.awake);
+            self.awake += 1;
         }
         self.publish();
     }
@@ -389,7 +441,9 @@ impl Seeded {
             }
         }
         self.publish();
-        if !agree && written {
+        if agree {
+            self.written.clear();
+        } else if written {
             note_watched_written();
         }
         agree
@@ -402,10 +456,8 @@ impl Seeded {
     /// # Safety
     /// As [`Self::items_agree`]'s.
     pub(crate) unsafe fn doze(&mut self) {
-        for s in &mut self.settled {
-            if unsafe { s.may_sleep() } {
-                self.awake -= 1;
-            }
+        for place in (0..self.awake).rev() {
+            unsafe { self.may_sleep(place) };
         }
         self.publish();
     }
@@ -419,9 +471,11 @@ impl Seeded {
         let Some(st) = self.lists.get(&(p as usize)).filter(|st| st.settled) else {
             return;
         };
-        let s = &mut self.settled[st.place];
+        let place = st.place;
+        let s = &mut self.settled[place];
         if s.asleep {
             s.asleep = false;
+            self.trade(place, self.awake);
             self.awake += 1;
             self.woken.push(p as usize);
             self.publish();
@@ -442,11 +496,9 @@ impl Seeded {
             let Some(st) = self.lists.get(&p).filter(|st| st.settled) else {
                 continue;
             };
-            let s = &mut self.settled[st.place];
             // (One that C has kept is left for `doze`.)
-            if unsafe { s.may_sleep() } {
-                self.awake -= 1;
-            }
+            let place = st.place;
+            unsafe { self.may_sleep(place) };
         }
         self.woken = woken;
         self.publish();
@@ -469,10 +521,21 @@ impl Seeded {
     /// # Safety
     /// As [`Self::items_agree`]'s.
     #[inline]
-    pub(crate) unsafe fn lengths_agree(&self) -> bool {
-        self.settled
-            .iter()
-            .all(|s| unsafe { s.still_watched() || s.length_agrees() })
+    pub(crate) unsafe fn lengths_agree(&mut self) -> bool {
+        if take_watched_written_since() || self.unwatched != 0 {
+            let written = self
+                .settled
+                .iter()
+                .filter(|s| !unsafe { s.still_watched() });
+            self.written.clear();
+            self.written.extend(written.map(|s| s.p));
+        }
+        self.written.iter().all(|p| {
+            self.lists
+                .get(p)
+                .filter(|st| st.settled)
+                .is_none_or(|st| unsafe { self.settled[st.place].length_agrees() })
+        })
     }
 
     /// The lists that aren't.
@@ -494,10 +557,36 @@ impl Seeded {
     #[inline]
     pub(crate) unsafe fn buffers_agree(&self) -> bool {
         self.loose.is_empty()
-            && self
-                .settled
+            && self.settled[..self.awake]
                 .iter()
-                .all(|s| s.asleep || unsafe { s.buffer_agrees() })
+                .all(|s| unsafe { s.buffer_agrees() })
+    }
+
+    /// What there is, for `WEAVEPY_TRACE_LISTSYNC`.
+    ///
+    /// # Safety
+    /// Every list must be live, with its prefix intact.
+    #[cold]
+    pub(crate) unsafe fn show(&self) {
+        eprintln!(
+            "[LISTSYNC] {} settled, {} awake, {} unwatched, {} loose",
+            self.settled.len(),
+            self.awake,
+            self.unwatched,
+            self.loose.len()
+        );
+        for s in &self.settled[..self.awake] {
+            let p = s.p as *mut PyObject;
+            let pre = unsafe { &*prefix_of(p) };
+            eprintln!(
+                "[LISTSYNC]   0x{:x}: {} items, {} references, {} of dictionaries: {:.60}",
+                s.p,
+                s.len,
+                unsafe { (*p).ob_refcnt },
+                pre.kept_by_dicts,
+                pre.obj.repr()
+            );
+        }
     }
 
     /// The lists that [`Self::items_agree`] can't answer for, or with
@@ -531,6 +620,7 @@ mod tests {
         for (p, st) in &t.lists {
             if st.settled {
                 assert_eq!(t.settled[st.place].p, *p);
+                assert_eq!(t.settled[st.place].asleep, st.place >= t.awake);
             } else {
                 assert_eq!(t.loose[st.place], *p);
             }
@@ -550,7 +640,7 @@ mod tests {
             t.leave(place, false);
             let st = t.lists.get_mut(&p).unwrap();
             (st.settled, st.place) = (true, t.settled.len());
-            (t.unwatched, t.awake) = (t.unwatched + 1, t.awake + 1);
+            t.unwatched += 1;
             t.settled.push(Settled {
                 p,
                 base: 0,
@@ -560,6 +650,8 @@ mod tests {
                 watched: false,
                 asleep: false,
             });
+            t.trade(t.settled.len() - 1, t.awake);
+            t.awake += 1;
             check(&t);
         }
         t.agree(5, None, (7, 1));

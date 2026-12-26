@@ -1164,6 +1164,10 @@ const WATCHED: i32 = 1 << 30;
 /// Whether a watched cell was borrowed to be written to.
 static WATCHED_WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The same, for whoever asks with [`take_watched_written_since`].
+static WATCHED_WRITTEN_SINCE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Whether a watched cell was borrowed mutably since
 /// [`take_watched_written`] was last called.
 #[inline]
@@ -1177,10 +1181,19 @@ pub fn take_watched_written() -> bool {
     WATCHED_WRITTEN.swap(false, Ordering::Relaxed)
 }
 
+/// Whether a watched cell was borrowed mutably since this was last called,
+/// which [`watched_written`] goes on saying.
+#[inline]
+pub fn take_watched_written_since() -> bool {
+    WATCHED_WRITTEN_SINCE.load(Ordering::Relaxed)
+        && WATCHED_WRITTEN_SINCE.swap(false, Ordering::Relaxed)
+}
+
 /// Have [`watched_written`] say yes.
 #[inline]
 pub fn note_watched_written() {
     WATCHED_WRITTEN.store(true, Ordering::Relaxed);
+    WATCHED_WRITTEN_SINCE.store(true, Ordering::Relaxed);
 }
 
 impl<T: ?Sized> GilCell<T> {

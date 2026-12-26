@@ -13,7 +13,7 @@ use crate::object::PyObject;
 
 /// Read a `*const c_char` `tp_name` for diagnostics — best-effort, returns
 /// `"?"` for a NULL chain.
-unsafe fn debug_type_name(o: *mut PyObject) -> String {
+pub(crate) unsafe fn debug_type_name(o: *mut PyObject) -> String {
     if o.is_null() {
         return "<null>".to_owned();
     }
@@ -344,147 +344,153 @@ pub unsafe extern "C" fn PyLong_FromString(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn PyLong_AsLong(o: *mut PyObject) -> i64 {
+/// An integer that a caller in C asked for.
+enum CInt {
+    Small(i64),
+    Big(Rc<BigInt>),
+}
+
+/// The integer `o`; with `index`, or that its `__index__` gives. `None`, with
+/// the error set, if it's no integer.
+///
+/// # Safety
+/// `o` must be null or live.
+unsafe fn c_int_of(o: *mut PyObject, index: bool) -> Option<CInt> {
     if o.is_null() {
-        crate::errors::set_type_error("PyLong_AsLong: NULL");
-        return -1;
+        unsafe { crate::errors::PyErr_BadInternalCall() };
+        return None;
     }
     if let Some(i) = unsafe { small_long(o) } {
-        return i;
+        return Some(CInt::Small(i));
     }
-    match unsafe { crate::object::clone_object(o) } {
-        Object::Int(i) => i,
-        Object::Bool(b) => i64::from(b),
-        Object::Long(big) => match big.to_i64() {
-            Some(v) => v,
-            None => {
-                if env_flag!("WEAVEPY_TRACE_OVERFLOW") {
-                    eprintln!(
-                        "[WEAVEPY_TRACE_OVERFLOW] PyLong_AsLong overflow on value with {} bits\n{}",
-                        big.bits(),
-                        std::backtrace::Backtrace::force_capture()
-                    );
-                }
-                crate::errors::set_overflow_error("Python int too large to convert to C long");
-                -1
-            }
+    let value = match unsafe { crate::object::clone_object_value(o) } {
+        v @ (Object::Int(_) | Object::Bool(_) | Object::Long(_)) => v,
+        _ if index => unsafe { index_to_builtin_int(o) }?,
+        _ => {
+            crate::errors::set_type_error("an integer is required");
+            return None;
+        }
+    };
+    Some(match value {
+        Object::Int(i) => CInt::Small(i),
+        Object::Bool(b) => CInt::Small(i64::from(b)),
+        Object::Long(big) => CInt::Big(big),
+        _ => return None,
+    })
+}
+
+/// [`c_int_of`], as an `i64`, or -1 with an error that says `too_large`.
+///
+/// # Safety
+/// As [`c_int_of`]'s.
+unsafe fn as_signed(o: *mut PyObject, index: bool, too_large: &'static str) -> i64 {
+    let value = match unsafe { c_int_of(o, index) } {
+        Some(CInt::Small(i)) => return i,
+        Some(CInt::Big(big)) => big.to_i64(),
+        None => return -1,
+    };
+    value.unwrap_or_else(|| {
+        crate::errors::set_overflow_error(too_large);
+        -1
+    })
+}
+
+/// [`c_int_of`] an integer alone, as a `u64`, or its highest value with an
+/// error that says `negative` or `too_large`.
+///
+/// # Safety
+/// As [`c_int_of`]'s.
+unsafe fn as_unsigned(o: *mut PyObject, negative: &'static str, too_large: &'static str) -> u64 {
+    let says = match unsafe { c_int_of(o, false) } {
+        Some(CInt::Small(i @ 0..)) => return i as u64,
+        Some(CInt::Small(_)) => negative,
+        Some(CInt::Big(big)) => match big.to_u64() {
+            Some(v) => return v,
+            None if big.sign() == num_bigint::Sign::Minus => negative,
+            None => too_large,
         },
-        Object::Float(f) => f.trunc() as i64,
-        _ => match unsafe { index_to_builtin_int(o) } {
-            Some(Object::Int(i)) => i,
-            Some(Object::Bool(b)) => i64::from(b),
-            Some(Object::Long(big)) => big.to_i64().unwrap_or_else(|| {
-                crate::errors::set_overflow_error("Python int too large to convert to C long");
-                -1
-            }),
-            _ => -1,
-        },
-    }
+        None => return u64::MAX,
+    };
+    crate::errors::set_overflow_error(says);
+    u64::MAX
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_AsLong(o: *mut PyObject) -> i64 {
+    unsafe { as_signed(o, true, "Python int too large to convert to C long") }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_AsLongLong(o: *mut PyObject) -> i64 {
-    unsafe { PyLong_AsLong(o) }
+    unsafe { as_signed(o, true, "int too big to convert") }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_AsSsize_t(o: *mut PyObject) -> isize {
+    unsafe { as_signed(o, false, "Python int too large to convert to C ssize_t") as isize }
+}
+
+/// `o`, or what its `__index__` gives, as a `Py_ssize_t`.
+///
+/// # Safety
+/// `o` must be null or live.
+pub(crate) unsafe fn index_as_ssize(o: *mut PyObject) -> isize {
+    unsafe { as_signed(o, true, "Python int too large to convert to C ssize_t") as isize }
 }
 
 /// `PyLong_AsUnsignedLong(o)` — the full unsigned 64-bit range `[0, 2^64)`
-/// on LP64/LLP64 (where `unsigned long` is 64-bit). Routing through the
-/// *signed* [`PyLong_AsLong`] (as a prior version did) wrongly rejected
-/// `[2^63, 2^64)` — exactly the 64-bit seed/state words numpy's
-/// `numpy.random` feeds through `np.uint64(...)` during `mtrand` init.
+/// on LP64/LLP64 (where `unsigned long` is 64-bit).
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_AsUnsignedLong(o: *mut PyObject) -> u64 {
-    if o.is_null() {
-        crate::errors::set_type_error("PyLong_AsUnsignedLong: NULL");
-        return u64::MAX;
-    }
-    if let Some(i @ 0..) = unsafe { small_long(o) } {
-        return i as u64;
-    }
-    match unsafe { crate::object::clone_object(o) } {
-        Object::Int(i) => {
-            if i < 0 {
-                crate::errors::set_overflow_error("can't convert negative value to unsigned int");
-                u64::MAX
-            } else {
-                i as u64
-            }
-        }
-        Object::Bool(b) => u64::from(b),
-        Object::Long(big) => match big.to_u64() {
-            Some(v) => v,
-            None => {
-                if big.sign() == num_bigint::Sign::Minus {
-                    crate::errors::set_overflow_error(
-                        "can't convert negative value to unsigned int",
-                    );
-                } else {
-                    crate::errors::set_overflow_error(
-                        "Python int too large to convert to C unsigned long",
-                    );
-                }
-                u64::MAX
-            }
-        },
-        _ => match unsafe { index_to_builtin_int(o) } {
-            Some(Object::Int(i)) => {
-                if i < 0 {
-                    crate::errors::set_overflow_error(
-                        "can't convert negative value to unsigned int",
-                    );
-                    u64::MAX
-                } else {
-                    i as u64
-                }
-            }
-            Some(Object::Bool(b)) => u64::from(b),
-            Some(Object::Long(big)) => big.to_u64().unwrap_or_else(|| {
-                if big.sign() == num_bigint::Sign::Minus {
-                    crate::errors::set_overflow_error(
-                        "can't convert negative value to unsigned int",
-                    );
-                } else {
-                    crate::errors::set_overflow_error(
-                        "Python int too large to convert to C unsigned long",
-                    );
-                }
-                u64::MAX
-            }),
-            _ => u64::MAX,
-        },
+    unsafe {
+        as_unsigned(
+            o,
+            "can't convert negative value to unsigned int",
+            "Python int too large to convert to C unsigned long",
+        )
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_AsUnsignedLongLong(o: *mut PyObject) -> u64 {
-    unsafe { PyLong_AsUnsignedLong(o) }
+    unsafe {
+        as_unsigned(
+            o,
+            "can't convert negative int to unsigned",
+            "int too big to convert",
+        )
+    }
 }
 
-/// `PyLong_AsUnsignedLongMask` — like `AsUnsignedLong` but a negative value
-/// wraps modulo 2^64 instead of raising OverflowError (CPython's "Mask"
-/// family). numpy < 2.5 links this directly (`PyUFunc_AddLoop`'s hashing
-/// path); a missing export left the dyld stub NULL and importing numpy
-/// 2.3.x/2.4.x segfaulted at `initumath`.
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_AsSize_t(o: *mut PyObject) -> usize {
+    unsafe {
+        as_unsigned(
+            o,
+            "can't convert negative value to size_t",
+            "Python int too large to convert to C size_t",
+        ) as usize
+    }
+}
+
+/// `PyLong_AsUnsignedLongMask` — like `AsUnsignedLong` but any value wraps
+/// modulo 2^64 instead of raising OverflowError (CPython's "Mask" family),
+/// and `__index__` is asked. numpy < 2.5 links this directly
+/// (`PyUFunc_AddLoop`'s hashing path).
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_AsUnsignedLongMask(o: *mut PyObject) -> u64 {
-    if o.is_null() {
-        crate::errors::set_type_error("PyLong_AsUnsignedLongMask: NULL");
-        return u64::MAX;
-    }
-    match unsafe { crate::object::clone_object(o) } {
-        Object::Int(i) => i as u64,
-        Object::Bool(b) => u64::from(b),
-        Object::Long(big) => {
-            // Wrap modulo 2^64: low 64 bits of the two's-complement value.
-            let m = &(num_bigint::BigInt::from(1u8) << 64u32);
-            let r = ((big.as_ref() % m) + m) % m;
-            r.to_u64().unwrap_or(0)
+    match unsafe { c_int_of(o, true) } {
+        Some(CInt::Small(i)) => i as u64,
+        Some(CInt::Big(big)) => {
+            // (The low 64 bits of the two's-complement value.)
+            let low = big.iter_u64_digits().next().unwrap_or(0);
+            if big.sign() == num_bigint::Sign::Minus {
+                low.wrapping_neg()
+            } else {
+                low
+            }
         }
-        _ => {
-            crate::errors::set_type_error("an integer is required");
-            u64::MAX
-        }
+        None => u64::MAX,
     }
 }
 
@@ -494,37 +500,14 @@ pub unsafe extern "C" fn PyLong_AsUnsignedLongLongMask(o: *mut PyObject) -> u64 
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn PyLong_AsSsize_t(o: *mut PyObject) -> isize {
-    unsafe { PyLong_AsLong(o) as isize }
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn PyLong_AsDouble(o: *mut PyObject) -> f64 {
-    if o.is_null() {
-        crate::errors::set_type_error("PyLong_AsDouble: NULL");
-        return -1.0;
-    }
-    if let Some(i) = unsafe { small_long(o) } {
-        return i as f64;
-    }
-    match unsafe { crate::object::clone_object(o) } {
-        Object::Int(i) => i as f64,
-        // CPython raises OverflowError past the finite double range —
+    match unsafe { c_int_of(o, false) } {
+        Some(CInt::Small(i)) => i as f64,
+        // CPython raises OverflowError past the finite double range:
         // numpy's NEP 50 scalar path pins `np.float64(1) + 2*DBL_MAX_int`
         // raising rather than yielding inf (test_nep50_promotions).
-        Object::Long(big) => match big.to_f64() {
-            Some(f) if f.is_finite() => f,
-            _ => {
-                crate::errors::set_overflow_error("int too large to convert to float");
-                -1.0
-            }
-        },
-        Object::Bool(b) => f64::from(b as i32),
-        Object::Float(f) => f,
-        _ => {
-            crate::errors::set_type_error("an integer is required");
-            -1.0
-        }
+        Some(CInt::Big(big)) => checked_big_to_double(&big).unwrap_or(-1.0),
+        None => -1.0,
     }
 }
 
@@ -552,46 +535,18 @@ pub unsafe extern "C" fn PyLong_AsLongAndOverflow(o: *mut PyObject, overflow: *m
     if !overflow.is_null() {
         unsafe { *overflow = 0 };
     }
-    if o.is_null() {
-        crate::errors::set_type_error("PyLong_AsLongAndOverflow: NULL");
-        return -1;
-    }
-    if let Some(i) = unsafe { small_long(o) } {
-        return i;
-    }
-    match unsafe { crate::object::clone_object(o) } {
-        Object::Int(i) => i,
-        Object::Bool(b) => i64::from(b),
-        Object::Long(big) => match big.to_i64() {
-            Some(v) => v,
-            None => {
-                if !overflow.is_null() {
-                    let sign = match big.sign() {
-                        num_bigint::Sign::Minus => -1,
-                        _ => 1,
-                    };
-                    unsafe { *overflow = sign };
-                }
-                -1
-            }
-        },
-        Object::Float(f) => f.trunc() as i64,
-        _ => match unsafe { index_to_builtin_int(o) } {
-            Some(Object::Int(i)) => i,
-            Some(Object::Bool(b)) => i64::from(b),
-            Some(Object::Long(big)) => big.to_i64().unwrap_or_else(|| {
-                if !overflow.is_null() {
-                    let sign = match big.sign() {
-                        num_bigint::Sign::Minus => -1,
-                        _ => 1,
-                    };
-                    unsafe { *overflow = sign };
-                }
-                -1
-            }),
-            _ => -1,
-        },
-    }
+    let big = match unsafe { c_int_of(o, true) } {
+        Some(CInt::Small(i)) => return i,
+        Some(CInt::Big(big)) => big,
+        None => return -1,
+    };
+    big.to_i64().unwrap_or_else(|| {
+        if !overflow.is_null() {
+            let minus = big.sign() == num_bigint::Sign::Minus;
+            unsafe { *overflow = if minus { -1 } else { 1 } };
+        }
+        -1
+    })
 }
 
 #[no_mangle]

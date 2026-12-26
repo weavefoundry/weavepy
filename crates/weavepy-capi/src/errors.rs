@@ -405,6 +405,59 @@ pub(crate) unsafe fn raise_kept(ty: *mut PyObject, text: Option<&[u8]>) -> bool 
     true
 }
 
+/// The message of the last `AttributeError` that [`raise_missing`] raised:
+/// the class, at the version it had, the name, and the text. (Read and
+/// written under the GIL, and left alone where there is none.)
+struct LastMissing {
+    ver: u64,
+    name: String,
+    text: String,
+}
+
+static LAST_MISSING: crate::lock::GilMutex<LastMissing> = crate::lock::GilMutex::new(LastMissing {
+    ver: 0,
+    name: String::new(),
+    text: String::new(),
+});
+
+/// Raise the `AttributeError` for `name`, which `obj` lacks: a proxy, or a
+/// class with a `__getattr__` in C, gets one for each name that it passes on,
+/// and clears it (see [`Kept`]). `key` is the name's text.
+///
+/// # Safety
+/// `name` is a live `str`; called under the GIL.
+pub(crate) unsafe fn raise_missing(obj: &Object, name: *mut PyObject, key: &str) {
+    let ver = weavepy_vm::class_stamp(obj);
+    let ty = unsafe { PyExc_AttributeError };
+    if ver != 0 && !ty.is_null() {
+        let raised = LAST_MISSING.lock().is_ok_and(|last| {
+            last.ver == ver
+                && last.name == key
+                && unsafe { raise_kept(ty, Some(last.text.as_bytes())) }
+        });
+        if raised {
+            let slot = crate::pystate::current_exception_slot();
+            // SAFETY: the thread's own slot, just filled.
+            if let Object::Instance(exc) = unsafe { crate::object::clone_object(*slot) } {
+                weavepy_vm::attribute_error_about(&exc, obj, || unsafe {
+                    crate::object::clone_object(name)
+                });
+            }
+            return;
+        }
+    }
+    let err = weavepy_vm::error::attribute_error_named(obj, key);
+    if ver != 0 && !weavepy_vm::gil::free_threading_enabled() {
+        if let (RuntimeError::PyException(pe), Ok(mut last)) = (&err, LAST_MISSING.lock()) {
+            last.ver = ver;
+            last.name.clear();
+            last.name.push_str(key);
+            last.text = pe.message();
+        }
+    }
+    set_pending_from_runtime(err);
+}
+
 /// Raise `cls(msg)`, `cls` the built-in exception that C knows as `ty`: the
 /// one that was kept, if it's the same.
 fn raise_text(cls: &Rc<TypeObject>, ty: *mut PyObject, msg: String) {
