@@ -4298,6 +4298,24 @@ pub(crate) fn ext_call_kw() -> Option<ExtCallKw> {
     EXT_CALL_KW.get().copied()
 }
 
+/// Note that instances of the extension type `ty`, which is just being made,
+/// have no `__dict__`, unless one of its bases gives them one.
+pub fn forbid_dict(ty: &Rc<TypeObject>) {
+    let gives = |b: &Rc<TypeObject>| {
+        if b.flags.is_builtin {
+            b.mro.borrow().iter().any(|t| {
+                t.flags.is_exception || matches!(t.name.as_str(), "module" | "type" | "function")
+            })
+        } else {
+            !b.forbids_dict
+        }
+    };
+    if !ty.bases.borrow().iter().any(gives) {
+        // SAFETY: nothing has seen the class yet, under the GIL.
+        unsafe { (*Rc::as_ptr(ty).cast_mut()).forbids_dict = true };
+    }
+}
+
 /// The keys of [`vm_key`]'s `EXT_` block, from its first.
 const EXT_KEYS: usize = (vm_key::EXT_SETATTR - vm_key::EXT_BINOP + 1) as usize;
 

@@ -3133,6 +3133,145 @@ def classes_stay():
         assert raised(setattr, n, '__class__', m.Row) == ('TypeError', '__class__ assignment only supported for mutable types or ModuleType subclasses')
         assert raised(delattr, n, '__class__')[0] == 'TypeError' and type(n) is m.Num is n.__class__
 classes_stay()
+
+def no_room():
+    # An object without a `__dict__` has no attribute but its type's.
+    class Sub(m.PairOwn): pass
+    class Slim(m.PairOwn): __slots__ = ('z',)
+    class Text(Sub): __slots__ = ()
+    for i in range(60):
+        for T in m.Pair, m.PairOwn:
+            p, of = T(), "'_values.%s' object" % T.__name__
+            assert raised(setattr, p, 'other', 1) == raised(delattr, p, 'other') == ('AttributeError', of + " has no attribute 'other'")
+            assert raised(setattr, p, '__init__', 1) == raised(delattr, p, '__init__') == ('AttributeError', of + " attribute '__init__' is read-only")
+            assert raised(lambda: p.__dict__) == ('AttributeError', of + " has no attribute '__dict__'") and not hasattr(p, '__dict__')
+        for p, name in (m.Num(1), 'item'), (m.Row(3), '__len__'), (m.Kind(m.Num), '__init__'):
+            of = "'_values.%s' object" % type(p).__name__
+            for f, args in (setattr, (p, 'other', 1)), (delattr, (p, 'other')):
+                assert raised(f, *args) == ('AttributeError', of + " has no attribute 'other' and no __dict__ for setting new attributes")
+            assert raised(setattr, p, name, 1) == ('AttributeError', of + " attribute '%s' is read-only" % name)
+        s = Sub()
+        s.other = s.more = i
+        assert s.other == i and s.__dict__ == {'other': i, 'more': i}
+        s.x = 5
+        assert s.x == 5 and 'x' not in s.__dict__
+        del s.other
+        assert not hasattr(s, 'other') and s.__dict__ == {'more': i}
+        z = Slim()
+        z.z, z.x = i, 2
+        assert (z.z, z.x) == (i, 2) and not hasattr(z, '__dict__')
+        assert raised(setattr, z, 'other', 1)[0] == 'AttributeError'
+        t = Text()
+        t.other = i
+        assert t.other == i and t.__dict__ == {'other': i}
+no_room()
+
+def ends():
+    # An object of a type that a spec made lets go of what it holds.
+    import gc, weakref
+    class K: pass
+    def held(make):
+        k = K()
+        r = weakref.ref(k)
+        o = make(k)
+        del k
+        gc.collect() if first else None
+        assert r() is not None
+        del o
+        if r() is not None: gc.collect()
+        return r() is None
+    class Sub(m.Holder): pass
+    class SubCloser(m.Closer): pass
+    m.gone()
+    calls = []
+    for i in range(60):
+        first = i < 2
+        for T in m.Holder, m.Closer, m.Ender, Sub, SubCloser:
+            assert held(T), T
+            assert m.gone() == (T is not m.Ender), T
+        for T in m.Closer, m.Ender, SubCloser:
+            o = T(lambda: calls.append(i))
+            assert calls == []
+            del o
+            if not calls: gc.collect()
+            assert calls == [i], T
+            calls.clear()
+        assert m.gone() == 2 and m.risen() is None
+        for T in m.Closer, m.Ender:
+            o = T(lambda: calls.append(i) is None)
+            del o
+            assert calls == [i] and m.gone() == 0
+            o = m.risen()
+            assert type(o) is T
+            del o
+            assert calls == [i] and m.gone() == (T is m.Closer) and m.risen() is None
+            calls.clear()
+        l = [m.Holder(m.Holder(m.Holder())) for _ in range(3)]
+        assert m.gone() == 0
+        l.clear()
+        assert m.gone() == 9
+ends()
+
+def slots_by_number():
+    # Each slot of a spec is the one that its number says.
+    for i in range(60):
+        a = b = m.Closer()
+        assert a @ 1 == ('@', '_values.Closer', 'int') and 1 @ a == ('@', 'int', '_values.Closer')
+        a @= [i]
+        assert a is b
+        for x in m.Holder(), m.Ender():
+            assert raised(lambda: x @ 1)[0] == raised(lambda: 1 @ x)[0] == 'TypeError'
+            assert not m.vectored(x) and raised(x) == ('TypeError', "'%s' object is not callable" % ('_values.' + type(x).__name__))
+        assert m.vectored(m.Holder)
+slots_by_number()
+
+def as_keys():
+    # Extension objects as keys, compared by their type's slots or as themselves.
+    for i in range(100, 160):
+        for make in m.Num, lambda i: m.Closer(), lambda i: m.Pair():
+            a, b, other = make(i), make(i), make(i + 1)
+            same = a == b
+            assert same == (make is m.Num) and (a != b) == (not same) and a == a and not a != a
+            assert (a == other, a != other, a == None, a != 'x', a == 5000, 1.5 == a) == (False, True, False, True, False, False)
+            d = {a: 'a', other: 'o'}
+            assert d[a] == 'a' and d[other] == 'o' and (b in d) == same == (b in {a}) and d.get(b) == ('a' if same else None)
+            d[b] = 'b'
+            assert len(d) == 3 - same and d[b] == 'b' and d.setdefault(b, 0) == 'b' and d.pop(b) == 'b'
+            assert raised(lambda: d[b])[0] == 'KeyError' and [b].count(a) == same and (a in [other, b]) == same
+as_keys()
+
+def bytes_read():
+    class B(bytes): pass
+    for i in range(300):
+        for x in b'', b'a', b'some text', bytes([i % 255 + 1]) * i, B(b'sub'), ('%d' % i).encode():
+            assert m.api('bytes', x, True) == x == m.api('bytes', x, None) and m.api('bsize', x) == len(x) and m.api('bchars', x) == x
+        assert m.api('bytes', b'a\0b', True) == b'a\0b' and m.api('bchars', b'a\0b') == b'a'
+        assert raised(lambda: m.api('bytes', b'a\0b', None)) == ('ValueError', 'embedded null byte')
+        for bad in 'text', 5, None, bytearray(b'x'), m.Num(5):
+            for call in ('bytes', bad, True), ('bytes', bad, None), ('bsize', bad), ('bchars', bad):
+                assert raised(lambda: m.api(*call)) == ('TypeError', 'expected bytes, %s found' % ('_values.Num' if type(bad) is m.Num else type(bad).__name__)), call
+bytes_read()
+
+def groups():
+    # A list for a group is warned of only where a unit gives out what the item owns.
+    warned = {}
+    for f, items in (('(ii)', [1, 2]), ('(nn)', [1, 2]), ('(dd)', [1.5, 2]), ('(lk)', [1, 2]), ('(pc)', [1, b'x']), ('(C)', ['x']), ('(D)', [1j]),
+                     ('(s*)', ['a']), ('(y*i)', [b'a', 1]), ('(O&)', [5]), ('(i(ii))', [1, (2, 3)]), ('(bB)', [1, 2]),
+                     ('(s)', ['a']), ('(is)', [1, 'a']), ('(z)', [None]), ('(y)', [b'a']), ('(y#)', [b'a']), ('(O)', [5]), ('(S)', [b'a']), ('(U)', ['a']),
+                     ('(Y)', [bytearray(b'a')]), ('(i(iO))', [1, (2, 3)]), ('((ii)s)', [(1, 2), 'a'])):
+        for args in items, tuple(items), items:
+            with warnings.catch_warnings(record=True) as seen:
+                warnings.simplefilter('always')
+                assert m.grouped(f, args) is True, f
+            assert not (seen and type(args) is tuple), f
+        warned[f] = [str(w.message) for w in seen]
+    borrowed = ['(s)', '(is)', '(z)', '(y)', '(y#)', '(O)', '(S)', '(U)', '(Y)', '(i(iO))', '((ii)s)']
+    assert [f for f in warned if warned[f]] == borrowed, warned
+    assert warned['(is)'] == ['argument must be 2-item tuple, not list']
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        assert m.grouped('(ii)', [1, 2]) and m.grouped('(ii)', range(2)) and raised(lambda: m.grouped('(O)', [1]))[0] == 'DeprecationWarning'
+groups()
 "#;
 
 #[test]

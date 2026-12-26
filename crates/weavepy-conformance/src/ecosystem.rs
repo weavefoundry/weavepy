@@ -791,8 +791,11 @@ pub fn run_all(
             None => String::new(),
         };
         if unexpected {
-            // (The table has room for the start of it only.)
-            if let Some(reason) = &outcome.reason {
+            // (The table has room for the start of them only.)
+            for reason in [&outcome.reason, &outcome.selftest_reason]
+                .into_iter()
+                .flatten()
+            {
                 eprintln!("{reason}");
             }
         }
@@ -1172,7 +1175,8 @@ fn run_selftest_stage(
     }
     match run_with_deadline(&mut cmd, deadline) {
         Ok(o) if o.success => (RowStatus::Pass, None),
-        Ok(o) => fail(format!("selftest failed: {}", o.tail_n(50))),
+        // (The end names the tests that failed.)
+        Ok(o) => fail(trim_front("selftest failed: ", &o.tail_n(100), 3900)),
         Err(TimedOut(tail)) => fail(format!(
             "selftest exceeded the {budget}s selftest budget: {tail}"
         )),

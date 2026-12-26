@@ -2069,6 +2069,34 @@ values_api(PyObject *self, PyObject *const *args, Py_ssize_t n)
     }
     if (IS("text")) return PyUnicode_FromStringAndSize(PyBytes_AS_STRING(a), PyBytes_GET_SIZE(a));
     if (IS("texts")) return PyUnicode_FromString(PyBytes_AS_STRING(a));
+    if (IS("bytes")) {
+        /* The readers of bytes, by function: `b` is whether a null is
+           allowed in them. */
+        Py_ssize_t k = -1;
+        char *p = NULL, *q;
+        if (b == Py_True) {
+            if (PyBytes_AsStringAndSize(a, &p, &k) < 0) return NULL;
+        }
+        else {
+            if (PyBytes_AsStringAndSize(a, &p, NULL) < 0) return NULL;
+            k = PyBytes_Size(a);
+        }
+        q = PyBytes_AsString(a);
+        if (q == NULL) return NULL;
+        if (p != q || q[k] != 0 || k != PyBytes_Size(a)) {
+            PyErr_SetString(PyExc_AssertionError, "the bytes moved");
+            return NULL;
+        }
+        return PyBytes_FromStringAndSize(q, k);
+    }
+    if (IS("bsize")) {
+        Py_ssize_t k = PyBytes_Size(a);
+        return k < 0 && PyErr_Occurred() ? NULL : PyLong_FromSsize_t(k);
+    }
+    if (IS("bchars")) {
+        char *p = PyBytes_AsString(a);
+        return p == NULL ? NULL : PyBytes_FromString(p);
+    }
     if (IS("utf8")) {
         Py_ssize_t k, m;
         const char *p = PyUnicode_AsUTF8AndSize(a, &k), *q;
@@ -2213,6 +2241,23 @@ values_convert(PyObject *m, PyObject *args)
         default: AS(PyObject *, Py_None, Py_NewRef(v))
     }
 #undef AS
+}
+
+/* Whether a group of one or two units takes the sequence `args[1]`. */
+static PyObject *
+values_grouped(PyObject *Py_UNUSED(m), PyObject *args)
+{
+    Py_buffer at[4] = {{0}};
+    const char *f = PyUnicode_AsUTF8(PyTuple_GET_ITEM(args, 0));
+    PyObject *rest = PyTuple_GetSlice(args, 1, 2);
+    int ok = strstr(f, "O&") != NULL
+                 ? PyArg_ParseTuple(rest, f, keep_object, &at[0], &at[1], &at[2])
+                 : PyArg_ParseTuple(rest, f, &at[0], &at[1], &at[2], &at[3]);
+    if (ok && strchr(f, '*') != NULL) {
+        PyBuffer_Release(&at[0]);
+    }
+    Py_DECREF(rest);
+    return ok ? Py_NewRef(Py_True) : NULL;
 }
 
 /* What is left of five conversions of which one may fail. */
@@ -2453,7 +2498,149 @@ add_tagged(PyObject *m)
                : 0;
 }
 
+/* ---- Ends ---- */
+
+typedef struct {
+    PyObject_HEAD
+    PyObject *held;
+} OwnerObject;
+
+static Py_ssize_t owners_gone;
+static PyObject *owner_risen;
+
+static PyObject *
+owner_new(PyTypeObject *type, PyObject *args, PyObject *Py_UNUSED(kwargs))
+{
+    PyObject *held = Py_None;
+    if (!PyArg_ParseTuple(args, "|O", &held)) {
+        return NULL;
+    }
+    allocfunc alloc = (allocfunc)PyType_GetSlot(type, Py_tp_alloc);
+    OwnerObject *o = (OwnerObject *)alloc(type, 0);
+    if (o != NULL) {
+        o->held = Py_NewRef(held);
+    }
+    return (PyObject *)o;
+}
+
+/* Call what is held, and live on if that says so. */
+static void
+owner_finalize(PyObject *self)
+{
+    PyObject *held = ((OwnerObject *)self)->held;
+    ((OwnerObject *)self)->held = NULL;
+    if (held == NULL) {
+        return;
+    }
+    PyObject *raised = PyErr_GetRaisedException();
+    PyObject *r = PyCallable_Check(held) ? PyObject_CallNoArgs(held) : Py_NewRef(Py_None);
+    if (r == NULL) {
+        PyErr_WriteUnraisable(held);
+    } else if (r == Py_True) {
+        Py_XSETREF(owner_risen, Py_NewRef(self));
+    }
+    Py_XDECREF(r);
+    Py_DECREF(held);
+    PyErr_SetRaisedException(raised);
+}
+
+static void
+owner_dealloc(PyObject *self)
+{
+    PyTypeObject *type = Py_TYPE(self);
+    if (PyObject_CallFinalizerFromDealloc(self) < 0) {
+        return;
+    }
+    owners_gone++;
+    Py_CLEAR(((OwnerObject *)self)->held);
+    freefunc release = (freefunc)PyType_GetSlot(type, Py_tp_free);
+    release(self);
+    Py_DECREF(type);
+}
+
+static PyObject *
+values_gone(PyObject *m, PyObject *Py_UNUSED(ignored))
+{
+    Py_ssize_t n = owners_gone;
+    owners_gone = 0;
+    return PyLong_FromSsize_t(n);
+}
+
+static PyObject *
+values_risen(PyObject *m, PyObject *Py_UNUSED(ignored))
+{
+    PyObject *o = owner_risen;
+    owner_risen = NULL;
+    return o != NULL ? o : Py_NewRef(Py_None);
+}
+
+static PyObject *
+owner_at(PyObject *a, PyObject *b)
+{
+    return Py_BuildValue("(sNN)", "@", PyUnicode_FromString(Py_TYPE(a)->tp_name),
+                         PyUnicode_FromString(Py_TYPE(b)->tp_name));
+}
+
+static PyObject *
+owner_at_here(PyObject *a, PyObject *b)
+{
+    Py_XSETREF(((OwnerObject *)a)->held, Py_NewRef(b));
+    return Py_NewRef(a);
+}
+
+/* What calls the type itself: each instance made this way holds a list. */
+static PyObject *
+holder_called(PyObject *type, PyObject *const *a, size_t n, PyObject *names)
+{
+    PyObject *args = PyTuple_Pack(1, PyVectorcall_NARGS(n) ? a[0] : Py_None);
+    PyObject *o = args == NULL ? NULL : owner_new((PyTypeObject *)type, args, NULL);
+    Py_XDECREF(args);
+    return o;
+}
+
+/* Whether `o` has an entry point of its own for calls. */
+static PyObject *
+values_vectored(PyObject *m, PyObject *o)
+{
+    return PyBool_FromLong(PyVectorcall_Function(o) != NULL);
+}
+
+/* Three types: with both slots, with a destructor, and with a finalizer. The
+ * first has an operator whose slot's number is above the others', and the
+ * second a constructor for calls with a vector. */
+static int
+add_owners(PyObject *m)
+{
+    static PyType_Slot both[] = {
+        {Py_tp_new, owner_new}, {Py_tp_dealloc, owner_dealloc},
+        {Py_tp_finalize, owner_finalize}, {Py_nb_matrix_multiply, owner_at},
+        {Py_nb_inplace_matrix_multiply, owner_at_here}, {0, NULL}};
+    static PyType_Slot dealloc[] = {
+        {Py_tp_new, owner_new}, {Py_tp_dealloc, owner_dealloc},
+        {Py_tp_vectorcall, holder_called}, {0, NULL}};
+    static PyType_Slot finalize[] = {
+        {Py_tp_new, owner_new}, {Py_tp_finalize, owner_finalize}, {0, NULL}};
+    static PyType_Spec specs[] = {
+        {"_values.Closer", sizeof(OwnerObject), 0,
+         Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, both},
+        {"_values.Holder", sizeof(OwnerObject), 0,
+         Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, dealloc},
+        {"_values.Ender", sizeof(OwnerObject), 0,
+         Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, finalize}};
+    for (int i = 0; i < 3; i++) {
+        PyObject *t = PyType_FromSpec(&specs[i]);
+        if (t == NULL || PyModule_AddType(m, (PyTypeObject *)t) < 0) {
+            return -1;
+        }
+        Py_DECREF(t);
+    }
+    return 0;
+}
+
 static PyMethodDef values_methods[] = {
+    {"vectored", values_vectored, METH_O, NULL},
+    {"gone", values_gone, METH_NOARGS, NULL},
+    {"risen", values_risen, METH_NOARGS, NULL},
     {"named", FAST(values_named), METH_VARARGS | METH_KEYWORDS, NULL},
     {"quick", FAST(values_quick), METH_FASTCALL | METH_KEYWORDS, NULL},
     {"message", values_message, METH_VARARGS, NULL},
@@ -2492,6 +2679,7 @@ static PyMethodDef values_methods[] = {
     {"with_dict", FAST(values_with_dict), METH_FASTCALL, NULL},
     {"convert", values_convert, METH_VARARGS, NULL},
     {"cleaned", values_cleaned, METH_VARARGS, NULL},
+    {"grouped", values_grouped, METH_VARARGS, NULL},
     {"by_name", FAST(values_by_name), METH_VARARGS | METH_KEYWORDS, NULL},
     {"parse", values_parse, METH_VARARGS, NULL},
     {"built", values_built, METH_NOARGS, NULL},
@@ -2541,7 +2729,7 @@ PyInit__values(void)
                       PyModule_AddObjectRef(m, "Caller", (PyObject *)&Caller_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Base", (PyObject *)&Base_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Host", (PyObject *)&Host_Type) < 0 ||
-                      add_tagged(m) < 0 ||
+                      add_tagged(m) < 0 || add_owners(m) < 0 ||
                       PyModule_Add(m, "Func", PyType_FromSpec(&func_spec)) < 0 ||
                       PyModule_Add(m, "Bare", PyType_FromSpec(&bare_spec)) < 0)) {
         Py_CLEAR(m);

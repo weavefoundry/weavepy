@@ -257,14 +257,14 @@ pub const Py_tp_traverse: c_int = 71;
 pub const Py_tp_members: c_int = 72;
 pub const Py_tp_getset: c_int = 73;
 pub const Py_tp_free: c_int = 74;
-pub const Py_tp_finalize: c_int = 75;
-pub const Py_tp_vectorcall: c_int = 76;
+pub const Py_tp_finalize: c_int = 80;
+pub const Py_tp_vectorcall: c_int = 82;
 pub const Py_am_await: c_int = 77;
 pub const Py_am_aiter: c_int = 78;
 pub const Py_am_anext: c_int = 79;
-pub const Py_nb_matrix_multiply: c_int = 80;
-pub const Py_nb_inplace_matrix_multiply: c_int = 81;
-pub const Py_am_send: c_int = 82;
+pub const Py_nb_matrix_multiply: c_int = 75;
+pub const Py_nb_inplace_matrix_multiply: c_int = 76;
+pub const Py_am_send: c_int = 81;
 /// 3.14: the type token slot (`PyType_GetBaseByToken`).
 pub const Py_tp_token: c_int = 83;
 

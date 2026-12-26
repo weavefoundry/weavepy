@@ -578,19 +578,28 @@ pub unsafe extern "C" fn PyObject_VisitManagedDict(
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_ClearManagedDict(_obj: *mut PyObject) {}
 
-/// `PyObject_GC_IsFinalized(obj)` — whether `obj`'s finalizer has run.
-/// WeavePy doesn't expose tp_finalize resurrection through this probe.
+/// `PyObject_GC_IsFinalized(obj)`: whether `obj`'s finalizer has run.
 #[no_mangle]
-pub unsafe extern "C" fn PyObject_GC_IsFinalized(_obj: *mut PyObject) -> c_int {
-    0
+pub unsafe extern "C" fn PyObject_GC_IsFinalized(obj: *mut PyObject) -> c_int {
+    c_int::from(crate::instance::is_finalized(obj))
 }
 
-/// `PyObject_CallFinalizerFromDealloc(obj)` — run `obj`'s finalizer during
-/// deallocation, returning -1 if it resurrected the object. WeavePy runs
-/// finalizers through the VM; report "no resurrection" (0).
+/// `PyObject_CallFinalizer(obj)`: run the type's `tp_finalize`, once.
 #[no_mangle]
-pub unsafe extern "C" fn PyObject_CallFinalizerFromDealloc(_obj: *mut PyObject) -> c_int {
-    0
+pub unsafe extern "C" fn PyObject_CallFinalizer(obj: *mut PyObject) {
+    unsafe { crate::instance::finalize(obj) };
+}
+
+/// `PyObject_CallFinalizerFromDealloc(obj)`: run `obj`'s finalizer from its
+/// `tp_dealloc`, returning -1 if that has given the object to someone, and
+/// the `tp_dealloc` has to leave it be.
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_CallFinalizerFromDealloc(obj: *mut PyObject) -> c_int {
+    if unsafe { crate::instance::finalize_dying(obj) } {
+        0
+    } else {
+        -1
+    }
 }
 
 // ---------------------------------------------------------------------------

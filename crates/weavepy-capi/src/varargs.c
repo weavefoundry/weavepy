@@ -730,6 +730,41 @@ static int count_group_units(const char *p) {
     return n;
 }
 
+/* Whether a unit of the group that `f` is in, or of one within it, gives
+ * out what belongs to the item (a text's or a buffer's bytes, or the object
+ * itself): of a sequence other than a tuple, nothing may keep that alive. */
+static bool group_borrows(const char *f) {
+    int level = 0;
+    for (; *f && *f != ':' && *f != ';'; f++) {
+        switch (*f) {
+            case '(':
+                level++;
+                break;
+            case ')':
+                if (level-- == 0) return false;
+                break;
+            case 'e': /* (`es` and `et` give out a copy.) */
+                if (f[1] == 's' || f[1] == 't') f++;
+                break;
+            case 's':
+            case 'y':
+            case 'z':
+                if (f[1] != '*') return true;
+                break;
+            case 'O':
+                if (f[1] != '&') return true;
+                break;
+            case 'S':
+            case 'U':
+            case 'Y':
+                return true;
+            default:
+                break;
+        }
+    }
+    return false;
+}
+
 /* Parse a `(...)` nested-sequence group. On entry `st->fmt` points at
  * the `(`. The bound argument must be a sequence whose length equals
  * the number of top-level units inside the group; each element is then
@@ -748,9 +783,10 @@ static int parse_group(fmt_state *st, PyObject *arg, va_list *ap) {
         return -1;
     }
     bool tuple = PyTuple_Check(arg);
-    if (!tuple && PyErr_WarnFormat(PyExc_DeprecationWarning, 0,
-                                   "argument must be %d-item tuple, not %.50s", n,
-                                   _WeavePy_Arg_TypeName(arg)) < 0) {
+    if (!tuple && group_borrows(st->fmt + 1) &&
+        PyErr_WarnFormat(PyExc_DeprecationWarning, 0,
+                         "argument must be %d-item tuple, not %.50s", n,
+                         _WeavePy_Arg_TypeName(arg)) < 0) {
         return -1;
     }
     if (len != n) {

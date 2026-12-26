@@ -12164,6 +12164,48 @@ branch and pull request.
   - Tried and not kept: an order for the linker that puts the C API's
     functions beside each other, as the hot functions of the interpreter
     stand already. Cycles stayed the same in all 33 workloads.
+  - Batch 159 (2026-12-26) fixes how extension objects end, and how fast an
+    extension runs in a profile-guided build. Counts are instructions in the
+    container unless said otherwise, with CPython 3.14's in parentheses.
+  - Objects of types that C makes from a spec (`PyType_FromSpec`) never ran
+    their destructors. All of PyO3's types are made so, and with them those
+    of pydantic and cryptography, as well as protobuf's messages and the
+    closures of Cython's functions, and what each of them owned was never
+    freed. The slot is published now. Memory no longer grows from turn to
+    turn in any of the 33 workloads of compiled packages: writing and
+    reading a protobuf message had kept 3,552 bytes each time, a pydantic
+    validation error 908, and a hash of cryptography's 255.
+  - C finalizers (`tp_finalize`) never ran either, and the numbers of the
+    slots from 75 up didn't match CPython's `typeslots.h`, so a type's `@`
+    was taken for its finalizer. `PyObject_CallFinalizer`,
+    `PyObject_CallFinalizerFromDealloc`, and `PyObject_GC_IsFinalized` do
+    what their names say.
+  - The C API is part of the training of a profile-guided build
+    (`tools/pgo/build.sh`, `tools/pgo_build.py`), by way of
+    `tools/capibench`. None of the training had run an extension, and the
+    compiler had laid the whole C API out as code that never runs. The 33
+    workloads take 2.27 times CPython's cycles on the Mac: they took 2.48
+    times with the training of before, and take 2.94 times in a build
+    without a profile. The benchmarks of Python code stay as they were.
+  - A dictionary look-up by an extension's object goes from 5,493 to 3,103
+    (495), and `==` of two objects of a type that has no comparison of its
+    own from 4,139 to 1,679 (484). `PyBytes_AsString` and `PyBytes_Size`
+    read the object where it stands, 196 to 29 a pair (24).
+  - `getattr`, `hasattr`, and `setattr` of a slot, on an object that has a
+    `__dict__` as well and has shown it, took the full route: 1,166 to 471
+    (531), 1,456 to 461 (521), and 1,494 to 498 (604).
+  - The boxes of numbers and texts that only one call to C had used waited
+    for a sweep of 64,000 of them; the most recent 32 are looked at as new
+    ones come, and those that nothing else holds go at once.
+  - Other faults are fixed. An extension object took any attribute, where a
+    type without a `__dict__` should refuse. Batch 158's `PyArg_ParseTuple`
+    warned of every list given for a group such as `(nn)`, and CPython does
+    so only where a unit of the group borrows from the item: Pillow's own
+    tests, which make errors of warnings, failed by it.
+    `PyBytes_AsStringAndSize` took bytes with a null in them where the
+    caller hadn't asked for the length. `print` ignored
+    `sys.stdout.reconfigure(line_buffering=True)` where the output was a
+    file or a pipe, so a program that was killed lost its last lines.
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over
   CPython's.

@@ -3986,6 +3986,15 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
             let free_fp: unsafe extern "C" fn(*mut c_void) = crate::memory::PyObject_Free;
             (*ty_ptr).tp_free = free_fp as *mut c_void;
         }
+        // (One without its own is released as its base says: see
+        // `instance::run_dealloc`.)
+        let spec_dealloc = leaked.slot_table.get(crate::slottable::Py_tp_dealloc);
+        if !spec_dealloc.is_null() {
+            (*ty_ptr).tp_dealloc = Some(std::mem::transmute::<
+                *mut c_void,
+                crate::layout::destructor,
+            >(spec_dealloc.as_void()));
+        }
         // RFC 0066 WS3: publish every remaining protocol slot onto the
         // faithful struct — stock extensions read them directly.
         publish_spec_struct_slots(ty_ptr, &leaked.slot_table);
@@ -4036,6 +4045,10 @@ unsafe fn publish_spec_struct_slots(ty: *mut PyTypeObject, t: &SlotTable) {
         set(&mut tr.tp_str, t, ids::Py_tp_str);
         set(&mut tr.tp_traverse, t, ids::Py_tp_traverse);
         set(&mut tr.tp_clear, t, ids::Py_tp_clear);
+        set(&mut tr.tp_finalize, t, ids::Py_tp_finalize);
+        set(&mut tr.tp_del, t, ids::Py_tp_del);
+        set(&mut tr.tp_is_gc, t, ids::Py_tp_is_gc);
+        set(&mut tr.tp_vectorcall, t, ids::Py_tp_vectorcall);
         set(&mut tr.tp_getattr, t, ids::Py_tp_getattr);
         set(&mut tr.tp_setattr, t, ids::Py_tp_setattr);
 
@@ -4419,6 +4432,10 @@ unsafe fn slots_of_struct(ty: *mut PyTypeObject) -> SlotTable {
         put(&mut t, ids::Py_tp_free, tref.tp_free);
         put(&mut t, ids::Py_tp_getattr, tref.tp_getattr);
         put(&mut t, ids::Py_tp_setattr, tref.tp_setattr);
+        put(&mut t, ids::Py_tp_finalize, tref.tp_finalize);
+        put(&mut t, ids::Py_tp_del, tref.tp_del);
+        put(&mut t, ids::Py_tp_is_gc, tref.tp_is_gc);
+        put(&mut t, ids::Py_tp_vectorcall, tref.tp_vectorcall);
     }
 
     // Number suite.
@@ -4748,6 +4765,13 @@ pub unsafe extern "C" fn PyType_Ready(t: *mut PyTypeObject) -> c_int {
     // carries the whole ancestor chain.
     let base_ptr = unsafe { (*t).tp_base };
     unsafe { crate::inherit::inherit_slots(t, &mut h.slot_table, base_ptr) };
+
+    // An instance has a `__dict__` where the type gives it room for one, or
+    // leaves that to the interpreter (`Py_TPFLAGS_MANAGED_DICT`).
+    let room = unsafe { (*t).tp_dictoffset != 0 || (*t).tp_flags & (1 << 4) != 0 };
+    if !room {
+        weavepy_vm::types::forbid_dict(&ty);
+    }
 
     // RFC 0047 (wave 5): record a real C `sq_item` on the bridge (after
     // `inherit_slots`, so an inherited sequence protocol counts too) so the

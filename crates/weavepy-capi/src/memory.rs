@@ -141,12 +141,16 @@ pub(crate) unsafe fn dealloc_own(
 ) {
     let ty = unsafe { (*p).ob_type };
     let size = unsafe { (*ty).tp_basicsize }.max(0) as usize;
+    let finalizes = !unsafe { (*ty).tp_finalize }.is_null();
     // (An object that owns others may drop them on its way, each of which
     // takes the note: the outer one's is put back.)
     let before = SPARES.try_with(|s| s.dying.replace((p as usize, size / 8)));
     unsafe { dealloc(p) };
     if let Ok(before) = before {
         let _ = SPARES.try_with(|s| s.dying.set(before));
+    }
+    if finalizes {
+        crate::instance::forget_finalized(p);
     }
 }
 

@@ -4,8 +4,9 @@
 #   tools/pgo/train.sh BIN
 #
 # Runs every tools/pybench benchmark at its default size, for the hot
-# paths' frequencies, then the everyday battery and the bundled regression
-# tests, for breadth. A run that fails is reported and skipped.
+# paths' frequencies, then the everyday battery, the calls into and out of C
+# extensions (tools/capibench), and the bundled regression tests, for
+# breadth. A run that fails is reported and skipped.
 #
 # Each benchmark runs twice, a short run (the first call and two more) and
 # a long one (six more): what the long run executes more often is what the
@@ -41,6 +42,17 @@ unset LLVM_PROFILE_FILE
 # hot group.
 "$bin" tools/pybench/everyday.py >/dev/null 2>&1 \
     || echo "training run failed: everyday" >&2
+
+# Calls between Python and C extensions, each kind of them in a loop: no
+# other training runs an extension, and its absence lays the C API out as
+# code that never runs (compiled packages then took a tenth more cycles).
+# Skipped where there's no C compiler.
+if tools/capibench/build.sh target/capibench >/dev/null 2>&1; then
+    "$bin" tools/capibench/cases.py target/capibench all 200000 >/dev/null 2>&1 \
+        || echo "training run failed: capibench" >&2
+else
+    echo "training run skipped: capibench (its extensions didn't compile)" >&2
+fi
 
 "$bin" regrtest --mode subprocess --workers 4 -q >/dev/null 2>&1 \
     || echo "training run failed: regrtest" >&2

@@ -40832,6 +40832,16 @@ impl Interpreter {
         if !ours {
             return None;
         }
+        // (A type without a comparison: its instances are equal to
+        // themselves only.)
+        if let (Object::Instance(inst), CompareKind::Eq | CompareKind::NotEq) = (a, op) {
+            use crate::types::Dunder;
+            if inst.class_dunder(Dunder::Eq).object_owner()
+                && (op == CompareKind::Eq || inst.class_dunder(Dunder::Ne).object_owner())
+            {
+                return Some(Ok(Object::Bool(a.is_same(b) == (op == CompareKind::Eq))));
+            }
+        }
         let (dunder, _) = cmp_dunder(op);
         let f = Self::ext_slot(a, crate::types::vm_key::EXT_CMP + op as u32, dunder)?;
         Some(match Self::ext_call(&f, args) {
@@ -43086,9 +43096,13 @@ impl Interpreter {
             return Some(Object::Bool(true));
         }
         // An instance whose attributes are a dictionary of their own (`vars`
-        // was taken of it, `self.__dict__.update(...)`): asked for the name.
-        if let Some(d) = inst.dict.published() {
-            return Self::attr_builtin_published(which, cls, kind, d, n, value);
+        // was taken of it, `self.__dict__.update(...)`): asked for the name,
+        // unless that's a slot's, which comes before it.
+        let slot = matches!(kind, InstGetattrClass::Slot);
+        if !slot {
+            if let Some(d) = inst.dict.published() {
+                return Self::attr_builtin_published(which, cls, kind, d, n, value);
+            }
         }
         // An instance with no more values than the names that come before
         // this one, of a class with nothing under it, lacks it.
@@ -43108,7 +43122,6 @@ impl Interpreter {
             return missing((miss as usize).checked_sub(1)?);
         }
         let at = (place & !PLACE_STORES) as usize - 1;
-        let slot = matches!(kind, InstGetattrClass::Slot);
         if which != AttrBuiltin::Set {
             // SAFETY: a read that runs no code, its value cloned out.
             let v = unsafe {
@@ -43170,7 +43183,7 @@ impl Interpreter {
         n: &SharedStr,
         value: Option<&Object>,
     ) -> Option<Object> {
-        if which == AttrBuiltin::Set || matches!(kind, InstGetattrClass::Slot) {
+        if which == AttrBuiltin::Set {
             return None;
         }
         let d = d.try_borrow().ok()?;
@@ -56764,7 +56777,7 @@ impl Interpreter {
                 if inst.cls().forbids_dict {
                     return Err(attribute_error(format!(
                         "'{}' object has no attribute '__dict__'",
-                        inst.cls().name
+                        instance_obj.type_name_owned()
                     )));
                 }
                 // (A dict subclass after `self.__dict__ = self`: itself.)
@@ -57491,7 +57504,7 @@ impl Interpreter {
                         if inst.cls().forbids_dict {
                             return Err(attribute_error(format!(
                                 "'{}' object has no attribute '__dict__'",
-                                inst.cls().name
+                                instance.type_name_owned()
                             )));
                         }
                         // (A dict subclass after `self.__dict__ = self`.)
@@ -77116,18 +77129,7 @@ impl Interpreter {
                 // resolves on the class (but isn't a data descriptor) is
                 // "read-only"; an unknown name notes the missing
                 // `__dict__`.
-                if inst.cls().lookup(name).is_some() {
-                    return Err(attribute_error(format!(
-                        "'{}' object attribute '{}' is read-only",
-                        inst.cls().name,
-                        name
-                    )));
-                }
-                return Err(attribute_error(format!(
-                    "'{}' object has no attribute '{}' and no __dict__ for setting new attributes",
-                    inst.cls().name,
-                    name
-                )));
+                return Err(Self::no_place_for(&cls, obj, name));
             }
         }
         // A bound method stashed on the instance (`self.cb = self.handler`)
@@ -77298,18 +77300,24 @@ impl Interpreter {
                 return Ok(());
             }
         }
-        // (CPython leaves the last part out for a type with a `tp_setattro`
-        // of its own.)
-        Err(attribute_error(if attr.is_some() {
-            format!("'{}' object attribute '{name}' is read-only", cls.name)
+        Err(Self::no_place_for(&cls, obj, name))
+    }
+
+    /// What storing or deleting `name` raises on `obj`, an instance of `cls`
+    /// with no `__dict__`: the name is the class's, or nobody's.
+    fn no_place_for(cls: &TypeObject, obj: &Object, name: &str) -> RuntimeError {
+        let of = obj.type_name_owned();
+        attribute_error(if cls.lookup(name).is_some() {
+            format!("'{of}' object attribute '{name}' is read-only")
         } else if cls.setattr_is_default() {
             format!(
-                "'{}' object has no attribute '{name}' and no __dict__ for setting new attributes",
-                cls.name
+                "'{of}' object has no attribute '{name}' and no __dict__ for setting new attributes"
             )
         } else {
-            format!("'{}' object has no attribute '{name}'", cls.name)
-        }))
+            // (CPython leaves the last part out for a type that stores its
+            // attributes itself.)
+            format!("'{of}' object has no attribute '{name}'")
+        })
     }
 
     fn delete_attr(&mut self, obj: &Object, name: &str) -> Result<(), RuntimeError> {
@@ -77749,12 +77757,9 @@ impl Interpreter {
         let Some(removed) = removed else {
             // Slots class: a name resolving on the class (non-data
             // descriptor) is "read-only", like the store path.
-            if inst.cls().forbids_dict && inst.cls().lookup(name).is_some() {
-                return Err(attribute_error(format!(
-                    "'{}' object attribute '{}' is read-only",
-                    inst.cls().name,
-                    name
-                )));
+            let cls = inst.cls();
+            if cls.forbids_dict && (cls.lookup(name).is_some() || inst.c_body.is_struct()) {
+                return Err(Self::no_place_for(&cls, obj, name));
             }
             return Err(crate::error::attribute_error_named(obj, name));
         };

@@ -447,32 +447,44 @@ pub unsafe extern "C" fn PyBytes_FromStringAndSize(s: *const c_char, n: PySsizeT
     crate::mirror::new_bytes(slice.into())
 }
 
+/// The storage of `o`, a `bytes`, and its length: where the struct has both.
+///
+/// CPython's contract is that the pointer aliases the object's storage, and
+/// extensions write through it: Pillow's `_encode` fills a staging buffer of
+/// `PyBytes_FromStringAndSize(NULL, n)` by it, then resizes that. For any
+/// other type than `bytes`' subclasses, `None` with a `TypeError` set.
+///
+/// # Safety
+/// `o` must be live.
+#[inline]
+unsafe fn bytes_storage(o: *mut PyObject) -> Option<(*mut c_char, PySsizeT)> {
+    if std::ptr::eq(unsafe { (*o).ob_type }, crate::types::PyBytes_Type.as_ptr()) {
+        let bytes = o as *mut crate::layout::PyBytesObject;
+        return Some(unsafe {
+            (
+                std::ptr::addr_of_mut!((*bytes).ob_sval).cast(),
+                (*bytes).ob_base.ob_size,
+            )
+        });
+    }
+    match unsafe { crate::object::clone_object_value(o) } {
+        Object::Bytes(b) => Some((cache_bytes_cstr(&b) as *mut c_char, b.len() as PySsizeT)),
+        other => {
+            crate::errors::set_type_error(format!(
+                "expected bytes, {} found",
+                other.type_name_owned()
+            ));
+            None
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn PyBytes_AsString(o: *mut PyObject) -> *mut c_char {
     if o.is_null() {
         return ptr::null_mut();
     }
-    // A faithful bytes *mirror* hands out its real inline `ob_sval` —
-    // CPython's contract is that the returned pointer aliases the object's
-    // storage, and extensions write through it: Pillow's `_encode` fills a
-    // `PyBytes_FromStringAndSize(NULL, n)` staging buffer via the
-    // `PyBytes_AsString` *function* (not the macro), then `_PyBytes_Resize`s
-    // it. Returning a detached pinned copy silently discarded the encoder's
-    // output (all-zero IDAT chunks in every PNG save).
-    if unsafe { crate::mirror::is_mirror(o) }
-        && !unsafe { (*o).ob_type }.is_null()
-        && std::ptr::eq(unsafe { (*o).ob_type }, crate::types::PyBytes_Type.as_ptr())
-    {
-        let bo = o as *mut crate::layout::PyBytesObject;
-        return unsafe { std::ptr::addr_of_mut!((*bo).ob_sval) as *mut c_char };
-    }
-    match unsafe { crate::object::clone_object_value(o) } {
-        Object::Bytes(b) => cache_bytes_cstr(&b) as *mut c_char,
-        _ => {
-            crate::errors::set_type_error("expected bytes");
-            ptr::null_mut()
-        }
-    }
+    unsafe { bytes_storage(o) }.map_or(ptr::null_mut(), |(p, _)| p)
 }
 
 #[no_mangle]
@@ -484,22 +496,18 @@ pub unsafe extern "C" fn PyBytes_AsStringAndSize(
     if o.is_null() || buffer.is_null() {
         return -1;
     }
-    match unsafe { crate::object::clone_object_value(o) } {
-        Object::Bytes(b) => {
-            let p = unsafe { PyBytes_AsString(o) };
-            unsafe {
-                *buffer = p;
-                if !length.is_null() {
-                    *length = b.len() as PySsizeT;
-                }
-            }
-            0
-        }
-        _ => {
-            crate::errors::set_type_error("expected bytes");
-            -1
-        }
+    let Some((p, n)) = (unsafe { bytes_storage(o) }) else {
+        return -1;
+    };
+    unsafe { *buffer = p };
+    if !length.is_null() {
+        unsafe { *length = n };
+    } else if unsafe { std::slice::from_raw_parts(p.cast::<u8>(), n as usize) }.contains(&0) {
+        // (Its caller takes the text to end at the first null.)
+        crate::errors::set_value_error("embedded null byte");
+        return -1;
     }
+    0
 }
 
 #[no_mangle]
@@ -507,10 +515,7 @@ pub unsafe extern "C" fn PyBytes_Size(o: *mut PyObject) -> PySsizeT {
     if o.is_null() {
         return -1;
     }
-    match unsafe { crate::object::clone_object_value(o) } {
-        Object::Bytes(b) => b.len() as PySsizeT,
-        _ => -1,
-    }
+    unsafe { bytes_storage(o) }.map_or(-1, |(_, n)| n)
 }
 
 #[no_mangle]

@@ -102,24 +102,20 @@ pub(crate) fn vector_of(callable: *mut PyObject) -> Option<VectorcallFunc> {
         .then(|| unsafe { std::mem::transmute::<*mut std::ffi::c_void, VectorcallFunc>(f) })
 }
 
-/// `PyVectorcall_Function(callable)` — return the vectorcall entry point
-/// for `callable`, or null if it doesn't support vectorcall. Prefers the
-/// per-instance `vectorcallfunc` (the `tp_vectorcall_offset` projection),
-/// falling back to a type-level `tp_vectorcall` slot.
+/// `PyVectorcall_Function(callable)`: the vectorcall entry point of
+/// `callable`, or null if it has none. A type's `tp_vectorcall` is that of
+/// the type, which makes instances, and none of theirs.
 #[no_mangle]
 pub unsafe extern "C" fn PyVectorcall_Function(callable: *mut PyObject) -> *mut std::ffi::c_void {
     if callable.is_null() {
         return ptr::null_mut();
     }
-    let inst = unsafe { instance_vectorcall_func(callable) };
-    if !inst.is_null() {
-        return inst;
+    let own = unsafe { instance_vectorcall_func(callable) };
+    // (`Py_TPFLAGS_TYPE_SUBCLASS`)
+    if own.is_null() && unsafe { (*(*callable).ob_type).tp_flags } & (1 << 31) != 0 {
+        return unsafe { (*callable.cast::<crate::types::PyTypeObject>()).tp_vectorcall };
     }
-    let head = unsafe { &*callable };
-    let Some(slot_table) = (unsafe { crate::slottable::slot_table_for(head.ob_type) }) else {
-        return ptr::null_mut();
-    };
-    slot_table.get(crate::slottable::Py_tp_vectorcall).0
+    own
 }
 
 /// Invoke a per-instance `vectorcallfunc` with arguments supplied as a

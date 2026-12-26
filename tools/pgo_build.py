@@ -7,8 +7,9 @@ instrumented interpreter, runs a training workload, merges the profile,
 and rebuilds the release binary with it.
 
 The training workload is the benchmark fixtures at the benchmark harness's
-work sizes (with the JIT on and off), the bundled regression suite, and a
-stdlib import sweep. Work sizes matter: code the training never reaches is
+work sizes (with the JIT on and off), the bundled regression suite, a
+stdlib import sweep, and (except on Windows) the calls between Python and C
+extensions of `tools/capibench`, which need a C compiler. Work sizes matter: code the training never reaches is
 laid out as cold, so a fixture run at a toy size (large-integer
 multiplication in `pidigits`, for one) gets slower, not faster.
 
@@ -18,7 +19,7 @@ llvm-tools`), which provides the `llvm-profdata` matching the compiler.
 Usage (from the repository root):
 
     python3 tools/pgo_build.py
-    python3 tools/pgo_build.py --skip-regrtest   # fixtures and imports only
+    python3 tools/pgo_build.py --skip-regrtest   # leave the regression suite out
 
 The optimized binary is written to `target/pgo/optimized/release/weavepy`
 (with the runtime library beside it); `--install` also copies it over
@@ -37,6 +38,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PGO = ROOT / "target" / "pgo"
 FIXTURES = ROOT / "crates" / "weavepy-bench" / "fixtures"
 FIXTURES_RS = ROOT / "crates" / "weavepy-bench" / "src" / "fixtures.rs"
+CAPIBENCH = ROOT / "tools" / "capibench"
 PACKAGES = ["-p", "weavepy-cli", "-p", "weavepy-pylib"]
 IMPORTS = (
     "import argparse, ast, asyncio, collections, csv, dataclasses, datetime, "
@@ -95,6 +97,12 @@ def train(exe, skip_regrtest):
             run([exe, path], env=env, check=False)
     for jit in ("1", "0"):
         run([exe, "-c", IMPORTS], env=dict(os.environ, WEAVEPY_JIT=jit), check=False)
+    if os.name != "nt":
+        extensions = ROOT / "target" / "capibench"
+        if run([CAPIBENCH / "build.sh", extensions], check=False).returncode == 0:
+            run([exe, CAPIBENCH / "cases.py", extensions, "all", "200000"], check=False)
+        else:
+            print("skipped the C API training: its extensions didn't compile")
     if not skip_regrtest:
         report = PGO / "regrtest"
         run(
@@ -107,7 +115,7 @@ def train(exe, skip_regrtest):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--skip-regrtest", action="store_true",
-                        help="train on the fixtures and imports only")
+                        help="leave the regression suite out of the training")
     parser.add_argument("--install", action="store_true",
                         help="also copy the optimized binary to target/release/weavepy")
     args = parser.parse_args()

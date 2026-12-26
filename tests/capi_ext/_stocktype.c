@@ -48,6 +48,15 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stddef.h>
+
+/* An object with room for a `__dict__`: a static type whose instances take
+ * attributes has to say where the dictionary is (`tp_dictoffset`), or both
+ * CPython and WeavePy refuse to store them. */
+typedef struct {
+    PyObject_HEAD
+    PyObject *dict;
+} DictObject;
 
 /* ================================================================== */
 /* Shared helpers: stash/fetch a side-allocated core pointer in the   */
@@ -196,7 +205,8 @@ static PyNumberMethods Vec2_as_number = {
 static PyTypeObject Vec2_Type = {
     PyVarObject_HEAD_INIT(NULL, 0)
     .tp_name = "_stocktype.Vec2",
-    .tp_basicsize = sizeof(PyObject),
+    .tp_basicsize = sizeof(DictObject),
+    .tp_dictoffset = offsetof(DictObject, dict),
     .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
     .tp_doc = "2D integer vector (number + richcompare proof)",
     .tp_new = PyType_GenericNew,
@@ -324,7 +334,8 @@ static PyMappingMethods Seq_as_mapping = {
 static PyTypeObject Seq_Type = {
     PyVarObject_HEAD_INIT(NULL, 0)
     .tp_name = "_stocktype.Seq",
-    .tp_basicsize = sizeof(PyObject),
+    .tp_basicsize = sizeof(DictObject),
+    .tp_dictoffset = offsetof(DictObject, dict),
     .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
     .tp_doc = "read-only [0,n) view (sequence + mapping + iter proof)",
     .tp_new = PyType_GenericNew,
@@ -379,7 +390,8 @@ static PyObject *Adder_call(PyObject *self, PyObject *args, PyObject *kwds) {
 static PyTypeObject Adder_Type = {
     PyVarObject_HEAD_INIT(NULL, 0)
     .tp_name = "_stocktype.Adder",
-    .tp_basicsize = sizeof(PyObject),
+    .tp_basicsize = sizeof(DictObject),
+    .tp_dictoffset = offsetof(DictObject, dict),
     .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
     .tp_doc = "callable accumulator (tp_call proof)",
     .tp_new = PyType_GenericNew,
@@ -447,7 +459,8 @@ static int Const_descr_set(PyObject *self, PyObject *obj, PyObject *value) {
 static PyTypeObject Const_Type = {
     PyVarObject_HEAD_INIT(NULL, 0)
     .tp_name = "_stocktype.Const",
-    .tp_basicsize = sizeof(PyObject),
+    .tp_basicsize = sizeof(DictObject),
+    .tp_dictoffset = offsetof(DictObject, dict),
     .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
     .tp_doc = "data descriptor (tp_descr_get / tp_descr_set proof)",
     .tp_new = PyType_GenericNew,
@@ -496,7 +509,8 @@ static PyAsyncMethods Aw_as_async = {
 static PyTypeObject Aw_Type = {
     PyVarObject_HEAD_INIT(NULL, 0)
     .tp_name = "_stocktype.Aw",
-    .tp_basicsize = sizeof(PyObject),
+    .tp_basicsize = sizeof(DictObject),
+    .tp_dictoffset = offsetof(DictObject, dict),
     .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
     .tp_doc = "async protocol (am_await/am_aiter/am_anext proof)",
     .tp_new = PyType_GenericNew,
@@ -540,7 +554,8 @@ static int Proxy_setattro(PyObject *self, PyObject *name, PyObject *value) {
 static PyTypeObject Proxy_Type = {
     PyVarObject_HEAD_INIT(NULL, 0)
     .tp_name = "_stocktype.Proxy",
-    .tp_basicsize = sizeof(PyObject),
+    .tp_basicsize = sizeof(DictObject),
+    .tp_dictoffset = offsetof(DictObject, dict),
     .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
     .tp_doc = "custom attribute access (tp_getattro/tp_setattro proof)",
     .tp_new = PyType_GenericNew,
@@ -578,6 +593,8 @@ static PyObject *Node_new(PyTypeObject *type, PyObject *args, PyObject *kwds) {
     if (!self) {
         return NULL;
     }
+    /* (The memory isn't cleared.) */
+    ((DictObject *)self)->dict = NULL;
     NodeCore *core = (NodeCore *)calloc(1, sizeof(NodeCore));
     if (!core) {
         PyObject_GC_Del(self);
@@ -667,7 +684,8 @@ static PyMethodDef Node_methods[] = {
 static PyTypeObject Node_Type = {
     PyVarObject_HEAD_INIT(NULL, 0)
     .tp_name = "_stocktype.Node",
-    .tp_basicsize = sizeof(PyObject),
+    .tp_basicsize = sizeof(DictObject),
+    .tp_dictoffset = offsetof(DictObject, dict),
     .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE | Py_TPFLAGS_HAVE_GC,
     .tp_doc = "GC node holding a child in C memory (tp_traverse/tp_clear proof)",
     .tp_new = Node_new,

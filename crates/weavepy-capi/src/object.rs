@@ -1680,7 +1680,8 @@ pub unsafe fn set_payload(p: *mut PyObject, obj: Object) {
 /// refcount, exactly as `_Py_Dealloc` guarantees.
 #[no_mangle]
 pub unsafe extern "C" fn _PyWeavePy_Dealloc(op: *mut PyObject) {
-    if op.is_null() {
+    // (A subtype's own `tp_dealloc` may end with its base's.)
+    if op.is_null() || crate::instance::note_body_free_consented(op as usize) {
         return;
     }
     unsafe { free_box(op) };

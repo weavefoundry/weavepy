@@ -787,23 +787,19 @@ pub(crate) unsafe fn pin_shared_bytes(p: *mut PyObject) -> bool {
         .is_ok_and(|g| g.as_ref().is_none_or(|map| !map.contains_key(&key)));
     if free {
         register_scalar_pin(key, p);
-        let _ = RECENT_BYTES
-            .lock()
-            .map(|mut recent| recent.replace(key))
-            .map(drop_dead_bytes);
     }
     free
 }
 
-/// The last few `bytes` that [`pin_shared_bytes`] kept, by key: a parser's
-/// are soon dead, and their memory is the next ones' then, long before a
-/// sweep would find them.
-struct RecentBytes {
+/// The last few values kept by address, by key: a parser's `bytes` are soon
+/// dead, as is the text or the tuple that a call was given, and their memory
+/// is the next ones' then, long before a sweep would find them.
+struct RecentPins {
     keys: [Option<ScalarPinKey>; Self::MOST],
     at: usize,
 }
 
-impl RecentBytes {
+impl RecentPins {
     const MOST: usize = 32;
 
     /// Note `key`; the one noted `MOST` before it.
@@ -814,14 +810,26 @@ impl RecentBytes {
     }
 }
 
-static RECENT_BYTES: GilMutex<RecentBytes> = GilMutex::new(RecentBytes {
-    keys: [None; RecentBytes::MOST],
+static RECENT_PINS: GilMutex<RecentPins> = GilMutex::new(RecentPins {
+    keys: [None; RecentPins::MOST],
     at: 0,
 });
 
+/// Whether nothing but the struct pinned for it has `value`.
+fn is_sole_owner(value: &Object) -> bool {
+    match value {
+        Object::Bytes(v) => ThinArc::strong_count(v) == 1,
+        Object::Str(v) => SharedStr::strong_count(v) == 1,
+        Object::Tuple(v) => ThinArc::strong_count(v) == 1,
+        Object::Long(v) => weavepy_vm::sync::Rc::strong_count(v) == 1,
+        Object::Complex(v) => weavepy_vm::sync::Rc::strong_count(v) == 1,
+        _ => false,
+    }
+}
+
 /// Let go of the struct pinned under `key` if neither C nor the program has
-/// its `bytes` any more.
-fn drop_dead_bytes(key: Option<ScalarPinKey>) {
+/// its value any more.
+fn drop_dead_pin(key: Option<ScalarPinKey>) {
     use std::sync::atomic::Ordering;
     let Some(key) = key else {
         return;
@@ -839,11 +847,7 @@ fn drop_dead_bytes(key: Option<ScalarPinKey>) {
             return;
         };
         // SAFETY: the cache's structs are live.
-        let gone = unsafe { (*p).ob_refcnt } <= 0
-            && matches!(
-                unsafe { &(*prefix_of(p)).obj },
-                Object::Bytes(bytes) if ThinArc::strong_count(bytes) == 1
-            );
+        let gone = unsafe { (*p).ob_refcnt } <= 0 && is_sole_owner(unsafe { &(*prefix_of(p)).obj });
         if !gone {
             return;
         }
@@ -2752,6 +2756,12 @@ fn register_scalar_pin(key: ScalarPinKey, p: *mut PyObject) {
         if old != p as usize {
             unsafe { unpin_scalar_box(old as *mut PyObject) };
         }
+    }
+    if matches!(key, ScalarPinKey::Rc(..)) {
+        let _ = RECENT_PINS
+            .lock()
+            .map(|mut recent| recent.replace(key))
+            .map(drop_dead_pin);
     }
 }
 

@@ -1535,6 +1535,14 @@ static HOST_STDOUT_BUF: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::n
 /// the first write asks whether fd 1 is a terminal, then 1 (it holds) or 2.
 static HOST_STDOUT_HOLDS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// Whether what standard output holds goes out at every line end:
+/// `sys.stdout.reconfigure(line_buffering=True)`.
+static HOST_STDOUT_LINES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_host_stdout_lines(on: bool) {
+    HOST_STDOUT_LINES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn host_stdout_buf() -> std::sync::MutexGuard<'static, Vec<u8>> {
     HOST_STDOUT_BUF.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1640,7 +1648,10 @@ impl std::io::Write for HostStdout {
         }
         let mut buf = host_stdout_buf();
         buf.extend_from_slice(data);
-        if buf.len() >= HOST_STDOUT_BLOCK {
+        if buf.len() >= HOST_STDOUT_BLOCK
+            || HOST_STDOUT_LINES.load(std::sync::atomic::Ordering::Relaxed)
+                && memchr::memchr2(b'\n', b'\r', data).is_some()
+        {
             host_stdout_drain(&mut buf)?;
         }
         Ok(data.len())

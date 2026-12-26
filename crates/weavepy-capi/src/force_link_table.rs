@@ -1206,6 +1206,7 @@ static FORCE_LINK: &[FnPtr] = &[
     addr!(wave5::PyObject_VisitManagedDict),
     addr!(wave5::PyObject_ClearManagedDict),
     addr!(wave5::PyObject_GC_IsFinalized),
+    addr!(wave5::PyObject_CallFinalizer),
     addr!(wave5::PyObject_CallFinalizerFromDealloc),
     addr_static!(wave5::Py_Version),
     // ----------------------------------------------------------------

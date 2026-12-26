@@ -44,6 +44,7 @@ use weavepy_vm::object::Object;
 use weavepy_vm::sync::Rc;
 use weavepy_vm::types::PyInstance;
 
+use crate::lock::GilMutex;
 use crate::object::{PyObject, PySsizeT};
 use crate::types::PyTypeObject;
 
@@ -801,6 +802,78 @@ unsafe fn dealloc_and_free_body(p: *mut PyObject) {
     }
 }
 
+/// The objects whose `tp_finalize` has run and that aren't gone, which
+/// CPython notes in the head of an object that its collector tracks; and
+/// whether the finalizer gave the object to someone, whose reference is yet
+/// to go.
+static FINALIZED: GilMutex<Vec<(usize, bool)>> = GilMutex::new(Vec::new());
+
+/// Whether `p`'s `tp_finalize` has run.
+pub(crate) fn is_finalized(p: *mut PyObject) -> bool {
+    FINALIZED
+        .lock()
+        .is_ok_and(|g| g.iter().any(|&(q, _)| q == p as usize))
+}
+
+/// `p`'s `tp_dealloc` has run, and what is noted of it goes, unless the
+/// object is someone's again.
+pub(crate) fn forget_finalized(p: *mut PyObject) {
+    if let Ok(mut g) = FINALIZED.lock() {
+        g.retain(|&(q, risen)| q != p as usize || risen);
+    }
+}
+
+/// Run the `tp_finalize` of `p`'s type, unless it has run.
+///
+/// # Safety
+/// `p` must be a live object.
+pub(crate) unsafe fn finalize(p: *mut PyObject) {
+    if p.is_null() {
+        return;
+    }
+    let ty = unsafe { (*p).ob_type };
+    let call = unsafe { (*ty).tp_finalize };
+    if call.is_null() || is_finalized(p) {
+        return;
+    }
+    // (A class made in Python has its own `__del__` in that slot, which the
+    // VM runs.)
+    if unsafe { crate::types::bridge_ref(ty) }.is_some_and(|cls| cls.lookup("__del__").is_some()) {
+        return;
+    }
+    if let Ok(mut g) = FINALIZED.lock() {
+        g.push((p as usize, false));
+    }
+    // SAFETY: the slot holds a `destructor`.
+    let call: crate::layout::destructor = unsafe { std::mem::transmute(call) };
+    unsafe { call(p) };
+}
+
+/// [`finalize`] for `p`, whose last reference is gone: false if it has one
+/// again.
+///
+/// # Safety
+/// `p` must be an object whose `tp_dealloc` runs, or is about to.
+pub(crate) unsafe fn finalize_dying(p: *mut PyObject) -> bool {
+    if unsafe { (*(*p).ob_type).tp_finalize }.is_null() {
+        return true;
+    }
+    let risen = unsafe {
+        (*p).ob_refcnt = 1;
+        finalize(p);
+        (*p).ob_refcnt -= 1;
+        (*p).ob_refcnt != 0
+    };
+    if let Ok(mut g) = FINALIZED.lock() {
+        for (q, noted) in g.iter_mut() {
+            if *q == p as usize {
+                *noted = risen;
+            }
+        }
+    }
+    !risen
+}
+
 /// Call the `tp_dealloc` of the instance body `p`'s type, if it has one of
 /// its own: whether the body is for the caller to free.
 ///
@@ -835,6 +908,15 @@ unsafe fn run_dealloc(p: *mut PyObject) -> bool {
                     }
                     Some(_) => dealloc_ty = (*dealloc_ty).tp_base,
                     None => break,
+                }
+            }
+            if !(*ty).tp_finalize.is_null() {
+                // (The default one runs the finalizer first.)
+                if !std::ptr::eq(dealloc_ty, ty) || chosen.is_none() {
+                    let _cext_guard = weavepy_vm::vm_singletons::enter_cext_call();
+                    if !finalize_dying(p) {
+                        return false;
+                    }
                 }
             }
             {
@@ -917,6 +999,9 @@ unsafe fn run_dealloc(p: *mut PyObject) -> bool {
                         return false;
                     }
                 }
+            }
+            if !(*ty).tp_finalize.is_null() {
+                forget_finalized(p);
             }
         }
     }

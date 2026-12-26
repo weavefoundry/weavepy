@@ -5240,6 +5240,24 @@ fn current_kept_eq(a: &Object, b: &Object) -> Option<Result<bool, RuntimeError>>
     unsafe { &mut *ptr }.kept_key_eq(a, b)
 }
 
+/// `a == b` (its truth) of two objects of one type that C allocated: the
+/// type's own comparison, which is all that CPython asks. `None` for any
+/// other pair, and if the type's answer is no `bool`.
+#[inline]
+fn extension_eq(a: &Object, b: &Object) -> Option<Result<bool, RuntimeError>> {
+    let (Object::Foreign(x), Object::Foreign(y)) = (a, b) else {
+        return None;
+    };
+    if !Rc::ptr_eq(&x.class, &y.class) {
+        return None;
+    }
+    match crate::foreign::compare(weavepy_compiler::CompareKind::Eq, a, b) {
+        Ok(Object::Bool(eq)) => Some(Ok(eq)),
+        Ok(_) => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+
 /// `a == b` of two plain instances of one class whose Python `__eq__`
 /// evaluates as a pure leaf (see `Interpreter::leaf_instance_eq`).
 #[inline]
@@ -5808,7 +5826,8 @@ fn key_eq_defer_active() -> bool {
 /// borrow-free two-phase path ([`dict_reentrant_find`] + pinned mutation)
 /// because that user code may raise, or re-enter the interpreter and mutate
 /// the same dict (gh-140551), and because CPython invokes `__hash__`
-/// exactly once per operation (`test_setdefault_atomic`). Builtin-owned
+/// exactly once per operation (`test_setdefault_atomic`). So must one whose
+/// type is an extension's with a comparison of its own. Builtin-owned
 /// overrides (`weakref` comparing by referent) stay on the fast path: they
 /// cannot re-enter user code.
 #[inline]
@@ -5817,7 +5836,11 @@ pub(crate) fn dict_key_is_reentrant(key: &Object) -> bool {
         Object::Instance(inst) => {
             inst.class_dunder(crate::types::Dunder::Eq).user_defined()
                 || inst.class_dunder(crate::types::Dunder::Hash).user_defined()
+                || (inst.cls_raw().c_ext_ptr.get() != 0
+                    && instance_has_custom_dunder(key, crate::types::Dunder::Eq))
         }
+        // (C code compares it.)
+        Object::Foreign(_) => true,
         Object::Tuple(items) => items.iter().any(dict_key_is_reentrant),
         Object::Type(t) => {
             class_has_custom_dunder(t, crate::types::Dunder::Eq)
@@ -5966,25 +5989,29 @@ pub(crate) fn reentrant_probe_hashed<T: KeyTable>(
         };
         if !more && at.is_none() {
             // (A `__eq__` that evaluates as a pure leaf runs no code.)
-            let eq = match current_leaf_eq(&stored, key) {
-                Some(eq) => Some(Ok(eq)),
-                None => current_kept_eq(&stored, key),
+            let eq = if let Some(eq) = current_leaf_eq(&stored, key) {
+                eq
+            } else if let Some(eq) = current_kept_eq(&stored, key) {
+                eq?
+            } else if let Some(eq) = extension_eq(&stored, key) {
+                eq?
+            } else {
+                stored.eq_value(key)
+                    || ((key_needs_interp_eq(key) || key_needs_interp_eq(&stored))
+                        && key_cmp_scope(|| current_interp_eq(&stored, key))?.unwrap_or(false))
             };
-            if let Some(eq) = eq {
-                let eq = eq?;
-                let m = d.borrow();
-                if m.stamp() == stamp && m.key_is_at(place, &stored) {
-                    drop(m);
-                    return Ok(ReentrantProbe {
-                        hash: kh,
-                        stored: eq.then_some(stored),
-                    });
-                }
+            let m = d.borrow();
+            if m.stamp() == stamp && m.key_is_at(place, &stored) {
                 drop(m);
-                // (The table changed meanwhile: the walk starts over, with
-                // this answer.)
-                memo.push((stored, eq));
+                return Ok(ReentrantProbe {
+                    hash: kh,
+                    stored: eq.then_some(stored),
+                });
             }
+            drop(m);
+            // (The table changed meanwhile: the walk starts over, with
+            // this answer.)
+            memo.push((stored, eq));
         }
     }
     loop {
@@ -9088,6 +9115,10 @@ impl PyFile {
     pub fn set_line_buffering(&self, on: bool) {
         self.line_buffering
             .set(if on { LINE_BUFFER_ON } else { LINE_BUFFER_OFF });
+        // (Every writer of standard output shares one buffer, `print` too.)
+        if matches!(&*self.backend.borrow(), FileBackend::Stdout(_)) {
+            crate::vm_singletons::set_host_stdout_lines(on);
+        }
     }
 
     /// Flush the pending [`PyFile::write_buf`] to the backing descriptor.
