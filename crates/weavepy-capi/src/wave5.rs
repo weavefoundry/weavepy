@@ -25,9 +25,10 @@
 use core::ffi::{c_char, c_int, c_ulong, c_void};
 use std::collections::HashMap;
 use std::ptr;
-use std::sync::{Mutex, OnceLock};
 
 use weavepy_vm::object::Object;
+use weavepy_vm::shared_value::SharedStr;
+use weavepy_vm::types::TypeObject;
 
 use crate::object::PyObject;
 use crate::types::PyTypeObject;
@@ -582,19 +583,46 @@ pub unsafe extern "C" fn PyImport_ImportModuleLevel(
 /// box per `(type, name)` and keep it here: that both honours the borrowed
 /// contract (no per-call leak on the method-call fast path that calls this)
 /// and gives the pointer identity stability `__Pyx_setup_reduce` compares on.
-/// Entries live for the process (types are immortal); a runtime
-/// reassignment of a cached attribute is a documented bound (CPython would
-/// invalidate via `PyType_Modified`).
-fn type_lookup_cache() -> &'static Mutex<HashMap<(usize, String), usize>> {
-    static CACHE: OnceLock<Mutex<HashMap<(usize, String), usize>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+/// Entries live for the process (types are immortal), and one that a store
+/// on the class has overtaken is replaced when it's next asked for.
+///
+/// `last` is ahead of `known`: the answers given last, each for as long as
+/// its class's attribute version stands.
+struct TypeLookups {
+    last: Vec<Option<LastLookup>>,
+    known: Option<HashMap<(usize, String), usize>>,
 }
 
-/// Drop every `_PyType_Lookup` memo. `PyType_Modified` calls this — the
-/// entries hold *borrowed* pointers whose referents stay alive via the
-/// type dicts, so flushing only costs re-resolution on the next lookup.
-pub(crate) fn flush_type_lookup_cache() {
-    type_lookup_cache().lock().unwrap().clear();
+struct LastLookup {
+    ty: usize,
+    version: u64,
+    name: SharedStr,
+    /// Null for a name that no class of the type's MRO has.
+    found: usize,
+}
+
+const LAST_LOOKUPS: usize = 512;
+
+static TYPE_LOOKUPS: crate::lock::GilMutex<TypeLookups> = crate::lock::GilMutex::new(TypeLookups {
+    last: Vec::new(),
+    known: None,
+});
+
+/// The place in [`TypeLookups::last`] of `name` on the type at `ty`.
+#[inline]
+fn last_lookup_at(ty: usize, name: &[u8]) -> usize {
+    let n = name.len();
+    let (a, b, c) = match n {
+        0 => (0, 0, 0),
+        _ => (name[n / 2], name[n - 1], name[n / 4]),
+    };
+    let mix = (ty >> 4)
+        ^ (ty >> 13)
+        ^ (n * 37)
+        ^ (usize::from(a) << 1)
+        ^ (usize::from(b) << 4)
+        ^ (usize::from(c) << 2);
+    mix % LAST_LOOKUPS
 }
 
 /// `_PyType_Lookup(type, name)` — walk `type`'s MRO for `name`, returning the
@@ -609,41 +637,108 @@ pub unsafe extern "C" fn _PyType_Lookup(
     if tp.is_null() || name.is_null() {
         return ptr::null_mut();
     }
-    let class = match unsafe { crate::object::clone_object(tp as *mut PyObject) } {
-        Object::Type(t) => t,
-        _ => return ptr::null_mut(),
-    };
-    let name_s = match unsafe { crate::object::clone_object(name) } {
-        Object::Str(s) => s.to_string(),
-        _ => return ptr::null_mut(),
-    };
-    let key = (tp as usize, name_s.clone());
-    if let Some(&p) = type_lookup_cache().lock().unwrap().get(&key) {
-        return p as *mut PyObject;
-    }
-    let Some(descr) = class.lookup(&name_s) else {
+    let name = unsafe { crate::peek::Arg::new(name) };
+    let Object::Str(name) = &*name else {
         return ptr::null_mut();
     };
-    // Resolved once: a raw `getenv` locks process-wide, and this is
-    // the per-miss leg of the type-lookup cache.
-    fn trace_typelookup() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("WEAVEPY_TRACE_TYPELOOKUP").is_some())
+    let own;
+    let class = match unsafe { crate::types::bridge_ref(tp) } {
+        Some(class) => class,
+        None => match unsafe { crate::object::clone_object(tp as *mut PyObject) } {
+            Object::Type(t) => {
+                own = t;
+                &own
+            }
+            _ => return ptr::null_mut(),
+        },
+    };
+    unsafe { type_lookup(tp, class, name) }
+}
+
+/// [`_PyType_Lookup`] on `class`, the VM's of the type at `tp`.
+///
+/// # Safety
+/// `tp` must be live.
+pub(crate) unsafe fn type_lookup(
+    tp: *mut PyTypeObject,
+    class: &TypeObject,
+    name: &SharedStr,
+) -> *mut PyObject {
+    // (What's kept may be a plain value, so a store on the class has to
+    // move the version.)
+    let version = class.attr_version.get();
+    let at = last_lookup_at(tp as usize, name.as_bytes());
+    if let Ok(t) = TYPE_LOOKUPS.lock() {
+        if let Some(Some(l)) = t.last.get(at) {
+            if l.ty == tp as usize
+                && l.version == version
+                && (version != 0 || class.flags.is_builtin)
+                && l.name.as_bytes() == name.as_bytes()
+            {
+                return l.found as *mut PyObject;
+            }
+        }
     }
-    if trace_typelookup() {
+    unsafe { type_lookup_miss(tp, class, name, version, at) }
+}
+
+/// [`_PyType_Lookup`] of a name that [`TypeLookups::last`] doesn't have.
+#[inline(never)]
+unsafe fn type_lookup_miss(
+    tp: *mut PyTypeObject,
+    class: &TypeObject,
+    name: &SharedStr,
+    version: u64,
+    at: usize,
+) -> *mut PyObject {
+    let found = class.lookup(name);
+    if env_flag!("WEAVEPY_TRACE_TYPELOOKUP") {
         eprintln!(
-            "[TYPELOOKUP] {}.{name_s}: variant={}",
+            "[TYPELOOKUP] {}.{name}: variant={}",
             class.name,
-            descr.type_name()
+            found.as_ref().map_or("(none)", Object::type_name)
         );
     }
-    let p = crate::object::into_owned(descr);
-    if trace_typelookup() {
-        let otp = unsafe { (*p).ob_type };
-        let tn = unsafe { std::ffi::CStr::from_ptr((*otp).tp_name) };
-        eprintln!("[TYPELOOKUP]   box={p:p} ob_type={otp:p} tp_name={tn:?}");
+    let p = match found {
+        None => ptr::null_mut(),
+        Some(descr) => {
+            let key = (tp as usize, name.to_string());
+            let before = TYPE_LOOKUPS
+                .lock()
+                .ok()
+                .and_then(|t| t.known.as_ref()?.get(&key).copied());
+            // (The same pointer for as long as the class holds the same
+            // object. One that C may still read stays alive.)
+            match before {
+                Some(p)
+                    if unsafe { crate::object::clone_object(p as *mut PyObject) }
+                        .is_same(&descr) =>
+                {
+                    p as *mut PyObject
+                }
+                _ => {
+                    let p = crate::object::into_owned(descr);
+                    if let Ok(mut t) = TYPE_LOOKUPS.lock() {
+                        t.known
+                            .get_or_insert_with(HashMap::new)
+                            .insert(key, p as usize);
+                    }
+                    p
+                }
+            }
+        }
+    };
+    if let Ok(mut t) = TYPE_LOOKUPS.lock() {
+        if t.last.is_empty() {
+            t.last.resize_with(LAST_LOOKUPS, || None);
+        }
+        t.last[at] = Some(LastLookup {
+            ty: tp as usize,
+            version,
+            name: name.clone(),
+            found: p as usize,
+        });
     }
-    type_lookup_cache().lock().unwrap().insert(key, p as usize);
     p
 }
 

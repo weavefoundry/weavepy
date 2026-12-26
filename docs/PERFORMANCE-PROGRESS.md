@@ -12000,6 +12000,60 @@ branch and pull request.
   - Still behind: iterating from C, 3,401 for a list of five (387), a call
     with keywords, 6,602 (1,441), and lending a list's items after a store,
     477 (31).
+  - Batch 156 (2026-12-25) comes from popular packages. Workloads of 31 of
+    them, with SQLAlchemy and an extension built with Cython, run on
+    WeavePy and on CPython 3.14, whose instructions are in parentheses.
+  - A method that Cython compiled, such as `rng.random` of NumPy's
+    generators, is an object of its own type. Reading it built a bound
+    method through the descriptor protocol, and calling it went through the
+    general call. Compiled code now takes the function and the receiver as
+    they stand, with keywords too: `rng.random()` goes from 18,366 to 1,329
+    (479), one that passes a bound method on from 25,225 to 3,246 (607), and
+    one that takes a lock from 30,777 to 8,162 (2,073).
+  - An instruction whose operands no fast path takes used to leave compiled
+    code, which ran the rest of the function in the interpreter. After it
+    has done so eight times, the interpreter's own step now runs it where it
+    stands, and the code goes on.
+  - A function's return is cheap while nothing has asked for its frame. An
+    object with a finalizer, or a weak reference with a callback, that died
+    anywhere below spoiled that for every caller, since the count of
+    changes that callers watch had moved. The count and the flags are one
+    word now, and running the finalizers puts it back as it was.
+  - A class whose `__init__` holds a closure is built directly by compiled
+    code, 11,078 to 7,214 (4,730) with two of them. A class attribute that
+    holds an iterator, a range, or a bound method is read in place, where
+    it left compiled code: 6,250 to 311 (226) for an iterator.
+  - A SQLAlchemy query by text goes from 458,000 to 394,000 (291,000), a
+    query of one row from 762,000 to 679,000 (453,000), and one by primary
+    key from 1,199,000 to 1,078,000 (739,000).
+  - Among the packages, h11 goes from 1,158,000 to 1,119,000 (780,000),
+    babel from 794,000 to 528,000 (380,000), PyJWT from 775,000 to 501,000
+    (386,000), and tomli_w with humanize from 356,000 to 252,000 (186,000).
+  - A new sweep runs 521 expressions, one to a loop, over the built-in types
+    and the common classes of the standard library. WeavePy takes 0.48 of
+    CPython's instructions on them (geometric mean). The worst of them are
+    mended: `globals()` goes from 2,990 to 530 (260), `z == 1` of a complex
+    number from 2,640 to 360 (234), the equality of two ranges from 3,035
+    to 1,039 (793), `memoryview.nbytes` from 1,468 to 240 (276), and the
+    hash of a frozenset from 904 to 126 (396).
+  - `Decimal` powers with a negative exponent run natively, by the steps of
+    libmpdec, 136,000 to 5,186 (2,576). The last digit matches CPython's.
+  - Faults are fixed. scikit-learn crashed in CI, on Linux and macOS, since
+    batch 152: `PyObject_Free` asked a block that was never an object for
+    its type. Now it first asks whether the block is one of WeavePy's own.
+    A keyword call of an extension's function object overflowed the stack.
+    `PyType_GetDict` gave out a copy of the class's dictionary. The errors
+    of C's keyword parsing named the wrong argument.
+  - More faults are fixed. Once the `__add__` or `__mul__` of a subclass of
+    a built-in sequence had declined, the base class's operator answered,
+    where CPython raises a TypeError. A dictionary or a set ignored the
+    `__hash__` and `__eq__` that a metaclass gives a class used as a key.
+    Markdown, docutils, and pluggy each hit something that WeavePy lacked,
+    and run now.
+  - Still behind: SQLAlchemy at 1.35 to 1.5 of CPython's instructions, and
+    cycles more than instructions. An iteration of typeguard's checks runs
+    272 KB of distinct machine code, against 79 KB of CPython's, which is
+    more than this Mac's second-level cache holds.
 
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over

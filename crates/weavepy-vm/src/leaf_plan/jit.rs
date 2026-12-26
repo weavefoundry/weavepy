@@ -820,6 +820,22 @@ unsafe extern "C" fn h_field<const EFFECT: bool>(
         // SAFETY: a live frame.
         let (code, ext, _) = unsafe { (*fr).parts() };
         let pc = pc_name & 0xffff;
+        // A named tuple's field, whose place the site's stamp remembers for
+        // the class (`self.text` in a property of a `NamedTuple`).
+        if inst.native.get().is_some() {
+            if let Some(v) = ext
+                .stamp_slot(pc as usize)
+                .and_then(|slot| crate::tuple_field_hit(slot, inst))
+            {
+                return match c.owned.own(v) {
+                    Some(v) => {
+                        c.put(v);
+                        0
+                    }
+                    None => 1,
+                };
+            }
+        }
         // A method of the class the site bound before (`return
         // self._baseAssertEqual`), ahead of the general read and the field
         // lookup after it, which found no field at every read.

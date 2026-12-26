@@ -432,9 +432,11 @@ pub unsafe extern "C" fn _WeavePy_Kwargs_Pop(
     if kwargs.is_null() || key.is_null() {
         return ptr::null_mut();
     }
-    let key = unsafe { std::ffi::CStr::from_ptr(key) }.to_string_lossy();
-    let result = match unsafe { crate::object::clone_object(kwargs) } {
-        Object::Dict(d) => d.borrow().get(&weavepy_vm::object::StrKey(&key)).cloned(),
+    let Ok(key) = unsafe { std::ffi::CStr::from_ptr(key) }.to_str() else {
+        return ptr::null_mut();
+    };
+    let result = match &*unsafe { crate::peek::Arg::new(kwargs) } {
+        Object::Dict(d) => d.borrow().get(&weavepy_vm::object::StrKey(key)).cloned(),
         _ => None,
     };
     result.map_or(ptr::null_mut(), crate::object::into_owned)
@@ -447,7 +449,7 @@ pub unsafe extern "C" fn _WeavePy_Kwargs_Len(kwargs: *mut PyObject) -> c_int {
     if kwargs.is_null() {
         return 0;
     }
-    match unsafe { crate::object::clone_object(kwargs) } {
+    match &*unsafe { crate::peek::Arg::new(kwargs) } {
         Object::Dict(d) => d.borrow().len() as c_int,
         _ => 0,
     }

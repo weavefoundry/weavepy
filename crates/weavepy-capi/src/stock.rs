@@ -35,6 +35,11 @@ impl Stock {
     /// Whether there's room for one more.
     #[inline]
     pub(crate) fn has_room(&self) -> bool {
+        // (Memcheck sees a use of a block that was let go of only if it was
+        // freed.)
+        if cfg!(weavepy_memcheck) {
+            return false;
+        }
         // SAFETY: as in `pop`.
         match unsafe { self.blocks.peek() } {
             Some(blocks) => blocks.len() < self.most,
@@ -48,6 +53,9 @@ impl Stock {
     /// Put `p` by: false if there's no room, and it has to be freed.
     #[inline]
     pub(crate) fn push(&self, p: *mut PyObject) -> bool {
+        if cfg!(weavepy_memcheck) {
+            return false;
+        }
         let put = |blocks: &mut Vec<usize>| {
             let room = blocks.len() < self.most;
             if room {

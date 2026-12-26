@@ -1851,6 +1851,281 @@ def mixed(n):
 mixed(3000)
 ";
 
+/// Function objects of a type of the extension's own, as Cython makes them:
+/// called on their object, bound, with keywords, through C, and replaced.
+const FUNCTIONS_OF_THE_EXTENSIONS_OWN: &str = r#"
+import sys, types
+Func, Host = m.Func, m.Host
+
+class P:
+    m = Func('m')
+    def __init__(self, v=0): self.v = v
+class Q(P):
+    pass
+class S:
+    __slots__ = ('v',)
+    m = Func('s')
+class Hooked:
+    m = Func('h')
+    def __getattr__(self, name): return name
+class Named:
+    m = Func('g')
+    def __getattribute__(self, name):
+        return len if name == 'm' else object.__getattribute__(self, name)
+for name in ('m', 'k', 'gone'):
+    m.host(name, Func(name))
+class Sub(Host):
+    def twice(self, x): return self.m(x), self.k(x, y=x)
+
+def calls(o, name, n):
+    # A method called on its object, with and without keywords.
+    for i in range(n):
+        assert o.m() == (name, (o,), {})
+        assert o.m(i) == (name, (o, i), {})
+        assert o.m(i, k=2) == (name, (o, i), {'k': 2})
+        assert o.m(k=i, j='x') == (name, (o,), {'k': i, 'j': 'x'})
+        assert o.m(1, 2, 3, 4, 5, 6, 7, 8, i, k=1) == (name, (o, 1, 2, 3, 4, 5, 6, 7, 8, i), {'k': 1})
+        assert o.m(*(i, 2), **{'z': i}) == (name, (o, i, 2), {'z': i})
+for o, name in ((P(), 'm'), (Q(), 'm'), (S(), 's'), (Hooked(), 'h'), (Host(), 'm'), (Sub(), 'm')):
+    calls(o, name, 400)
+
+def bound(o, name, n):
+    # The method read as a value, and called later.
+    kind = types.MethodType
+    for i in range(n):
+        f = o.m
+        assert type(f) is kind and f.__self__ is o and f.__func__ is type(o).m
+        assert f(i) == (name, (o, i), {}) and f(i, k=1) == (name, (o, i), {'k': 1}) and f() == (name, (o,), {})
+        assert f == o.m and hash(f) == hash(o.m)
+    f = o.m
+    for i in range(n):
+        assert f(i, k=i) == (name, (o, i), {'k': i})
+    assert list(map(f, range(n))) == [(name, (o, i), {}) for i in range(n)]
+for o, name in ((P(), 'm'), (Q(), 'm'), (S(), 's'), (Hooked(), 'h'), (Host(), 'm'), (Sub(), 'm')):
+    bound(o, name, 300)
+
+def through_the_class(n):
+    f, o = P.m, P()
+    for i in range(n):
+        assert P.m is f and P.m(o, i) == ('m', (o, i), {}) and f(i, a=i) == ('m', (i,), {'a': i})
+        assert Host.m('x', b=i) == ('m', ('x',), {'b': i})
+        assert Q.m() == ('m', (), {})
+through_the_class(400)
+
+def shadowed(n):
+    # An object's own attribute goes first.
+    out = []
+    for i in range(n):
+        p = P(i)
+        if i % 3 == 0:
+            p.m = lambda *a, i=i, **k: ('own', i, a, k)
+        out.append(p.m(i, k=1))
+        out.append(p.m(i))
+    for i in range(n):
+        a, b = out[2 * i], out[2 * i + 1]
+        if i % 3 == 0:
+            assert a == ('own', i, (i,), {'k': 1}) and b == ('own', i, (i,), {})
+        else:
+            assert a[0] == b[0] == 'm' and a[1][1:] == b[1][1:] == (i,) and a[1][0].v == i
+shadowed(600)
+
+def hooks(n):
+    o = Named()
+    for i in range(n):
+        assert o.m('abc') == 3
+hooks(300)
+
+def replaced(n):
+    # The class's attribute changes under the loop.
+    class C:
+        m = Func('first')
+    c, out = C(), []
+    for i in range(n):
+        out.append(c.m(i, k=i)[0] if i % 2 else c.m(i)[0])
+        if i == n // 4:
+            C.m = Func('second')
+        elif i == n // 2:
+            C.m = lambda self, x, k=None: ('third', x, k)
+        elif i == 3 * n // 4:
+            C.m = property(lambda self: lambda x, k=None: ('fourth', x))
+        elif i == 7 * n // 8:
+            C.m = Func('fifth')
+    return [x for i, x in enumerate(out) if i == 0 or out[i - 1] != x]
+for n in (80, 800, 4000):
+    assert replaced(n) == ['first', 'second', 'third', 'fourth', 'fifth'], replaced(n)
+
+def failing(o, n):
+    said = 0
+    for i in range(n):
+        try:
+            o.m(1, fail=i)
+        except ValueError as e:
+            said += e.args == (i,)
+        try:
+            o.named(fail=i)
+        except ValueError as e:
+            said += e.args == (i,)
+        except AttributeError:
+            said += 1
+    return said
+assert failing(P(), 300) == failing(Host(), 300) == failing(Sub(), 300) == 600
+
+def usual(n):
+    # Methods from a type's table, of the two conventions that take keywords.
+    h, s = Host(), Sub()
+    named, packed = h.named, s.packed
+    for i in range(n):
+        assert h.named(i, k=2) == (7, (i,), {'k': 2}) == named(i, k=2)
+        assert s.named(1, 2, 3, 4, 5, 6, 7, i, k=2) == (7, (1, 2, 3, 4, 5, 6, 7, i), {'k': 2})
+        assert h.packed(i, k=2, j=i) == ((i,), {'k': 2, 'j': i})
+        assert packed(k=i) == ((), {'k': i}) and h.packed() == ((), None)
+        assert Host.named(h, a=i) == (7, (), {'a': i})
+        assert m.call(add, a=i, b=2) == i + 2
+        assert s.twice(i) == (('m', (s, i), {}), ('k', (s, i), {'y': i}))
+usual(400)
+assert raised(lambda: Host.named(3, a=1)) == ('TypeError', "descriptor 'named' for '_values.Host' objects doesn't apply to a 'int' object")
+assert raised(lambda: Host.named()) is not None
+
+def from_c(n):
+    # C calls the methods by name, and by what the class has.
+    h, p, s, q = Host(), P(), Sub(), S()
+    for i in range(n):
+        for o, name in ((h, 'm'), (p, 'm'), (s, 'm'), (q, 's')):
+            assert m.method(o, 'm', i) == (name, (o, i), {}) and m.method(o, 'm') == (name, (o,), {})
+            f = m.special(o, 'm')
+            assert f.__self__ is o and f(i) == (name, (o, i), {})
+            assert m.with_dict(f, (i, 2)) == (name, (o, i, 2), {}) == m.with_dict(f, (i, 2), {})
+            assert m.with_dict(f, (i,), {'k': i}) == (name, (o, i), {'k': i})
+        assert m.special(h, 'missing') == 'nothing' and m.special(p, '__init__')(i) is None and p.v == i
+        assert m.with_dict(add, (i, 1)) == i + 1 == m.with_dict(add, (i,), {'b': 1})
+from_c(300)
+assert m.method(Hooked(), 'm', 1)[0] == 'h' and raised(m.method, Host(), 'missing')[0] == 'AttributeError'
+
+def looked_up_again():
+    # What C finds in a class is what it holds now.
+    class C:
+        x = 1
+        def f(self): return 'f'
+    c = C()
+    for i in range(50):
+        assert m.special(c, 'x') == C.x and m.special(c, 'f')() == C.f(c)
+        C.x = i
+        assert m.special(c, 'x') == i
+        if i == 20:
+            C.f = lambda self: 'g'
+        if i == 40:
+            del C.x
+            assert m.special(c, 'x') == 'nothing'
+            C.x = 5
+    class D(C): pass
+    assert m.special(D(), 'x') == 49
+    D.x = 'own'
+    assert m.special(D(), 'x') == 'own' and m.special(c, 'x') == 49
+    del D.x
+    assert m.special(D(), 'x') == 49
+looked_up_again()
+
+def counted(n):
+    # Nothing keeps the arguments, the objects, or the functions.
+    arg, o, h = Noted(), P(), Host()
+    before = [sys.getrefcount(x) for x in (arg, o, h, P.m, Host.m)]
+    for i in range(n):
+        o.m(arg), o.m(arg, k=arg), h.m(arg), h.m(k=arg), h.named(arg, k=arg), h.packed(arg, k=arg)
+        f = o.m
+        f(arg), f(arg, k=arg), m.method(h, 'm', arg), m.special(o, 'm')(arg), m.with_dict(f, (arg,))
+        try:
+            o.m(fail=arg)
+        except ValueError:
+            pass
+    del f
+    after = [sys.getrefcount(x) for x in (arg, o, h, P.m, Host.m)]
+    # (The code that ran may keep the functions, each a few times.)
+    assert before[:3] == after[:3] and max(after[3:]) < max(before[3:]) + 50, (before, after)
+    was = Noted.dead
+    for i in range(n):
+        P().m(Noted()), P().m(k=Noted()), Sub().m(Noted()), Host().named(Noted(), k=Noted())
+    assert Noted.dead == was + 5 * n
+counted(500)
+
+def named_reads(n):
+    # getattr and hasattr of a C method, on the type's own objects and on a
+    # subclass's, whose instances and class may have the name themselves.
+    class Own(Host):
+        def packed(self, *a, **k): return 'own', a
+    h, s, o, r = Host(), Sub(), Own(), Row(3)
+    for i in range(n):
+        f = getattr(h, 'named', None)
+        assert f(i, k=1) == (7, (i,), {'k': 1}) and f.__self__ is h
+        assert getattr(s, 'named')(i) == (7, (i,), {}) and getattr(o, 'packed', None)(i) == ('own', (i,))
+        assert hasattr(h, 'named') and hasattr(s, 'packed') and not hasattr(h, 'nothing')
+        assert getattr(h, 'nothing', i) == i and getattr(h, 'm', None)(i) == ('m', (h, i), {})
+        assert getattr(m.Bare(), 'three', None)() == 3
+        q = Sub()
+        if i % 2:
+            q.named = i
+        assert getattr(q, 'named', None) == (i if i % 2 else q.named)
+    Own.named = len
+    assert getattr(o, 'named', None)([1, 2]) == 2 and getattr(h, 'named')(1) == (7, (1,), {})
+named_reads(400)
+
+def natives(n):
+    # C calls the VM's own functions and methods, found by name or bound.
+    import threading
+    lock, rlock, xs, d, seen = threading.Lock(), threading.RLock(), [], {}, []
+    class L(list):
+        def append(self, x):
+            seen.append(x)
+            list.append(self, x)
+    own = L()
+    for i in range(n):
+        for k in (lock, rlock):
+            leave = m.special(k, '__exit__')
+            assert m.special(k, '__enter__')() is True and (k is rlock or k.locked())
+            assert leave.__self__ is k
+            assert m.with_dict(leave, (None, None, None)) is None
+        assert not lock.locked()
+        m.method(xs, 'append', i), m.call(xs.append, -i), m.method(d, 'setdefault', i), m.method(own, 'append', i)
+        assert m.call(len, xs) == 2 * i + 2 and m.call(d.get, i, 3) is None and m.call(d.get, -1, 3) == 3
+        assert m.call(max, 1, i, 2) == max(1, i, 2) and m.call(isinstance, i, int) is True
+        assert m.call('-'.join, ['a', 'b']) == 'a-b' and m.call(sorted, [2, 1], reverse=False) == [1, 2]
+        assert m.call(sum, [Num(1), Num(2)], Num(0)) == Num(3)
+    assert xs == [x for i in range(n) for x in (i, -i)] and seen == own == list(range(n))
+    assert raised(m.call, xs.append) is not None and raised(m.call, len, 3)[0] == 'TypeError'
+    assert raised(m.call, lock.release)[0] == 'RuntimeError' and raised(m.call, [].pop) == ('IndexError', 'pop from empty list')
+natives(400)
+
+def parsed(n):
+    parsed, plain, wrong = m.parsed, m.plain, []
+    for i in range(n):
+        assert parsed(i) == (i, None, 0.5, None) and parsed(i, 2, last=i) == (i, 2, 0.5, i)
+        assert parsed(last=1, size=i, second=2, first=i) == (i, 2, float(i), 1)
+        assert parsed(first=abs, second=-i) == (i, -i, 0.5, None)
+        assert plain(i, b=2) == (i, 2) and plain(b=i, a=3) == (3, i) and plain(i) == (i, 0)
+        try:
+            plain(i, c=2)
+        except TypeError as e:
+            wrong.append(str(e))
+    assert set(wrong) == {"this function got an unexpected keyword argument 'c'"} and len(wrong) == n
+    for f, said in (
+        (lambda: parsed(), "parsed() missing required argument 'first' (pos 1)"),
+        (lambda: parsed(size=2), "parsed() missing required argument 'first' (pos 1)"),
+        (lambda: parsed(1, first=2), "argument for parsed() given by name ('first') and position (1)"),
+        (lambda: parsed(1, 2, second=2), "argument for parsed() given by name ('second') and position (2)"),
+        (lambda: parsed(1, second=2, other=3), "parsed() got an unexpected keyword argument 'other'"),
+        (lambda: parsed(1, other=3, second=2), "parsed() got an unexpected keyword argument 'other'"),
+        (lambda: parsed(1, 2, 3, 4), "parsed() takes at most 3 positional arguments (4 given)"),
+        (lambda: parsed(1, 2, 3, 4, 5), "parsed() takes at most 4 arguments (5 given)"),
+        (lambda: plain(1, 2, 3), "function takes at most 2 arguments (3 given)"),
+        (lambda: plain(a=1, b=2, c=3), "function takes at most 2 keyword arguments (3 given)"),
+        (lambda: plain(b=3), "function missing required argument 'a' (pos 1)"),
+        (lambda: plain(1, a=3), "argument for function given by name ('a') and position (1)"),
+    ):
+        assert raised(f) == ('TypeError', said), (raised(f), said)
+parsed(400)
+
+assert m.blocks() == 49
+"#;
+
 #[test]
 fn values_that_an_extension_builds_and_keeps() {
     let Some(ext) = option_env!("WEAVEPY_CAPI_VALUES_EXTENSION").map(PathBuf::from) else {
@@ -1903,6 +2178,10 @@ fn values_that_an_extension_builds_and_keeps() {
         ("errors_texts_and_buffers", ERRORS_TEXTS_AND_BUFFERS),
         ("lists_that_c_keeps", LISTS_THAT_C_KEEPS),
         ("checks_and_conversions", CHECKS_AND_CONVERSIONS),
+        (
+            "functions_of_the_extensions_own",
+            FUNCTIONS_OF_THE_EXTENSIONS_OWN,
+        ),
     ] {
         let source = format!("{PRELUDE}{body}");
         driver.push_str(&format!(

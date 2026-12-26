@@ -478,6 +478,7 @@ pub fn mirror_out(obj: Object) -> *mut PyObject {
     }
     let obj = match obj {
         Object::Str(s) if !keeps_strings() => return crate::texts::mint(s),
+        Object::BoundMethod(bound) => return crate::methods::out(bound),
         other => other,
     };
     let ty = types::type_for_object(&obj);
@@ -980,9 +981,9 @@ pub fn alloc_instance_body(
 /// [`crate::memory::PyObject_Free`] to *absorb* a stock `tp_dealloc`'s
 /// `tp_free(self)` on a body the owning instance still owns.
 ///
-/// The minted-registry check is what makes this sound to call on an
-/// *arbitrary* pointer (e.g. a scratch buffer or a foreign object handed
-/// to `PyObject_Free`): only a pointer WeavePy itself minted can carry
+/// The minted-registry check is what makes this sound to call on a foreign
+/// object (a scratch buffer has no `ob_type` to read: `PyObject_Free` asks
+/// the registry before it comes here): only a pointer WeavePy itself minted can carry
 /// our negative-offset prefix, so the prefix bytes are only read for
 /// those. A foreign block whose `ob_type` bytes happen to name a
 /// registered inline type (an extension's `PyObject_Malloc` +

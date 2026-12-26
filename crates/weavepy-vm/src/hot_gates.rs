@@ -29,7 +29,7 @@
 //! contract the granular gates had), and every consumer performs an
 //! `Acquire` read of the precise gate before touching queue payloads.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Parked `__del__` requests exist on some thread's queue
 /// (`vm_singletons::PENDING_FINALIZERS`).
@@ -57,32 +57,37 @@ pub const PENDING_IDENTIFY: u32 = 1 << 7;
 /// whichever allocation site tracked the object that crossed it.
 pub const GC_DUE: u32 = 1 << 8;
 
-/// The word itself. Process-global, like the granular gates it fuses
-/// (all of them were process-wide statics; per-thread queues keep
+/// The word itself and, above it, the observer epoch: one value, the loop
+/// *generation* (RFC 0065 WS1). Process-global, like the granular gates the
+/// word fuses (all of them were process-wide statics; per-thread queues keep
 /// their thread-local precision behind the shared hint).
-static HOT: AtomicU32 = AtomicU32::new(0);
-
-/// RFC 0065 (WS1): the dispatch loop's *generation* word. Bumped by
-/// every mutation that can change the loop prologue's decisions —
-/// hot-gate bits ([`set`]/[`clear`] below) and observer registration
-/// (`trace::bump_observer_gen`). The dispatch loop caches a snapshot
-/// of the prologue's inputs keyed by this generation: while the
-/// generation is unchanged *and* the snapshot says "quiet" (no
-/// pending work, no observers), the loop runs one relaxed load + compare
-/// per instruction instead of the full ten-plus-probe prologue.
 ///
-/// Same producer/consumer discipline as [`HOT`]: a spurious bump is
-/// always safe (one cold re-snapshot); a missed bump is never
-/// allowed, which each producer guarantees by bumping inside the
-/// same critical section that publishes its state change. `Relaxed`
-/// suffices — cross-thread visibility rides the GIL hand-off, whose
-/// lock is a full barrier (the granular gates' existing contract).
-static LOOP_GEN: AtomicU64 = AtomicU64::new(1);
+/// The dispatch loop caches a snapshot of its prologue's inputs keyed by the
+/// generation: while that is unchanged *and* the snapshot says "quiet" (no
+/// pending work, no observers), the loop runs one relaxed load + compare per
+/// instruction instead of the full ten-plus-probe prologue. The inputs are
+/// the gates, in the low half, and what [`bump_loop_gen`]'s callers change
+/// (observer registration), which moves the epoch in the high half.
+///
+/// So the generation that a gate's rise changed comes back with its fall: an
+/// activation that called something which queued a finalizer, and ran it, is
+/// as quiet as before. (A counter that both moved left every activation then
+/// on the stack out of date, its return and its callers' the slow way.)
+///
+/// `Relaxed` suffices: cross-thread visibility rides the GIL hand-off, whose
+/// lock is a full barrier (the granular gates' existing contract). A bump
+/// that changes nothing is always safe (one cold re-snapshot); a missed bump
+/// is never allowed, which each caller guarantees by bumping inside the same
+/// critical section that publishes its state change.
+static LOOP_GEN: AtomicU64 = AtomicU64::new(EPOCH);
+
+/// One observer epoch.
+const EPOCH: u64 = 1 << 32;
 
 /// One relaxed load — the dispatch loop's entire pending-work probe.
 #[inline]
 pub fn load() -> u32 {
-    HOT.load(Ordering::Relaxed)
+    loop_gen() as u32
 }
 
 /// The current loop generation (RFC 0065 WS1).
@@ -102,23 +107,23 @@ pub(crate) fn loop_gen_ptr() -> *const u64 {
 /// it would call [`load`].
 #[cfg(feature = "jit")]
 pub(crate) fn hot_ptr() -> *const u32 {
-    HOT.as_ptr()
+    let word = LOOP_GEN.as_ptr().cast::<u32>().cast_const();
+    word.wrapping_add(usize::from(cfg!(target_endian = "big")))
 }
 
 /// Invalidate every dispatch loop's cached prologue snapshot
 /// (RFC 0065 WS1). Cheap (one relaxed RMW); call from any mutation
-/// site whose state the loop prologue consults.
+/// site whose state the loop prologue consults, other than a gate's.
 #[inline]
 pub fn bump_loop_gen() {
-    LOOP_GEN.fetch_add(1, Ordering::Relaxed);
+    LOOP_GEN.fetch_add(EPOCH, Ordering::Relaxed);
 }
 
 /// Raise `bits`. Producers call this *after* publishing the work the
 /// bit advertises.
 #[inline]
 pub fn set(bits: u32) {
-    HOT.fetch_or(bits, Ordering::Relaxed);
-    bump_loop_gen();
+    LOOP_GEN.fetch_or(u64::from(bits), Ordering::Relaxed);
 }
 
 /// Lower `bits`. Consumers call this *before* draining, then re-`set`
@@ -129,8 +134,7 @@ pub fn set(bits: u32) {
 /// finalizer/signal/async-exc suites.
 #[inline]
 pub fn clear(bits: u32) {
-    HOT.fetch_and(!bits, Ordering::Relaxed);
-    bump_loop_gen();
+    LOOP_GEN.fetch_and(!u64::from(bits), Ordering::Relaxed);
 }
 
 /// RFC 0077 (WS2): once-read debug/bisection environment flags for

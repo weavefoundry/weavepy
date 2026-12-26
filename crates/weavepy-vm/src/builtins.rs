@@ -4364,7 +4364,7 @@ fn property_init_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Obje
 /// `property.__get__(self, obj, objtype=None)` — CPython's
 /// `property_descr_get`: class access (obj is None) returns the property
 /// itself; instance access invokes `fget`.
-fn property_dunder_get(args: &[Object]) -> Result<Object, RuntimeError> {
+pub(crate) fn property_dunder_get(args: &[Object]) -> Result<Object, RuntimeError> {
     match args.get(1) {
         Some(obj) if !matches!(obj, Object::None) => {
             let fget = match property_self(args, "__get__") {
@@ -10568,6 +10568,7 @@ pub fn class_of(obj: &Object) -> crate::sync::Rc<crate::types::TypeObject> {
         // A module re-classed via `m.__class__ = ModuleSubclass` (RFC 0076
         // WS5) reports the assigned class; see `object::module_class`.
         Object::Module(m) => crate::object::module_class(m).unwrap_or_else(|| bt.module_.clone()),
+        Object::SlotDescriptor(sd) if sd.is_getset() => bt.getset_descriptor_.clone(),
         Object::SlotDescriptor(_) => bt.member_descriptor_.clone(),
         Object::Code(_) => bt.code_.clone(),
         Object::Cell(_) => bt.cell_.clone(),
@@ -10769,10 +10770,11 @@ pub fn ensure_hashable(obj: &Object) -> Result<(), RuntimeError> {
         // A class whose *metaclass* stores the `__hash__ = None`
         // anti-registration marker is unhashable (`class M(type):
         // __hash__ = None`; `hash(A)` for `A(metaclass=M)` raises).
+        Object::Type(t) if crate::object::type_hash_is_identity(t) => return Ok(()),
         Object::Type(t) => {
             let meta = t.metaclass_or_type();
             if !Rc::ptr_eq(&meta, &crate::builtin_types::builtin_types().type_)
-                && matches!(meta.lookup("__hash__"), Some(Object::None))
+                && meta.dunder(crate::types::Dunder::Hash).is_none()
             {
                 return Err(type_error(format!("unhashable type: '{}'", meta.name)));
             }
@@ -18351,6 +18353,14 @@ fn set_native_items(o: &Object) -> Option<Vec<Object>> {
     match o {
         Object::Tuple(t) => native(t),
         Object::List(l) => native(&l.try_borrow().ok()?),
+        // A short text's characters (`BARE_KEY_CHARS.issuperset(key)`).
+        Object::Str(s) if s.len() <= 256 => {
+            let one = |c: char| match u8::try_from(c) {
+                Ok(b) if b < 128 => Object::Str(crate::shared_value::SharedStr::ascii_char(b)),
+                _ => Object::from_str(c.to_string()),
+            };
+            Some(s.chars().map(one).collect())
+        }
         _ => None,
     }
 }

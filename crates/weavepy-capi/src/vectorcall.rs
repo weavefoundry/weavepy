@@ -93,21 +93,10 @@ unsafe fn instance_vectorcall_func(callable: *mut PyObject) -> *mut std::ffi::c_
     unsafe { *slot }
 }
 
-/// The function behind `callable`'s `tp_call` when that is
-/// `PyVectorcall_Call`, which would only unpack the arguments for it.
-pub(crate) fn behind_tp_call(
-    tp_call: *mut std::ffi::c_void,
-    callable: *mut PyObject,
-) -> Option<VectorcallFunc> {
-    let unpacks: unsafe extern "C" fn(
-        *mut PyObject,
-        *mut PyObject,
-        *mut PyObject,
-    ) -> *mut PyObject = PyVectorcall_Call;
-    if tp_call as usize != unpacks as usize {
-        return None;
-    }
-    // SAFETY: the caller's `callable` is live, of the type `tp_call` is of.
+/// `callable`'s own vectorcall function, which a call prefers to its type's
+/// `tp_call`: that would only unpack the arguments for it.
+pub(crate) fn vector_of(callable: *mut PyObject) -> Option<VectorcallFunc> {
+    // SAFETY: the caller's `callable` is live.
     let f = unsafe { instance_vectorcall_func(callable) };
     (!f.is_null())
         .then(|| unsafe { std::mem::transmute::<*mut std::ffi::c_void, VectorcallFunc>(f) })
@@ -232,6 +221,9 @@ pub unsafe extern "C" fn PyObject_Vectorcall(
 
     // 2) One of the VM's own callables: straight to the VM.
     if vm_calls(callable) {
+        if let Some(r) = unsafe { call_bound_ext(callable, args, nargsf, kwnames) } {
+            return r;
+        }
         let nargs = nargsf & !PY_VECTORCALL_ARGUMENTS_OFFSET;
         let target = unsafe { crate::object::clone_object(callable) };
         let names = unsafe { names_of(kwnames) };
@@ -296,6 +288,12 @@ pub unsafe extern "C" fn PyObject_VectorcallDict(
     }
     if env_flag!("WEAVEPY_TRACE_CALL") {
         eprintln!("[TRACE_VCDICT] kwdict_null={}", kwdict.is_null());
+    }
+    // (Nothing but positional arguments, which stay where they are.)
+    if kwdict.is_null()
+        || unsafe { crate::peek::dict_value(kwdict) }.is_some_and(|d| d.borrow().is_empty())
+    {
+        return unsafe { PyObject_Vectorcall(callable, args, nargsf, ptr::null_mut()) };
     }
     let nargs = (nargsf & !PY_VECTORCALL_ARGUMENTS_OFFSET) as usize;
     let positional = unsafe { collect_positional(args, nargs) };
@@ -458,6 +456,13 @@ pub(crate) fn call_vm(
         if let Some(Some(result)) = kept {
             return crate::abstract_::hand_result(result);
         }
+    } else if names.is_empty() {
+        let ran = crate::interp::with_interp_mut(|interp| {
+            interp.call_native_body(target, recv, nargs, arg)
+        });
+        if let Some(Some(result)) = ran {
+            return crate::abstract_::hand_result(result);
+        }
     }
     let target = match recv {
         Some(recv) => Object::BoundMethod(weavepy_vm::sync::Rc::new(
@@ -498,21 +503,24 @@ pub(crate) unsafe fn call_unpacked(
     if !vm_calls(callable) {
         return None;
     }
-    let items = if args.is_null() {
-        Object::None
+    // The tuple's pointers, which the caller's reference to it keeps.
+    let items: &[*mut PyObject] = if args.is_null() {
+        &[]
+    } else if ptr::eq(
+        unsafe { (*args).ob_type },
+        crate::types::PyTuple_Type.as_ptr(),
+    ) {
+        unsafe { crate::bare::pointers(args) }
     } else {
-        unsafe { crate::object::clone_object(args) }
+        return None;
     };
-    let items: &[Object] = match &items {
-        Object::Tuple(items) => items,
-        Object::None if args.is_null() => &[],
-        _ => return None,
-    };
+    if items.iter().any(|p| p.is_null()) {
+        return None;
+    }
+    let item = |k: usize| unsafe { crate::object::clone_object(items[k]) };
     if kwargs.is_null() {
         let target = unsafe { crate::object::clone_object(callable) };
-        return Some(call_vm(&target, None, items.len(), &[], |k| {
-            items[k].clone()
-        }));
+        return Some(call_vm(&target, None, items.len(), &[], item));
     }
     let given = unsafe { crate::peek::Arg::new(kwargs) };
     let Object::Dict(given) = &*given else {
@@ -529,10 +537,10 @@ pub(crate) unsafe fn call_unpacked(
     };
     let target = unsafe { crate::object::clone_object(callable) };
     Some(call_vm(&target, None, items.len(), &names, |k| {
-        items
-            .get(k)
-            .unwrap_or_else(|| &values[k - items.len()])
-            .clone()
+        match k.checked_sub(items.len()) {
+            Some(k) => values[k].clone(),
+            None => item(k),
+        }
     }))
 }
 
@@ -544,9 +552,72 @@ pub(crate) unsafe fn call_unpacked(
 unsafe fn sync_sizes(args: *const *mut PyObject, nargs: usize) {
     for i in 0..nargs {
         let arg = unsafe { *args.add(i) };
-        if !arg.is_null() && !crate::mirror::is_leaf_type(unsafe { (*arg).ob_type }) {
+        if !arg.is_null()
+            && arg != crate::singletons::none_ptr()
+            && !crate::mirror::is_leaf_type(unsafe { (*arg).ob_type })
+        {
             unsafe { crate::mirror::sync_container_size(arg) };
         }
+    }
+}
+
+/// A call of `callable`, one of the VM's own, when that is a method that
+/// binds an extension's function object: the function called on the receiver
+/// and the arguments as C has them, as CPython's `method_vectorcall` does.
+/// `None`, with nothing done, for anything else.
+///
+/// # Safety
+/// As [`PyObject_Vectorcall`]'s.
+unsafe fn call_bound_ext(
+    callable: *mut PyObject,
+    args: *const *mut PyObject,
+    nargsf: usize,
+    kwnames: *mut PyObject,
+) -> Option<*mut PyObject> {
+    const FEW: usize = 8;
+    if !ptr::eq(
+        unsafe { (*callable).ob_type },
+        crate::types::PyMethod_Type.as_ptr(),
+    ) {
+        return None;
+    }
+    let (func, this) = unsafe {
+        let mo = &*callable.cast::<crate::layout::PyMethodObject>();
+        (mo.im_func, mo.im_self)
+    };
+    let calls_it = matches!(
+        unsafe { &(*crate::mirror::prefix_of(callable)).obj },
+        Object::BoundMethod(bm) if !bm.redispatch_descriptor
+    );
+    if func.is_null() || this.is_null() || !calls_it {
+        return None;
+    }
+    let f = vector_of(func)?;
+    let nargs = nargsf & !PY_VECTORCALL_ARGUMENTS_OFFSET;
+    let total = nargs
+        + if kwnames.is_null() {
+            0
+        } else {
+            unsafe { (*kwnames.cast::<crate::layout::PyVarObject>()).ob_size as usize }
+        };
+    let mut few = [ptr::null_mut(); FEW + 1];
+    let mut more = Vec::new();
+    let all: &mut [*mut PyObject] = if total <= FEW {
+        &mut few[..=total]
+    } else {
+        more.resize(total + 1, ptr::null_mut());
+        &mut more
+    };
+    all[0] = this;
+    if total > 0 {
+        unsafe { ptr::copy_nonoverlapping(args, all.as_mut_ptr().add(1), total) };
+    }
+    // (The call may let go of the method.)
+    unsafe {
+        crate::object::Py_IncRef(callable);
+        let r = f(func, all.as_ptr(), nargs + 1, kwnames);
+        crate::object::Py_DecRef(callable);
+        Some(r)
     }
 }
 
@@ -562,6 +633,9 @@ unsafe fn call_method(
     kwnames: *mut PyObject,
 ) -> *mut PyObject {
     let receiver = unsafe { *args };
+    if let Some(r) = unsafe { call_ext_method(receiver, name, args, nargs, kwnames) } {
+        return r;
+    }
     if crate::object::is_weavepy_owned(receiver) {
         let recv = unsafe { crate::object::clone_object(receiver) };
         let arg = |k| unsafe { crate::object::clone_object(*args.add(k + 1)) };
@@ -597,6 +671,48 @@ unsafe fn call_method(
     // isn't one of the arguments.
     unsafe { crate::mirror::sync_container_size(receiver) };
     result
+}
+
+/// [`call_method`] of an extension's function object (one of Cython's) that
+/// the type of `receiver`, an extension's own, holds: called on the
+/// arguments as they are, the receiver first. `None`, with nothing done, for
+/// anything else.
+///
+/// # Safety
+/// As [`call_method`]'s.
+unsafe fn call_ext_method(
+    receiver: *mut PyObject,
+    name: &Object,
+    args: *const *mut PyObject,
+    nargs: usize,
+    kwnames: *mut PyObject,
+) -> Option<*mut PyObject> {
+    if !weavepy_vm::types::ext_methods_exist() {
+        return None;
+    }
+    let Object::Str(name) = name else {
+        return None;
+    };
+    let tp = unsafe { (*receiver).ob_type };
+    let class = unsafe { crate::types::bridge_ref(tp) }?;
+    if class.c_ext_ptr.get() != tp as usize || !crate::foreign::plain_getattr(tp as usize) {
+        return None;
+    }
+    let found = unsafe { crate::wave5::type_lookup(tp, class, name) };
+    if found.is_null() {
+        return None;
+    }
+    let of = unsafe { crate::types::bridge_ref((*found).ob_type) }?;
+    if of.c_method_descr.get() == 0 {
+        return None;
+    }
+    let f = vector_of(found)?;
+    unsafe {
+        crate::object::Py_IncRef(found);
+        let r = f(found, args, nargs, kwnames);
+        crate::object::Py_DecRef(found);
+        Some(r)
+    }
 }
 
 /// `args[0].name(*args[1:])`, `name` a C string: what `PyObject_CallMethod`

@@ -1429,6 +1429,9 @@ fn construct_with<'a>(
         }
     };
     match kind {
+        KIND_TIMEDELTA if slots.iter().any(|s| matches!(s, Some(Object::Float(_)))) => {
+            new_td(st, 0, 0, td_float_us(&slots)?)
+        }
         KIND_TIMEDELTA => {
             let mut v = [0i128; 7];
             for (ix, slot) in v.iter_mut().enumerate() {
@@ -1486,6 +1489,45 @@ fn construct_with<'a>(
             new_dt(st, f).map(Ok)
         }
     }
+}
+
+/// The microseconds of `timedelta(...)`'s components, some of them floats
+/// (`timedelta(seconds=0.5)`), as CPython's `delta_new` adds them: each
+/// whole part exactly, the fractions of a microsecond as floats and rounded
+/// half to even once, at the end. `None` for a component that isn't a plain
+/// number, or is out of any `timedelta`'s range.
+fn td_float_us(slots: &[Option<&Object>; 9]) -> Option<i128> {
+    // (Each parameter's size in microseconds, in the order they're added.)
+    const UNITS: [(usize, i128); 7] = [
+        (2, 1),
+        (3, 1_000),
+        (1, 1_000_000),
+        (4, 60_000_000),
+        (5, 3_600_000_000),
+        (0, US_PER_DAY),
+        (6, 7 * US_PER_DAY),
+    ];
+    let (mut total, mut left) = (0i128, 0f64);
+    for (ix, unit) in UNITS {
+        match slots[ix] {
+            None => {}
+            Some(Object::Int(v)) => total += i128::from(*v) * unit,
+            Some(Object::Float(v)) if v.abs() < 1e18 => {
+                let whole = v.trunc();
+                total += whole as i128 * unit;
+                let part = (v - whole) * unit as f64;
+                total += part.trunc() as i128;
+                left += part.fract();
+            }
+            _ => return None,
+        }
+    }
+    let mut whole = left.round();
+    if (whole - left).abs() == 0.5 {
+        let odd = f64::from(u8::from(total & 1 != 0));
+        whole = 2.0 * f64::midpoint(left, odd).round() - odd;
+    }
+    Some(total + whole as i128)
 }
 
 /// A normalized exact `timedelta` from unnormalized components.

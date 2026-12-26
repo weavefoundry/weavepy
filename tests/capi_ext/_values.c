@@ -602,6 +602,170 @@ static PyType_Spec bare_spec = {
     .slots = bare_slots,
 };
 
+/* ---- Functions of a type of their own, as Cython makes them ---- */
+
+/* Func(name): called, the name, the arguments, and the keywords, by the
+ * vectorcall function that the instance has; read through an object, bound to
+ * it. A call that is given `fail` raises what it was given. */
+typedef struct {
+    PyObject_HEAD
+    vectorcallfunc vectorcall;
+    PyObject *name;
+} Func;
+
+static PyObject *
+func_vectorcall(PyObject *self, PyObject *const *args, size_t nargsf, PyObject *kwnames)
+{
+    Py_ssize_t n = PyVectorcall_NARGS(nargsf);
+    Py_ssize_t nk = kwnames == NULL ? 0 : PyTuple_GET_SIZE(kwnames);
+    PyObject *given = PyTuple_New(n), *named = PyDict_New();
+    if (given == NULL || named == NULL) {
+        goto failed;
+    }
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyTuple_SET_ITEM(given, i, Py_NewRef(args[i]));
+    }
+    for (Py_ssize_t i = 0; i < nk; i++) {
+        PyObject *name = PyTuple_GET_ITEM(kwnames, i);
+        if (PyUnicode_EqualToUTF8(name, "fail")) {
+            PyErr_SetObject(PyExc_ValueError, args[n + i]);
+            goto failed;
+        }
+        if (PyDict_SetItem(named, name, args[n + i]) < 0) {
+            goto failed;
+        }
+    }
+    return Py_BuildValue("(ONN)", ((Func *)self)->name, given, named);
+failed:
+    Py_XDECREF(given);
+    Py_XDECREF(named);
+    return NULL;
+}
+
+static PyObject *
+func_new(PyTypeObject *type, PyObject *args, PyObject *kwds)
+{
+    PyObject *name;
+    if (!PyArg_ParseTuple(args, "O", &name)) {
+        return NULL;
+    }
+    Func *f = (Func *)type->tp_alloc(type, 0);
+    if (f != NULL) {
+        f->vectorcall = func_vectorcall;
+        f->name = Py_NewRef(name);
+    }
+    return (PyObject *)f;
+}
+
+static void
+func_dealloc(PyObject *self)
+{
+    PyTypeObject *type = Py_TYPE(self);
+    Py_XDECREF(((Func *)self)->name);
+    type->tp_free(self);
+    Py_DECREF(type);
+}
+
+static PyObject *
+func_descr_get(PyObject *self, PyObject *obj, PyObject *type)
+{
+    return obj == NULL ? Py_NewRef(self) : PyMethod_New(self, obj);
+}
+
+static PyMemberDef func_members[] = {
+    {"__vectorcalloffset__", Py_T_PYSSIZET, offsetof(Func, vectorcall), Py_READONLY, NULL},
+    {"name", Py_T_OBJECT_EX, offsetof(Func, name), Py_READONLY, NULL},
+    {NULL},
+};
+
+static PyType_Slot func_slots[] = {
+    {Py_tp_new, (void *)func_new},
+    {Py_tp_dealloc, (void *)func_dealloc},
+    {Py_tp_call, (void *)PyVectorcall_Call},
+    {Py_tp_descr_get, (void *)func_descr_get},
+    {Py_tp_members, func_members},
+    {0, NULL},
+};
+
+static PyType_Spec func_spec = {
+    .name = "_values.Func",
+    .basicsize = sizeof(Func),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_METHOD_DESCRIPTOR | Py_TPFLAGS_HAVE_VECTORCALL,
+    .slots = func_slots,
+};
+
+/* A type whose methods are such functions, put there by `host`, beside two
+ * of the usual kind that take keywords. */
+static PyObject *
+host_named(PyObject *self, PyObject *const *args, Py_ssize_t n, PyObject *kwnames)
+{
+    PyObject *of = PyLong_FromLong(7);
+    if (of == NULL) {
+        return NULL;
+    }
+    Func f = {.name = of};
+    PyObject *r = func_vectorcall((PyObject *)&f, args, n, kwnames);
+    Py_DECREF(of);
+    return r;
+}
+
+static PyObject *
+host_packed(PyObject *self, PyObject *args, PyObject *kwds)
+{
+    return Py_BuildValue("(OO)", args, kwds == NULL ? Py_None : kwds);
+}
+
+static PyMethodDef host_methods[] = {
+    {"named", (PyCFunction)(void (*)(void))host_named, METH_FASTCALL | METH_KEYWORDS, NULL},
+    {"packed", (PyCFunction)(void (*)(void))host_packed, METH_VARARGS | METH_KEYWORDS, NULL},
+    {NULL},
+};
+
+static PyTypeObject Host_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "_values.Host",
+    .tp_basicsize = sizeof(PyObject),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_methods = host_methods,
+    .tp_new = PyType_GenericNew,
+};
+
+/* host(name, f): `f` is Host's `name` from here on. */
+static PyObject *
+values_host(PyObject *m, PyObject *const *a, Py_ssize_t n)
+{
+    PyObject *dict = PyType_GetDict(&Host_Type);
+    int r = dict == NULL ? -1 : PyDict_SetItem(dict, a[0], a[1]);
+    Py_XDECREF(dict);
+    if (r < 0) {
+        return NULL;
+    }
+    PyType_Modified(&Host_Type);
+    Py_RETURN_NONE;
+}
+
+/* special(o, name): what `o`'s class has under `name`, bound to `o`: how C
+ * finds `__enter__`. */
+static PyObject *
+values_special(PyObject *m, PyObject *const *a, Py_ssize_t n)
+{
+    PyTypeObject *type = Py_TYPE(a[0]);
+    PyObject *found = _PyType_Lookup(type, a[1]);
+    if (found == NULL) {
+        return PyUnicode_FromString("nothing");
+    }
+    descrgetfunc get = Py_TYPE(found)->tp_descr_get;
+    return get == NULL ? Py_NewRef(found) : get(found, a[0], (PyObject *)type);
+}
+
+/* with_dict(f, args, kwds): by PyObject_VectorcallDict. */
+static PyObject *
+values_with_dict(PyObject *m, PyObject *const *a, Py_ssize_t n)
+{
+    return PyObject_VectorcallDict(a[0], &PyTuple_GET_ITEM(a[1], 0), PyTuple_GET_SIZE(a[1]),
+                                   n > 2 ? a[2] : NULL);
+}
+
 /* ---- Containers ---- */
 
 static PyObject *
@@ -1091,6 +1255,18 @@ values_parsed(PyObject *m, PyObject *args, PyObject *kwargs)
     return got == NULL ? NULL : Py_BuildValue("(NOdO)", got, second, size, last);
 }
 
+/* plain(a, b=0), whose format gives it no name. */
+static PyObject *
+values_plain(PyObject *m, PyObject *args, PyObject *kwargs)
+{
+    static char *names[] = {"a", "b", NULL};
+    int a, b = 0;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "i|i", names, &a, &b)) {
+        return NULL;
+    }
+    return Py_BuildValue("(ii)", a, b);
+}
+
 /* ---- Echo ---- */
 
 /* A mapping that answers a key with the key itself, and keeps the last key
@@ -1253,6 +1429,29 @@ api_buffer(PyObject *o, int flags)
         Py_CLEAR(r);
     }
     return r;
+}
+
+/* Blocks that are no objects, freed as Cython's array frees its shape and
+   strides: whatever stands where an object has its type isn't one. */
+static PyObject *
+values_blocks(PyObject *self, PyObject *Py_UNUSED(ignored))
+{
+    static const Py_ssize_t words[] = {0, 1, 8, 24, 4096, -8, 0x7ffffff8};
+    Py_ssize_t freed = 0;
+    for (size_t size = 1; size <= 64; size *= 2) {
+        for (size_t j = 0; j < sizeof(words) / sizeof(words[0]); j++) {
+            Py_ssize_t *p = (Py_ssize_t *)PyObject_Malloc(size * sizeof(Py_ssize_t));
+            if (p == NULL) {
+                return PyErr_NoMemory();
+            }
+            for (size_t k = 0; k < size; k++) {
+                p[k] = words[j];
+            }
+            PyObject_Free(p);
+            freed++;
+        }
+    }
+    return PyLong_FromSsize_t(freed);
 }
 
 /* A list's items, or how many a dictionary or a set has, by the macros. */
@@ -1521,9 +1720,14 @@ static PyMethodDef values_methods[] = {
     {"truth", values_truth, METH_O, NULL},
     {"own", FAST(values_own), METH_FASTCALL, NULL},
     {"parsed", FAST(values_parsed), METH_VARARGS | METH_KEYWORDS, NULL},
+    {"plain", FAST(values_plain), METH_VARARGS | METH_KEYWORDS, NULL},
     {"follow", FAST(values_follow), METH_FASTCALL, NULL},
     {"hold", values_hold, METH_O, NULL},
+    {"blocks", values_blocks, METH_NOARGS, NULL},
     {"api", FAST(values_api), METH_FASTCALL, NULL},
+    {"host", FAST(values_host), METH_FASTCALL, NULL},
+    {"special", FAST(values_special), METH_FASTCALL, NULL},
+    {"with_dict", FAST(values_with_dict), METH_FASTCALL, NULL},
     {NULL},
 };
 
@@ -1540,7 +1744,7 @@ PyInit__values(void)
     if (PyType_Ready(&Num_Type) < 0 || PyType_Ready(&Row_Type) < 0 || PyType_Ready(&Echo_Type) < 0 ||
         PyType_Ready(&Link_Type) < 0 || PyType_Ready(&Kind_Type) < 0 ||
         PyType_Ready(&Hook_Type) < 0 || PyType_Ready(&Caller_Type) < 0 ||
-        PyType_Ready(&Base_Type) < 0) {
+        PyType_Ready(&Base_Type) < 0 || PyType_Ready(&Host_Type) < 0) {
         return NULL;
     }
     num_kind_object = PyObject_CallOneArg((PyObject *)&Kind_Type, (PyObject *)&Num_Type);
@@ -1556,6 +1760,8 @@ PyInit__values(void)
                       PyModule_AddObjectRef(m, "Hook", (PyObject *)&Hook_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Caller", (PyObject *)&Caller_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Base", (PyObject *)&Base_Type) < 0 ||
+                      PyModule_AddObjectRef(m, "Host", (PyObject *)&Host_Type) < 0 ||
+                      PyModule_Add(m, "Func", PyType_FromSpec(&func_spec)) < 0 ||
                       PyModule_Add(m, "Bare", PyType_FromSpec(&bare_spec)) < 0)) {
         Py_CLEAR(m);
     }

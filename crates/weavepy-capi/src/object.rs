@@ -1819,6 +1819,11 @@ pub(crate) unsafe fn free_box(p: *mut PyObject) {
             {
                 return;
             }
+            if std::ptr::eq(ty, crate::types::PyMethod_Type.as_ptr())
+                && unsafe { crate::methods::release(p) }
+            {
+                return;
+            }
             if !unsafe { crate::mirror::is_scalar_pinned(p) } {
                 unsafe { crate::mirror::free_mirror(p) };
             }

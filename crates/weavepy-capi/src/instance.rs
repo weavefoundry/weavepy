@@ -68,6 +68,7 @@ pub fn install() {
     weavepy_vm::types::register_ext_next(crate::dunder_shim::step);
     weavepy_vm::types::register_ext_direct(crate::dunder_shim::direct_of);
     weavepy_vm::types::register_ext_item(crate::dunder_shim::item);
+    weavepy_vm::types::register_ext_call_kw(crate::module::call_with_names);
     // RFC 0076 WS1: let `sys.getrefcount` discount clones held only by
     // the pin caches (parked identity boxes, dead scalar/tuple pins).
     weavepy_vm::gc_trace::register_pin_clone_count(crate::object::pin_clone_count_hook);

@@ -8482,6 +8482,24 @@ pub(crate) fn seq_cursor_with(it: &mut PyIterator, f: impl FnOnce(&Object) -> bo
 /// registers it on.
 pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option<Object> {
     let bt = builtin_types();
+    // A read-only view of an exact dict: as the dict itself.
+    if let [Object::MappingProxy(d)] = args {
+        let d = Object::Dict(d.clone());
+        if Rc::ptr_eq(cls, &bt.list_) {
+            if crate::stdlib::tracemalloc_real::is_tracking() || crate::gc_trace::auto_collect_due()
+            {
+                return None;
+            }
+            let obj = Object::new_list(plain_contents(&d)?);
+            crate::gc_trace::track(&obj);
+            return Some(obj);
+        }
+        return [&bt.tuple_, &bt.set_, &bt.frozenset_, &bt.dict_]
+            .iter()
+            .any(|t| Rc::ptr_eq(t, cls))
+            .then(|| builtin_ctor_arms(cls, &[d]))
+            .flatten();
+    }
     // `list(g)` of a `groupby` group the native drain takes whole (no key
     // function, a plain cursor source, keys that compare natively). A
     // drain that stops partway can't be undone, so it runs only for a
@@ -10324,6 +10342,8 @@ pub(crate) fn hash_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>>
                 return Some(Ok(Object::Int(h)));
             }
         }
+        // (Likewise a frozenset's.)
+        Object::FrozenSet(s) => return s.cached_hash().map(|h| Ok(Object::Int(h))),
         _ => {}
     }
     if !plain_hashable(x, 0) {

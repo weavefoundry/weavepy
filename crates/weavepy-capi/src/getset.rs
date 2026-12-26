@@ -331,6 +331,25 @@ fn make_deleter(
     deleter
 }
 
+/// Where a type of a spec with the members `defs` keeps an instance's
+/// vectorcall function: the offset of its member `__vectorcalloffset__`, or
+/// 0 without one.
+///
+/// # Safety
+/// `defs` must point at an array of members that ends as C's do.
+pub(crate) unsafe fn vectorcall_offset(mut defs: *const PyMemberDef) -> PySsizeT {
+    // SAFETY: the caller's contract.
+    unsafe {
+        while !(*defs).name.is_null() {
+            if CStr::from_ptr((*defs).name) == c"__vectorcalloffset__" {
+                return (*defs).offset;
+            }
+            defs = defs.add(1);
+        }
+    }
+    0
+}
+
 /// Decode a null-terminated `PyMemberDef[]` array into descriptor pairs.
 ///
 /// Each member projects its declared `T_*` field, at its `offset`, in the

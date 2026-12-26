@@ -3156,11 +3156,11 @@ fn d_rtruediv(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
 }
 
 /// The value of an integral power exponent: an `int`, or an integral
-/// finite `Decimal`, between 1 and a bound past which the Python code
+/// finite `Decimal`, of a size up to a bound past which the Python code
 /// runs.
-fn int_exponent(y: &Fin) -> Option<u32> {
-    if y.sign == 1 || y.is_zero() {
-        return None;
+fn int_exponent(y: &Fin) -> Option<i64> {
+    if y.is_zero() {
+        return Some(0);
     }
     let v = if y.exp >= 0 {
         y.coef
@@ -3173,23 +3173,33 @@ fn int_exponent(y: &Fin) -> Option<u32> {
         q
     };
     match v {
-        Coef::S(n @ 1..=100_000) => Some(n as u32),
+        Coef::S(n @ 1..=100_000) => Some(if y.sign == 1 { -(n as i64) } else { n as i64 }),
         _ => None,
     }
 }
 
-/// `Decimal.__pow__(other)` without a modulus, for a finite base and a
-/// positive integral exponent (`y` is its value, `ideal` the base's
-/// exponent): the exact power when it fits in `prec + 1` digits, at the
-/// exponent `_power_exact` picks, else the exact value, which `_fix`
-/// rounds correctly as the Python code's `_dpower` result does. `None`
-/// for zero bases, a base equal to one, and results that leave the
-/// normal range.
-fn power(x: &Fin, n: u32, c: &CtxP, sig: &mut u16) -> Option<Fin> {
-    if x.is_zero() {
-        return None;
+/// `Decimal.__pow__(other)` without a modulus, for a finite base and an
+/// integral exponent `n`, as libmpdec has it (`_mpd_qpow_int`): the base,
+/// or its reciprocal, multiplied up bit by bit with a few digits more than
+/// the context's. `None` for zero to a power that isn't positive, and
+/// results that leave the normal range.
+fn power(x: &Fin, n: i64, c: &CtxP, sig: &mut u16) -> Option<Fin> {
+    let (n, neg) = (u32::try_from(n.unsigned_abs()).ok()?, n < 0);
+    if n == 0 {
+        return (!x.is_zero()).then_some(Fin {
+            sign: 0,
+            coef: Coef::S(1),
+            exp: 0,
+        });
     }
     let result_sign = if n & 1 == 1 { x.sign } else { 0 };
+    if x.is_zero() {
+        return (!neg).then_some(Fin {
+            sign: result_sign,
+            coef: Coef::ZERO,
+            exp: 0,
+        });
+    }
     // `self == 1` has its own exponent rule.
     if cmp(
         &x.abs(),
@@ -3200,62 +3210,44 @@ fn power(x: &Fin, n: u32, c: &CtxP, sig: &mut u16) -> Option<Fin> {
         },
     )? == Ordering::Equal
     {
-        return None;
+        let times = if neg { 0 } else { i128::from(n).min(c.prec) };
+        let mut exp = i128::from(x.exp) * times;
+        if exp < 1 - c.prec {
+            exp = 1 - c.prec;
+            *sig |= S_ROUNDED;
+        }
+        let coef = Coef::S(1).mul_pow10(u64::try_from(-exp).ok()?)?;
+        return Fin::new(result_sign, coef, exp);
     }
-    // Strip the coefficient's trailing zeros.
-    let (mut xc, mut xe) = (x.coef.clone(), i128::from(x.exp));
-    loop {
-        let (q, r) = xc.divrem_pow10(1);
-        if !r.is_zero() {
-            break;
-        }
-        xc = q;
-        xe += 1;
-    }
-    let m = i128::from(n);
-    let p = c.prec + 1;
-    let ideal = i128::from(x.exp) * m;
-    let exp = xe * m;
-    let ans = if xc.is_one() {
-        let zeros = (exp - ideal).min(p - 1);
-        Fin::new(
-            result_sign,
-            Coef::S(1).mul_pow10(u64::try_from(zeros).ok()?)?,
-            exp - zeros,
-        )?
-    } else {
-        // `xc ** n` stays below `MAX_DIGITS` digits, or the Python code runs.
-        if u128::from(xc.ndigits()).saturating_mul(u128::from(n)) > u128::from(MAX_DIGITS) + 1 {
-            return None;
-        }
-        let mut pw = Coef::S(1);
-        let mut base = xc;
-        let mut e = n;
-        while e > 0 {
-            if e & 1 == 1 {
-                pw = pw.mul(&base)?;
-            }
-            e >>= 1;
-            if e > 0 {
-                base = base.mul(&base)?;
-            }
-        }
-        let len = i128::from(pw.ndigits());
-        if len <= p {
-            let zeros = (exp - ideal).min(p - len);
-            Fin::new(
-                result_sign,
-                pw.mul_pow10(u64::try_from(zeros).ok()?)?,
-                exp - zeros,
-            )?
-        } else {
-            Fin::new(result_sign, pw, exp)?
-        }
+    let work = CtxP {
+        prec: c.prec + i128::from(n.ilog10()) + 3 + i128::from(neg),
+        round: Round::HalfEven,
+        clamp: false,
+        ..*c
     };
     let mut s = 0;
+    let one = Fin {
+        sign: 0,
+        coef: Coef::S(1),
+        exp: 0,
+    };
+    let base = if neg {
+        // (The division's own roundings raise no signal.)
+        div(&one, &x.abs(), &work, &mut 0)?
+    } else {
+        x.abs()
+    };
+    let mut ans = base.clone();
+    for bit in (0..n.ilog2()).rev() {
+        ans = mul(&ans, &ans, &work, &mut s)?;
+        if n >> bit & 1 == 1 {
+            ans = mul(&ans, &base, &work, &mut s)?;
+        }
+    }
+    ans.sign = result_sign;
     let r = fix(ans, c, &mut s)?;
-    // Subnormal, underflowing and clamped results follow the Python code's
-    // own overflow and underflow estimates.
+    // (The Python code has its own estimates for a result that leaves the
+    // normal range.)
     if s & (S_SUBNORMAL | S_UNDERFLOW | S_CLAMPED) != 0 {
         return None;
     }

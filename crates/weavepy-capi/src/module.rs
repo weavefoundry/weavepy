@@ -496,6 +496,102 @@ fn keyword_names(kwargs: &[(String, Object)]) -> *mut PyObject {
     tuple
 }
 
+/// The names of a call's keywords as C reads them, with a reference for the
+/// length of the call. The tuple is a constant of the calling code, so the
+/// ones used last are kept, with their names interned (see
+/// [`keyword_names`]).
+pub(crate) struct CallNames(*mut PyObject);
+
+impl CallNames {
+    pub(crate) fn of(names: &Object) -> Self {
+        const SLOTS: usize = 64;
+        type Kept = Option<(Object, *mut PyObject)>;
+        thread_local! {
+            static KEPT: std::cell::UnsafeCell<[Kept; SLOTS]> =
+                const { std::cell::UnsafeCell::new([const { None }; SLOTS]) };
+        }
+        let Object::Tuple(items) = names else {
+            return Self(ptr::null_mut());
+        };
+        let word = items.as_ptr() as usize;
+        let at = (word >> 4 ^ word >> 11) % SLOTS;
+        let made = || {
+            let _intern = crate::mirror::enter_intern_scope();
+            crate::object::into_owned(Object::new_tuple(items.to_vec()))
+        };
+        let p = KEPT.try_with(|kept| {
+            // SAFETY: the thread's own table, which nothing reads or writes
+            // while a reference to an entry is held.
+            let hit = unsafe { &(*kept.get())[at] };
+            if let Some((kept, p)) = hit {
+                if kept.is_same(names) {
+                    return *p;
+                }
+            }
+            let p = made();
+            // SAFETY: as above. What was there goes after it's replaced.
+            let old = unsafe { (*kept.get())[at].replace((names.clone(), p)) };
+            if let Some((_, old)) = old {
+                unsafe { crate::object::Py_DecRef(old) };
+            }
+            p
+        });
+        match p {
+            Ok(p) => {
+                unsafe { crate::object::Py_IncRef(p) };
+                Self(p)
+            }
+            Err(_) => Self(made()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ptr(&self) -> *mut PyObject {
+        self.0
+    }
+}
+
+impl Drop for CallNames {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { crate::object::Py_DecRef(self.0) };
+        }
+    }
+}
+
+/// The dictionary of the keywords `names` with `values`, with a reference
+/// for the caller.
+pub(crate) fn names_dict(names: &Object, values: &[Object]) -> *mut PyObject {
+    let mut d = DictData::default();
+    if let Object::Tuple(names) = names {
+        for (k, v) in names.iter().zip(values) {
+            d.insert(DictKey(k.clone()), v.clone());
+        }
+    }
+    crate::object::into_owned(Object::Dict(Rc::new(RefCell::new(d))))
+}
+
+/// See [`weavepy_vm::types::ExtCallKw`].
+pub(crate) fn call_with_names(
+    callee: &Object,
+    slot: usize,
+    args: &[Object],
+    names: &Object,
+) -> Result<Object, RuntimeError> {
+    let kwc = match names {
+        Object::Tuple(names) => names.len(),
+        _ => 0,
+    };
+    if matches!(callee, Object::Builtin(_)) {
+        // SAFETY: an extension's function's slot is its [`ExtensionFn`] (see
+        // `ExtensionFn::direct`), which the callee holds.
+        let f = unsafe { &*(slot as *const ExtensionFn) };
+        return f.call_names(args, names, kwc);
+    }
+    crate::dunder_shim::call_object_with_names(slot, callee, args, names, kwc)
+}
+
 /// Build the owned `kwds` pointer for the `METH_VARARGS | METH_KEYWORDS`
 /// bridge (the legacy `func(self, args, kwds)` convention). Returns
 /// **NULL** for a keyword-less call — CPython passes `tp_call` a NULL
@@ -735,6 +831,91 @@ impl ExtensionFn {
             }
         };
         this.finish(result)
+    }
+
+    /// [`Self::call`] of the positional arguments and then the values of the
+    /// `kwc` keywords in `args`, whose names are `names`.
+    fn call_names(
+        &self,
+        args: &[Object],
+        names: &Object,
+        kwc: usize,
+    ) -> Result<Object, RuntimeError> {
+        const KINDS: c_int = METH_NOARGS | METH_O | METH_FASTCALL | METH_VARARGS | METH_METHOD;
+        let general = || {
+            let (positional, values) = args.split_at(args.len() - kwc);
+            let names: &[Object] = match names {
+                Object::Tuple(names) => names,
+                _ => &[],
+            };
+            let kwargs: Vec<(String, Object)> = names
+                .iter()
+                .zip(values)
+                .map(|(k, v)| (k.to_str(), v.clone()))
+                .collect();
+            self.call(positional, &kwargs)
+        };
+        let Some(func) = self.func else {
+            return general();
+        };
+        let packed = self.flags & (KINDS | METH_KEYWORDS) == METH_VARARGS | METH_KEYWORDS;
+        if !(packed || self.flags & KINDS == METH_FASTCALL) || env_flag!("WEAVEPY_TRACE_CALL") {
+            return general();
+        }
+        let mut lent = None;
+        let (slf, rest) = match &self.receiver {
+            Receiver::Fixed { slf: None, .. } => (ptr::null_mut(), args),
+            Receiver::Fixed { ptr, .. } if *ptr != 0 => (*ptr as *mut PyObject, args),
+            Receiver::Instance(cls) if args.len() > kwc => {
+                let slf = lent.insert(Lent::of(&args[0]));
+                let cls = cls.load(Ordering::Relaxed);
+                let same = unsafe { (*slf.ptr()).ob_type } as usize == cls;
+                if !same && !receiver_ok(cls, slf.ptr(), &args[0]) {
+                    drop(lent);
+                    return general();
+                }
+                (slf.ptr(), &args[1..])
+            }
+            _ => return general(),
+        };
+        if packed {
+            self.prepare();
+            let (positional, values) = rest.split_at(rest.len() - kwc);
+            let tuple = crate::mirror::args_tuple_out(positional);
+            let kwds = names_dict(names, values);
+            let f: unsafe extern "C" fn(
+                *mut PyObject,
+                *mut PyObject,
+                *mut PyObject,
+            ) -> *mut PyObject = unsafe { std::mem::transmute(func) };
+            let result = crate::interp::call_released(|| unsafe { f(slf, tuple, kwds) });
+            unsafe {
+                crate::object::Py_DecRef(tuple);
+                crate::object::Py_DecRef(kwds);
+            }
+            drop(lent);
+            return self.finish(result);
+        }
+        if rest.len() > FewArgs::MOST {
+            drop(lent);
+            return general();
+        }
+        self.prepare();
+        let argv = FewArgs::of(rest, true);
+        let names = CallNames::of(names);
+        let n = (rest.len() - kwc) as crate::object::PySsizeT;
+        let f: unsafe extern "C" fn(
+            *mut PyObject,
+            *const *mut PyObject,
+            crate::object::PySsizeT,
+            *mut PyObject,
+        ) -> *mut PyObject = unsafe { std::mem::transmute(func) };
+        let result =
+            crate::interp::call_released(|| unsafe { f(slf, argv.as_ptr(), n, names.ptr()) });
+        drop(names);
+        drop(argv);
+        drop(lent);
+        self.finish(result)
     }
 
     /// The call itself, by the convention its flags name.

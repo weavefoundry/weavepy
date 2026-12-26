@@ -294,9 +294,7 @@ pub unsafe extern "C" fn PyObject_GC_Del(op: *mut c_void) {
     // native instance. A stock GC-type `tp_dealloc` that ends with
     // `PyObject_GC_Del(self)` is absorbed — the block is reclaimed when
     // the instance is collected, not here.
-    if crate::instance::note_body_free_consented(p as usize)
-        || unsafe { crate::mirror::is_instance_body(p) }
-    {
+    if crate::instance::note_body_free_consented(p as usize) {
         return;
     }
     // A *foreign* object's storage is not ours to reclaim, and both
@@ -305,7 +303,8 @@ pub unsafe extern "C" fn PyObject_GC_Del(op: *mut c_void) {
     // the very dealloc that called this `tp_free`, recursing until the stack
     // overflows (pandas' Cython `IndexEngine`). `tp_free` on a foreign block
     // is a no-op here (the extension keeps its own storage model).
-    if !crate::object::is_weavepy_owned(p) {
+    // (Asked before its type is read, which may be gone by now.)
+    if !crate::object::is_weavepy_owned(p) || unsafe { crate::mirror::is_instance_body(p) } {
         return;
     }
     let obj = unsafe { crate::object::clone_object(p) };

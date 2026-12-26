@@ -1967,65 +1967,29 @@ unsafe extern "C" fn callable_descr_get(
     obj: *mut PyObject,
     _type: *mut PyObject,
 ) -> *mut PyObject {
-    if env_flag!("WEAVEPY_TRACE_CTOR") {
-        let dty = if descr.is_null() {
-            ptr::null_mut()
-        } else {
-            unsafe { (*descr).ob_type }
-        };
-        eprintln!("[DESCRGET] descr={descr:p} descr.ob_type={dty:p} obj={obj:p} type={_type:p}");
-    }
-    let trace = env_flag!("WEAVEPY_TRACE_CTOR");
     if descr.is_null() {
         return ptr::null_mut();
     }
-    // Class access (`Type.method`) yields the descriptor unchanged.
-    if obj.is_null() {
-        unsafe { crate::object::Py_IncRef(descr) };
-        return descr;
-    }
-    if trace {
-        eprintln!("[DESCRGET] step=clone_obj");
-    }
-    let receiver = unsafe { crate::object::clone_object(obj) };
-    if trace {
-        eprintln!(
-            "[DESCRGET] step=clone_obj_done recv={}",
-            receiver.type_name()
-        );
-    }
-    if matches!(receiver, Object::None) {
-        unsafe { crate::object::Py_IncRef(descr) };
-        return descr;
-    }
-    if trace {
-        eprintln!("[DESCRGET] step=clone_descr");
-    }
-    let d = unsafe { crate::object::clone_object(descr) };
-    if trace {
-        eprintln!("[DESCRGET] step=clone_descr_done d={}", d.type_name());
-    }
-    let bind = match &d {
-        Object::Function(_) => true,
-        Object::Builtin(b) => b.binds_instance,
-        _ => false,
-    };
+    let bind = !obj.is_null()
+        && obj != crate::singletons::none_ptr()
+        && match &*unsafe { crate::peek::Arg::new(descr) } {
+            Object::Function(_) => true,
+            Object::Builtin(b) => b.binds_instance,
+            _ => false,
+        };
+    // (Class access, `Type.method`, has the descriptor as it is.)
+    unsafe { crate::object::Py_IncRef(descr) };
     if !bind {
-        unsafe { crate::object::Py_IncRef(descr) };
         return descr;
     }
-    if trace {
-        eprintln!("[DESCRGET] step=make_bound");
-    }
-    let bound = Object::BoundMethod(Rc::new(BoundMethod::new(receiver, d)));
-    if trace {
-        eprintln!("[DESCRGET] step=into_owned");
-    }
-    let r = crate::object::into_owned(bound);
-    if trace {
-        eprintln!("[DESCRGET] step=done r={r:p}");
-    }
-    r
+    let (receiver, d) = unsafe {
+        crate::object::Py_IncRef(obj);
+        (
+            crate::object::clone_object(obj),
+            crate::object::clone_object(descr),
+        )
+    };
+    crate::methods::mint(Rc::new(BoundMethod::new(receiver, d)), descr, obj)
 }
 
 /// `tp_descr_get` for the descriptor statics (`PyClassMethod_Type`,
@@ -3160,6 +3124,7 @@ pub const PY_TPFLAGS_BASETYPE: u32 = 1 << 10;
 pub const PY_TPFLAGS_HAVE_GC: u32 = 1 << 14;
 pub const PY_TPFLAGS_DEFAULT: u32 = 1 << 18;
 pub const PY_TPFLAGS_HAVE_VECTORCALL: u32 = 1 << 11;
+pub const PY_TPFLAGS_METHOD_DESCRIPTOR: u32 = 1 << 17;
 pub const PY_TPFLAGS_DISALLOW_INSTANTIATION: u32 = 1 << 7;
 /// `Py_TPFLAGS_READY` — set on `tp_flags` once a type is finalised.
 pub const PY_TPFLAGS_READY: u64 = 1 << 12;
@@ -3683,6 +3648,7 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
     let mut methods: Vec<crate::module::MethodEntry> = Vec::new();
     let mut getset_pairs: Vec<(String, Object)> = Vec::new();
     let mut member_pairs: Vec<(String, Object)> = Vec::new();
+    let mut vectorcall_offset = 0;
     let mut doc: Option<String> = None;
     if !slot_ptr.is_null() {
         loop {
@@ -3717,6 +3683,8 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
                 }
                 x if x == crate::slottable::Py_tp_members => {
                     if !slot.pfunc.is_null() {
+                        vectorcall_offset =
+                            unsafe { crate::getset::vectorcall_offset(slot.pfunc.cast()) };
                         member_pairs.extend(unsafe {
                             crate::getset::collect_members(
                                 slot.pfunc as *mut crate::getset::PyMemberDef,
@@ -3780,6 +3748,9 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
         }
     };
     ty.from_c_spec.set(true);
+    if spec_ref.flags & PY_TPFLAGS_METHOD_DESCRIPTOR != 0 {
+        weavepy_vm::types::note_ext_methods(&ty);
+    }
     // CPython's `tp_name`-based error text prints the spec's full dotted
     // name; remember it on the bridge for `type_name_owned`.
     if qualified != bare {
@@ -3817,6 +3788,7 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
             tp_name: owned_name.as_ptr() as *const c_char,
             tp_basicsize: spec_ref.basicsize as PySsizeT,
             tp_itemsize: spec_ref.itemsize as PySsizeT,
+            tp_vectorcall_offset: vectorcall_offset,
             tp_flags: (spec_ref.flags | PY_TPFLAGS_HEAPTYPE) as u64 | subclass_flags,
             tp_dealloc: Some(crate::object::_PyWeavePy_Dealloc),
             tp_slots: spec_ref.slots,
@@ -3862,6 +3834,9 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
         let spec_alloc = leaked.slot_table.get(crate::slottable::Py_tp_alloc);
         let spec_free = leaked.slot_table.get(crate::slottable::Py_tp_free);
         let base_ptr = (*ty_ptr).tp_base;
+        if (*ty_ptr).tp_vectorcall_offset == 0 && !base_ptr.is_null() {
+            (*ty_ptr).tp_vectorcall_offset = (*base_ptr).tp_vectorcall_offset;
+        }
         if !spec_new.is_null() {
             (*ty_ptr).tp_new = spec_new.as_void();
         } else if !base_ptr.is_null() && !(*base_ptr).tp_new.is_null() {
@@ -4624,6 +4599,9 @@ pub unsafe extern "C" fn PyType_Ready(t: *mut PyTypeObject) -> c_int {
         }
     }
 
+    if unsafe { (*t).tp_flags } & u64::from(PY_TPFLAGS_METHOD_DESCRIPTOR) != 0 {
+        weavepy_vm::types::note_ext_methods(&ty);
+    }
     ty.c_ext_ptr.set(t as usize);
     let readied: &'static ReadiedType = Box::leak(Box::new(ReadiedType {
         ext_ptr: t,

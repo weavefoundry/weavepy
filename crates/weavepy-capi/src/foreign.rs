@@ -315,6 +315,11 @@ fn fwd_getattr(p: usize, name: &str) -> Result<Object, RuntimeError> {
 }
 
 fn fwd_plain_getattr(ty: usize) -> bool {
+    plain_getattr(ty)
+}
+
+/// See [`weavepy_vm::foreign::ForeignHooks::plain_getattr`].
+pub(crate) fn plain_getattr(ty: usize) -> bool {
     let generic = crate::genericalloc::PyObject_GenericGetAttr
         as unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject
         as usize;

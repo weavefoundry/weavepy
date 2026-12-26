@@ -69,9 +69,14 @@ pub(super) enum MethodOp<'a> {
     Contains(bool),
     /// `len(obj)`'s `__len__`: its result becomes the length.
     Len,
-    /// An augmented assignment's in-place method, on these operands: its
-    /// `NotImplemented` goes on to the regular operator.
-    Inplace(weavepy_compiler::BinOpKind, &'a Object, &'a Object),
+    /// The method that an operator tries first on these operands: its
+    /// `NotImplemented` goes on to the rest of the operator.
+    Rest(
+        crate::BinopRest,
+        weavepy_compiler::BinOpKind,
+        &'a Object,
+        &'a Object,
+    ),
     /// A `FORMAT_VALUE`'s `__format__`: its result must be a string.
     Format,
     /// `str(obj)`'s `__str__`: its result must be a string.
@@ -110,7 +115,7 @@ impl MethodOp<'_> {
             MethodOp::Truth(from_len) => crate::MethodOp::Truth(from_len),
             MethodOp::Contains(invert) => crate::MethodOp::Contains(invert),
             MethodOp::Len => crate::MethodOp::Len,
-            MethodOp::Inplace(op, a, b) => crate::MethodOp::Inplace(op, a.clone(), b.clone()),
+            MethodOp::Rest(kind, op, a, b) => crate::MethodOp::Rest(kind, op, a.clone(), b.clone()),
             MethodOp::Format => crate::MethodOp::Format,
             MethodOp::Str => crate::MethodOp::Str,
             MethodOp::Repr => crate::MethodOp::Repr,
@@ -1770,7 +1775,6 @@ pub(super) unsafe fn ctor_direct_kw(
         // the pointer is compared.
         if !std::ptr::eq(Rc::as_ptr(&*init.code.as_ptr()), Rc::as_ptr(code))
             || !Interpreter::lean_code_ok(code)
-            || !code.cellvars.is_empty()
             || code.is_generator
             || code.is_coroutine
             || code.is_async_generator
@@ -1784,8 +1788,10 @@ pub(super) unsafe fn ctor_direct_kw(
         if !native.enters_at(0) {
             return None;
         }
-        let cells = !code.freevars.is_empty() || !init.closure.is_empty();
-        if cells && init.lean_cells_ref(code).is_none() {
+        // (The plan checked the closure of one with cells of its own.)
+        let own_cells = !code.cellvars.is_empty();
+        let cells = own_cells || !code.freevars.is_empty() || !init.closure.is_empty();
+        if cells && !own_cells && init.lean_cells_ref(code).is_none() {
             return None;
         }
         let Object::Tuple(names) = &*st.stack.add(len - 1) else {
@@ -1921,7 +1927,6 @@ pub(super) unsafe fn ctor_ex_direct(
         // the pointer is compared.
         if !std::ptr::eq(Rc::as_ptr(&*init.code.as_ptr()), Rc::as_ptr(code))
             || !Interpreter::lean_code_ok(code)
-            || !code.cellvars.is_empty()
             || code.is_generator
             || code.is_coroutine
             || code.is_async_generator
@@ -1934,8 +1939,10 @@ pub(super) unsafe fn ctor_ex_direct(
         if !native.enters_at(0) {
             return None;
         }
-        let cells = !code.freevars.is_empty() || !init.closure.is_empty();
-        if cells && init.lean_cells_ref(code).is_none() {
+        // (The plan checked the closure of one with cells of its own.)
+        let own_cells = !code.cellvars.is_empty();
+        let cells = own_cells || !code.freevars.is_empty() || !init.closure.is_empty();
+        if cells && !own_cells && init.lean_cells_ref(code).is_none() {
             return None;
         }
         let dc = &*st.depth_cell;
@@ -2828,6 +2835,13 @@ unsafe fn finalizers_after(st: &mut State, call: CallAt, interp: &mut Interprete
         let frame = &mut *st.frame;
         frame.stack.set_len(start + 1);
         frame.pc = call.pc() + 1;
+        if !st.lazy.is_null()
+            && (*st.sw).pending.is_none()
+            && super::finalizers_here(st, call.pc() as usize)
+        {
+            st.len = start + 1;
+            return 0;
+        }
         super::settle(st);
         let sw = &mut *st.sw;
         let mut tmp = None;
@@ -3150,9 +3164,6 @@ unsafe fn chain_init(st: &mut State, rec: &mut DirectRec, interp: &mut Interpret
             let Object::Tuple(names) = &ni.names else {
                 return None;
             };
-            if !code.cellvars.is_empty() {
-                return None;
-            }
             let (perm, covered) = ctor_kw_perm(init, code, argc + 1, names)?;
             BindArgs::Keywords {
                 perm,

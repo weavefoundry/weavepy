@@ -134,6 +134,7 @@ pub mod loader;
 mod lock;
 pub mod memory;
 pub mod memoryview;
+mod methods;
 pub mod mirror;
 pub mod modsupport_ext;
 pub mod module;

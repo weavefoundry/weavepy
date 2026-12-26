@@ -1289,7 +1289,7 @@ fn install_call(
         let func: TernaryFunc = unsafe { slot.cast() };
         let slf = tn.receiver(args, static_name)?;
         let self_p = slf.ptr();
-        if let Some(f) = crate::vectorcall::behind_tp_call(slot.0, self_p) {
+        if let Some(f) = crate::vectorcall::vector_of(self_p) {
             return call_vector(f, self_p, &args[1..], &[]);
         }
         // RFC 0047 (wave 5): argument scalars mint through the canonical
@@ -1312,7 +1312,7 @@ fn install_call(
             let func: TernaryFunc = unsafe { slot.cast() };
             let slf = tn_kw.receiver(args, static_name)?;
             let self_p = slf.ptr();
-            if let Some(f) = crate::vectorcall::behind_tp_call(slot.0, self_p) {
+            if let Some(f) = crate::vectorcall::vector_of(self_p) {
                 return call_vector(f, self_p, &args[1..], kwargs);
             }
             let arg_tuple = crate::mirror::args_tuple_out(&args[1..]);
@@ -1634,7 +1634,11 @@ fn install_descr_get(
                 crate::object::Py_DecRef(type_p);
             }
         }
-        unwrap_pyobject(raw)
+        let bound = unwrap_pyobject(raw)?;
+        if let [f, obj, ..] = args {
+            weavepy_vm::note_ext_method_bound(f, obj, &bound);
+        }
+        Ok(bound)
     };
     out.push((
         "__get__".to_owned(),
@@ -2300,7 +2304,7 @@ fn run_call(slot: usize, args: &[Object], _own: bool) -> Result<Object, RuntimeE
     };
     let callee = Lent::of(callee);
     let p = callee.ptr();
-    if let Some(f) = crate::vectorcall::behind_tp_call(slot as *mut std::os::raw::c_void, p) {
+    if let Some(f) = crate::vectorcall::vector_of(p) {
         return call_vector(f, p, args, &[]);
     }
     let func: TernaryFunc = unsafe { slot_fn(slot) };
@@ -2309,6 +2313,39 @@ fn run_call(slot: usize, args: &[Object], _own: bool) -> Result<Object, RuntimeE
     let raw =
         crate::interp::ensure_active_released(|| unsafe { func(p, tuple, std::ptr::null_mut()) });
     unsafe { crate::object::Py_DecRef(tuple) };
+    made(raw)
+}
+
+/// `callee(*args, **names)`, a type's C slot `slot` its `tp_call`: see
+/// [`crate::module::call_with_names`].
+pub(crate) fn call_object_with_names(
+    slot: usize,
+    callee: &Object,
+    args: &[Object],
+    names: &Object,
+    kwc: usize,
+) -> Result<Object, RuntimeError> {
+    let callee = Lent::of(callee);
+    let p = callee.ptr();
+    let positional = args.len() - kwc;
+    if let Some(f) = crate::vectorcall::vector_of(p) {
+        let v = crate::module::ArgVector::new(args, &[]);
+        let names = crate::module::CallNames::of(names);
+        let raw = crate::interp::ensure_active_released(|| unsafe {
+            f(p, v.as_slice().as_ptr(), positional, names.ptr())
+        });
+        drop(names);
+        drop(v);
+        return made(raw);
+    }
+    let func: TernaryFunc = unsafe { slot_fn(slot) };
+    let tuple = crate::mirror::args_tuple_out(&args[..positional]);
+    let kwds = crate::module::names_dict(names, &args[positional..]);
+    let raw = crate::interp::ensure_active_released(|| unsafe { func(p, tuple, kwds) });
+    unsafe {
+        crate::object::Py_DecRef(tuple);
+        crate::object::Py_DecRef(kwds);
+    }
     made(raw)
 }
 

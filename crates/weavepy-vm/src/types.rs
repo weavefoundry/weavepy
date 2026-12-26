@@ -492,6 +492,21 @@ impl PartialEq<Peeked> for u64 {
     }
 }
 
+/// Whether any class is [`TypeObject::c_method_descr`].
+static EXT_METHODS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// See [`EXT_METHODS`].
+#[inline]
+pub fn ext_methods_exist() -> bool {
+    EXT_METHODS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Note that `cls` is [`TypeObject::c_method_descr`].
+pub fn note_ext_methods(cls: &TypeObject) {
+    cls.c_method_descr.set(1);
+    EXT_METHODS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl std::fmt::Debug for SeenVersion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.peek().key())
@@ -1347,6 +1362,10 @@ pub enum LeafAttrKind {
     LeafFast(crate::leaf_builtins::Fast),
     /// A special method of an extension's type that its C slot answers for.
     ExtSlot(ExtDirect),
+    /// An extension's function object on the MRO that a call may pass the
+    /// instance (see [`TypeObject::c_method_descr`]; a non-data descriptor:
+    /// the instance dict still wins), by the place of its entry.
+    ExtMethod { mro_idx: u32, dict_idx: u32 },
     /// Anything else: the full path decides.
     Other,
 }
@@ -1914,6 +1933,12 @@ pub struct TypeObject {
     pub c_ext_ptr: Cell<usize>,
     /// Whether C made this class from a `PyType_Spec`.
     pub from_c_spec: Cell<bool>,
+    /// Whether a call of this extension's class's instances that another
+    /// class holds may pass the object they're read through first, where a
+    /// read would bind it (`Py_TPFLAGS_METHOD_DESCRIPTOR`, which Cython's
+    /// functions have): 1, or 2 once a read was seen to make a plain bound
+    /// method, as every later one then does.
+    pub c_method_descr: Cell<u8>,
     /// The `PyTypeObject*` the C bridge resolved this class to, else 0.
     /// The bridge fills it in; a class's C type never changes.
     pub c_type_ptr: Cell<usize>,
@@ -2387,6 +2412,7 @@ impl TypeObject {
             frozen_heap_type: Cell::new(false),
             c_ext_ptr: Cell::new(0),
             from_c_spec: Cell::new(false),
+            c_method_descr: Cell::new(0),
             c_type_ptr: Cell::new(0),
             exc_families: Cell::new(0),
         });
@@ -4127,6 +4153,24 @@ impl ExtDirect {
 /// and may be called on the instances of that class; and whether the method
 /// is a reflected operator's, whose instance is C's second operand.
 pub type ExtDirectOf = fn(&Rc<crate::object::BuiltinFn>, &Object) -> Option<(ExtDirect, bool)>;
+
+/// How the C-API layer calls an extension's function or callable object, the
+/// first operand, whose [`ExtDirect::slot`] is the second, with keywords:
+/// the positional arguments and then the keywords' values, and the tuple of
+/// the names. All are the call's own, as [`ExtDirect::call_own`]'s are.
+pub type ExtCallKw =
+    fn(&Object, usize, &[Object], &Object) -> Result<Object, crate::error::RuntimeError>;
+static EXT_CALL_KW: std::sync::OnceLock<ExtCallKw> = std::sync::OnceLock::new();
+
+/// Register the C-API layer's [`ExtCallKw`]. Idempotent.
+pub fn register_ext_call_kw(f: ExtCallKw) {
+    let _ = EXT_CALL_KW.set(f);
+}
+
+#[cfg(feature = "jit")]
+pub(crate) fn ext_call_kw() -> Option<ExtCallKw> {
+    EXT_CALL_KW.get().copied()
+}
 
 /// The keys of [`vm_key`]'s `EXT_` block, from its first.
 const EXT_KEYS: usize = (vm_key::EXT_ITEM - vm_key::EXT_BINOP + 1) as usize;

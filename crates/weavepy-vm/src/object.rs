@@ -3715,6 +3715,15 @@ pub struct SlotDescriptor {
     pub objclass: RefCell<Option<crate::sync::Weak<crate::types::TypeObject>>>,
 }
 
+impl SlotDescriptor {
+    /// Whether this is the `__dict__` or `__weakref__` that a class gives
+    /// its instances: a `getset_descriptor`, as CPython's `type_new` makes
+    /// them, where a name listed in `__slots__` is a `member_descriptor`.
+    pub fn is_getset(&self) -> bool {
+        matches!(self.name.as_str(), "__dict__" | "__weakref__")
+    }
+}
+
 /// Set backing for [`Object::Set`] and [`Object::FrozenSet`]: the dict
 /// table's layout without values (see [`crate::dictmap::SetMap`]).
 pub type SetData = crate::dictmap::SetMap;
@@ -5028,9 +5037,11 @@ pub fn type_hash_is_identity(t: &crate::types::TypeObject) -> bool {
 /// Whether metaclass `m` keeps `type`'s `__hash__` and `__eq__`.
 #[inline]
 fn meta_hash_is_identity(m: &crate::Rc<crate::types::TypeObject>) -> bool {
-    crate::Rc::ptr_eq(m, &crate::builtin_types::builtin_types().type_)
-        || (!m.dunder(crate::types::Dunder::Hash).user_defined()
-            && !m.dunder(crate::types::Dunder::Eq).user_defined())
+    crate::Rc::ptr_eq(m, &crate::builtin_types::builtin_types().type_) || {
+        let hash = m.dunder(crate::types::Dunder::Hash);
+        !(hash.user_defined() || hash.is_none())
+            && !m.dunder(crate::types::Dunder::Eq).user_defined()
+    }
 }
 
 impl crate::dictmap::Probe for LeafProbe<'_> {
@@ -5225,6 +5236,18 @@ fn current_kept_eq(a: &Object, b: &Object) -> Option<Result<bool, RuntimeError>>
     unsafe { &mut *ptr }.kept_key_eq(a, b)
 }
 
+/// `a == b` of two plain instances of one class whose Python `__eq__`
+/// evaluates as a pure leaf (see `Interpreter::leaf_instance_eq`).
+#[inline]
+fn current_leaf_eq(a: &Object, b: &Object) -> Option<bool> {
+    if !matches!((a, b), (Object::Instance(_), Object::Instance(_))) {
+        return None;
+    }
+    let ptr = crate::vm_singletons::current_interpreter_ptr()?;
+    // SAFETY: see `current_interp_hash`; the evaluation reads only.
+    unsafe { &*ptr }.leaf_instance_eq(a, b)
+}
+
 /// [`current_interp_hash`] for an instance whose `__hash__` evaluates as a
 /// pure leaf (see `Interpreter::leaf_instance_hash`): no reentrant call,
 /// and no code run. `None` when it doesn't apply.
@@ -5253,9 +5276,13 @@ fn current_interp_eq(a: &Object, b: &Object) -> Option<bool> {
 /// `name` dunder (a real Python `def`, not the inherited identity default).
 /// Used to gate the reentrant `__eq__` dispatch so plain instances keep the
 /// native identity fast path.
+///
+/// So is a class whose metaclass defines it in Python.
 pub(crate) fn instance_has_custom_dunder(obj: &Object, dunder: crate::types::Dunder) -> bool {
-    let Object::Instance(inst) = obj else {
-        return false;
+    let inst = match obj {
+        Object::Instance(inst) => inst,
+        Object::Type(t) => return class_has_custom_dunder(t, dunder),
+        _ => return false,
     };
     let info = inst.class_dunder(dunder);
     if !info.present() || info.is_none() {
@@ -5278,6 +5305,19 @@ pub(crate) fn instance_has_custom_dunder(obj: &Object, dunder: crate::types::Dun
     // (`class C(int)`, struct sequences) keep their native structural
     // comparison via `native`.
     inst.native.get().is_none() && !info.object_owner()
+}
+
+/// Whether class `t`'s metaclass defines `dunder` in Python, for `t` itself
+/// to hash or compare by. (A metaclass with an `__eq__` often says `__hash__ =
+/// type.__hash__`, the identity hash, which `Interpreter::do_hash_call` takes
+/// natively too.)
+#[inline]
+fn class_has_custom_dunder(t: &crate::types::TypeObject, dunder: crate::types::Dunder) -> bool {
+    if type_hash_is_identity(t) {
+        return false;
+    }
+    let info = t.metaclass_or_type().dunder(dunder);
+    info.user_defined() && info.is_function()
 }
 
 /// A plain instance compared by identity: no native payload, and its
@@ -5775,6 +5815,10 @@ pub(crate) fn dict_key_is_reentrant(key: &Object) -> bool {
                 || inst.class_dunder(crate::types::Dunder::Hash).user_defined()
         }
         Object::Tuple(items) => items.iter().any(dict_key_is_reentrant),
+        Object::Type(t) => {
+            class_has_custom_dunder(t, crate::types::Dunder::Eq)
+                || class_has_custom_dunder(t, crate::types::Dunder::Hash)
+        }
         _ => false,
     }
 }
@@ -5917,7 +5961,12 @@ pub(crate) fn reentrant_probe_hashed<T: KeyTable>(
             });
         };
         if !more && at.is_none() {
-            if let Some(eq) = current_kept_eq(&stored, key) {
+            // (A `__eq__` that evaluates as a pure leaf runs no code.)
+            let eq = match current_leaf_eq(&stored, key) {
+                Some(eq) => Some(Ok(eq)),
+                None => current_kept_eq(&stored, key),
+            };
+            if let Some(eq) = eq {
                 let eq = eq?;
                 let m = d.borrow();
                 if m.stamp() == stamp && m.key_is_at(place, &stored) {
@@ -16332,6 +16381,7 @@ impl Object {
             Object::Property(_) => "property",
             Object::StaticMethod(_) => "staticmethod",
             Object::ClassMethod(_) => "classmethod",
+            Object::SlotDescriptor(sd) if sd.is_getset() => "getset_descriptor",
             Object::SlotDescriptor(_) => "member_descriptor",
             Object::Frame(_) => "frame",
             Object::Traceback(_) => "traceback",
@@ -16971,7 +17021,12 @@ impl Object {
             Object::StaticMethod(inner) => format!("<staticmethod({})>", inner.func().repr()),
             Object::ClassMethod(inner) => format!("<classmethod({})>", inner.func().repr()),
             Object::SlotDescriptor(sd) => {
-                format!("<member '{}' of '{}' objects>", sd.name, sd.class_name)
+                let kind = if sd.is_getset() {
+                    "attribute"
+                } else {
+                    "member"
+                };
+                format!("<{kind} '{}' of '{}' objects>", sd.name, sd.class_name)
             }
             // CPython `frame_repr`: address, file, current line, code name.
             Object::Frame(fr) => format!(
@@ -18671,6 +18726,8 @@ pub(crate) fn py_hash_value(obj: &Object) -> Option<i64> {
                 hash.push(match item {
                     Object::Int(i) => py_hash_long_i64(*i),
                     Object::Str(s) => SharedStr::hash_cached(s),
+                    // (`(type(self), self.name)`.)
+                    Object::Type(t) if type_hash_is_identity(t) => identity_hash(item),
                     _ => {
                         plain = false;
                         break;
@@ -18761,6 +18818,10 @@ pub(crate) fn py_hash_value(obj: &Object) -> Option<i64> {
             );
             s.store_hash(v);
             Some(v)
+        }
+        // A class whose metaclass has a Python `__hash__`.
+        Object::Type(t) if class_has_custom_dunder(t, crate::types::Dunder::Hash) => {
+            current_interp_hash(obj)
         }
         // A PEP 604 union hashes as `hash(frozenset(__args__))` (CPython
         // `union_hash`) — the same value typing's `_UnionGenericAlias.

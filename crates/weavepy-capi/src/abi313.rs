@@ -254,9 +254,8 @@ pub unsafe extern "C" fn PyThreadState_Delete(_tstate: *mut PyThreadState) {}
 // ---------------------------------------------------------------------------
 
 /// `PyType_GetDict(t)` — 3.12 accessor for a **new** reference to the
-/// type's dict. WeavePy type mirrors have no C-visible `tp_dict`; hand
-/// back a snapshot dict of the native type's namespace (the consumers —
-/// orjson's schema cache — only read it).
+/// type's dict, the one that `tp_dict` has: what C stores in it is the
+/// type's from the next `PyType_Modified` on.
 #[no_mangle]
 pub unsafe extern "C" fn PyType_GetDict(ty: *mut PyObject) -> *mut PyObject {
     if ty.is_null() {
@@ -264,10 +263,7 @@ pub unsafe extern "C" fn PyType_GetDict(ty: *mut PyObject) -> *mut PyObject {
         return ptr::null_mut();
     }
     match unsafe { crate::object::clone_object(ty) } {
-        Object::Type(t) => {
-            let data = t.dict.borrow().clone();
-            crate::object::into_owned(Object::Dict(Rc::new(weavepy_vm::sync::RefCell::new(data))))
-        }
+        Object::Type(t) => crate::object::into_owned(Object::Dict(t.dict.clone())),
         _ => {
             crate::errors::set_type_error("PyType_GetDict: not a type");
             ptr::null_mut()

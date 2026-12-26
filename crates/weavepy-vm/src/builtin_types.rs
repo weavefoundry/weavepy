@@ -1199,6 +1199,7 @@ impl BuiltinTypes {
         // the final, fully-populated descriptor type dicts.
         install_builtin_descriptor_get(&bt.method_descriptor_);
         install_builtin_descriptor_get(&bt.wrapper_descriptor_);
+        install_getset_get(&bt.getset_descriptor_);
         crate::seqiter::install(&bt);
         install_classmethod_descriptor_get(&bt.classmethod_descriptor_);
         // NOT on `builtin_function_or_method`: CPython's PyCFunction type
@@ -2461,15 +2462,101 @@ fn install_function_methods(function_: &Rc<TypeObject>) {
     }
 }
 
+/// The receiver of a class's `__dict__` or `__weakref__` getset, checked to
+/// be a real instance of the class that has it (CPython's `descr_check`).
+fn instance_getset_receiver<'a>(
+    slot: &crate::object::SlotDescriptor,
+    obj: &'a Object,
+) -> Result<&'a Rc<crate::types::PyInstance>, RuntimeError> {
+    if let Object::Instance(inst) = obj {
+        let owner = slot.objclass.borrow().as_ref().and_then(|w| w.upgrade());
+        if owner.is_some_and(|t| inst.cls_raw().is_subclass_of(&t)) {
+            return Ok(inst);
+        }
+    }
+    Err(crate::error::type_error(format!(
+        "descriptor '{}' for '{}' objects doesn't apply to a '{}' object",
+        slot.name,
+        slot.class_name,
+        crate::builtins::class_of(obj).name
+    )))
+}
+
+/// `getset_descriptor.__get__` of a class's `__dict__` or `__weakref__`
+/// (`B.__dict__['__dict__'].__get__(self)`, the recipe of a class that
+/// defines a `__dict__` of its own), and of any other getset.
+fn getset_get(args: &[Object]) -> Result<Object, RuntimeError> {
+    let obj = args.get(1).unwrap_or(&Object::None);
+    let slot = match args.first() {
+        Some(Object::SlotDescriptor(slot)) => slot,
+        Some(Object::Property(_)) => return crate::builtins::property_dunder_get(args),
+        _ => return crate::builtins::builtin_descriptor_get(args),
+    };
+    if matches!(obj, Object::None) {
+        if matches!(args.get(2), None | Some(Object::None)) {
+            return Err(crate::error::type_error("__get__(None, None) is invalid"));
+        }
+        return Ok(args[0].clone());
+    }
+    let inst = instance_getset_receiver(slot, obj)?;
+    if slot.name == "__weakref__" {
+        return Ok(crate::stdlib::weakref_real::basic_ref_for(obj).unwrap_or(Object::None));
+    }
+    // (A dict subclass after `self.__dict__ = self`.)
+    if inst.dict_is_own_payload() {
+        return Ok(obj.clone());
+    }
+    Ok(Object::Dict(inst.dict_shared()))
+}
+
+/// `getset_descriptor.__set__` (`args` the instance and the value) or
+/// `__delete__` (the instance alone) of a class's `__dict__` or
+/// `__weakref__`.
+pub(crate) fn instance_getset_store(
+    slot: &crate::object::SlotDescriptor,
+    args: &[Object],
+) -> Result<Object, RuntimeError> {
+    let obj = args
+        .first()
+        .ok_or_else(|| crate::error::type_error("__set__ expected 2 arguments, got 0"))?;
+    let inst = instance_getset_receiver(slot, obj)?;
+    let vm = crate::vm_singletons::current_interpreter_ptr();
+    let (true, Some(vm)) = (slot.name == "__dict__", vm) else {
+        return Err(crate::error::attribute_error(format!(
+            "attribute '{}' of '{}' objects is not writable",
+            slot.name, slot.class_name
+        )));
+    };
+    // SAFETY: builtins run on the interpreter thread that owns the pointer,
+    // under the GIL.
+    let vm = unsafe { &mut *vm };
+    match args.get(1) {
+        Some(value) => vm.generic_setattr_instance(inst, obj, "__dict__", value.clone())?,
+        None => vm.generic_delattr_instance(inst, obj, "__dict__")?,
+    }
+    Ok(Object::None)
+}
+
 /// Expose `__get__` on a native-callable *type* dict (see
 /// `install_function_methods`; this is the `builtin_function_or_method`
 /// / descriptor analogue, backed by `builtin_descriptor_get`).
 fn install_builtin_descriptor_get(ty: &Rc<TypeObject>) {
+    install_get(ty, crate::builtins::builtin_descriptor_get);
+}
+
+/// [`install_builtin_descriptor_get`] of the getset type, whose instances
+/// are properties underneath but for a class's `__dict__` and
+/// `__weakref__`.
+fn install_getset_get(ty: &Rc<TypeObject>) {
+    install_get(ty, getset_get);
+}
+
+fn install_get(ty: &Rc<TypeObject>, get: fn(&[Object]) -> Result<Object, RuntimeError>) {
     use crate::object::BuiltinFn;
     let get = Object::Builtin(Rc::new(BuiltinFn {
         name: "__get__",
         binds_instance: true,
-        call: Box::new(crate::builtins::builtin_descriptor_get),
+        call: Box::new(get),
         call_kw: None,
     }));
     crate::descr_registry::register(
@@ -2572,7 +2659,7 @@ fn install_member_descriptor_methods(member_: &Rc<TypeObject>) {
             "descriptor '{}' for '{}' objects doesn't apply to a '{}' object",
             slot.name,
             slot.class_name,
-            obj.type_name()
+            crate::builtins::class_of(obj).name
         )))
     }
     fn member_get(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -2603,11 +2690,7 @@ fn install_member_descriptor_methods(member_: &Rc<TypeObject>) {
         let (slot, obj) = slot_and_receiver(args, "__delete__")?;
         let inst = check_receiver(slot, obj)?;
         if !inst.slot_del(&slot.name) {
-            return Err(crate::error::attribute_error(format!(
-                "'{}' object has no attribute '{}'",
-                inst.cls().name,
-                slot.name
-            )));
+            return Err(crate::error::attribute_error(slot.name.clone()));
         }
         Ok(Object::None)
     }

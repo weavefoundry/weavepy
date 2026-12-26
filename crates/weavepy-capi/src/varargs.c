@@ -934,11 +934,37 @@ static int parse_args_kw_from(PyObject *args, PyObject *kwargs, const char *fmt,
     int slot_idx = 0;
     bool keyword_only = false;
     int n_consumed_kw = 0;
+    const char *fname = strchr(fmt, ':');
+    fname = fname && fname[1] ? fname + 1 : NULL;
+    const char *parens = fname ? "()" : "";
+
+    if (kwlist) {
+        int len = 0;
+        while (kwlist[len]) len++;
+        if (n_args + kw_remaining > len) {
+            PyErr_Format(PyExc_TypeError,
+                         "%.200s%s takes at most %d %sargument%s (%d given)",
+                         fname ? fname : "function", parens, len,
+                         n_args == 0 ? "keyword " : "", len == 1 ? "" : "s",
+                         n_args + kw_remaining);
+            return 0;
+        }
+    }
 
     while (*st.fmt) {
         char c = *st.fmt;
         if (c == '|') { st.optional = true; st.fmt++; continue; }
-        if (c == '$') { keyword_only = true; st.optional = true; st.fmt++; continue; }
+        if (c == '$') {
+            if (slot_idx < n_args) {
+                PyErr_Format(PyExc_TypeError,
+                             "%.200s%s takes %s %d positional argument%s (%d given)",
+                             fname ? fname : "function", parens,
+                             st.optional ? "at most" : "exactly", slot_idx,
+                             slot_idx == 1 ? "" : "s", n_args);
+                return 0;
+            }
+            keyword_only = true; st.optional = true; st.fmt++; continue;
+        }
         if (c == ':' || c == ';') { fmt_skip_meta(&st); break; }
         if (c == ' ' || c == '\t') { st.fmt++; continue; }
 
@@ -949,13 +975,18 @@ static int parse_args_kw_from(PyObject *args, PyObject *kwargs, const char *fmt,
             arg = fetch_arg(args, positional_idx);
             positional_idx++;
             got_positional = true;
-        } else if (name && kwargs) {
+        } else if (name && n_consumed_kw < kw_remaining) {
             arg = _WeavePy_Kwargs_Pop(kwargs, name);
             if (arg) n_consumed_kw++;
         }
         if (!arg) {
             if (!st.optional) {
-                PyErr_SetString(PyExc_TypeError, "missing required argument");
+                if (name && *name) {
+                    PyErr_Format(PyExc_TypeError, "%.200s%s missing required argument '%s' (pos %d)",
+                                 fname ? fname : "function", parens, name, slot_idx + 1);
+                } else {
+                    PyErr_SetString(PyExc_TypeError, "missing required argument");
+                }
                 return 0;
             }
             /* Optional slot not supplied: advance the format AND consume
@@ -970,10 +1001,12 @@ static int parse_args_kw_from(PyObject *args, PyObject *kwargs, const char *fmt,
          * CPython treats a kw with the same name as TypeError. We
          * implement that by additionally popping the kw and erroring
          * out if present. */
-        if (got_positional && name && kwargs) {
+        if (got_positional && name && n_consumed_kw < kw_remaining) {
             PyObject *dup = _WeavePy_Kwargs_Pop(kwargs, name);
             if (dup) {
-                PyErr_SetString(PyExc_TypeError, "argument given by name and position");
+                PyErr_Format(PyExc_TypeError,
+                             "argument for %.200s%s given by name ('%s') and position (%d)",
+                             fname ? fname : "function", parens, name, slot_idx + 1);
                 Py_DECREF(dup);
                 Py_DECREF(arg);
                 return 0;
@@ -1001,26 +1034,19 @@ static int parse_args_kw_from(PyObject *args, PyObject *kwargs, const char *fmt,
         return 0;
     }
 
-    /* Detect the CPython "invalid keyword argument" TypeError, with its
-     * exact message shape (getargs.c): the function name comes from the
-     * format's ":name" suffix, else "this function". pandas'
-     * `pytest.raises(..., match=...)` tests match on this text
-     * (np.datetime64(..., dtype=...) in test_td_floordiv_invalid_scalar). */
+    /* A keyword that `kwlist` doesn't have, with CPython 3.14's text, which
+     * pandas' tests match (np.datetime64(..., dtype=...) in
+     * test_td_floordiv_invalid_scalar). */
     if (kwargs && n_consumed_kw < kw_remaining) {
-        const char *bad = _WeavePy_Kwargs_KeyAt(kwargs, 0);
-        const char *fname = strchr(fmt, ':');
-        if (fname) fname++;
-        char buf[256];
-        if (fname && *fname) {
-            snprintf(buf, sizeof(buf),
-                     "'%s' is an invalid keyword argument for %s()",
-                     bad ? bad : "?", fname);
-        } else {
-            snprintf(buf, sizeof(buf),
-                     "'%s' is an invalid keyword argument for this function",
-                     bad ? bad : "?");
+        const char *bad = NULL;
+        for (int k = 0; k < kw_remaining; k++) {
+            bad = _WeavePy_Kwargs_KeyAt(kwargs, k);
+            int at = 0;
+            while (bad && kwlist && kwlist[at] && strcmp(kwlist[at], bad) != 0) at++;
+            if (!bad || !kwlist || !kwlist[at]) break;
         }
-        PyErr_SetString(PyExc_TypeError, buf);
+        PyErr_Format(PyExc_TypeError, "%.200s%s got an unexpected keyword argument '%s'",
+                     fname ? fname : "this function", parens, bad ? bad : "?");
         return 0;
     }
     return 1;

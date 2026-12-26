@@ -223,9 +223,18 @@ pub unsafe extern "C" fn PyObject_Free(p: *mut std::ffi::c_void) {
     if p.is_null() || unsafe { keep_spare(p) } {
         return;
     }
-    if crate::instance::note_body_free_consented(p as usize)
-        || unsafe { crate::mirror::is_instance_body(p as *mut crate::object::PyObject) }
-    {
+    if crate::instance::note_body_free_consented(p as usize) {
+        return;
+    }
+    // (Asked first: `p` may be any block at all, and only one of WeavePy's
+    // own is known to begin as an object does. A Cython array frees its
+    // shape and strides this way, and the word where an object has its type
+    // is a stride there.)
+    if !crate::object::is_weavepy_owned(p as *mut crate::object::PyObject) {
+        unsafe { PyMem_Free(p) };
+        return;
+    }
+    if unsafe { crate::mirror::is_instance_body(p as *mut crate::object::PyObject) } {
         return;
     }
     // A WeavePy-minted *object* (box or mirror) must never reach the raw
@@ -234,11 +243,7 @@ pub unsafe extern "C" fn PyObject_Free(p: *mut std::ffi::c_void) {
     // chain (`_Py_Dealloc` → extension dealloc → `tp_free` == this
     // function) can land one here; route it through the owning release
     // path instead.
-    if !p.is_null() && crate::object::is_weavepy_owned(p as *mut crate::object::PyObject) {
-        unsafe { crate::object::free_owned_storage(p as *mut crate::object::PyObject) };
-        return;
-    }
-    unsafe { PyMem_Free(p) };
+    unsafe { crate::object::free_owned_storage(p as *mut crate::object::PyObject) };
 }
 
 // `Py_AtExit` lives in `crate::embed` since RFC 0075: registered

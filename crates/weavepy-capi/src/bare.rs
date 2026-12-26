@@ -36,6 +36,16 @@ unsafe fn items(p: *mut PyObject) -> *mut *mut PyObject {
     unsafe { std::ptr::addr_of_mut!((*to).ob_item) as *mut *mut PyObject }
 }
 
+/// The items of `p`, an exact `tuple`, as C has them.
+///
+/// # Safety
+/// `p` must stay live, and nothing write its items, while the slice is used.
+#[inline]
+pub(crate) unsafe fn pointers<'a>(p: *mut PyObject) -> &'a [*mut PyObject] {
+    let n = unsafe { (*(p as *const layout::PyVarObject)).ob_size }.max(0);
+    unsafe { std::slice::from_raw_parts(items(p), n as usize) }
+}
+
 /// A tuple of `n` pointers, 1 to [`FEW`], each of which the caller writes
 /// before anything else happens.
 #[inline]

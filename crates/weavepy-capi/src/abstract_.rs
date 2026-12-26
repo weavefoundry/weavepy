@@ -1063,7 +1063,8 @@ unsafe fn sync_arg_container_sizes(args: *mut PyObject) {
                 return;
             };
             let ty = unsafe { (*e).ob_type };
-            if !crate::mirror::is_leaf_type(ty)
+            if e != crate::singletons::none_ptr()
+                && !crate::mirror::is_leaf_type(ty)
                 && !std::ptr::eq(ty, crate::types::PyTuple_Type.as_ptr())
             {
                 unsafe { crate::mirror::sync_container_size(e) };

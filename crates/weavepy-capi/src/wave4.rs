@@ -218,8 +218,7 @@ pub extern "C" fn PyTraceMalloc_Untrack(domain: c_uint, ptr: usize) -> c_int {
 /// per-type caches that such surgery can invalidate: the attribute
 /// resolution version (`TypeObject::attr_version`, guarding specialized
 /// LOAD_ATTR/STORE_ATTR sites), the `__getattribute__`/`__setattr__`
-/// classification, the `__del__` finalizer classification, and the
-/// `_PyType_Lookup` borrowed-pointer memo. Flush them all for the type and
+/// classification, and the `__del__` finalizer classification. Flush them all for the type and
 /// (transitively, where the walk is built in) its subclasses.
 #[no_mangle]
 pub extern "C" fn PyType_Modified(ty: *mut PyObject) {
@@ -231,7 +230,6 @@ pub extern "C" fn PyType_Modified(ty: *mut PyObject) {
         t.invalidate_getattribute_cache();
         t.invalidate_finalizer_cache();
     }
-    crate::wave5::flush_type_lookup_cache();
 }
 
 /// `PyMutex` is uncontended under WeavePy's GIL-serialised execution.
@@ -963,13 +961,15 @@ pub unsafe extern "C" fn PyMethod_New(func: *mut PyObject, self_: *mut PyObject)
         crate::errors::PyErr_BadInternalCall();
         return ptr::null_mut();
     }
-    unsafe {
-        call_module_attr(
-            b"types\0".as_ptr() as *const c_char,
-            b"MethodType\0".as_ptr() as *const c_char,
-            &[func, self_],
+    let bound = unsafe {
+        crate::object::Py_IncRef(func);
+        crate::object::Py_IncRef(self_);
+        weavepy_vm::object::BoundMethod::py_method(
+            crate::object::clone_object(self_),
+            crate::object::clone_object(func),
         )
-    }
+    };
+    crate::methods::mint(weavepy_vm::sync::Rc::new(bound), func, self_)
 }
 
 // ---------------------------------------------------------------------------

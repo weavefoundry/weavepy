@@ -885,6 +885,10 @@ fn install_introspection_getsets(bt: &BuiltinTypes) {
 /// the underlying getset has no setter.
 fn descr_set_readonly(args: &[Object]) -> Result<Object, RuntimeError> {
     let descr = args.first().cloned().unwrap_or(Object::None);
+    // (A class's `__dict__` can be set and deleted through its getset.)
+    if let Object::SlotDescriptor(slot) = &descr {
+        return crate::builtin_types::instance_getset_store(slot, &args[1..]);
+    }
     let (name, cls) = match crate::descr_registry::lookup(&descr) {
         Some(m) => (m.name.clone(), m.objclass.name.clone()),
         None => ("?".to_owned(), "?".to_owned()),
