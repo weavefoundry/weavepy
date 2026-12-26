@@ -1,0 +1,255 @@
+//! The value behind an argument of a C API function, read where it stands.
+//!
+//! [`crate::object::clone_object`] answers for every kind of object, and
+//! hands out a reference that is let go of again; a function called in a
+//! loop on strings, numbers, and dictionaries spends most of its time there.
+//! Those have their value in the prefix of their mirror, which the caller's
+//! own reference keeps alive for as long as the function runs.
+
+use std::mem::ManuallyDrop;
+use std::ops::Deref;
+
+use weavepy_vm::object::{DictData, Object};
+use weavepy_vm::sync::{Rc, RefCell};
+
+use crate::object::PyObject;
+
+/// The value of `p`, a string, a number, bytes, a dictionary, or a set of
+/// ours that no C code is still filling in; `None` for anything else.
+///
+/// # Safety
+/// `p` must be null or live, and stay so for `'a`.
+#[inline]
+pub(crate) unsafe fn value_of<'a>(p: *mut PyObject) -> Option<&'a Object> {
+    if p.is_null() {
+        return None;
+    }
+    let ty = unsafe { (*p).ob_type };
+    // (Strings, and the dictionaries that are asked about them, come first.)
+    if std::ptr::eq(ty, crate::types::PyUnicode_Type.as_ptr()) {
+        if !crate::object::is_weavepy_owned(p) {
+            return None;
+        }
+        let pre = unsafe { &*crate::mirror::prefix_of(p) };
+        return (!pre.str_buffer).then_some(&pre.obj);
+    }
+    unsafe { other_value(p, ty) }
+}
+
+/// [`value_of`] of anything but a string.
+unsafe fn other_value<'a>(
+    p: *mut PyObject,
+    ty: *mut crate::types::PyTypeObject,
+) -> Option<&'a Object> {
+    use crate::types::{known_flags, tyflag};
+    if known_flags(ty) & tyflag::FAITHFUL == 0 || !crate::object::is_weavepy_owned(p) {
+        return None;
+    }
+    let pre = unsafe { &*crate::mirror::prefix_of(p) };
+    match &pre.obj {
+        Object::Bytes(_) if !pre.bytes_buffer => Some(&pre.obj),
+        Object::Int(_)
+        | Object::Float(_)
+        | Object::Long(_)
+        | Object::Complex(_)
+        | Object::Dict(_)
+        | Object::Set(_)
+        | Object::FrozenSet(_)
+        | Object::ByteArray(_) => Some(&pre.obj),
+        _ => None,
+    }
+}
+
+/// The dictionary of `p`, if that is a `dict`. (No C code can make one but
+/// through the bridge, so the type says that it's one of ours.)
+///
+/// # Safety
+/// As [`value_of`]'s.
+#[inline]
+pub(crate) unsafe fn dict_value<'a>(p: *mut PyObject) -> Option<&'a Rc<RefCell<DictData>>> {
+    if p.is_null() || !std::ptr::eq(unsafe { (*p).ob_type }, crate::types::PyDict_Type.as_ptr()) {
+        return None;
+    }
+    match unsafe { &(*crate::mirror::prefix_of(p)).obj } {
+        Object::Dict(rc) => Some(rc),
+        _ => None,
+    }
+}
+
+/// An argument's object: lent by its box where [`value_of`] has it, and a
+/// reference of its own otherwise.
+pub(crate) struct Arg {
+    obj: ManuallyDrop<Object>,
+    own: bool,
+}
+
+impl Arg {
+    /// # Safety
+    /// `p` must be null (which reads as `None`) or live, and outlive this.
+    #[inline]
+    pub(crate) unsafe fn new(p: *mut PyObject) -> Self {
+        match unsafe { value_of(p) } {
+            Some(o) => Self {
+                // SAFETY: a second handle to the box's value, never dropped,
+                // that the box outlives (the caller's word).
+                obj: ManuallyDrop::new(unsafe { std::ptr::read(o) }),
+                own: false,
+            },
+            None => Self {
+                obj: ManuallyDrop::new(unsafe { crate::object::clone_object(p) }),
+                own: true,
+            },
+        }
+    }
+
+    /// An object with a reference of its own.
+    #[inline]
+    pub(crate) fn own(obj: Object) -> Self {
+        Self {
+            obj: ManuallyDrop::new(obj),
+            own: true,
+        }
+    }
+
+    /// The object, with a reference of its own.
+    #[inline]
+    pub(crate) fn take(mut self) -> Object {
+        if self.own {
+            self.own = false;
+            // SAFETY: not dropped again, now that it isn't this one's own.
+            unsafe { ManuallyDrop::take(&mut self.obj) }
+        } else {
+            Object::clone(&self.obj)
+        }
+    }
+}
+
+impl Drop for Arg {
+    #[inline]
+    fn drop(&mut self) {
+        if self.own {
+            // SAFETY: its own, dropped once.
+            unsafe { ManuallyDrop::drop(&mut self.obj) };
+        }
+    }
+}
+
+impl Deref for Arg {
+    type Target = Object;
+    #[inline]
+    fn deref(&self) -> &Object {
+        &self.obj
+    }
+}
+
+/// The dictionary behind an argument.
+pub(crate) enum DictArg<'a> {
+    Lent(&'a Rc<RefCell<DictData>>),
+    Own(Rc<RefCell<DictData>>),
+}
+
+impl DictArg<'_> {
+    /// The concrete dictionary behind `p`: a `dict`, or the native value of
+    /// an instance of a subclass.
+    ///
+    /// # Safety
+    /// `p` must be live, and outlive this.
+    #[inline]
+    pub(crate) unsafe fn new(p: *mut PyObject) -> Option<Self> {
+        match unsafe { dict_value(p) } {
+            Some(rc) => Some(Self::Lent(rc)),
+            None => unsafe { Self::of_other(p) },
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn of_other(p: *mut PyObject) -> Option<Self> {
+        crate::containers::as_dict_rc(&unsafe { crate::object::clone_object(p) }).map(Self::Own)
+    }
+
+    /// Write the length into `p`, the object this is of, where C's
+    /// `PyDict_GET_SIZE` reads it.
+    ///
+    /// # Safety
+    /// `p` must be live.
+    #[inline]
+    pub(crate) unsafe fn publish_len(&self, p: *mut PyObject) {
+        match self {
+            Self::Lent(rc) => {
+                let used = rc.borrow().len() as crate::object::PySsizeT;
+                unsafe { (*p.cast::<crate::layout::PyDictObject>()).ma_used = used };
+            }
+            Self::Own(_) => unsafe { crate::mirror::sync_dict_ma_used(p) },
+        }
+    }
+}
+
+impl Deref for DictArg<'_> {
+    type Target = RefCell<DictData>;
+    #[inline]
+    fn deref(&self) -> &RefCell<DictData> {
+        match self {
+            Self::Lent(rc) => rc,
+            Self::Own(rc) => rc,
+        }
+    }
+}
+
+/// Whether `key` is hashed and compared without running any Python code,
+/// against any key of the same kind.
+#[inline]
+pub(crate) fn plain_key(key: &Object) -> bool {
+    matches!(key, Object::Str(_) | Object::Int(_))
+}
+
+/// `r`, or `None` with its error set.
+#[inline]
+pub(crate) fn told<T>(r: Result<T, weavepy_vm::error::RuntimeError>) -> Option<T> {
+    match r {
+        Ok(v) => Some(v),
+        Err(e) => {
+            crate::errors::set_pending_from_runtime(e);
+            None
+        }
+    }
+}
+
+/// [`told`] of `f`, which may run a `__hash__` or an `__eq__` for `key`.
+#[inline]
+pub(crate) fn keyed<T>(
+    key: &Object,
+    f: impl FnOnce() -> Result<T, weavepy_vm::error::RuntimeError>,
+) -> Option<T> {
+    if plain_key(key) {
+        return told(f());
+    }
+    told(crate::interp::ensure_active(f))
+}
+
+/// The value of `key` in `dict`: `Err` with the error set, and `Ok(None)`
+/// without one if it has no such key.
+#[inline]
+pub(crate) fn dict_find(dict: &RefCell<DictData>, key: &Object) -> Result<Option<Object>, ()> {
+    {
+        let d = dict.borrow();
+        if let Some((_, found)) = d.find_object_hashing(key) {
+            // SAFETY: an entry the lookup gave, of a table still borrowed.
+            return Ok(found
+                .ok()
+                .map(|p| unsafe { d.value_at_unchecked(p) }.clone()));
+        }
+    }
+    Ok(dict_find_slow(dict, key)?.map(|(_, _, value)| value))
+}
+
+/// An entry of a dictionary: its place, the key it has there, and its value.
+type Entry = (usize, Object, Object);
+
+#[inline(never)]
+pub(crate) fn dict_find_slow(dict: &RefCell<DictData>, key: &Object) -> Result<Option<Entry>, ()> {
+    let at = keyed(key, || weavepy_vm::keyed::dict_place(dict, key)).ok_or(())?;
+    Ok(at.and_then(|i| {
+        let d = dict.borrow();
+        d.get_index(i).map(|(k, v)| (i, k.0.clone(), v.clone()))
+    }))
+}

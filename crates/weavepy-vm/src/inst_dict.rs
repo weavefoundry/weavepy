@@ -45,6 +45,21 @@ pub struct SharedKeys {
     /// [`Self::without`]): `(n, i, table)` for the first `n` names less
     /// the `i`th. Touched only under the GIL.
     derived: UnsafeCell<Vec<(u32, u32, Rc<SharedKeys>)>>,
+    /// What tells this table from every other the process makes, and from
+    /// itself before a name was last taken out of it (see
+    /// [`Self::remove_at`]): never `0`. A memo with no class version to
+    /// hold its table alive names the table by this, where its address
+    /// would be the next table's once it died (a class made and dropped
+    /// in a loop left the address of its names to a later class's, and a
+    /// memo of "no such name among the first one" answered for names it
+    /// had never seen).
+    id: u64,
+}
+
+/// The next [`SharedKeys::id`].
+fn next_keys_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 // SAFETY: names are published with release/acquire ordering and are
@@ -69,6 +84,7 @@ impl Default for SharedKeys {
             keys: [const { UnsafeCell::new(MaybeUninit::uninit()) }; SHARED_KEYS_CAP],
             hashes: [const { UnsafeCell::new(0) }; SHARED_KEYS_CAP],
             derived: UnsafeCell::new(Vec::new()),
+            id: next_keys_id(),
         }
     }
 }
@@ -156,6 +172,8 @@ impl SharedKeys {
         *self.filter.get_mut() = filter;
         // The tables derived from the old names no longer derive from these.
         self.derived.get_mut().clear();
+        // (Nor does what was remembered of the old names hold.)
+        self.id = next_keys_id();
     }
 
     /// The first `n` names less the `i`th (`i + 1 < n <= len`), as a table
@@ -253,10 +271,10 @@ fn key_names_str(key: &DictKey, name: &str) -> bool {
 }
 
 /// A name's last position among a class's shared names (see
-/// [`SplitValues::holds_memo`]): the names table's address and the
-/// position. Touched only under the GIL.
+/// [`SplitValues::holds_memo`]): the names table's id (`0`, none yet) and
+/// the position. Touched only under the GIL.
 #[derive(Default, Debug)]
-pub struct NameMemo(std::cell::UnsafeCell<(usize, u32)>);
+pub struct NameMemo(std::cell::UnsafeCell<(u64, u32)>);
 
 // SAFETY: read and written only under the GIL (never in free-threaded
 // mode, whose paths don't consult it).
@@ -383,6 +401,18 @@ impl SplitValues {
         unsafe { (*h).keys.as_ref() }
     }
 
+    /// The shared names' address and how many of them come before `name`
+    /// (Python hash `hash`; all of them when it isn't one): values laid
+    /// out over those names that hold no more than that many don't hold
+    /// the name. `None` with no names.
+    pub(crate) fn names_before(&self, name: &str, hash: i64) -> Option<(usize, usize)> {
+        let keys = self.keys()?;
+        Some((
+            std::ptr::from_ref(keys) as usize,
+            keys.names_before(name, hash),
+        ))
+    }
+
     /// The shared names' address (`0` none) and how many values are set.
     #[inline(always)]
     pub fn keys_and_len(&self) -> (usize, usize) {
@@ -422,6 +452,12 @@ impl SplitValues {
             },
             None => &[],
         }
+    }
+
+    /// The name and value at position `i`.
+    #[inline]
+    pub fn entry(&self, i: usize) -> Option<(&DictKey, &Object)> {
+        Some((self.keys()?.get(i)?, self.values().get(i)?))
     }
 
     /// [`Self::values`], writable.
@@ -514,6 +550,18 @@ impl SplitValues {
         }
     }
 
+    /// How many values there are, when they are laid out over `keys`
+    /// (none at all is laid out over any).
+    #[inline(always)]
+    pub fn len_over(&self, keys: *const SharedKeys) -> Option<usize> {
+        let Some(h) = self.block else {
+            return Some(0);
+        };
+        let h = h.as_ptr();
+        // SAFETY: the block is live while owned.
+        unsafe { std::ptr::eq((*h).keys, keys).then(|| (*h).len as usize) }
+    }
+
     /// [`Self::get_over`], writable in place.
     #[inline(always)]
     pub fn get_over_mut(&mut self, keys: *const SharedKeys, i: usize) -> Option<&mut Object> {
@@ -593,6 +641,21 @@ impl SplitValues {
         if self.block.is_some() || cap == 0 {
             return;
         }
+        self.reserve_new(keys, cap);
+    }
+
+    /// Whether the values have a block (values, or a recycled one).
+    #[inline]
+    pub(crate) fn has_block(&self) -> bool {
+        self.block.is_some()
+    }
+
+    /// [`Self::reserve_for`] past its checks.
+    #[inline(never)]
+    fn reserve_new(&mut self, keys: impl FnOnce() -> Rc<SharedKeys>, cap: usize) {
+        if self.block.is_some() || cap == 0 {
+            return;
+        }
         let layout = Self::layout(cap);
         // SAFETY: a nonzero-size layout (the header alone has a size).
         #[allow(clippy::cast_ptr_alignment)]
@@ -610,6 +673,63 @@ impl SplitValues {
             });
         }
         self.block = Some(h);
+    }
+
+    /// Where the values lie, how many there are and how many fit, when they
+    /// are laid out over the shared names at `keys`.
+    #[inline(always)]
+    pub(crate) fn parts_over(&self, keys: usize) -> Option<(*mut Object, usize, usize)> {
+        let h = self.block?.as_ptr();
+        // SAFETY: the block is live while owned.
+        unsafe {
+            ((*h).keys as usize == keys)
+                .then(|| (Self::values_ptr(h), (*h).len as usize, (*h).cap as usize))
+        }
+    }
+
+    /// Where the values of a block that exists lie.
+    ///
+    /// # Safety
+    ///
+    /// There is a block.
+    #[inline(always)]
+    pub(crate) unsafe fn values_place(&self) -> *mut Object {
+        // SAFETY: the caller's contract.
+        unsafe { Self::values_ptr(self.block.unwrap_unchecked().as_ptr()) }
+    }
+
+    /// Count the first `n` values of the block as set.
+    ///
+    /// # Safety
+    ///
+    /// There is a block of that room, and those values are initialized
+    /// (with fewer than before, the caller owns the rest).
+    #[inline(always)]
+    pub(crate) unsafe fn set_len(&mut self, n: usize) {
+        // SAFETY: the caller's contract.
+        unsafe { (*self.block.unwrap_unchecked().as_ptr()).len = n as u32 };
+    }
+
+    /// Give values with none set, those of a fresh or recycled instance, a
+    /// block of `cap` places at least over the names `keys`.
+    pub(crate) fn lay_over(&mut self, keys: impl FnOnce() -> Rc<SharedKeys>, cap: usize) {
+        if let Some(b) = self.block {
+            // SAFETY: the block is live while owned; one that is freed
+            // owns nothing else (no values, no names).
+            unsafe {
+                let h = b.as_ptr();
+                if (*h).len != 0 || !(*h).keys.is_null() {
+                    return;
+                }
+                if (*h).cap as usize >= cap {
+                    (*h).keys = Rc::into_raw(keys());
+                    return;
+                }
+                std::alloc::dealloc(h.cast(), Self::layout((*h).cap as usize));
+                self.block = None;
+            }
+        }
+        self.reserve_new(keys, cap);
     }
 
     /// Lay `n` values down as the first `n` of values over `keys` (a
@@ -708,10 +828,11 @@ impl SplitValues {
     }
 
     /// Whether these values hold `name` (Python hash `hash`), with `memo`
-    /// remembering the names table it last searched and the name's
-    /// position there (all of them when absent). The table only grows,
-    /// so values no longer than that position can't hold the name, and
-    /// only longer ones search again.
+    /// remembering the names table it last searched (by its id, see
+    /// [`SharedKeys::id`]) and the name's position there (all of them when
+    /// absent). A table under one id only grows, so values no longer than
+    /// that position can't hold the name, and only longer ones search
+    /// again.
     #[inline]
     pub fn holds_memo(&self, name: &str, hash: i64, memo: &NameMemo) -> bool {
         let Some(keys) = self.keys() else {
@@ -722,7 +843,9 @@ impl SplitValues {
             return false;
         }
         let n = self.len();
-        let at = std::ptr::from_ref(keys) as usize;
+        // (The table's id, not its address: a table that died leaves its
+        // address to the next one made, whose names are its own.)
+        let at = keys.id;
         // SAFETY: GIL-serialized (see `NameMemo`).
         let (k, before) = unsafe { *memo.0.get() };
         if k == at && n <= before as usize {
@@ -760,6 +883,21 @@ impl SplitValues {
                 return self.values().get(i);
             }
         }
+        self.get_memo_miss(keys, n, at, name, hash, memo)
+    }
+
+    /// [`Self::get_memo`] where the memo doesn't name the slot: the name
+    /// looked up, the memo pointed at it.
+    #[inline(never)]
+    fn get_memo_miss<'a>(
+        &'a self,
+        keys: &SharedKeys,
+        n: usize,
+        at: usize,
+        name: &str,
+        hash: i64,
+        memo: &PosMemo,
+    ) -> Option<&'a Object> {
         let i = keys.position_hashed(n, name, hash)?;
         memo.keys.store(at, Ordering::Relaxed);
         memo.pos.store(i, Ordering::Relaxed);
@@ -1063,6 +1201,12 @@ impl InstDict {
         self.lazy.get()
     }
 
+    /// How many split values there are: `None` while they are borrowed.
+    #[inline]
+    pub(crate) fn split_len(&self) -> Option<usize> {
+        self.split.try_borrow().ok().map(|s| s.len())
+    }
+
     /// The split values, exclusively.
     #[inline]
     pub fn split_mut(&mut self) -> &mut SplitValues {
@@ -1092,6 +1236,21 @@ impl InstDict {
         unsafe { self.split.peek() }
     }
 
+    /// [`Self::split_peek`] for a caller that has tested
+    /// `sync::cells_unguarded` itself.
+    ///
+    /// # Safety
+    ///
+    /// As [`crate::sync::GilCell::peek_guarded`].
+    #[inline(always)]
+    unsafe fn split_peek_guarded(&self) -> Option<&SplitValues> {
+        if self.lazy.get().is_some() {
+            return None;
+        }
+        // SAFETY: forwarded contract.
+        unsafe { self.split.peek_guarded() }
+    }
+
     /// [`Self::split_peek`]'s exclusive form.
     ///
     /// # Safety
@@ -1115,6 +1274,11 @@ impl InstDict {
             Some(s) => !s.is_empty(),
             None => self.split.try_borrow().map_or(true, |s| !s.is_empty()),
         }
+    }
+
+    /// Whether the instance has a dictionary or any attribute in one.
+    pub(crate) fn has_any(&self) -> bool {
+        self.lazy.get().is_some() || self.has_split()
     }
 
     /// The dictionary, materializing a split layout; `None` when the
@@ -1162,13 +1326,43 @@ impl InstDict {
         self.lazy.strong_count()
     }
 
+    /// `inst.__dict__ = dict`: `dict` itself becomes the instance's
+    /// dictionary, as CPython aliases it (`self.__dict__ = self` of a
+    /// dict subclass, a shared-state class's `self.__dict__ = state`).
+    /// Gives back the dictionary it replaces, if one was published, and
+    /// the split values the instance held otherwise, for the caller to
+    /// release once the instance is consistent. `Err(dict)` when the
+    /// split values are borrowed (the caller copies instead).
+    ///
+    /// # Safety
+    ///
+    /// As [`LazyArc::replace`]: the caller keeps the replaced dictionary
+    /// alive until the instance dies.
+    #[allow(clippy::type_complexity)]
+    pub(crate) unsafe fn adopt(
+        &self,
+        dict: Rc<RefCell<DictData>>,
+    ) -> Result<(Option<Rc<RefCell<DictData>>>, Vec<Object>), Rc<RefCell<DictData>>> {
+        let values = if self.lazy.get().is_none() {
+            match self.split.try_borrow_mut() {
+                Ok(mut s) => s.take(),
+                Err(_) => return Err(dict),
+            }
+        } else {
+            Vec::new()
+        };
+        // SAFETY: the caller's contract.
+        let old = unsafe { self.lazy.replace(dict) };
+        Ok((old, values))
+    }
+
     /// Move the split values into a published dictionary.
     #[cold]
     #[inline(never)]
     #[track_caller]
     fn materialize(&self) -> &RefCell<DictData> {
-        note_materialize(std::panic::Location::caller());
         let owner = self.owner();
+        note_materialize(std::panic::Location::caller(), owner);
         let (keys, values) = match self.split.try_borrow_mut() {
             Ok(mut s) => {
                 let keys = s.keys_rc();
@@ -1226,10 +1420,11 @@ impl InstDict {
     }
 }
 
-/// `WEAVEPY_SPLIT_TRACE=1`: count materializations by call site and
-/// report them at exit (to find hot paths that should read the split
-/// layout directly).
-fn note_materialize(at: &'static std::panic::Location<'static>) {
+/// `WEAVEPY_SPLIT_TRACE=1`: count materializations by call site and the
+/// instance's class, and report them at exit (to find hot paths that
+/// should read the split layout directly, and classes whose instances
+/// lose it).
+fn note_materialize(at: &'static std::panic::Location<'static>, owner: &crate::types::PyInstance) {
     use std::collections::HashMap;
     use std::sync::Mutex;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1256,12 +1451,41 @@ fn note_materialize(at: &'static std::panic::Location<'static>) {
     }
     if let Ok(mut g) = COUNTS.lock() {
         *g.get_or_insert_with(HashMap::new)
-            .entry(format!("{}:{}", at.file(), at.line()))
+            .entry(format!(
+                "{}:{} {}",
+                at.file(),
+                at.line(),
+                owner.cls_raw().name
+            ))
             .or_default() += 1;
     }
 }
 
 impl crate::types::PyInstance {
+    /// The value at position `i` of the instance's published dictionary
+    /// (one its `__dict__` made), when the key there is still `name`.
+    ///
+    /// # Safety
+    ///
+    /// As [`crate::sync::GilCell::peek`]: the view ends before anything
+    /// that could store an attribute runs.
+    #[inline]
+    pub unsafe fn published_field(&self, i: usize, name: &Object) -> Option<&Object> {
+        let Object::Str(name) = name else {
+            return None;
+        };
+        // SAFETY: forwarded contract.
+        let d = unsafe { self.dict.published()?.peek() }?;
+        match d.get_index(i)? {
+            (DictKey(Object::Str(k)), v)
+                if std::ptr::eq(k.as_ptr(), name.as_ptr()) || **k == **name =>
+            {
+                Some(v)
+            }
+            _ => None,
+        }
+    }
+
     /// The attribute at position `i` of the class's shared names, while
     /// this instance's values are still split over its own class's names:
     /// the name there is fixed for as long as the class lives, so a
@@ -1277,6 +1501,38 @@ impl crate::types::PyInstance {
         unsafe { self.dict.split_peek() }?.get_over(keys, i)
     }
 
+    /// [`Self::split_field`] for a caller that has tested
+    /// `sync::cells_unguarded` itself.
+    ///
+    /// # Safety
+    ///
+    /// As [`crate::sync::GilCell::peek_guarded`].
+    #[inline(always)]
+    pub(crate) unsafe fn split_field_guarded(&self, i: usize) -> Option<&Object> {
+        let keys: *const SharedKeys = self.cls_raw().shared_keys.get()?;
+        // SAFETY: forwarded contract.
+        unsafe { self.dict.split_peek_guarded() }?.get_over(keys, i)
+    }
+
+    /// How many attributes the instance holds, while its values are
+    /// split over its own class's shared names: they are the first that
+    /// many of those names (none at all, for an instance that holds
+    /// none).
+    ///
+    /// # Safety
+    ///
+    /// As [`crate::sync::GilCell::peek`].
+    #[inline(always)]
+    pub unsafe fn split_len(&self) -> Option<usize> {
+        // SAFETY: forwarded contract.
+        let split = unsafe { self.dict.split_peek() }?;
+        match self.cls_raw().shared_keys.get() {
+            Some(keys) => split.len_over(keys),
+            // (A class none of whose instances has stored a name.)
+            None => split.is_empty().then_some(0),
+        }
+    }
+
     /// Set the attribute at position `i` of the class's shared names by
     /// appending `value`, when the instance's split values stop just
     /// before `i` and their block has room (the constructor shape, after
@@ -1289,7 +1545,7 @@ impl crate::types::PyInstance {
     /// As [`crate::sync::GilCell::peek_mut`].
     #[inline(always)]
     pub unsafe fn split_append(&self, i: usize, value: Object) -> Result<(), Object> {
-        if self.c_body.get() != 0 || crate::gil::free_threading_enabled() {
+        if self.c_body.is_struct() || crate::gil::free_threading_enabled() {
             return Err(value);
         }
         let cls = self.cls_raw();
@@ -1344,7 +1600,7 @@ impl crate::types::PyInstance {
             drop(std::mem::replace(slot, value));
             return Ok(());
         }
-        if self.c_body.get() != 0 || crate::gil::free_threading_enabled() {
+        if self.c_body.is_struct() || crate::gil::free_threading_enabled() {
             return Err((value, false));
         }
         split
@@ -1369,7 +1625,7 @@ impl crate::types::PyInstance {
         cursor: &mut Option<usize>,
         droppable: impl FnOnce(&Object) -> bool,
     ) -> Option<bool> {
-        if self.c_body.get() != 0 || crate::gil::free_threading_enabled() {
+        if self.c_body.is_struct() || crate::gil::free_threading_enabled() {
             return None;
         }
         let keys = self.cls_raw().shared_keys.get()?;
@@ -1539,6 +1795,65 @@ impl crate::types::PyInstance {
         }
     }
 
+    /// [`Self::attr_get_str`] of a name whose Python hash is `hash`: the
+    /// split layout finds it by the hash first, a name no instance of the
+    /// class set answering without a comparison.
+    pub fn attr_get_hashed(&self, name: &str, hash: i64) -> Option<Object> {
+        match self.dict.published() {
+            Some(d) => d
+                .try_borrow()
+                .ok()?
+                .get(&crate::object::StrKeyHashed { s: name, hash })
+                .cloned(),
+            None => {
+                // SAFETY: a read that runs no code (the split names compare
+                // as exact strings), the value cloned out before the view
+                // ends.
+                if let Some(s) = unsafe { self.dict.split_cell().peek() } {
+                    let i = s.position_hashed(name, hash)?;
+                    return s.get_index(i).map(|(_, v)| v.clone());
+                }
+                let s = self.dict.split_cell().try_borrow().ok()?;
+                let i = s.position_hashed(name, hash)?;
+                s.get_index(i).map(|(_, v)| v.clone())
+            }
+        }
+    }
+
+    /// Attribute `name` (Python hash `hash`) read in place from either
+    /// layout, with no code run: a published dict probed by the hash, a
+    /// split layout at the position `memo` last found it (see
+    /// [`SplitValues::get_memo`]). `None` when absent or borrowed.
+    #[inline]
+    pub fn attr_get_memo(&self, name: &str, hash: i64, memo: &PosMemo) -> Option<Object> {
+        // (The split layout read in place, without the borrow's count: the
+        // read and the clone run no code, and the view ends here.)
+        // SAFETY: as `split_peek` requires.
+        if let Some(split) = unsafe { self.dict.split_peek() } {
+            return split.get_memo(name, hash, memo).cloned();
+        }
+        self.attr_get_memo_slow(name, hash, memo)
+    }
+
+    /// [`Self::attr_get_memo`] of a published dict or a borrowed layout.
+    #[inline(never)]
+    fn attr_get_memo_slow(&self, name: &str, hash: i64, memo: &PosMemo) -> Option<Object> {
+        match self.dict.published() {
+            Some(d) => d
+                .try_borrow()
+                .ok()?
+                .get(&crate::object::StrKeyHashed { s: name, hash })
+                .cloned(),
+            None => self
+                .dict
+                .split_cell()
+                .try_borrow()
+                .ok()?
+                .get_memo(name, hash, memo)
+                .cloned(),
+        }
+    }
+
     /// Attribute `name`'s value (either layout), without materializing
     /// a split layout and without running code.
     pub fn attr_get_str(&self, name: &str) -> Option<Object> {
@@ -1569,6 +1884,29 @@ impl crate::types::PyInstance {
                 .try_borrow()
                 .ok()?
                 .position_str(name)?,
+        };
+        u32::try_from(i).ok()
+    }
+
+    /// [`Self::attr_position_str`] of a name whose Python hash is `hash`
+    /// (a `str` object's memoised one): a split layout's miss answers from
+    /// the names' filter, without comparing each name.
+    pub fn attr_position_hashed(&self, name: &str, hash: i64) -> Option<u32> {
+        let i = match self.dict.published() {
+            Some(d) => {
+                let probe = crate::object::LeafNameProbe::new(name, hash);
+                let i = d.try_borrow().ok()?.get_index_of(&probe);
+                if probe.saw_exotic() {
+                    return None;
+                }
+                i?
+            }
+            None => self
+                .dict
+                .split_cell()
+                .try_borrow()
+                .ok()?
+                .position_hashed(name, hash)?,
         };
         u32::try_from(i).ok()
     }
@@ -1610,7 +1948,7 @@ impl crate::types::PyInstance {
     /// `__dict__` deletion is what this `del` means.
     pub fn split_remove(&self, name: &str) -> Option<Option<Object>> {
         if self.dict.published().is_some()
-            || self.c_body.get() != 0
+            || self.c_body.is_struct()
             || crate::gil::free_threading_enabled()
             || self.cls_raw().native_kind.get() != 0
         {
@@ -1628,7 +1966,7 @@ impl crate::types::PyInstance {
     #[inline]
     pub fn split_store(&self, name: &SharedStr, value: Object) -> Result<Option<Object>, Object> {
         if self.dict.published().is_some()
-            || self.c_body.get() != 0
+            || self.c_body.is_struct()
             || crate::gil::free_threading_enabled()
         {
             return Err(value);

@@ -10,6 +10,7 @@
 //! that owns the interpreter (WeavePy is single-threaded today),
 //! so the cell can be a plain `RefCell<Option<…>>`.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::Once;
 use weavepy_vm::sync::Rc;
@@ -22,6 +23,43 @@ thread_local! {
     /// The interpreter currently executing C code. `None` when no
     /// extension call is on the stack.
     static ACTIVE: RefCell<Option<ActiveContext>> = const { RefCell::new(None) };
+    /// The interpreter of the innermost context, or null: what nearly every
+    /// reader wants. A plain call into C sets only this.
+    static ACTIVE_INTERP: Cell<*mut Interpreter> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+/// Restores [`ACTIVE_INTERP`] at the end of a call into C.
+struct InterpScope(*mut Interpreter);
+
+impl InterpScope {
+    #[inline]
+    fn enter(interp: *mut Interpreter) -> Self {
+        note_active(interp);
+        InterpScope(ACTIVE_INTERP.with(|c| c.replace(interp)))
+    }
+}
+
+impl Drop for InterpScope {
+    #[inline]
+    fn drop(&mut self) {
+        let _ = ACTIVE_INTERP.try_with(|c| c.set(self.0));
+    }
+}
+
+/// Remember `interp` for the callbacks that run with no context.
+#[inline]
+fn note_active(interp: *mut Interpreter) {
+    // In an embedding host (`Py_Initialize*`) the fallback pointer stays
+    // pinned to the owned main interpreter: a bridged call made while a
+    // `Py_NewInterpreter` sub-interpreter is current must not leave the
+    // cache pointing at an interpreter `Py_EndInterpreter` is about to
+    // drop (test_embed test_repeated_init_and_subinterpreters).
+    if !interp.is_null()
+        && LAST_INTERPRETER.load(Ordering::Relaxed) != interp
+        && crate::embed::owned_interpreter().is_none()
+    {
+        LAST_INTERPRETER.store(interp, Ordering::SeqCst);
+    }
 }
 
 /// Snapshot of "what's running right now" — the live interpreter,
@@ -40,14 +78,7 @@ pub struct ActiveContext {
 /// extension callbacks (dunder shims, class methods) can find a
 /// VM even after `body` returns.
 pub fn with_active<R>(ctx: ActiveContext, body: impl FnOnce() -> R) -> R {
-    // In an embedding host (`Py_Initialize*`) the fallback pointer stays
-    // pinned to the owned main interpreter: a bridged call made while a
-    // `Py_NewInterpreter` sub-interpreter is current must not leave the
-    // cache pointing at an interpreter `Py_EndInterpreter` is about to
-    // drop (test_embed test_repeated_init_and_subinterpreters).
-    if !ctx.interp.is_null() && crate::embed::owned_interpreter().is_none() {
-        LAST_INTERPRETER.store(ctx.interp, Ordering::SeqCst);
-    }
+    let _scope = InterpScope::enter(ctx.interp);
     ACTIVE.with(|cell| {
         let prev = cell.borrow_mut().replace(ctx);
         let out = body();
@@ -64,16 +95,29 @@ pub fn with_active<R>(ctx: ActiveContext, body: impl FnOnce() -> R) -> R {
 /// after this thread's TLS is destroyed — answer "no context" instead
 /// of aborting (RFC 0076 WS5, libtorch shm-manager child).
 pub fn with_current<R>(f: impl FnOnce(&ActiveContext) -> R) -> Option<R> {
+    let interp = current_interpreter_mut()?;
     ACTIVE
-        .try_with(|cell| cell.borrow().as_ref().map(f))
-        .unwrap_or(None)
+        .try_with(|cell| {
+            let ctx = cell.borrow();
+            match ctx.as_ref() {
+                Some(ctx) => f(ctx),
+                None => f(&ActiveContext {
+                    interp,
+                    globals: None,
+                    current_module: None,
+                }),
+            }
+        })
+        .ok()
 }
 
 /// Live interpreter pointer if any.
+#[inline]
 pub fn current_interpreter_mut() -> Option<*mut Interpreter> {
-    ACTIVE
-        .try_with(|cell| cell.borrow().as_ref().map(|c| c.interp))
-        .unwrap_or(None)
+    let p = ACTIVE_INTERP
+        .try_with(Cell::get)
+        .unwrap_or(std::ptr::null_mut());
+    (!p.is_null()).then_some(p)
 }
 
 /// Run a closure with a `&mut Interpreter` borrow if a context is
@@ -83,7 +127,14 @@ pub fn with_interp_mut<R>(f: impl FnOnce(&mut Interpreter) -> R) -> Option<R> {
     if p.is_null() {
         return None;
     }
-    Some(f(unsafe { &mut *p }))
+    let r = f(unsafe { &mut *p });
+    // The code that ran may have changed a list that C is reading through
+    // macros (`PySequence_Fast`'s result).
+    if !crate::mirror::no_watched_lists() {
+        unsafe { crate::mirror::sync_watched_lists() };
+    }
+    unsafe { crate::kept::after_python() };
+    Some(r)
 }
 
 /// "Last known" interpreter pointer. Updated whenever an
@@ -133,15 +184,44 @@ pub fn effective_interpreter_mut() -> Option<*mut Interpreter> {
 /// [`effective_interpreter_mut`]: VM-published first (always
 /// live for the duration of the call), then `LAST_INTERPRETER`
 /// (best-effort, may be stale).
-/// Cached `WEAVEPY_TRACE_EA` gate — [`ensure_active`] wraps every
-/// bridged C invocation, so it must not `getenv` per call.
-fn ea_trace_enabled() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("WEAVEPY_TRACE_EA").is_some())
+pub fn ensure_active<R>(body: impl FnOnce() -> R) -> R {
+    run_active(weavepy_vm::vm_singletons::enter_cext_call(), body)
 }
 
-pub fn ensure_active<R>(body: impl FnOnce() -> R) -> R {
+/// [`ensure_active`] for a caller that calls [`release_drops`] as soon as it has
+/// taken the result: the interpreter's loop never hears of what C dropped,
+/// so compiled code around the call goes on.
+pub(crate) fn ensure_active_released<R>(body: impl FnOnce() -> R) -> R {
+    run_active(weavepy_vm::vm_singletons::enter_released_cext_call(), body)
+}
+
+/// [`ensure_active_released`] in line, for the calls made most: the slots of
+/// an extension's type. The common case, a call that no other call into C
+/// is under way around, sets up only what the C code can ask for.
+#[inline(always)]
+pub(crate) fn call_released<R>(body: impl Fn() -> R) -> R {
+    let top = weavepy_vm::vm_singletons::current_interpreter_ptr().unwrap_or(std::ptr::null_mut());
+    let outermost = ACTIVE_INTERP.try_with(Cell::get).is_ok_and(|p| p.is_null());
+    if !outermost
+        || top.is_null()
+        || top != LAST_INTERPRETER.load(Ordering::Relaxed)
+        || !crate::types::static_hierarchy_published()
+    {
+        return ensure_active_released(body);
+    }
+    let _guard = weavepy_vm::vm_singletons::enter_released_cext_call();
+    unsafe { crate::mirror::flush_seeded_lists() };
+    let _scope = InterpScope(ACTIVE_INTERP.with(|c| c.replace(top)));
+    let r = body();
+    unsafe { crate::mirror::reconcile_seeded_lists() };
+    crate::mirror::clear_watched_lists();
+    r
+}
+
+fn run_active<R>(
+    _cext_guard: weavepy_vm::vm_singletons::CextCallGuard,
+    body: impl FnOnce() -> R,
+) -> R {
     // RFC 0047 (wave 5): mark a C-extension call live on this thread for
     // the duration of `body`. Every bridged C invocation (dunder shims,
     // `PyCFunction`s, descriptors, tp_call, foreign hooks) funnels through
@@ -149,14 +229,14 @@ pub fn ensure_active<R>(body: impl FnOnce() -> R) -> R {
     // (`depth == 0` — releasing objects C dropped is as safe as CPython's
     // own `tp_dealloc`) from "inside a C call that may hold borrowed body
     // pointers" (`depth > 0` — keep them parked).
-    let _cext_guard = weavepy_vm::vm_singletons::enter_cext_call();
     if current_interpreter_mut().is_some() {
-        if ea_trace_enabled() {
+        if env_flag!("WEAVEPY_TRACE_EA") {
             eprintln!("[EA] nested (skip flush)");
         }
         // Context is already live here — a safe point to publish the static
         // builtins' `tp_bases`/`tp_mro` (run-once; needs the allocator).
         crate::types::publish_static_type_hierarchy();
+        unsafe { crate::kept::after_python() };
         let r = body();
         // A `PySequence_Fast` result is read through raw macros between the
         // extension's nested VM callbacks; republish just those watched
@@ -168,7 +248,7 @@ pub fn ensure_active<R>(body: impl FnOnce() -> R) -> R {
         }
         return r;
     }
-    if ea_trace_enabled() {
+    if env_flag!("WEAVEPY_TRACE_EA") {
         eprintln!("[EA] outermost (flush)");
     }
     // Outermost VM→C transition. Re-publish any VM-mutated faithful list
@@ -187,18 +267,14 @@ pub fn ensure_active<R>(body: impl FnOnce() -> R) -> R {
         }
         last
     };
-    let ctx = ActiveContext {
-        interp,
-        globals: None,
-        current_module: None,
-    };
-    let r = with_active(ctx, || {
+    let r = {
+        let _scope = InterpScope::enter(interp);
         // First VM→C transition with a fresh context: publish the static
         // builtins' `tp_bases`/`tp_mro` (run-once) now that the allocator is
         // reachable, before any extension C code can read those slots.
         crate::types::publish_static_type_hierarchy();
         body()
-    });
+    };
     // Outermost C→VM return: adopt macro writes into seeded lists that were
     // attached to a parent container mid-call and never crossed again on
     // their own (orjson's iterative deserializer; see
@@ -209,6 +285,25 @@ pub fn ensure_active<R>(body: impl FnOnce() -> R) -> R {
     // return.
     crate::mirror::clear_watched_lists();
     r
+}
+
+/// What the C code that just returned dropped, it can't be borrowing from
+/// any more: let it go, unless another call into C is under way. (See
+/// `Interpreter::release_cext_drops`.)
+#[inline(always)]
+pub(crate) fn release_drops() {
+    if weavepy_vm::vm_singletons::has_pending_cext_drops() {
+        release_parked_drops();
+    }
+}
+
+#[inline(never)]
+fn release_parked_drops() {
+    if let Some(p) = weavepy_vm::vm_singletons::current_interpreter_ptr() {
+        if !p.is_null() {
+            unsafe { &*p }.release_cext_drops();
+        }
+    }
 }
 
 /// RFC 0075 (embedding): publish an interpreter the capi layer owns
@@ -234,7 +329,7 @@ pub fn ensure_initialised() {
     INIT.call_once(|| {
         // RFC 0046 (wave 4): optional native crash backtrace for debugging
         // faults inside a freshly-loaded extension's initialiser.
-        if std::env::var_os("WEAVEPY_CRASH_BT").is_some() {
+        if env_flag!("WEAVEPY_CRASH_BT") {
             extern "C" {
                 fn weavepy_install_crash_handler();
             }

@@ -1,0 +1,3377 @@
+//! Integration test: values that an extension builds, keeps, changes, and
+//! hands back.
+//!
+//! `build.rs` compiles `tests/capi_ext/_values.c` against the vendored stock
+//! CPython 3.14 headers. The drivers run each operation in a loop, so that
+//! compiled code takes it too, and check that a value is the same whichever
+//! side holds it: scalars with an allocator of the extension's own, the
+//! tuples and lists that C fills, text that grows in place, and references
+//! that C keeps past the call. Every one of them passes on CPython 3.14 with
+//! the same extension.
+//!
+//! One interpreter runs them all: a static type like the extension's stays
+//! bound to the first interpreter that loads it.
+//!
+//! Skipped (passes) when the build host has no C compiler.
+
+use std::path::PathBuf;
+
+use weavepy::{run_source_with_options, InterpreterFlags, RunOptions};
+
+const PRELUDE: &str = "
+import contextvars
+import _values as m
+Num, Row = m.Num, m.Row
+
+def raised(f, *args):
+    try:
+        f(*args)
+    except Exception as e:
+        return type(e).__name__, str(e)
+    return None
+
+class Noted:
+    dead = 0
+    def __del__(self):
+        Noted.dead += 1
+
+def add(a, b): return a + b
+";
+
+const A_NUMBER_OF_THE_EXTENSIONS_OWN: &str = "
+class Other:
+    def __radd__(self, x): return 'radd', x
+    def __add__(self, x): return 'add', x
+    def __lt__(self, x): return 'lt'
+    def __gt__(self, x): return 'gt'
+
+def div(a, b): return a / b
+def lt(a, b): return a < b
+def eq(a, b): return a == b
+def ne(a, b): return a != b
+def test(a, b):
+    if a < b: return 1
+    return 0
+def fold(xs):
+    t = 0
+    for x in xs: t += x
+    return t
+def half(a): return a.half
+def missing(a): return a.missing
+def item(a): return a.item()
+def plus(a, b): return a.plus(1, b, 2.5)
+def conv(a): return float(a), int(a), bool(a), hash(a), str(a)
+f, g, o = Num(3.0), Num(5.0), Other()
+for i in range(300):
+    assert repr(add(f, g)) == 'Num(8)' and repr(add(f, 2)) == repr(add(2, f)) == 'Num(5)'
+    assert repr(add(f, 0.5)) == 'Num(3)' and repr(add(f, True)) == 'Num(4)'
+    assert add(f, o) == ('radd', f) and add(o, f) == ('add', f)
+    assert repr(f - g) == 'Num(-2)' and repr(f * 4) == 'Num(12)'
+    assert type(lt(f, g)) is Num and bool(lt(f, g)) and not lt(g, f)
+    assert (test(f, g), test(g, f), test(f, 9), test(1, f)) == (1, 0, 1, 1)
+    assert eq(f, 3) is eq(3.0, f) is True and eq(f, g) is eq(f, 'x') is eq(f, None) is False
+    assert ne(f, 3) is False and ne(f, 'x') is ne(None, f) is True
+    assert lt(f, o) == 'gt' and lt(o, f) == 'lt'
+    assert repr(fold([f, g, f])) == 'Num(11)'
+    assert half(g).item() == 2.5 and item(f) == 3.0 and repr(plus(f, g)) == 'Num(11)'
+    assert conv(f) == (3.0, 3, True, 4, 'Num(3)')
+    x = f
+    x += 1
+    assert repr(x) == 'Num(4)' and repr(f) == 'Num(3)'
+for i in range(200):
+    assert raised(add, f, 'x') == ('TypeError', \"unsupported operand type(s) for +: '_values.Num' and 'str'\")
+    assert raised(add, None, f)[0] == raised(lt, f, 'x')[0] == raised(lt, None, f)[0] == 'TypeError'
+    assert raised(div, f, 0) == ('ZeroDivisionError', 'Num by zero')
+    was = m.compared()
+    assert raised(lt, f, 13) == raised(test, f, 13) == raised(eq, f, 13.0) == ('ValueError', 'unlucky')
+    assert m.compared() == was + 3
+    assert raised(half, Num(-1.0)) == ('AttributeError', 'no half')
+    assert raised(missing, f) == ('AttributeError', \"'_values.Num' object has no attribute 'missing'\")
+    assert raised(setattr, f, 'half', 1)[0] == raised(setattr, f, 'other', 1)[0] == 'AttributeError'
+    assert raised(plus, f, 'x') == ('TypeError', 'plus() of numbers')
+    assert getattr(f, 'missing', 7) == 7 and hasattr(f, 'half') and not hasattr(Num(-1.0), 'half')
+def same(a, b):
+    n = 0
+    for i in range(3):
+        if a is b: n += 1
+        if a is not b: n -= 10
+    return n
+twins = [same(m.same(g)[0], g) for i in range(400)] + [same(f, g) for i in range(400)]
+assert twins == [3] * 400 + [-30] * 400
+b = f.item
+assert b() == 3.0 and Num.item(g) == 5.0 and Num.half.__get__(g).item() == 2.5
+assert sorted([g, f, Num(1.0)], key=float)[0].item() == 1.0
+assert {f: 1}[Num(3.0)] == 1 and max(f, g) is g and sum([f, g]).item() == 8.0
+";
+
+const AN_ARRAY_OF_THEM: &str = "
+def under(r, x):
+    q = r < x
+    return q
+def both(r, x): return [bool(v) for v in r < x]
+def items(r): return [v.item() for v in r]
+def walk(r):
+    n = 0
+    for v in r: n += float(v)
+    return n
+r = Row(6)
+for i in range(300):
+    q = under(r, 3)
+    assert type(q) is Row and len(q) == 6 and items(q) == [1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
+    assert both(r, 1) == [True] + [False] * 5 and items(r > 4) == [0.0] * 5 + [1.0]
+    assert items(r) == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0] and walk(r) == 15.0
+    assert r.shape == (6, None) and items(Row(0)) == [] and walk(Row(13)) == 78.0
+    assert raised(walk, Row(14)) == raised(items, Row(20)) == ('ValueError', 'unlucky')
+    assert raised(under, r, 'x')[0] == 'TypeError'
+    assert raised(lambda: r[6]) == ('IndexError', 'index 6 of 6')
+    it = iter(r)
+    assert next(it).item() == 0.0 and [v.item() for v in it] == [1.0, 2.0, 3.0, 4.0, 5.0]
+    assert next(it, None) is None and next(it, 4) == 4
+    assert [v.item() for v in map(add, r, r)][1:3] == [2.0, 4.0]
+    a, b, *c = r
+    assert (a.item(), b.item(), len(c)) == (0.0, 1.0, 4)
+def upto(r, n):
+    it = iter(r)
+    for v in it:
+        if v.item() == n: break
+    return it, [v.item() for v in it]
+for i in range(300):
+    it, rest = upto(r, 2.0)
+    assert rest == [3.0, 4.0, 5.0] and next(it, None) is None and list(it) == []
+    assert upto(r, 9.0)[1] == [] and len(list(zip(r, r))) == 6 and len(set(map(id, [r, r]))) == 1
+    assert raised(setattr, Row, '__getitem__', None) == (
+        'TypeError', \"cannot set '__getitem__' attribute of immutable type '_values.Row'\")
+    assert raised(delattr, Num, 'item') == (
+        'TypeError', \"cannot set 'item' attribute of immutable type '_values.Num'\")
+";
+
+const ATTRIBUTES_AND_CLASSES: &str = "
+Kind, Hook = m.Kind, m.Hook
+def has(o): return hasattr(o, 'nope'), hasattr(o, 'half'), hasattr(o, 'kind'), hasattr(o, 'first')
+def get(o): return getattr(o, 'nope', None), getattr(o, 'item', None) is None, getattr(o, 'half', 5)
+def of(o, v): return o.kind.type(v)
+def size(o): return o.kind.size
+def kind(o): return o.kind
+def made(k, v): return k.type(v)
+def new(T, *a): return T(*a)
+def one(v): return Num(v)
+def sometimes(o): return hasattr(o, 'sometimes'), getattr(o, 'sometimes', None)
+row, none, num, low, bad = Row(3), Row(0), Num(4.0), Num(-4.0), Num(13.0)
+class Mine:
+    nope, half = 1, 2
+mine = Mine()
+hook, empty = Hook(), Kind()
+for i in range(400):
+    assert has(row) == (False, False, True, True) and has(none) == (False, False, True, False)
+    assert has(num) == (False, True, True, False) and has(low) == (False, False, True, False)
+    assert has(mine) == (True, True, False, False)
+    assert raised(has, bad) == raised(kind, bad) == ('ValueError', 'unlucky')
+    a, b, half = get(num)
+    assert (a, b, half.item()) == (None, False, 2.0) and get(low) == (None, False, 5)
+    assert get(row) == (None, True, 5) and get(mine) == (1, True, 2)
+    x = of(row, i)
+    assert type(x) is Num and x.item() == i and of(num, 2.5).item() == 2.5
+    assert raised(of, num, 'x')[0] == 'TypeError' and raised(of, bad, 1) == ('ValueError', 'unlucky')
+    assert size(row) == size(num) == 8 and kind(row) is kind(num) and kind(row).type is Num
+    assert raised(made, empty, 1)[0] == 'AttributeError' and hasattr(empty, 'type') is False
+    assert made(Kind(Row), 3).shape == (3, None) and made(Kind(str), 3) == '3'
+    assert one(i).item() == i and raised(one, 'x')[0] == 'TypeError'
+    assert new(Num).item() == 0.0 and raised(new, Num, 1, 2)[0] == 'TypeError'
+    assert raised(new, Row)[0] == raised(new, Row, 1.5)[0] == 'TypeError' and len(new(Row, 4)) == 4
+    x, y = sometimes(hook)
+    assert x is True and y is None
+    assert raised(lambda: hook.nope)[0] == raised(lambda: num.nope)[0] == 'AttributeError'
+";
+
+const KEYWORDS: &str = "
+def named(a, b, c): return m.named(a, b, None, key=c, where=True, out=None)
+def quick(a, b, c): return m.quick(a, b, None, key=c, where=True, out=None)
+def only(c): return m.named(key=c), m.quick(key=c)
+def none(a): return m.named(a), m.quick(a)
+def spread(a, k): return m.named(*a, **k), m.quick(*a, **k)
+def wrong(): return m.same(1, key=2)
+row, num = Row(2), Num(1.0)
+for i in range(400):
+    for v in (i, i * 0.5, 'k%d' % i, None, False, row, num, Num, [i], (i, None), {i: i}, Noted):
+        want = ((row, v, None), {'key': num, 'where': True, 'out': None})
+        a, b = named(row, v, num), quick(row, v, num)
+        assert a == b == want and list(a[1]) == list(b[1]) == ['key', 'where', 'out']
+        assert all(p is q for p, q in zip(a[0], want[0])) and a[1]['key'] is num
+        assert only(v) == (((), {'key': v}), ((), {'key': v}))
+        assert none(v) == (((v,), None), ((v,), {}))
+        assert spread([v, 1], {'a': v, 'b': True}) == (((v, 1), {'a': v, 'b': True}),) * 2
+    was, o = Noted.dead, Noted()
+    a = quick(o, o, o), named(o, o, o)
+    del o
+    assert Noted.dead == was
+    del a
+    assert Noted.dead == was + 1
+    many = {'k%d' % j: j for j in range(12)}
+    assert spread(range(9), many) == ((tuple(range(9)), many),) * 2
+    assert raised(wrong) is not None and raised(wrong)[0] == 'TypeError'
+";
+
+const LOOPS_OVER_AN_ARRAY: &str = "
+def total(r):
+    t = 0.0
+    for x in r: t += x.item()
+    return t
+def pairs(r, s):
+    out = []
+    for x in r:
+        for y in s:
+            if y.item() > 1.0: break
+            out.append((x.item(), y.item()))
+    return out
+def caught(r):
+    n = 0
+    try:
+        for x in r: n += 1
+    except ValueError as e: return n, str(e), e.__context__
+    else: return n, None, None
+def yielded(r):
+    for x in r: yield x.half
+def inside(r):
+    try: raise KeyError('k')
+    except KeyError as e:
+        for x in r: pass
+        return e.args, e.__context__
+def last(r):
+    for x in r: pass
+    return x
+rows = [Row(n) for n in range(6)]
+for i in range(300):
+    n = i % 6
+    assert total(rows[n]) == sum(range(n)) and total([num for num in rows[n]]) == total(rows[n])
+    assert pairs(rows[2], rows[4]) == [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)]
+    assert caught(rows[n]) == (n, None, None) and caught(Row(15)) == (13, 'unlucky', None)
+    assert [x.item() for x in yielded(rows[n])] == [k / 2 for k in range(n)]
+    assert inside(rows[n]) == (('k',), None) and last(rows[5]).item() == 4.0
+    assert raised(last, rows[0])[0] == 'UnboundLocalError'
+    assert raised(total, Num(1.0)) == ('TypeError', \"'_values.Num' object is not iterable\")
+";
+
+const CALLS_THROUGH_A_NAME: &str = "
+plus, same, message = Num(2.0).plus, m.same, m.message
+def saved(x): return plus(x)
+def loop(n):
+    t = 0
+    for i in range(n): t += plus(i).item()
+    return t
+def pair(a, b): return same((a, b), a, b)
+def swapped(f): return f(1)
+for i in range(400):
+    assert saved(i).item() == i + 2.0 and raised(saved, 'x')[0] == 'TypeError'
+    assert swapped(plus).item() == 3.0 and swapped(Num(5.0).plus).item() == 6.0
+    assert swapped(abs) == 1 and swapped([1, 1].count) == 2
+    a, b = Noted(), Num(float(i))
+    assert pair(a, b) == ((a, b), a, b) and pair(a, a) == ((a, a), a, a)
+    del a
+    assert Noted.dead == i + 1
+assert loop(500) == sum(range(500)) + 1000.0
+for n, k in ((0, 0), (7, 12), (-1, 5), (-2 ** 31, 2 ** 40), (2 ** 31 - 1, 2 ** 63 - 1)):
+    shown = f'caf\u{e9}|{n}|{n}|{n % 2 ** 32}|{k}|{k}|{k}|{k}|{k}|{n:5d}|ca|%|ff|z.'
+    assert raised(message, KeyError, n, k, 'caf\u{e9}') == ('KeyError', repr(shown))
+    assert raised(message, OSError, n, k, 'caf\u{e9}') == ('OSError', shown)
+assert raised(message, OSError, 1, 1, '')[1][:5] == '|1|1|'
+assert raised(message, int, 1, 1, 'a')[0] == 'SystemError'
+assert len(raised(message, ValueError, 1, 1, 'x' * 3000)[1]) > 3000
+";
+
+const TUPLES: &str = "
+def pack(*args):
+    return m.same(*args)
+n = 0
+for i in range(400):
+    a, b = Noted(), Noted()
+    t = m.nested(a, b)
+    assert t[0][0] is t[1][0] is t[2] is a and t[0][1] is b and [len(x) for x in t[:2]] == [2, 1]
+    assert pack(a, i) == (a, i) and pack() == () and len(pack(*range(12))) == 12
+    m.keep(a, b, 1)
+    del t, a, b
+    assert Noted.dead == n
+    t = m.take()
+    assert type(t) is tuple and t[2] == 1 and hash(t[2:]) == hash((1,))
+    del t
+    n += 2
+    assert Noted.dead == n and m.take() is None
+";
+
+const LISTS: &str = "
+def shown(l):
+    seen.append(list(l))
+    whole.append(l)
+for i in range(300):
+    n = i % 23
+    want = list(range(n))
+    assert m.list(n, 0) == m.list(n, 1) == m.list(n, 2) == want
+    l = m.list(n, i % 3)
+    l.append('x')
+    l.insert(0, 'y')
+    assert l == ['y', *want, 'x'] and len(l) == n + 2
+    seen, whole = [], []
+    l = m.shown(shown)
+    assert seen == [[1000], [1000, 1001], [1000, 1001, 1002], [1000, 1001, 1002, 1003]]
+    assert all(w is l for w in whole) and l == ['first', 1001, 1002, 1003]
+    l = m.itself()
+    assert l[0] is l and repr(l) == '[[...]]'
+    l.clear()
+    l = m.start()
+    o = Noted()
+    was = Noted.dead
+    assert m.grow(1) == 1 and l == [1]
+    l.append(2)
+    assert m.grow(o) == 3 and l == [1, 2, o]
+    del l[0]
+    assert m.grow(4) == 3 and l[2] == 4
+    del o, l
+    m.start()
+    assert Noted.dead == was + 1
+";
+
+const A_LIST_THAT_BOTH_SIDES_WRITE: &str = "
+def step(l, i, o):
+    l[0] = i
+    a = m.peek()
+    m.poke(1, o)
+    b = l[1]
+    l[1] = b
+    c = m.peek()
+    l[2], l[0] = l[0], l[2]
+    return a, b, c, m.peek()
+l = m.start()
+l += [None, 'x', 2.5]
+idle = m.peek()
+for i in range(401):
+    assert m.peek() == idle
+    o = Noted() if i % 3 else i
+    a, b, c, d = step(l, i, o)
+    assert a[0] == i and a[1:] == idle[1:] and b is o
+    assert c[0] == i and c[1] is o and c[2] == idle[2]
+    assert d[0] == idle[2] and d[1] is o and d[2] == i
+    assert l == list(d)
+    if i % 50 == 0:
+        l.append(i)
+        assert m.peek()[-1] == i and m.grow('g') == len(l) and l[-1] == 'g'
+        del l[3:]
+        assert len(m.peek()) == 3
+        m.poke(0, i)
+        l.reverse()
+        assert m.peek()[2] == l[2] == i and m.peek() == tuple(l)
+    idle = m.peek()
+    del a, b, c, d
+was = Noted.dead
+del l, o, idle
+m.start()
+assert Noted.dead == was + 1 and m.peek() == ()
+";
+
+const OBJECTS_THAT_OWN_OTHERS: &str = "
+Link = m.Link
+def chain(end, n, first):
+    for i in range(n):
+        end = Link(end, first, i)
+    return end
+for i in range(300):
+    was, n = Noted.dead, i % 9 + 1
+    a, b = chain(Noted(), n, 1), chain(Noted(), n, 0)
+    assert a.tags() == b.tags() == list(range(n))[::-1]
+    del a
+    c = chain(Noted(), n, i % 2)
+    assert Noted.dead == was + 1 and b.tags() == c.tags()
+    both = [Link(b, 1, 50), Link(c, 0, 60), Link(b, 0, 70)]
+    del b, c
+    assert Noted.dead == was + 1 and [x.tags()[0] for x in both] == [50, 60, 70]
+    x = Num(float(i))
+    both.clear()
+    assert Noted.dead == was + 3 and x.item() == i and (x + x).item() == 2 * i
+";
+
+const NUMBERS_TEXT_SETS_AND_DICTS: &str = "
+many = list(range(-300, 40000)) + [x * 0.5 for x in range(40000)] + [1 << 70, -(1 << 64)]
+assert m.same(*many) == tuple(many)
+assert [m.same(x)[0] for x in many] == many
+assert [type(m.same(x)[0]) for x in (True, 1, 1.0, 300)] == [bool, int, float, int]
+kept = [m.same(x + 100000, x * 0.25) for x in range(3000)]
+assert kept == [(x + 100000, x * 0.25) for x in range(3000)]
+for i in range(200):
+    s, e, b = 'ab' + str(i), '\\u20ac' + str(i), b'ab%d' % i
+    held = (s, e, b, hash(s), len(e))
+    assert m.text(s, 'cd', 3) == s + 'cdcdcd' and m.text(e, 'x', 40) == e + 'x' * 40
+    assert m.text(s, '\\u20ac', 2) == s + '\\u20ac\\u20ac' and m.text(s, '\\U0001f600', 1)[-1] == '\\U0001f600'
+    assert m.text(b, b'cd', 30) == b + b'cd' * 30 and m.text(b'', b'', 2) == b''
+    assert (s, e, b, hash('ab' + str(i)), len(e)) == held and len(m.text(e, '\\xe9', 5)) == len(e) + 5
+    z = m.frozen(range(i))
+    assert type(z) is frozenset and z == frozenset(range(i)) and hash(z) == hash(frozenset(range(i)))
+    assert m.frozen('hello') == frozenset('helo') and {z: 1}[frozenset(range(i))] == 1
+    d = {k: k for k in range(i)}
+    assert m.odd(d) == (i // 2, sum(range(1, i, 2))) and list(d) == list(range(1, i, 2))
+    d[0] = 0
+    assert list(d) == list(range(1, i, 2)) + [0]
+assert m.text('', 'xy', 20000) == 'xy' * 20000
+assert m.text(b'', b'xy', 20000) == b'xy' * 20000
+";
+
+const CALLS_FROM_C: &str = "
+class Meth:
+    __slots__ = ('v',)
+    def __init__(self, v): self.v = v
+    def get(self, d=0): return self.v, d
+    def __call__(self, *a): return self.v, len(a)
+c, k = contextvars.ContextVar('c'), contextvars.ContextVar('k', default=5)
+def ctx(v, x):
+    v.set(x)
+    return m.context(v), m.context(v, 'd')
+def star(*args): return len(args), args[-1:]
+for i in range(300):
+    o = Noted()
+    assert m.many(star, o) == ((1, (o,)), (19, (o,)), (0, ()))
+    assert m.many(Meth(i), o) == ((i, 1), (i, 19), (i, 0))
+    assert m.method(Meth(i), 'get') == (i, 0) and m.method(Meth(i), 'get', 3) == (i, 3)
+    assert m.method([3, 1], 'index', 1) == 1 and m.method('a,b', 'split', ',') == ['a', 'b']
+    assert m.method(Num(2.0), 'item') == 2.0 and m.method(Num(2.0), 'plus', 1).item() == 3.0
+    assert raised(m.method, 'a', 'nope')[0] == 'AttributeError'
+    assert raised(m.method, [], 'index', 1)[0] == 'ValueError'
+    assert (m.context(c), m.context(c, 'd'), m.context(k), m.context(k, 'd')) == ('nothing', 'd', 5, 'd')
+    assert contextvars.copy_context().run(ctx, c, o) == (o, o)
+    assert contextvars.copy_context().run(ctx, k, i) == (i, i)
+    assert m.context(c) == 'nothing' and m.context(k) == 5
+    t = c.set(1)
+    assert m.context(c, 2) == 1
+    c.reset(t)
+    assert m.context(c, 2) == 2
+assert raised(m.context, 5) is not None
+vs = [contextvars.ContextVar(str(i), default=Num(float(i))) for i in range(6)]
+vs += [contextvars.ContextVar('n%d' % i) for i in range(6)]
+def look(): return [m.context(v) for v in vs]
+usual = [v.get() for v in vs[:6]] + ['nothing'] * 6
+for i in range(200):
+    assert look() == usual and all(a is b for a, b in zip(look()[:6], usual))
+    v, j = vs[i % 12], i % 12
+    t = v.set(i)
+    assert look()[j] == i and [m.context(w, 'd') for w in vs].count('d') == 11
+    assert contextvars.Context().run(look) == usual
+    v.reset(t)
+    assert look() == usual and m.context(contextvars.ContextVar('new', default=i)) == i
+    assert m.context(contextvars.ContextVar('new')) == 'nothing'
+";
+
+const CALLABLES_OF_THE_EXTENSIONS_OWN: &str = "
+import gc, sys, weakref
+Caller = m.Caller
+def rel(a, b=None): return (a, b)
+def same(a, b=None): return a, b
+def loop(a, b=0):
+    t = 0
+    for i in range(30): t += i * a + b
+    return t
+def make(a, b=None):
+    if b is None: b = [a]
+    c = {'a': a, 'b': b}
+    return len(c) + len(b)
+def deep(a, b=None): return make(a, b)
+def boom(a, b=None): raise ValueError(a)
+def names(*args, **kwargs): return args, sorted(kwargs.items())
+def only(a, *, k, j=2): return a, k, j
+def gen(a, b=1):
+    yield a
+    yield b
+class Hooked:
+    hook = 'here'
+class Raises:
+    @property
+    def hook(self): raise KeyError('hook')
+class Quiet:
+    @property
+    def hook(self): raise AttributeError('hook')
+class Asked:
+    def __getattr__(self, name): return 'asked ' + name
+class K:
+    def m(self, a, b=3): return a, b
+    @classmethod
+    def c(cls, a, b=4): return cls, a, b
+    @staticmethod
+    def s(a, b=5): return a, b
+    def __call__(self, a, b=6): return a, b
+plain, disp = Caller(None, same), Caller(rel, same)
+fast, body, down = Caller(rel, loop), Caller(rel, make), Caller(rel, deep)
+def calls(n):
+    for i in range(n):
+        assert plain(i) == (i, None) and plain(i, 2) == (i, 2) and plain(i, b=2) == (i, 2)
+        assert plain(b=i, a=1) == (1, i) and plain(*(1, 2)) == (1, 2) and plain(**{'a': i}) == (i, None)
+        assert disp(i) == (i, None) and disp(1, b=i) == (1, i)
+        assert fast(2, 1) == 900 and body(i) == 3 and body([1], [2]) == 3 and down(i, 'ab') == 4
+        assert disp(Hooked()) == 'here' and disp(1, Hooked()) == 'here' and disp(Asked()) == 'asked hook'
+        q = Quiet()
+        assert disp(q) == (q, None)
+calls(400)
+for i in range(100):
+    assert raised(disp, Raises()) == ('KeyError', repr('hook'))
+    assert raised(Caller(None, boom), i) == ('ValueError', str(i))
+    assert raised(Caller(boom, same), i) == ('ValueError', str(i))
+    assert raised(Caller(len, same), 5)[0] == 'TypeError'
+    assert raised(plain)[0] == 'TypeError' and raised(plain, 1, 2, 3)[0] == 'TypeError'
+def keywords(n):
+    k = K()
+    for i in range(n):
+        assert m.call(names, 1, z=i, a=2) == ((1,), [('a', 2), ('z', i)])
+        assert m.call(only, i, k=1) == (i, 1, 2) and m.call(only, i, j=3, k=1) == (i, 1, 3)
+        assert m.call(k.m, i) == (i, 3) and m.call(k.m, i, b=1) == (i, 1) and m.call(k.m, b=i, a=2) == (2, i)
+        assert m.call(K.c, i, b=1) == (K, i, 1) and m.call(K.s, i, b=1) == (i, 1)
+        assert m.call(k, i, b=1) == (i, 1) and m.call(K.m, k, i, b=1) == (i, 1)
+        assert list(m.call(gen, i, b=2)) == [i, 2] and m.call(dict, a=i) == {'a': i}
+        assert m.call(lambda x, y=1: x + y, i, y=2) == i + 2
+        assert m.call(sorted, [2, 1, i + 3], reverse=True) == [i + 3, 2, 1]
+        assert m.call(plain, i, b=2) == (i, 2) and m.call(m.call, same, i, b=2) == (i, 2)
+keywords(300)
+for i in range(60):
+    assert 'k' in raised(lambda: m.call(only, 1))[1]
+    assert raised(lambda: m.call(only, 1, k=1, q=2))[0] == 'TypeError'
+    assert raised(lambda: m.call(same, 1, a=2))[0] == 'TypeError'
+    assert raised(lambda: m.call(K().m, 1, self=2))[0] == 'TypeError'
+    assert raised(lambda: m.call(boom, i, b=1)) == ('ValueError', str(i))
+# What a callback drops goes when it would without C in between.
+order = []
+class Drop:
+    def __init__(self, n): self.n = n
+    def __del__(self): order.append(self.n)
+def drops(a, b=None):
+    x = Drop('x')
+    order.append('in')
+    x = None
+    order.append('out')
+    y = Drop('y')
+    return a
+def held(a, b=None):
+    order.append('then')
+    return a
+for i in range(300):
+    del order[:]
+    assert m.call(drops, i) == i
+    order.append('after')
+    assert order == ['in', 'x', 'out', 'y', 'after'], order
+    del order[:]
+    r = m.call(held, Drop('arg'))
+    assert order == ['then']
+    r = None
+    assert order == ['then', 'arg']
+    del order[:]
+    assert m.twice(held, Drop('t'))[1].n == 't'
+    order.append('after')
+    assert order == ['then', 'then', 't', 'after'], order
+def refs(o):
+    r = weakref.ref(o, lambda _: order.append('gone'))
+    del o
+    return r
+def dies(a):
+    o = Drop('o')
+    r = weakref.ref(o, lambda _: order.append('gone'))
+    del o
+    assert r() is None
+    return len(order)
+for i in range(300):
+    del order[:]
+    assert m.call(dies, 1) == 2 and order == ['o', 'gone'], order
+class Cycle:
+    dead = 0
+    def __init__(self): self.me = self
+    def __del__(self): Cycle.dead += 1
+def cycles(n):
+    for i in range(n): Cycle()
+    gc.collect()
+    return Cycle.dead
+for i in range(5): assert m.call(cycles, 50) == 50 * (i + 1)
+def recurse(n): return 0 if n == 0 else 1 + m.call(recurse, n - 1)
+for i in range(50): assert m.call(recurse, 20) == 20
+def endless(a): return m.call(endless, a)
+assert raised(m.call, endless, 1)[0] == 'RecursionError'
+def frames(a): return sys._getframe().f_code.co_name, sys._getframe(1).f_code.co_name
+def outer(): return m.call(frames, 1)
+for i in range(200): assert outer() == ('frames', 'outer')
+seen = []
+def tracer(frame, event, arg):
+    if frame.f_code.co_name in ('rel', 'same'): seen.append((event, frame.f_code.co_name))
+    return None
+sys.setprofile(tracer)
+try: disp(1)
+finally: sys.setprofile(None)
+assert seen == [('call', 'rel'), ('return', 'rel'), ('call', 'same'), ('return', 'same')], seen
+";
+
+const PROBES_AND_CONVERSIONS: &str = "
+import types
+class Plain: pass
+class Slots: __slots__ = ('x', 'y')
+class Has:
+    def __init__(self): self.name = 1
+class Hook:
+    def __getattr__(self, name):
+        if name == 'yes': return 'hooked'
+        if name == 'bad': raise KeyError(name)
+        raise AttributeError(name)
+class Every:
+    def __getattribute__(self, name):
+        if name == 'yes': return 'every'
+        raise AttributeError(name)
+class Tells:
+    def __getattribute__(self, name): return 'told ' + name
+class Shadow:
+    def __init__(self): self.__dict__['x'] = 'own'
+    @property
+    def x(self): return 'property'
+class Prop:
+    @property
+    def none(self): raise AttributeError('none')
+    @property
+    def bad(self): raise ValueError('bad')
+    @property
+    def good(self): return 7
+class Meta(type):
+    def __getattr__(cls, name):
+        if name == 'meta': return 'meta'
+        raise AttributeError(name)
+class Under(metaclass=Meta): pass
+slots = Slots()
+slots.x = 1
+mod = types.ModuleType('mod')
+mod.there = 3
+def yes(v): return [1, 1, (1, v), (1, v)]
+no = [0, 0, 0, 0]
+def bad(t): return [t] * 4
+def probes(n):
+    has, own = Has(), Plain()
+    for i in range(n):
+        own.late = i
+        assert m.probe(own, 'late') == yes(i)
+        del own.late
+        assert m.probe(own, 'late') == no
+        for o in (1, 'a', 2.5, None, [], {}, (), own, Plain, slots, has, mod, len, Num(1.0), Num, Hook(), Every(), Under):
+            assert m.probe(o, 'nothing') == no, o
+        assert m.probe(has, 'name') == yes(1) and m.probe(slots, 'x') == yes(1) and m.probe(slots, 'y') == no
+        assert m.probe(Hook(), 'yes') == yes('hooked') and m.probe(Hook(), 'bad') == bad(KeyError)
+        assert m.probe(Every(), 'yes') == yes('every') and m.probe(Every(), '__class__') == no
+        assert m.probe(Prop(), 'none') == no and m.probe(Prop(), 'bad') == bad(ValueError)
+        assert m.probe(Prop(), 'good') == yes(7) and m.probe(Under, 'meta') == yes('meta')
+        assert m.probe(mod, 'there') == yes(3) and m.probe(Num(3.0), 'kind') == yes(Num(3.0).kind)
+        assert m.probe({'there': 1}, 'there') == no and m.probe(Tells(), '__class__') == yes('told __class__')
+        assert m.probe(Shadow(), 'x') == yes('property')
+        assert m.probe(int, 'real') == yes(int.real) and m.probe(5, 'real') == yes(5)
+probes(200)
+# A class that gains the attribute, and loses it.
+class Late: pass
+late = Late()
+for i in range(400):
+    assert m.probe(late, 'new') == no
+    if i % 50 == 49:
+        Late.new = i
+        assert m.probe(late, 'new') == yes(i)
+        del Late.new
+class Map(dict):
+    def __missing__(self, k):
+        if k == 'bad': raise ValueError(k)
+        raise KeyError(k)
+for i in range(100):
+    d = {'a': i}
+    assert m.haskey(d, 'a') == [1, 1] and m.haskey(d, 'b') == [0, 0]
+    assert m.haskey(Map(d), 'b') == [0, 0] and m.haskey(Map(d), 'bad') == [ValueError] * 2
+    assert m.haskey([1], 'a') == [TypeError] * 2
+class Truth:
+    def __init__(self, v): self.v = v
+    def __bool__(self):
+        if self.v == 'raise': raise ValueError('truth')
+        return self.v
+class Sized:
+    def __init__(self, n): self.n = n
+    def __len__(self): return self.n
+def test(x):
+    if x: return 1
+    return 0
+def nots(x): return not x
+def both(x, y): return bool(x), bool(y)
+def conv(x): return float(x), int(x), str(x), repr(x)
+def signs(x): return (-x).item(), abs(x).item(), -abs(x).item()
+one, zero = Num(1.5), Num(0.0)
+for i in range(400):
+    assert test(one) == 1 and test(zero) == 0 and nots(zero) and not nots(one)
+    assert both(one, zero) == (True, False) and type(bool(one)) is bool
+    assert m.truth(one) == 1 and m.truth(zero) == 0
+    assert conv(one) == (1.5, 1, str(one), repr(one)) and type(conv(one)[0]) is float
+    assert signs(Num(-2.0)) == (2.0, 2.0, -2.0) and signs(one) == (-1.5, 1.5, -1.5)
+    assert [bool(Num(float(k))) for k in range(3)] == [False, True, True]
+    for v in (True, False): assert m.truth(Truth(v)) == v == test(Truth(v))
+    assert m.truth(Sized(0)) == 0 and m.truth(Sized(3)) == 1 and m.truth([]) == 0 and m.truth('a') == 1
+    assert raised(m.truth, Truth('raise')) == ('ValueError', 'truth') == raised(test, Truth('raise'))
+    assert raised(m.truth, Truth(3))[0] == 'TypeError' and raised(m.truth, Sized(-1))[0] == 'ValueError'
+def mixed(xs): return [bool(x) for x in xs], [-x for x in xs]
+for i in range(200):
+    a, b = mixed([one, 1, 0, 2.5, zero, True])
+    assert a == [True, True, False, True, False, True] and b[1:4] == [-1, 0, -2.5] and b[0].item() == -1.5
+";
+
+/// An object of a Python class that C was given stays what it was: its
+/// attributes, its slots, its class and its end are as before.
+const OBJECTS_THAT_C_HAS_SEEN: &str = "
+import copy, gc, weakref
+log = []
+class Plain:
+    shared = 'class'
+    def __init__(self, a=1):
+        self.a = a
+    def method(self): return self.a
+    @property
+    def twice(self): return self.a * 2
+    @twice.setter
+    def twice(self, v): self.a = v / 2
+class Slots:
+    __slots__ = ('x', 'y')
+    def __init__(self): self.x = 1
+class Drop:
+    def __init__(self, n): self.n = n
+    def __del__(self): log.append(self.n)
+class Hooked:
+    def __getattr__(self, name):
+        if name.startswith('_'): raise AttributeError(name)
+        return name.upper()
+    def __setattr__(self, name, value): self.__dict__[name] = [value]
+class Lists(list): pass
+class Dicts(dict): pass
+class Ints(int): pass
+class Fault(ValueError):
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.extra = 1
+class Truthy:
+    def __init__(self): self.n = 0
+    def __bool__(self): return self.n > 0
+    def __eq__(self, o): return isinstance(o, Truthy) and o.n == self.n
+    def __hash__(self): return self.n
+def cross(o):
+    m.same(o)
+    return o
+def everything(make, crossed):
+    '''What a run of ordinary operations finds, of an object C has seen or not.'''
+    see = cross if crossed else (lambda o: o)
+    out = []
+    o = see(make())
+    for i in range(3):
+        o.a = i
+        out.append(o.a)
+        o.b = [i]
+        o.c = o.b
+        out.append(sorted(vars(o)))
+        del o.b
+        out.append((hasattr(o, 'b'), getattr(o, 'b', None), o.__class__ is type(o), 'c' in o.__dict__))
+        see(o)
+    setattr(o, 'z', 5)
+    out.append((o.z, getattr(o, 'z'), len(o.__dict__)))
+    d = {'a': 7, 'k': 8}
+    o.__dict__ = d
+    o.new = 1
+    out.append((d.get('new'), o.k, o.__dict__ is d))
+    see(o)
+    o.__dict__['late'] = 2
+    out.append(o.late)
+    twin = copy.copy(o)
+    see(twin).late = 3
+    out.append((o.late, twin.late, twin.__class__ is type(o)))
+    return repr(out)
+def pairs():
+    for make in (Plain, Hooked, lambda: Lists([1]), lambda: Dicts(q=1), lambda: Ints(4), lambda: Fault('f', 2)):
+        for i in range(60):
+            assert everything(make, True) == everything(make, False), make
+def stores(o, n):
+    for i in range(n):
+        o.a = i
+        o.a += 1
+        o.twice = o.a * 2
+        if o.a != i + 1 or o.method() != i + 1 or o.twice != 2 * i + 2 or o.shared != 'class' or o.__class__ is not Plain:
+            return i
+    return n
+def grows(make, crossed):
+    '''Attributes added one after another, in the class's order and out of it.'''
+    out = []
+    for i in range(300):
+        o = make()
+        if crossed: m.same(o)
+        o.p = i
+        o.q = [i]
+        if i % 3: o.r = o.q
+        o.s = i
+        out.append((o.a, o.p, o.q, o.s, getattr(o, 'r', None) is o.q, list(o.__dict__)))
+    return out
+class Grown(Plain): pass
+def slots():
+    for i in range(300):
+        o = cross(Slots())
+        o.y = [i]
+        assert o.x == 1 and o.y == [i] and not hasattr(o, '__dict__')
+        del o.x
+        try: o.x
+        except AttributeError: pass
+        else: assert 0
+        o.x = o
+        assert o.x is o
+        o.x = None
+def truths():
+    o, p = cross(Truthy()), Truthy()
+    for i in range(300):
+        o.n = i % 2
+        p.n = 1
+        assert bool(o) == (i % 2 == 1) and (o == p) == (i % 2 == 1) and hash(o) == i % 2 and (not o) == (i % 2 == 0)
+def dies():
+    for i in range(300):
+        o = cross(Drop(i))
+        w = weakref.ref(o)
+        o.n = i
+        assert w() is o
+        o = None
+        assert log == [i] and w() is None, (i, log)
+        del log[:]
+        o = Drop([i])
+        m.keep(o)
+        o.n = -i
+        o = None
+        assert log == []
+        m.keep()
+        assert log == [-i], (i, log)
+        del log[:]
+def cycles():
+    refs = []
+    for i in range(50):
+        o = cross(Plain())
+        o.me = o
+        refs.append(weakref.ref(o))
+    del o
+    gc.collect()
+    assert [r() for r in refs] == [None] * 50
+def faults():
+    for i in range(300):
+        e = cross(Fault('a', i))
+        e.extra = [i]
+        e.args = (i,)
+        assert e.args == (i,) and m.same(e)[0].args == (i,) and e.extra == [i]
+        try: raise e from KeyError(i)
+        except Fault as f: assert f is e and f.__cause__.args == (i,) and m.same(f)[0].__traceback__ is not None
+class OfBase(m.Base):
+    def __init__(self, v): self.v = v
+class OfBare(m.Bare):
+    def __init__(self, v): self.v = v
+class OfSub(OfBase): pass
+def of_c():
+    for i in range(300):
+        for make in (OfBase, OfBare, OfSub):
+            o = make(2.0)
+            if i % 3: m.same(o)
+            o.v = i
+            o.w = [i]
+            assert o.v == i and o.w == [i] and o.__class__ is make and isinstance(o, make.__mro__[-2])
+            if make is OfBare: assert o.three() == 3
+            else:
+                o.n = i
+                cross(o).n += 1
+                assert o.n == i + 1 and o.double() == 2 * i + 2 and sorted(vars(o)) == ['v', 'w']
+            del o.w
+            assert not hasattr(cross(o), 'w') and list(vars(o)) == ['v']
+def reclassed():
+    class A(Plain):
+        who = 'a'
+    class B(Plain):
+        who = 'b'
+    for i in range(300):
+        o = cross(A())
+        o.__class__ = B
+        o.t = i
+        assert o.who == 'b' and o.t == i and m.same(o)[0].__class__ is B and type(o) is B
+pairs()
+for i in range(3):
+    o = cross(Plain())
+    assert stores(o, 700) == 700 and stores(Plain(), 700) == 700
+    assert m.same(o)[0].a == 700
+assert grows(Grown, True) == grows(Grown, False)
+for f in (slots, truths, dies, cycles, faults, of_c, reclassed): f()
+";
+
+const ERRORS_THAT_END_LOOPS: &str = "
+class Seen(Exception): pass
+def end(r, i):
+    try: return r[i]
+    except IndexError as e: return e
+def drain(r):
+    n = 0
+    for x in r: n += 1
+    return n
+def looped(r):
+    try:
+        for x in r: pass
+        raise Seen(1)
+    except Seen as e: return e
+def nested(r, s): return [(x.item(), y.item()) for x in r for y in s]
+def depth(e):
+    n, t = 0, e.__traceback__
+    while t is not None: n, t = n + 1, t.tb_next
+    return n
+def handling(r):
+    try: r[7]
+    except IndexError as e:
+        assert drain(r) == 3 and drain(Row(1)) == 1
+        try: r[8]
+        except IndexError as f: return e, f
+rows, kept = [Row(n) for n in range(4)], []
+for i in range(400):
+    n = i % 4
+    assert drain(rows[n]) == n
+    e = end(rows[n], n)
+    assert type(e) is IndexError and e.args == (f'index {n} of {n}',) and depth(e) == 1
+    assert e.__context__ is e.__cause__ is None and vars(e) == {} and not e.__suppress_context__
+    if i % 3 == 0: e.extra = i
+    if i % 3 == 1: e.args = ('mine',)
+    if i % 5 == 0: e.add_note('noted')
+    if i % 7 == 0: e.__cause__ = Seen(i)
+    kept.append(e)
+    assert drain(rows[n]) == n and end(rows[n], n) is not e
+    assert looped(rows[n]).__context__ is None
+    a, b = handling(rows[3])
+    assert b.__context__ is a and (a.args, b.args) == (('index 7 of 3',), ('index 8 of 3',))
+    assert nested(rows[2], rows[3]) == [(x, y) for x in (0.0, 1.0) for y in (0.0, 1.0, 2.0)]
+    it = iter(rows[n])
+    assert len(list(it)) == n and next(it, 'end') == 'end' and list(it) == []
+    assert raised(next, it) == ('StopIteration', '')
+assert len({id(e) for e in kept}) == 400
+for i, e in enumerate(kept):
+    assert getattr(e, 'extra', None) == (i if i % 3 == 0 else None)
+    assert e.args == (('mine',) if i % 3 == 1 else (f'index {i % 4} of {i % 4}',))
+    assert getattr(e, '__notes__', None) == (['noted'] if i % 5 == 0 else None)
+    assert (e.__cause__ is not None) == (i % 7 == 0)
+def shared(r):
+    it, out = iter(r), []
+    for x in it:
+        out.append(x.item())
+        out.append(next(it, None) and 'more')
+    return out
+for i in range(300):
+    assert shared(rows[3]) == [0.0, 'more', 2.0, None] and shared(rows[0]) == []
+";
+
+const ONE_AFTER_ANOTHER: &str = "
+import gc, sys, weakref
+def churn(n):
+    out = []
+    for i in range(n):
+        a, b = Row(i % 5), Row(3)
+        out.append((len(a), len(b), a.shape, [x.item() for x in b]))
+        if i % 3 == 0: a = b
+        if i % 7 == 0: m.keep(b)
+        if i % 7 == 3: m.keep()
+    return out
+assert churn(400) == [(i % 5, 3, (i % 5, None), [0.0, 1.0, 2.0]) for i in range(400)]
+held = [Row(i % 9) for i in range(300)]
+assert len({id(r) for r in held}) == 300
+del held[::2]
+held += [Row(i % 9) for i in range(300)]
+assert len({id(r) for r in held}) == 450 and [len(r) for r in held[150:]] == [i % 9 for i in range(300)]
+class Sub(m.Base):
+    dead = 0
+class Noisy(m.Base):
+    dead = 0
+    def __del__(self): Noisy.dead += 1
+class Slotted(m.Base):
+    __slots__ = ('x',)
+def subs(cls, n):
+    for i in range(n):
+        o = cls()
+        assert o.n == 0 and not hasattr(o, 'x') and type(o) is cls
+        o.n = i
+        o.x = [o] if i % 5 == 0 and cls is not Slotted else i
+        assert o.double() == 2 * i
+        if cls is Sub:
+            w = weakref.ref(o)
+            assert w() is o
+            if i % 4 == 0: o.__class__ = Noisy
+            if i % 5:
+                noisy = Noisy.dead
+                del o
+                assert w() is None and Noisy.dead == noisy + (i % 4 == 0)
+for cls in (Sub, Noisy, Slotted, Sub): subs(cls, 300)
+gc.collect()
+assert Noisy.dead == 300 + 2 * 75
+assert not any(type(o) in (Sub, Noisy, Slotted) for o in gc.get_objects())
+def counts(r):
+    a = sys.getrefcount(r)
+    k = [r, r]
+    b = sys.getrefcount(r)
+    len(r), r.shape, r[0]
+    return b - a, sys.getrefcount(r) - b
+for i in range(300): assert counts(Row(2)) == (2, 0)
+";
+
+const SLOTS_FROM_COMPILED_CODE: &str = "
+import operator, sys
+def lengths(r): return len(r), r.__len__(), operator.length_hint(r)
+def at(r, i): return r[i]
+def shape(r): return r.shape
+def first(r): return r.first
+def nums(a, b): return a + b, a - b, a * b, a / b
+def signs(a): return -a, abs(a), bool(a), float(a), int(a), hash(a)
+def order(a, b): return a < b, a > b, a == b, a != b
+def store(r, i, v): r[i] = v
+def absent(a): return a.nope
+class Right:
+    def __radd__(self, o): return 'radd'
+    def __rsub__(self, o): return NotImplemented
+    def __eq__(self, o): return 'eq'
+    def __index__(self): return 1
+r, z, f, g = Row(4), Row(0), Num(6.0), Num(-4.0)
+def all_of(n):
+    for i in range(n):
+        assert lengths(r) == (4, 4, 4) and lengths(z) == (0, 0, 0)
+        assert at(r, 1).item() == at(r, True).item() == 1.0 and at(r, -1).item() == 3.0
+        assert raised(at, r, 4) == ('IndexError', 'index 4 of 4')
+        assert shape(r) == (4, None) and first(r).item() == 0.0
+        assert raised(first, z) == ('AttributeError', 'empty') and raised(absent, r)[0] == 'AttributeError'
+        assert [x.item() for x in nums(f, g)] == [2.0, 10.0, -24.0, -1.5]
+        assert [x.item() for x in nums(f, 2)] == [8.0, 4.0, 12.0, 3.0]
+        assert [x.item() for x in nums(9, f)] == [15.0, 3.0, 54.0, 1.5]
+        assert raised(nums, f, 0) == ('ZeroDivisionError', 'Num by zero')
+        assert raised(nums, f, 'x')[0] == raised(nums, None, f)[0] == 'TypeError'
+        assert f + Right() == 'radd' and raised(operator.sub, f, Right())[0] == 'TypeError'
+        x, y, *rest = signs(g)
+        assert (x.item(), y.item(), rest) == (4.0, 4.0, [True, -4.0, -4, -3])
+        assert [bool(x) for x in order(g, f)] == [True, False, False, True]
+        assert raised(order, f, 13) == ('ValueError', 'unlucky') and raised(order, f, 'x')[0] == 'TypeError'
+        assert raised(store, r, 0, 1)[0] == raised(len, f)[0] == raised(at, f, 0)[0] == 'TypeError'
+seen = []
+def trace(frame, event, arg):
+    if event == 'c_call': seen.append(arg.__name__)
+all_of(300)
+sys.setprofile(trace)
+try: all_of(3)
+finally: sys.setprofile(None)
+assert 'len' in seen or 'length_hint' in seen
+all_of(100)
+def kinds(o):
+    return m.compared() is not None, m.truth(o), m.same(o, 1), m.nested(o, 2)[2], m.many(len_of, o)
+def len_of(*a): return len(a)
+def wrong():
+    for f, args in ((m.compared, (1,)), (m.keep, (1, 2, 3)), (m.truth, ())):
+        try: f(*args)
+        except TypeError as e: assert e.args
+        else: assert f is m.keep
+def keyed(o):
+    try: m.truth(x=o)
+    except TypeError: return m.call(len_of, o)
+for i in range(400):
+    k = kinds(i)
+    assert k[0] and k[1] == (i > 0) and k[2] == (i, 1) and k[3] == i and k[4] == (1, 19, 0) and keyed(i) == 1
+    wrong()
+m.keep()
+";
+
+const KEPT_BETWEEN_CALLS: &str = "
+Caller = m.Caller
+log = []
+def seven(a, b, c, d, e, f, g): return a + g, (b, c), (d, e, f)
+def nine(a, b=1, c=2, d=3, e=4, f=5, g=6, h=7, i=8): return [a, b, c, d, e, f, g, h, i]
+def only(a, b=2, *, k=3, j): return a, b, k, j
+def kept(a, out=[]):
+    out.append(a)
+    return len(out), out is kept.__defaults__[0]
+def closes(a, b=0):
+    def inner(): return a, b
+    return inner
+def fails(a, b=1):
+    log.append(a)
+    if b: raise KeyError(a, b)
+    return b
+def again(a, b=0): return b if a == 0 else m.call(again, a - 1, b + a)
+def both(a, b=0): return b if a == 0 else both_c(a - 1, b=b + a)
+both_c = Caller(None, both)
+def shows(a, b=1): return sorted(locals().items())
+def drops(a, b=None):
+    a = None
+    return b
+fs = [Caller(None, f) for f in (seven, nine, only, kept, closes, fails, shows, drops)]
+c7, c9, co, ck, cc, cf, cs, cd = fs
+def calls(n):
+    for i in range(n):
+        assert c7(i, 1, 2, 3, 4, 5, 6) == c7(i, 1, 2, g=6, f=5, e=4, d=3) == (i + 6, (1, 2), (3, 4, 5))
+        assert c9(i) == [i, 1, 2, 3, 4, 5, 6, 7, 8] and c9(i, h=0, b='b') == [i, 'b', 2, 3, 4, 5, 6, 0, 8]
+        assert co(1, j=i) == (1, 2, 3, i) and co(1, 5, k=i, j=0) == (1, 5, i, 0) and co(j=1, a=i) == (i, 2, 3, 1)
+        for bad in (lambda: co(1), lambda: co(1, 2, 3, j=1), lambda: co(j=1), lambda: co(1, j=1, a=2),
+                    lambda: co(1, j=1, z=2), lambda: c7(1), lambda: c9(*range(10)), lambda: c7(1, 2, 3, 4, 5, 6, 7, 8)):
+            assert raised(bad)[0] == 'TypeError'
+        assert cc(i, 'b')() == (i, 'b') and cs(i) == [('a', i), ('b', 1)]
+        assert raised(cf, i) == ('KeyError', repr((i, 1))) and cf(i, 0) == 0
+        assert again(5) == 15 and both(6) == 21 and m.call(both, 3, b=1) == 7
+        o = Noted()
+        dead = Noted.dead
+        assert cd(o) is None and cd(a=o, b=i) == i
+        del o
+        assert Noted.dead == dead + 1
+calls(400)
+assert [ck(i) for i in range(300)] == [(i + 1, True) for i in range(300)]
+def swapped(a, b=1): return a, b
+cw = Caller(None, swapped)
+def old(a, b=1): return 'old', a, b
+def new(a, c=5, *, k=6): return 'new', a, c, k
+co = Caller(None, old)
+for i in range(300): assert cw(i) == (i, 1) and co(i) == ('old', i, 1)
+swapped.__defaults__ = (i,)
+old.__code__, old.__defaults__, old.__kwdefaults__ = new.__code__, (7,), {'k': 8}
+for i in range(300): assert cw(i) == (i, 299) and co(i) == ('new', i, 7, 8) and co(i, k=1, c=2) == ('new', i, 2, 1)
+swapped.__defaults__ = None
+old.__kwdefaults__ = None
+for i in range(50): assert raised(cw, i)[0] == raised(co, i)[0] == 'TypeError' and cw(i, 2) == (i, 2)
+def rec(a, b=0): return rec_c(a + 1)
+rec_c = Caller(None, rec)
+for i in range(3): assert raised(rec, 0)[0] == 'RecursionError' and cw(i, 2) == (i, 2)
+";
+
+const CONSTANTS_AND_STORES: &str = "
+e = m.Echo()
+def keys(n):
+    for i in range(n):
+        k = e[1, 2]
+        assert k == (1, 2) and type(k) is tuple and e[()] == ()
+        assert e[2:5] == slice(2, 5) and e[:, 0] == (slice(None), 0)
+        assert e[..., None, True, 5] == (..., None, True, 5)
+        assert e[i, 1] == (i, 1) and e[i:i + 1] == slice(i, i + 1)
+        t = (i % 7, i % 3)
+        s = slice(i % 5, None)
+        assert e[t] is t and e[t] is t and e[s] is s and e[s] is s
+        big = (i % 7, 'text', 2.5, 10 ** 20)
+        assert e[big] is big and e[big, 1] == (big, 1)
+def stores(n):
+    for i in range(n):
+        e[1, 2] = i + 20
+        assert e.last == ((1, 2), i + 20)
+        e[i] = 'v'
+        assert e.last == (i, 'v')
+        e[2:5] = v = [i]
+        assert e.last[1] is v
+        assert raised(put, 0, 13) == ('ValueError', 'unlucky') and e.last[1] is v
+        del e[i, 0]
+        assert e.last == ((i, 0), ...)
+        e[0] = Noted()
+        dead = Noted.dead
+        e[0] = None
+        assert Noted.dead == dead + 1
+def put(k, v): e[k] = v
+keys(400)
+stores(400)
+def pair(a, b): return a, b
+def fixed(a=0): return 1, 2
+def held(a, out=(3, 4)): return out
+def nest(a): return (a, (a, 1)), 2
+def owns(n):
+    for i in range(n):
+        assert m.own(pair, i, 2) == ('mine', 2) and m.own(nest, i) == ('mine', 2)
+        assert m.own(fixed) == fixed() == (1, 2) and m.own(held, i) is held.__defaults__[0]
+        o = Noted()
+        dead = Noted.dead
+        got = m.own(pair, 0, o)
+        del o
+        assert Noted.dead == dead and type(got[1]) is Noted
+        del got
+        assert Noted.dead == dead + 1
+owns(400)
+def leaf(a, b=1): return a - b
+def only(a, *, k=3, j=4): return a + k * j
+def quot(a, b): return a / b
+class C:
+    def __init__(self, v): self.v = v
+    def get(self, d=0, e=0): return self.v + d - e
+c = C(5)
+def named(n):
+    for i in range(n):
+        assert m.call(leaf, i, b=2) == i - 2 and m.call(leaf, b=i, a=1) == 1 - i and m.call(leaf, i) == i - 1
+        assert m.call(only, i) == i + 12 and m.call(only, i, j=1) == i + 3 and m.call(only, j=0, k=9, a=i) == i
+        assert m.call(c.get, e=i) == 5 - i and m.call(c.get, i, e=1) == i + 4 and m.call(C.get, c, d=i) == 5 + i
+        assert m.call(quot, i, b=2) == i / 2 and raised(lambda: m.call(quot, i, b=0))[0] == 'ZeroDivisionError'
+        for bad in (lambda: m.call(leaf, i, z=1), lambda: m.call(leaf, i, a=1), lambda: m.call(leaf, b=1),
+                    lambda: m.call(only, 1, 2), lambda: m.call(leaf, 1, 2, 3)):
+            assert raised(bad)[0] == 'TypeError'
+        x = m.call(pair, Num(i), b=Num(2))
+        assert float(x[0]) == i and float(x[1]) == 2.0
+named(400)
+leaf.__defaults__ = (7,)
+assert m.call(leaf, a=10) == m.call(leaf, 10) == 3
+def lacks(n):
+    a, r = Num(3), Row(2)
+    for i in range(n):
+        assert m.probe(a, 'nothing') == m.probe(r, 'nothing') == [0, 0, 0, 0]
+        assert float(m.probe(a, 'half')[2][1]) == 1.5 and m.probe(Num(-1), 'half') == [0, 0, 0, 0]
+        assert m.probe(Num(13), 'kind') == [ValueError] * 4 and m.probe(r, '__class__')[2] == (1, Row)
+lacks(400)
+";
+
+const LISTS_THAT_C_READS_BY_MACROS: &str = "
+def twice(x): return x * 2
+def grows(l):
+    def f(x):
+        if x == 1: l.append(70)
+        if x == 2: l[2] = 'new'
+        if x == 70: del l[0]
+        return x
+    return f
+def follows(n):
+    for i in range(n):
+        assert m.follow([i, 2.5, 'a'], twice) == [2 * i, 5.0, 'aa'] and m.follow((i, i), twice) == [2 * i] * 2
+        assert m.follow([], twice) == m.follow((), twice) == [] and m.follow([[i]], twice) == [[i, i]]
+        l = [i + 500, 1, 2, 3]
+        assert m.follow(l, grows(l)) == [i + 500, 1, 2, 3, 70] and l == [1, 'new', 3, 70]
+        l = [i + 500, 1, 2, 3]
+        assert m.follow(l, twice) == m.follow(l, twice) == [2 * i + 1000, 2, 4, 6] and l[0] == i + 500
+        l[0] = 'b'
+        assert m.follow(l, twice)[0] == 'bb'
+        dead = Noted.dead
+        got = m.follow([Noted(), 1], id)
+        assert Noted.dead == dead + 1 and got[1] == id(1)
+        assert raised(m.follow, 5, twice)[0] == 'TypeError'
+follows(400)
+def holds(n):
+    for i in range(n):
+        l = [i, 'x', None]
+        assert m.hold(l) == 3 and m.peek() == (i, 'x', None)
+        l[1] = 'y'
+        assert m.peek() == (i, 'y', None)
+        l.append(i)
+        assert m.peek() == (i, 'y', None, i)
+        m.poke(0, 'c')
+        assert l == ['c', 'y', None, i] and m.grow(9) == 5 and l[4] == 9
+        l.clear()
+        assert m.peek() == ()
+        assert m.hold([i, Noted()]) == 2 and m.peek()[0] == i
+        m.poke(0, 'c')
+        assert m.grow(l) == 3 and m.peek()[0] == 'c' and m.peek()[2] is l
+        dead = Noted.dead
+        assert m.hold((i, i, i)) == 3 and Noted.dead == dead + 1
+        m.start()
+holds(400)
+def stays(l, n):
+    for i in range(n):
+        l[0] = i
+        assert m.hold(l) == 2 and m.peek() == (i, 'x')
+        l[0] = -i
+        assert m.peek() == (-i, 'x') and m.follow(l, str) == [str(-i), 'x']
+stays([0, 'x'], 400)
+m.start()
+";
+
+const BOUND_METHODS_AND_PARSED_KEYWORDS: &str = "
+plus = Num(1.5).plus
+item = Num(2.5).item
+def bound(n):
+    global plus
+    own = Num(4.0).plus
+    for i in range(n):
+        assert plus(i, 2.0).item() == i + 3.5 and plus().item() == 1.5 and item() == 2.5
+        assert own(1, 2, 3, 4, 5, 6, 7, 8).item() == 40.0
+        assert own(1, 2, 3, 4, 5, 6, 7, 8, 9).item() == 49.0
+        assert raised(plus, 'x') == ('TypeError', 'plus() of numbers')
+        assert raised(item, 1)[0] == 'TypeError'
+        try: own(None)
+        except TypeError as e: assert str(e) == 'plus() of numbers'
+        else: assert False
+        if i % 100 == 99:
+            plus = Num(0.5 + i).plus
+            assert plus(1).item() == i + 1.5
+            plus = Num(1.5).plus
+bound(500)
+def parses(n):
+    for i in range(n):
+        a = i + 2000
+        assert m.parsed(a) == (a, None, 0.5, None)
+        assert m.parsed(a, a + 1, 2.0, last='z') == (a, a + 1, 2.0, 'z')
+        assert m.parsed(first=a, size=3, second=[i]) == (a, [i], 3.0, None)
+        assert m.parsed(a, last=(a, i)) == (a, None, 0.5, (a, i))
+        dead = Noted.dead
+        got = m.parsed(Noted(), size=1.0, last=Noted())
+        assert Noted.dead == dead
+        got = None
+        assert Noted.dead == dead + 2
+        assert m.parsed(lambda x: m.parsed(x, last=i + 0.25), str(i), last=a + 0.5) == (
+            (str(i), None, 0.5, i + 0.25), str(i), 0.5, a + 0.5)
+        assert raised(m.parsed)[0] == raised(m.parsed, a, i, 'x')[0] == 'TypeError'
+        assert raised(m.parsed, a, i, 1.0, 5)[0] == raised(lambda: m.parsed(a, first=i))[0] == 'TypeError'
+        assert raised(lambda: m.parsed(a, thing=i))[0] == raised(m.parsed, lambda x: x.y)[0].replace(
+            'AttributeError', 'TypeError') == 'TypeError'
+parses(400)
+deep = lambda n: m.parsed(lambda x: deep(x), n - 1, last=n) if n else 0
+def depth(got):
+    n = 0
+    while got: got, n = got[0], n + 1
+    return n
+for i in range(20): assert depth(deep(40)) == 40
+";
+
+const DICTIONARIES_AND_SETS: &str = r#"
+api = m.api
+class Keyed:
+    def __init__(self, n): self.n = n
+    def __hash__(self): return self.n % 7
+    def __eq__(self, o): return isinstance(o, Keyed) and o.n == self.n
+class Bad:
+    def __hash__(self): raise ValueError('no hash')
+class Rude:
+    def __hash__(self): return 5
+    def __eq__(self, o): raise ValueError('no comparison')
+def dicts(n):
+    for i in range(n):
+        d = {}
+        key = ('k', i)
+        for k, v in ((key, [i]), ('name', i + 1000), (i + 5000, 'v'), (i + 0.5, None), (Keyed(i), key)):
+            assert api('dict_set', d, k, v) == 0
+            assert api('dict_get', d, k) is v or v == i + 1000 == api('dict_get', d, k)
+            assert api('dict_getwe', d, k) == v and api('dict_getref', d, k) == (1, v)
+            assert api('dict_has', d, k) == 1 and api('dict_same', d, k)
+        assert len(d) == 5 and api('dict_get', d, Keyed(i)) is key and api('dict_get', d, ('k', i)) == [i]
+        assert api('dict_getstr', d, 'name') == i + 1000 and api('dict_getstr', d, 'nam') == 'nothing'
+        assert api('dict_setstr', d, 'name', 'x') == 0 and d['name'] == 'x'
+        assert api('dict_getwe', d, 'none') == api('dict_get', d, 'none') == 'nothing'
+        assert api('dict_getref', d, 'none') == (0, None) and api('dict_has', d, 'none') == 0
+        assert api('dict_default', d, 'new', key) is key and api('dict_default', d, 'new', 1) is key
+        assert api('dict_pop', d, 'new') == (1, key) and api('dict_pop', d, 'new') == (0, None)
+        assert api('dict_parts', d) == (list(d), list(d.values()), list(d.items())) == api('mapping_parts', d)
+        assert api('dict_next', d) == list(d.items())
+        assert api('dict_del', d, key) == 0 and key not in d and len(d) == 4
+        try: api('dict_del', d, key)
+        except KeyError as e: assert e.args == (key,)
+        else: assert False
+        assert api('dict_new', 'a', i, 'b', d) == {'a': i, 'b': d} and api('dict_new') == {}
+dicts(300)
+def refused(n):
+    d, s = {1: 2, 5: 6}, {1, 5}
+    for i in range(n):
+        for f, name, rest in ((d, 'dict_getwe', ()), (d, 'dict_getref', ()), (d, 'dict_set', (1,)), (d, 'dict_del', ()),
+                              (d, 'dict_has', ()), (d, 'dict_default', (1,)), (d, 'dict_pop', ()),
+                              (d, 'get', ()), (d, 'set', (1,)), (d, 'del', ()), (s, 'set_add', ())):
+            assert raised(api, name, f, [], *rest)[0] == 'TypeError', name
+            assert raised(api, name, f, ('a', [i]), *rest)[0] == 'TypeError', name
+            assert raised(api, name, f, Bad(), *rest) == ('ValueError', 'no hash'), name
+            assert raised(api, name, f, Rude(), *rest) == ('ValueError', 'no comparison'), name
+        assert api('dict_get', d, 'missing') == 'nothing'
+        assert d == {1: 2, 5: 6} and s == {1, 5}
+        assert raised(api, 'get', d, 'z') == ('KeyError', "'z'") and raised(api, 'del', d, 'z') == ('KeyError', "'z'")
+        for x in ([], ('a', [i]), {}):
+            assert raised(api, 'hash', x)[0] == 'TypeError'
+        assert api('hash', 'word') == hash('word') and api('hash', (1, i)) == hash((1, i)) and api('hash', i) == hash(i)
+        assert api('hash', Keyed(i)) == i % 7 and api('hash', 0.5 + i) == hash(0.5 + i)
+        assert api('set_has', s, 1) == 1 and api('set_has', s, i + 9) == 0
+        assert api('set_add', s, 'x') == 0 and 'x' in s and api('set_discard', s, 'x') == 1
+        assert api('set_discard', s, 'x') == 0 and len(s) == 2
+refused(100)
+class Missing(dict):
+    def __missing__(self, k): return 'missing', k
+class Own(dict):
+    def __getitem__(self, k): return 'own', k
+    def __setitem__(self, k, v): dict.__setitem__(self, k, ('own', v))
+    def __len__(self): return 77
+def subclasses(n):
+    for i in range(n):
+        a, b = Missing(x=1), Own(x=1)
+        assert api('get', a, 'x') == 1 and api('get', a, i) == ('missing', i) and api('dict_get', a, i) == 'nothing'
+        assert api('get', b, 'x') == ('own', 'x') and api('dict_get', b, 'x') == 1
+        assert api('set', b, 'y', i) == 0 and dict(b.items())['y'] == ('own', i)
+        assert api('dict_set', b, 'y', i) == 0 and dict(b.items())['y'] == i
+        assert api('size', b) == 77 and api('size', a) == 1 and api('size', 'word\u00e9') == 5
+        assert raised(api, 'size', i)[0] == 'TypeError' and api('size', b'abc') == 3 and api('size', (i, 1)) == 2
+        assert api('del', a, 'x') == 0 and not a
+subclasses(200)
+def replaced(n):
+    for i in range(n):
+        d = {k: Noted() for k in ('a', 'b', i, (i, i))}
+        dead = Noted.dead
+        seen = []
+        got = api('dict_next', d, lambda k, v: (seen.append(k), type(v), k)[1:])
+        assert seen == list(d) and all(v == (Noted, k) for k, v in d.items())
+        assert [k for k, _ in got] == list(d) and Noted.dead == dead
+        got = v = None
+        assert Noted.dead == dead + 4
+        class Late:
+            def __del__(self): found.append(dict(d))
+        found = []
+        d = {'x': Late()}
+        assert api('dict_set', d, 'x', i) == 0 and found == [{'x': i}]
+        d = {'x': Late()}
+        assert api('dict_del', d, 'x') == 0 and found[1:] == [{}]
+        d = {}
+replaced(200)
+"#;
+
+const METHODS_CALLS_AND_ATTRIBUTES: &str = r"
+api = m.api
+class Plain:
+    kind = 'plain'
+    def __init__(self, n=0): self.n = n
+    def none(self): return self.n
+    def one(self, a): return self.n, a
+    def two(self, a, b): return self.n, a, b
+    def more(self, *args, k=3, **kw): return args, k, kw
+    @classmethod
+    def made(cls, a): return cls.__name__, a
+    @staticmethod
+    def still(a): return 'still', a
+    @property
+    def asked(self): return self.shown
+    def shown(self, *a): return 'shown', a
+    def __call__(self, *a, **kw): return 'called', a, kw
+class Child(Plain):
+    def one(self, a): return 'child', super().one(a)
+class Hooked:
+    def __getattr__(self, name):
+        if name.startswith('no'): raise AttributeError(name)
+        return lambda *a: (name, a)
+def methods(n):
+    for i in range(n):
+        a, b = Plain(i), Child(i)
+        assert api('method', a, 'none') == i and api('method_o', a, 'one', 'x') == (i, 'x')
+        assert api('method_o', b, 'one', i) == ('child', (i, i)) and api('method_oi', a, 'two', i) == (i, i, 7)
+        assert api('method_t', a, 'two', i) == (i, i, 7) and api('method_o', a, 'two', (i, 2)) == (i, i, 2)
+        assert api('method_o', a, 'one', [1]) == (i, [1]) and api('method_oi', a, 'more', i) == ((i, 7), 3, {})
+        assert api('method_args', a, 'two', i, 'y') == (i, i, 'y') and api('method_args', a, 'one', (1, 2)) == (i, (1, 2))
+        assert api('method_o', a, 'made', i) == ('Plain', i) and api('method_o', Child, 'made', i) == ('Child', i)
+        assert api('method_o', a, 'still', i) == ('still', i) == api('method_args', a, 'still', i)
+        assert api('method_o', a, 'asked', i) == ('shown', (i,)) and api('method', a, '__call__') == ('called', (), {})
+        a.one = lambda x: ('shadow', x)
+        assert api('method_o', a, 'one', i) == ('shadow', i) == api('method_args', a, 'one', i)
+        assert api('method_o', Hooked(), 'any', i) == ('any', (i,))
+        assert raised(api, 'method', Hooked(), 'none')[0] == raised(api, 'method', a, 'gone')[0] == 'AttributeError'
+        assert raised(api, 'method', a, 'two')[0] == raised(api, 'method', a, 'n')[0] == 'TypeError'
+        xs = [3, i, 1]
+        assert api('method', xs, 'sort') is None and xs == sorted((3, i, 1)) and api('method_o', xs, 'append', 5) is None
+        assert xs[-1] == 5 and api('method_o', 'a,b', 'split', ',') == ['a', 'b'] and api('method', 'a', 'upper') == 'A'
+        assert api('method_args', {'k': i}, 'get', 'k') == i and api('method_args', {}, 'get', 'k', i) == i
+        assert api('method', Num(1.5 + i), 'item') == i + 1.5 and api('method_oi', Num(1.0), 'plus', i).item() == i + 8.0
+        assert raised(api, 'method', xs, 'gone')[0] == 'AttributeError'
+methods(300)
+def calls(n):
+    for i in range(n):
+        assert api('function', dict) == {} and api('function_o', add.__get__(i), 2) == i + 2
+        assert api('function_o', add, (i, 2)) == i + 2 and api('function_o', Plain, i).n == i
+        assert api('function_sid', lambda *a: a) == ('text', 5, 2.5) and api('call0', Plain).n == 0
+        assert api('call', add, (i, 1), None) == i + 1 and api('call', Plain(), (i,), {'k': 1}) == ('called', (i,), {'k': 1})
+        assert api('call1', str, i) == str(i) and api('call1', int, '12') == 12 and api('call1', list, 'ab') == ['a', 'b']
+        assert api('call1', Num, i + 0.5).item() == i + 0.5 and api('call0', list) == [] and api('call1', type, i) is int
+        assert api('call1', Child, i).one(1) == ('child', (i, 1)) and raised(api, 'call1', Num, 'x')[0] == 'TypeError'
+        assert raised(api, 'call0', int.__add__)[0] == raised(api, 'call0', i)[0] == 'TypeError'
+        assert raised(api, 'call1', int, 'x')[0] == 'ValueError'
+        assert type(api('call1', Sub, i)) is Sub and api('call1', Sub, i).note == ('init', i)
+        assert api('call1', Else, i) == [i] and raised(api, 'call1', Fails, i) == ('ValueError', str(i))
+class Sub(m.Base):
+    def __init__(self, v): self.note = 'init', v
+class Else(m.Base):
+    def __new__(cls, v): return [v]
+    def __init__(self, v): raise AssertionError
+class Fails(m.Base):
+    def __init__(self, v): raise ValueError(v)
+calls(300)
+class Name(str):
+    pass
+def attributes(n):
+    for i in range(n):
+        a = Plain(i)
+        for name in ('n', Name('n')):
+            assert api('getattr', a, name) == i == api('getattrs', a, 'n')
+            assert api('setattr', a, name, i + 1) == 0 and a.n == i + 1 and api('setattrs', a, 'n', i) == 0 and a.n == i
+        assert api('setattr', a, 'fresh', [i]) == 0 and a.fresh == [i] and vars(a) == {'n': i, 'fresh': [i]}
+        assert api('getattr', a, 'kind') == 'plain' and raised(api, 'setattr', a, 'asked', 1)[0] == 'AttributeError'
+        assert raised(api, 'getattr', a, 'gone') == raised(api, 'getattrs', a, 'gone') == raised(lambda: a.gone)
+        assert raised(api, 'getattr', a, 5)[0] == raised(api, 'setattr', a, 5, 1)[0] == 'TypeError'
+attributes(300)
+";
+
+const LISTS_THAT_C_KEEPS: &str = "
+def many_lists(turns, seed):
+    state = seed
+    def pick(n):
+        nonlocal state
+        state = (state * 1103515245 + 12345) & 0x7fffffff
+        return (state >> 8) % n
+    def value():
+        k = pick(5)
+        return (pick(9), pick(9) / 2, 'v%d' % pick(9), None, (pick(9),))[k]
+    lists = [[value() for _ in range(n)] for n in (0, 1, 3, 4, 5, 9, 40)]
+    twins = [list(l) for l in lists]
+    m.keep(*lists)
+    for turn in range(turns):
+        i = pick(len(lists))
+        l, t = lists[i], twins[i]
+        what = pick(14)
+        v = value()
+        if what < 3 and t:
+            at = pick(len(t))
+            l[at] = v
+            t[at] = v
+        elif what == 3:
+            l.append(v)
+            t.append(v)
+        elif what == 4 and t:
+            assert l.pop() == t.pop()
+        elif what == 5:
+            at = pick(len(t) + 1)
+            l.insert(at, v)
+            t.insert(at, v)
+        elif what == 6:
+            l.reverse()
+            t.reverse()
+        elif what == 7 and pick(4) == 0:
+            l[:] = [v, v]
+            t[:] = [v, v]
+        elif what == 8 and t:
+            assert m.hold(l) == len(t)
+            at = pick(len(t))
+            m.poke(at, v)
+            t[at] = v
+        elif what == 9 and len(t) < 60:
+            m.hold(l)
+            assert m.grow(v) == len(t) + 1
+            t.append(v)
+        elif what == 10 and pick(3) == 0:
+            lists[i] = l = [v] * pick(7)
+            twins[i] = t = list(l)
+            m.keep(*lists)
+        elif what == 11:
+            assert m.same(*lists) == tuple(twins)
+        elif what == 12 and t:
+            m.hold(l)
+            l[0] = v
+            t[0] = v
+            m.poke(-1 + len(t), v)
+            t[-1] = v
+        assert l == t, (turn, what)
+        j = pick(len(lists))
+        assert m.hold(lists[j]) == len(twins[j]), (turn, what)
+        assert m.peek() == tuple(twins[j]), (turn, what)
+    assert lists == twins
+    m.take()
+for seed in range(5):
+    many_lists(400, seed)
+
+api = m.api
+def kept_ones():
+    # C keeps these, and reads them with no crossing of theirs in between.
+    l, d = ['a', 'b'], {'a': 1}
+    m.keep(l, d)
+    l.append('c')
+    assert api('kept') == [('a', 'b', 'c'), 1]
+    l[0] = 'z'
+    assert api('kept') == [('z', 'b', 'c'), 1]
+    t = m.take()
+    assert t[0] is l and l == ['z', 'b', 'c'] and t[1] is d
+    # Changed before C is called again, and then handed back.
+    for change in (lambda x: x.append('c'), lambda x: x.pop(), lambda x: x.clear(), lambda x: x.sort()):
+        l, w = ['b', 'a'], ['b', 'a']
+        m.keep(l)
+        change(l); change(w)
+        assert m.take() == (w,) and l == w
+        m.keep(l)
+        change(w); change(l) if l else l.append(change(w))
+        m.take()
+    # Changed, and then changed by C.
+    l = [1, 2]
+    m.keep(l)
+    l.append(3)
+    assert api('append', l, 4) == 0 and l == [1, 2, 3, 4]
+    l = [1, 2]
+    m.keep(l)
+    l.insert(0, 0)
+    assert api('insert', l, 1, 9) == 0 and l == [0, 9, 1, 2]
+    l[1] = 5
+    assert api('reverse', l) == 0 and l == [2, 1, 5, 0] and api('kept') == [(2, 1, 5, 0)]
+    l[3] = 7
+    assert api('sort', l) == 0 and l == [1, 2, 5, 7] and api('kept') == [(1, 2, 5, 7)]
+    m.take()
+
+class Turned:
+    def __init__(self, n): self.n = n
+    def __lt__(self, other): return self.n > other.n
+class Bad:
+    def __lt__(self, other): raise KeyError('bad')
+
+def sorts():
+    l = [Turned(i) for i in (2, 3, 1)]
+    assert api('sort', l) == 0 and [x.n for x in l] == [3, 2, 1]
+    assert raised(api, 'sort', [Bad(), Bad()]) == ('KeyError', repr('bad'))
+    assert raised(api, 'sort', [1, 'a'])[0] == 'TypeError'
+    assert raised(api, 'sort', (2, 1))[0] == 'SystemError'
+    l = [3.5, 1, 2.5, True, 10**30, -1]
+    assert api('sort', l) == 0 and l == [-1, 1, True, 2.5, 3.5, 10**30]
+    m.keep(l)
+    l.append(0)
+    assert api('sort', l) == 0 and l[:2] == [-1, 0] and api('kept')[0][:2] == (-1, 0)
+    m.take()
+
+for _ in range(40):
+    kept_ones()
+    sorts()
+# Many of them, some let go of and some changed.
+held = [[i, 'x'] for i in range(1500)]
+m.keep(*held)
+for i in range(0, 1500, 7):
+    held[i].append(i)
+    held[i][0] = None
+if api('kept')[:1000] != [tuple(x) for x in held[:1000]]:
+    raise AssertionError
+m.take()
+
+def kept_and_let_go(turns, state):
+    def pick(n):
+        nonlocal state
+        state = (state * 1103515245 + 12345) & 0x7fffffff
+        return (state >> 8) % n
+    pool = [[i] for i in range(24)]
+    for turn in range(turns):
+        some = [pool[pick(24)] for _ in range(pick(12))]
+        if pick(3) == 0:
+            m.keep(*some)
+        for _ in range(pick(6)):
+            o, v = pool[pick(24)], pick(50)
+            o.append(v)
+            if pick(9) == 0:
+                o.clear()
+        if pick(4) == 0:
+            i = pick(24)
+            pool[i] = list(pool[i])
+        api('size', pool[pick(24)])
+        have = api('kept')
+        now = m.take()
+        assert (now is None and not have) or have == [tuple(o) for o in now], turn
+        if now is not None:
+            m.keep(*now)
+    m.take()
+for seed in range(6):
+    kept_and_let_go(300, seed)
+
+def in_callbacks():
+    # An argument, and what C kept, changed by the Python code that C calls.
+    l, d, k = [1], {}, ['k']
+    m.keep(k)
+    for i in range(20):
+        assert api('after', l, lambda: l.append(i)) == tuple(l)
+        assert api('after', d, lambda: (k.append(i), k.append(i))) == 0
+        api('after', l, lambda: k.append(api('kept')[0] == tuple(k)))
+        assert k[-1] is True and api('kept') == [tuple(k)]
+    m.take()
+for _ in range(20):
+    in_callbacks()
+
+def deep():
+    top = api('deep', 300)
+    n = 0
+    while top:
+        d, s = top
+        assert type(s) is set and not s
+        s.add(n)
+        top = d['l']
+        n += 1
+    assert n == 300
+for _ in range(10):
+    deep()
+";
+
+const CALLBACKS_OF_EVERY_SIGNATURE: &str = "
+# Functions of many signatures, called by C and by Python alike.
+import itertools
+BODY = '''
+def f(%s):
+    t = 0
+    for x in (1, 2): t += x
+    return (t%s)
+class C:
+    def f(%s):
+        t = 0
+        for x in (1, 2): t += x
+        return (t%s)
+'''
+def shapes():
+    parts = (('', 'a, ', 'a, b=8, ', 'a, /, b, '), ('', '*args, ', '*, '), ('', 'k, ', 'k=9, b2=2, '), ('', '**kw'))
+    for first, star, only, rest in itertools.product(*parts):
+        if star == '*, ' and not only or only and not star:
+            continue
+        head = first + star + only + rest
+        names = [n for n in ('a', 'b', 'args', 'k', 'b2', 'kw') if n in head.replace('=', ' ').replace(',', ' ').replace('*', ' ').split()]
+        names = ''.join(', ' + n for n in names)
+        d = {}
+        body = BODY % (head, names, 'self, ' + head, ', self.n' + names)
+        exec(body, d)
+        yield head, d['f'], d['C']
+CALLS = [((), {}), ((1,), {}), ((1, 2), {}), ((1, 2, 3, 4), {}), (tuple(range(12)), {}), ((1,), {'k': 5}), ((), {'a': 1}),
+         ((), {'b': 1, 'a': 2}), ((1,), {'a': 2}), ((1,), {'z': 1, 'k': 2, 'y': 3}), ((1, 2), {'b': 3}), ((1, 2), {'k': 3, 'b2': 4}),
+         ((1, 2, 3), {'k': 3, 'kw': 4, 'args': 5}), ((1, 2), {'self': 3, 'k': 1}), ((1, 2), {'k%d' % i: i for i in range(10)})]
+def asked(f, a, k):
+    try:
+        return f(*a, **k)
+    except TypeError as e:
+        return str(e)
+def through(f, a, k):
+    try:
+        return m.call(f, *a, **k)
+    except TypeError as e:
+        return str(e)
+n = 0
+for head, f, cls in shapes():
+    o = cls()
+    o.n = head
+    for turn in range(70):
+        for a, k in CALLS:
+            if turn < 66 and (len(a) + len(k) + turn) % 3:
+                continue
+            w = asked(f, a, k)
+            assert through(f, a, k) == w, (head, a, k)
+            w = asked(o.f, a, k)
+            assert through(o.f, a, k) == w, (head, a, k)
+            n += 1
+assert n > 10000
+
+def keeps(*args, **kw):
+    # What a call is given is its own.
+    kw['seen'] = kw.get('seen', 0) + 1
+    out.append((args, kw))
+    return len(args)
+out = []
+o = Noted()
+for i in range(400):
+    assert m.call(keeps, o, i, k=i) == 2 and m.call(keeps) == 0
+    (a, k), (b, j) = out
+    assert a == (o, i) and k == {'k': i, 'seen': 1} and b == () and j == {'seen': 1} and k is not j
+    out.clear()
+def lets_go(*args, **kw):
+    return None
+Noted.dead = 0
+for i in range(400):
+    m.call(lets_go, Noted(), 1, k=Noted(), j=2)
+    assert Noted.dead == 2 * i + 2
+def deeper(n, *args, **kw):
+    return (n, args, sorted(kw)) if n == 0 else m.call(deeper, n - 1, *args, n, **kw, **{'k%d' % n: n})
+for i in range(100):
+    assert m.call(deeper, 5) == (0, (5, 4, 3, 2, 1), ['k1', 'k2', 'k3', 'k4', 'k5'])
+assert m.many(lambda *a, **k: (len(a), k), o) == ((1, {}), (19, {}), (0, {}))
+";
+
+const C_CALLS_OF_C_FUNCTIONS: &str = "
+# C's own calls of an extension's functions and methods, against Python's
+# calls of the same.
+import gc
+three = Num(3)
+def outcome(f, *a, **k):
+    try:
+        return f(*a, **k)
+    except Exception as e:
+        return type(e).__name__, str(e)
+def through(f, *a, **k): return outcome(m.call, f, *a, **k)
+class Holder: pass
+FUNCTIONS = [m.quick, m.named, m.parsed, m.truth, m.compared, three.item, three.plus, Num.item, Num.plus,
+             m.Base.of(5).double, m.Base.double, m.Base.of, m.Base.half, m.Base.of(5).__twice__]
+ARGUMENTS = [((), {}), ((1,), {}), ((three,), {}), ((three, Num(4)), {}), ((1, 2), {}), ((), {'k': 1}), ((1,), {'k': 1, 'j': 2}),
+             ((m.Base.of(7),), {}), (('text',), {}), ((None,), {}), (tuple(range(30)), {}), ((1,), {})]
+def plain(v):
+    if isinstance(v, (Num, m.Base)):
+        return type(v), v.item() if isinstance(v, Num) else v.double()
+    return v
+seen = 0
+for f in FUNCTIONS:
+    for a, k in ARGUMENTS:
+        # (These don't look at a number's error.)
+        if f in (m.Base.of, m.Base.half) and a[:1] != (1,):
+            continue
+        for _ in range(12):
+            want, got = plain(outcome(f, *a, **k)), plain(through(f, *a, **k))
+            # (An empty dictionary of keywords and none are the same to C.)
+            assert want == got or f is m.named and not k, (f, a, k, want, got)
+            seen += type(want) is not tuple
+assert seen > 150, seen
+for i in range(300):
+    assert m.many(m.quick, i) == (((i,), {}), ((i,) * 19, {}), ((), {}))
+    assert m.method(three, 'item') == 3
+    assert m.method(three, 'plus', Num(i)).item() == 3 + i
+    assert outcome(m.method, three, 'item', 1) == outcome(three.item, 1)
+    assert outcome(m.method, three, 'missing')[0] == 'AttributeError'
+    assert m.method([3, 1], 'index', 1) == 1
+    assert m.call(m.call, m.quick, i, k=i) == ((i,), {'k': i})
+    assert m.call(m.call, add, i, 1) == i + 1
+
+# A subclass of an extension's class, and what an instance holds itself.
+class Sub(m.Base):
+    def half(self, n): return 'mine'
+class Late(m.Base): pass
+sub, late = Sub.of(6), Late.of(6)
+for i in range(300):
+    assert m.method(sub, 'double') == 12 and m.method(sub, 'half', 4) == 'mine'
+    assert m.method(late, 'half', 4) == (2 if i < 150 else 'later')
+    assert m.method(m.Base(4), 'half', 4) == 2
+    if i == 149:
+        Late.half = lambda self, n: 'later'
+
+# An error keeps its traceback, and what it ends lets go of its arguments.
+def boom(*a): raise ValueError(len(a))
+Noted.dead = 0
+for i in range(300):
+    try:
+        m.call(m.call, boom, Noted(), i)
+    except ValueError as e:
+        assert e.args == (2,) and e.__traceback__.tb_next.tb_frame.f_code is boom.__code__
+gc.collect()
+assert Noted.dead == 300, Noted.dead
+del Holder
+";
+
+const KEYWORDS_OF_C_CALLS: &str = r#"
+# The dictionary of a call's keywords, which the next call with the same names
+# has again, unless somebody has it still or wrote in it.
+import gc
+Opts = m.Opts
+class Weak: pass
+class Sub(Opts): pass
+class Own(Opts):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.own = kwargs
+def outcome(f):
+    try:
+        return f()
+    except Exception as e:
+        return type(e).__name__, str(e)
+def star(f, a, k): return f(*a, **k)
+def forward(f, *a, **k): return f(*a, **k)
+Noted.dead = 0
+kept = []
+for i in range(400):
+    x = Noted()
+    assert Opts(x, scale=2.5).parts() == (x, None, 2.5, None)
+    assert Opts(i, second=x, scale=i).parts() == (i, x, float(i), None)
+    assert Opts(first=x, keep=0, second=i).parts() == (x, i, 1.0, None)
+    assert Opts(i).parts() == (i, None, 1.0, None) == star(Opts, (i,), {}).parts()
+    assert star(Opts, (x,), {'second': i}).parts() == (x, i, 1.0, None)
+    assert star(Opts, [i, x], {'scale': 0.5, 'keep': 1}).parts() == (i, x, 0.5, {'scale': 0.5, 'keep': 1})
+    assert forward(Opts, i, second=x).parts() == (i, x, 1.0, None)
+    # Kept by C, by Python, and by neither.
+    o = Opts(i, second=i + 1, keep=1)
+    kept.append(o)
+    assert o.parts()[3] == {'second': i + 1, 'keep': 1}
+    kept.append(m.named(i, k=i, j=x)[1])
+    assert kept[-1] == {'k': i, 'j': x} and list(kept[-1]) == ['k', 'j']
+    if len(kept) > 20:
+        assert kept[0].parts()[3]['second'] == kept[0].parts()[0] + 1
+        assert kept[1]['k'] == kept[0].parts()[0]
+        del kept[:2]
+    # Written in: the name is gone from the next call's.
+    assert Opts(i, scale=1.5, keep=2).parts() == (i, None, 1.5, None)
+    assert m.named(scale=1.5, keep=2)[1] == {'scale': 1.5, 'keep': 2}
+    assert Opts(i, scale=1.5, keep=1).parts()[3] == {'scale': 1.5, 'keep': 1}
+    # A call within a call, of the same names.
+    assert m.parsed(lambda second: m.parsed(4, second=second, last=i), second=x, last=0) == ((4, x, 0.5, i), x, 0.5, 0)
+    # Errors, each with its text, and the next call has what it's given.
+    assert outcome(lambda: Opts(second=1)) == ('TypeError', "Opts() missing required argument 'first' (pos 1)")
+    assert outcome(lambda: Opts(1, first=2)) == ('TypeError', "argument for Opts() given by name ('first') and position (1)")
+    assert outcome(lambda: Opts(1, other=2)) == ('TypeError', "Opts() got an unexpected keyword argument 'other'")
+    assert outcome(lambda: Opts(1, scale='x')) == ('TypeError', 'must be real number, not str')
+    assert outcome(lambda: Opts(1, 2, 3))[0] == 'TypeError'
+    assert Sub(i, scale=3).parts() == (i, None, 3.0, None) and type(Sub(i, scale=3)) is Sub
+    own = Own(i, scale=3)
+    assert own.parts() == (i, None, 3.0, None) and own.own == {'scale': 3}
+    assert m.plain(i, b=2) == m.plain(i, 2) == m.plain(a=i, b=2)
+    del o, own
+    if i < 300:
+        # What a call was given goes when the call's done.
+        before = Noted.dead
+        del x
+        kept[-1]['j'] = None
+        assert Noted.dead == before + 1, (i, before, Noted.dead)
+x = None
+kept.clear()
+gc.collect()
+assert Noted.dead == 400, Noted.dead
+"#;
+
+const ERRORS_THAT_C_CLEARS: &str = r"
+# Errors that C clears are raised again, with nothing left of the time before.
+class Ten:
+    def __index__(self): return 10
+class Bad:
+    def __index__(self): raise TypeError('not today')
+class Plain: pass
+def text(v):
+    try:
+        m.api('index', v)
+    except TypeError as e:
+        assert e.__traceback__ is not None and e.__context__ is None and e.args == (str(e),)
+        e.note = 1
+        return str(e)
+    return None
+held = []
+for i in range(300):
+    for v in ([1, 2], (1,), 1.5, 2j, 'x', b'x', None, {}, slice(1)):
+        assert m.api('indexes', v, i) == i
+        assert text(v) == '\'%s\' object cannot be interpreted as an integer' % type(v).__name__
+        assert m.api('indexes', v, 'no') == 'no'
+    assert m.api('index', Ten()) == 10 and m.api('indexes', Ten(), 0) == 10
+    assert text(Bad()) == 'not today' and m.api('indexes', Bad(), i) == i
+    assert m.api('indexes', Plain(), i) == i and text(Plain()).startswith('\'')
+    try:
+        m.api('index', 'x')
+    except TypeError as e:
+        held.append(e)
+    if i % 50 == 49:
+        assert len(set(map(id, held))) == 50 and not hasattr(held[0], 'note')
+        held.clear()
+";
+
+const STORES_ON_OBJECTS_OF_C: &str = r"
+# An object whose memory its type made takes attributes as any other does: a
+# function's that sets one, else its dictionary's.
+def fails(kind, f, *args):
+    try: f(*args)
+    except kind as e: return str(e)
+    raise AssertionError(args)
+def fill(o, n):
+    o.width = n
+    o.word = 'w%d' % n
+    return o.width, o.word
+for n in range(400):
+    o = m.Open()
+    assert fill(o, n) == (n, 'w%d' % n) and o.fixed == n, n
+o = m.Open()
+fails(AttributeError, lambda: o.word)
+o.word = 1; assert o.__dict__ == {'word': 1}
+object.__setattr__(o, 'width', 7); object.__setattr__(o, 'more', [1])
+assert (o.width, o.more) == (7, [1]) and sorted(o.__dict__) == ['more', 'word']
+setattr(o, 'word', 2); assert getattr(o, 'word') == 2
+assert m.api('generic_set', o, 'width', 9) == 0 and o.width == 9
+assert m.api('generic_set', o, 'by_c', 'x') == 0 and o.by_c == 'x'
+assert m.api('generic_set', o, 'by_c', None) == 0 and not hasattr(o, 'by_c')
+object.__delattr__(o, 'more'); assert not hasattr(o, 'more')
+del o.word; assert o.__dict__ == {}
+fails(AttributeError, lambda: delattr(o, 'word')); fails(AttributeError, object.__delattr__, o, 'word')
+assert fails(AttributeError, delattr, o, 'width') == 'a width stays'
+fails(AttributeError, setattr, o, 'fixed', 1); fails(TypeError, setattr, o, 'width', 'x')
+assert o.width == 9
+kept = [m.Open() for _ in range(50)]
+for k, x in enumerate(kept): x.at = k; x.width = -k
+assert [x.at + x.width for x in kept] == [0] * 50
+";
+
+const SLOTS_OF_CLASSES_THAT_PYTHON_MAKES: &str = r"
+# A class derived from `type`, or from a type of C's, has its base's slots.
+TP_ALLOC, TP_CALL, TP_INIT, TP_NEW, TP_FREE = 47, 50, 60, 65, 74
+class Meta(type): pass
+class Named(Meta):
+    def __new__(cls, *args): return super().__new__(cls, *args)
+for cls in (Meta, Named):
+    for slot in (TP_ALLOC, TP_CALL, TP_INIT, TP_NEW, TP_FREE):
+        assert m.api('slot', cls, slot, type)[0] == 1, (cls, slot)
+assert m.api('slot', Meta, TP_INIT, type) == (1, 1)
+class C(metaclass=Named): pass
+assert type(C) is Named and m.api('slot', C, TP_NEW, C) == (1, 1)
+class B(m.Base): pass
+assert m.api('slot', B, TP_NEW, m.Base)[0] == 1
+# So has a type that C makes from a spec with no slots.
+TP_GETATTRO, TP_SETATTRO, TP_DEALLOC, TP_TRAVERSE, TP_CLEAR = 58, 69, 52, 71, 51
+Plain = m.api('spec_type', type)
+for slot in (TP_ALLOC, TP_CALL, TP_INIT, TP_NEW, TP_FREE, TP_GETATTRO, TP_SETATTRO, TP_DEALLOC, TP_TRAVERSE, TP_CLEAR):
+    assert m.api('slot', Plain, slot, type)[0] == 1, slot
+class Named: a = 5
+assert m.api('spec_type', type, '__name__') == 'type'
+assert m.api('spec_type', Named.__class__, '__qualname__') == 'type'
+";
+
+const IMPORTS_FROM_C: &str = r#"
+# `PyImport_ImportModuleLevelObject` is `__import__`: a submodule in the list
+# of names is imported, whatever made the package's module, and its own error
+# is the one that's raised.
+import sys, os, tempfile, shutil, importlib, importlib.util, types
+top = tempfile.mkdtemp()
+def put(name, text):
+    path = os.path.join(top, *name.split('/'))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w') as f: f.write(text)
+put('cpk/__init__.py', 'plain = 1')
+put('cpk/one.py', 'x = 1')
+put('cpk/bad.py', 'raise RuntimeError("no luck")')
+put('cpk/lost.py', 'import cpk_that_is_not_there')
+put('cpk/sub/__init__.py', '')
+put('cpk/sub/two.py', 'y = 2')
+sys.path.insert(0, top)
+importlib.invalidate_caches()
+def imp(name, g=None, names=None, level=0): return m.api('import', (name, g, names), level)
+def fails(kind, *args):
+    try: imp(*args)
+    except kind as e: return str(e)
+    raise AssertionError(args)
+def forget():
+    for k in [k for k in sys.modules if k.split('.')[0] == 'cpk']: del sys.modules[k]
+def by_hand():
+    spec = importlib.util.find_spec('cpk')
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules['cpk'] = mod
+    spec.loader.exec_module(mod)
+try:
+    for make in (lambda: importlib.import_module('cpk'), lambda: __import__('cpk'), by_hand):
+        forget(); make()
+        inside = {'__package__': 'cpk', '__name__': 'cpk.other'}
+        pk = imp('', inside, ('one', 'plain'), 1)
+        assert pk is sys.modules['cpk'] and pk.one.x == 1 and 'cpk.one' in sys.modules
+        assert imp('cpk.sub', None, ['two']).two.y == 2 and imp('cpk.sub') is pk
+        assert imp('sub.two', inside, None, 1) is pk.sub and imp('sub.two', inside, ('y',), 1).y == 2
+        assert imp('cpk', None, ('nothing', 'one')) is pk and not hasattr(pk, 'nothing')
+        assert fails(RuntimeError, 'cpk', None, ('bad',)) == 'no luck'
+        assert 'cpk_that_is_not_there' in fails(ModuleNotFoundError, 'cpk', None, ('lost',))
+        assert fails(ModuleNotFoundError, 'cpk.none') == "No module named 'cpk.none'"
+        fails(ImportError, 'x', {'__package__': 'cpk', '__name__': 'cpk.other'}, None, 3)
+    fails(ValueError, ''); fails(ValueError, 'cpk', None, None, -1); fails(KeyError, 'x', None, None, 1)
+    fails(TypeError, 3)
+    assert imp('os.path') is os and imp('os.path', None, ('join',)) is os.path
+finally:
+    sys.path.remove(top); shutil.rmtree(top)
+"#;
+
+const CAPSULES: &str = "
+# A capsule is one object for as long as Python has it, however often it goes
+# to C and back, and ends once, with what it holds.
+Noted.dead = 0
+ended = m.api('capsule')
+kept = []
+for i in range(300):
+    held = Noted()
+    c = m.api('capsule', held)
+    assert m.call(m.quick, c)[0][0] is c and m.api('in_capsule', c) is held
+    assert repr(c).startswith('<capsule object') and 'values.kept' in repr(c), repr(c)
+    del held
+    assert Noted.dead == i - len(kept)
+    if i % 10 == 0:
+        kept.append(c)
+    del c
+    assert Noted.dead == i + 1 - len(kept)
+# (One that C alone holds between two visits to Python is another each time.)
+assert m.api('capsule') - ended == 270
+for c in kept:
+    assert isinstance(m.api('in_capsule', c), Noted)
+del c
+kept.clear()
+assert m.api('capsule') - ended == 300 and Noted.dead == 300
+try:
+    m.api('in_capsule', 5)
+except ValueError:
+    pass
+else:
+    raise AssertionError('not a capsule')
+";
+
+const STAR_CALLS_INTO_C: &str = "
+import gc
+# Star calls of an extension's functions, methods and callable objects, as
+# loops run them, against the plain calls of the same arguments.
+def star(f, a): return f(*a)
+def both(f, a, k): return f(*a, **k)
+def forward(f, *args, **kwargs): return f(*args, **kwargs)
+def more(f, a, k): return f(1, *a, z=3, **k)
+three = Num(3)
+def answer(f, *args):
+    try:
+        return f(*args)
+    except Exception as e:
+        return type(e).__name__, str(e)
+for i in range(400):
+    assert star(m.quick, ()) == ((), {})
+    assert star(m.quick, (i, 'a')) == ((i, 'a'), {})
+    assert star(m.quick, [i, 'a']) == ((i, 'a'), {})
+    assert star(m.quick, iter([i])) == ((i,), {})
+    assert star(m.quick, range(40)) == (tuple(range(40)), {})
+    assert star(m.quick, tuple(range(40))) == (tuple(range(40)), {})
+    assert both(m.quick, (i,), {}) == ((i,), {})
+    assert both(m.quick, (i,), {'k': i, 'm': 2}) == ((i,), {'k': i, 'm': 2})
+    assert both(m.named, (i,), {'k': i, 'm': 2}) == ((i,), {'k': i, 'm': 2})
+    assert both(m.named, (i,), {}) in (((i,), None), ((i,), {}))
+    assert forward(m.quick, i, 2, k=i) == ((i, 2), {'k': i})
+    assert forward(m.quick, i) == ((i,), {})
+    assert forward(m.named, i, x=i) == ((i,), {'x': i})
+    assert more(m.quick, (2,), {'k': 5}) == ((1, 2), {'z': 3, 'k': 5})
+    assert forward(m.call, m.quick, i, k=1) == ((i,), {'k': 1})
+    assert star(three.plus, (Num(i),)).item() == three.plus(Num(i)).item()
+    assert star(Num.plus, (three, Num(i))).item() == 3 + i
+    assert star(three.item, ()) == 3
+    assert answer(star, three.item, (1,)) == answer(three.item, 1)
+    assert answer(both, three.plus, (three,), {'k': 1})[0] == 'TypeError'
+    assert answer(star, three.plus, 5)[0] == 'TypeError'
+    assert answer(both, m.quick, (1,), {1: 2})[0] == 'TypeError'
+    assert answer(more, m.quick, (1,), {'z': 2})[0] == 'TypeError'
+
+# What C calls back changes the list and the dictionary of the call.
+def swap(*args, **kwargs):
+    items.clear()
+    held.clear()
+    return args, kwargs
+def held_call(f, **kwargs):
+    global held
+    held = kwargs
+    return f(swap, *items, **kwargs)
+for i in range(300):
+    items = [Noted(), str(i), [i]]
+    a, k = held_call(m.call, x=str(i) * 2, y=(i,))
+    assert a[1:] == (str(i), [i]) and k == {'x': str(i) * 2, 'y': (i,)}, (a, k)
+    del a, k
+assert Noted.dead == 300, Noted.dead
+
+# The arguments go when the call is over, whatever it ends in.
+def boom(*args, **kwargs): raise ValueError(len(args), sorted(kwargs))
+def failing(n):
+    for i in range(n):
+        try:
+            m.call(boom, *(Noted(), i), **{'k': Noted()})
+        except ValueError as e:
+            assert e.args == (2, ['k'])
+        else:
+            assert 0
+Noted.dead = 0
+failing(300)
+gc.collect()
+assert Noted.dead == 600, Noted.dead
+
+# Deleted keywords, and a frame that the callee looks at.
+def gone(f, *args, **kwargs):
+    del kwargs
+    return f(*args, **kwargs)
+import sys
+def looks(*args): return sys._getframe(1).f_code.co_name, sys._getframe(1).f_locals['a']
+def looked(f, a): return f(looks, *a)
+for i in range(200):
+    assert answer(gone, m.quick, i)[0] == 'UnboundLocalError'
+    assert looked(m.call, (i,)) == ('looked', (i,))
+";
+
+const METHODS_AND_CLASSES_OF_THE_EXTENSIONS_OWN: &str = "
+api = m.api
+Base, Made, MadeSub = m.Base, m.Made, m.MadeSub
+def kinds():
+    d = Base.__dict__
+    assert type(d['of']).__name__ == 'classmethod_descriptor' and type(d['double']).__name__ == 'method_descriptor'
+    assert type(d['half']).__name__ == 'staticmethod'
+    assert type(Base.of) is type(Base.half) is type(len) is type(Base.of(1).double)
+    b = Base.of(7)
+    assert Base.of.__doc__ == b.of.__doc__ == 'of(n)' + chr(10) * 2 + 'One with a number.'
+    assert b.__twice__.__doc__ == Base.__twice__.__doc__ == 'Twice the number.'
+    assert b.half.__doc__ == Base.half.__doc__ == 'Half of a number.' and b.double.__doc__ is Base.double.__doc__ is None
+    class Sub(Base): pass
+    assert type(Sub.of(3)) is Sub and Sub.of(3).__twice__() == 6 and Sub.half(9) == b.half(9) == 4
+kinds()
+def reads(n):
+    # A method of C's with such a name is read, and called later.
+    b, t = Base.of(4), 0
+    for i in range(n):
+        f = b.__twice__
+        t += f() + b.__twice__() + len(f.__name__)
+        assert getattr(b, '__twice__', None) and hasattr(b, '__twice__') and not hasattr(b, '__thrice__')
+    return t
+assert reads(3000) == 3000 * 25
+class Own(Base):
+    def __twice__(self): return 'own'
+assert [x.__twice__() for x in (Base.of(1), Own.of(1), Base.of(2))] == [2, 'own', 4]
+
+class Told(Made):
+    said = 0
+    def __init__(self, *args): Told.said += 1
+class Quiet(Made): pass
+class Else(Made):
+    def __init__(self, *args): raise ValueError('else')
+def classes(n):
+    # Classes with a metaclass of C's as keys, and one that makes others'.
+    names = {Made: 'made', MadeSub: 'sub', Told: 'told', Num: 'num', int: 'int'}
+    for i in range(n):
+        assert api('dict_get', names, Made) == 'made' and api('dict_get', names, MadeSub) == 'sub'
+        assert api('dict_get', names, Told) == 'told' and api('dict_get', names, Quiet) == 'nothing'
+        assert api('dict_get', names, Num) == 'num' and names[MadeSub] == 'sub' and Quiet not in names
+        assert type(Made()) is type(api('call0', Made)) is MadeSub and type(Made(Quiet)) is Quiet
+        assert type(api('call1', Made, Told)) is Told and Told.said == i * 2 + 1
+        assert type(Made(Told)) is Told and Told.said == i * 2 + 2
+        assert raised(Made, Else) == raised(api, 'call1', Made, Else) == ('ValueError', 'else')
+        for a, b, yes in ((Made, Made, 1), (MadeSub, Made, 1), (Made, MadeSub, 0), (Told, Made, 1), (Told, MadeSub, 0),
+                          (Num, Made, 0), (Made, object, 1), (Made, int, 0), (type(Made), type, 1), (int, Made, 0)):
+            assert api('subtype', a, b) is bool(yes), (a, b)
+classes(300)
+for _ in range(300):
+    # Classes made and let go of, perhaps at the same address.
+    class A(Made): pass
+    class B(MadeSub if _ < 0 else Made): pass
+    assert api('subtype', A, Made) and not api('subtype', A, B) and not api('subtype', B, MadeSub)
+    del A, B
+";
+
+const LISTS_THAT_A_DICTIONARY_KEEPS: &str = "
+api = m.api
+def idle():
+    # Enough calls for the bridge to let be the lists that C let go of.
+    for _ in range(150):
+        api('hash', 1)
+
+def fill(l, n):
+    for i in range(n):
+        l.append(i)
+def store(l, v):
+    for i in range(len(l)):
+        l[i] = v
+def swap(l):
+    for i in range(len(l) // 2):
+        l[i], l[-1 - i] = l[-1 - i], l[i]
+CHANGES = [
+    lambda l: fill(l, 5), lambda l: store(l, 'x'), swap, lambda l: l.pop(), lambda l: l.sort(key=str),
+    lambda l: l.insert(1, 2.5), lambda l: l.extend('ab'), lambda l: l.__setitem__(0, None),
+    lambda l: l.__setitem__(slice(1, 2), [7, 8, 9]), lambda l: l.__delitem__(0), lambda l: l.reverse(),
+    lambda l: l.__iadd__([3]), lambda l: l.__imul__(2), lambda l: l.remove(l[-1]), lambda l: l.clear(),
+]
+def changed():
+    d = api('dict_new', 'l', ['a', 'b', 'c'], 'e', [], 'n', [[1], [2]])
+    l, w = d['l'], ['a', 'b', 'c']
+    # (What C borrows from a dictionary lasts while C has the dictionary, as
+    # it has a module's.)
+    m.keep(d)
+    assert api('lent', None, 'l') == ('a', 'b', 'c')
+    idle()
+    for turn in range(3):
+        for change in CHANGES:
+            if len(w) < 3:
+                l.extend('pqr')
+                w.extend('pqr')
+            change(l)
+            change(w)
+            # (Through the reference that C borrowed, and by asking again.)
+            assert api('lent') == tuple(w) == tuple(l)
+            assert api('lent', None, 'l') == tuple(w)
+            if turn == 1:
+                idle()
+            elif turn == 2:
+                api('dict_poke', d, 'l', turn)
+                if w:
+                    w[0] = turn
+                assert l == w and api('lent') == tuple(w)
+    idle()
+    d['n'][0].append(5)
+    d['e'].append(d['n'])
+    assert api('lent', d, 'e') == ([[1, 5], [2]],) and api('lent', d, 'n') == ([1, 5], [2])
+    m.take()
+
+def replaced():
+    # The list that a dictionary has is another one, or has another holder.
+    l = [1, 2]
+    d, other = api('dict_new', 'l', l), {}
+    m.keep(d, other)
+    idle()
+    assert api('dict_set', other, 'k', l) == 0 and api('dict_set', other, 'j', l) == 0
+    idle()
+    l.append(3)
+    assert api('lent', other, 'k') == api('lent', other, 'j') == api('lent', d, 'l') == (1, 2, 3)
+    api('dict_set', d, 'l', [9])
+    idle()
+    l[0] = 0
+    assert api('lent', d, 'l') == (9,) and api('lent', other, 'k') == (0, 2, 3)
+    del other['k']
+    other.pop('j')
+    idle()
+    # C has it once more, with nothing else to keep its struct.
+    m.keep(l)
+    l.append(4)
+    assert api('kept') == [(0, 2, 3, 4)]
+    m.keep(d)
+    api('dict_set', d, 'l', l)
+    idle()
+    m.hold(l)
+    m.poke(1, 'c')
+    assert l == [0, 'c', 3, 4] == d['l'] == list(api('lent', d, 'l'))
+    m.start()
+    d.clear()
+    idle()
+    l.append(5)
+    assert api('astuple', l) == (0, 'c', 3, 4, 5)
+    m.take()
+
+def many():
+    ds = [api('dict_new', 'l', [i], 'm', [i] * (i % 9)) for i in range(300)]
+    m.keep(*ds)
+    idle()
+    for i in range(0, 300, 7):
+        ds[i]['l'].append(i)
+        ds[i]['m'].append(i)
+    for i, d in enumerate(ds):
+        assert api('lent', d, 'l') == ((i, i) if i % 7 == 0 else (i,))
+        assert len(api('lent', d, 'm')) == i % 9 + (i % 7 == 0)
+    for i, d in enumerate(ds):
+        assert api('dict_poke', d, 'l', -i) and d['l'][0] == -i
+    del ds[::2]
+    m.keep(*ds)
+    idle()
+    for d in ds:
+        d['l'] += [1]
+        assert api('lent', d, 'l') == tuple(d['l'])
+    m.take()
+
+def on_threads():
+    import threading
+    d = api('dict_new', 'l', [0])
+    m.keep(d)
+    idle()
+    def run():
+        for i in range(200):
+            d['l'].append(i)
+            api('hash', i)
+    ts = [threading.Thread(target=run) for _ in range(3)]
+    for t in ts: t.start()
+    for t in ts: t.join()
+    assert len(api('lent', d, 'l')) == 601 and api('lent', d, 'l') == tuple(d['l'])
+    m.take()
+
+for _ in range(12):
+    changed()
+    replaced()
+many()
+on_threads()
+";
+
+const CHECKS_AND_CONVERSIONS: &str = "
+api = m.api
+class WithGet:
+    def __getitem__(self, i): return i
+class Hidden:
+    __getitem__ = None
+class Text(str): pass
+class Raw(bytes): pass
+class Whole:
+    def __index__(self): return 5
+def checked(o):
+    first = api('checks', o)
+    assert first == api('checks', o)
+    return first
+# (A sequence, a mapping, a number, a buffer, an index, callable.)
+for o in [[], [[1], 2], (), 'ab', range(3), WithGet(), Hidden(), Text('a')]:
+    assert checked(o) == (1, 1, 0, 0, 0, 0), o
+for o in [b'a', bytearray(b'a'), memoryview(b'a'), Raw(b'a')]:
+    assert checked(o) == (1, 1, 0, 1, 0, 0), o
+for o in [{}, {'a': 1}]:
+    assert checked(o) == (0, 1, 0, 0, 0, 0), o
+for o in [1, 1 << 80, True, Whole()]:
+    assert checked(o) == (0, 0, 1, 0, 1, 0), o
+for o in [set(), None, object()]:
+    assert checked(o) == (0, 0, 0, 0, 0, 0), o
+assert checked(1.5) == (0, 0, 1, 0, 0, 0)
+assert checked(int) == (0, 0, 0, 0, 0, 1)
+for o in [1.5, float('nan'), 2.0]:
+    assert api('float', o) is o
+for o in [7, 1 << 80]:
+    assert api('number', o) == (o, float(o), 1, 0)
+assert api('number', True) == (1, 1.0, 0, 0)
+assert api('number', Text('12')) == (12, 12.0, 0, 0)
+assert api('float', '1_000.5') == 1000.5 and api('float', Raw(b' 2.5 ')) == 2.5
+for bad in ['1__0', '', 'i', b'x', Raw(b'q')]:
+    try:
+        api('float', bad)
+    except ValueError as e:
+        assert str(e) == 'could not convert string to float: ' + repr(bad), e
+    else:
+        raise AssertionError(bad)
+class Meta(type): pass
+A, B = Meta('A', (), {}), Meta('B', (), {})
+class Same:
+    def __hash__(self): return hash(m.Num)
+    def __eq__(self, other): return other is m.Num
+of = {int: 1, A: 'a', m.Num: 'num', m.Kind: 'kind'}
+def look(k): return api('dict_get', of, k)
+for _ in range(50):
+    assert [look(k) for k in (int, A, B, str, m.Num, m.Row, m.Kind, Same())] == [
+        1, 'a', 'nothing', 'nothing', 'num', 'nothing', 'kind', 'num']
+    assert of[m.Num] == 'num' and m.Row not in of and of[Same()] == 'num'
+";
+
+const ERRORS_TEXTS_AND_BUFFERS: &str = r"
+api = m.api
+class Custom(Exception):
+    made = 0
+    def __init__(self, *args):
+        Custom.made += 1
+        super().__init__('custom', *args)
+class Wants(Exception):
+    def __init__(self, a, b): super().__init__(a, b)
+def errors(n):
+    for i in range(n):
+        for kind in (ValueError, KeyError, RuntimeError, OSError, Custom, UnicodeError):
+            try: api('dropped', kind, 'text', 3)
+            except kind as e:
+                assert type(e) is kind and e.args[-1] == 'text' and e.__context__ is None and e.__cause__ is None
+                assert e.args == (('custom', 'text') if kind is Custom else ('text',))
+                e.args = ('spoiled',)
+                e.note = i
+            else: assert False
+            try: api('raise', kind)
+            except kind as e: assert e.args == (('custom',) if kind is Custom else ()) and not hasattr(e, 'note')
+            try: api('raise', kind, 'text')
+            except kind as e: assert e.args[-1] == 'text' and not hasattr(e, 'note')
+        assert raised(api, 'raise', Wants, 'x')[0] == 'TypeError' and raised(api, 'raise', 5, 'x')[0] == 'SystemError'
+        kept = api('caught', lambda: api('raise', ValueError, 'one'))
+        other = api('caught', lambda: api('raise', ValueError, 'one'))
+        assert kept is not other and kept.args == other.args == ('one',)
+        kept.args = (i,)
+        assert api('caught', lambda: api('raise', ValueError, 'one')).args == ('one',)
+        try:
+            try: api('raise', KeyError, 'first')
+            except KeyError: api('raise', ValueError, 'second')
+        except ValueError as e: assert type(e.__context__) is KeyError and e.__context__.args == ('first',)
+        assert api('caught', lambda: i) == i
+errors(200)
+def texts(n):
+    alive = []
+    for i in range(n):
+        for s in ('', 'a', 'word %d' % i, '\u00e9t\u00e9 %d' % i, '\u4e2d\u6587' * (i % 5), '\U0001f600' + str(i), 'x' * (i % 300), 'a\0b'):
+            data = s.encode()
+            assert api('utf8', s) == data and api('text', data) == s and api('texts', data) == s.split('\0')[0]
+            assert api('concat', s, s) == s + s and hash(api('text', data)) == hash(s) and {s: 1}[api('text', data)] == 1
+            alive.append(api('text', data))
+        for bad in (b'\xff', b'a\xc3', b'\xed\xa0\x80', b'ok\x80ok'):
+            assert raised(api, 'text', bad)[0] == raised(api, 'texts', bad)[0] == 'UnicodeDecodeError'
+        assert raised(api, 'utf8', '\ud800')[0] == 'UnicodeEncodeError' and raised(api, 'utf8', b'x')[0] == 'TypeError'
+        alive = alive[-20:]
+    assert alive[-1] == 'a\0b' and alive[-2] == 'x' * ((n - 1) % 300)
+texts(400)
+def sequences(n):
+    for i in range(n):
+        x = Noted()
+        xs = [x, i, 'a', (i,)]
+        t = api('astuple', xs)
+        assert t == tuple(xs) == api('tuple', xs) and t[0] is x and api('list', xs) == xs and api('list', xs) is not xs
+        assert api('tuple', t) is t and api('list', t) == xs and api('tuple', 'ab') == ('a', 'b')
+        assert api('list', {i: 1}) == [i] and api('list', range(3)) == [0, 1, 2] == api('list', iter([0, 1, 2]))
+        assert api('list', {'a': 1}.items()) == [('a', 1)] and api('tuple', (y for y in xs)) == t
+        assert raised(api, 'list', i)[0] == raised(api, 'tuple', i)[0] == 'TypeError'
+        got = api('list', xs)
+        got.append(i)
+        assert len(xs) == 4 and len(got) == 5
+        dead = Noted.dead
+        x = xs = t = got = None
+        assert Noted.dead == dead + 1
+        assert [api('get', (1, i), k) for k in (0, 1, -1)] == [1, i, i] and api('get', [i, 2], slice(1)) == [i]
+        assert raised(api, 'get', [1], 4) == ('IndexError', 'list index out of range')
+        assert raised(api, 'get', [1], 'x')[0] == 'TypeError'
+sequences(300)
+def iterates(n):
+    for i in range(n):
+        d = {k: k * i for k in (1, 'a', (2,), 2.5)}
+        for x in (d, d.keys(), d.values(), d.items(), [i, 2], (i, 'b'), 'a\u00e9', b'ab', {3, i}, range(i, i + 3),
+                  reversed([1, i]), (y + 1 for y in (i, 2)), map(str, (i, 3)), zip('ab', (i, 1)), enumerate('ab'), [], {}):
+            it = isinstance(x, (type(reversed([])), map, zip, enumerate, type(y for y in ())))
+            want = None if it else list(x)
+            got = api('each', x)
+            assert got == want if not it else len(got) == 2, x
+        assert api('each', d, lambda k: (k, i)) == [(k, i) for k in d]
+        assert raised(api, 'each', d, lambda k: d.setdefault('new %d' % len(d))) == (
+            'RuntimeError', 'dictionary changed size during iteration')
+        xs = [1, 2, 3]
+        assert api('each', xs, lambda x: xs.pop() if x == 1 else x) == [3, 2]
+        assert raised(api, 'each', [1, 0], lambda x: 1 // x)[0] == 'ZeroDivisionError' and raised(api, 'each', i)[0] == 'TypeError'
+        s = {1, 2}
+        assert raised(api, 'each', s, lambda x: s.add(x + 100)) == ('RuntimeError', 'Set changed size during iteration')
+iterates(200)
+import array
+def buffers(n):
+    keep = None
+    for i in range(n):
+        b = bytes([i % 256]) * (i % 9 + 1)
+        assert api('buffer', b, 0) == (b, len(b), 1, 1, 1, None, None, None, b)
+        assert api('buffer', b, 0x8) == (b, len(b), 1, 1, 1, None, len(b), None, b)
+        assert api('buffer', b, 0x1c) == (b, len(b), 1, 1, 1, 'B', len(b), 1, b)
+        assert raised(api, 'buffer', b, 1)[0] == 'BufferError' and api('buffer', b'', 0x1c)[:2] == (b'', 0)
+        a = bytearray(range(12))
+        assert api('buffer', a, 1)[:3] == (bytes(a), 12, 0) and raised(api, 'buffer', i, 0)[0] == 'TypeError'
+        a.append(1); a.pop()
+        for v in (a, a[:0], memoryview(a), memoryview(a)[::2], memoryview(a)[::-1], memoryview(a)[2:9:3],
+                  memoryview(a).cast('B', (3, 4)), memoryview(bytes(a))[1:]):
+            want = memoryview(v).tolist()
+            assert api('view', v) == (sum(want, []) if want and type(want[0]) is list else want)
+        assert api('view', memoryview(a)[::-2], 1) == [12, 10, 8, 6, 4, 2]
+        assert a == bytes(x + x % 2 for x in range(12)), a
+        keep = memoryview(a)[::3]
+        assert api('view', keep) == [0, 4, 6, 10] and api('view', keep, 2) == [2, 6, 8, 12] and a[9] == 12
+        keep.release()
+        assert raised(api, 'view', keep) == ('ValueError', 'operation forbidden on released memoryview object')
+        a.append(5)
+        assert api('view', array.array('B', a)) == list(a)
+        assert api('numbers', i) == (i, -i, i + 0.25) and api('numbers', 1 << 40) == (1 << 40, -(1 << 40), (1 << 40) + 0.25)
+buffers(300)
+def mixed(n):
+    # Dictionaries, strings, and numbers that C is done with, taken up again.
+    alive = []
+    for i in range(n):
+        d = api('dict_new', 'k%d' % i, i + 0.5, i, 'v%d' % i)
+        assert api('dict_get', d, 'k%d' % i) == i + 0.5 and api('dict_get', d, i) == 'v%d' % i
+        alive.append((i, d))
+        if i % 3 == 0:
+            j, old = alive.pop(0)
+            assert old == {'k%d' % j: j + 0.5, j: 'v%d' % j} == api('dict_new', *(z for kv in old.items() for z in kv))
+    for j, d in alive:
+        assert api('dict_next', d) == [('k%d' % j, j + 0.5), (j, 'v%d' % j)]
+mixed(3000)
+";
+
+/// Function objects of a type of the extension's own, as Cython makes them:
+/// called on their object, bound, with keywords, through C, and replaced.
+const NUMBERS_THAT_C_WORKS_OUT: &str = r"
+import math, operator
+class I(int): pass
+class F(float): pass
+class T(str): pass
+api = m.api
+nan = float('nan')
+numbers = [0, 1, -1, 2, -2, 7, -7, 63, 64, 1024, 1025, -1000, 2**30 - 1, 2**30, 1 - 2**30, -2**30,
+           2**31, 2**62, 2**63 - 1, -2**63, 2**64, 10**30, True, False, 0.0, -0.0, 0.5, -2.5, 1e308,
+           1e-320, math.inf, -math.inf, nan, 2.0**53, I(5), F(2.5), 3+4j]
+ops = {'+': operator.add, '-': operator.sub, '*': operator.mul, '/': operator.truediv,
+       '//': operator.floordiv, '%': operator.mod, '&': operator.and_, '|': operator.or_,
+       '^': operator.xor, '>>': operator.rshift}
+def shown(x): return type(x).__name__, repr(x)
+def answer(f, *args):
+    try:
+        return shown(f(*args))
+    except Exception as e:
+        return type(e).__name__
+def in_c(op, a, b):
+    try:
+        once, twice = api('arith', op, a, b)
+    except Exception as e:
+        return type(e).__name__, None
+    return shown(once), twice if twice is None else shown(twice)
+for _ in range(2):
+    for op, f in ops.items():
+        for a in numbers:
+            for b in numbers:
+                once, twice = in_c(op, a, b)
+                assert once == answer(f, a, b), (op, a, b, once)
+                if twice is not None:
+                    assert twice == answer(f, f(a, b), b), (op, a, b, twice)
+    for a in numbers[:21]:
+        for b in (0, 1, 31, 32, 33, 34, 62, 63, 64, 100, True, -1):
+            once, _t = in_c('<<', a, b)
+            assert once == answer(operator.lshift, a, b), (a, b, once)
+tests = [operator.lt, operator.le, operator.eq, operator.ne, operator.gt, operator.ge]
+texts = ['', 'a', 'b', 'ab', 'abc', 'Z', '\xe9', '\uffff', '\U00010000', 'a\0', T('a'), 'a' * 50]
+for values in (numbers[:-1] + ['1', None], texts + [b'a', 1]):
+    for a in values:
+        for b in values:
+            for op, f in enumerate(tests):
+                want = answer(f, a, b)
+                assert answer(api, 'compare', op, a, b) == want, (op, a, b)
+                got = answer(api, 'compare_bool', op, a, b)
+                if a is b and op in (2, 3):
+                    assert got == ('int', '10'[op - 2])
+                elif want == 'TypeError':
+                    assert got == want
+                else:
+                    assert got == ('int', str(int(want[1] == 'True'))), (op, a, b, got)
+for xs in ([1, 2, 3], (5000, 6000), range(10), range(5000, 6000), [1.5, 2.5], [2**62, 2**62, 2**62], [],
+           [1, 2.5, 2**40], {1, 2, 9000}, {7: 1, 8: 2}, (i * i for i in range(100)), [Num(1.0), 2]):
+    want = xs if not isinstance(xs, type((i for i in ()))) else [i * i for i in range(100)]
+    assert repr(api('sum', xs)) == repr(sum(want))
+assert raised(api, 'sum', [1, 'a'])[0] == 'TypeError' and raised(api, 'sum', 5)[0] == 'TypeError'
+";
+
+const MAPS_OVER_C_FUNCTIONS: &str = r"
+import sys
+Func = m.Func
+class P:
+    m = Func('m')
+class Picky:
+    def __init__(self, n, error): self.n, self.error = n, error
+    def __bool__(self):
+        self.n -= 1
+        if self.n == -1: raise self.error
+        return True
+def over(f, xs):
+    out = []
+    for x in map(f, xs): out.append(x)
+    return out
+def names(f, xs):
+    # The callee's result is dropped, and the loop has more than one local.
+    k = 0
+    for k, x in enumerate(xs): pass
+    for x in map(f, xs): k += 1
+    return k
+f, o = Func('f'), P()
+g = o.m
+for _ in range(300):
+    for xs in ([1, 2, 3], (4, 5.5), range(3), range(9000, 9003), [], 'ab', {1: 2}, iter([o, None])):
+        ys = list(xs) if not hasattr(xs, '__next__') else [o, None]
+        assert over(f, xs) == [('f', (x,), {}) for x in ys]
+        if not hasattr(xs, '__next__'):
+            assert over(g, xs) == [('m', (o, x), {}) for x in ys]
+            assert over(m.truth, xs) == [m.truth(x) for x in ys]
+            assert names(f, xs) == names(repr, xs)
+# An error in C, at its line, with the items before it seen; and one that ends
+# the loop as an iterator's own end does.
+def until(error, n):
+    seen, it = 0, map(m.truth, [Picky(n, error)] * 6)
+    try:
+        for x in it: seen += 1
+    except Exception as e:
+        tb = e.__traceback__
+        return seen, type(e).__name__, tb.tb_lineno - tb.tb_frame.f_code.co_firstlineno, len(list(it))
+    return seen, None, len(list(it))
+for _ in range(300):
+    assert until(ValueError('x'), 3) == (3, 'ValueError', 3, 2)
+    assert until(StopIteration(), 2) == (2, None, 3)
+    assert until(None, 6) == (6, None, 0)
+# A function that steps the very map that calls it.
+class Steps:
+    def __bool__(self):
+        self.got.append(next(self.it, 'end'))
+        return True
+def stepping():
+    s = Steps()
+    s.got, s.it = [], None
+    s.it = it = map(m.truth, [s, 1, s, 2, 3])
+    n = 0
+    for x in it: n += 1
+    return n, s.got
+for _ in range(300):
+    assert stepping() == (3, [1, 1]), stepping()
+# The caller's frame, seen from code that C calls.
+class Looks:
+    def __bool__(self):
+        self.seen = sys._getframe(1).f_code.co_name, sys._getframe(1).f_locals['tag']
+        return True
+def looked(v, tag):
+    for x in map(m.truth, [v, v]): pass
+    return v.seen
+for i in range(300):
+    assert looked(Looks(), i) == ('looked', i)
+";
+
+const FUNCTIONS_OF_THE_EXTENSIONS_OWN: &str = r#"
+import sys, types
+Func, Host = m.Func, m.Host
+
+class P:
+    m = Func('m')
+    def __init__(self, v=0): self.v = v
+class Q(P):
+    pass
+class S:
+    __slots__ = ('v',)
+    m = Func('s')
+class Hooked:
+    m = Func('h')
+    def __getattr__(self, name): return name
+class Named:
+    m = Func('g')
+    def __getattribute__(self, name):
+        return len if name == 'm' else object.__getattribute__(self, name)
+for name in ('m', 'k', 'gone'):
+    m.host(name, Func(name))
+class Sub(Host):
+    def twice(self, x): return self.m(x), self.k(x, y=x)
+
+def calls(o, name, n):
+    # A method called on its object, with and without keywords.
+    for i in range(n):
+        assert o.m() == (name, (o,), {})
+        assert o.m(i) == (name, (o, i), {})
+        assert o.m(i, k=2) == (name, (o, i), {'k': 2})
+        assert o.m(k=i, j='x') == (name, (o,), {'k': i, 'j': 'x'})
+        assert o.m(1, 2, 3, 4, 5, 6, 7, 8, i, k=1) == (name, (o, 1, 2, 3, 4, 5, 6, 7, 8, i), {'k': 1})
+        assert o.m(*(i, 2), **{'z': i}) == (name, (o, i, 2), {'z': i})
+for o, name in ((P(), 'm'), (Q(), 'm'), (S(), 's'), (Hooked(), 'h'), (Host(), 'm'), (Sub(), 'm')):
+    calls(o, name, 400)
+
+def bound(o, name, n):
+    # The method read as a value, and called later.
+    kind = types.MethodType
+    for i in range(n):
+        f = o.m
+        assert type(f) is kind and f.__self__ is o and f.__func__ is type(o).m
+        assert f(i) == (name, (o, i), {}) and f(i, k=1) == (name, (o, i), {'k': 1}) and f() == (name, (o,), {})
+        assert f == o.m and hash(f) == hash(o.m)
+    f = o.m
+    for i in range(n):
+        assert f(i, k=i) == (name, (o, i), {'k': i})
+    assert list(map(f, range(n))) == [(name, (o, i), {}) for i in range(n)]
+for o, name in ((P(), 'm'), (Q(), 'm'), (S(), 's'), (Hooked(), 'h'), (Host(), 'm'), (Sub(), 'm')):
+    bound(o, name, 300)
+
+def through_the_class(n):
+    f, o = P.m, P()
+    for i in range(n):
+        assert P.m is f and P.m(o, i) == ('m', (o, i), {}) and f(i, a=i) == ('m', (i,), {'a': i})
+        assert Host.m('x', b=i) == ('m', ('x',), {'b': i})
+        assert Q.m() == ('m', (), {})
+through_the_class(400)
+
+def shadowed(n):
+    # An object's own attribute goes first.
+    out = []
+    for i in range(n):
+        p = P(i)
+        if i % 3 == 0:
+            p.m = lambda *a, i=i, **k: ('own', i, a, k)
+        out.append(p.m(i, k=1))
+        out.append(p.m(i))
+    for i in range(n):
+        a, b = out[2 * i], out[2 * i + 1]
+        if i % 3 == 0:
+            assert a == ('own', i, (i,), {'k': 1}) and b == ('own', i, (i,), {})
+        else:
+            assert a[0] == b[0] == 'm' and a[1][1:] == b[1][1:] == (i,) and a[1][0].v == i
+shadowed(600)
+
+def hooks(n):
+    o = Named()
+    for i in range(n):
+        assert o.m('abc') == 3
+hooks(300)
+
+def replaced(n):
+    # The class's attribute changes under the loop.
+    class C:
+        m = Func('first')
+    c, out = C(), []
+    for i in range(n):
+        out.append(c.m(i, k=i)[0] if i % 2 else c.m(i)[0])
+        if i == n // 4:
+            C.m = Func('second')
+        elif i == n // 2:
+            C.m = lambda self, x, k=None: ('third', x, k)
+        elif i == 3 * n // 4:
+            C.m = property(lambda self: lambda x, k=None: ('fourth', x))
+        elif i == 7 * n // 8:
+            C.m = Func('fifth')
+    return [x for i, x in enumerate(out) if i == 0 or out[i - 1] != x]
+for n in (80, 800, 4000):
+    assert replaced(n) == ['first', 'second', 'third', 'fourth', 'fifth'], replaced(n)
+
+def failing(o, n):
+    said = 0
+    for i in range(n):
+        try:
+            o.m(1, fail=i)
+        except ValueError as e:
+            said += e.args == (i,)
+        try:
+            o.named(fail=i)
+        except ValueError as e:
+            said += e.args == (i,)
+        except AttributeError:
+            said += 1
+    return said
+assert failing(P(), 300) == failing(Host(), 300) == failing(Sub(), 300) == 600
+
+def usual(n):
+    # Methods from a type's table, of the two conventions that take keywords.
+    h, s = Host(), Sub()
+    named, packed = h.named, s.packed
+    for i in range(n):
+        assert h.named(i, k=2) == (7, (i,), {'k': 2}) == named(i, k=2)
+        assert s.named(1, 2, 3, 4, 5, 6, 7, i, k=2) == (7, (1, 2, 3, 4, 5, 6, 7, i), {'k': 2})
+        assert h.packed(i, k=2, j=i) == ((i,), {'k': 2, 'j': i})
+        assert packed(k=i) == ((), {'k': i}) and h.packed() == ((), None)
+        assert Host.named(h, a=i) == (7, (), {'a': i})
+        assert m.call(add, a=i, b=2) == i + 2
+        assert s.twice(i) == (('m', (s, i), {}), ('k', (s, i), {'y': i}))
+usual(400)
+assert raised(lambda: Host.named(3, a=1)) == ('TypeError', "descriptor 'named' for '_values.Host' objects doesn't apply to a 'int' object")
+assert raised(lambda: Host.named()) is not None
+
+def from_c(n):
+    # C calls the methods by name, and by what the class has.
+    h, p, s, q = Host(), P(), Sub(), S()
+    for i in range(n):
+        for o, name in ((h, 'm'), (p, 'm'), (s, 'm'), (q, 's')):
+            assert m.method(o, 'm', i) == (name, (o, i), {}) and m.method(o, 'm') == (name, (o,), {})
+            f = m.special(o, 'm')
+            assert f.__self__ is o and f(i) == (name, (o, i), {})
+            assert m.with_dict(f, (i, 2)) == (name, (o, i, 2), {}) == m.with_dict(f, (i, 2), {})
+            assert m.with_dict(f, (i,), {'k': i}) == (name, (o, i), {'k': i})
+        assert m.special(h, 'missing') == 'nothing' and m.special(p, '__init__')(i) is None and p.v == i
+        assert m.with_dict(add, (i, 1)) == i + 1 == m.with_dict(add, (i,), {'b': 1})
+from_c(300)
+assert m.method(Hooked(), 'm', 1)[0] == 'h' and raised(m.method, Host(), 'missing')[0] == 'AttributeError'
+
+def looked_up_again():
+    # What C finds in a class is what it holds now.
+    class C:
+        x = 1
+        def f(self): return 'f'
+    c = C()
+    for i in range(50):
+        assert m.special(c, 'x') == C.x and m.special(c, 'f')() == C.f(c)
+        C.x = i
+        assert m.special(c, 'x') == i
+        if i == 20:
+            C.f = lambda self: 'g'
+        if i == 40:
+            del C.x
+            assert m.special(c, 'x') == 'nothing'
+            C.x = 5
+    class D(C): pass
+    assert m.special(D(), 'x') == 49
+    D.x = 'own'
+    assert m.special(D(), 'x') == 'own' and m.special(c, 'x') == 49
+    del D.x
+    assert m.special(D(), 'x') == 49
+looked_up_again()
+
+def counted(n):
+    # Nothing keeps the arguments, the objects, or the functions.
+    arg, o, h = Noted(), P(), Host()
+    before = [sys.getrefcount(x) for x in (arg, o, h, P.m, Host.m)]
+    for i in range(n):
+        o.m(arg), o.m(arg, k=arg), h.m(arg), h.m(k=arg), h.named(arg, k=arg), h.packed(arg, k=arg)
+        f = o.m
+        f(arg), f(arg, k=arg), m.method(h, 'm', arg), m.special(o, 'm')(arg), m.with_dict(f, (arg,))
+        try:
+            o.m(fail=arg)
+        except ValueError:
+            pass
+    del f
+    after = [sys.getrefcount(x) for x in (arg, o, h, P.m, Host.m)]
+    # (The code that ran may keep the functions, each a few times.)
+    assert before[:3] == after[:3] and max(after[3:]) < max(before[3:]) + 50, (before, after)
+    was = Noted.dead
+    for i in range(n):
+        P().m(Noted()), P().m(k=Noted()), Sub().m(Noted()), Host().named(Noted(), k=Noted())
+    assert Noted.dead == was + 5 * n
+counted(500)
+
+def named_reads(n):
+    # getattr and hasattr of a C method, on the type's own objects and on a
+    # subclass's, whose instances and class may have the name themselves.
+    class Own(Host):
+        def packed(self, *a, **k): return 'own', a
+    h, s, o, r = Host(), Sub(), Own(), Row(3)
+    for i in range(n):
+        f = getattr(h, 'named', None)
+        assert f(i, k=1) == (7, (i,), {'k': 1}) and f.__self__ is h
+        assert getattr(s, 'named')(i) == (7, (i,), {}) and getattr(o, 'packed', None)(i) == ('own', (i,))
+        assert hasattr(h, 'named') and hasattr(s, 'packed') and not hasattr(h, 'nothing')
+        assert getattr(h, 'nothing', i) == i and getattr(h, 'm', None)(i) == ('m', (h, i), {})
+        assert getattr(m.Bare(), 'three', None)() == 3
+        q = Sub()
+        if i % 2:
+            q.named = i
+        assert getattr(q, 'named', None) == (i if i % 2 else q.named)
+    Own.named = len
+    assert getattr(o, 'named', None)([1, 2]) == 2 and getattr(h, 'named')(1) == (7, (1,), {})
+named_reads(400)
+
+def natives(n):
+    # C calls the VM's own functions and methods, found by name or bound.
+    import threading
+    lock, rlock, xs, d, seen = threading.Lock(), threading.RLock(), [], {}, []
+    class L(list):
+        def append(self, x):
+            seen.append(x)
+            list.append(self, x)
+    own = L()
+    for i in range(n):
+        for k in (lock, rlock):
+            leave = m.special(k, '__exit__')
+            assert m.special(k, '__enter__')() is True and (k is rlock or k.locked())
+            assert leave.__self__ is k
+            assert m.with_dict(leave, (None, None, None)) is None
+        assert not lock.locked()
+        m.method(xs, 'append', i), m.call(xs.append, -i), m.method(d, 'setdefault', i), m.method(own, 'append', i)
+        assert m.call(len, xs) == 2 * i + 2 and m.call(d.get, i, 3) is None and m.call(d.get, -1, 3) == 3
+        assert m.call(max, 1, i, 2) == max(1, i, 2) and m.call(isinstance, i, int) is True
+        assert m.call('-'.join, ['a', 'b']) == 'a-b' and m.call(sorted, [2, 1], reverse=False) == [1, 2]
+        assert m.call(sum, [Num(1), Num(2)], Num(0)) == Num(3)
+    assert xs == [x for i in range(n) for x in (i, -i)] and seen == own == list(range(n))
+    assert raised(m.call, xs.append) is not None and raised(m.call, len, 3)[0] == 'TypeError'
+    assert raised(m.call, lock.release)[0] == 'RuntimeError' and raised(m.call, [].pop) == ('IndexError', 'pop from empty list')
+natives(400)
+
+def parsed(n):
+    parsed, plain, wrong = m.parsed, m.plain, []
+    for i in range(n):
+        assert parsed(i) == (i, None, 0.5, None) and parsed(i, 2, last=i) == (i, 2, 0.5, i)
+        assert parsed(last=1, size=i, second=2, first=i) == (i, 2, float(i), 1)
+        assert parsed(first=abs, second=-i) == (i, -i, 0.5, None)
+        assert plain(i, b=2) == (i, 2) and plain(b=i, a=3) == (3, i) and plain(i) == (i, 0)
+        try:
+            plain(i, c=2)
+        except TypeError as e:
+            wrong.append(str(e))
+    assert set(wrong) == {"this function got an unexpected keyword argument 'c'"} and len(wrong) == n
+    for f, said in (
+        (lambda: parsed(), "parsed() missing required argument 'first' (pos 1)"),
+        (lambda: parsed(size=2), "parsed() missing required argument 'first' (pos 1)"),
+        (lambda: parsed(1, first=2), "argument for parsed() given by name ('first') and position (1)"),
+        (lambda: parsed(1, 2, second=2), "argument for parsed() given by name ('second') and position (2)"),
+        (lambda: parsed(1, second=2, other=3), "parsed() got an unexpected keyword argument 'other'"),
+        (lambda: parsed(1, other=3, second=2), "parsed() got an unexpected keyword argument 'other'"),
+        (lambda: parsed(1, 2, 3, 4), "parsed() takes at most 3 positional arguments (4 given)"),
+        (lambda: parsed(1, 2, 3, 4, 5), "parsed() takes at most 4 arguments (5 given)"),
+        (lambda: plain(1, 2, 3), "function takes at most 2 arguments (3 given)"),
+        (lambda: plain(a=1, b=2, c=3), "function takes at most 2 keyword arguments (3 given)"),
+        (lambda: plain(b=3), "function missing required argument 'a' (pos 1)"),
+        (lambda: plain(1, a=3), "argument for function given by name ('a') and position (1)"),
+    ):
+        assert raised(f) == ('TypeError', said), (raised(f), said)
+parsed(400)
+
+assert m.blocks() == 49
+"#;
+
+const FORMATS_NUMBERS_AND_METACLASSES: &str = r#"
+import array, sys, warnings
+
+class Ix:
+    def __init__(self, v): self.v = v
+    def __index__(self): return self.v
+
+def units(n):
+    c = m.convert
+    big, arr = 2 ** 64 + 5, array.array('b', [1, 2])
+    def says(unit, *args): return raised(c, unit, *args)
+    int_error = "'%s' object cannot be interpreted as an integer"
+    for i in range(n):
+        # Those with a range, and those that wrap.
+        for unit, least, most in (('b', 0, 255), ('h', -2 ** 15, 2 ** 15 - 1), ('i', -2 ** 31, 2 ** 31 - 1)):
+            assert c(unit, least) == least and c(unit, Ix(most)) == most
+            kind = {'b': 'unsigned byte', 'h': 'signed short', 'i': 'signed'}[unit]
+            assert says(unit, least - 1) == ('OverflowError', kind + ' integer is less than minimum')
+            assert says(unit, most + 1) == ('OverflowError', kind + ' integer is greater than maximum')
+            assert says(unit, 1.5) == ('TypeError', int_error % 'float')
+        for unit, bits in (('B', 8), ('H', 16), ('I', 32), ('K', 64)):
+            assert c(unit, -1) == 2 ** bits - 1 and c(unit, big) == 5 and c(unit, Ix(big)) == 5
+        assert says('K', 1.5) == ('TypeError', 'argument 1 must be int, not float')
+        assert c('L', -2 ** 63) == -2 ** 63 and says('L', 2 ** 63) == ('OverflowError', 'int too big to convert')
+        assert c('n', 9) == 9 and says('n', 2 ** 63) == ('OverflowError', 'Python int too large to convert to C ssize_t')
+        assert c('d', 3) == 3.0 and c('D', 3) == 3 + 0j and c('D', 1 + 2j) == 1 + 2j
+        assert says('d', 'x') == says('D', 'x') == ('TypeError', 'must be real number, not str')
+        assert c('p', []) == 0 and c('p', 'x') == 1
+        # One character.
+        assert c('c', b'q') == b'q' == c('c', bytearray(b'q')) and c('C', '\u20ac') == '\u20ac'
+        assert says('c', 'q') == ('TypeError', 'argument 1 must be a byte string of length 1, not str')
+        assert says('c', b'qq')[1] == 'argument 1 must be a byte string of length 1, not a bytes object of length 2'
+        assert says('C', 'qq')[1] == 'argument 1 must be a unicode character, not a string of length 2'
+        # Text and bytes.
+        assert c('s', 'text') == 'text' and c('z', None) is None and c('y', b'ab') == b'ab'
+        assert says('s:name', b'x') == ('TypeError', 'name() argument 1 must be str, not bytes')
+        assert says('z', 5)[1] == 'argument 1 must be str or None, not int' and says('s;own words', 5) == ('TypeError', 'own words')
+        assert says('s', 'a\0b') == ('ValueError', 'embedded null character')
+        assert says('y', b'a\0b') == ('ValueError', 'embedded null byte')
+        for unit in 's#', 'y#':
+            assert c(unit, b'a\0b') == b'a\0b'
+            assert says(unit, 5) == ('TypeError', "a bytes-like object is required, not 'int'")
+            assert says(unit, bytearray(b'x'))[1] == 'argument 1 must be read-only bytes-like object, not bytearray'
+            assert says(unit, arr)[0] == 'TypeError'
+        assert c('s#', '\xe9') == b'\xc3\xa9' and says('y', 'x') == ('TypeError', "a bytes-like object is required, not 'str'")
+        assert c('y*', b'ab') == (b'ab', 1) and c('y*', arr) == (b'\1\2', 0) and c('s*', 'ab') == (b'ab', 1)
+        assert c('w*', bytearray(b'ab')) == (b'ab', 0)
+        assert says('w*', b'ab')[1] == 'argument 1 must be read-write bytes-like object, not bytes'
+        assert says('y*', memoryview(b'abcd')[::2])[0] == 'BufferError'
+        assert c('es', '\xe9') == b'\xe9' and says('es', 'a\0')[1] == 'argument 1 must be encoded string without null bytes, not str'
+        assert says('es', b'x')[1] == 'argument 1 must be str, not bytes' and c('et', b'x') == b'x'
+        assert says('et', 5)[1] == 'argument 1 must be str, bytes or bytearray, not int'
+        # Objects.
+        d = {}
+        assert c('O!', d) is d and says('O!', [])[1] == 'argument 1 must be dict, not list'
+        assert c('O&', d) is d and says('O&', None) == ('SystemError', 'argument 1 (unspecified)')
+        assert says('U', 5)[1] == 'argument 1 must be str, not int' and says('S', 'x')[1] == 'argument 1 must be bytes, not str'
+        assert says('Y', b'x')[1] == 'argument 1 must be bytearray, not bytes' and c('O', d) is d
+        # How many.
+        assert c('|s') == 'none' and says('s:f') == ('TypeError', 'f() takes exactly 1 argument (0 given)')
+        assert says('|s:f', 1, 2)[1] == 'f() takes at most 1 argument (2 given)' and says('s')[1] == 'function takes exactly 1 argument (0 given)'
+        # Items within items.
+        assert c('(i(si))', (1, ('a', 3))) == (1, ('a', 3))
+        assert says('(i(si)):g', (1, ('a', 'b'))) == ('TypeError', "'str' object cannot be interpreted as an integer")
+        assert says('(i(si)):g', (1, (2, 3)))[1] == 'g() argument 1, item 1, item 0 must be str, not int'
+        assert says('(i(si)):g', 5)[1] == 'g() argument 1 must be 2-item tuple, not int'
+        assert says('(i(si)):g', (1,))[1] == 'g() argument 1 must be tuple of length 2, not 1'
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter('always')
+        assert c('(i(si))', [1, ('a', 3)]) == (1, ('a', 3))
+    assert [str(w.message) for w in seen] == ['argument must be 2-item tuple, not list']
+units(60)
+
+def cleaned_up(n):
+    a = Noted()
+    before = sys.getrefcount(a)
+    for i in range(n):
+        for args, e in (
+            ((a, b'x', 'y', a, 'z'), TypeError), ((a, b'x', 'y', None, 3), SystemError), ((a, 5, 'y', a, 3), TypeError),
+            ((a, b'x', 5, a, 3), TypeError), ((None, b'x', 'y', a, 3), SystemError),
+        ):
+            assert m.cleaned(*args) == (e, (0, 1, 1, 1))
+    del args
+    assert sys.getrefcount(a) == before
+cleaned_up(60)
+
+def names_and_old_ways(n):
+    f, p = m.by_name, m.parse
+    for i in range(n):
+        assert f(1, 2) == f(1, b=2) == (1, 2, '-', -1) and f(1, 2, 's', d=4) == (1, 2, 's', 4)
+        assert raised(f) == ('TypeError', 'by_name() takes at least 1 positional argument (0 given)')
+        assert raised(f, 1) == ('TypeError', "by_name() missing required argument 'b' (pos 2)")
+        assert raised(f, 1, 2, 's', 4) == ('TypeError', 'by_name() takes at most 3 positional arguments (4 given)')
+        assert raised(f, 1, 2, 5) == ('TypeError', 'by_name() argument 3 must be str, not int')
+        assert raised(lambda: f(1, 2, b=5)) == ('TypeError', "argument for by_name() given by name ('b') and position (2)")
+        assert raised(lambda: f(1, 2, z=5)) == ('TypeError', "by_name() got an unexpected keyword argument 'z'")
+        assert p('room', 'abcd') == (b'abcd', 1)
+        assert raised(p, 'room', 'abcde') == ('ValueError', 'encoded string too long (5, maximum length 4)')
+        assert p('i', 5) == 5 and raised(p, 'i', (5,)) == ('TypeError', "'tuple' object cannot be interpreted as an integer")
+        assert p('(', (1, 2)) == (1, 2) and raised(p, '(', 5) == ('TypeError', 'argument must be 2-item tuple, not int')
+        assert raised(p, '2', (1, 2)) == ('SystemError', 'old style getargs format uses new features')
+        assert p('few', (1,)) == (1, 1) and p('few', (1, 2)) == (1, 2)
+        assert raised(p, 'few', ()) == ('TypeError', 'few expected at least 1 argument, got 0')
+        assert raised(p, 'few', (1, 2, 3)) == ('TypeError', 'few expected at most 2 arguments, got 3')
+        assert m.built() == [None, None, None, (1, 2), {'k': True}, 'hey!', 'u', ()]
+names_and_old_ways(60)
+
+def numbers_of_c(n):
+    f = m.number
+    for i in range(n):
+        for which, name, small in ((0, 'C long', 0), (4, 'C ssize_t', 0)):
+            assert f(which, -5) == -5 and raised(f, which, 2 ** 70) == ('OverflowError', 'Python int too large to convert to ' + name)
+        assert f(0, Ix(3)) == f(1, Ix(3)) == f(6, Ix(3)) == f(7, Ix(3)) == f(9, Ix(3)) == 3 == f(5, 3)
+        assert raised(f, 0, 1.5) == ('TypeError', "'float' object cannot be interpreted as an integer")
+        for which in 2, 3, 4, 5:
+            assert raised(f, which, 1.5) == raised(f, which, Ix(3)) == ('TypeError', 'an integer is required')
+        assert raised(f, 2, -1) == ('OverflowError', "can't convert negative value to unsigned int")
+        assert raised(f, 3, -1) == ('OverflowError', "can't convert negative int to unsigned")
+        assert raised(f, 5, -1) == ('OverflowError', "can't convert negative value to size_t")
+        assert raised(f, 3, 2 ** 64) == ('OverflowError', 'int too big to convert') and f(3, 2 ** 64 - 1) == -1
+        assert f(6, 2 ** 64 + 7) == 7 and f(6, -2 ** 64 - 7) == -7
+        assert f(7, 2 ** 70) == 2 ** 63 - 1 and f(7, -2 ** 70) == -2 ** 63
+        assert raised(f, 8, 2 ** 70) == ('IndexError', "cannot fit 'int' into an index-sized integer")
+        assert raised(f, 9, 2 ** 31) == ('OverflowError', 'Python int too large to convert to C int')
+numbers_of_c(60)
+
+def classes_of_c():
+    # A metaclass of C's makes the class, with bases and data of its own.
+    Tagged, Message = m.Tagged, m.Message
+    ran = []
+    class Python:
+        pass
+    class A(metaclass=Tagged):
+        TAG = 'a'
+    assert type(A) is Tagged and A.__bases__ == (Message,) and A.c_tag == 'a' == A.TAG
+    assert A().mark() == 77 and isinstance(A(), Message)
+    assert raised(lambda: Tagged('B', (), {})) == ('TypeError', 'no TAG in B')
+    class Sub(Tagged):
+        def __init__(cls, *args): ran.append(args[0])
+    class C(metaclass=Sub):
+        TAG = 'c'
+    # (What C makes is a `Tagged`, so `Sub.__init__` has no part in it.)
+    assert type(C) is Tagged and C.c_tag == 'c' and ran == []
+    keep = [Tagged('K%d' % i, (Python,), {'TAG': i}) for i in range(300)]
+    assert [k.c_tag for k in keep] == list(range(300)) and all(k().mark() == 77 for k in keep)
+    assert Tagged.__basicsize__ > type.__basicsize__ > object.__basicsize__ and Message.__basicsize__ == 24
+classes_of_c()
+
+def places_in_a_dictionary():
+    # While C has a dictionary, what is in it stays where it is, and nothing
+    # else is there.
+    class Own: pass
+    for make in dict, list, set, Own, lambda: (Own(),), lambda: Own().__init__:
+        for i in range(50):
+            d = {k: make() for k in 'abcde'}
+            places = m.places(d, tuple(d) * 2)
+            assert len(set(places)) == 5 and places[:5] == places[5:]
+places_in_a_dictionary()
+
+def attributes_by_slots(n):
+    # A type's own slots read and store the attributes of its objects.
+    dead = []
+    class Dies:
+        def __init__(self, tag): self.tag = tag
+        def __del__(self): dead.append(self.tag)
+    class Sub(m.PairOwn):
+        def __setattr__(self, name, value):
+            super().__setattr__(name, (value,))
+    class Fall(m.PairOwn):
+        def __getattr__(self, name): return name * 2
+    def store(p, v):
+        p.x = v
+        p.y = p.x
+        return p.y
+    def fail(p, name):
+        try:
+            if name == 'read': p.nothing
+            elif name == 'store': p.nothing = 1
+            else: p.call = fails
+        except (AttributeError, KeyError) as e:
+            return type(e).__name__, str(e)
+    def fails(p): raise KeyError('no')
+    def swap(p):
+        p.x = 'swapped'
+    for make in m.Pair, m.PairOwn, Fall:
+        for i in range(n):
+            p = make()
+            v = [i]
+            assert store(p, v) is v and p.x is v and store(p, i * 0.5) == i * 0.5 and store(p, 's%d' % i) == 's%d' % i
+            p.x = Dies(i)
+            assert p.x.tag == i and dead == []
+            make_y = p.y = Dies(-i)
+            del make_y
+            p.y = None
+            assert dead == [-i]
+            p.call = swap
+            assert dead == [-i, i] and p.x == 'swapped' and p.y is None
+            dead.clear()
+            assert fail(p, 'call') == ('KeyError', "'no'")
+            if make is not Fall:
+                assert fail(p, 'read') == ('AttributeError', "'_values.%s' object has no attribute 'nothing'" % make.__name__)
+            else:
+                assert p.nothing == 'nothingnothing'
+            for q in (p, make()):
+                for k in range(4):
+                    q.x = q.y = k
+                assert (q.x, q.y) == (3, 3)
+            del p.x
+            assert raised(getattr, p, 'x')[0] == 'AttributeError' if make is not Fall else p.x == 'xx'
+        s = Sub()
+        s.x = 1
+        assert s.x == (1,)
+attributes_by_slots(60)
+
+def classes_stay():
+    # The class of an object that C made.
+    for i in range(60):
+        n = m.Num(i)
+        assert raised(setattr, n, '__class__', 1) == ('TypeError', "__class__ must be set to a class, not 'int' object")
+        assert raised(setattr, n, '__class__', m.Row) == ('TypeError', '__class__ assignment only supported for mutable types or ModuleType subclasses')
+        assert raised(delattr, n, '__class__')[0] == 'TypeError' and type(n) is m.Num is n.__class__
+classes_stay()
+
+def no_room():
+    # An object without a `__dict__` has no attribute but its type's.
+    class Sub(m.PairOwn): pass
+    class Slim(m.PairOwn): __slots__ = ('z',)
+    class Text(Sub): __slots__ = ()
+    for i in range(60):
+        for T in m.Pair, m.PairOwn:
+            p, of = T(), "'_values.%s' object" % T.__name__
+            assert raised(setattr, p, 'other', 1) == raised(delattr, p, 'other') == ('AttributeError', of + " has no attribute 'other'")
+            assert raised(setattr, p, '__init__', 1) == raised(delattr, p, '__init__') == ('AttributeError', of + " attribute '__init__' is read-only")
+            assert raised(lambda: p.__dict__) == ('AttributeError', of + " has no attribute '__dict__'") and not hasattr(p, '__dict__')
+        for p, name in (m.Num(1), 'item'), (m.Row(3), '__len__'), (m.Kind(m.Num), '__init__'):
+            of = "'_values.%s' object" % type(p).__name__
+            for f, args in (setattr, (p, 'other', 1)), (delattr, (p, 'other')):
+                assert raised(f, *args) == ('AttributeError', of + " has no attribute 'other' and no __dict__ for setting new attributes")
+            assert raised(setattr, p, name, 1) == ('AttributeError', of + " attribute '%s' is read-only" % name)
+        s = Sub()
+        s.other = s.more = i
+        assert s.other == i and s.__dict__ == {'other': i, 'more': i}
+        s.x = 5
+        assert s.x == 5 and 'x' not in s.__dict__
+        del s.other
+        assert not hasattr(s, 'other') and s.__dict__ == {'more': i}
+        z = Slim()
+        z.z, z.x = i, 2
+        assert (z.z, z.x) == (i, 2) and not hasattr(z, '__dict__')
+        assert raised(setattr, z, 'other', 1)[0] == 'AttributeError'
+        t = Text()
+        t.other = i
+        assert t.other == i and t.__dict__ == {'other': i}
+no_room()
+
+def ends():
+    # An object of a type that a spec made lets go of what it holds.
+    import gc, weakref
+    class K: pass
+    def held(make):
+        k = K()
+        r = weakref.ref(k)
+        o = make(k)
+        del k
+        gc.collect() if first else None
+        assert r() is not None
+        del o
+        if r() is not None: gc.collect()
+        return r() is None
+    class Sub(m.Holder): pass
+    class SubCloser(m.Closer): pass
+    m.gone()
+    calls = []
+    for i in range(60):
+        first = i < 2
+        for T in m.Holder, m.Closer, m.Ender, Sub, SubCloser:
+            assert held(T), T
+            assert m.gone() == (T is not m.Ender), T
+        for T in m.Closer, m.Ender, SubCloser:
+            o = T(lambda: calls.append(i))
+            assert calls == []
+            del o
+            if not calls: gc.collect()
+            assert calls == [i], T
+            calls.clear()
+        assert m.gone() == 2 and m.risen() is None
+        for T in m.Closer, m.Ender:
+            o = T(lambda: calls.append(i) is None)
+            del o
+            assert calls == [i] and m.gone() == 0
+            o = m.risen()
+            assert type(o) is T
+            del o
+            assert calls == [i] and m.gone() == (T is m.Closer) and m.risen() is None
+            calls.clear()
+        l = [m.Holder(m.Holder(m.Holder())) for _ in range(3)]
+        assert m.gone() == 0
+        l.clear()
+        assert m.gone() == 9
+ends()
+
+def slots_by_number():
+    # Each slot of a spec is the one that its number says.
+    for i in range(60):
+        a = b = m.Closer()
+        assert a @ 1 == ('@', '_values.Closer', 'int') and 1 @ a == ('@', 'int', '_values.Closer')
+        a @= [i]
+        assert a is b
+        for x in m.Holder(), m.Ender():
+            assert raised(lambda: x @ 1)[0] == raised(lambda: 1 @ x)[0] == 'TypeError'
+            assert not m.vectored(x) and raised(x) == ('TypeError', "'%s' object is not callable" % ('_values.' + type(x).__name__))
+        assert m.vectored(m.Holder)
+slots_by_number()
+
+def as_keys():
+    # Extension objects as keys, compared by their type's slots or as themselves.
+    for i in range(100, 160):
+        for make in m.Num, lambda i: m.Closer(), lambda i: m.Pair():
+            a, b, other = make(i), make(i), make(i + 1)
+            same = a == b
+            assert same == (make is m.Num) and (a != b) == (not same) and a == a and not a != a
+            assert (a == other, a != other, a == None, a != 'x', a == 5000, 1.5 == a) == (False, True, False, True, False, False)
+            d = {a: 'a', other: 'o'}
+            assert d[a] == 'a' and d[other] == 'o' and (b in d) == same == (b in {a}) and d.get(b) == ('a' if same else None)
+            d[b] = 'b'
+            assert len(d) == 3 - same and d[b] == 'b' and d.setdefault(b, 0) == 'b' and d.pop(b) == 'b'
+            assert raised(lambda: d[b])[0] == 'KeyError' and [b].count(a) == same and (a in [other, b]) == same
+as_keys()
+
+def bytes_read():
+    class B(bytes): pass
+    for i in range(300):
+        for x in b'', b'a', b'some text', bytes([i % 255 + 1]) * i, B(b'sub'), ('%d' % i).encode():
+            assert m.api('bytes', x, True) == x == m.api('bytes', x, None) and m.api('bsize', x) == len(x) and m.api('bchars', x) == x
+        assert m.api('bytes', b'a\0b', True) == b'a\0b' and m.api('bchars', b'a\0b') == b'a'
+        assert raised(lambda: m.api('bytes', b'a\0b', None)) == ('ValueError', 'embedded null byte')
+        for bad in 'text', 5, None, bytearray(b'x'), m.Num(5):
+            for call in ('bytes', bad, True), ('bytes', bad, None), ('bsize', bad), ('bchars', bad):
+                assert raised(lambda: m.api(*call)) == ('TypeError', 'expected bytes, %s found' % ('_values.Num' if type(bad) is m.Num else type(bad).__name__)), call
+bytes_read()
+
+def groups():
+    # A list for a group is warned of only where a unit gives out what the item owns.
+    warned = {}
+    for f, items in (('(ii)', [1, 2]), ('(nn)', [1, 2]), ('(dd)', [1.5, 2]), ('(lk)', [1, 2]), ('(pc)', [1, b'x']), ('(C)', ['x']), ('(D)', [1j]),
+                     ('(s*)', ['a']), ('(y*i)', [b'a', 1]), ('(O&)', [5]), ('(i(ii))', [1, (2, 3)]), ('(bB)', [1, 2]),
+                     ('(s)', ['a']), ('(is)', [1, 'a']), ('(z)', [None]), ('(y)', [b'a']), ('(y#)', [b'a']), ('(O)', [5]), ('(S)', [b'a']), ('(U)', ['a']),
+                     ('(Y)', [bytearray(b'a')]), ('(i(iO))', [1, (2, 3)]), ('((ii)s)', [(1, 2), 'a'])):
+        for args in items, tuple(items), items:
+            with warnings.catch_warnings(record=True) as seen:
+                warnings.simplefilter('always')
+                assert m.grouped(f, args) is True, f
+            assert not (seen and type(args) is tuple), f
+        warned[f] = [str(w.message) for w in seen]
+    borrowed = ['(s)', '(is)', '(z)', '(y)', '(y#)', '(O)', '(S)', '(U)', '(Y)', '(i(iO))', '((ii)s)']
+    assert [f for f in warned if warned[f]] == borrowed, warned
+    assert warned['(is)'] == ['argument must be 2-item tuple, not list']
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        assert m.grouped('(ii)', [1, 2]) and m.grouped('(ii)', range(2)) and raised(lambda: m.grouped('(O)', [1]))[0] == 'DeprecationWarning'
+groups()
+"#;
+
+#[test]
+fn values_that_an_extension_builds_and_keeps() {
+    let Some(ext) = option_env!("WEAVEPY_CAPI_VALUES_EXTENSION").map(PathBuf::from) else {
+        eprintln!("WEAVEPY_CAPI_VALUES_EXTENSION not set: skipping");
+        return;
+    };
+    if !ext.is_file() {
+        eprintln!("extension path missing: {}: skipping", ext.display());
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("mktemp");
+    std::fs::copy(&ext, tmp.path().join("_values.so")).expect("staging extension");
+    let dir = tmp.path().display().to_string();
+    // Each driver is a module of its own: `exec(compile(source, name, ...))`.
+    let mut driver = format!("import sys\nsys.path.insert(0, {dir:?})\n");
+    for (name, body) in [
+        (
+            "a_number_of_the_extensions_own",
+            A_NUMBER_OF_THE_EXTENSIONS_OWN,
+        ),
+        ("an_array_of_them", AN_ARRAY_OF_THEM),
+        ("attributes_and_classes", ATTRIBUTES_AND_CLASSES),
+        ("keywords", KEYWORDS),
+        ("loops_over_an_array", LOOPS_OVER_AN_ARRAY),
+        ("calls_through_a_name", CALLS_THROUGH_A_NAME),
+        ("tuples", TUPLES),
+        ("lists", LISTS),
+        ("a_list_that_both_sides_write", A_LIST_THAT_BOTH_SIDES_WRITE),
+        ("objects_that_own_others", OBJECTS_THAT_OWN_OTHERS),
+        ("numbers_text_sets_and_dicts", NUMBERS_TEXT_SETS_AND_DICTS),
+        ("calls_from_c", CALLS_FROM_C),
+        (
+            "callables_of_the_extensions_own",
+            CALLABLES_OF_THE_EXTENSIONS_OWN,
+        ),
+        ("probes_and_conversions", PROBES_AND_CONVERSIONS),
+        ("objects_that_c_has_seen", OBJECTS_THAT_C_HAS_SEEN),
+        ("errors_that_end_loops", ERRORS_THAT_END_LOOPS),
+        ("one_after_another", ONE_AFTER_ANOTHER),
+        ("slots_from_compiled_code", SLOTS_FROM_COMPILED_CODE),
+        ("kept_between_calls", KEPT_BETWEEN_CALLS),
+        ("constants_and_stores", CONSTANTS_AND_STORES),
+        ("lists_that_c_reads_by_macros", LISTS_THAT_C_READS_BY_MACROS),
+        (
+            "bound_methods_and_parsed_keywords",
+            BOUND_METHODS_AND_PARSED_KEYWORDS,
+        ),
+        ("dictionaries_and_sets", DICTIONARIES_AND_SETS),
+        ("methods_calls_and_attributes", METHODS_CALLS_AND_ATTRIBUTES),
+        ("errors_texts_and_buffers", ERRORS_TEXTS_AND_BUFFERS),
+        (
+            "methods_and_classes_of_the_extensions_own",
+            METHODS_AND_CLASSES_OF_THE_EXTENSIONS_OWN,
+        ),
+        ("callbacks_of_every_signature", CALLBACKS_OF_EVERY_SIGNATURE),
+        ("star_calls_into_c", STAR_CALLS_INTO_C),
+        ("c_calls_of_c_functions", C_CALLS_OF_C_FUNCTIONS),
+        ("capsules", CAPSULES),
+        ("imports_from_c", IMPORTS_FROM_C),
+        ("stores_on_objects_of_c", STORES_ON_OBJECTS_OF_C),
+        (
+            "slots_of_classes_that_python_makes",
+            SLOTS_OF_CLASSES_THAT_PYTHON_MAKES,
+        ),
+        ("errors_that_c_clears", ERRORS_THAT_C_CLEARS),
+        ("keywords_of_c_calls", KEYWORDS_OF_C_CALLS),
+        ("lists_that_c_keeps", LISTS_THAT_C_KEEPS),
+        (
+            "lists_that_a_dictionary_keeps",
+            LISTS_THAT_A_DICTIONARY_KEEPS,
+        ),
+        ("checks_and_conversions", CHECKS_AND_CONVERSIONS),
+        (
+            "functions_of_the_extensions_own",
+            FUNCTIONS_OF_THE_EXTENSIONS_OWN,
+        ),
+        ("numbers_that_c_works_out", NUMBERS_THAT_C_WORKS_OUT),
+        ("maps_over_c_functions", MAPS_OVER_C_FUNCTIONS),
+        (
+            "formats_numbers_and_metaclasses",
+            FORMATS_NUMBERS_AND_METACLASSES,
+        ),
+    ] {
+        let source = format!("{PRELUDE}{body}");
+        driver.push_str(&format!(
+            "exec(compile({source:?}, {name:?}, 'exec'), {{'__name__': {name:?}}})\n"
+        ));
+    }
+    // (An unoptimized interpreter needs more than a test thread's 2 MiB.)
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || {
+            let opts = RunOptions::new("<values-test>").with_flags(InterpreterFlags::default());
+            if let Err(err) = run_source_with_options(&driver, &opts) {
+                panic!("driver failed:\n{}", err.format("", "<values-test>"));
+            }
+        })
+        .expect("spawn test thread")
+        .join()
+        .expect("test thread panicked");
+}

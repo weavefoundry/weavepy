@@ -227,7 +227,7 @@ fn b_read_mem(args: &[Object]) -> Result<Object, RuntimeError> {
         return Err(value_error("read_mem: NULL pointer access"));
     }
     let slice = unsafe { std::slice::from_raw_parts(addr as *const u8, n) };
-    Ok(Object::new_bytes(slice.to_vec()))
+    Ok(Object::new_bytes(slice))
 }
 
 /// `write_mem(addr, data)` — copy `data` into raw memory.
@@ -554,6 +554,14 @@ thread_local! {
     static CTYPES_ERRNO: Cell<i32> = const { Cell::new(0) };
 }
 
+/// For an OS thread that goes on to run another Python thread (see
+/// `thread_real`'s worker pool): ctypes' private `errno` (and `GetLastError`) at zero, as a new thread starts with.
+pub(crate) fn reset_thread() {
+    let _ = CTYPES_ERRNO.try_with(|e| e.set(0));
+    #[cfg(windows)]
+    let _ = CTYPES_LAST_ERROR.try_with(|e| e.set(0));
+}
+
 fn b_get_errno(_args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::Int(i64::from(CTYPES_ERRNO.with(|e| e.get()))))
 }
@@ -638,7 +646,7 @@ fn b_configure_view(args: &[Object]) -> Result<Object, RuntimeError> {
     };
     let fmt = arg_str(args, 1)?;
     let itemsize = arg_usize(args, 2)?;
-    *mv.format.borrow_mut() = fmt;
+    *mv.format.borrow_mut() = crate::shared_value::SharedStr::from(fmt);
     mv.itemsize.set(itemsize);
     mv.strides.borrow_mut().clear();
     match arg(args, 3)? {

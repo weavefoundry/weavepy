@@ -200,7 +200,7 @@ fn decode_locale_cstr(ptr: *const libc::c_char) -> String {
     }
     // Undecodable in the current locale: fall back to Latin-1 so the data
     // is at least preserved byte-for-byte.
-    bytes.iter().map(|&b| b as char).collect()
+    crate::object::latin1_string(bytes)
 }
 
 #[cfg(unix)]
@@ -249,6 +249,7 @@ fn l_setlocale(args: &[Object]) -> Result<Object, RuntimeError> {
             if res.is_null() {
                 return Err(value_error("unsupported locale setting"));
             }
+            crate::error::forget_strerror_texts();
             Ok(Object::from_str(decode_locale_cstr(res)))
         }
         Some(_) => Err(crate::error::type_error(

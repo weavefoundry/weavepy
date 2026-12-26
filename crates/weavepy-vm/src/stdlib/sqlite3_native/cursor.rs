@@ -1,7 +1,5 @@
 //! The `Cursor` heap type (`cursor.c`).
 
-use std::collections::HashMap;
-
 use rusqlite::ffi;
 
 use super::stmt::{
@@ -9,9 +7,9 @@ use super::stmt::{
     maybe_begin_transaction, require_sql_str, resolve_converters, Statement,
 };
 use super::{
-    call, checked_conn, install_getset, interp, method, method_kw, next_handle,
-    programming_error_class, raise, raise_sqlite_error, row, self_instance, ConnState, Interp,
-    LEGACY_TRANSACTION_CONTROL,
+    call, checked_conn, handle_of, install_getset, interp, method, method_fast, method_kw,
+    next_handle, programming_error_class, raise, raise_sqlite_error, row, self_instance, ConnState,
+    Interp, LEGACY_TRANSACTION_CONTROL,
 };
 use crate::error::{type_error, value_error, RuntimeError};
 use crate::object::{DictData, DictKey, Object};
@@ -69,11 +67,9 @@ impl Drop for CursorLock {
     }
 }
 
-pub(crate) fn cursor_registry(
-) -> &'static parking_lot::Mutex<HashMap<i64, Rc<RefCell<CursorState>>>> {
-    static REG: std::sync::OnceLock<parking_lot::Mutex<HashMap<i64, Rc<RefCell<CursorState>>>>> =
-        std::sync::OnceLock::new();
-    REG.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+pub(crate) fn cursor_registry() -> &'static super::Registry<CursorState> {
+    static REG: std::sync::OnceLock<super::Registry<CursorState>> = std::sync::OnceLock::new();
+    REG.get_or_init(super::Registry::default)
 }
 
 pub(crate) fn cursor_class() -> Rc<TypeObject> {
@@ -103,7 +99,7 @@ pub(crate) fn cursor_class() -> Rc<TypeObject> {
         );
         dict.insert(
             DictKey(Object::from_static("fetchone")),
-            method("fetchone", cur_fetchone),
+            method_fast("fetchone", cur_fetchone, cur_fetchone_fast),
         );
         dict.insert(
             DictKey(Object::from_static("fetchmany")),
@@ -111,7 +107,7 @@ pub(crate) fn cursor_class() -> Rc<TypeObject> {
         );
         dict.insert(
             DictKey(Object::from_static("fetchall")),
-            method("fetchall", cur_fetchall),
+            method_fast("fetchall", cur_fetchall, cur_fetchall_fast),
         );
         dict.insert(
             DictKey(Object::from_static("close")),
@@ -129,11 +125,10 @@ pub(crate) fn cursor_class() -> Rc<TypeObject> {
             DictKey(Object::from_static("__iter__")),
             method("__iter__", cur_iter),
         );
-        let next = method("__next__", cur_next);
-        if let Object::Builtin(b) = &next {
-            crate::leaf_builtins::register_fast(b, cur_next_fast);
-        }
-        dict.insert(DictKey(Object::from_static("__next__")), next);
+        dict.insert(
+            DictKey(Object::from_static("__next__")),
+            method_fast("__next__", cur_next, cur_next_fast),
+        );
         dict.insert(
             DictKey(Object::from_static("__del__")),
             method("__del__", cur_del),
@@ -159,13 +154,8 @@ fn state_of(obj: &Object) -> Result<Rc<RefCell<CursorState>>, RuntimeError> {
     let Object::Instance(inst) = obj else {
         return Err(type_error("expected a sqlite3.Cursor instance"));
     };
-    let handle = inst
-        .dict_cell()
-        .borrow()
-        .get(&DictKey(Object::from_static(CURSOR_HANDLE_KEY)))
-        .cloned();
-    match handle {
-        Some(Object::Int(h)) => cursor_registry().lock().get(&h).cloned().ok_or_else(|| {
+    match handle_of(inst, CURSOR_HANDLE_KEY) {
+        Some(h) => cursor_registry().lock().get(&h).cloned().ok_or_else(|| {
             raise(
                 programming_error_class(),
                 "Cannot operate on a closed cursor.",
@@ -189,8 +179,7 @@ fn checked_cursor(
             "Cannot operate on a closed cursor.",
         ));
     }
-    let conn_obj = st.borrow().connection.clone();
-    let conn = checked_conn(&conn_obj)?;
+    let conn = checked_conn(&st.borrow().connection)?;
     Ok((st, conn))
 }
 
@@ -199,12 +188,7 @@ fn cur_init(args: &[Object]) -> Result<Object, RuntimeError> {
     // Re-init while the cursor is mid-fetch (a converter calling
     // `cur.__init__(con)`) hits CPython's `self->locked` gate.
     {
-        let handle = inst
-            .dict_cell()
-            .borrow()
-            .get(&DictKey(Object::from_static(CURSOR_HANDLE_KEY)))
-            .cloned();
-        if let Some(Object::Int(h)) = handle {
+        if let Some(h) = handle_of(&inst, CURSOR_HANDLE_KEY) {
             if let Some(prev) = cursor_registry().lock().get(&h).cloned() {
                 if prev.borrow().locked {
                     return Err(raise(
@@ -232,14 +216,29 @@ fn cur_init(args: &[Object]) -> Result<Object, RuntimeError> {
             conn_obj.type_name_owned()
         )));
     }
+    init_state(&inst, conn_obj)?;
+    Ok(Object::None)
+}
+
+/// A `Cursor` over the connection `conn_obj`, as `Cursor(conn_obj)` makes
+/// it.
+pub(crate) fn new_cursor(conn_obj: Object) -> Result<Object, RuntimeError> {
+    let cls = cursor_class();
+    CURSOR_CLASS_AT.store(
+        Rc::as_ptr(&cls).cast_mut(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    let inst = PyInstance::new(cls);
+    init_state(&inst, conn_obj)?;
+    Ok(Object::Instance(Rc::new(inst)))
+}
+
+/// Give `inst` the state of a cursor over the connection `conn_obj`.
+fn init_state(inst: &PyInstance, conn_obj: Object) -> Result<(), RuntimeError> {
     // The connection must be open (and same-thread).
-    checked_conn(&conn_obj)?;
     // The row factory is snapshotted from the connection at cursor
     // creation time (cursor.c `pysqlite_cursor_init`).
-    let row_factory = super::conn_state_of(&conn_obj)?
-        .borrow()
-        .row_factory
-        .clone();
+    let row_factory = checked_conn(&conn_obj)?.borrow().row_factory.clone();
     let state = Rc::new(RefCell::new(CursorState {
         connection: conn_obj,
         stmt: None,
@@ -255,11 +254,8 @@ fn cur_init(args: &[Object]) -> Result<Object, RuntimeError> {
     }));
     let handle = next_handle();
     cursor_registry().lock().insert(handle, state);
-    inst.dict_cell().borrow_mut().insert(
-        DictKey(Object::from_static(CURSOR_HANDLE_KEY)),
-        Object::Int(handle),
-    );
-    Ok(Object::None)
+    inst.slot_set(CURSOR_HANDLE_KEY, Object::Int(handle));
+    Ok(())
 }
 
 // ---------------------------------------------------------------
@@ -288,14 +284,18 @@ fn apply_row_factory(
     values: Vec<Object>,
 ) -> Result<Object, RuntimeError> {
     let tuple = Object::new_tuple(values);
-    let factory = { st.borrow().row_factory.clone() };
-    match &factory {
-        Object::None => Ok(tuple),
-        Object::Type(t) if Rc::ptr_eq(t, &row::row_class()) => {
-            Ok(row::make_row(cursor_obj, st, tuple))
+    let factory = {
+        let s = st.borrow();
+        match &s.row_factory {
+            Object::None => return Ok(tuple),
+            Object::Type(t) if std::ptr::eq(Rc::as_ptr(t), row::row_class_at()) => {
+                return Ok(row::make_row(s.description.clone(), tuple));
+            }
+            other => other.clone(),
         }
-        _ => call(ip, &factory, &[cursor_obj.clone(), tuple]),
-    }
+    };
+    let globals = ip.builtins_dict();
+    ip.callback_call(&factory, vec![cursor_obj.clone(), tuple], &globals)
 }
 
 fn execute_one(
@@ -313,7 +313,7 @@ fn execute_one(
     // statement goes back to the cache when the cursor is done with it,
     // as in CPython (`get_statement_from_cache`), so `executemany` and
     // repeated queries prepare once.
-    let stmt = match cache_take(conn, sql) {
+    let mut stmt = match cache_take(conn, sql) {
         Some(s) => s,
         None => Statement::prepare(db, sql)?,
     };
@@ -349,9 +349,8 @@ fn execute_one(
     let has_row = match stepped {
         Ok(h) => h,
         Err(e) => {
-            let mut dead = stmt;
             // Failed statements are not returned to the cache.
-            dead.finalize();
+            stmt.finalize();
             {
                 let mut s = st.borrow_mut();
                 s.description = Object::None;
@@ -364,7 +363,7 @@ fn execute_one(
     // schema changed under was prepared again by that step (a new column
     // shows in `description`).
     let detect_types = conn.borrow().detect_types;
-    let description = build_description(&stmt, detect_types);
+    let description = build_description(&mut stmt, detect_types);
     let converters = resolve_converters(&stmt, detect_types);
 
     {
@@ -410,7 +409,7 @@ fn execute_one(
     Ok(())
 }
 
-fn cur_execute(args: &[Object]) -> Result<Object, RuntimeError> {
+pub(crate) fn cur_execute(args: &[Object]) -> Result<Object, RuntimeError> {
     let ip = interp()?;
     let self_obj = args.first().cloned().unwrap_or(Object::None);
     let (st, conn) = checked_cursor(&self_obj)?;
@@ -428,7 +427,7 @@ fn cur_execute(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(self_obj)
 }
 
-fn cur_executemany(args: &[Object]) -> Result<Object, RuntimeError> {
+pub(crate) fn cur_executemany(args: &[Object]) -> Result<Object, RuntimeError> {
     let ip = interp()?;
     let self_obj = args.first().cloned().unwrap_or(Object::None);
     let (st, conn) = checked_cursor(&self_obj)?;
@@ -455,9 +454,12 @@ fn cur_executemany(args: &[Object]) -> Result<Object, RuntimeError> {
         .get(&DictKey(Object::from_static("list")))
         .cloned()
         .ok_or_else(|| RuntimeError::Internal("_sqlite3: no list builtin".into()))?;
-    let items = match call(ip, &list_fn, std::slice::from_ref(&seq))? {
-        Object::List(l) => l.borrow().clone(),
-        _ => return Err(type_error("parameters are of unsupported type")),
+    let items = match &seq {
+        Object::Tuple(t) => t.to_vec(),
+        _ => match call(ip, &list_fn, std::slice::from_ref(&seq))? {
+            Object::List(l) => std::mem::take(&mut *l.borrow_mut()),
+            _ => return Err(type_error("parameters are of unsupported type")),
+        },
     };
     for params in items {
         execute_one(ip, &self_obj, &st, &conn, &sql, &params, true)?;
@@ -474,7 +476,7 @@ fn cur_executemany(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(self_obj)
 }
 
-fn cur_executescript(args: &[Object]) -> Result<Object, RuntimeError> {
+pub(crate) fn cur_executescript(args: &[Object]) -> Result<Object, RuntimeError> {
     let self_obj = args.first().cloned().unwrap_or(Object::None);
     let (st, conn) = checked_cursor(&self_obj)?;
     let script = match args.get(1) {
@@ -647,39 +649,78 @@ fn cur_next(args: &[Object]) -> Result<Object, RuntimeError> {
     }
 }
 
-/// `__next__`'s leaf half (see `leaf_builtins::register_fast`): the full
-/// body, when fetching a row can run no Python code: no converters, no
-/// row factory, the default text factory, and no Python callbacks
-/// (functions, aggregates, collations, hooks) on the connection that the
-/// step could call. Anything else (or an unusable cursor) declines.
-fn cur_next_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
-    let [self_obj] = args else {
-        return None;
-    };
-    // (Any error below is the full body's to raise.)
-    let ip = interp().ok()?;
-    let (st, conn) = checked_cursor(self_obj).ok()?;
+/// `cursor`'s state when fetching a row from it can run no Python code: no
+/// converters, no row factory but `Row`, the default text factory, and no
+/// Python callbacks (functions, aggregates, collations, hooks) on the
+/// connection that the step could call. `None` for anything else, an
+/// unusable cursor included (the error is the full body's to raise).
+#[allow(clippy::type_complexity)]
+fn quiet_cursor(cursor: &Object) -> Option<(Rc<RefCell<CursorState>>, Rc<RefCell<ConnState>>)> {
+    let (st, conn) = checked_cursor(cursor).ok()?;
     {
         let s = st.try_borrow().ok()?;
         let c = conn.try_borrow().ok()?;
         if s.locked
-            || !matches!(s.row_factory, Object::None)
+            || !match &s.row_factory {
+                Object::None => true,
+                Object::Type(t) => std::ptr::eq(Rc::as_ptr(t), row::row_class_at()),
+                _ => false,
+            }
             || s.converters.iter().any(Option::is_some)
-            || !matches!(c.row_factory, Object::None)
-            || !matches!(&c.text_factory, Object::Type(t) if t.name == "str")
+            || !super::stmt::is_str_type(&c.text_factory)
             || !c.hook_refs.is_empty()
         {
             return None;
         }
     }
+    Some((st, conn))
+}
+
+/// `__next__`'s leaf half (see `leaf_builtins::register_fast`): the full
+/// body, for a [`quiet_cursor`]. Anything else declines.
+fn cur_next_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [cursor] = args else {
+        return None;
+    };
+    let ip = interp().ok()?;
+    let (st, conn) = quiet_cursor(cursor)?;
     let _lock = CursorLock::acquire(&st).ok()?;
-    Some(match advance(ip, self_obj, &st, &conn) {
+    Some(match advance(ip, cursor, &st, &conn) {
         Ok(Some(row)) => Ok(row),
         Ok(None) => Err(RuntimeError::PyException(
             crate::error::PyException::from_builtin("StopIteration", ""),
         )),
         Err(e) => Err(e),
     })
+}
+
+/// `fetchone()`'s leaf half, as [`cur_next_fast`].
+fn cur_fetchone_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [cursor] = args else {
+        return None;
+    };
+    let ip = interp().ok()?;
+    let (st, conn) = quiet_cursor(cursor)?;
+    let _lock = CursorLock::acquire(&st).ok()?;
+    Some(advance(ip, cursor, &st, &conn).map(|row| row.unwrap_or(Object::None)))
+}
+
+/// `fetchall()`'s leaf half, as [`cur_next_fast`].
+fn cur_fetchall_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [cursor] = args else {
+        return None;
+    };
+    let ip = interp().ok()?;
+    let (st, conn) = quiet_cursor(cursor)?;
+    let _lock = CursorLock::acquire(&st).ok()?;
+    let mut out = Vec::new();
+    loop {
+        match advance(ip, cursor, &st, &conn) {
+            Ok(Some(row)) => out.push(row),
+            Ok(None) => return Some(Ok(Object::new_list(out))),
+            Err(e) => return Some(Err(e)),
+        }
+    }
 }
 
 // ---------------------------------------------------------------
@@ -708,6 +749,14 @@ fn cur_del(args: &[Object]) -> Result<Object, RuntimeError> {
         if let Ok(st) = state_of(obj) {
             // Finalize any live statement without touching the (possibly
             // closed) connection.
+            if super::SLEEPING.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                let conn = super::conn_state_of(&st.borrow().connection);
+                if let Ok(conn) = conn {
+                    if conn.borrow().db != 0 {
+                        super::wait_for_db(&conn.borrow());
+                    }
+                }
+            }
             let mut s = st.borrow_mut();
             if let Some(mut stmt) = s.stmt.take() {
                 stmt.finalize();
@@ -715,18 +764,54 @@ fn cur_del(args: &[Object]) -> Result<Object, RuntimeError> {
             s.closed = true;
             drop(s);
             if let Object::Instance(inst) = obj {
-                let handle = inst
-                    .dict_cell()
-                    .borrow()
-                    .get(&DictKey(Object::from_static(CURSOR_HANDLE_KEY)))
-                    .cloned();
-                if let Some(Object::Int(h)) = handle {
+                if let Some(h) = handle_of(inst, CURSOR_HANDLE_KEY) {
                     cursor_registry().lock().remove(&h);
                 }
             }
         }
     }
     Ok(Object::None)
+}
+
+/// `cursor_class`'s address, once a cursor was made (it lives as long as
+/// the process).
+static CURSOR_CLASS_AT: std::sync::atomic::AtomicPtr<TypeObject> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Whether the plain `Cursor` `inst`, whose last reference is going, was
+/// let go of here, as its `__del__` would: that method runs no code, and
+/// queuing it for the next safe point cost each `conn.execute()` more than
+/// making its cursor. (A call asleep in a connection may be using the
+/// statement: that cursor's `__del__` waits for it.)
+pub(crate) fn cursor_released(inst: &PyInstance) -> bool {
+    use std::sync::atomic::Ordering;
+    if !std::ptr::eq(
+        inst.cls_raw(),
+        CURSOR_CLASS_AT.load(Ordering::Relaxed).cast_const(),
+    ) || crate::gil::free_threading_enabled()
+        || super::SLEEPING.load(Ordering::Acquire) != 0
+    {
+        return false;
+    }
+    let Some(h) = handle_of(inst, CURSOR_HANDLE_KEY) else {
+        return true;
+    };
+    let state = cursor_registry().lock().remove(&h);
+    if let Some(st) = state {
+        if let Ok(mut s) = st.try_borrow_mut() {
+            s.closed = true;
+            if let Some(mut stmt) = s.stmt.take() {
+                // (Back to its connection's cache, as an exhausted one
+                // goes: `conn.execute(q).fetchone()` in a loop prepared
+                // its query again every time.)
+                match super::conn_state_of(&s.connection) {
+                    Ok(conn) if conn.try_borrow_mut().is_ok() => cache_put(&conn, stmt),
+                    _ => stmt.finalize(),
+                }
+            }
+        }
+    }
+    true
 }
 
 fn cur_noop(_args: &[Object]) -> Result<Object, RuntimeError> {

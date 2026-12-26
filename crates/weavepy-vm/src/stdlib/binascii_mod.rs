@@ -71,11 +71,46 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         // quoted-printable pair, etc.
         register_kw(&mut d, "b2a_hex", b2a_hex_kw);
         register_kw(&mut d, "hexlify", b2a_hex_kw);
+        // `hexlify(data)`/`b2a_hex(data)` of a `bytes` or `bytearray`: the
+        // full body, which then runs no code.
+        for name in ["hexlify", "b2a_hex"] {
+            if let Some(Object::Builtin(b)) = d.get(&DictKey(Object::from_static(name))) {
+                crate::leaf_builtins::register_fast(b, hex_fast);
+            }
+        }
         register_kw(&mut d, "b2a_base64", b2a_base64_kw);
         register_kw(&mut d, "a2b_base64", a2b_base64_kw);
         register_kw(&mut d, "b2a_uu", b2a_uu_kw);
         register_kw(&mut d, "a2b_qp", a2b_qp_kw);
         register_kw(&mut d, "b2a_qp", b2a_qp_kw);
+        // The bodies over a `bytes`, `bytearray` or (for the decoders) `str`
+        // argument run no code (only another object's buffer hook could):
+        // their positional calls run in place.
+        for (name, fast) in [
+            ("b2a_base64", b2a_base64_fast as crate::leaf_builtins::Fast),
+            ("a2b_base64", a2b_base64_fast),
+            ("a2b_hex", a2b_hex_fast),
+            ("unhexlify", a2b_hex_fast),
+            ("crc32", crc32_fast),
+        ] {
+            if let Some(Object::Builtin(b)) = d.get(&DictKey(Object::from_static(name))) {
+                crate::leaf_builtins::register_fast(b, fast);
+            }
+        }
+        // (And their keyword calls, `b2a_base64(s, newline=False)` as
+        // `base64.b64encode` makes it.)
+        for (name, names, fast) in [
+            (
+                "b2a_base64",
+                &["/data", "*newline"] as crate::leaf_builtins::KwNames,
+                b2a_base64_kw_fast as crate::leaf_builtins::Fast,
+            ),
+            ("a2b_base64", &["/data", "*strict_mode"], a2b_base64_kw_fast),
+        ] {
+            if let Some(Object::Builtin(b)) = d.get(&DictKey(Object::from_static(name))) {
+                crate::leaf_builtins::register_fast_kw(b, names, fast);
+            }
+        }
     }
     Rc::new(PyModule {
         name: "binascii".to_owned(),
@@ -192,8 +227,151 @@ fn truthy_kw(kwargs: &[(String, Object)], key: &str) -> Option<bool> {
 
 // ---- hex ----
 
+fn hex_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    match args {
+        // (With a separator, and a group size: `hexlify(mac, ":")`.)
+        [Object::Bytes(_) | Object::ByteArray(_)]
+        | [Object::Bytes(_) | Object::ByteArray(_), Object::Str(_) | Object::Bytes(_)]
+        | [Object::Bytes(_) | Object::ByteArray(_), Object::Str(_) | Object::Bytes(_), Object::Int(_)] => {
+            Some(b2a_hex_kw(args, &[]))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `o` is a `bytes` or `bytearray`, whose bytes the bodies read
+/// with no code run.
+fn plain_bytes(o: &Object) -> bool {
+    matches!(o, Object::Bytes(_) | Object::ByteArray(_))
+}
+
+/// `b2a_base64(data)` of plain bytes.
+fn b2a_base64_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    match args {
+        [d] if plain_bytes(d) => d.with_bytes_view(|b| Ok(b2a_base64_bytes(b, true))),
+        _ => None,
+    }
+}
+
+/// `a2b_base64(data)` of plain bytes or a `str`.
+fn a2b_base64_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    match args {
+        [Object::Str(s)] if s.is_ascii() => Some(a2b_base64_bytes(s.as_bytes(), false)),
+        [d] if plain_bytes(d) => d.with_bytes_view(|b| a2b_base64_bytes(b, false)),
+        [Object::Str(_)] => Some(a2b_base64_kw(args, &[])),
+        _ => None,
+    }
+}
+
+/// The keyword half's call of `body` on `data` and its one keyword-only
+/// flag (`Unbound` when the call left it out).
+fn with_flag(
+    data: &Object,
+    flag: &Object,
+    name: &str,
+    body: fn(&[Object], &[(String, Object)]) -> Result<Object, RuntimeError>,
+) -> Result<Object, RuntimeError> {
+    let args = std::slice::from_ref(data);
+    match flag {
+        Object::Unbound => body(args, &[]),
+        f => body(args, &[(name.to_owned(), f.clone())]),
+    }
+}
+
+/// `b2a_base64(data, *, newline)`'s keyword half, as [`b2a_base64_fast`].
+fn b2a_base64_kw_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    match args {
+        // (`b64encode`'s `newline=False`: the flag read in place, the
+        // bytes encoded where they lie.)
+        [d, nl @ (Object::Bool(_) | Object::Unbound)] if plain_bytes(d) => {
+            let newline = !matches!(nl, Object::Bool(false));
+            d.with_bytes_view(|b| Ok(b2a_base64_bytes(b, newline)))
+        }
+        [d, nl] if plain_bytes(d) => Some(with_flag(d, nl, "newline", b2a_base64_kw)),
+        _ => None,
+    }
+}
+
+/// `a2b_base64(data, *, strict_mode)`'s keyword half, as
+/// [`a2b_base64_fast`].
+fn a2b_base64_kw_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    match args {
+        // (`b64decode`'s `strict_mode=validate`: the flag read in place,
+        // the bytes decoded where they lie.)
+        [Object::Str(s), st @ (Object::Bool(_) | Object::Unbound)] if s.is_ascii() => Some(
+            a2b_base64_bytes(s.as_bytes(), matches!(st, Object::Bool(true))),
+        ),
+        [d, st @ (Object::Bool(_) | Object::Unbound)] if plain_bytes(d) => {
+            d.with_bytes_view(|b| a2b_base64_bytes(b, matches!(st, Object::Bool(true))))
+        }
+        [d, strict] if plain_bytes(d) || matches!(d, Object::Str(_)) => {
+            Some(with_flag(d, strict, "strict_mode", a2b_base64_kw))
+        }
+        _ => None,
+    }
+}
+
+/// `unhexlify(data)` of plain bytes or a `str`.
+fn a2b_hex_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    match args {
+        [d] if plain_bytes(d) || matches!(d, Object::Str(_)) => Some(a2b_hex(args)),
+        _ => None,
+    }
+}
+
+/// `crc32(data[, value])` of plain bytes and an `int`.
+fn crc32_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    match args {
+        [d] | [d, Object::Int(_)] if plain_bytes(d) => Some(crc32(args)),
+        _ => None,
+    }
+}
+
+/// Sixteen bytes' lowercase hex digits, worked out rather than looked up:
+/// each loop is one or two vector operations.
+#[inline(always)]
+pub(crate) fn hex_digits_16(src: &[u8; 16]) -> [u8; 32] {
+    let digit = |n: u8| n + b'0' + if n > 9 { b'a' - b'0' - 10 } else { 0 };
+    let (mut hi, mut lo) = ([0u8; 16], [0u8; 16]);
+    for k in 0..16 {
+        hi[k] = digit(src[k] >> 4);
+        lo[k] = digit(src[k] & 15);
+    }
+    let mut out = [0u8; 32];
+    for k in 0..16 {
+        out[2 * k] = hi[k];
+        out[2 * k + 1] = lo[k];
+    }
+    out
+}
+
+/// `data` as lowercase hex digits, two a byte: sixteen bytes at a time,
+/// the rest through a table.
+fn hex_encode(data: &[u8]) -> Vec<u8> {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = vec![0u8; data.len() * 2];
+    let (blocks, rest) = data.as_chunks::<16>();
+    let (wide, tail) = out.as_chunks_mut::<32>();
+    for (dst, src) in wide.iter_mut().zip(blocks) {
+        *dst = hex_digits_16(src);
+    }
+    // (Fewer than sixteen bytes are left, so their digits are all in the
+    // tail.)
+    for (pair, &b) in tail.as_chunks_mut::<2>().0.iter_mut().zip(rest) {
+        pair[0] = DIGITS[usize::from(b >> 4)];
+        pair[1] = DIGITS[usize::from(b & 0x0f)];
+    }
+    out
+}
+
 fn b2a_hex_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
-    let data = buffer_bytes(args.first())?;
+    // (A `bytes` or `bytearray` is encoded from its own buffer below, once
+    // the separator is read; anything else is checked and copied first.)
+    let first = args.first();
+    let copied = match first {
+        Some(Object::Bytes(_) | Object::ByteArray(_)) => None,
+        _ => Some(buffer_bytes(first)?),
+    };
     // sep / bytes_per_sep, positional or keyword. CPython:
     // `b2a_hex(data[, sep[, bytes_per_sep=1]])`.
     let sep_obj = args.get(1).cloned().or_else(|| {
@@ -214,76 +392,72 @@ fn b2a_hex_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
         .and_then(|o| o.as_i64())
         .unwrap_or(1);
 
-    let hex: Vec<u8> = {
-        let mut out = Vec::with_capacity(data.len() * 2);
-        for &b in &data {
-            out.push(hex_digit(b >> 4));
-            out.push(hex_digit(b & 0x0f));
-        }
-        out
-    };
-
     let sep = match sep_obj {
         None | Some(Object::None) => None,
         Some(o) => {
+            // (As CPython's `_Py_strhex_impl` reads it: one character,
+            // whose code point binascii takes as the byte up to U+00FF.)
+            let one = || value_error("sep must be length 1.");
             let s = match &o {
-                Object::Str(s) if s.len() == 1 && s.is_ascii() => s.as_bytes()[0],
+                Object::Str(s) => {
+                    let mut chars = s.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(c), None) => u8::try_from(u32::from(c))
+                            .map_err(|_| value_error("sep must be ASCII."))?,
+                        _ => return Err(one()),
+                    }
+                }
                 Object::Bytes(b) if b.len() == 1 => b[0],
                 Object::ByteArray(b) if b.borrow().len() == 1 => b.borrow()[0],
-                Object::Str(_) => return Err(value_error("sep must be ASCII.")),
+                Object::Bytes(_) | Object::ByteArray(_) => return Err(one()),
                 _ => return Err(type_error("sep must be str or bytes.")),
             };
             Some(s)
         }
     };
 
-    let Some(sep) = sep else {
-        return Ok(Object::new_bytes(hex));
+    let encode = |data: &[u8]| match sep {
+        // (A group size of zero leaves the separator out, as CPython's
+        // `_Py_strhex_impl` does.)
+        Some(sep) if bps != 0 => hex_with_sep(data, sep, bps),
+        _ => hex_encode(data),
     };
-    if bps == 0 {
-        return Err(value_error("bytes_per_sep must not be zero"));
-    }
-    Ok(Object::new_bytes(insert_sep(&data, &hex, sep, bps)))
+    let out = match (&copied, first) {
+        (Some(data), _) => encode(data),
+        (None, Some(obj)) => obj.with_bytes_view(encode).unwrap_or_default(),
+        (None, None) => Vec::new(),
+    };
+    Ok(Object::new_bytes(out))
 }
 
-/// Insert `sep` every `bytes_per_sep` *input* bytes (each input byte is
-/// two hex chars). Positive groups from the right, negative from the left
-/// — mirrors CPython's `binascii.hexlify`.
-fn insert_sep(data: &[u8], hex: &[u8], sep: u8, bytes_per_sep: i64) -> Vec<u8> {
+/// `data` as hex digits with `sep` every `bytes_per_sep` *input* bytes
+/// (two digits a byte), written once into a buffer of the exact size.
+/// Positive groups count from the right, negative from the left, as
+/// CPython's `binascii.hexlify` does.
+fn hex_with_sep(data: &[u8], sep: u8, bytes_per_sep: i64) -> Vec<u8> {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let n = data.len();
-    let group = bytes_per_sep.unsigned_abs() as usize;
+    let group = usize::try_from(bytes_per_sep.unsigned_abs()).unwrap_or(usize::MAX);
     if group >= n {
-        return hex.to_vec();
+        return hex_encode(data);
     }
-    let mut out = Vec::with_capacity(hex.len() + n / group);
-    if bytes_per_sep < 0 {
-        // Group from the left: sep after each `group` bytes.
-        for (i, byte_idx) in (0..n).enumerate() {
-            if i != 0 && i.is_multiple_of(group) {
-                out.push(sep);
-            }
-            out.push(hex[byte_idx * 2]);
-            out.push(hex[byte_idx * 2 + 1]);
-        }
+    let mut out = Vec::with_capacity(n * 2 + (n - 1) / group);
+    // (The first group is the short one when counting from the right.)
+    let head = if bytes_per_sep > 0 && !n.is_multiple_of(group) {
+        n % group
     } else {
-        // Group from the right: sep before each `group`-byte block,
-        // counting from the end.
-        for byte_idx in 0..n {
-            if byte_idx != 0 && (n - byte_idx).is_multiple_of(group) {
-                out.push(sep);
-            }
-            out.push(hex[byte_idx * 2]);
-            out.push(hex[byte_idx * 2 + 1]);
+        group
+    };
+    let (first, rest) = data.split_at(head);
+    for (k, chunk) in std::iter::once(first).chain(rest.chunks(group)).enumerate() {
+        if k != 0 {
+            out.push(sep);
+        }
+        for &b in chunk {
+            out.extend_from_slice(&[DIGITS[usize::from(b >> 4)], DIGITS[usize::from(b & 0x0f)]]);
         }
     }
     out
-}
-
-fn hex_digit(nibble: u8) -> u8 {
-    match nibble {
-        0..=9 => b'0' + nibble,
-        _ => b'a' + (nibble - 10),
-    }
 }
 
 fn a2b_hex(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -326,13 +500,34 @@ const B64_DECODE: [u8; 256] = {
 
 const B64_INVALID: u8 = 0xFF;
 
+/// [`B64_DECODE`] shifted to each place of a quad, so that a quad's 24 bits
+/// are the `|` of four reads; the top byte is set for a byte that isn't a
+/// digit.
+static B64_DECODE_AT: [[u32; 256]; 4] = {
+    let mut t = [[0xFF00_0000; 256]; 4];
+    let mut place = 0;
+    while place < 4 {
+        let mut i = 0;
+        while i < 64 {
+            t[place][B64_ENCODE[i] as usize] = (i as u32) << (18 - 6 * place);
+            i += 1;
+        }
+        place += 1;
+    }
+    t
+};
+
 const B64_ENCODE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 fn b2a_base64_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
     let data = buffer_bytes(args.first())?;
     // CPython: `b2a_base64(data, /, *, newline=True)`.
     let newline = truthy_kw(kwargs, "newline").unwrap_or(true);
+    Ok(b2a_base64_bytes(&data, newline))
+}
 
+/// `data` in base64, with a closing newline when `newline`.
+fn b2a_base64_bytes(data: &[u8], newline: bool) -> Object {
     // Whole groups of three bytes first, each written as one quad in
     // place, then the padded remainder.
     let groups = data.len() / 3;
@@ -366,7 +561,7 @@ fn b2a_base64_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object,
     if newline {
         *out.last_mut().expect("room for the newline") = b'\n';
     }
-    Ok(Object::new_bytes(out))
+    Object::new_bytes(out)
 }
 
 /// Faithful port of CPython's `binascii_a2b_base64_impl` (Modules/binascii.c):
@@ -375,8 +570,13 @@ fn b2a_base64_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object,
 fn a2b_base64_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
     let data = input_bytes(args.first())?;
     let strict = truthy_kw(kwargs, "strict_mode").unwrap_or(false);
+    a2b_base64_bytes(&data, strict)
+}
 
-    let mut out: Vec<u8> = Vec::with_capacity(data.len().div_ceil(4) * 3);
+/// `data`'s base64 decoded, strictly when `strict`.
+fn a2b_base64_bytes(data: &[u8], strict: bool) -> Result<Object, RuntimeError> {
+    // (Room for every quad's bytes, cut back to what was written below.)
+    let mut out = vec![0u8; data.len().div_ceil(4) * 3];
     let mut quad_pos: i32 = 0;
     let mut leftchar: u8 = 0;
     let mut pads: i32 = 0;
@@ -385,16 +585,25 @@ fn a2b_base64_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object,
     // well-formed input, three bytes at a time; the state machine below
     // takes over at the first quad holding anything else.
     let mut done = 0;
-    for quad in data.as_chunks::<4>().0 {
-        let v = [0, 1, 2, 3].map(|k| B64_DECODE[quad[k] as usize]);
-        if (v[0] | v[1] | v[2] | v[3]) & 0xC0 != 0 {
+    let at = &B64_DECODE_AT;
+    for (quad, dst) in data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<3>().0)
+    {
+        let n = at[0][usize::from(quad[0])]
+            | at[1][usize::from(quad[1])]
+            | at[2][usize::from(quad[2])]
+            | at[3][usize::from(quad[3])];
+        if n > 0x00FF_FFFF {
             break;
         }
-        let n =
-            u32::from(v[0]) << 18 | u32::from(v[1]) << 12 | u32::from(v[2]) << 6 | u32::from(v[3]);
-        out.extend_from_slice(&[(n >> 16) as u8, (n >> 8) as u8, n as u8]);
+        let [_, a, b, c] = n.to_be_bytes();
+        *dst = [a, b, c];
         done += 4;
     }
+    out.truncate(done / 4 * 3);
 
     for (i, &this_ch) in data.iter().enumerate().skip(done) {
         if this_ch == b'=' {

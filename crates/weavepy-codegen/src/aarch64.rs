@@ -775,6 +775,10 @@ impl Asm for A64 {
         self.put(0x1E22_0000 | sf | ftype | r(a) << 5 | r(dst));
     }
 
+    fn fcvt_to_sint(&mut self, dst: Reg, a: Reg) {
+        self.put(0x9E78_0000 | r(a) << 5 | r(dst));
+    }
+
     fn bitcast(&mut self, ty: Type, dst: Reg, a: Reg) {
         let w = ty.bits() == 64;
         match (is_float(dst), w) {

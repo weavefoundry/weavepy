@@ -270,6 +270,12 @@ static NOMEM_START: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static NOMEM_STOP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 static NOMEM_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Whether [`nomem_alloc_fails`] counts allocations at all.
+#[inline]
+pub(crate) fn nomem_enabled() -> bool {
+    NOMEM_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Consulted by the VM's instance allocation path. Counts one
 /// allocation and reports whether it must fail (CPython's `hook_fmalloc`:
 /// fail while `start <= ++count <= stop`).
@@ -297,6 +303,7 @@ fn set_nomemory(args: &[Object]) -> Result<Object, RuntimeError> {
     NOMEM_STOP.store(stop, Ordering::Relaxed);
     NOMEM_COUNT.store(0, Ordering::Relaxed);
     NOMEM_ENABLED.store(true, Ordering::Relaxed);
+    crate::hot_gates::bump_loop_gen();
     Ok(Object::None)
 }
 

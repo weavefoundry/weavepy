@@ -244,11 +244,8 @@ fn conn_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Run
     // `self->initialized` before reopening) so a failed re-init leaves
     // the connection unusable rather than pointing at the old database.
     {
-        let old = inst
-            .dict_cell()
-            .borrow_mut()
-            .shift_remove(&DictKey(Object::from_static(HANDLE_KEY)));
-        if let Some(Object::Int(h)) = old {
+        if let Some(h) = super::handle_of(&inst, HANDLE_KEY) {
+            inst.slot_del(HANDLE_KEY);
             if let Some(prev) = conn_registry().lock().remove(&h) {
                 close_state(&prev);
             }
@@ -307,10 +304,11 @@ fn conn_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Run
 
     let path = database_path(ip, &database)?;
     let c_path = std::ffi::CString::new(path).map_err(|_| value_error("embedded null byte"))?;
-    // Every call into the connection holds the GIL (none releases it), so
-    // SQLite's own per-call connection mutex only matters when threads run
-    // free of it.
-    let threading = if crate::gil::free_threading_enabled() {
+    // Every call into the connection holds the GIL but for a wait on a
+    // lock (see `install_sleep`), so SQLite's own per-call connection
+    // mutex only matters when threads run free of the GIL, or when one may
+    // call into the connection while another waits in it.
+    let threading = if crate::gil::free_threading_enabled() || !check_same_thread {
         ffi::SQLITE_OPEN_FULLMUTEX
     } else {
         ffi::SQLITE_OPEN_NOMUTEX
@@ -319,6 +317,7 @@ fn conn_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Run
     if uri {
         flags |= ffi::SQLITE_OPEN_URI;
     }
+    super::install_sleep();
     let mut db: *mut ffi::sqlite3 = std::ptr::null_mut();
     // SAFETY: `c_path` is a valid C string; `db` is a valid out-pointer.
     let rc = unsafe { ffi::sqlite3_open_v2(c_path.as_ptr(), &raw mut db, flags, std::ptr::null()) };
@@ -358,10 +357,7 @@ fn conn_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Run
 
     let handle = next_handle();
     conn_registry().lock().insert(handle, state);
-    inst.dict_cell().borrow_mut().insert(
-        DictKey(Object::from_static(HANDLE_KEY)),
-        Object::Int(handle),
-    );
+    inst.slot_set(HANDLE_KEY, Object::Int(handle));
     crate::stdlib::sys::audit_event("sqlite3.connect/handle", std::slice::from_ref(&args[0]))?;
     Ok(Object::None)
 }
@@ -440,9 +436,9 @@ fn close_state(state: &Rc<RefCell<ConnState>>) {
     if s.autocommit == 0 && unsafe { ffi::sqlite3_get_autocommit(s.db_ptr()) } == 0 {
         let _ = exec_simple(s.db_ptr(), "ROLLBACK");
     }
-    for (_, ptr) in s.stmt_cache.drain(..) {
+    for held in s.stmt_cache.drain(..) {
         // SAFETY: cached statements are live and owned by the cache.
-        unsafe { ffi::sqlite3_finalize(ptr as *mut ffi::sqlite3_stmt) };
+        unsafe { ffi::sqlite3_finalize(held.ptr as *mut ffi::sqlite3_stmt) };
     }
     // SAFETY: close_v2 defers teardown until outstanding statements
     // (e.g. cursors mid-iteration) finalize; safe to call once here.
@@ -490,12 +486,7 @@ fn conn_del(args: &[Object]) -> Result<Object, RuntimeError> {
             }
             close_state(&state);
             if let Object::Instance(inst) = obj {
-                let handle = inst
-                    .dict_cell()
-                    .borrow()
-                    .get(&DictKey(Object::from_static(HANDLE_KEY)))
-                    .cloned();
-                if let Some(Object::Int(h)) = handle {
+                if let Some(h) = super::handle_of(inst, HANDLE_KEY) {
                     conn_registry().lock().remove(&h);
                 }
             }
@@ -514,12 +505,10 @@ fn conn_cursor(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, R
         .first()
         .cloned()
         .ok_or_else(|| type_error("cursor() requires a Connection"))?;
+    let Some(factory) = args.get(1).or_else(|| kwarg(kwargs, "factory")).cloned() else {
+        return cursor::new_cursor(self_obj);
+    };
     checked_conn(&self_obj)?;
-    let factory = args
-        .get(1)
-        .or_else(|| kwarg(kwargs, "factory"))
-        .cloned()
-        .unwrap_or_else(|| Object::Type(cursor::cursor_class()));
     let cur = call(ip, &factory, &[self_obj])?;
     // CPython type-checks the factory result.
     let ok = matches!(
@@ -536,39 +525,36 @@ fn conn_cursor(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, R
 }
 
 fn conn_execute(args: &[Object]) -> Result<Object, RuntimeError> {
-    let ip = interp()?;
     let self_obj = args
         .first()
         .cloned()
         .ok_or_else(|| type_error("execute() requires a Connection"))?;
-    let cur = conn_cursor(std::slice::from_ref(&self_obj), &[])?;
-    let execute = ip.load_attr_public(&cur, "execute")?;
-    call(ip, &execute, &args[1..])?;
-    Ok(cur)
+    // (A plain cursor, whose methods are the native ones.)
+    let mut args = args.to_vec();
+    args[0] = cursor::new_cursor(self_obj)?;
+    cursor::cur_execute(&args)
 }
 
 fn conn_executemany(args: &[Object]) -> Result<Object, RuntimeError> {
-    let ip = interp()?;
     let self_obj = args
         .first()
         .cloned()
         .ok_or_else(|| type_error("executemany() requires a Connection"))?;
-    let cur = conn_cursor(std::slice::from_ref(&self_obj), &[])?;
-    let executemany = ip.load_attr_public(&cur, "executemany")?;
-    call(ip, &executemany, &args[1..])?;
-    Ok(cur)
+    // (A plain cursor, whose methods are the native ones.)
+    let mut args = args.to_vec();
+    args[0] = cursor::new_cursor(self_obj)?;
+    cursor::cur_executemany(&args)
 }
 
 fn conn_executescript(args: &[Object]) -> Result<Object, RuntimeError> {
-    let ip = interp()?;
     let self_obj = args
         .first()
         .cloned()
         .ok_or_else(|| type_error("executescript() requires a Connection"))?;
-    let cur = conn_cursor(std::slice::from_ref(&self_obj), &[])?;
-    let executescript = ip.load_attr_public(&cur, "executescript")?;
-    call(ip, &executescript, &args[1..])?;
-    Ok(cur)
+    // (A plain cursor, whose methods are the native ones.)
+    let mut args = args.to_vec();
+    args[0] = cursor::new_cursor(self_obj)?;
+    cursor::cur_executescript(&args)
 }
 
 // ---------------------------------------------------------------

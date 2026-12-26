@@ -905,5 +905,5 @@ try:
 except ImportError:
     pass
 else:
-    _weave_asyncio.install_handle(Handle, _handle_run_failed)
+    _weave_asyncio.install_handle(Handle, _handle_run_failed, TimerHandle)
     del _weave_asyncio

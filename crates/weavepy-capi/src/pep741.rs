@@ -951,7 +951,7 @@ pub unsafe extern "C" fn PyConfig_Get(name: *const c_char) -> *mut PyObject {
     }
     if let Some(v) = runtime_str(&name) {
         return match v {
-            Some(s) => crate::object::into_owned(Object::from_str(s)),
+            Some(s) => crate::texts::make(&s),
             None => crate::object::into_owned(Object::None),
         };
     }

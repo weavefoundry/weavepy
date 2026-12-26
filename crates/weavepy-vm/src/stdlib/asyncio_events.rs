@@ -17,6 +17,9 @@
 //!   natively and appends it to `_ready`; anything else calls the Python
 //!   method it replaced, so observable behavior is unchanged.
 //!
+//! `BaseEventLoop._run_once`'s work, and the timers' methods it goes
+//! with, are native the same way for a stock loop: see [`turn`].
+//!
 //! The native `Future`/`Task` (`asyncio_mod`) schedule their callbacks
 //! through [`call_soon`], which takes the same fast path without a
 //! Python-level call when the loop resolves `call_soon` to the native
@@ -28,6 +31,9 @@ use crate::object::{BuiltinFn, DictData, DictKey, Object, PyModule};
 use crate::shared_value::SharedSlice;
 use crate::sync::{Rc, RefCell};
 use crate::types::{PyInstance, SlotStorage, TypeObject};
+use std::sync::atomic::{AtomicPtr, Ordering};
+
+mod turn;
 
 // The slot order `Handle.__init__` assigns (hints for the lookups; the
 // natively built handles share it).
@@ -51,6 +57,11 @@ struct HandleState {
     run_py: Object,
     /// `events._handle_run_failed(handle, exc)`: `_run`'s `except` body.
     run_failed: Object,
+    /// The native `_run` installed on the class.
+    run_native: std::sync::OnceLock<Object>,
+    /// `TimerHandle`, when its instances are laid out as [`turn`]'s
+    /// natives build them.
+    timer: Option<turn::TimerState>,
 }
 
 struct LoopState {
@@ -66,13 +77,37 @@ struct LoopState {
     /// The Python `create_task` and `create_future` the natives replaced.
     create_task_py: Object,
     create_future_py: Object,
+    /// The stock `time`, which [`turn`]'s natives read the clock for,
+    /// and `_timer_handle_cancelled`.
+    time: Object,
+    timer_cancelled: Object,
+    /// The Python `call_at` and `call_later` the natives replaced, and
+    /// the native `call_at`.
+    call_at_py: Object,
+    call_later_py: Object,
+    call_at_native: std::sync::OnceLock<Object>,
     /// `asyncio.base_events`'s namespace (its `tasks` and `futures`
     /// globals name the classes `create_task`/`create_future` build).
     globals: Rc<RefCell<DictData>>,
 }
 
-static HANDLE: parking_lot::RwLock<Option<Rc<HandleState>>> = parking_lot::RwLock::new(None);
-static LOOP: parking_lot::RwLock<Option<Rc<LoopState>>> = parking_lot::RwLock::new(None);
+/// What the newest `install_handle` and `install_loop` described. Each
+/// import of asyncio's modules installs one, which stays alive for good:
+/// the fast paths read these on every call.
+static HANDLE: AtomicPtr<HandleState> = AtomicPtr::new(std::ptr::null_mut());
+static LOOP: AtomicPtr<LoopState> = AtomicPtr::new(std::ptr::null_mut());
+
+/// The state `at` holds, if any.
+#[inline(always)]
+fn installed<T>(at: &'static AtomicPtr<T>) -> Option<&'static T> {
+    // SAFETY: null or a leaked count's pointee (see `HANDLE`).
+    unsafe { at.load(Ordering::Acquire).as_ref() }
+}
+
+/// Make `at` hold `state`, for good.
+fn install<T>(at: &'static AtomicPtr<T>, state: Rc<T>) {
+    at.store(Rc::into_raw(state).cast_mut(), Ordering::Release);
+}
 
 fn interp<'a>() -> Result<&'a mut crate::Interpreter, RuntimeError> {
     let ptr = crate::vm_singletons::current_interpreter_ptr()
@@ -105,6 +140,15 @@ fn is_exc(obj: &Object, name: &str) -> bool {
 // ---------------------------------------------------------------------
 // Handle.
 
+/// The slots of a handle or a timer laid out as the natives build them.
+#[inline]
+fn handle_values<'a>(hs: &HandleState, slots: &'a SlotStorage) -> Option<&'a [Object]> {
+    slots
+        .values_for_layout(&hs.layout)
+        .or_else(|| slots.values_for_layout(hs.timer.as_ref()?.layout()))
+        .filter(|v| v.len() >= HANDLE_SLOTS.len())
+}
+
 /// `Handle._run(self)`, for the `Handle` class `hs` describes.
 fn handle_run(hs: &HandleState, args: &[Object]) -> Result<Object, RuntimeError> {
     let Some(Object::Instance(h)) = args.first() else {
@@ -112,11 +156,18 @@ fn handle_run(hs: &HandleState, args: &[Object]) -> Result<Object, RuntimeError>
     };
     let (ctx, cb, cb_args) = {
         let s = h.slots.borrow();
-        (
-            s.get_hinted(H_CONTEXT, "_context").cloned(),
-            s.get_hinted(H_CALLBACK, "_callback").cloned(),
-            s.get_hinted(H_ARGS, "_args").cloned(),
-        )
+        match handle_values(hs, &s) {
+            Some(v) => (
+                Some(v[H_CONTEXT].clone()),
+                Some(v[H_CALLBACK].clone()),
+                Some(v[H_ARGS].clone()),
+            ),
+            None => (
+                s.get_hinted(H_CONTEXT, "_context").cloned(),
+                s.get_hinted(H_CALLBACK, "_callback").cloned(),
+                s.get_hinted(H_ARGS, "_args").cloned(),
+            ),
+        }
     };
     let (Some(ctx), Some(cb), Some(Object::Tuple(cb_args))) = (ctx, cb, cb_args) else {
         // A cancelled or malformed handle: the Python body's errors.
@@ -186,9 +237,9 @@ fn new_handle(hs: &HandleState, cb: Object, args: Object, loop_: Object, ctx: Ob
     obj
 }
 
-/// `install_handle(Handle, run_failed)`.
+/// `install_handle(Handle, run_failed[, TimerHandle])`.
 fn install_handle(args: &[Object]) -> Result<Object, RuntimeError> {
-    let [Object::Type(cls), run_failed] = args else {
+    let [Object::Type(cls), run_failed, timer @ ..] = args else {
         return Err(type_error("install_handle(Handle, run_failed)"));
     };
     let run_py = cls
@@ -213,11 +264,48 @@ fn install_handle(args: &[Object]) -> Result<Object, RuntimeError> {
             std::sync::atomic::Ordering::Relaxed,
         );
     }
+    // A timer's instances likewise: the handle's members where a handle
+    // keeps them, then the timer's own (`_scheduled`, `_when`), so that
+    // `timer._cancelled` and `timer._scheduled` read through the slot
+    // caches too (the native bodies read a handle's members by position
+    // with the name to fall back on, whichever class laid them out).
+    let mut timer_state = None;
+    if let [Object::Type(timer)] = timer {
+        let mut names: Vec<DictKey> = HANDLE_SLOTS
+            .iter()
+            .map(|n| crate::types::slot_key(n))
+            .collect();
+        for name in timer.slot_names.borrow().iter() {
+            if name != "__dict__" && name != "__weakref__" && !HANDLE_SLOTS.contains(&name.as_str())
+            {
+                names.push(crate::types::slot_key(name));
+            }
+        }
+        let laid_out = names[HANDLE_SLOTS.len()..]
+            .iter()
+            .map(|k| match &k.0 {
+                Object::Str(s) => s.to_string(),
+                _ => String::new(),
+            })
+            .eq(turn::TIMER_SLOTS);
+        let timer_layout: SharedSlice<DictKey> = names.into();
+        if timer.slot_layout.set(Some(timer_layout.clone())).is_ok() {
+            timer.slot_layout_word.store(
+                SharedSlice::word(&timer_layout),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        if laid_out {
+            timer_state = turn::TimerState::new(timer, timer_layout);
+        }
+    }
     let st = Rc::new(HandleState {
         cls: cls.clone(),
         layout,
         run_py,
         run_failed: run_failed.clone(),
+        run_native: std::sync::OnceLock::new(),
+        timer: timer_state,
     });
     // The native holds its own class's state (a re-imported
     // `asyncio.events` installs a fresh one on its fresh class).
@@ -228,6 +316,7 @@ fn install_handle(args: &[Object]) -> Result<Object, RuntimeError> {
         call: Box::new(move |args| handle_run(&own, args)),
         call_kw: None,
     }));
+    let _ = st.run_native.set(native.clone());
     cls.dict
         .borrow_mut()
         .insert(DictKey(Object::from_static("_run")), native);
@@ -240,8 +329,9 @@ fn install_handle(args: &[Object]) -> Result<Object, RuntimeError> {
     cls.dict
         .borrow_mut()
         .insert(DictKey(Object::from_static("get_context")), get_context);
+    turn::install_cancel(&st);
     cls.bump_attr_version();
-    drop(HANDLE.write().replace(st));
+    install(&HANDLE, st);
     Ok(Object::None)
 }
 
@@ -281,6 +371,8 @@ struct Names {
     task: AttrName,
     futures: AttrName,
     future: AttrName,
+    /// The names of `call_soon`'s one keyword.
+    context: Object,
 }
 
 fn names() -> &'static Names {
@@ -298,6 +390,7 @@ fn names() -> &'static Names {
         task: AttrName::new("Task"),
         futures: AttrName::new("futures"),
         future: AttrName::new("Future"),
+        context: Object::new_tuple(vec![Object::from_static("context")]),
     })
 }
 
@@ -371,18 +464,172 @@ fn resolves_to(cls: &TypeObject, name: &str, expected: &Object) -> bool {
     cls.lookup(name).is_some_and(|v| same(&v, expected))
 }
 
+/// Whether `cls` finds `name` as the function `qualname` of `module`.
+#[cfg(unix)]
+fn finds_stock(cls: &TypeObject, name: &str, qualname: &str, module: &str) -> bool {
+    let Some(Object::Function(f)) = cls.lookup(name) else {
+        return false;
+    };
+    let named = f
+        .globals
+        .borrow()
+        .get(&DictKey(Object::from_static("__name__")))
+        .is_some_and(|n| matches!(n, Object::Str(s) if &**s == module));
+    let code = f.code.borrow();
+    named && &*code.qualname == qualname
+}
+
 /// The `_ready` deque of a stock loop, if its `append` is the native one.
 fn ready_deque(inst: &PyInstance) -> Option<Object> {
     let ready = inst_attr(inst, &names().ready)?;
-    let Object::Instance(r) = &ready else {
-        return None;
+    native_deque(&ready).then_some(ready)
+}
+
+/// Whether `ready` is a deque whose `append` is the native one.
+#[inline]
+fn native_deque(ready: &Object) -> bool {
+    let Object::Instance(r) = ready else {
+        return false;
     };
-    let ok = verified(&NATIVE_DEQUE, &r.class.borrow(), || {
+    verified(&NATIVE_DEQUE, &r.class.borrow(), || {
         let rcls = r.cls();
         rcls.name == "deque"
             && matches!(rcls.lookup("append"), Some(Object::Builtin(b)) if b.name == "append")
+    })
+}
+
+/// A stock loop's checks, remembered: its class (by address and
+/// attribute version) and its attributes' names table and their number
+/// (the table only grows, so the same two mean the same names are set),
+/// with the places of the ones whose values the checks read. While these
+/// hold, only those values are looked at again.
+#[derive(Clone, Copy)]
+struct LoopMemo {
+    class: usize,
+    version: u64,
+    keys: usize,
+    n: usize,
+    debug: u32,
+    closed: u32,
+    ready: u32,
+    factory: u32,
+}
+
+thread_local! {
+    static LOOP_MEMO: std::cell::Cell<LoopMemo> = const {
+        std::cell::Cell::new(LoopMemo {
+            class: 0,
+            version: 0,
+            keys: 0,
+            n: 0,
+            debug: 0,
+            closed: 0,
+            ready: 0,
+            factory: 0,
+        })
+    };
+}
+
+/// What the natives below read of an open stock loop that isn't in debug
+/// mode, whose own attributes shadow neither `call_soon` nor `get_debug`.
+struct OpenLoop<'a> {
+    ready: &'a Object,
+    factory: &'a Object,
+}
+
+/// `li`, a loop of the class `ls` describes, if it's open, not in debug
+/// mode, and nothing about it changes what the stock methods do.
+///
+/// # Safety
+///
+/// The result isn't used past anything that runs code.
+#[inline]
+unsafe fn open_loop<'a>(ls: &LoopState, li: &'a PyInstance) -> Option<OpenLoop<'a>> {
+    // SAFETY: reads that run no code (the caller's contract for the rest).
+    let (cls, split) = unsafe { (inst_class(li)?, li.dict.split_peek()?) };
+    let (keys, n) = split.keys_and_len();
+    let m = LOOP_MEMO.with(std::cell::Cell::get);
+    if m.keys != keys
+        || m.n != n
+        || m.class != Rc::as_ptr(cls) as usize
+        || m.version != cls.attr_version.get()
+        || keys == 0
+    {
+        return open_loop_miss(ls, li);
+    }
+    // (A name never moves within a names table, and as many are set.)
+    let values = split.values();
+    let at = |i: u32| values.get(i as usize);
+    let fits = matches!(at(m.debug), Some(Object::Bool(false)))
+        && matches!(at(m.closed), Some(Object::Bool(false)));
+    if !fits {
+        return open_loop_miss(ls, li);
+    }
+    Some(OpenLoop {
+        ready: at(m.ready)?,
+        factory: at(m.factory)?,
+    })
+}
+
+/// The class of `inst`, read without a guard.
+///
+/// # Safety
+///
+/// As [`open_loop`]'s.
+#[inline(always)]
+unsafe fn inst_class(inst: &PyInstance) -> Option<&Rc<TypeObject>> {
+    // SAFETY: the caller's contract.
+    unsafe { inst.class.peek() }
+}
+
+/// [`open_loop`] where the memo doesn't fit: every check made, and
+/// remembered.
+#[inline(never)]
+fn open_loop_miss<'a>(ls: &LoopState, li: &'a PyInstance) -> Option<OpenLoop<'a>> {
+    let names = names();
+    let cls = li.cls();
+    let stock = cls.is_subclass_of(&ls.cls)
+        && resolves_to(&cls, "_call_soon", &ls.call_soon_inner)
+        && resolves_to(&cls, "_check_closed", &ls.check_closed)
+        && resolves_to(&cls, "get_debug", &ls.get_debug)
+        && ls
+            .call_soon_native
+            .get()
+            .is_some_and(|n| resolves_to(&cls, "call_soon", n));
+    if !stock || !inst_attr_unset(li, &names.get_debug) || !inst_attr_unset(li, &names.call_soon) {
+        return None;
+    }
+    // SAFETY: as `open_loop`'s.
+    let split = unsafe { li.dict.split_peek()? };
+    let (keys, n) = split.keys_and_len();
+    let find = |name: &AttrName| {
+        let i = split.position_hashed(name.name, name.hash)?;
+        Some((u32::try_from(i).ok()?, split.values().get(i)?))
+    };
+    let (debug, Object::Bool(false)) = find(&names.debug)? else {
+        return None;
+    };
+    let (closed, Object::Bool(false)) = find(&names.closed)? else {
+        return None;
+    };
+    let (ready, r) = find(&names.ready)?;
+    let (factory, f) = find(&names.task_factory)?;
+    LOOP_MEMO.with(|c| {
+        c.set(LoopMemo {
+            class: Rc::as_ptr(&cls) as usize,
+            version: cls.attr_version.get(),
+            keys,
+            n,
+            debug,
+            closed,
+            ready,
+            factory,
+        });
     });
-    ok.then_some(ready)
+    Some(OpenLoop {
+        ready: r,
+        factory: f,
+    })
 }
 
 /// The native `call_soon` for a stock loop: `Ok(None)` when `loop_`
@@ -394,13 +641,19 @@ fn fast_call_soon(
     cb_args: &[Object],
     ctx: &Object,
 ) -> Result<Option<Object>, RuntimeError> {
-    if !plain_loop(ls, loop_) {
-        return Ok(None);
-    }
     let Object::Instance(li) = loop_ else {
         return Ok(None);
     };
-    let Some(hs) = HANDLE.read().clone() else {
+    // SAFETY: the `_ready` deque is cloned before anything runs.
+    let ready = match unsafe { open_loop(ls, li) } {
+        Some(open) => native_deque(open.ready).then(|| open.ready.clone()),
+        None if plain_loop(ls, loop_) => ready_deque(li),
+        None => return Ok(None),
+    };
+    let Some(ready) = ready else {
+        return Ok(None);
+    };
+    let Some(hs) = installed(&HANDLE) else {
         return Ok(None);
     };
     // The class the loop's module would build (`events.Handle`, looked up
@@ -412,18 +665,15 @@ fn fast_call_soon(
     if !current {
         return Ok(None);
     }
-    let Some(ready) = ready_deque(li) else {
-        return Ok(None);
-    };
     let ctx = if matches!(ctx, Object::None) {
         crate::stdlib::contextvars_native::copy_current()?
     } else {
         ctx.clone()
     };
     let handle = new_handle(
-        &hs,
+        hs,
         cb.clone(),
-        Object::new_tuple(cb_args.to_vec()),
+        Object::tuple_from_slice(cb_args),
         loop_.clone(),
         ctx,
     );
@@ -464,13 +714,15 @@ pub(crate) fn call_soon(
     cb_args: &[Object],
     ctx: Object,
 ) -> Result<Object, RuntimeError> {
-    let ls = LOOP.read().clone();
-    if let (Some(ls), Object::Instance(li)) = (&ls, loop_) {
-        let native = verified(&NATIVE_CALL_SOON, &li.class.borrow(), || {
-            ls.call_soon_native
-                .get()
-                .is_some_and(|n| resolves_to(&li.cls(), "call_soon", n))
-        }) && inst_attr_unset(li, &names().call_soon);
+    if let (Some(ls), Object::Instance(li)) = (installed(&LOOP), loop_) {
+        // (An open stock loop's checks cover these.)
+        // SAFETY: nothing of the result is kept.
+        let native = unsafe { open_loop(ls, li) }.is_some()
+            || (verified(&NATIVE_CALL_SOON, &li.class.borrow(), || {
+                ls.call_soon_native
+                    .get()
+                    .is_some_and(|n| resolves_to(&li.cls(), "call_soon", n))
+            }) && inst_attr_unset(li, &names().call_soon));
         if native {
             if let Some(h) = fast_call_soon(ls, loop_, &cb, cb_args, &ctx)? {
                 return Ok(h);
@@ -484,9 +736,28 @@ pub(crate) fn call_soon(
         }
     }
     let ctx = crate::stdlib::asyncio_mod::context_for_python(&cb, ctx)?;
-    let interp = interp()?;
-    let m = interp.load_attr_public(loop_, "call_soon")?;
-    let mut all = Vec::with_capacity(cb_args.len() + 1);
+    // An extension's loop (`uvloop`'s): its method, given the loop.
+    let n = &names().call_soon;
+    if let [] | [_] = cb_args {
+        let all = [
+            cb.clone(),
+            cb_args.first().unwrap_or(&ctx).clone(),
+            ctx.clone(),
+        ];
+        let context = &names().context;
+        let all = &all[..cb_args.len() + 2];
+        if let Some(r) =
+            crate::Interpreter::ext_method_call(loop_, n.name, n.hash, all, Some(context))
+        {
+            return r;
+        }
+    }
+    let (m, own) = match crate::Interpreter::ext_method_named(loop_, n.name, n.hash) {
+        Some(m) => (m, Some(loop_.clone())),
+        None => (interp()?.load_attr_public(loop_, "call_soon")?, None),
+    };
+    let mut all = Vec::with_capacity(cb_args.len() + 2);
+    all.extend(own);
     all.push(cb);
     all.extend_from_slice(cb_args);
     call(&m, &all, &[("context".to_owned(), ctx)])
@@ -495,8 +766,11 @@ pub(crate) fn call_soon(
 /// `loop.get_debug()` for native callers: the `_debug` attribute of a
 /// loop whose `get_debug` is the stock method.
 pub(crate) fn get_debug(loop_: &Object) -> Result<bool, RuntimeError> {
-    let ls = LOOP.read().clone();
-    if let (Some(ls), Object::Instance(li)) = (&ls, loop_) {
+    if let (Some(ls), Object::Instance(li)) = (installed(&LOOP), loop_) {
+        // SAFETY: nothing of the result is kept.
+        if unsafe { open_loop(ls, li) }.is_some() {
+            return Ok(false);
+        }
         let native = verified(&NATIVE_GET_DEBUG, &li.class.borrow(), || {
             resolves_to(&li.cls(), "get_debug", &ls.get_debug)
         }) && inst_attr_unset(li, &names().get_debug);
@@ -506,13 +780,19 @@ pub(crate) fn get_debug(loop_: &Object) -> Result<bool, RuntimeError> {
             }
         }
     }
+    let n = &names().get_debug;
+    if let Some(r) = crate::Interpreter::ext_method_call(loop_, n.name, n.hash, &[], None) {
+        return Ok(r?.is_truthy());
+    }
     let interp = interp()?;
     let m = interp.load_attr_public(loop_, "get_debug")?;
     Ok(call(&m, &[], &[])?.is_truthy())
 }
 
 /// A stock loop that is open and not in debug mode (the natives below
-/// then do exactly what the Python methods would).
+/// then do exactly what the Python methods would), one [`open_loop`]'s
+/// memo doesn't describe (its attributes may be a dictionary's).
+#[inline(never)]
 fn plain_loop(ls: &LoopState, loop_: &Object) -> bool {
     let Object::Instance(li) = loop_ else {
         return false;
@@ -557,17 +837,24 @@ fn global_module_type_ptr(
 ) -> usize {
     let epoch = crate::object::global_value_epoch();
     let gptr = Rc::as_ptr(globals) as usize;
-    let Ok(g) = globals.try_borrow() else {
-        return 0;
+    // SAFETY: (here and below) a read that runs no code.
+    let gstamp = match unsafe { globals.peek() } {
+        Some(g) => g.mutation_stamp(),
+        None => match globals.try_borrow() {
+            Ok(g) => g.mutation_stamp(),
+            Err(_) => return 0,
+        },
     };
-    let gstamp = g.mutation_stamp();
-    drop(g);
     let (mg, mgs, mm, mms, me, found) = memo.with(std::cell::Cell::get);
     if mg == gptr && mgs == gstamp && me == epoch && mm != 0 {
         // SAFETY: the globals are as they were, so they still bind the
         // module that owns this dict, which they keep alive.
         let mdict = unsafe { &*(mm as *const RefCell<DictData>) };
-        if mdict.try_borrow().is_ok_and(|d| d.mutation_stamp() == mms) {
+        let same = match unsafe { mdict.peek() } {
+            Some(d) => d.mutation_stamp() == mms,
+            None => mdict.try_borrow().is_ok_and(|d| d.mutation_stamp() == mms),
+        };
+        if same {
             return found;
         }
     }
@@ -619,11 +906,17 @@ fn loop_create_task_method(
         let plain_kwargs = kwargs
             .iter()
             .all(|(k, _)| matches!(k.as_str(), "name" | "context" | "eager_start"));
-        if plain_kwargs && plain_loop(ls, loop_) {
-            let Object::Instance(li) = loop_ else {
-                unreachable!("plain_loop checks for an instance")
-            };
-            let no_factory = matches!(inst_attr(li, &names().task_factory), Some(Object::None));
+        // SAFETY: the factory is tested at once.
+        let open = match loop_ {
+            Object::Instance(li) if plain_kwargs => unsafe { open_loop(ls, li) }
+                .map(|o| matches!(o.factory, Object::None))
+                .or_else(|| {
+                    plain_loop(ls, loop_)
+                        .then(|| matches!(inst_attr(li, &names().task_factory), Some(Object::None)))
+                }),
+            _ => None,
+        };
+        if let Some(no_factory) = open {
             let native =
                 global_module_type_ptr(&ls.globals, &names().tasks, &names().task, &TASK_MEMO)
                     == crate::stdlib::asyncio_mod::task_class_addr();
@@ -643,7 +936,11 @@ fn loop_create_future_method(ls: &LoopState, args: &[Object]) -> Result<Object, 
                 == crate::stdlib::asyncio_mod::future_class_addr();
         // (Not in debug mode: there the Python method's frame shows in
         // the future's `_source_traceback`.)
-        if native && plain_loop(ls, loop_) {
+        // SAFETY: nothing of the result is kept.
+        let open = native
+            && (matches!(loop_, Object::Instance(li) if unsafe { open_loop(ls, li) }.is_some())
+                || plain_loop(ls, loop_));
+        if open {
             return crate::stdlib::asyncio_mod::new_future(loop_);
         }
     }
@@ -668,6 +965,10 @@ fn install_loop(args: &[Object]) -> Result<Object, RuntimeError> {
     let get_debug = get("get_debug")?;
     let create_task_py = get("create_task")?;
     let create_future_py = get("create_future")?;
+    let time = get("time")?;
+    let timer_cancelled = get("_timer_handle_cancelled")?;
+    let call_at_py = get("call_at")?;
+    let call_later_py = get("call_later")?;
     let st = Rc::new(LoopState {
         cls: cls.clone(),
         call_soon_py,
@@ -677,6 +978,11 @@ fn install_loop(args: &[Object]) -> Result<Object, RuntimeError> {
         get_debug,
         create_task_py,
         create_future_py,
+        time,
+        timer_cancelled,
+        call_at_py,
+        call_later_py,
+        call_at_native: std::sync::OnceLock::new(),
         globals: globals.clone(),
     });
     // The natives hold their own class's state (a re-imported
@@ -715,8 +1021,9 @@ fn install_loop(args: &[Object]) -> Result<Object, RuntimeError> {
             })),
         );
     }
+    turn::install_timers(cls, &st);
     cls.bump_attr_version();
-    drop(LOOP.write().replace(st));
+    install(&LOOP, st);
     Ok(Object::None)
 }
 
@@ -734,6 +1041,8 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
                 install_handle as fn(&[Object]) -> Result<Object, RuntimeError>,
             ),
             ("install_loop", install_loop),
+            ("loop_turn", turn::loop_turn),
+            ("loop_ready", turn::loop_ready),
         ] {
             d.insert(
                 DictKey(Object::from_static(name)),

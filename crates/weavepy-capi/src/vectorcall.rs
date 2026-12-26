@@ -93,24 +93,29 @@ unsafe fn instance_vectorcall_func(callable: *mut PyObject) -> *mut std::ffi::c_
     unsafe { *slot }
 }
 
-/// `PyVectorcall_Function(callable)` — return the vectorcall entry point
-/// for `callable`, or null if it doesn't support vectorcall. Prefers the
-/// per-instance `vectorcallfunc` (the `tp_vectorcall_offset` projection),
-/// falling back to a type-level `tp_vectorcall` slot.
+/// `callable`'s own vectorcall function, which a call prefers to its type's
+/// `tp_call`: that would only unpack the arguments for it.
+pub(crate) fn vector_of(callable: *mut PyObject) -> Option<VectorcallFunc> {
+    // SAFETY: the caller's `callable` is live.
+    let f = unsafe { instance_vectorcall_func(callable) };
+    (!f.is_null())
+        .then(|| unsafe { std::mem::transmute::<*mut std::ffi::c_void, VectorcallFunc>(f) })
+}
+
+/// `PyVectorcall_Function(callable)`: the vectorcall entry point of
+/// `callable`, or null if it has none. A type's `tp_vectorcall` is that of
+/// the type, which makes instances, and none of theirs.
 #[no_mangle]
 pub unsafe extern "C" fn PyVectorcall_Function(callable: *mut PyObject) -> *mut std::ffi::c_void {
     if callable.is_null() {
         return ptr::null_mut();
     }
-    let inst = unsafe { instance_vectorcall_func(callable) };
-    if !inst.is_null() {
-        return inst;
+    let own = unsafe { instance_vectorcall_func(callable) };
+    // (`Py_TPFLAGS_TYPE_SUBCLASS`)
+    if own.is_null() && unsafe { (*(*callable).ob_type).tp_flags } & (1 << 31) != 0 {
+        return unsafe { (*callable.cast::<crate::types::PyTypeObject>()).tp_vectorcall };
     }
-    let head = unsafe { &*callable };
-    let Some(slot_table) = (unsafe { crate::slottable::slot_table_for(head.ob_type) }) else {
-        return ptr::null_mut();
-    };
-    slot_table.get(crate::slottable::Py_tp_vectorcall).0
+    own
 }
 
 /// Invoke a per-instance `vectorcallfunc` with arguments supplied as a
@@ -189,7 +194,7 @@ pub unsafe extern "C" fn PyObject_Vectorcall(
 
     // 1) Try the type's vectorcall slot.
     let slot = unsafe { PyVectorcall_Function(callable) };
-    if std::env::var_os("WEAVEPY_TRACE_CALL").is_some() {
+    if env_flag!("WEAVEPY_TRACE_CALL") {
         let nkw = if kwnames.is_null() {
             0
         } else {
@@ -210,9 +215,47 @@ pub unsafe extern "C" fn PyObject_Vectorcall(
         return unsafe { f(callable, args, nargsf, kwnames) };
     }
 
-    // 2) Fallback: decode and forward to PyObject_Call. A keyword-less
+    // 2) One of the VM's own callables: straight to the VM.
+    if vm_calls(callable) {
+        if let Some(r) = unsafe { call_bound_ext(callable, args, nargsf, kwnames) } {
+            return r;
+        }
+        let nargs = nargsf & !PY_VECTORCALL_ARGUMENTS_OFFSET;
+        if let Some(r) = unsafe { crate::module::call_from_c(callable, args, nargs, kwnames) } {
+            return r;
+        }
+        let target = unsafe { crate::object::clone_object(callable) };
+        let names = unsafe { names_of(kwnames) };
+        let names: &[Object] = match &names {
+            Object::Tuple(items) => items,
+            _ => &[],
+        };
+        let result = call_vm(&target, None, nargs, names, |k| unsafe {
+            crate::object::clone_object(*args.add(k))
+        });
+        unsafe { sync_sizes(args, nargs) };
+        return result;
+    }
+
+    // 3) Fallback: decode and forward to PyObject_Call. A keyword-less
     //    call forwards a NULL `kwds` (CPython's convention) rather than a
     //    fresh empty dict — extensions branch on `kwds != NULL`.
+    if kwnames.is_null() && !env_flag!("WEAVEPY_TRACE_CALL") {
+        let nargs = nargsf & !PY_VECTORCALL_ARGUMENTS_OFFSET;
+        if let Some(r) = unsafe { crate::types::call_class(callable, args, nargs) } {
+            unsafe { sync_sizes(args, nargs) };
+            return r;
+        }
+        // (The tuple has the caller's own pointers.)
+        let tuple =
+            unsafe { crate::containers::_WeavePy_TuplePackFromArray(nargs as PySsizeT, args) };
+        if tuple.is_null() {
+            return ptr::null_mut();
+        }
+        let r = unsafe { crate::abstract_::PyObject_Call(callable, tuple, ptr::null_mut()) };
+        unsafe { crate::object::Py_DecRef(tuple) };
+        return r;
+    }
     let (positional, kwargs) = unsafe { decode_vectorcall(args, nargsf, kwnames) };
     let arg_tuple = crate::object::into_owned(Object::new_tuple(positional));
     let kw_dict = if kwargs.is_empty() {
@@ -242,8 +285,14 @@ pub unsafe extern "C" fn PyObject_VectorcallDict(
         crate::errors::set_type_error("PyObject_VectorcallDict: NULL callable");
         return ptr::null_mut();
     }
-    if std::env::var_os("WEAVEPY_TRACE_CALL").is_some() {
+    if env_flag!("WEAVEPY_TRACE_CALL") {
         eprintln!("[TRACE_VCDICT] kwdict_null={}", kwdict.is_null());
+    }
+    // (Nothing but positional arguments, which stay where they are.)
+    if kwdict.is_null()
+        || unsafe { crate::peek::dict_value(kwdict) }.is_some_and(|d| d.borrow().is_empty())
+    {
+        return unsafe { PyObject_Vectorcall(callable, args, nargsf, ptr::null_mut()) };
     }
     let nargs = (nargsf & !PY_VECTORCALL_ARGUMENTS_OFFSET) as usize;
     let positional = unsafe { collect_positional(args, nargs) };
@@ -274,7 +323,7 @@ pub unsafe extern "C" fn PyVectorcall_Call(
         crate::errors::set_type_error("PyVectorcall_Call: NULL callable");
         return ptr::null_mut();
     }
-    if std::env::var_os("WEAVEPY_TRACE_CALL").is_some() {
+    if env_flag!("WEAVEPY_TRACE_CALL") {
         eprintln!("[TRACE_PYVCALL] kw_null={}", kw.is_null());
     }
     let func = unsafe { instance_vectorcall_func(callable) };
@@ -302,108 +351,398 @@ pub unsafe extern "C" fn PyObject_VectorcallMethod(
         crate::errors::set_type_error("PyObject_VectorcallMethod: empty args");
         return ptr::null_mut();
     }
+    if unsafe { *args }.is_null() {
+        return ptr::null_mut();
+    }
+    let name = unsafe { crate::peek::Arg::new(name) };
+    unsafe { call_method(&name, args, nargs, kwnames) }
+}
+
+/// The arguments of a call, kept on the stack where they are few.
+pub(crate) struct Args {
+    few: [std::mem::MaybeUninit<Object>; Self::FEW],
+    /// How many of `few` are set, all of them if `more` isn't empty.
+    n: usize,
+    more: Vec<Object>,
+}
+
+impl Args {
+    const FEW: usize = 8;
+
+    /// `n` arguments, each made by `arg` from its place.
+    #[inline]
+    pub(crate) fn collect(n: usize, arg: impl Fn(usize) -> Object) -> Self {
+        let mut args = Self {
+            few: [const { std::mem::MaybeUninit::uninit() }; Self::FEW],
+            n: 0,
+            more: Vec::new(),
+        };
+        if n > Self::FEW {
+            args.more = (0..n).map(arg).collect();
+            return args;
+        }
+        for k in 0..n {
+            args.few[k].write(arg(k));
+            args.n = k + 1;
+        }
+        args
+    }
+}
+
+impl std::ops::Deref for Args {
+    type Target = [Object];
+    #[inline]
+    fn deref(&self) -> &[Object] {
+        if self.more.is_empty() {
+            // SAFETY: the first `n` are set.
+            unsafe { std::slice::from_raw_parts(self.few.as_ptr().cast(), self.n) }
+        } else {
+            &self.more
+        }
+    }
+}
+
+impl Drop for Args {
+    #[inline]
+    fn drop(&mut self) {
+        for v in &mut self.few[..self.n] {
+            // SAFETY: set, and dropped once.
+            unsafe { v.assume_init_drop() };
+        }
+    }
+}
+
+/// Whether `callable` is one of the VM's own, or an object of a class of
+/// Python's: the VM calls it, not a slot of its type.
+#[inline]
+fn vm_calls(callable: *mut PyObject) -> bool {
+    crate::object::is_weavepy_owned(callable)
+        && crate::types::known_flags(unsafe { (*callable).ob_type }) & crate::types::tyflag::INLINE
+            == 0
+}
+
+/// The names of a call's keywords, `kwnames` a tuple of them or null.
+unsafe fn names_of(kwnames: *mut PyObject) -> Object {
+    if kwnames.is_null() {
+        Object::None
+    } else {
+        unsafe { crate::object::clone_object(kwnames) }
+    }
+}
+
+/// Call `target`, with `recv` ahead of the arguments if it's a method found
+/// on a class: `nargs` positional arguments and then the value of each of
+/// `names`, all made by `arg` from their place.
+pub(crate) fn call_vm(
+    target: &Object,
+    recv: Option<&Object>,
+    nargs: usize,
+    names: &[Object],
+    arg: impl Fn(usize) -> Object + Copy,
+) -> *mut PyObject {
+    use weavepy_vm::VectorCallee;
+    let callee = match recv {
+        Some(recv) => VectorCallee::method(target, recv),
+        None => VectorCallee::of(target),
+    };
+    if let Some(callee) = callee {
+        let kept = crate::interp::with_interp_mut(|interp| {
+            if let Some(v) = interp.call_vector_leaf(callee, nargs, names, arg) {
+                return Some(Ok(v));
+            }
+            interp.call_vector_kept(callee, nargs, names, arg)
+        });
+        if let Some(Some(result)) = kept {
+            return crate::abstract_::hand_result(result);
+        }
+    } else if names.is_empty() {
+        let ran = crate::interp::with_interp_mut(|interp| {
+            interp.call_native_body(target, recv, nargs, arg)
+        });
+        if let Some(Some(result)) = ran {
+            return crate::abstract_::hand_result(result);
+        }
+    }
+    let target = match recv {
+        Some(recv) => Object::BoundMethod(weavepy_vm::sync::Rc::new(
+            weavepy_vm::object::BoundMethod::new(recv.clone(), target.clone()),
+        )),
+        None => target.clone(),
+    };
+    if names.is_empty() {
+        return crate::abstract_::invoke_callable(target, &Args::collect(nargs, arg), &[]);
+    }
+    let positional = (0..nargs).map(arg).collect();
+    let values = (0..names.len()).map(|k| arg(nargs + k)).collect();
+    let ran = crate::interp::with_interp_mut(|interp| {
+        interp.call_function_vector(&target, positional, names, values)
+    });
+    let (positional, values): (Vec<Object>, Vec<Object>) = match ran {
+        Some(Ok(result)) => return crate::abstract_::hand_result(result),
+        Some(Err(given)) => given,
+        None => {
+            crate::errors::set_type_error("PyObject_Vectorcall: no active interpreter");
+            return ptr::null_mut();
+        }
+    };
+    let kwargs: Vec<_> = names.iter().map(Object::to_str).zip(values).collect();
+    crate::abstract_::invoke_callable(target, &positional, &kwargs)
+}
+
+/// `callable(*args, **kwargs)` of a tuple and a dictionary, for one of the
+/// VM's own callables. `None`, with nothing done, for anything else.
+///
+/// # Safety
+/// `callable` must be live, and `args` and `kwargs` null or live.
+pub(crate) unsafe fn call_unpacked(
+    callable: *mut PyObject,
+    args: *mut PyObject,
+    kwargs: *mut PyObject,
+) -> Option<*mut PyObject> {
+    if !vm_calls(callable) {
+        return None;
+    }
+    // The tuple's pointers, which the caller's reference to it keeps.
+    let items: &[*mut PyObject] = if args.is_null() {
+        &[]
+    } else if ptr::eq(
+        unsafe { (*args).ob_type },
+        crate::types::PyTuple_Type.as_ptr(),
+    ) {
+        unsafe { crate::bare::pointers(args) }
+    } else {
+        return None;
+    };
+    if items.iter().any(|p| p.is_null()) {
+        return None;
+    }
+    let item = |k: usize| unsafe { crate::object::clone_object(items[k]) };
+    if kwargs.is_null() {
+        let none = ptr::null_mut();
+        let r = unsafe { crate::module::call_from_c(callable, items.as_ptr(), items.len(), none) };
+        if r.is_some() {
+            return r;
+        }
+        let target = unsafe { crate::object::clone_object(callable) };
+        return Some(call_vm(&target, None, items.len(), &[], item));
+    }
+    let given = unsafe { crate::peek::Arg::new(kwargs) };
+    let Object::Dict(given) = &*given else {
+        return None;
+    };
+    let (names, values) = {
+        let given = given.borrow();
+        if !given.iter().all(|(k, _)| matches!(k.0, Object::Str(_))) {
+            return None;
+        }
+        let names: Vec<Object> = given.iter().map(|(k, _)| k.0.clone()).collect();
+        let values: Vec<Object> = given.iter().map(|(_, v)| v.clone()).collect();
+        (names, values)
+    };
+    let target = unsafe { crate::object::clone_object(callable) };
+    Some(call_vm(&target, None, items.len(), &names, |k| {
+        match k.checked_sub(items.len()) {
+            Some(k) => values[k].clone(),
+            None => item(k),
+        }
+    }))
+}
+
+/// Tell C the sizes of the containers among a call's arguments, which the
+/// call may have changed.
+///
+/// # Safety
+/// `args` must hold `nargs` pointers, null or live.
+unsafe fn sync_sizes(args: *const *mut PyObject, nargs: usize) {
+    for i in 0..nargs {
+        let arg = unsafe { *args.add(i) };
+        if !arg.is_null()
+            && arg != crate::singletons::none_ptr()
+            && !crate::mirror::is_leaf_type(unsafe { (*arg).ob_type })
+        {
+            unsafe { crate::mirror::sync_container_size(arg) };
+        }
+    }
+}
+
+/// A call of `callable`, one of the VM's own, when that is a method that
+/// binds an extension's function object: the function called on the receiver
+/// and the arguments as C has them, as CPython's `method_vectorcall` does.
+/// `None`, with nothing done, for anything else.
+///
+/// # Safety
+/// As [`PyObject_Vectorcall`]'s.
+unsafe fn call_bound_ext(
+    callable: *mut PyObject,
+    args: *const *mut PyObject,
+    nargsf: usize,
+    kwnames: *mut PyObject,
+) -> Option<*mut PyObject> {
+    const FEW: usize = 8;
+    if !ptr::eq(
+        unsafe { (*callable).ob_type },
+        crate::types::PyMethod_Type.as_ptr(),
+    ) {
+        return None;
+    }
+    let (func, this) = unsafe {
+        let mo = &*callable.cast::<crate::layout::PyMethodObject>();
+        (mo.im_func, mo.im_self)
+    };
+    let calls_it = matches!(
+        unsafe { &(*crate::mirror::prefix_of(callable)).obj },
+        Object::BoundMethod(bm) if !bm.redispatch_descriptor
+    );
+    if func.is_null() || this.is_null() || !calls_it {
+        return None;
+    }
+    let f = vector_of(func)?;
+    let nargs = nargsf & !PY_VECTORCALL_ARGUMENTS_OFFSET;
+    let total = nargs
+        + if kwnames.is_null() {
+            0
+        } else {
+            unsafe { (*kwnames.cast::<crate::layout::PyVarObject>()).ob_size as usize }
+        };
+    let mut few = [ptr::null_mut(); FEW + 1];
+    let mut more = Vec::new();
+    let all: &mut [*mut PyObject] = if total <= FEW {
+        &mut few[..=total]
+    } else {
+        more.resize(total + 1, ptr::null_mut());
+        &mut more
+    };
+    all[0] = this;
+    if total > 0 {
+        unsafe { ptr::copy_nonoverlapping(args, all.as_mut_ptr().add(1), total) };
+    }
+    // (The call may let go of the method.)
+    unsafe {
+        crate::object::Py_IncRef(callable);
+        let r = f(func, all.as_ptr(), nargs + 1, kwnames);
+        crate::object::Py_DecRef(callable);
+        Some(r)
+    }
+}
+
+/// `args[0].name(*args[1:])`, with the values of `kwnames` after those.
+///
+/// # Safety
+/// `args` must hold `nargs` live pointers, one at least, and then one for
+/// each of `kwnames`.
+unsafe fn call_method(
+    name: &Object,
+    args: *const *mut PyObject,
+    nargs: usize,
+    kwnames: *mut PyObject,
+) -> *mut PyObject {
     let receiver = unsafe { *args };
-    let method = unsafe { crate::abstract_::PyObject_GetAttr(receiver, name) };
+    if let Some(r) = unsafe { call_ext_method(receiver, name, args, nargs, kwnames) } {
+        return r;
+    }
+    if crate::object::is_weavepy_owned(receiver) {
+        let recv = unsafe { crate::object::clone_object(receiver) };
+        let arg = |k| unsafe { crate::object::clone_object(*args.add(k + 1)) };
+        // A method of the class's in Python, called on the object with no
+        // bound method made; and a built-in's, bound but not sent to C and
+        // back.
+        let found = match weavepy_vm::Interpreter::method_quick(&recv, name) {
+            Some(f) => Some((f, true)),
+            None if matches!(recv, Object::Instance(_) | Object::Foreign(_)) => None,
+            None => match weavepy_vm::Interpreter::optional_attr_quick(&recv, name) {
+                Some(Some(f @ (Object::BoundMethod(_) | Object::Builtin(_)))) => Some((f, false)),
+                _ => None,
+            },
+        };
+        if let Some((f, method)) = found {
+            let names = unsafe { names_of(kwnames) };
+            let names: &[Object] = match &names {
+                Object::Tuple(items) => items,
+                _ => &[],
+            };
+            let result = call_vm(&f, method.then_some(&recv), nargs - 1, names, arg);
+            unsafe { sync_sizes(args, nargs) };
+            return result;
+        }
+    }
+    let method = crate::abstract_::getattr_named(receiver, name);
     if method.is_null() {
         return ptr::null_mut();
     }
-    if std::env::var_os("WEAVEPY_TRACE_CALL").is_some() {
-        let mname = match unsafe { crate::object::clone_object(name) } {
-            Object::Str(s) => s.to_string(),
-            other => format!("{other:?}"),
-        };
-        let robj = unsafe { crate::object::clone_object(receiver) };
-        let rdesc = match &robj {
-            Object::Instance(i) => format!("Instance(class={})", i.cls().name),
-            Object::Foreign(_) => "Foreign".to_string(),
-            other => other.type_name().to_string(),
-        };
-        let mdesc = match unsafe { crate::object::clone_object(method) } {
-            Object::Builtin(b) => format!("Builtin({})", b.name),
-            Object::Function(_) => "Function".to_string(),
-            Object::BoundMethod(bm) => format!("BoundMethod({})", bm.function.type_name()),
-            other => other.type_name().to_string(),
-        };
-        if mname == "__init__" {
-            eprintln!(
-                "[TRACE_VCMETHOD] method={mname} nargs={nargs} receiver={rdesc} resolved={mdesc}"
-            );
-        }
-    }
-    let dbg = std::env::var_os("WEAVEPY_VCM_DBG").is_some();
-    if dbg {
-        let mname = match unsafe { crate::object::clone_object(name) } {
-            Object::Str(s) => s.to_string(),
-            _ => "<non-str>".to_string(),
-        };
-        let mut raw = String::new();
-        for i in 0..nargs {
-            let p = unsafe { *args.add(i) };
-            use std::fmt::Write;
-            let _ = write!(raw, " a{i}={p:p}");
-        }
-        eprintln!(
-            "[VCM] pre-collect name={mname} nargs={nargs} kwnull={} raw=[{raw}]",
-            kwnames.is_null()
-        );
-    }
-    let positional = unsafe { collect_positional_after(args, nargs) };
-    if dbg {
-        let kinds: Vec<&str> = positional.iter().map(obj_kind).collect();
-        eprintln!("[VCM] pre-call collected argkinds={kinds:?}");
-    }
-    let arg_tuple = crate::object::into_owned(Object::new_tuple(positional));
-
-    let kw_dict = if kwnames.is_null() {
-        ptr::null_mut()
-    } else {
-        let kwargs = unsafe { kwnames_to_dict(kwnames, args, nargs) };
-        if kwargs.is_empty() {
-            ptr::null_mut()
-        } else {
-            crate::object::into_owned(Object::Dict(weavepy_vm::sync::Rc::new(
-                weavepy_vm::sync::RefCell::new(kwargs),
-            )))
-        }
-    };
-
-    let result = unsafe { crate::abstract_::PyObject_Call(method, arg_tuple, kw_dict) };
-    if dbg {
-        eprintln!("[VCM] post-call result_null={}", result.is_null());
-    }
-    unsafe { crate::object::Py_DecRef(arg_tuple) };
-    unsafe { crate::object::Py_DecRef(kw_dict) };
+    let result = unsafe { PyObject_Vectorcall(method, args.add(1), nargs - 1, kwnames) };
     unsafe { crate::object::Py_DecRef(method) };
-    // `receiver.method(...)` mutates the *bound* receiver (e.g.
-    // `s.difference_update(other)`), which — unlike the unbound-method path —
-    // is not among the forwarded positional args; refresh its macro-visible
-    // size directly (RFC 0047, wave 5).
+    // `receiver.method(...)` may change the receiver (`s.add(x)`), which
+    // isn't one of the arguments.
     unsafe { crate::mirror::sync_container_size(receiver) };
     result
 }
 
-/// Debug-only: the VM-variant name of a cloned [`Object`].
-fn obj_kind(o: &Object) -> &'static str {
-    match o {
-        Object::None => "None",
-        Object::Bool(_) => "Bool",
-        Object::Int(_) => "Int",
-        Object::Long(_) => "Long",
-        Object::Float(_) => "Float",
-        Object::Str(_) => "Str",
-        Object::Bytes(_) => "Bytes",
-        Object::Tuple(_) => "Tuple",
-        Object::List(_) => "List",
-        Object::Dict(_) => "Dict",
-        Object::Set(_) => "Set",
-        Object::Type(_) => "Type",
-        Object::Instance(_) => "Instance",
-        Object::Foreign(_) => "Foreign",
-        Object::Function(_) => "Function",
-        Object::Builtin(_) => "Builtin",
-        Object::BoundMethod(_) => "BoundMethod",
-        _ => "other",
+/// [`call_method`] of a method that the type of `receiver`, an extension's
+/// own, holds, one from its method table or a function object (Cython's):
+/// called on the arguments as they are, the receiver first. `None`, with
+/// nothing done, for anything else.
+///
+/// # Safety
+/// As [`call_method`]'s.
+unsafe fn call_ext_method(
+    receiver: *mut PyObject,
+    name: &Object,
+    args: *const *mut PyObject,
+    nargs: usize,
+    kwnames: *mut PyObject,
+) -> Option<*mut PyObject> {
+    let Object::Str(name) = name else {
+        return None;
+    };
+    let tp = unsafe { (*receiver).ob_type };
+    let class = unsafe { crate::types::bridge_ref(tp) }?;
+    if class.c_ext_ptr.get() != tp as usize || !crate::foreign::plain_getattr(tp as usize) {
+        return None;
     }
+    let found = unsafe { crate::wave5::type_lookup(tp, class, name) };
+    if found.is_null() {
+        return None;
+    }
+    let ty = unsafe { (*found).ob_type };
+    if ptr::eq(ty, crate::types::PyCFunction_Type.as_ptr()) && vm_calls(found) {
+        // (One that binds: a function that the class merely holds isn't
+        // called on the receiver.)
+        let binds = matches!(
+            unsafe { &(*crate::mirror::prefix_of(found)).obj },
+            Object::Builtin(f) if f.binds_instance
+        );
+        if !binds {
+            return None;
+        }
+        return unsafe { crate::module::call_from_c(found, args, nargs, kwnames) };
+    }
+    let of = unsafe { crate::types::bridge_ref(ty) }?;
+    if of.c_method_descr.get() == 0 {
+        return None;
+    }
+    let f = vector_of(found)?;
+    unsafe {
+        crate::object::Py_IncRef(found);
+        let r = f(found, args, nargs, kwnames);
+        crate::object::Py_DecRef(found);
+        Some(r)
+    }
+}
+
+/// `args[0].name(*args[1:])`, `name` a C string: what `PyObject_CallMethod`
+/// comes down to, in `varargs.c`.
+///
+/// # Safety
+/// `name` must be a C string, and `args` hold `nargs` live pointers, one at
+/// least.
+#[no_mangle]
+pub unsafe extern "C" fn _WeavePy_CallMethodNamed(
+    name: *const std::os::raw::c_char,
+    args: *const *mut PyObject,
+    nargs: usize,
+) -> *mut PyObject {
+    let name = crate::names::of(unsafe { std::ffi::CStr::from_ptr(name) });
+    unsafe { call_method(&name, args, nargs, ptr::null_mut()) }
 }
 
 unsafe fn decode_vectorcall(
@@ -432,26 +771,6 @@ unsafe fn collect_positional(args: *const *mut PyObject, nargs: usize) -> Vec<Ob
     }
     let mut out = Vec::with_capacity(nargs);
     for i in 0..nargs {
-        let p = unsafe { *args.add(i) };
-        if p.is_null() {
-            out.push(Object::None);
-        } else {
-            out.push(unsafe { crate::object::clone_object(p) });
-        }
-    }
-    out
-}
-
-/// Decode the positional arguments *after* the receiver — `args[1..nargs]`
-/// — for [`PyObject_VectorcallMethod`], whose `args[0]` is `self` (already
-/// folded into the bound method we resolved) and whose `nargs` counts that
-/// receiver.
-unsafe fn collect_positional_after(args: *const *mut PyObject, nargs: usize) -> Vec<Object> {
-    if args.is_null() || nargs <= 1 {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(nargs - 1);
-    for i in 1..nargs {
         let p = unsafe { *args.add(i) };
         if p.is_null() {
             out.push(Object::None);

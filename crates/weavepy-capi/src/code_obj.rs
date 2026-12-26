@@ -272,11 +272,12 @@ pub(crate) unsafe fn native_code_object(p: *mut PyObject) -> Option<weavepy_vm::
 /// `Rc<CodeObject>` address → facade pointer (facades are immortal:
 /// the payload map below pins the VM object, and the boxed struct is
 /// never freed — code objects that cross are module-lifetime).
-static VM_CODE_FACADES: Mutex<Option<std::collections::HashMap<usize, usize>>> = Mutex::new(None);
+static VM_CODE_FACADES: crate::lock::GilMutex<Option<std::collections::HashMap<usize, usize>>> =
+    crate::lock::GilMutex::new(None);
 /// Facade pointer → the original VM `Object::Code`.
-static VM_CODE_PAYLOAD: Mutex<
+static VM_CODE_PAYLOAD: crate::lock::GilMutex<
     Option<std::collections::HashMap<usize, weavepy_vm::object::Object>>,
-> = Mutex::new(None);
+> = crate::lock::GilMutex::new(None);
 
 /// Mint (or fetch) the faithful facade for a VM code object crossing
 /// into C. Returns a borrowed pointer; the caller increfs per its
@@ -297,7 +298,7 @@ pub(crate) fn facade_for_vm_code(obj: &weavepy_vm::object::Object) -> Option<*mu
         return None;
     }
     let base = p as *mut u8;
-    let mk_str = |s: &str| -> *mut PyObject { crate::object::into_owned(Object::from_str(s)) };
+    let mk_str = |s: &str| -> *mut PyObject { crate::texts::make(s) };
     unsafe {
         write_int(base, OFF_ARGCOUNT, c.arg_count as c_int);
         write_int(base, OFF_POSONLY, c.posonly_count as c_int);
@@ -464,7 +465,7 @@ pub unsafe extern "C" fn PyCode_NewEmpty(
     funcname: *const c_char,
     firstlineno: c_int,
 ) -> *mut PyObject {
-    if std::env::var_os("WEAVEPY_TRACE_NULL").is_some() {
+    if env_flag!("WEAVEPY_TRACE_NULL") {
         let fname = if funcname.is_null() {
             "<null>".to_string()
         } else {

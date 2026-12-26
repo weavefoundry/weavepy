@@ -202,6 +202,17 @@ def _is_internal_frame(frame):
     )
 
 
+# The stock frame helpers, and the walk `Logger.findCaller` does natively
+# while they are the ones in place.
+_plain_currentframe = currentframe
+_plain_is_internal_frame = _is_internal_frame
+try:
+    from _weave_collections import _find_caller
+except ImportError:
+    def _find_caller(stacklevel, srcfile):
+        return None
+
+
 def _checkLevel(level):
     if isinstance(level, int):
         rv = level
@@ -300,6 +311,9 @@ class LogRecord(object):
         """
         Initialize a logging record with interesting information.
         """
+        if _fill_record(self, name, level, pathname, lineno, msg, args,
+                        exc_info, func, sinfo):
+            return
         ct = time.time_ns()
         self.name = name
         self.msg = msg
@@ -709,6 +723,9 @@ class Formatter(object):
         called to format the event time. If there is exception information,
         it is formatted using formatException() and appended to the message.
         """
+        s = _format_record(self, record)
+        if s is not None:
+            return s
         record.message = record.getMessage()
         if self.usesTime():
             record.asctime = self.formatTime(record, self.datefmt)
@@ -1594,6 +1611,13 @@ class Logger(Filterer):
         Find the stack frame of the caller so that we can note the source
         file name, line number and function name.
         """
+        if (not stack_info and currentframe is _plain_currentframe
+                and _is_internal_frame is _plain_is_internal_frame):
+            # The same walk with no frame object made (None when it isn't
+            # a plain one: see `_weave_collections._find_caller`).
+            rv = _find_caller(stacklevel, _srcfile)
+            if rv is not None:
+                return rv
         f = currentframe()
         #On some versions of IronPython, currentframe() returns None if
         #IronPython isn't run with -X:Frames.
@@ -2001,6 +2025,31 @@ class LoggerAdapter(object):
 root = RootLogger(WARNING)
 Logger.root = root
 Logger.manager = Manager(Logger.root)
+
+# Native level methods: a call a disabled level would drop returns at once
+# (see `_weave_collections._log_methods`); everything else is the method
+# above.
+try:
+    from _weave_collections import _log_methods
+except ImportError:
+    pass
+else:
+    for _name, _method in _log_methods(Logger):
+        setattr(Logger, _name, _method)
+    del _name, _method, _log_methods
+
+# Native steps for `LogRecord.__init__` and `Formatter.format`: each does
+# the plain case whole, and leaves anything else to the method's own body.
+try:
+    from _weave_collections import _log_natives
+    _fill_record, _format_record = _log_natives(globals())
+    del _log_natives
+except (ImportError, TypeError):
+    def _fill_record(*args):
+        return False
+
+    def _format_record(formatter, record):
+        return None
 
 #---------------------------------------------------------------------------
 # Configuration classes and functions

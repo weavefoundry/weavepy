@@ -789,7 +789,7 @@ fn dt_identity() -> &'static Mutex<std::collections::HashMap<usize, usize>> {
 }
 
 /// Process-wide guard: the six shells have been registered as
-/// inline-instance types (the [`crate::types::INLINE_TYPES`] set is
+/// inline-instance types (the `INLINE` flag of the type table is
 /// process-global as of RFC 0047 wave 5, so one registration serves every
 /// thread). Set once, the first time a datetime class resolves.
 static INLINE_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -880,7 +880,7 @@ pub fn resolve_shell_class(p: *mut PyTypeObject) -> Option<Rc<TypeObject>> {
     // interpreter, and answering the attribute protocol through it
     // would hand back a class whose builtins have foreign identity
     // (`isinstance(x, int)` inside `_pydatetime` then fails).
-    let trace = std::env::var_os("WEAVEPY_TRACE_DTSHELL").is_some();
+    let trace = env_flag!("WEAVEPY_TRACE_DTSHELL");
     let cls = crate::interp::with_interp_mut(|interp| {
         if trace {
             eprintln!(
@@ -1129,7 +1129,7 @@ fn ensure_dt_types() {
         (*tzinfo).tp_new = tzinfo_tp_new as *mut c_void;
         (*timezone).tp_new = timezone_tp_new as *mut c_void;
     }
-    if std::env::var_os("WEAVEPY_TRACE_NEW").is_some() {
+    if env_flag!("WEAVEPY_TRACE_NEW") {
         eprintln!(
             "[DT] shells minted date={date:p}(tp_new={:p}) datetime={datetime:p}(tp_new={:p})",
             unsafe { (*date).tp_new },
@@ -1408,7 +1408,7 @@ unsafe extern "C" fn datetime_tp_new(
     let us = arg_i64(&pos, kw.as_ref(), 6, "microsecond", 0);
     let fold = arg_i64(&pos, kw.as_ref(), 8, "fold", 0);
     let tz = arg_tzinfo(&pos, kw.as_ref(), 7);
-    if std::env::var_os("WEAVEPY_TRACE_NEW").is_some() {
+    if env_flag!("WEAVEPY_TRACE_NEW") {
         eprintln!(
             "[DT] datetime_tp_new type={:p} name={} y={y} mo={mo} d={d}",
             type_,

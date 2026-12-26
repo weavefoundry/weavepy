@@ -177,7 +177,11 @@ impl PosCollector {
         }
         match obj {
             Object::Instance(inst) => {
-                let d = inst.dict_cell().borrow();
+                // (A context or an operator node has no dictionary yet.)
+                let Some(d) = inst.dict.get() else {
+                    return Ok(());
+                };
+                let d = d.borrow();
                 let int_of = |name: &str| -> Option<i64> {
                     match d.get(&StrKey(name)) {
                         Some(Object::Int(i)) => Some(*i),
@@ -193,20 +197,15 @@ impl PosCollector {
                 }
                 // Recurse into attribute values (fields hold the child
                 // nodes; unrelated attributes are harmless to scan).
-                let children: Vec<Object> = d
-                    .iter()
-                    .filter(|(_, v)| matches!(v, Object::Instance(_) | Object::List(_)))
-                    .map(|(_, v)| v.clone())
-                    .collect();
-                drop(d);
-                for child in children {
-                    self.walk(&child, depth + 1)?;
+                for (_, child) in d.iter() {
+                    if matches!(child, Object::Instance(_) | Object::List(_)) {
+                        self.walk(child, depth + 1)?;
+                    }
                 }
             }
             Object::List(items) => {
-                let snapshot: Vec<Object> = items.borrow().clone();
-                for item in snapshot {
-                    self.walk(&item, depth + 1)?;
+                for item in items.borrow().iter() {
+                    self.walk(item, depth + 1)?;
                 }
             }
             _ => {}

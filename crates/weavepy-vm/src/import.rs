@@ -62,7 +62,7 @@ pub struct ModuleCache {
     /// import from another thread block until the body finishes, like
     /// CPython's per-module import lock (bpo-34572,
     /// test_pickle test_unpickle_module_race).
-    pub initializing: Rc<RefCell<std::collections::HashMap<String, u64>>>,
+    pub initializing: Rc<RefCell<crate::fasthash::FxHashMap<String, u64>>>,
     /// Names currently inside `load_one`'s find+create+exec sequence,
     /// mapped to the loading thread — CPython's per-module
     /// `_ModuleLockManager` window, which is *wider* than
@@ -116,7 +116,7 @@ impl Default for ModuleCache {
             builtins: Rc::new(RefCell::new(HashMap::new())),
             frozen: Rc::new(FrozenRegistry::default()),
             frozen_tests_override: Rc::new(crate::sync::Cell::new(0)),
-            initializing: Rc::new(RefCell::new(std::collections::HashMap::new())),
+            initializing: Rc::new(RefCell::new(crate::fasthash::FxHashMap::default())),
             loading: Rc::new(RefCell::new(std::collections::HashMap::new())),
             import_waiting: Rc::new(RefCell::new(std::collections::HashMap::new())),
             startup_path0: Rc::new(RefCell::new(None)),
@@ -149,6 +149,15 @@ impl ModuleCache {
         self.modules.borrow().get(&StrKey(full_name)).cloned()
     }
 
+    /// [`Self::get`] with `hash`, which must be `py_str_hash(full_name)`
+    /// (a `str` object's memoized hash), so the probe doesn't hash it.
+    pub fn get_hashed(&self, full_name: &str, hash: i64) -> Option<Object> {
+        self.modules
+            .borrow()
+            .get(&crate::object::StrKeyHashed { s: full_name, hash })
+            .cloned()
+    }
+
     /// Install a loaded module in the cache. CPython treats
     /// `sys.modules` writes as authoritative — subsequent imports
     /// of the same name return whatever is in the cache, regardless
@@ -162,7 +171,7 @@ impl ModuleCache {
         }
         self.modules
             .borrow_mut()
-            .insert(DictKey(Object::from_str(full_name)), module);
+            .insert(DictKey(crate::stdlib::sys::intern_name(full_name)), module);
     }
 
     pub fn remove(&self, full_name: &str) {

@@ -4,12 +4,14 @@
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int};
 use std::ptr;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use weavepy_vm::sync::Rc;
 use weavepy_vm::sync::RefCell;
 
 use weavepy_vm::error::{type_error, RuntimeError};
 use weavepy_vm::object::{BuiltinFn, DictData, DictKey, MethodWrapper, Object, PyModule};
 
+use crate::instance::Lent;
 use crate::object::PyObject;
 
 // Method calling-convention flags. Mirror the Python.h header.
@@ -245,88 +247,342 @@ pub unsafe fn collect_methods(mut defs: *mut PyMethodDef) -> Vec<MethodEntry> {
     out
 }
 
-/// Invoke a `METH_FASTCALL` (optionally `| METH_KEYWORDS`) C function
-/// (RFC 0046, wave 4). The vectorcall convention hands the callee a bare
-/// `PyObject *const *` array plus an explicit `Py_ssize_t nargs` rather
-/// than an args tuple — numpy's `add_docstring`, `arr_add_docstring`, and
-/// the `_ArrayFunctionDispatcher` machinery are all fastcall — so the
-/// stock `func(self, tuple)` path fed a fastcall callee a garbage `nargs`
-/// (it read whatever was in the third register, typically 0, hence
-/// "missing required positional argument 0").
-///
-/// Positional args become a contiguous owned array; the
-/// `| METH_KEYWORDS` variant packs the keyword *values* immediately
-/// after the positionals in that same array and rides their names in a
-/// trailing `kwnames` tuple (the CPython vectorcall convention — see
-/// `PyObject_Vectorcall`). `nargs` reports only the positional count, so
-/// the callee's `npy_parse_arguments` reads `args[nargs + i]` for the
-/// `i`-th `kwnames` entry. `numpy`'s `empty`/`zeros`/`array` are all
-/// `METH_FASTCALL | METH_KEYWORDS`, so `np.empty(2, dtype=float32)`
-/// reaches the C core through here.
-unsafe fn call_fastcall(
-    func: unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject,
-    self_ptr: *mut PyObject,
-    args: &[Object],
-    kwargs: &[(String, Object)],
-    flags: c_int,
-) -> *mut PyObject {
-    if std::env::var_os("WEAVEPY_TRACE_CALL").is_some() && !kwargs.is_empty() {
-        let keys: Vec<&str> = kwargs.iter().map(|(k, _)| k.as_str()).collect();
-        eprintln!("[TRACE_FASTCALL] nargs={} kwargs={:?}", args.len(), keys);
-    }
-    let mut argv: Vec<*mut PyObject> = Vec::with_capacity(args.len() + kwargs.len());
-    {
+/// The arguments of a call as C reads them: each a pointer the callee
+/// borrows, released when the call is over. The positional arguments come
+/// first, then the values of the keyword arguments, `kwnames` (null with
+/// none) naming the latter in order.
+pub(crate) struct ArgVector<'a> {
+    /// The positional arguments, and which of the first of them are
+    /// [`Lent`] unpinned.
+    args: &'a [Object],
+    unpinned: u64,
+    /// Which of the first pointers are immortal, with nothing to release.
+    immortal: u64,
+    few: [*mut PyObject; ArgVector::FEW],
+    many: Vec<*mut PyObject>,
+    len: usize,
+    kwnames: *mut PyObject,
+}
+
+impl<'a> ArgVector<'a> {
+    const FEW: usize = 8;
+
+    pub(crate) fn new(args: &'a [Object], kwargs: &[(String, Object)]) -> Self {
+        let len = args.len() + kwargs.len();
+        let mut v = ArgVector {
+            args,
+            unpinned: 0,
+            immortal: 0,
+            few: [ptr::null_mut(); ArgVector::FEW],
+            many: if len > ArgVector::FEW {
+                vec![ptr::null_mut(); len]
+            } else {
+                Vec::new()
+            },
+            len,
+            kwnames: if kwargs.is_empty() {
+                ptr::null_mut()
+            } else {
+                keyword_names(kwargs)
+            },
+        };
         // RFC 0047 (wave 5): argument scalars mint through the canonical
         // pin cache — the callee may store a pointer borrowed (pandas'
         // khash keys); see `mirror::ScalarPinKey`.
         let _pin = crate::mirror::enter_arg_pin();
-        for a in args {
-            argv.push(crate::object::into_owned(a.clone()));
+        let slots = if len > ArgVector::FEW {
+            &mut v.many[..]
+        } else {
+            &mut v.few[..len]
+        };
+        let values = args.iter().chain(kwargs.iter().map(|(_, value)| value));
+        for (i, (slot, value)) in slots.iter_mut().zip(values).enumerate() {
+            *slot = match value {
+                Object::None | Object::Bool(_) if i < 64 => {
+                    v.immortal |= 1 << i;
+                    match value {
+                        Object::Bool(true) => crate::singletons::true_ptr(),
+                        Object::Bool(_) => crate::singletons::false_ptr(),
+                        _ => crate::singletons::none_ptr(),
+                    }
+                }
+                Object::Instance(_) if i < args.len().min(64) => {
+                    let (p, unpinned) = Lent::new(value).into_raw();
+                    v.unpinned |= u64::from(unpinned) << i;
+                    p
+                }
+                Object::Foreign(soul) if soul.ptr != 0 => {
+                    let p = soul.ptr as *mut PyObject;
+                    unsafe { crate::object::Py_IncRef(p) };
+                    p
+                }
+                _ => crate::object::into_owned(value.clone()),
+            };
         }
-        for (_, v) in kwargs {
-            argv.push(crate::object::into_owned(v.clone()));
+        v
+    }
+
+    pub(crate) fn kwnames(&self) -> *mut PyObject {
+        self.kwnames
+    }
+
+    pub(crate) fn as_slice(&self) -> &[*mut PyObject] {
+        if self.len > ArgVector::FEW {
+            &self.many
+        } else {
+            &self.few[..self.len]
         }
     }
-    let nargs = args.len() as crate::object::PySsizeT;
-    let argv_ptr = argv.as_ptr();
-    let kwnames: *mut PyObject = if kwargs.is_empty() {
-        ptr::null_mut()
-    } else {
-        let names: Vec<Object> = kwargs
-            .iter()
-            .map(|(k, _)| Object::from_str(k.as_str()))
-            .collect();
-        // CPython interns kwname strings; extensions match them against
-        // their own `PyUnicode_InternFromString` pointers by identity
-        // (orjson's `option=`/`default=` dispatch).
+}
+
+impl Drop for ArgVector<'_> {
+    fn drop(&mut self) {
+        for (i, &a) in self.as_slice().iter().enumerate() {
+            if i < 64 && self.immortal >> i & 1 != 0 {
+                continue;
+            }
+            if self.unpinned != 0 && i < 64 && self.unpinned >> i & 1 != 0 {
+                Lent::give_back(a, &self.args[i]);
+            } else {
+                unsafe { crate::object::Py_DecRef(a) };
+            }
+        }
+        if !self.kwnames.is_null() {
+            unsafe { crate::object::Py_DecRef(self.kwnames) };
+        }
+    }
+}
+
+/// [`ArgVector`] of at most `MOST` positional arguments, in place.
+pub(crate) struct FewArgs<'a, const MOST: usize = 8> {
+    args: &'a [Object],
+    /// Which of the pointers have a reference of the call's own to release,
+    held: u32,
+    /// and which are instances [`Lent`] unpinned. (The others are immortal.)
+    lent: u32,
+    at: [std::mem::MaybeUninit<*mut PyObject>; MOST],
+}
+
+impl FewArgs<'_> {
+    pub(crate) const MOST: usize = 8;
+    /// How many a call with keywords may have.
+    const MORE: usize = 24;
+}
+
+impl<'a, const MOST: usize> FewArgs<'a, MOST> {
+    /// `args`, at most `MOST`, as C reads them (`own` as in
+    /// [`weavepy_vm::types::ExtRun`]).
+    #[inline(always)]
+    pub(crate) fn of(args: &'a [Object], own: bool) -> Self {
+        let mut v = FewArgs {
+            args: &[],
+            held: 0,
+            lent: 0,
+            at: [std::mem::MaybeUninit::uninit(); MOST],
+        };
+        for (i, (at, value)) in v.at.iter_mut().zip(args).enumerate() {
+            at.write(match value {
+                Object::None => crate::singletons::none_ptr(),
+                Object::Bool(true) => crate::singletons::true_ptr(),
+                Object::Bool(false) => crate::singletons::false_ptr(),
+                // (Pinned, see `ArgVector::new`.)
+                Object::Int(n) => {
+                    v.held |= 1 << i;
+                    crate::mirror::int_lent(*n)
+                }
+                Object::Float(x) => {
+                    v.held |= 1 << i;
+                    crate::scalars::lend(Object::Float(*x))
+                }
+                Object::Instance(_) => {
+                    let (p, unpinned) = Lent::of(value).into_raw();
+                    if unpinned {
+                        v.lent |= 1 << i;
+                    } else {
+                        v.held |= 1 << i;
+                    }
+                    p
+                }
+                Object::Foreign(soul) if soul.ptr != 0 => {
+                    let p = soul.ptr as *mut PyObject;
+                    unsafe { crate::object::Py_IncRef(p) };
+                    v.held |= 1 << i;
+                    p
+                }
+                _ => {
+                    // (See `ArgVector::new`.)
+                    let _pin = crate::mirror::enter_arg_pin();
+                    v.held |= 1 << i;
+                    Lent::given(value, own).into_raw().0
+                }
+            });
+        }
+        v.args = args;
+        v
+    }
+
+    pub(crate) fn as_ptr(&self) -> *const *mut PyObject {
+        self.at.as_ptr().cast()
+    }
+
+    /// The only argument.
+    fn first(&self) -> *mut PyObject {
+        // SAFETY: there is one (see `ExtensionFn::run`).
+        unsafe { self.at[0].assume_init() }
+    }
+}
+
+impl<const MOST: usize> Drop for FewArgs<'_, MOST> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let mut left = self.held | self.lent;
+        while left != 0 {
+            let i = left.trailing_zeros() as usize;
+            left &= left - 1;
+            // SAFETY: written by `of`, which set the bit.
+            let p = unsafe { self.at[i].assume_init() };
+            if self.lent >> i & 1 != 0 {
+                Lent::give_back(p, &self.args[i]);
+            } else {
+                unsafe { crate::object::Py_DecRef(p) };
+            }
+        }
+    }
+}
+
+/// The tuple of the names of `kwargs`, with a reference for the caller. A
+/// call site passes the same names each time, so the tuples are kept: one
+/// for each of the first few sets of names a program uses.
+///
+/// CPython interns the names; extensions match them against their own
+/// `PyUnicode_InternFromString` pointers by identity (orjson's
+/// `option=`/`default=` dispatch).
+fn keyword_names(kwargs: &[(String, Object)]) -> *mut PyObject {
+    struct Kept {
+        names: Vec<String>,
+        tuple: usize,
+    }
+    const SLOTS: usize = 64;
+    static KEPT: [AtomicPtr<Kept>; SLOTS] = [const { AtomicPtr::new(ptr::null_mut()) }; SLOTS];
+    let mut h = kwargs.len();
+    for (k, _) in kwargs {
+        let b = k.as_bytes();
+        h = h.wrapping_mul(31).wrapping_add(b.len());
+        if let [first, .., last] = b {
+            h = h
+                .wrapping_mul(131)
+                .wrapping_add(usize::from(*first) << 8 | usize::from(*last));
+        }
+    }
+    let slot = &KEPT[(h ^ (h >> 7)) % SLOTS];
+    let kept = slot.load(Ordering::Acquire);
+    if !kept.is_null() {
+        // SAFETY: a published entry is never freed.
+        let kept = unsafe { &*kept };
+        if kept.names.len() == kwargs.len()
+            && kept.names.iter().zip(kwargs).all(|(a, (b, _))| a == b)
+        {
+            let tuple = kept.tuple as *mut PyObject;
+            unsafe { crate::object::Py_IncRef(tuple) };
+            return tuple;
+        }
+    }
+    let names: Vec<Object> = kwargs
+        .iter()
+        .map(|(k, _)| Object::from_str(k.as_str()))
+        .collect();
+    let tuple = {
         let _intern = crate::mirror::enter_intern_scope();
         crate::object::into_owned(Object::new_tuple(names))
     };
-    let result = if (flags & METH_KEYWORDS) != 0 {
-        #[allow(clippy::missing_transmute_annotations)]
-        let fast_kw: unsafe extern "C" fn(
-            *mut PyObject,
-            *const *mut PyObject,
-            crate::object::PySsizeT,
-            *mut PyObject,
-        ) -> *mut PyObject = unsafe { std::mem::transmute(func) };
-        crate::interp::ensure_active(|| unsafe { fast_kw(self_ptr, argv_ptr, nargs, kwnames) })
-    } else {
-        #[allow(clippy::missing_transmute_annotations)]
-        let fast: unsafe extern "C" fn(
-            *mut PyObject,
-            *const *mut PyObject,
-            crate::object::PySsizeT,
-        ) -> *mut PyObject = unsafe { std::mem::transmute(func) };
-        crate::interp::ensure_active(|| unsafe { fast(self_ptr, argv_ptr, nargs) })
+    if kept.is_null() {
+        let entry = Box::into_raw(Box::new(Kept {
+            names: kwargs.iter().map(|(k, _)| k.clone()).collect(),
+            tuple: tuple as usize,
+        }));
+        match slot.compare_exchange(ptr::null_mut(), entry, Ordering::AcqRel, Ordering::Acquire) {
+            // The entry holds a reference of its own.
+            Ok(_) => unsafe { crate::object::Py_IncRef(tuple) },
+            Err(_) => drop(unsafe { Box::from_raw(entry) }),
+        }
+    }
+    tuple
+}
+
+/// The names of a call's keywords as C reads them, with a reference for the
+/// length of the call. The tuple is a constant of the calling code, so the
+/// ones used last are kept, with their names interned (see
+/// [`keyword_names`]).
+pub(crate) struct CallNames(*mut PyObject);
+
+impl CallNames {
+    pub(crate) fn of(names: &Object) -> Self {
+        const SLOTS: usize = 64;
+        type Kept = Option<(Object, usize)>;
+        static KEPT: crate::lock::GilMutex<[Kept; SLOTS]> =
+            crate::lock::GilMutex::new([const { None }; SLOTS]);
+        let Object::Tuple(items) = names else {
+            return Self(ptr::null_mut());
+        };
+        let word = items.as_ptr() as usize;
+        let at = (word >> 4 ^ word >> 11) % SLOTS;
+        let made = || {
+            let _intern = crate::mirror::enter_intern_scope();
+            crate::object::into_owned(Object::new_tuple(items.to_vec()))
+        };
+        if let Ok(kept) = KEPT.lock() {
+            if let Some((of, p)) = &kept[at] {
+                if of.is_same(names) {
+                    let p = *p as *mut PyObject;
+                    unsafe { crate::object::Py_IncRef(p) };
+                    return Self(p);
+                }
+            }
+        }
+        let p = made();
+        let old = KEPT.lock().ok().and_then(|mut kept| {
+            unsafe { crate::object::Py_IncRef(p) };
+            kept[at].replace((names.clone(), p as usize))
+        });
+        if let Some((_, old)) = old {
+            unsafe { crate::object::Py_DecRef(old as *mut PyObject) };
+        }
+        Self(p)
+    }
+
+    #[inline]
+    pub(crate) fn ptr(&self) -> *mut PyObject {
+        self.0
+    }
+}
+
+impl Drop for CallNames {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { crate::object::Py_DecRef(self.0) };
+        }
+    }
+}
+
+/// See [`weavepy_vm::types::ExtCallKw`].
+pub(crate) fn call_with_names(
+    callee: &Object,
+    slot: usize,
+    args: &[Object],
+    names: &Object,
+) -> Result<Object, RuntimeError> {
+    let kwc = match names {
+        Object::Tuple(names) => names.len(),
+        _ => 0,
     };
-    for &a in &argv {
-        unsafe { crate::object::Py_DecRef(a) };
+    if matches!(callee, Object::Builtin(_)) {
+        // SAFETY: an extension's function's slot is its [`ExtensionFn`] (see
+        // `ExtensionFn::direct`), which the callee holds.
+        let f = unsafe { &*(slot as *const ExtensionFn) };
+        return f.call_names(args, names, kwc);
     }
-    if !kwnames.is_null() {
-        unsafe { crate::object::Py_DecRef(kwnames) };
-    }
-    result
+    crate::dunder_shim::call_object_with_names(slot, callee, args, names, kwc)
 }
 
 /// Build the owned `kwds` pointer for the `METH_VARARGS | METH_KEYWORDS`
@@ -346,296 +602,642 @@ fn build_kwargs_dict(kwargs: &[(String, Object)]) -> *mut PyObject {
     crate::object::into_owned(Object::Dict(Rc::new(RefCell::new(d))))
 }
 
-/// Wrap a C function pointer in a [`BuiltinFn`] backed by a Rust
-/// closure that performs the Python → C bridge:
+/// A `PyMethodDef`'s function as every convention but the plainest declares
+/// it.
+type CFunction = unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject;
+
+/// What an extension's function or method needs to be called: the C side of
+/// the [`BuiltinFn`] that stands for it.
+struct ExtensionFn {
+    func: Option<CFunction>,
+    name: &'static str,
+    flags: c_int,
+    receiver: Receiver,
+}
+
+/// Where an [`ExtensionFn`]'s `self` comes from.
+enum Receiver {
+    /// The value `PyCFunction_NewEx` was given, usually the module; a type's
+    /// static method has none, and gets a null pointer. `ptr` is the
+    /// value's pointer if that never changes, or 0.
+    Fixed { slf: Option<Object>, ptr: usize },
+    /// A method's is its first argument, which must be an instance of the
+    /// type whose method table it's in. The type's pointer is stored once
+    /// the type exists.
+    Instance(std::sync::Arc<std::sync::atomic::AtomicUsize>),
+    /// A class method's is the class it's called on.
+    Class(std::sync::Arc<std::sync::atomic::AtomicUsize>),
+}
+
+impl ExtensionFn {
+    /// The name an error shows: `numpy.dot()`, `Vec.nrm()`.
+    #[cold]
+    fn shown(&self) -> String {
+        let owner = match &self.receiver {
+            Receiver::Fixed { slf, .. } => match slf {
+                Some(Object::Module(m)) if m.name != "builtins" => Some(m.name.clone()),
+                _ => None,
+            },
+            Receiver::Instance(cls) | Receiver::Class(cls) => {
+                let cls = cls.load(Ordering::Relaxed) as *mut crate::types::PyTypeObject;
+                unsafe { crate::types::bridge_type(cls) }.map(|t| t.name.clone())
+            }
+        };
+        match owner {
+            Some(owner) => format!("{owner}.{}()", self.name),
+            None => format!("{}()", self.name),
+        }
+    }
+
+    #[cold]
+    fn wrong_arity(&self, takes: &str, given: usize) -> RuntimeError {
+        type_error(format!("{} takes {takes} ({given} given)", self.shown()))
+    }
+
+    #[cold]
+    fn wrong_receiver(&self, cls: usize, slf: &Object) -> RuntimeError {
+        let cls = unsafe { crate::types::bridge_type(cls as *mut crate::types::PyTypeObject) }
+            .map_or_else(String::new, |t| type_display_name(&t));
+        type_error(format!(
+            "descriptor '{}' for '{cls}' objects doesn't apply to a '{}' object",
+            self.name,
+            slf.type_name_owned(),
+        ))
+    }
+
+    /// Call the function: the arguments cross to C, and what it returns or
+    /// raises comes back.
+    fn call(&self, args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+        let Some(func) = self.func else {
+            return Err(type_error(format!("'{}' is null", self.name)));
+        };
+        if env_flag!("WEAVEPY_TRACE_CALL") {
+            let keys: Vec<&str> = kwargs.iter().map(|(k, _)| k.as_str()).collect();
+            eprintln!(
+                "[TRACE_BRIDGE] {}() flags={:#x} nargs={} kwargs={keys:?}",
+                self.name,
+                self.flags,
+                args.len(),
+            );
+        }
+        self.prepare();
+        let mut lent = None;
+        let (slf, rest, cls) = match &self.receiver {
+            Receiver::Fixed {
+                slf: Some(slf),
+                ptr: 0,
+            } => (lent.insert(Lent::new(slf)).ptr(), args, 0),
+            Receiver::Fixed { ptr, .. } => (*ptr as *mut PyObject, args, 0),
+            Receiver::Instance(cls) | Receiver::Class(cls) => {
+                let Some((slf, rest)) = args.split_first() else {
+                    return Err(type_error(format!(
+                        "unbound method {} needs an argument",
+                        self.shown()
+                    )));
+                };
+                let cls = cls.load(Ordering::Relaxed);
+                let p = lent.insert(Lent::new(slf)).ptr();
+                if matches!(self.receiver, Receiver::Instance(_)) && !receiver_ok(cls, p, slf) {
+                    return Err(self.wrong_receiver(cls, slf));
+                }
+                (p, rest, cls)
+            }
+        };
+        let result = unsafe { self.invoke(func, slf, cls, rest, kwargs) }?;
+        self.finish(result)
+    }
+
+    /// Before a call.
+    #[inline(always)]
+    fn prepare(&self) {
+        crate::interp::ensure_initialised();
+        crate::errors::clear_thread_local();
+    }
+
+    /// What the C function's `result` is.
+    #[inline(always)]
+    fn finish(&self, result: *mut PyObject) -> Result<Object, RuntimeError> {
+        if result.is_null() {
+            return Err(self.failed());
+        }
+        let out = unsafe { crate::object::take_object(result) };
+        crate::interp::release_drops();
+        Ok(out)
+    }
+
+    /// The error of a call that returned null.
+    #[cold]
+    fn failed(&self) -> RuntimeError {
+        // The C function indicated failure. Pull the pending error and
+        // convert.
+        let err = match crate::errors::take_pending() {
+            Some(p) => crate::errors::to_runtime_error(p),
+            None => type_error(format!(
+                "{} returned NULL without setting an exception",
+                self.shown()
+            )),
+        };
+        crate::interp::release_drops();
+        err
+    }
+
+    /// How compiled code calls the function on positional arguments alone
+    /// (the receiver first, for a method): [`Self::call`], for the
+    /// convention its flags name.
+    fn direct(self: &std::sync::Arc<Self>) -> weavepy_vm::types::ExtDirect {
+        const KINDS: c_int = METH_NOARGS | METH_O | METH_FASTCALL | METH_VARARGS;
+        let run: weavepy_vm::types::ExtRun = match self.flags & (KINDS | METH_METHOD) {
+            _ if self.func.is_none() || env_flag!("WEAVEPY_TRACE_CALL") => Self::run_any,
+            METH_NOARGS => Self::run::<{ METH_NOARGS }>,
+            METH_O => Self::run::<{ METH_O }>,
+            METH_FASTCALL => Self::run::<{ METH_FASTCALL }>,
+            _ => Self::run_any,
+        };
+        weavepy_vm::types::ExtDirect {
+            run,
+            slot: std::sync::Arc::as_ptr(self) as usize,
+        }
+    }
+
+    /// [`Self::call`] of the function at `slot`.
+    fn run_any(slot: usize, args: &[Object], _own: bool) -> Result<Object, RuntimeError> {
+        // SAFETY: see `direct`: the caller holds the function's object, and
+        // with it this.
+        let this = unsafe { &*(slot as *const Self) };
+        this.call(args, &[])
+    }
+
+    /// [`Self::run_any`] of a function of the convention `KIND`.
+    fn run<const KIND: c_int>(
+        slot: usize,
+        args: &[Object],
+        own: bool,
+    ) -> Result<Object, RuntimeError> {
+        // SAFETY: as `run_any`'s.
+        let this = unsafe { &*(slot as *const Self) };
+        let mut lent = None;
+        let (slf, rest) = match &this.receiver {
+            Receiver::Fixed { slf: None, .. } => (ptr::null_mut(), args),
+            Receiver::Fixed { ptr, .. } if *ptr != 0 => (*ptr as *mut PyObject, args),
+            Receiver::Instance(cls) if !args.is_empty() => {
+                let slf = lent.insert(Lent::of(&args[0]));
+                let cls = cls.load(Ordering::Relaxed);
+                let same = unsafe { (*slf.ptr()).ob_type } as usize == cls;
+                if !same && !receiver_ok(cls, slf.ptr(), &args[0]) {
+                    return this.call(args, &[]);
+                }
+                (slf.ptr(), &args[1..])
+            }
+            _ => return this.call(args, &[]),
+        };
+        let Some(func) = this.func else {
+            return this.call(args, &[]);
+        };
+        this.prepare();
+        let result = match KIND {
+            METH_NOARGS if rest.is_empty() => {
+                // (The second argument is always null.)
+                crate::interp::call_released(|| unsafe { func(slf, ptr::null_mut()) })
+            }
+            METH_O if rest.len() == 1 => {
+                let arg = <FewArgs>::of(rest, own);
+                crate::interp::call_released(|| unsafe { func(slf, arg.first()) })
+            }
+            METH_FASTCALL if rest.len() <= FewArgs::MOST => {
+                let argv = <FewArgs>::of(rest, own);
+                let n = rest.len() as crate::object::PySsizeT;
+                // (A function that takes no keywords doesn't look at its
+                // fourth argument.)
+                let f: unsafe extern "C" fn(
+                    *mut PyObject,
+                    *const *mut PyObject,
+                    crate::object::PySsizeT,
+                    *mut PyObject,
+                ) -> *mut PyObject = unsafe { std::mem::transmute(func) };
+                crate::interp::call_released(|| unsafe {
+                    f(slf, argv.as_ptr(), n, ptr::null_mut())
+                })
+            }
+            _ => {
+                drop(lent);
+                return this.call(args, &[]);
+            }
+        };
+        this.finish(result)
+    }
+
+    /// [`Self::call`] of the positional arguments and then the values of the
+    /// `kwc` keywords in `args`, whose names are `names`.
+    fn call_names(
+        &self,
+        args: &[Object],
+        names: &Object,
+        kwc: usize,
+    ) -> Result<Object, RuntimeError> {
+        const KINDS: c_int = METH_NOARGS | METH_O | METH_FASTCALL | METH_VARARGS | METH_METHOD;
+        let general = || {
+            let (positional, values) = args.split_at(args.len() - kwc);
+            let names: &[Object] = match names {
+                Object::Tuple(names) => names,
+                _ => &[],
+            };
+            let kwargs: Vec<(String, Object)> = names
+                .iter()
+                .zip(values)
+                .map(|(k, v)| (k.to_str(), v.clone()))
+                .collect();
+            self.call(positional, &kwargs)
+        };
+        let Some(func) = self.func else {
+            return general();
+        };
+        let packed = self.flags & (KINDS | METH_KEYWORDS) == METH_VARARGS | METH_KEYWORDS;
+        if !(packed || self.flags & KINDS == METH_FASTCALL) || env_flag!("WEAVEPY_TRACE_CALL") {
+            return general();
+        }
+        let mut lent = None;
+        let (slf, rest) = match &self.receiver {
+            Receiver::Fixed { slf: None, .. } => (ptr::null_mut(), args),
+            Receiver::Fixed { ptr, .. } if *ptr != 0 => (*ptr as *mut PyObject, args),
+            Receiver::Instance(cls) if args.len() > kwc => {
+                let slf = lent.insert(Lent::of(&args[0]));
+                let cls = cls.load(Ordering::Relaxed);
+                let same = unsafe { (*slf.ptr()).ob_type } as usize == cls;
+                if !same && !receiver_ok(cls, slf.ptr(), &args[0]) {
+                    drop(lent);
+                    return general();
+                }
+                (slf.ptr(), &args[1..])
+            }
+            _ => return general(),
+        };
+        if packed {
+            self.prepare();
+            let (positional, values) = rest.split_at(rest.len() - kwc);
+            let tuple = crate::mirror::args_tuple_out(positional);
+            let kwds = crate::kwds::Kwds::of(names, values);
+            let f: unsafe extern "C" fn(
+                *mut PyObject,
+                *mut PyObject,
+                *mut PyObject,
+            ) -> *mut PyObject = unsafe { std::mem::transmute(func) };
+            let result = crate::interp::call_released(|| unsafe { f(slf, tuple, kwds.ptr()) });
+            unsafe { crate::object::Py_DecRef(tuple) };
+            drop(kwds);
+            drop(lent);
+            return self.finish(result);
+        }
+        self.prepare();
+        let names = CallNames::of(names);
+        let n = (rest.len() - kwc) as crate::object::PySsizeT;
+        let f: unsafe extern "C" fn(
+            *mut PyObject,
+            *const *mut PyObject,
+            crate::object::PySsizeT,
+            *mut PyObject,
+        ) -> *mut PyObject = unsafe { std::mem::transmute(func) };
+        let run = |argv| crate::interp::call_released(|| unsafe { f(slf, argv, n, names.ptr()) });
+        let result = match rest.len() {
+            n if n <= FewArgs::MOST => run(<FewArgs>::of(rest, true).as_ptr()),
+            n if n <= FewArgs::MORE => run(FewArgs::<{ FewArgs::MORE }>::of(rest, true).as_ptr()),
+            _ => run(ArgVector::new(rest, &[]).as_slice().as_ptr()),
+        };
+        drop(names);
+        drop(lent);
+        self.finish(result)
+    }
+
+    /// The call itself, by the convention its flags name.
+    ///
+    /// # Safety
+    /// `slf` must be a live pointer, and `func` what the flags say it is.
+    #[allow(clippy::missing_transmute_annotations)]
+    unsafe fn invoke(
+        &self,
+        func: CFunction,
+        slf: *mut PyObject,
+        cls: usize,
+        args: &[Object],
+        kwargs: &[(String, Object)],
+    ) -> Result<*mut PyObject, RuntimeError> {
+        use crate::interp::ensure_active_released as ensure_active;
+        let flags = self.flags;
+        if (flags & METH_NOARGS) != 0 {
+            if !args.is_empty() {
+                return Err(self.wrong_arity("no arguments", args.len()));
+            }
+            // (The second argument is always null.)
+            return Ok(ensure_active(|| unsafe { func(slf, ptr::null_mut()) }));
+        }
+        if (flags & METH_O) != 0 {
+            let [arg] = args else {
+                return Err(self.wrong_arity("exactly one argument", args.len()));
+            };
+            let arg = {
+                let _pin = crate::mirror::enter_arg_pin();
+                Lent::new(arg)
+            };
+            return Ok(ensure_active(|| unsafe { func(slf, arg.ptr()) }));
+        }
+        if (flags & METH_FASTCALL) != 0 {
+            let argv = ArgVector::new(args, kwargs);
+            let p = argv.as_slice().as_ptr();
+            let n = args.len() as crate::object::PySsizeT;
+            let kwnames = argv.kwnames;
+            return Ok(if (flags & METH_METHOD) != 0 {
+                if cls == 0 {
+                    return Err(type_error(format!(
+                        "{}: defining class is not available",
+                        self.shown()
+                    )));
+                }
+                // `PyCMethod`: `(self, defining_class, args, nargs, kwnames)`.
+                let f: unsafe extern "C" fn(
+                    *mut PyObject,
+                    *mut crate::types::PyTypeObject,
+                    *const *mut PyObject,
+                    crate::object::PySsizeT,
+                    *mut PyObject,
+                ) -> *mut PyObject = unsafe { std::mem::transmute(func) };
+                ensure_active(|| unsafe {
+                    f(slf, cls as *mut crate::types::PyTypeObject, p, n, kwnames)
+                })
+            } else if (flags & METH_KEYWORDS) != 0 {
+                let f: unsafe extern "C" fn(
+                    *mut PyObject,
+                    *const *mut PyObject,
+                    crate::object::PySsizeT,
+                    *mut PyObject,
+                ) -> *mut PyObject = unsafe { std::mem::transmute(func) };
+                ensure_active(|| unsafe { f(slf, p, n, kwnames) })
+            } else {
+                let f: unsafe extern "C" fn(
+                    *mut PyObject,
+                    *const *mut PyObject,
+                    crate::object::PySsizeT,
+                ) -> *mut PyObject = unsafe { std::mem::transmute(func) };
+                ensure_active(|| unsafe { f(slf, p, n) })
+            });
+        }
+        let tuple = crate::mirror::args_tuple_out(args);
+        let r = if (flags & METH_KEYWORDS) != 0 {
+            let f: unsafe extern "C" fn(
+                *mut PyObject,
+                *mut PyObject,
+                *mut PyObject,
+            ) -> *mut PyObject = unsafe { std::mem::transmute(func) };
+            let kw = build_kwargs_dict(kwargs);
+            let r = ensure_active(|| unsafe { f(slf, tuple, kw) });
+            unsafe { crate::object::Py_DecRef(kw) };
+            r
+        } else {
+            ensure_active(|| unsafe { func(slf, tuple) })
+        };
+        unsafe { crate::object::Py_DecRef(tuple) };
+        Ok(r)
+    }
+
+    /// The call that C itself makes of the function, with the arguments that
+    /// it has, and `slf` if the callable is a method bound to that: what
+    /// CPython's `cfunction_vectorcall_FASTCALL` and its kin do. Nothing
+    /// crosses to the VM and back. `None`, with nothing done, for a call that
+    /// [`Self::call`] is to turn down, or one of a rarer convention.
+    ///
+    /// # Safety
+    /// `args` must hold `nargs` live pointers and then one for each of the
+    /// names in the tuple `kwnames`, if that isn't null.
+    unsafe fn call_from_c(
+        &self,
+        slf: Option<*mut PyObject>,
+        args: *const *mut PyObject,
+        nargs: usize,
+        kwnames: *mut PyObject,
+    ) -> Option<*mut PyObject> {
+        const KINDS: c_int = METH_NOARGS | METH_O | METH_FASTCALL | METH_VARARGS | METH_METHOD;
+        let func = self.func?;
+        let kwc = if kwnames.is_null() {
+            0
+        } else {
+            unsafe { (*kwnames.cast::<crate::layout::PyVarObject>()).ob_size }
+        };
+        let keywords = self.flags & METH_KEYWORDS != 0;
+        if (kwc != 0 && !keywords) || env_flag!("WEAVEPY_TRACE_CALL") {
+            return None;
+        }
+        let (slf, args, nargs) = match (&self.receiver, slf) {
+            (Receiver::Fixed { slf: None, .. }, None) => (ptr::null_mut(), args, nargs),
+            (Receiver::Fixed { ptr, .. }, None) if *ptr != 0 => {
+                (*ptr as *mut PyObject, args, nargs)
+            }
+            (Receiver::Instance(cls), slf) => {
+                let (slf, args, nargs) = match slf {
+                    Some(slf) => (slf, args, nargs),
+                    None if nargs != 0 => unsafe { (*args, args.add(1), nargs - 1) },
+                    None => return None,
+                };
+                let cls = cls.load(Ordering::Relaxed) as *mut crate::types::PyTypeObject;
+                let ty = unsafe { (*slf).ob_type };
+                if ty != cls
+                    && (cls.is_null() || unsafe { crate::types::PyType_IsSubtype(ty, cls) } == 0)
+                {
+                    return None;
+                }
+                (slf, args, nargs)
+            }
+            (Receiver::Class(_), Some(slf)) => (slf, args, nargs),
+            _ => return None,
+        };
+        let kind = self.flags & KINDS;
+        let fits = match kind {
+            METH_NOARGS => nargs == 0,
+            METH_O => nargs == 1,
+            METH_FASTCALL => true,
+            METH_VARARGS => kwc == 0,
+            _ => false,
+        };
+        if !fits {
+            return None;
+        }
+        if crate::abstract_::c_stack_exhausted(" while calling a Python object") {
+            return Some(ptr::null_mut());
+        }
+        // SAFETY: the function takes what its flags say.
+        unsafe {
+            match kind {
+                METH_NOARGS => Some(func(slf, ptr::null_mut())),
+                METH_O => Some(func(slf, *args)),
+                METH_FASTCALL => {
+                    // (A function that takes no keywords doesn't look at its
+                    // fourth argument.)
+                    let f: unsafe extern "C" fn(
+                        *mut PyObject,
+                        *const *mut PyObject,
+                        crate::object::PySsizeT,
+                        *mut PyObject,
+                    ) -> *mut PyObject = std::mem::transmute(func);
+                    let names = if kwc == 0 { ptr::null_mut() } else { kwnames };
+                    Some(f(slf, args, nargs as crate::object::PySsizeT, names))
+                }
+                _ => {
+                    let n = nargs as crate::object::PySsizeT;
+                    let tuple = crate::containers::_WeavePy_TuplePackFromArray(n, args);
+                    if tuple.is_null() {
+                        return Some(tuple);
+                    }
+                    let r = if keywords {
+                        let f: unsafe extern "C" fn(
+                            *mut PyObject,
+                            *mut PyObject,
+                            *mut PyObject,
+                        ) -> *mut PyObject = std::mem::transmute(func);
+                        f(slf, tuple, ptr::null_mut())
+                    } else {
+                        func(slf, tuple)
+                    };
+                    crate::object::Py_DecRef(tuple);
+                    Some(r)
+                }
+            }
+        }
+    }
+
+    /// The function object for this. Its internal name starts with
+    /// [`weavepy_vm::EXTENSION_FN`], so the VM's own handling of a builtin
+    /// by its name (`len`, `sorted`, `__init__`) never takes it for one.
+    fn into_object(self) -> Object {
+        let binds_instance = !matches!(self.receiver, Receiver::Fixed { .. });
+        // Only `METH_KEYWORDS` functions get a kwargs-aware entry point; for
+        // everyone else the VM keeps rejecting keyword arguments.
+        let keywords = (self.flags & METH_KEYWORDS) != 0;
+        let this = std::sync::Arc::new(self);
+        let internal = weavepy_vm::extension_fn_name(this.name, this.direct());
+        let call_kw: Option<
+            Box<
+                dyn Fn(&[Object], &[(String, Object)]) -> Result<Object, RuntimeError>
+                    + Send
+                    + Sync,
+            >,
+        > = if keywords {
+            let this = this.clone();
+            Some(Box::new(move |args, kwargs| this.call(args, kwargs)))
+        } else {
+            None
+        };
+        Object::Builtin(Rc::new(BuiltinFn {
+            name: internal,
+            // C-type method defs are method descriptors: they bind.
+            binds_instance,
+            call: Box::new(move |args| this.call(args, &[])),
+            call_kw,
+        }))
+    }
+}
+
+/// C's own call of `callable`, one of the VM's objects, when that is an
+/// extension's function or a method bound to one: see
+/// [`ExtensionFn::call_from_c`].
 ///
-/// 1. Build a fresh `PyObject *` tuple from the args
-/// 2. Stash the args' refcount = 1
-/// 3. Invoke the C function (with `self` if present)
-/// 4. Read the return value (or null on error)
-/// 5. Decref the tuple
-/// 6. Translate any pending exception into a [`RuntimeError`]
+/// # Safety
+/// `callable` must be a live object of ours; the rest as
+/// [`ExtensionFn::call_from_c`]'s.
+pub(crate) unsafe fn call_from_c(
+    callable: *mut PyObject,
+    args: *const *mut PyObject,
+    nargs: usize,
+    kwnames: *mut PyObject,
+) -> Option<*mut PyObject> {
+    let ty = unsafe { (*callable).ob_type };
+    let method = ptr::eq(ty, crate::types::PyMethod_Type.as_ptr());
+    if !method && !ptr::eq(ty, crate::types::PyCFunction_Type.as_ptr()) {
+        return None;
+    }
+    // SAFETY: the caller's `callable`, which it keeps while it's called; one
+    // of these types has a prefix.
+    let (f, slf) = match unsafe { &(*crate::mirror::prefix_of(callable)).obj } {
+        Object::Builtin(f) if !method => (f, None),
+        Object::BoundMethod(bm) if method && !bm.redispatch_descriptor => {
+            let Object::Builtin(f) = &bm.function else {
+                return None;
+            };
+            let slf = unsafe { (*callable.cast::<crate::layout::PyMethodObject>()).im_self };
+            if slf.is_null() {
+                return None;
+            }
+            (f, Some(slf))
+        }
+        _ => return None,
+    };
+    let slot = weavepy_vm::extension_fn_direct(f)?.slot;
+    // SAFETY: an extension's function's slot is its [`ExtensionFn`] (see
+    // `ExtensionFn::direct`), which the callable holds.
+    unsafe { (*(slot as *const ExtensionFn)).call_from_c(slf, args, nargs, kwnames) }
+}
+
+/// Whether `slf` (whose pointer is `p`) is an instance of the type at `cls`,
+/// whose method or slot is to be called on it. (That reads the instance's
+/// fields without asking.) Any will do while the type isn't known.
+pub(crate) fn receiver_ok(cls: usize, p: *mut PyObject, slf: &Object) -> bool {
+    let cls = cls as *mut crate::types::PyTypeObject;
+    let ty = unsafe { (*p).ob_type };
+    if ty == cls || cls.is_null() || unsafe { crate::types::PyType_IsSubtype(ty, cls) } != 0 {
+        return true;
+    }
+    // (The C types of a class made in Python may not say what the class
+    // itself does.)
+    !matches!(slf, Object::Foreign(_))
+        && unsafe { crate::types::bridge_type(cls) }
+            .is_none_or(|cls| weavepy_vm::builtins::class_of(slf).is_subclass_of(&cls))
+}
+
+/// A class's name with its module, as `tp_name` has it.
+fn type_display_name(t: &Rc<weavepy_vm::types::TypeObject>) -> String {
+    let c_name = *t.c_tp_name.borrow();
+    c_name.map_or_else(|| t.qualified_display_name(), str::to_owned)
+}
+
+/// The function object of a module's function, or of a type's static method
+/// (`self_obj` is `None`).
 fn wrap_c_function(
     name: String,
-    func: Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject>,
+    func: Option<CFunction>,
     flags: c_int,
     self_obj: Option<Object>,
 ) -> Object {
-    let static_name: &'static str = Box::leak(name.into_boxed_str());
-    let self_call = self_obj.clone();
-    let call = move |args: &[Object]| -> Result<Object, RuntimeError> {
-        bridge_invoke(func, static_name, self_call.as_ref(), flags, args, &[])
+    let ptr = match &self_obj {
+        // (A module's box is immortal, and a capsule is its box.)
+        Some(o @ (Object::Module(_) | Object::Capsule(_))) => {
+            crate::object::into_owned(o.clone()) as usize
+        }
+        _ => 0,
     };
-    // Only `METH_KEYWORDS` functions get a kwargs-aware entry point; for
-    // everyone else the VM keeps rejecting keyword arguments.
-    let call_kw: Option<
-        Box<dyn Fn(&[Object], &[(String, Object)]) -> Result<Object, RuntimeError> + Send + Sync>,
-    > = if (flags & METH_KEYWORDS) != 0 {
-        let self_kw = self_obj;
-        Some(Box::new(
-            move |args: &[Object], kwargs: &[(String, Object)]| {
-                bridge_invoke(func, static_name, self_kw.as_ref(), flags, args, kwargs)
-            },
-        ))
-    } else {
-        None
-    };
-    Object::Builtin(Rc::new(BuiltinFn {
-        name: static_name,
-        binds_instance: false,
-        call: Box::new(call),
-        call_kw,
-    }))
+    ExtensionFn {
+        func,
+        name: Box::leak(name.into_boxed_str()),
+        flags,
+        receiver: Receiver::Fixed { slf: self_obj, ptr },
+    }
+    .into_object()
 }
 
-/// Shared module-function bridge body used by both the positional-only
-/// (`call`) and kwargs-aware (`call_kw`) entry points produced by
-/// [`wrap_c_function`]. `kwargs` is always empty on the `call` path.
-fn bridge_invoke(
-    func: Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject>,
-    static_name: &'static str,
-    self_obj: Option<&Object>,
-    flags: c_int,
-    args: &[Object],
-    kwargs: &[(String, Object)],
-) -> Result<Object, RuntimeError> {
-    let Some(func) = func else {
-        return Err(type_error(format!("'{static_name}' is null")));
-    };
-    if std::env::var_os("WEAVEPY_TRACE_CALL").is_some() {
-        let keys: Vec<&str> = kwargs.iter().map(|(k, _)| k.as_str()).collect();
-        eprintln!(
-            "[TRACE_BRIDGE] {static_name}() flags={flags:#x} nargs={} kwargs={:?}",
-            args.len(),
-            keys
-        );
-    }
-    crate::interp::ensure_initialised();
-    crate::errors::clear_thread_local();
-
-    let self_ptr = match self_obj {
-        Some(o) => crate::object::into_owned(o.clone()),
-        None => crate::singletons::none_ptr(),
-    };
-    let drop_self = |self_ptr: *mut PyObject| {
-        if !std::ptr::eq(self_ptr, crate::singletons::none_ptr()) {
-            unsafe { crate::object::Py_DecRef(self_ptr) };
-        }
-    };
-
-    // Build the args object based on the calling convention.
-    let result = if (flags & METH_NOARGS) != 0 {
-        if !args.is_empty() {
-            drop_self(self_ptr);
-            return Err(type_error(format!(
-                "{static_name}() takes no arguments ({} given)",
-                args.len()
-            )));
-        }
-        crate::interp::ensure_active(|| unsafe { func(self_ptr, crate::singletons::none_ptr()) })
-    } else if (flags & METH_O) != 0 {
-        if args.len() != 1 {
-            drop_self(self_ptr);
-            return Err(type_error(format!(
-                "{static_name}() takes exactly one argument ({} given)",
-                args.len()
-            )));
-        }
-        let arg = {
-            let _pin = crate::mirror::enter_arg_pin();
-            crate::object::into_owned(args[0].clone())
-        };
-        let r = crate::interp::ensure_active(|| unsafe { func(self_ptr, arg) });
-        unsafe { crate::object::Py_DecRef(arg) };
-        r
-    } else if (flags & METH_FASTCALL) != 0 {
-        unsafe { call_fastcall(func, self_ptr, args, kwargs, flags) }
-    } else {
-        let tuple = crate::mirror::args_tuple_out(Object::new_tuple(args.to_vec()));
-        let r = if (flags & METH_KEYWORDS) != 0 {
-            #[allow(clippy::missing_transmute_annotations)]
-            let with_kw: unsafe extern "C" fn(
-                *mut PyObject,
-                *mut PyObject,
-                *mut PyObject,
-            ) -> *mut PyObject = unsafe { std::mem::transmute(func) };
-            let kw = build_kwargs_dict(kwargs);
-            let r = crate::interp::ensure_active(|| unsafe { with_kw(self_ptr, tuple, kw) });
-            unsafe { crate::object::Py_DecRef(kw) };
-            r
-        } else {
-            crate::interp::ensure_active(|| unsafe { func(self_ptr, tuple) })
-        };
-        unsafe { crate::object::Py_DecRef(tuple) };
-        r
-    };
-
-    drop_self(self_ptr);
-
-    // Translate the result.
-    if result.is_null() {
-        // The C function indicated failure. Pull the pending
-        // error and convert.
-        if let Some(p) = crate::errors::take_pending() {
-            return Err(crate::errors::to_runtime_error(p));
-        }
-        return Err(type_error(format!(
-            "{static_name}() returned NULL without setting an exception"
-        )));
-    }
-    let out = unsafe { crate::object::clone_object(result) };
-    unsafe { crate::object::Py_DecRef(result) };
-    Ok(out)
-}
-
-/// Wrap a `tp_methods` entry as a class-bound method. The first
-/// element of `args` is the receiver, which is routed to the C
-/// function's `self` parameter; everything after is forwarded as
-/// the args tuple (or as the lone METH_O argument).
-///
-/// The wrapper's `BuiltinFn.name` is prefixed with `_capi:` so the
-/// VM's name-keyed builtin routing (which intercepts canonical
-/// names such as `sum`, `iter`, `min`, …) doesn't fire on a
-/// user-defined extension method that happens to share a name with
-/// a Python built-in.
+/// The function object of a `tp_methods` entry: its first argument is the
+/// receiver, which goes to the C function's `self`.
 fn wrap_c_method_function(
     name: String,
-    func: Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject>,
+    func: Option<CFunction>,
     flags: c_int,
     defining_class: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 ) -> Object {
-    let qualified = format!("_capi:{name}");
-    let static_name: &'static str = Box::leak(qualified.into_boxed_str());
-    let display_name: &'static str = Box::leak(name.into_boxed_str());
-    let cell = defining_class.clone();
-    let call = move |args: &[Object]| -> Result<Object, RuntimeError> {
-        bridge_invoke_method(func, display_name, flags, args, &[], &cell)
-    };
-    let call_kw: Option<
-        Box<dyn Fn(&[Object], &[(String, Object)]) -> Result<Object, RuntimeError> + Send + Sync>,
-    > = if (flags & METH_KEYWORDS) != 0 {
-        let cell_kw = defining_class;
-        Some(Box::new(
-            move |args: &[Object], kwargs: &[(String, Object)]| {
-                bridge_invoke_method(func, display_name, flags, args, kwargs, &cell_kw)
-            },
-        ))
-    } else {
-        None
-    };
-    Object::Builtin(Rc::new(BuiltinFn {
-        name: static_name,
-        // C-type method defs are method descriptors: they bind.
-        binds_instance: true,
-        call: Box::new(call),
-        call_kw,
-    }))
-}
-
-/// Shared `tp_methods` bridge body; the receiver is `args[0]` (routed to
-/// the C function's `self`) and everything after is forwarded
-/// positionally (with keyword args carried per the calling convention).
-fn bridge_invoke_method(
-    func: Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject>,
-    display_name: &'static str,
-    flags: c_int,
-    args: &[Object],
-    kwargs: &[(String, Object)],
-    defining_class: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
-) -> Result<Object, RuntimeError> {
-    let Some(func) = func else {
-        return Err(type_error(format!("'{display_name}' is null")));
-    };
-    crate::interp::ensure_initialised();
-    crate::errors::clear_thread_local();
-
-    if args.is_empty() {
-        return Err(type_error(format!(
-            "{display_name}() takes at least 1 argument (self) (0 given)"
-        )));
-    }
-    let self_ptr = crate::object::into_owned(args[0].clone());
-    let rest = &args[1..];
-
-    let result = if (flags & METH_NOARGS) != 0 {
-        if !rest.is_empty() {
-            unsafe { crate::object::Py_DecRef(self_ptr) };
-            return Err(type_error(format!(
-                "{display_name}() takes no arguments ({} given)",
-                rest.len()
-            )));
-        }
-        crate::interp::ensure_active(|| unsafe { func(self_ptr, crate::singletons::none_ptr()) })
-    } else if (flags & METH_O) != 0 {
-        if rest.len() != 1 {
-            unsafe { crate::object::Py_DecRef(self_ptr) };
-            return Err(type_error(format!(
-                "{display_name}() takes exactly one argument ({} given)",
-                rest.len()
-            )));
-        }
-        let arg = {
-            let _pin = crate::mirror::enter_arg_pin();
-            crate::object::into_owned(rest[0].clone())
-        };
-        let r = crate::interp::ensure_active(|| unsafe { func(self_ptr, arg) });
-        unsafe { crate::object::Py_DecRef(arg) };
-        r
-    } else if (flags & METH_METHOD) != 0 {
-        // `PyCMethod`: `(self, defining_class, args, nargs, kwnames)`.
-        // The class pointer was stamped into the shared cell when the
-        // heap type box was built.
-        let cls = defining_class.load(std::sync::atomic::Ordering::Relaxed);
-        if cls == 0 {
-            unsafe { crate::object::Py_DecRef(self_ptr) };
-            return Err(type_error(format!(
-                "{display_name}(): defining class is not available"
-            )));
-        }
-        unsafe {
-            crate::modsupport_ext::call_meth_method(
-                func,
-                self_ptr,
-                cls as *mut crate::types::PyTypeObject,
-                rest,
-                kwargs,
-            )
-        }
-    } else if (flags & METH_FASTCALL) != 0 {
-        unsafe { call_fastcall(func, self_ptr, rest, kwargs, flags) }
-    } else {
-        let tuple = crate::mirror::args_tuple_out(Object::new_tuple(rest.to_vec()));
-        let r = if (flags & METH_KEYWORDS) != 0 {
-            #[allow(clippy::missing_transmute_annotations)]
-            let with_kw: unsafe extern "C" fn(
-                *mut PyObject,
-                *mut PyObject,
-                *mut PyObject,
-            ) -> *mut PyObject = unsafe { std::mem::transmute(func) };
-            let kw = build_kwargs_dict(kwargs);
-            let r = crate::interp::ensure_active(|| unsafe { with_kw(self_ptr, tuple, kw) });
-            unsafe { crate::object::Py_DecRef(kw) };
-            r
+    ExtensionFn {
+        func,
+        name: Box::leak(name.into_boxed_str()),
+        flags,
+        receiver: if (flags & METH_CLASS) != 0 {
+            Receiver::Class(defining_class)
         } else {
-            crate::interp::ensure_active(|| unsafe { func(self_ptr, tuple) })
-        };
-        unsafe { crate::object::Py_DecRef(tuple) };
-        r
-    };
-
-    unsafe { crate::object::Py_DecRef(self_ptr) };
-
-    if result.is_null() {
-        if let Some(p) = crate::errors::take_pending() {
-            return Err(crate::errors::to_runtime_error(p));
-        }
-        return Err(type_error(format!(
-            "{display_name}() returned NULL without setting an exception"
-        )));
+            Receiver::Instance(defining_class)
+        },
     }
-    let out = unsafe { crate::object::clone_object(result) };
-    unsafe { crate::object::Py_DecRef(result) };
-    Ok(out)
+    .into_object()
 }
 
 /// `PyModule_Create2(def, api)` — extension entry point. Returns a
@@ -822,7 +1424,7 @@ pub unsafe fn run_multiphase_init(
     full_name: &str,
 ) -> Result<*mut PyObject, String> {
     let slots = unsafe { slots_of(def) };
-    let trace = std::env::var_os("WEAVEPY_TRACE_MPI").is_some();
+    let trace = env_flag!("WEAVEPY_TRACE_MPI");
     if trace {
         eprintln!(
             "[mpi] enter run_multiphase_init name={full_name} nslots={}",
@@ -1281,7 +1883,7 @@ unsafe fn build_module_spec(full_name: &str) -> *mut PyObject {
         crate::errors::clear_thread_local();
         return ptr::null_mut();
     }
-    let name_obj = crate::object::into_owned(Object::from_str(full_name));
+    let name_obj = crate::texts::make(full_name);
     let args = unsafe { crate::containers::PyTuple_New(2) };
     unsafe {
         crate::containers::PyTuple_SetItem(args, 0, name_obj);
@@ -1335,7 +1937,7 @@ pub unsafe extern "C" fn PyModule_AddObject(
     // for the module's lifetime, exactly like `PyDict_SetItemString` does
     // for plain dicts; the retain is released when the slot is overwritten
     // or the module box is freed (`invalidate_borrowed_cache`).
-    crate::containers::dict_retain_value(m, crate::containers::dict_key_id(&key_obj), value, v);
+    crate::containers::dict_retain_value(m, &key_obj, value, v);
     unsafe { crate::object::Py_DecRef(value) };
     0
 }
@@ -1370,7 +1972,7 @@ pub unsafe extern "C" fn PyModule_AddStringConstant(
             .to_string_lossy()
             .into_owned()
     };
-    let p = crate::object::into_owned(Object::from_str(v));
+    let p = crate::texts::make(&v);
     unsafe { PyModule_AddObject(m, name, p) }
 }
 
@@ -1645,7 +2247,7 @@ pub unsafe extern "C" fn PyClassMethod_New(callable: *mut PyObject) -> *mut PyOb
 /// `Type.method(...)` reaches the C function with the type as `self`.
 #[no_mangle]
 pub unsafe extern "C" fn PyDescr_NewClassMethod(
-    _type: *mut crate::types::PyTypeObject,
+    ty: *mut crate::types::PyTypeObject,
     method: *mut PyMethodDef,
 ) -> *mut PyObject {
     if method.is_null() {
@@ -1660,7 +2262,8 @@ pub unsafe extern "C" fn PyDescr_NewClassMethod(
     let name = unsafe { CStr::from_ptr(entry.ml_name) }
         .to_string_lossy()
         .into_owned();
-    let callable = wrap_c_function(name, entry.ml_meth, entry.ml_flags, None);
+    let class = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(ty as usize));
+    let callable = wrap_c_method_function(name, entry.ml_meth, entry.ml_flags | METH_CLASS, class);
     crate::object::into_owned(Object::ClassMethod(MethodWrapper::new(callable)))
 }
 
@@ -1768,7 +2371,7 @@ pub unsafe extern "C" fn PyCFunction_NewEx(
     crate::object::into_owned(callable)
 }
 
-fn install_runtime_error(err: RuntimeError) {
+pub(crate) fn install_runtime_error(err: RuntimeError) {
     match err {
         RuntimeError::PyException(pe) => {
             let cls = match &pe.instance {

@@ -46,10 +46,11 @@ pub mod native_code;
 mod validate;
 
 pub use bytecode::{
-    BinOpKind, CacheTable, CompareKind, InlineCache, Instruction, OpCode, UnaryKind,
+    BinOpKind, CacheTable, CompareKind, InlineCache, Instruction, Instructions, OpCode, UnaryKind,
     BINARY_OP_INPLACE_FLAG, COMMON_CONSTANT_ALL, COMMON_CONSTANT_ANY,
     COMMON_CONSTANT_ASSERTION_ERROR, COMMON_CONSTANT_NOT_IMPLEMENTED_ERROR, COMMON_CONSTANT_TUPLE,
-    COMPARE_OP_TO_BOOL_FLAG, COOLDOWN, SPECIAL_AENTER, SPECIAL_AEXIT, SPECIAL_ENTER, SPECIAL_EXIT,
+    COMPARE_OP_TO_BOOL_FLAG, COOLDOWN, KW_PERM_MASK, SPECIAL_AENTER, SPECIAL_AEXIT, SPECIAL_ENTER,
+    SPECIAL_EXIT,
 };
 pub use cpython_code::{CpythonCode, Position};
 pub use name::Name;
@@ -179,6 +180,8 @@ pub struct VmExt {
 #[repr(C)]
 struct Payload<T> {
     drop: fn(*mut ()),
+    /// The payload this one took the place of (see [`VmExt::replace`]).
+    old: *mut (),
     value: T,
 }
 
@@ -186,7 +189,12 @@ struct Payload<T> {
 fn drop_payload<T>(payload: *mut ()) {
     // SAFETY: `payload` is the `Box<Payload<T>>` `VmExt::get_or_init`
     // leaked.
-    drop(unsafe { Box::from_raw(payload.cast::<Payload<T>>()) });
+    let payload = unsafe { Box::from_raw(payload.cast::<Payload<T>>()) };
+    let old = payload.old;
+    drop(payload);
+    if !old.is_null() {
+        drop_payload::<T>(old);
+    }
 }
 
 impl VmExt {
@@ -217,6 +225,7 @@ impl VmExt {
         }
         let fresh = Box::into_raw(Box::new(Payload {
             drop: drop_payload::<T>,
+            old: std::ptr::null_mut(),
             value: init(),
         }))
         .cast::<()>();
@@ -234,6 +243,46 @@ impl VmExt {
                 unsafe { &(*won.cast::<Payload<T>>()).value }
             }
         }
+    }
+
+    /// Put `make`'s payload, given the present one, in that one's place, if
+    /// there is one. The old payload lives on as long as the slot, for the
+    /// activations and the compiled code that hold it.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::get`]. The caller holds the GIL.
+    pub unsafe fn replace<T: Send + Sync + 'static>(&self, make: impl FnOnce(&T) -> T) {
+        use std::sync::atomic::Ordering;
+        let old = self.payload.load(Ordering::Acquire);
+        if old.is_null() {
+            return;
+        }
+        // SAFETY: the caller's contract.
+        let value = make(unsafe { &(*old.cast::<Payload<T>>()).value });
+        let fresh = Box::new(Payload {
+            drop: drop_payload::<T>,
+            old,
+            value,
+        });
+        self.payload
+            .store(Box::into_raw(fresh).cast::<()>(), Ordering::Release);
+    }
+
+    /// How many payloads [`Self::replace`] has kept.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::get`].
+    pub unsafe fn replaced<T>(&self) -> usize {
+        let mut p = self.payload.load(std::sync::atomic::Ordering::Acquire);
+        let mut n = 0;
+        while !p.is_null() {
+            // SAFETY: the caller's contract; the chain lives with the slot.
+            p = unsafe { (*p.cast::<Payload<T>>()).old };
+            n += 1;
+        }
+        n.max(1) - 1
     }
 
     /// Whether a payload was set.
@@ -292,11 +341,16 @@ impl std::fmt::Debug for VmExt {
 #[derive(Default)]
 pub struct JitHint {
     not_jitable: std::sync::atomic::AtomicBool,
-    /// Whether the code has a loop back edge: `0` not yet derived, `1`
-    /// has one, `2` loop-free. A loop-free body runs a bounded number
-    /// of instructions per activation, so a framed native entry (guard
-    /// validation, marshaling) cannot amortize; callers that enter code
-    /// from the interpreter prefer to interpret such bodies.
+    /// Whether the code has a loop back edge, in the low two bits: `0`
+    /// not yet derived, `1` has one, `2` loop-free. A loop-free body runs
+    /// a bounded number of instructions per activation, so a framed
+    /// native entry (guard validation, marshaling) cannot amortize;
+    /// callers that enter code from the interpreter prefer to interpret
+    /// such bodies. The next two bits: whether the code reads or stores
+    /// its variables by name (see [`Self::named_scope`]), `0` not yet
+    /// derived, `1` no, `2` yes. Bit 4: whether the VM's tier 2 has
+    /// compiled the code with an entry its callers may take (see
+    /// [`Self::tier2_entry`]).
     loops: std::sync::atomic::AtomicU8,
     /// Lean (interpreted) activations so far; the VM warms the tier-2
     /// compile from it so native callers can still reach a compiled form.
@@ -329,9 +383,40 @@ pub struct JitHint {
 }
 
 impl JitHint {
+    /// Forget what was decided from the instructions' work, after some of
+    /// them were instrumented or no longer are. (What only the loops' shape
+    /// decides stands: it's read from the plain stream.)
+    pub fn instructions_changed(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.pure_leaf.store(0, Relaxed);
+        self.leaf_misses.store(0, Relaxed);
+        self.direct_entry.store(0, Relaxed);
+    }
+
     #[must_use]
     pub fn is_not_jitable(&self) -> bool {
         self.not_jitable.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether the VM's tier 2 may hold compiled code for this code that
+    /// its callers may enter (on any thread): unset means it holds none,
+    /// so a native caller's direct entry attempt can skip the tier-2
+    /// state's lookup. (A loop-free body's compiled form has no such
+    /// entry: the frame JIT runs its calls.)
+    #[inline]
+    #[must_use]
+    pub fn tier2_entry(&self) -> bool {
+        self.loops.load(std::sync::atomic::Ordering::Relaxed) & Self::TIER2_ENTRY != 0
+    }
+
+    /// The bit of `loops` [`Self::tier2_entry`] reads (set only).
+    const TIER2_ENTRY: u8 = 1 << 4;
+
+    /// Record that tier 2 compiled this code with an entry its callers may
+    /// take (see [`Self::tier2_entry`]).
+    pub fn mark_tier2_entry(&self) {
+        self.loops
+            .fetch_or(Self::TIER2_ENTRY, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Back edges per consultation of the tier-2 state.
@@ -356,6 +441,20 @@ impl JitHint {
         true
     }
 
+    /// Consult the tier-2 state again `n` (at least one) back edges on,
+    /// instead of a whole stride: a consultation that landed on a header
+    /// with nothing to enter shifts the next one's phase, so a loop nest
+    /// whose back edges repeat with a period dividing the stride's
+    /// multiples (five inner trips and the outer edge, six in all) still
+    /// reaches every header.
+    #[inline]
+    pub fn backedge_retry_in(&self, n: u8) {
+        if self.backedges_seen() {
+            self.backedge_countdown
+                .store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// [`Self::backedge_tick`] for a caller that defers the consultation
     /// to someone who ticks: counts down while more than one back edge
     /// remains, and reports (without consuming) the edge on which the
@@ -374,6 +473,38 @@ impl JitHint {
         true
     }
 
+    /// How many times [`Self::backedge_pending`] would answer `false`
+    /// before it is due.
+    #[inline]
+    pub fn backedges_quiet(&self) -> u32 {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.backedge_quiet.load(Relaxed) {
+            return u32::MAX;
+        }
+        u32::from(self.backedge_countdown.load(Relaxed)).saturating_sub(1)
+    }
+
+    /// Count `n` back edges at once, no more than
+    /// [`Self::backedges_quiet`] allowed.
+    #[inline]
+    pub fn count_backedges(&self, n: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let left = self.backedge_countdown.load(Relaxed);
+        if !self.backedge_quiet.load(Relaxed) && u32::from(left) > n {
+            self.backedge_countdown.store(left - n as u8, Relaxed);
+        }
+    }
+
+    /// Whether a back edge of the code's loops has been counted (by
+    /// [`Self::backedge_tick`] or [`Self::backedge_pending`]): the
+    /// countdown starts at zero and never returns to it.
+    #[inline]
+    pub fn backedges_seen(&self) -> bool {
+        self.backedge_countdown
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != 0
+    }
+
     /// Whether the tier-2 state has no further interest in this code's
     /// back edges (see [`Self::set_backedge_quiet`]).
     #[inline]
@@ -390,18 +521,36 @@ impl JitHint {
     /// The recorded pure-leaf verdict, if the VM has decided one.
     #[must_use]
     pub fn pure_leaf(&self) -> Option<bool> {
-        match self.pure_leaf.load(std::sync::atomic::Ordering::Relaxed) {
-            1 | 3 => Some(false),
-            2 => Some(true),
-            _ => None,
-        }
+        // (1 and 3 to 5: not one, for the reasons those say.)
+        let v = self.pure_leaf.load(std::sync::atomic::Ordering::Relaxed);
+        (v.wrapping_sub(1) < 5).then_some(v == 2)
+    }
+
+    /// Whether the VM decided that one of the code's paths, not all of
+    /// them, evaluates as a pure leaf does (a `__hash__` that returns the
+    /// hash it stored, and works it out and stores it when it hasn't).
+    #[must_use]
+    pub fn part_leaf(&self) -> bool {
+        self.pure_leaf.load(std::sync::atomic::Ordering::Relaxed) >= 4
+    }
+
+    /// Record that a code neither pure nor (without `effect`) an effect
+    /// leaf has a pure path (see [`Self::part_leaf`]).
+    pub fn set_part_leaf(&self, effect: bool) {
+        self.pure_leaf.store(
+            if effect { 5 } else { 4 },
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// Whether the VM decided the code is an *effect leaf*: a pure leaf
     /// but for attribute stores (never a pure leaf itself).
     #[must_use]
     pub fn effect_leaf(&self) -> bool {
-        self.pure_leaf.load(std::sync::atomic::Ordering::Relaxed) == 3
+        matches!(
+            self.pure_leaf.load(std::sync::atomic::Ordering::Relaxed),
+            3 | 5
+        )
     }
 
     /// Record an effect-leaf verdict (see [`Self::effect_leaf`]).
@@ -419,7 +568,10 @@ impl JitHint {
         let n = self.leaf_misses.load(Relaxed).saturating_add(1);
         self.leaf_misses.store(n, Relaxed);
         if n >= 64 {
-            self.pure_leaf.store(1, Relaxed);
+            // (A code with a pure path keeps that verdict, whose
+            // evaluations count their own misses.)
+            let part = self.pure_leaf.load(Relaxed) >= 4;
+            self.pure_leaf.store(if part { 4 } else { 1 }, Relaxed);
         }
     }
 
@@ -524,15 +676,16 @@ impl JitHint {
     /// (see the field docs), derived on first use.
     #[must_use]
     pub fn loop_free(&self, code: &CodeObject) -> bool {
-        match self.loops.load(std::sync::atomic::Ordering::Relaxed) {
+        match self.loops.load(std::sync::atomic::Ordering::Relaxed) & 3 {
             1 => false,
             2 => true,
             _ => {
                 let has_loop = code
                     .instructions
+                    .plain()
                     .iter()
                     .any(|i| i.op == OpCode::JumpBackward);
-                self.loops.store(
+                self.loops.fetch_or(
                     if has_loop { 1 } else { 2 },
                     std::sync::atomic::Ordering::Relaxed,
                 );
@@ -543,6 +696,31 @@ impl JitHint {
 }
 
 impl JitHint {
+    /// Whether `code` (the owner of this hint) is a module's or a class's
+    /// body, or code `exec` runs: its variables are names in a namespace
+    /// (`LOAD_NAME`, `STORE_NAME`), not a function's fast locals. Derived
+    /// on first use. The tier-2 compiler takes no loop of such code (it
+    /// has no lane for a name), so nothing should wait for it to.
+    #[must_use]
+    pub fn named_scope(&self, code: &CodeObject) -> bool {
+        match self.loops.load(std::sync::atomic::Ordering::Relaxed) >> 2 & 3 {
+            1 => false,
+            2 => true,
+            _ => {
+                let named = code
+                    .instructions
+                    .plain()
+                    .iter()
+                    .any(|i| matches!(i.op, OpCode::LoadName | OpCode::StoreName));
+                self.loops.fetch_or(
+                    if named { 2 << 2 } else { 1 << 2 },
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                named
+            }
+        }
+    }
+
     /// Whether every loop back edge in `code` spans a `YIELD_VALUE`, or
     /// belongs to a loop that runs only before the first yield (see the
     /// field docs), derived on first use. Vacuously true for loop-free
@@ -556,7 +734,7 @@ impl JitHint {
             1 => false,
             2 => true,
             _ => {
-                let ins = &code.instructions;
+                let ins = code.instructions.plain();
                 // A loop is everything from its head to the furthest back
                 // edge targeting it: a conditional yield's loop has a
                 // second back edge (the not-taken branch's) whose own span
@@ -752,7 +930,7 @@ impl PartialEq for CodeObject {
 /// The part of a [`CodeObject`] that only running or inspecting it reads.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CodeBody {
-    pub instructions: Vec<Instruction>,
+    pub instructions: Instructions,
     /// Per-instruction inline caches for adaptive specialization. The logical
     /// count matches [`Self::instructions`], with storage allocated on the first
     /// cache write. Marshal doesn't serialize cache state; loaded code starts
@@ -945,6 +1123,15 @@ impl CodeObject {
         unsafe { &*self.body.body.load(std::sync::atomic::Ordering::Acquire) }
     }
 
+    /// The encoding of the module this code is from, while its body is
+    /// still to be decoded.
+    pub fn undecoded(&self) -> Option<&TableBuffer> {
+        match &self.body.source {
+            Some((buffer, _)) if !self.body_decoded() => Some(buffer),
+            _ => None,
+        }
+    }
+
     /// Whether the body was decoded (or never needed decoding).
     pub fn body_decoded(&self) -> bool {
         !self
@@ -1090,7 +1277,13 @@ struct LazyTable<T> {
 
 /// The encoding of a module in the code cache's native form (see
 /// `native_code`): its own bytes, or, say, a mapping of the cache file.
-pub struct TableBuffer(Box<dyn CodeBytes>, std::sync::atomic::AtomicU8);
+pub struct TableBuffer(
+    Box<dyn CodeBytes>,
+    std::sync::atomic::AtomicU8,
+    /// The module's identifiers as pooled names, by number, each made on
+    /// its first read (see [`TableBuffer::name`]).
+    std::sync::OnceLock<Box<[std::sync::OnceLock<crate::name::Name>]>>,
+);
 
 /// Where a [`TableBuffer`] gets its bytes.
 pub trait CodeBytes: Send + Sync + 'static {
@@ -1113,7 +1306,11 @@ impl CodeBytes for Box<[u8]> {
 
 impl TableBuffer {
     pub fn new(bytes: impl CodeBytes) -> Self {
-        TableBuffer(Box::new(bytes), std::sync::atomic::AtomicU8::new(0))
+        TableBuffer(
+            Box::new(bytes),
+            std::sync::atomic::AtomicU8::new(0),
+            std::sync::OnceLock::new(),
+        )
     }
 
     /// Whether the module's identifier text is UTF-8, as its first read
@@ -1121,6 +1318,28 @@ impl TableBuffer {
     /// rather than at each identifier's every read.
     pub(crate) fn names_utf8(&self) -> u8 {
         self.1.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The pooled name for identifier `i` of the `count` the module has,
+    /// made from its `text` on its first read: a name the module's code objects
+    /// share (`self`, `append`) goes through the pool once.
+    pub(crate) fn name<'t>(
+        &self,
+        i: usize,
+        count: usize,
+        text: impl FnOnce() -> Option<&'t str>,
+    ) -> Option<crate::name::Name> {
+        let memo = self
+            .2
+            .get_or_init(|| (0..count).map(|_| std::sync::OnceLock::new()).collect());
+        let Some(slot) = memo.get(i) else {
+            return Some(crate::name::Name::new(text()?));
+        };
+        if let Some(name) = slot.get() {
+            return Some(name.clone());
+        }
+        let name = crate::name::Name::new(text()?);
+        Some(slot.get_or_init(|| name).clone())
     }
 
     pub(crate) fn set_names_utf8(&self, ok: bool) {
@@ -1132,7 +1351,8 @@ impl TableBuffer {
         self.0.bytes()
     }
 
-    fn read(&self, read: &mut dyn FnMut(&[u8])) {
+    /// Run `read` on the bytes (see [`CodeBytes::read`]).
+    pub fn read(&self, read: &mut dyn FnMut(&[u8])) {
         self.0.read(read);
     }
 }
@@ -1573,12 +1793,7 @@ impl CodeObject {
             && self.is_method == other.is_method
             && self.is_nested == other.is_nested
             && self.future_flags == other.future_flags
-            && self.instructions.len() == other.instructions.len()
-            && self
-                .instructions
-                .iter()
-                .zip(&other.instructions)
-                .all(|(a, b)| a.op == b.op && a.arg == b.arg)
+            && self.instructions == other.instructions
             && self.wire_marks == other.wire_marks
             && self.constants == other.constants
             && self.names == other.names
@@ -2001,6 +2216,103 @@ impl Drop for Pep563Guard {
     }
 }
 
+/// A `def`'s place in the tree being compiled: the addresses of its
+/// parameters and body, and the body's length.
+type DefKey = (usize, usize, usize);
+
+fn def_key(args: &AstArguments, body: &[Stmt]) -> DefKey {
+    (
+        std::ptr::from_ref(args) as usize,
+        body.as_ptr() as usize,
+        body.len(),
+    )
+}
+
+/// A nested `def`'s free names (see [`function_free_names`]) by its place
+/// in the module's own tree, kept for one compilation: every enclosing
+/// scope asks for them, and a function nested `d` deep was walked `d`
+/// times at each of `d` levels (a module of 80 nested closures took 47 ms
+/// to compile, CPython 2).
+///
+/// Only the `def`s of the tree the compilation was given are remembered
+/// (`own`, collected before it starts): that tree lives, unchanged, until
+/// the compilation ends, so their addresses name them. The compiler also
+/// analyzes copies of statements it makes along the way (a `finally`
+/// body's, a class body's), which are freed while it runs: a later copy
+/// can land where an earlier one was, and an entry kept under its address
+/// would answer for another function (a module then held `__class__` as
+/// a free name it has no cell for).
+#[derive(Default)]
+struct FreeNamesMemo {
+    own: fxhash::HashSet<DefKey>,
+    names: fxhash::HashMap<DefKey, HashSet<String>>,
+}
+
+thread_local! {
+    static FREE_NAMES_MEMO: std::cell::RefCell<Option<FreeNamesMemo>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Every `def` in `stmts`, at any depth of statements, into `out`.
+fn own_defs(stmts: &[Stmt], out: &mut fxhash::HashSet<DefKey>) {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::FunctionDef { args, body, .. }
+            | StmtKind::AsyncFunctionDef { args, body, .. } => {
+                out.insert(def_key(args, body));
+                own_defs(body, out);
+            }
+            StmtKind::ClassDef { body, .. }
+            | StmtKind::With { body, .. }
+            | StmtKind::AsyncWith { body, .. } => own_defs(body, out),
+            StmtKind::If { body, orelse, .. }
+            | StmtKind::While { body, orelse, .. }
+            | StmtKind::For { body, orelse, .. }
+            | StmtKind::AsyncFor { body, orelse, .. } => {
+                own_defs(body, out);
+                own_defs(orelse, out);
+            }
+            StmtKind::Try {
+                body,
+                handlers,
+                orelse,
+                finalbody,
+                ..
+            } => {
+                own_defs(body, out);
+                for h in handlers {
+                    own_defs(&h.body, out);
+                }
+                own_defs(orelse, out);
+                own_defs(finalbody, out);
+            }
+            StmtKind::Match { cases, .. } => {
+                for c in cases {
+                    own_defs(&c.body, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Installs the free-names memo for one compilation of a (folded, so no
+/// longer changing) AST, and puts back what was there when it ends.
+struct FreeNamesMemoGuard(Option<FreeNamesMemo>);
+
+impl FreeNamesMemoGuard {
+    fn install(module: &Module) -> Self {
+        let mut memo = FreeNamesMemo::default();
+        own_defs(&module.body, &mut memo.own);
+        FreeNamesMemoGuard(FREE_NAMES_MEMO.with(|m| m.replace(Some(memo))))
+    }
+}
+
+impl Drop for FreeNamesMemoGuard {
+    fn drop(&mut self) {
+        FREE_NAMES_MEMO.with(|m| *m.borrow_mut() = self.0.take());
+    }
+}
+
 /// Build the shared per-compilation parameters from caller options +
 /// the module's own `__future__` imports.
 fn make_params(module: &Module, opts: CompileOptions) -> CompileParams {
@@ -2351,6 +2663,7 @@ fn compile_module_cow(
     let _pep563 = Pep563Guard::install(params.future_annotations);
     validate::validate_module(&module, source, params.future_annotations)?;
     ast_opt::fold_module(module.to_mut(), params.future_annotations);
+    let _free_names = FreeNamesMemoGuard::install(&module);
     let line_index = LineIndex::new(source);
     let mut top = Compiler::new(
         "<module>".to_owned(),
@@ -2408,6 +2721,7 @@ fn compile_interactive_cow(
     let _pep563 = Pep563Guard::install(params.future_annotations);
     validate::validate_module(&module, source, params.future_annotations)?;
     ast_opt::fold_module(module.to_mut(), params.future_annotations);
+    let _free_names = FreeNamesMemoGuard::install(&module);
     let line_index = LineIndex::new(source);
     let mut top = Compiler::new(
         "<module>".to_owned(),
@@ -2496,6 +2810,7 @@ fn compile_eval_cow(
     let _pep563 = Pep563Guard::install(params.future_annotations);
     validate::validate_module(&module, source, params.future_annotations)?;
     ast_opt::fold_module(module.to_mut(), params.future_annotations);
+    let _free_names = FreeNamesMemoGuard::install(&module);
     let line_index = LineIndex::new(source);
     let mut top = Compiler::new(
         "<module>".to_owned(),
@@ -2641,6 +2956,10 @@ struct Compiler {
     co: CodeObject,
     constant_index: intern::InternIndex,
     name_index: intern::InternIndex,
+    /// The same for `co.varnames`: a function with many locals (generated
+    /// code, a `namedtuple`'s constructor of a few thousand fields) looks
+    /// each one up by name at every use.
+    var_index: intern::InternIndex,
     kind: CodeKind,
     /// Which comprehension form this scope lowers (`None` outside
     /// comprehensions). Drives CPython's "'yield' inside list
@@ -3097,6 +3416,7 @@ impl Compiler {
             co,
             constant_index: intern::InternIndex::default(),
             name_index: intern::InternIndex::default(),
+            var_index: intern::InternIndex::default(),
             kind,
             comp_kind: None,
             bindings: IndexMap::default(),
@@ -9968,11 +10288,7 @@ impl Compiler {
     }
 
     fn var_index_or_add(&mut self, name: &str) -> u32 {
-        if let Some(i) = self.co.varnames.iter().position(|n| n == name) {
-            return i as u32;
-        }
-        self.co.varnames.push(Name::from(name.to_owned()));
-        (self.co.varnames.len() - 1) as u32
+        self.var_index.intern_name(&mut self.co.varnames, name)
     }
 
     fn classify_for_store(&mut self, name: &str) -> Binding {
@@ -16545,6 +16861,28 @@ fn class_nested_scope_reads(body: &[Stmt], out: &mut HashSet<String>) {
 /// reach up even when only written). Decorators, defaults and
 /// annotations are the enclosing scope's business.
 fn function_free_names(args: &AstArguments, body: &[Stmt]) -> HashSet<String> {
+    let key = def_key(args, body);
+    // (A `def` of the module's own tree, or a copy the compiler made and
+    // will free: only the former is remembered, see `FreeNamesMemo`.)
+    let (own, hit) = FREE_NAMES_MEMO.with(|m| match m.borrow().as_ref() {
+        Some(m) if m.own.contains(&key) => (true, m.names.get(&key).cloned()),
+        _ => (false, None),
+    });
+    if let Some(names) = hit {
+        return names;
+    }
+    let names = function_free_names_uncached(args, body);
+    if own {
+        FREE_NAMES_MEMO.with(|m| {
+            if let Some(m) = m.borrow_mut().as_mut() {
+                m.names.insert(key, names.clone());
+            }
+        });
+    }
+    names
+}
+
+fn function_free_names_uncached(args: &AstArguments, body: &[Stmt]) -> HashSet<String> {
     let mut nested_reads = HashSet::default();
     for s in body {
         collect_reads_stmt_in(s, &mut nested_reads, true);
@@ -17909,6 +18247,31 @@ mod tests {
     fn compile(src: &str) -> CodeObject {
         let module = parse_module(src).expect("parse");
         compile_module(&module).expect("compile")
+    }
+
+    /// The free-names memo answers by address, so it may only keep the
+    /// `def`s of the tree being compiled: a copy the compiler makes (a
+    /// class body's, for name mangling) is freed while it runs, and an
+    /// entry under its address would answer for whatever lands there.
+    #[test]
+    fn free_names_memo_keeps_only_the_modules_own_defs() {
+        let module = parse_module("def f(a):\n    return a + outer\n").expect("parse");
+        let _guard = FreeNamesMemoGuard::install(&module);
+        let StmtKind::FunctionDef { args, body, .. } = &module.body[0].kind else {
+            panic!("expected a def");
+        };
+        let remembered = |key: DefKey| {
+            FREE_NAMES_MEMO.with(|m| m.borrow().as_ref().unwrap().names.contains_key(&key))
+        };
+        let names = function_free_names(args, body);
+        assert!(names.contains("outer") && !names.contains("a"));
+        assert!(remembered(def_key(args, body)));
+        let copy = module.body.clone();
+        let StmtKind::FunctionDef { args, body, .. } = &copy[0].kind else {
+            panic!("expected a def");
+        };
+        assert_eq!(function_free_names(args, body), names);
+        assert!(!remembered(def_key(args, body)));
     }
 
     #[test]

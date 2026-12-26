@@ -990,8 +990,6 @@ dependencies = [
 [[package]]
 name = "libmimalloc-sys"
 version = "0.1.49"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
 dependencies = [
  "cc",
 ]
@@ -2559,6 +2557,9 @@ dependencies = [
  "parking_lot",
  "pkcs8",
  "regex",
+ "regex-automata",
+ "regex-syntax",
+ "ring",
  "rusqlite",
  "rust_decimal",
  "rustls",

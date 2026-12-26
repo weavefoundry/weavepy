@@ -92,18 +92,27 @@
 #![allow(clippy::overly_complex_bool_expr)]
 #![allow(clippy::nonminimal_bool)]
 
+#[macro_use]
+pub mod ptrset;
+
 pub mod abi313;
 pub mod abi314;
 pub mod abstract_;
+mod addrmap;
 pub mod argparse;
+mod bare;
+mod boxes;
 pub mod buffer;
 pub mod buffer_format;
 pub mod builtin_new;
 pub mod builtin_slots;
 pub mod capsule;
 pub mod code_obj;
+mod constants;
 pub mod containers;
 pub mod datetime_api;
+mod dictbox;
+mod dicts;
 pub mod dunder_shim;
 pub mod embed;
 pub mod errors;
@@ -120,26 +129,37 @@ pub mod initconfig;
 pub mod instance;
 pub mod instancemethod;
 pub mod interp;
+mod kept;
+mod kwds;
 pub mod layout;
 pub mod lifecycle;
 pub mod loader;
+mod lock;
 pub mod memory;
 pub mod memoryview;
+mod methods;
 pub mod mirror;
 pub mod modsupport_ext;
 pub mod module;
 pub mod monitoring;
 pub mod mypyc_tail;
+mod names;
 pub mod numbers;
 pub mod numbers_format;
 pub mod object;
+mod parked;
+mod peek;
 pub mod pep741;
 pub mod pystate;
 pub mod pythonrun;
+mod scalars;
+mod seeded;
 pub mod singletons;
 pub mod slice;
 pub mod slottable;
+mod stock;
 pub mod strings;
+mod texts;
 pub mod torch_tail;
 pub mod types;
 pub mod vectorcall;

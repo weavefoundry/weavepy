@@ -25,9 +25,10 @@
 use core::ffi::{c_char, c_int, c_ulong, c_void};
 use std::collections::HashMap;
 use std::ptr;
-use std::sync::{Mutex, OnceLock};
 
 use weavepy_vm::object::Object;
+use weavepy_vm::shared_value::SharedStr;
+use weavepy_vm::types::TypeObject;
 
 use crate::object::PyObject;
 use crate::types::PyTypeObject;
@@ -86,6 +87,20 @@ pub unsafe extern "C" fn PyObject_GetOptionalAttrString(
     name: *const c_char,
     result: *mut *mut PyObject,
 ) -> c_int {
+    let (found, v) = match unsafe { crate::abstract_::probe_attr_text(obj, name) } {
+        crate::abstract_::Probe::Found(v) => (1, v),
+        crate::abstract_::Probe::Missing => (0, ptr::null_mut()),
+        crate::abstract_::Probe::Raised => (-1, ptr::null_mut()),
+        crate::abstract_::Probe::Unknown => (2, ptr::null_mut()),
+    };
+    if found != 2 {
+        if !result.is_null() {
+            unsafe { *result = v };
+        } else if !v.is_null() {
+            unsafe { crate::object::Py_DecRef(v) };
+        }
+        return found;
+    }
     let v = unsafe { crate::abstract_::PyObject_GetAttrString(obj, name) };
     unsafe {
         optional_result(
@@ -110,6 +125,48 @@ pub unsafe extern "C" fn PyMapping_GetOptionalItem(
             &weavepy_vm::builtin_types::builtin_types().key_error,
         )
     }
+}
+
+/// `PyMapping_HasKeyWithError(o, key)` (3.13): `1` or `0`, or `-1` with the
+/// exception set where the lookup raises anything but `KeyError`.
+#[no_mangle]
+pub unsafe extern "C" fn PyMapping_HasKeyWithError(o: *mut PyObject, key: *mut PyObject) -> c_int {
+    let mut found = std::ptr::null_mut();
+    let r = unsafe { PyMapping_GetOptionalItem(o, key, &mut found) };
+    if !found.is_null() {
+        unsafe { crate::object::Py_DecRef(found) };
+    }
+    r
+}
+
+/// [`PyMapping_HasKeyWithError`] by a C string.
+#[no_mangle]
+pub unsafe extern "C" fn PyMapping_HasKeyStringWithError(
+    o: *mut PyObject,
+    key: *const c_char,
+) -> c_int {
+    let mut found = std::ptr::null_mut();
+    let r = unsafe { PyMapping_GetOptionalItemString(o, key, &mut found) };
+    if !found.is_null() {
+        unsafe { crate::object::Py_DecRef(found) };
+    }
+    r
+}
+
+/// `PyObject_HasAttrStringWithError(o, name)` (3.13): `PyObject_HasAttrString`
+/// with `-1`, the exception set, where the lookup raises anything but
+/// `AttributeError`.
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_HasAttrStringWithError(
+    o: *mut PyObject,
+    name: *const c_char,
+) -> c_int {
+    let mut found = std::ptr::null_mut();
+    let r = unsafe { PyObject_GetOptionalAttrString(o, name, &mut found) };
+    if !found.is_null() {
+        unsafe { crate::object::Py_DecRef(found) };
+    }
+    r
 }
 
 #[no_mangle]
@@ -189,15 +246,10 @@ pub unsafe extern "C" fn _PyDict_NewPresized(_minused: isize) -> *mut PyObject {
 /// `int` conversion Cython reaches for (`__Pyx_PyInt_As_int`).
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_AsInt(obj: *mut PyObject) -> c_int {
-    let v = unsafe { crate::numbers::PyLong_AsLong(obj) };
-    // A pending error from the inner `long` conversion (overflow, wrong
-    // type) propagates unchanged.
-    if !unsafe { crate::errors::PyErr_Occurred() }.is_null() {
-        return -1;
-    }
-    // `v` is the raw 64-bit value (`PyLong_AsLong` returns `i64` on every
-    // platform, unlike C's `long`), so bounds-check in `i64`.
-    if v < i64::from(c_int::MIN) || v > i64::from(c_int::MAX) {
+    let mut overflow = 0;
+    let v = unsafe { crate::numbers::PyLong_AsLongAndOverflow(obj, &raw mut overflow) };
+    // (`v` is 64 bits wide on every platform, unlike C's `long`.)
+    if overflow != 0 || c_int::try_from(v).is_err() {
         crate::errors::set_overflow_error("Python int too large to convert to C int");
         return -1;
     }
@@ -208,113 +260,12 @@ pub unsafe extern "C" fn PyLong_AsInt(obj: *mut PyObject) -> c_int {
 // Import tail
 // ---------------------------------------------------------------------------
 
-/// Read a `str`-valued entry out of a globals **dict** (a module's
-/// `__dict__`, which is what Cython's `__Pyx_Import` passes). Returns
-/// `None` when the dict lacks the key or its value is not a string.
-fn globals_str(globals: *mut PyObject, key: &'static str) -> Option<String> {
-    if globals.is_null() {
-        return None;
-    }
-    match unsafe { crate::object::clone_object(globals) } {
-        Object::Dict(d) => match d
-            .borrow()
-            .get(&weavepy_vm::object::DictKey(Object::from_static(key)))
-        {
-            Some(Object::Str(s)) => Some(s.to_string()),
-            _ => None,
-        },
-        // A module object can also be handed in (CPython accepts either);
-        // resolve through its dict.
-        Object::Module(m) => match m
-            .dict
-            .borrow()
-            .get(&weavepy_vm::object::DictKey(Object::from_static(key)))
-        {
-            Some(Object::Str(s)) => Some(s.to_string()),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// True iff a globals dict (or module) defines `key` (any value). Used to
-/// detect `__path__` (a module that is itself a package).
-fn globals_has_key(globals: *mut PyObject, key: &'static str) -> bool {
-    if globals.is_null() {
-        return false;
-    }
-    match unsafe { crate::object::clone_object(globals) } {
-        Object::Dict(d) => d
-            .borrow()
-            .get(&weavepy_vm::object::DictKey(Object::from_static(key)))
-            .is_some(),
-        Object::Module(m) => m
-            .dict
-            .borrow()
-            .get(&weavepy_vm::object::DictKey(Object::from_static(key)))
-            .is_some(),
-        _ => false,
-    }
-}
-
-/// Determine the importing module's package, mirroring CPython's
-/// `importlib._bootstrap._calc___package__`: prefer an explicit, non-empty
-/// `__package__`; otherwise derive it from `__name__` (the name itself if
-/// the module is a package — it has `__path__` — else the name with its
-/// last dotted component stripped).
-fn calc_package(globals: *mut PyObject) -> Option<String> {
-    if let Some(pkg) = globals_str(globals, "__package__") {
-        if !pkg.is_empty() {
-            return Some(pkg);
-        }
-    }
-    let name = globals_str(globals, "__name__")?;
-    if globals_has_key(globals, "__path__") {
-        Some(name)
-    } else {
-        Some(match name.rsplit_once('.') {
-            Some((head, _)) => head.to_string(),
-            None => String::new(),
-        })
-    }
-}
-
-/// Resolve a relative import to its absolute dotted name, mirroring
-/// CPython's `importlib._bootstrap._resolve_name`: strip `level - 1`
-/// trailing components off `package`, then append `name` (which may be
-/// empty for `from . import x`).
-fn resolve_relative_name(name: &str, package: &str, level: c_int) -> Result<String, String> {
-    if package.is_empty() {
-        return Err("attempted relative import with no known parent package".to_owned());
-    }
-    let level = level as usize;
-    // `package.rsplitn(level, '.')` yields at most `level` pieces, the last
-    // of which is the surviving left-hand base. Fewer pieces than `level`
-    // means the relative import reaches above the top-level package.
-    let pieces: Vec<&str> = package.rsplitn(level, '.').collect();
-    if pieces.len() < level {
-        return Err("attempted relative import beyond top-level package".to_owned());
-    }
-    let base = *pieces.last().unwrap();
-    if name.is_empty() {
-        Ok(base.to_owned())
-    } else {
-        Ok(format!("{base}.{name}"))
-    }
-}
-
 /// `PyImport_ImportModuleLevelObject(name, globals, locals, fromlist, level)`
 /// — the entry point behind Cython's `__Pyx_Import` and CPython's `import`
 /// statement.
 ///
-/// `level == 0` is a plain absolute import of `name`. `level > 0` is a
-/// relative import resolved against the importing module's package
-/// (`globals['__package__']`, else derived from `__name__`), exactly as
-/// `importlib._bootstrap._gcd_import` does — numpy's `numpy/random/*.pyx`
-/// and pandas both `from ._sibling cimport …`, so this must work. When a
-/// non-empty `fromlist` names submodules that are not already attributes
-/// of the imported package (`from . import _pcg64`), each is imported as
-/// `package.sub`, matching CPython's `_handle_fromlist`.
+/// It's the VM's own, so what is imported, which errors are passed on, and
+/// what comes back are the statement's.
 #[no_mangle]
 pub unsafe extern "C" fn PyImport_ImportModuleLevelObject(
     name: *mut PyObject,
@@ -323,171 +274,56 @@ pub unsafe extern "C" fn PyImport_ImportModuleLevelObject(
     fromlist: *mut PyObject,
     level: c_int,
 ) -> *mut PyObject {
-    // `name` may be NULL/empty for `from . import x`; treat as "".
-    let name_str = if name.is_null() {
-        String::new()
-    } else {
-        match unsafe { crate::object::clone_object(name) } {
-            Object::Str(s) => s.to_string(),
-            _ => {
-                let utf8 = unsafe { crate::strings::PyUnicode_AsUTF8(name) };
-                if utf8.is_null() {
-                    return ptr::null_mut();
-                }
-                unsafe { core::ffi::CStr::from_ptr(utf8) }
-                    .to_string_lossy()
-                    .into_owned()
-            }
-        }
-    };
-
-    let abs_name = if level > 0 {
-        let package = match calc_package(globals) {
-            Some(p) => p,
-            None => {
-                crate::errors::set_import_error(
-                    "attempted relative import with no known parent package",
-                );
-                return ptr::null_mut();
-            }
-        };
-        match resolve_relative_name(&name_str, &package, level) {
-            Ok(a) => a,
-            Err(e) => {
-                crate::errors::set_import_error(e);
-                return ptr::null_mut();
-            }
-        }
-    } else {
-        name_str.clone()
-    };
-
-    let cname = match std::ffi::CString::new(abs_name.clone()) {
-        Ok(c) => c,
-        Err(_) => {
-            crate::errors::set_value_error(
-                "PyImport_ImportModuleLevelObject: embedded NUL in name",
-            );
+    crate::interp::ensure_initialised();
+    if name.is_null() {
+        crate::errors::set_value_error("Empty module name");
+        return ptr::null_mut();
+    }
+    let name = match unsafe { crate::object::clone_object(name) } {
+        Object::Str(s) => s,
+        _ => {
+            crate::errors::set_type_error("module name must be a string");
             return ptr::null_mut();
         }
     };
-    let trace_imp = std::env::var_os("WEAVEPY_TRACE_IMPORT").is_some();
-    if trace_imp {
-        let fl = if fromlist.is_null() {
-            "<none>".to_string()
-        } else {
-            format!("{:?}", unsafe { crate::object::clone_object(fromlist) })
-        };
-        eprintln!("[IMP] name={abs_name:?} level={level} fromlist={fl}");
-    }
-    let module = unsafe { crate::module::PyImport_ImportModule(cname.as_ptr()) };
-    if module.is_null() {
-        if trace_imp {
-            eprintln!("[IMP] name={abs_name:?} -> MODULE NULL");
-        }
+    let Ok(level) = u32::try_from(level) else {
+        crate::errors::set_value_error("level must be >= 0");
         return ptr::null_mut();
-    }
-
-    // Empty `fromlist` — a plain `import a.b` statement. CPython returns
-    // the *root* package here (the statement binds `a`, not `a.b`);
-    // Cython's `__Pyx_ImportDottedModule` relies on it (uvloop's
-    // `import asyncio.transports` must leave the name `asyncio` bound to
-    // the top package, not the leaf).
-    let fromlist_items = if fromlist.is_null() {
-        Vec::new()
+    };
+    let globals = if globals.is_null() {
+        None
     } else {
-        match unsafe { crate::object::clone_object(fromlist) } {
-            Object::Tuple(t) => t.iter().cloned().collect::<Vec<_>>(),
-            Object::List(l) => l.borrow().iter().cloned().collect::<Vec<_>>(),
-            _ => Vec::new(),
+        match unsafe { crate::object::clone_object(globals) } {
+            Object::Dict(d) => Some(d),
+            Object::Module(m) => Some(m.dict.clone()),
+            _ if level == 0 => None,
+            _ => {
+                crate::errors::set_type_error("globals must be a dict");
+                return ptr::null_mut();
+            }
         }
     };
-    if fromlist_items.is_empty() {
-        // Per CPython: cut the trailing components the *written* name
-        // contributed beyond its first dot, keeping any level-derived
-        // package prefix intact (`import .b.c` inside `pkg` returns
-        // `pkg`... for `name = "b.c"` the cut leaves `pkg.b` — CPython
-        // keeps the first written component).
-        let root_name = match name_str.split_once('.') {
-            Some((first, _)) => {
-                let cut = name_str.len() - first.len();
-                &abs_name[..abs_name.len() - cut]
-            }
-            None => abs_name.as_str(),
-        };
-        if root_name != abs_name {
-            if let Ok(rootc) = std::ffi::CString::new(root_name) {
-                let root = unsafe { crate::module::PyImport_ImportModule(rootc.as_ptr()) };
-                if !root.is_null() {
-                    unsafe { crate::object::Py_DecRef(module) };
-                    return root;
-                }
-                crate::errors::clear_thread_local();
-            }
-        }
-        return module;
+    if globals.is_none() && level > 0 {
+        crate::errors::set_key_error(Object::from_static("'__name__' not in globals"));
+        return ptr::null_mut();
     }
-
-    // `_handle_fromlist`: ensure any submodule named in `fromlist` that is
-    // not already an attribute of the imported package is imported as
-    // `abs_name.sub`. A failure here is non-fatal (the name may be a plain
-    // attribute the module defines itself, which Cython resolves with its
-    // own `GetAttr`), so swallow the error and let the caller decide.
-    {
-        let items = fromlist_items;
-        for item in items {
-            let Object::Str(sub) = item else { continue };
-            let sub = sub.to_string();
-            if sub == "*" {
-                continue;
-            }
-            let has_attr = match unsafe { crate::object::clone_object(module) } {
-                Object::Module(m) => m
-                    .dict
-                    .borrow()
-                    .get(&weavepy_vm::object::DictKey(Object::from_str(sub.clone())))
-                    .is_some(),
-                _ => true,
-            };
-            if trace_imp {
-                eprintln!("[IMP]   fromlist item {sub:?} has_attr={has_attr}");
-                if !has_attr {
-                    if let Object::Module(m) = unsafe { crate::object::clone_object(module) } {
-                        let d = m.dict.borrow();
-                        let n = d.len();
-                        let has_via_iter = d.iter().any(
-                            |(k, _)| matches!(&k.0, Object::Str(s) if s.as_ref() == sub.as_str()),
-                        );
-                        let sample: Vec<String> = d
-                            .keys()
-                            .filter_map(|k| match &k.0 {
-                                Object::Str(s) => Some(s.to_string()),
-                                _ => None,
-                            })
-                            .take(8)
-                            .collect();
-                        eprintln!(
-                            "[IMP]     module={:?} nkeys={n} has_via_iter={has_via_iter} sample={sample:?}",
-                            m.name
-                        );
-                    }
-                }
-            }
-            if has_attr {
-                continue;
-            }
-            if let Ok(subc) = std::ffi::CString::new(format!("{abs_name}.{sub}")) {
-                let subm = unsafe { crate::module::PyImport_ImportModule(subc.as_ptr()) };
-                if subm.is_null() {
-                    crate::errors::clear_thread_local();
-                } else {
-                    unsafe { crate::object::Py_DecRef(subm) };
-                }
-            }
+    let globals = globals.unwrap_or_default();
+    let fromlist = if fromlist.is_null() {
+        Object::None
+    } else {
+        unsafe { crate::object::clone_object(fromlist) }
+    };
+    match crate::interp::with_interp_mut(|i| i.import_level(&name, &fromlist, level, &globals)) {
+        Some(Ok(module)) => crate::object::into_owned(module),
+        Some(Err(err)) => {
+            crate::module::install_runtime_error(err);
+            ptr::null_mut()
+        }
+        None => {
+            crate::errors::set_runtime_error("import: no active interpreter");
+            ptr::null_mut()
         }
     }
-
-    module
 }
 
 /// `PyImport_ImportModuleLevel(name, globals, locals, fromlist, level)` —
@@ -526,19 +362,46 @@ pub unsafe extern "C" fn PyImport_ImportModuleLevel(
 /// box per `(type, name)` and keep it here: that both honours the borrowed
 /// contract (no per-call leak on the method-call fast path that calls this)
 /// and gives the pointer identity stability `__Pyx_setup_reduce` compares on.
-/// Entries live for the process (types are immortal); a runtime
-/// reassignment of a cached attribute is a documented bound (CPython would
-/// invalidate via `PyType_Modified`).
-fn type_lookup_cache() -> &'static Mutex<HashMap<(usize, String), usize>> {
-    static CACHE: OnceLock<Mutex<HashMap<(usize, String), usize>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+/// Entries live for the process (types are immortal), and one that a store
+/// on the class has overtaken is replaced when it's next asked for.
+///
+/// `last` is ahead of `known`: the answers given last, each for as long as
+/// its class's attribute version stands.
+struct TypeLookups {
+    last: Vec<Option<LastLookup>>,
+    known: Option<HashMap<(usize, String), usize>>,
 }
 
-/// Drop every `_PyType_Lookup` memo. `PyType_Modified` calls this — the
-/// entries hold *borrowed* pointers whose referents stay alive via the
-/// type dicts, so flushing only costs re-resolution on the next lookup.
-pub(crate) fn flush_type_lookup_cache() {
-    type_lookup_cache().lock().unwrap().clear();
+struct LastLookup {
+    ty: usize,
+    version: u64,
+    name: SharedStr,
+    /// Null for a name that no class of the type's MRO has.
+    found: usize,
+}
+
+const LAST_LOOKUPS: usize = 512;
+
+static TYPE_LOOKUPS: crate::lock::GilMutex<TypeLookups> = crate::lock::GilMutex::new(TypeLookups {
+    last: Vec::new(),
+    known: None,
+});
+
+/// The place in [`TypeLookups::last`] of `name` on the type at `ty`.
+#[inline]
+fn last_lookup_at(ty: usize, name: &[u8]) -> usize {
+    let n = name.len();
+    let (a, b, c) = match n {
+        0 => (0, 0, 0),
+        _ => (name[n / 2], name[n - 1], name[n / 4]),
+    };
+    let mix = (ty >> 4)
+        ^ (ty >> 13)
+        ^ (n * 37)
+        ^ (usize::from(a) << 1)
+        ^ (usize::from(b) << 4)
+        ^ (usize::from(c) << 2);
+    mix % LAST_LOOKUPS
 }
 
 /// `_PyType_Lookup(type, name)` — walk `type`'s MRO for `name`, returning the
@@ -553,41 +416,108 @@ pub unsafe extern "C" fn _PyType_Lookup(
     if tp.is_null() || name.is_null() {
         return ptr::null_mut();
     }
-    let class = match unsafe { crate::object::clone_object(tp as *mut PyObject) } {
-        Object::Type(t) => t,
-        _ => return ptr::null_mut(),
-    };
-    let name_s = match unsafe { crate::object::clone_object(name) } {
-        Object::Str(s) => s.to_string(),
-        _ => return ptr::null_mut(),
-    };
-    let key = (tp as usize, name_s.clone());
-    if let Some(&p) = type_lookup_cache().lock().unwrap().get(&key) {
-        return p as *mut PyObject;
-    }
-    let Some(descr) = class.lookup(&name_s) else {
+    let name = unsafe { crate::peek::Arg::new(name) };
+    let Object::Str(name) = &*name else {
         return ptr::null_mut();
     };
-    // Resolved once: a raw `getenv` locks process-wide, and this is
-    // the per-miss leg of the type-lookup cache.
-    fn trace_typelookup() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("WEAVEPY_TRACE_TYPELOOKUP").is_some())
+    let own;
+    let class = match unsafe { crate::types::bridge_ref(tp) } {
+        Some(class) => class,
+        None => match unsafe { crate::object::clone_object(tp as *mut PyObject) } {
+            Object::Type(t) => {
+                own = t;
+                &own
+            }
+            _ => return ptr::null_mut(),
+        },
+    };
+    unsafe { type_lookup(tp, class, name) }
+}
+
+/// [`_PyType_Lookup`] on `class`, the VM's of the type at `tp`.
+///
+/// # Safety
+/// `tp` must be live.
+pub(crate) unsafe fn type_lookup(
+    tp: *mut PyTypeObject,
+    class: &TypeObject,
+    name: &SharedStr,
+) -> *mut PyObject {
+    // (What's kept may be a plain value, so a store on the class has to
+    // move the version.)
+    let version = class.attr_version.get();
+    let at = last_lookup_at(tp as usize, name.as_bytes());
+    if let Ok(t) = TYPE_LOOKUPS.lock() {
+        if let Some(Some(l)) = t.last.get(at) {
+            if l.ty == tp as usize
+                && l.version == version
+                && (version != 0 || class.flags.is_builtin)
+                && l.name.as_bytes() == name.as_bytes()
+            {
+                return l.found as *mut PyObject;
+            }
+        }
     }
-    if trace_typelookup() {
+    unsafe { type_lookup_miss(tp, class, name, version, at) }
+}
+
+/// [`_PyType_Lookup`] of a name that [`TypeLookups::last`] doesn't have.
+#[inline(never)]
+unsafe fn type_lookup_miss(
+    tp: *mut PyTypeObject,
+    class: &TypeObject,
+    name: &SharedStr,
+    version: u64,
+    at: usize,
+) -> *mut PyObject {
+    let found = class.lookup(name);
+    if env_flag!("WEAVEPY_TRACE_TYPELOOKUP") {
         eprintln!(
-            "[TYPELOOKUP] {}.{name_s}: variant={}",
+            "[TYPELOOKUP] {}.{name}: variant={}",
             class.name,
-            descr.type_name()
+            found.as_ref().map_or("(none)", Object::type_name)
         );
     }
-    let p = crate::object::into_owned(descr);
-    if trace_typelookup() {
-        let otp = unsafe { (*p).ob_type };
-        let tn = unsafe { std::ffi::CStr::from_ptr((*otp).tp_name) };
-        eprintln!("[TYPELOOKUP]   box={p:p} ob_type={otp:p} tp_name={tn:?}");
+    let p = match found {
+        None => ptr::null_mut(),
+        Some(descr) => {
+            let key = (tp as usize, name.to_string());
+            let before = TYPE_LOOKUPS
+                .lock()
+                .ok()
+                .and_then(|t| t.known.as_ref()?.get(&key).copied());
+            // (The same pointer for as long as the class holds the same
+            // object. One that C may still read stays alive.)
+            match before {
+                Some(p)
+                    if unsafe { crate::object::clone_object(p as *mut PyObject) }
+                        .is_same(&descr) =>
+                {
+                    p as *mut PyObject
+                }
+                _ => {
+                    let p = crate::object::into_owned(descr);
+                    if let Ok(mut t) = TYPE_LOOKUPS.lock() {
+                        t.known
+                            .get_or_insert_with(HashMap::new)
+                            .insert(key, p as usize);
+                    }
+                    p
+                }
+            }
+        }
+    };
+    if let Ok(mut t) = TYPE_LOOKUPS.lock() {
+        if t.last.is_empty() {
+            t.last.resize_with(LAST_LOOKUPS, || None);
+        }
+        t.last[at] = Some(LastLookup {
+            ty: tp as usize,
+            version,
+            name: name.clone(),
+            found: p as usize,
+        });
     }
-    type_lookup_cache().lock().unwrap().insert(key, p as usize);
     p
 }
 
@@ -648,19 +578,28 @@ pub unsafe extern "C" fn PyObject_VisitManagedDict(
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_ClearManagedDict(_obj: *mut PyObject) {}
 
-/// `PyObject_GC_IsFinalized(obj)` — whether `obj`'s finalizer has run.
-/// WeavePy doesn't expose tp_finalize resurrection through this probe.
+/// `PyObject_GC_IsFinalized(obj)`: whether `obj`'s finalizer has run.
 #[no_mangle]
-pub unsafe extern "C" fn PyObject_GC_IsFinalized(_obj: *mut PyObject) -> c_int {
-    0
+pub unsafe extern "C" fn PyObject_GC_IsFinalized(obj: *mut PyObject) -> c_int {
+    c_int::from(crate::instance::is_finalized(obj))
 }
 
-/// `PyObject_CallFinalizerFromDealloc(obj)` — run `obj`'s finalizer during
-/// deallocation, returning -1 if it resurrected the object. WeavePy runs
-/// finalizers through the VM; report "no resurrection" (0).
+/// `PyObject_CallFinalizer(obj)`: run the type's `tp_finalize`, once.
 #[no_mangle]
-pub unsafe extern "C" fn PyObject_CallFinalizerFromDealloc(_obj: *mut PyObject) -> c_int {
-    0
+pub unsafe extern "C" fn PyObject_CallFinalizer(obj: *mut PyObject) {
+    unsafe { crate::instance::finalize(obj) };
+}
+
+/// `PyObject_CallFinalizerFromDealloc(obj)`: run `obj`'s finalizer from its
+/// `tp_dealloc`, returning -1 if that has given the object to someone, and
+/// the `tp_dealloc` has to leave it be.
+#[no_mangle]
+pub unsafe extern "C" fn PyObject_CallFinalizerFromDealloc(obj: *mut PyObject) -> c_int {
+    if unsafe { crate::instance::finalize_dying(obj) } {
+        0
+    } else {
+        -1
+    }
 }
 
 // ---------------------------------------------------------------------------

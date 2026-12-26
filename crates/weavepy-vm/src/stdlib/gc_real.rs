@@ -521,7 +521,13 @@ fn object_is_tracked(target: &Object) -> bool {
         // A list/dict/set born holding only scalars has its tracking
         // deferred; CPython tracks it from birth, so answer as CPython
         // does and hand it to the collector from here on.
-        Object::List(_) | Object::Dict(_) | Object::Set(_) => gc_trace::with_state(|s| {
+        // (So is a frozenset of atomic values, which is never registered,
+        // and a `types.SimpleNamespace` of them.)
+        Object::List(_)
+        | Object::Dict(_)
+        | Object::Set(_)
+        | Object::FrozenSet(_)
+        | Object::SimpleNamespace(_) => gc_trace::with_state(|s| {
             if !s.is_tracked_instance(target) {
                 s.track_now(target);
             }

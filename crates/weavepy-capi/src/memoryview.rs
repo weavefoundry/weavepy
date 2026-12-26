@@ -140,6 +140,10 @@ pub unsafe extern "C" fn PyMemoryView_FromObject(exporter: *mut PyObject) -> *mu
     let mv = match &obj {
         Object::Bytes(b) => PyMemoryView::from_bytes(b.clone()),
         Object::ByteArray(b) => PyMemoryView::from_bytearray(b.clone()),
+        Object::MemoryView(other) if other.released.get() => {
+            crate::errors::set_value_error("operation forbidden on released memoryview object");
+            return ptr::null_mut();
+        }
         Object::MemoryView(other) => clone_memoryview(other),
         _ => {
             // Generic path: drive the buffer protocol on the exporter and
@@ -302,7 +306,7 @@ pub unsafe extern "C" fn PyMemoryView_FromObjectAndFlags(
                     (-min_off) as usize,
                 )
             };
-            if std::env::var_os("WEAVEPY_TRACE_BUF").is_some() {
+            if env_flag!("WEAVEPY_TRACE_BUF") {
                 eprintln!(
                     "[WEAVEPY_TRACE_BUF]   FromObject aliased mv format={format:?} itemsize={view_itemsize} ndim={ndim} len={view_len} region_len={region_len} start={start} suboffsets={has_sub}"
                 );
@@ -336,7 +340,7 @@ pub unsafe extern "C" fn PyMemoryView_FromObjectAndFlags(
                 len: Cell::new(view_len),
                 readonly: Cell::new(readonly),
                 released: Cell::new(false),
-                format: RefCell::new(format),
+                format: RefCell::new(format.into()),
                 itemsize: Cell::new(view_itemsize),
                 shape: RefCell::new(shape),
                 strides: RefCell::new(strides),
@@ -497,7 +501,7 @@ pub unsafe extern "C" fn PyMemoryView_FromBuffer(view: *const Py_buffer) -> *mut
         len: Cell::new(len),
         readonly: Cell::new(readonly),
         released: Cell::new(false),
-        format: RefCell::new(format),
+        format: RefCell::new(format.into()),
         itemsize: Cell::new(itemsize),
         shape: RefCell::new(shape),
         strides: RefCell::new(strides),
@@ -590,7 +594,7 @@ pub unsafe extern "C" fn PyMemoryView_GetContiguous(
         MemoryViewBuffer::Bytes(out.into()),
         total * itemsize,
         true,
-        mv.format.borrow().clone(),
+        mv.format.borrow().to_string(),
         itemsize,
     );
     if ndim >= 1 {
@@ -648,7 +652,7 @@ pub unsafe extern "C" fn PyMemoryView_GET_BUFFER(mv: *mut PyObject) -> *mut Py_b
             (p, Some(buf_box))
         }
     };
-    let format = view.format.borrow().clone() + "\0";
+    let format = view.format.borrow().to_string() + "\0";
     let format_storage: Box<[u8]> = format.into_bytes().into_boxed_slice();
     let itemsize = view.itemsize.get().max(1);
 
@@ -696,7 +700,7 @@ pub unsafe extern "C" fn PyMemoryView_GET_BUFFER(mv: *mut PyObject) -> *mut Py_b
     });
     let internal_ptr = Box::into_raw(internal);
     let internal_ref = unsafe { &mut *internal_ptr };
-    if std::env::var_os("WEAVEPY_TRACE_BUF").is_some() {
+    if env_flag!("WEAVEPY_TRACE_BUF") {
         eprintln!(
             "[WEAVEPY_TRACE_BUF]   GET_BUFFER mv format={:?} itemsize={itemsize} ndim={ndim} len={len}",
             view.format.borrow()

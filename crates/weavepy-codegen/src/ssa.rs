@@ -17,6 +17,43 @@ enum EdgeRef {
     Table(JumpTable, u32),
 }
 
+/// What stands for each value: itself, unless it was replaced.
+struct Aliases(Vec<Value>);
+
+impl Aliases {
+    fn cover(&mut self, n: usize) {
+        for i in self.0.len()..n {
+            self.0.push(Value(i as u32));
+        }
+    }
+
+    fn set(&mut self, v: Value, to: Value) {
+        self.cover(v.index() + 1);
+        self.0[v.index()] = to;
+    }
+
+    fn get(&mut self, v: Value) -> Value {
+        let mut end = v;
+        // (Bounded: two parameters that only pass each other around.)
+        for _ in 0..64 {
+            match self.0.get(end.index()) {
+                Some(&n) if n != end => end = n,
+                _ => break,
+            }
+        }
+        // (The next look at any value passed takes one step.)
+        let mut at = v;
+        while at != end {
+            let next = std::mem::replace(&mut self.0[at.index()], end);
+            if next == at {
+                break;
+            }
+            at = next;
+        }
+        end
+    }
+}
+
 struct Ssa<'a> {
     f: &'a mut Function,
     tys: &'a [Type],
@@ -63,22 +100,15 @@ pub(crate) fn resolve(
         entry: HashMap::default(),
         phis: Vec::new(),
     };
-    let mut alias: HashMap<Value, Value> = HashMap::default();
+    let mut alias = Aliases(Vec::new());
     for &(p, b, var) in reads {
         let v = s.read_entry(b, var);
-        alias.insert(p, v);
+        alias.set(p, v);
     }
     s.remove_trivial_phis(&mut alias);
-    let resolve = |mut v: Value| {
-        for _ in 0..64 {
-            match alias.get(&v) {
-                Some(&n) if n != v => v = n,
-                _ => break,
-            }
-        }
-        v
-    };
     let f = s.f;
+    alias.cover(f.dfg.values.len());
+    let mut resolve = |v: Value| alias.get(v);
     for x in &mut f.dfg.pool {
         *x = resolve(*x);
     }
@@ -137,16 +167,7 @@ impl Ssa<'_> {
     /// parameter itself) to, the value taking their place, until none is
     /// left: a variable a loop never assigns has a parameter at the loop's
     /// head otherwise.
-    fn remove_trivial_phis(&mut self, alias: &mut HashMap<Value, Value>) {
-        let resolve = |alias: &HashMap<Value, Value>, mut v: Value| {
-            for _ in 0..64 {
-                match alias.get(&v) {
-                    Some(&n) if n != v => v = n,
-                    _ => break,
-                }
-            }
-            v
-        };
+    fn remove_trivial_phis(&mut self, alias: &mut Aliases) {
         let mut live: Vec<(Block, Value)> = std::mem::take(&mut self.phis);
         loop {
             let mut changed = false;
@@ -164,7 +185,7 @@ impl Ssa<'_> {
                 let mut same: Option<Value> = None;
                 let mut trivial = true;
                 for &(_, edge) in &self.preds[b.index()] {
-                    let arg = resolve(alias, self.edge_arg(edge, at));
+                    let arg = alias.get(self.edge_arg(edge, at));
                     if arg == phi || Some(arg) == same {
                         continue;
                     }
@@ -182,7 +203,7 @@ impl Ssa<'_> {
                     Some(v) => v,
                     None => self.zero_at_entry(self.f.dfg.value_type(phi)),
                 };
-                alias.insert(phi, to);
+                alias.set(phi, to);
                 self.f.dfg.blocks[b.index()].params.remove(at);
                 for (_, edge) in self.preds[b.index()].clone() {
                     self.remove_arg(edge, at);

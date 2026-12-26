@@ -24,6 +24,9 @@ pub struct FunctionBuilder<'a> {
     /// definition serves every use (code generation rematerializes a
     /// constant where it's used, whatever block defines it).
     consts: HashMap<(Type, i64), Value>,
+    /// How many call instructions have been built (see
+    /// [`Self::calls_emitted`]).
+    calls: u32,
 }
 
 impl<'a> FunctionBuilder<'a> {
@@ -35,6 +38,7 @@ impl<'a> FunctionBuilder<'a> {
             defs: HashMap::default(),
             reads: Vec::new(),
             consts: HashMap::default(),
+            calls: 0,
         }
     }
 
@@ -45,6 +49,11 @@ impl<'a> FunctionBuilder<'a> {
 
     pub fn def_var(&mut self, var: Variable, v: Value) {
         let b = self.cur.expect("a definition outside a block");
+        self.defs.insert((b.0, var.0), v);
+    }
+
+    /// [`Self::def_var`] at the end of `b`, which `var` was declared after.
+    pub fn def_var_in(&mut self, b: Block, var: Variable, v: Value) {
         self.defs.insert((b.0, var.0), v);
     }
 
@@ -68,6 +77,12 @@ impl<'a> FunctionBuilder<'a> {
     pub fn import_function(&mut self, data: ExtFuncData) -> FuncRef {
         self.func.dfg.funcs.push(data);
         FuncRef(self.func.dfg.funcs.len() as u32 - 1)
+    }
+
+    /// The number of call instructions built so far: a front end that
+    /// keeps facts only until the next call compares two readings.
+    pub fn calls_emitted(&self) -> u32 {
+        self.calls
     }
 
     pub fn create_block(&mut self) -> Block {
@@ -169,13 +184,65 @@ impl<'a> FunctionBuilder<'a> {
             results: (start, dfg.pool.len() as u32),
             ty: results.first().copied().unwrap_or(types::I64),
         });
-        dfg.blocks[block.index()].insts.push(inst);
+        let insts = &mut dfg.blocks[block.index()].insts;
+        if insts.capacity() == 0 {
+            // (Most blocks hold a few instructions, many more than four.)
+            insts.reserve_exact(8);
+        }
+        insts.push(inst);
         inst
     }
 
+    /// [`Self::push`] for an instruction with at most one result, the
+    /// form nearly every one takes: in line at each of the methods below,
+    /// so a fixed argument count copies without a loop or a call, and
+    /// the result comes back without a lookup. (The tables come out as
+    /// [`Self::push`] leaves them.)
+    #[inline(always)]
+    fn push_one(&mut self, op: Op, args: &[Value], ty: Option<Type>) -> (Inst, Value) {
+        let block = self.cur.expect("an instruction outside a block");
+        let dfg = &mut self.func.dfg;
+        let inst = Inst(dfg.insts.len() as u32);
+        let start = dfg.pool.len() as u32;
+        dfg.pool.reserve(args.len() + 1);
+        for &a in args {
+            dfg.pool.push(a);
+        }
+        let end = start + args.len() as u32;
+        let (v, results) = match ty {
+            Some(ty) => {
+                let v = Value(dfg.values.len() as u32);
+                dfg.values.push(crate::ir::ValueData {
+                    ty,
+                    def: ValueDef::Result(inst, 0),
+                });
+                dfg.pool.push(v);
+                (v, (end, end + 1))
+            }
+            None => (Value(u32::MAX), (end, end)),
+        };
+        dfg.insts.push(InstData {
+            op,
+            args: (start, end),
+            results,
+            ty: ty.unwrap_or(types::I64),
+        });
+        let insts = &mut dfg.blocks[block.index()].insts;
+        if insts.capacity() == 0 {
+            insts.reserve_exact(8);
+        }
+        insts.push(inst);
+        (inst, v)
+    }
+
+    #[inline(always)]
     fn push1(&mut self, op: Op, args: &[Value], ty: Type) -> Value {
-        let inst = self.push(op, args, &[ty]);
-        self.func.dfg.results(inst)[0]
+        self.push_one(op, args, Some(ty)).1
+    }
+
+    #[inline(always)]
+    fn push0(&mut self, op: Op, args: &[Value]) -> Inst {
+        self.push_one(op, args, None).0
     }
 
     fn edge(&mut self, block: Block, args: &[BlockArg]) -> Edge {
@@ -239,7 +306,7 @@ macro_rules! load_ext {
 macro_rules! store_narrow {
     ($($name:ident => $bytes:expr),* $(,)?) => {
         $(pub fn $name(self, _flags: MemFlags, x: Value, p: Value, off: impl Into<i32>) -> Inst {
-            self.b.push(Op::Store { bytes: $bytes, off: off.into() }, &[x, p], &[])
+            self.b.push0(Op::Store { bytes: $bytes, off: off.into() }, &[x, p])
         })*
     };
 }
@@ -304,13 +371,12 @@ impl FuncInstBuilder<'_, '_> {
 
     pub fn store(self, _flags: MemFlags, x: Value, p: Value, off: impl Into<i32>) -> Inst {
         let bytes = self.b.ty(x).bytes() as u8;
-        self.b.push(
+        self.b.push0(
             Op::Store {
                 bytes,
                 off: off.into(),
             },
             &[x, p],
-            &[],
         )
     }
 
@@ -438,6 +504,11 @@ impl FuncInstBuilder<'_, '_> {
         self.b.push1(Op::FcvtFromSint, &[x], ty)
     }
 
+    /// The `f64` `x`, in range, toward zero to an `i64`.
+    pub fn fcvt_to_sint(self, x: Value) -> Value {
+        self.b.push1(Op::FcvtToSint, &[x], types::I64)
+    }
+
     pub fn call(self, f: FuncRef, args: &[Value]) -> Inst {
         let sig = self.b.func.dfg.funcs[f.index()].sig;
         let rets: Vec<Type> = self.b.func.dfg.sigs[sig.index()]
@@ -445,6 +516,7 @@ impl FuncInstBuilder<'_, '_> {
             .iter()
             .map(|r| r.value_type)
             .collect();
+        self.b.calls += 1;
         self.b.push(Op::Call(f), args, &rets)
     }
 
@@ -455,7 +527,7 @@ impl FuncInstBuilder<'_, '_> {
     pub fn stack_store(self, x: Value, slot: StackSlot, off: i32) -> Inst {
         let at = self.b.push1(Op::StackAddr(slot, 0), &[], types::I64);
         let bytes = self.b.ty(x).bytes() as u8;
-        self.b.push(Op::Store { bytes, off }, &[x, at], &[])
+        self.b.push0(Op::Store { bytes, off }, &[x, at])
     }
 
     pub fn stack_load(self, ty: Type, slot: StackSlot, off: i32) -> Value {
@@ -472,6 +544,20 @@ impl FuncInstBuilder<'_, '_> {
     }
 
     pub fn call_indirect(self, sig: SigRef, callee: Value, args: &[Value]) -> Inst {
+        // (The common shape, at most one result and a few arguments,
+        // without the two vectors the general one builds.)
+        let returns = &self.b.func.dfg.sigs[sig.index()].returns;
+        if returns.len() <= 1 && args.len() < 12 {
+            let ty = returns.first().map(|r| r.value_type);
+            let mut all = [Value(0); 12];
+            all[0] = callee;
+            all[1..=args.len()].copy_from_slice(args);
+            self.b.calls += 1;
+            return self
+                .b
+                .push_one(Op::CallIndirect(sig), &all[..=args.len()], ty)
+                .0;
+        }
         let rets: Vec<Type> = self.b.func.dfg.sigs[sig.index()]
             .returns
             .iter()
@@ -480,12 +566,13 @@ impl FuncInstBuilder<'_, '_> {
         let mut all = Vec::with_capacity(args.len() + 1);
         all.push(callee);
         all.extend_from_slice(args);
+        self.b.calls += 1;
         self.b.push(Op::CallIndirect(sig), &all, &rets)
     }
 
     pub fn jump(self, block: Block, args: &[BlockArg]) -> Inst {
         let e = self.b.edge(block, args);
-        self.b.push(Op::Jump(e), &[], &[])
+        self.b.push0(Op::Jump(e), &[])
     }
 
     pub fn brif(
@@ -498,11 +585,11 @@ impl FuncInstBuilder<'_, '_> {
     ) -> Inst {
         let t = self.b.edge(then_block, then_args);
         let e = self.b.edge(else_block, else_args);
-        self.b.push(Op::Brif(t, e), &[c], &[])
+        self.b.push0(Op::Brif(t, e), &[c])
     }
 
     pub fn br_table(self, x: Value, jt: JumpTable) -> Inst {
-        self.b.push(Op::BrTable(jt), &[x], &[])
+        self.b.push0(Op::BrTable(jt), &[x])
     }
 
     pub fn return_(self, rets: &[Value]) -> Inst {

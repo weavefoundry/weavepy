@@ -173,7 +173,42 @@ pub unsafe extern "C" fn PyObject_GetBuffer(
         return -1;
     }
     unsafe { *view = Py_buffer::zeroed() };
-    let trace = std::env::var_os("WEAVEPY_TRACE_BUF").is_some();
+    let trace = env_flag!("WEAVEPY_TRACE_BUF");
+    if !trace
+        && std::ptr::eq(
+            unsafe { (*exporter).ob_type },
+            crate::types::PyBytes_Type.as_ptr(),
+        )
+    {
+        if let Some(Object::Bytes(b)) = unsafe { crate::peek::value_of(exporter) } {
+            if flags & PYBUF_WRITABLE != 0 {
+                crate::errors::set_buffer_error("Object is not writable.");
+                return -1;
+            }
+            // (`PyBuffer_FillInfo`. The bytes are the exporter's value's,
+            // which has them for as long as the view has the exporter.)
+            unsafe {
+                let v = &mut *view;
+                crate::object::Py_IncRef(exporter);
+                v.buf = b.as_ptr().cast_mut().cast();
+                v.obj = exporter;
+                v.len = b.len() as PySsizeT;
+                v.readonly = 1;
+                v.itemsize = 1;
+                v.ndim = 1;
+                if flags & PYBUF_FORMAT != 0 {
+                    v.format = c"B".as_ptr().cast_mut();
+                }
+                if flags & PYBUF_ND == PYBUF_ND {
+                    v.shape = &raw mut v.len;
+                }
+                if flags & PYBUF_STRIDES == PYBUF_STRIDES {
+                    v.strides = &raw mut v.itemsize;
+                }
+            }
+            return 0;
+        }
+    }
     if trace {
         let tn = unsafe {
             let ty = (*exporter).ob_type as *mut crate::layout::PyTypeObjectFull;
@@ -325,6 +360,14 @@ unsafe fn foreign_bf_releasebuffer(ty: *mut crate::types::PyTypeObject) -> *mut 
     ptr::null_mut()
 }
 
+/// Whether the type of `o` has a `bf_releasebuffer`.
+///
+/// # Safety
+/// `o` must be live.
+pub(crate) unsafe fn has_releasebuffer(o: *mut PyObject) -> bool {
+    !unsafe { foreign_bf_releasebuffer((*o).ob_type) }.is_null()
+}
+
 /// `PyBuffer_Release(view)` — release the resources backing `view`.
 ///
 /// CPython's contract: a release for a `Py_buffer` whose `obj` slot
@@ -340,11 +383,22 @@ pub unsafe extern "C" fn PyBuffer_Release(view: *mut Py_buffer) {
     if exporter.is_null() {
         return;
     }
-    if std::env::var_os("WEAVEPY_TRACE_BUF").is_some() {
+    if env_flag!("WEAVEPY_TRACE_BUF") {
         eprintln!(
             "[WEAVEPY_TRACE_BUF] Release exp={exporter:p} ndim={} buf={:p}",
             v.ndim, v.buf,
         );
+    }
+
+    if v.internal.is_null()
+        && std::ptr::eq(
+            unsafe { (*exporter).ob_type },
+            crate::types::PyBytes_Type.as_ptr(),
+        )
+    {
+        *v = Py_buffer::zeroed();
+        unsafe { crate::object::Py_DecRef(exporter) };
+        return;
     }
 
     // 1) Heap-type slot dispatch (WeavePy-managed slot table).
@@ -404,6 +458,9 @@ pub unsafe extern "C" fn PyObject_CheckBuffer(o: *mut PyObject) -> c_int {
         return 0;
     }
     let head = unsafe { &*o };
+    if crate::types::is_flat_scalar(head.ob_type) || crate::types::is_list_or_tuple(head.ob_type) {
+        return 0;
+    }
     if let Some(slot_table) = unsafe { slot_table_for(head.ob_type) } {
         if !slot_table.get(Py_bf_getbuffer).is_null() {
             return 1;
@@ -466,7 +523,7 @@ struct NativeExport {
 /// three backings keep the region at a stable address for the `Rc`'s
 /// lifetime (`Bytes`/`ByteArray` heap buffers never move without a
 /// resize; `Shared` mmap/shared regions never move at all).
-fn memoryview_backing_ptr(buf: &weavepy_vm::object::MemoryViewBuffer) -> *mut u8 {
+pub(crate) fn memoryview_backing_ptr(buf: &weavepy_vm::object::MemoryViewBuffer) -> *mut u8 {
     use weavepy_vm::object::MemoryViewBuffer as B;
     match buf {
         B::Bytes(b) => b.as_ptr() as *mut u8,
@@ -515,7 +572,7 @@ fn describe_native_export(obj: &Object) -> Result<NativeExport, ()> {
             let base_ptr = memoryview_backing_ptr(&mv.buffer);
             let ptr = unsafe { base_ptr.add(start) };
             let itemsize = mv.itemsize.get().max(1);
-            let format = mv.format.borrow().clone().into_bytes();
+            let format = mv.format.borrow().as_bytes().to_vec();
             // Element shape/stride: honour an explicit shape, else derive a
             // 1-D `[len / itemsize]` C-contiguous layout. This is what keeps
             // a typed view's `itemsize`/`format` self-consistent with the

@@ -146,6 +146,17 @@ impl<T: ?Sized + ThinPayload> ThinArc<T> {
         }
     }
 
+    /// The payload of a handle that is its allocation's only owner.
+    ///
+    /// # Safety
+    ///
+    /// No other strong or weak owner of the allocation exists.
+    #[inline]
+    pub(crate) unsafe fn get_mut_unchecked(this: &mut Self) -> &mut T {
+        // SAFETY: the caller's contract; this owner keeps it alive.
+        unsafe { &mut *this.raw().cast_mut() }
+    }
+
     pub fn get_mut(this: &mut Self) -> Option<&mut T> {
         if crate::rc::refcounts_biased() {
             // `Arc::get_mut` locks the weak count against another thread's
@@ -396,8 +407,17 @@ impl<T> SharedSlice<T> {
             ptr::addr_of_mut!((*raw).len).write(len);
             ptr::addr_of_mut!((*raw).hash).write(AtomicI64::new(-1));
             let dst = ptr::addr_of_mut!((*raw).items).cast::<T>();
-            for (i, value) in items.into_iter().enumerate() {
-                dst.add(i).write(value);
+            if std::mem::needs_drop::<T>() {
+                for (i, value) in items.into_iter().enumerate() {
+                    dst.add(i).write(value);
+                }
+            } else {
+                // (Elements with no drop glue move as one bulk copy: the
+                // `Vec` then frees only its buffer.)
+                let mut items = std::mem::ManuallyDrop::new(items);
+                ptr::copy_nonoverlapping(items.as_ptr(), dst, len);
+                items.set_len(0);
+                std::mem::ManuallyDrop::drop(&mut items);
             }
             Self::from_arc(Arc::from_raw(raw))
         }
@@ -436,6 +456,42 @@ impl<T> SharedSlice<T> {
         }
     }
 }
+impl<T: Copy> SharedSlice<T> {
+    /// A slice of `len` elements that `fill` writes in place through the
+    /// pointer to its first element: one allocation, no copy.
+    ///
+    /// # Safety
+    ///
+    /// `fill` must initialize all `len` elements.
+    pub unsafe fn build_uninit(len: usize, fill: impl FnOnce(*mut T)) -> Self {
+        let layout = Self::layout(len);
+        macro_rules! allocate {
+            ($($word:ty),*) => { $(if layout.align() == align_of::<$word>() && layout.size() % size_of::<$word>() == 0 {
+                // SAFETY: the caller's contract.
+                return unsafe { Self::fill_aligned::<$word>(len, layout, fill) };
+            })* };
+        }
+        allocate!(u8, u16, u32, usize, u64, AtomicU64, u128);
+        panic!("unsupported shared slice alignment: {}", layout.align());
+    }
+
+    /// # Safety
+    ///
+    /// As [`Self::build_uninit`]'s.
+    unsafe fn fill_aligned<Word>(len: usize, layout: Layout, fill: impl FnOnce(*mut T)) -> Self {
+        let storage = Arc::<[Word]>::new_uninit_slice(layout.size() / size_of::<Word>());
+        let data = Arc::into_raw(storage).cast::<T>().cast_mut();
+        let raw = ptr::slice_from_raw_parts_mut(data, len) as *mut SliceStorage<T>;
+        // SAFETY: as in `from_copy_aligned`; `fill` initializes the
+        // elements (the caller's word) before any Arc can read them.
+        unsafe {
+            ptr::addr_of_mut!((*raw).len).write(len);
+            ptr::addr_of_mut!((*raw).hash).write(AtomicI64::new(-1));
+            fill(ptr::addr_of_mut!((*raw).items).cast::<T>());
+            Self::from_arc(Arc::from_raw(raw))
+        }
+    }
+}
 impl<T> From<Vec<T>> for SharedSlice<T> {
     fn from(items: Vec<T>) -> Self {
         Self::from_vec_owned(items)
@@ -467,6 +523,9 @@ const CHARS_UNKNOWN: usize = usize::MAX;
 /// bounds, and every ASCII fast path the same O(1) answer, and lets a
 /// string derived from ASCII text (a split field, a case mapping, a join
 /// of ASCII parts) be born knowing it.
+///
+/// A NUL byte that isn't part of the text follows it, so that C can be
+/// handed the text where it is ([`SharedStr::as_c_text`]).
 #[repr(C)]
 #[derive(Debug)]
 pub struct StrStorage {
@@ -477,16 +536,141 @@ pub struct StrStorage {
 }
 impl sealed::Sealed for StrStorage {}
 // SAFETY: repr(C) places the immutable usize first; the byte tail carries
-// len. The constructors below initialize the header and exactly len bytes.
+// len + 1. The constructors below initialize the header and those bytes.
 unsafe impl ThinPayload for StrStorage {
     type View = [u8];
     // `data` is the word-aligned header the byte view was cast from.
     #[allow(clippy::cast_ptr_alignment)]
     fn pointer(data: *const usize, len: usize) -> *const Self {
-        ptr::slice_from_raw_parts(data.cast::<u8>(), len) as *const Self
+        ptr::slice_from_raw_parts(data.cast::<u8>(), len + 1) as *const Self
     }
+    #[inline]
     fn view(&self) -> &[u8] {
-        &self.bytes
+        // SAFETY: the tail is `len` bytes of text and the NUL after it.
+        unsafe { self.bytes.get_unchecked(..self.len) }
+    }
+}
+
+/// The longest new string whose bytes are tested for ASCII as it is made
+/// (see [`born_count`]).
+const BORN_COUNT_MAX: usize = 256;
+
+/// The code-point count a new string of `text` is born with: its length
+/// where it is short and pure ASCII (a few word tests), `CHARS_UNKNOWN`
+/// otherwise (counted at first need).
+///
+/// The first `len(s)`, `s[i]` or slice of a string that doesn't know its
+/// count leaves every in-line lane for the general one, which counts it
+/// (some 250 instructions for a ten-character field), and most strings a
+/// program makes (a formatted line, a joined key, `str(n)`) are short
+/// ASCII text looked at once or twice.
+#[inline(always)]
+fn born_count(text: &[u8]) -> usize {
+    let len = text.len();
+    let p = text.as_ptr();
+    // SAFETY: every read lies within the `len` bytes of `text`.
+    let ascii = unsafe {
+        if len > BORN_COUNT_MAX {
+            return CHARS_UNKNOWN;
+        } else if len >= 16 {
+            ascii_wide(p, len)
+        } else if len >= 8 {
+            let acc =
+                p.cast::<u64>().read_unaligned() | p.add(len - 8).cast::<u64>().read_unaligned();
+            acc & 0x8080_8080_8080_8080 == 0
+        } else if len >= 4 {
+            let acc =
+                p.cast::<u32>().read_unaligned() | p.add(len - 4).cast::<u32>().read_unaligned();
+            acc & 0x8080_8080 == 0
+        } else if len > 0 {
+            (*p | *p.add(len / 2) | *p.add(len - 1)) & 0x80 == 0
+        } else {
+            true
+        }
+    };
+    if ascii {
+        len
+    } else {
+        CHARS_UNKNOWN
+    }
+}
+
+/// Whether the `len` bytes at `p` (sixteen or more) are all ASCII: their
+/// vectors or-ed together, thirty-two bytes a turn and the last ones
+/// again, and one test of the top bits. (The library's `is_ascii` aligns
+/// first and goes a word at a time, three times the instructions for an
+/// eighty-byte line.)
+///
+/// # Safety
+///
+/// `p` is valid for reads of `len` bytes, and `len >= 16`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn ascii_wide(p: *const u8, len: usize) -> bool {
+    use std::arch::x86_64::{_mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128};
+    // SAFETY: the caller's contract; SSE2 is part of the target.
+    unsafe {
+        let load = |at: usize| _mm_loadu_si128(p.add(at).cast());
+        let mut acc = load(len - 16);
+        if len >= 32 {
+            acc = _mm_or_si128(acc, load(len - 32));
+            let mut at = 0;
+            while at + 32 <= len {
+                acc = _mm_or_si128(acc, _mm_or_si128(load(at), load(at + 16)));
+                at += 32;
+            }
+        } else {
+            acc = _mm_or_si128(acc, load(0));
+        }
+        _mm_movemask_epi8(acc) == 0
+    }
+}
+
+/// As above, with NEON.
+///
+/// # Safety
+///
+/// `p` is valid for reads of `len` bytes, and `len >= 16`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn ascii_wide(p: *const u8, len: usize) -> bool {
+    use std::arch::aarch64::{vld1q_u8, vmaxvq_u8, vorrq_u8};
+    // SAFETY: the caller's contract; NEON is part of the target.
+    unsafe {
+        let load = |at: usize| vld1q_u8(p.add(at));
+        let mut acc = load(len - 16);
+        if len >= 32 {
+            acc = vorrq_u8(acc, load(len - 32));
+            let mut at = 0;
+            while at + 32 <= len {
+                acc = vorrq_u8(acc, vorrq_u8(load(at), load(at + 16)));
+                at += 32;
+            }
+        } else {
+            acc = vorrq_u8(acc, load(0));
+        }
+        vmaxvq_u8(acc) < 0x80
+    }
+}
+
+/// As above, a word at a time.
+///
+/// # Safety
+///
+/// `p` is valid for reads of `len` bytes, and `len >= 16`.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[inline(always)]
+unsafe fn ascii_wide(p: *const u8, len: usize) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let word = |at: usize| p.add(at).cast::<u64>().read_unaligned();
+        let mut acc = word(len - 16) | word(len - 8);
+        let mut at = 0;
+        while at + 16 <= len {
+            acc |= word(at) | word(at + 8);
+            at += 16;
+        }
+        acc & 0x8080_8080_8080_8080 == 0
     }
 }
 
@@ -524,10 +708,10 @@ unsafe fn copy_text(src: *const u8, dst: *mut u8, len: usize) {
 
 impl StrStorage {
     /// The padded payload layout for `len` bytes of text: three header
-    /// words, then the bytes, rounded up to whole words.
+    /// words, then the bytes and a NUL, rounded up to whole words.
     fn layout(len: usize) -> Layout {
         Layout::new::<[usize; 3]>()
-            .extend(Layout::array::<u8>(len).expect("string exceeds layout limit"))
+            .extend(Layout::array::<u8>(len + 1).expect("string exceeds layout limit"))
             .expect("string exceeds layout limit")
             .0
             .pad_to_align()
@@ -549,7 +733,7 @@ impl StrStorage {
         let words = Self::layout(len).size() / size_of::<usize>();
         let storage = Arc::<[usize]>::new_uninit_slice(words);
         let data = Arc::into_raw(storage).cast::<u8>().cast_mut();
-        let raw = ptr::slice_from_raw_parts_mut(data, len) as *mut Self;
+        let raw = ptr::slice_from_raw_parts_mut(data, len + 1) as *mut Self;
         // SAFETY: the word slice and the payload have identical padded
         // size and alignment. The header is written here and the bytes by
         // `init` (the caller's contract) before any reader can exist.
@@ -557,7 +741,9 @@ impl StrStorage {
             ptr::addr_of_mut!((*raw).len).write(len);
             ptr::addr_of_mut!((*raw).hash).write(AtomicI64::new(-1));
             ptr::addr_of_mut!((*raw).chars).write(AtomicUsize::new(chars));
-            init(ptr::addr_of_mut!((*raw).bytes).cast::<u8>());
+            let bytes = ptr::addr_of_mut!((*raw).bytes).cast::<u8>();
+            bytes.add(len).write(0);
+            init(bytes);
             ThinArc::from_arc(Arc::from_raw(raw))
         }
     }
@@ -617,12 +803,14 @@ impl ThinArc<StrStorage> {
                 return false;
             }
             let data = grown.add(offset).cast::<usize>();
-            let raw = ptr::slice_from_raw_parts_mut(data.cast::<u8>(), new_len) as *mut StrStorage;
+            let raw =
+                ptr::slice_from_raw_parts_mut(data.cast::<u8>(), new_len + 1) as *mut StrStorage;
             ptr::addr_of_mut!((*raw).len).write(new_len);
             (*raw).hash.store(-1, Ordering::Relaxed);
             (*raw).chars.store(new_chars, Ordering::Relaxed);
             let dst = ptr::addr_of_mut!((*raw).bytes).cast::<u8>();
             ptr::copy_nonoverlapping(extra.as_ptr(), dst.add(old_len), extra.len());
+            dst.add(new_len).write(0);
             this.data = NonNull::new_unchecked(grown.cast::<usize>());
         }
         true
@@ -635,6 +823,11 @@ pub struct SharedStr(ThinArc<StrStorage>);
 #[derive(Debug)]
 pub struct WeakStr(ThinWeak<StrStorage>);
 impl SharedStr {
+    /// The text, as a `&str`.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        self
+    }
     /// The allocation's address: equal for every strong and weak owner of
     /// the same string, and never reused while one exists.
     pub fn addr(this: &Self) -> usize {
@@ -642,6 +835,12 @@ impl SharedStr {
     }
     pub fn as_ptr(this: &Self) -> *const str {
         ptr::from_ref(&**this)
+    }
+    /// The text with a NUL after it, for C: valid while the string is.
+    #[inline]
+    pub fn as_c_text(this: &Self) -> *const std::ffi::c_char {
+        // SAFETY: (the pointer covers the NUL, which `as_bytes` doesn't)
+        unsafe { ptr::addr_of!((*this.0.raw()).bytes) }.cast()
     }
     pub fn ptr_eq(this: &Self, other: &Self) -> bool {
         ThinArc::ptr_eq(&this.0, &other.0)
@@ -659,6 +858,14 @@ impl SharedStr {
         let h = crate::object::py_str_hash(this);
         storage.hash.store(h, Ordering::Relaxed);
         h
+    }
+    /// Record `h`, which must be `py_str_hash` of this text, as its
+    /// memoised `hash(s)` (a builder that hashed the text before making
+    /// the string, so the first dict insert doesn't hash it again).
+    #[inline]
+    pub fn prime_hash(this: &Self, h: i64) {
+        debug_assert_eq!(h, crate::object::py_str_hash(this));
+        this.0.storage().hash.store(h, Ordering::Relaxed);
     }
     /// The memoised `hash(s)` if it has been computed.
     #[inline]
@@ -753,6 +960,14 @@ impl SharedStr {
         });
         debug_assert!(std::str::from_utf8(out.0.as_ref()).is_ok());
         debug_assert!(chars.is_none_or(|n| n == out.chars().count()));
+        // (A short ASCII result knows its count from here: see
+        // `born_count`.)
+        if chars.is_none() {
+            let n = born_count(out.0.as_ref());
+            if n != CHARS_UNKNOWN {
+                out.0.storage().chars.store(n, Ordering::Relaxed);
+            }
+        }
         out
     }
 
@@ -760,6 +975,10 @@ impl SharedStr {
     /// owner (see `ThinArc::<StrStorage>::try_extend_unique`); `false`
     /// leaves it untouched.
     pub fn try_append(this: &mut Self, suffix: &str) -> bool {
+        // (Another owner: nothing below can succeed.)
+        if Self::strong_count(this) != 1 {
+            return false;
+        }
         // Keep a known count known: `len(s)` after `s += t` in a loop would
         // otherwise recount the whole string each time.
         let extra_chars = if this.0.storage().chars.load(Ordering::Relaxed) == CHARS_UNKNOWN {
@@ -788,6 +1007,24 @@ impl SharedStr {
                 for p in parts {
                     out.push(p.as_bytes());
                 }
+            })
+        }
+    }
+
+    /// `a + b` in one allocation, born knowing its code-point count when
+    /// both operands know theirs (`len(a + b)` then counts nothing).
+    pub fn concat_pair(a: &Self, b: &Self) -> Self {
+        let (ca, cb) = (
+            a.0.storage().chars.load(Ordering::Relaxed),
+            b.0.storage().chars.load(Ordering::Relaxed),
+        );
+        let chars = (ca != CHARS_UNKNOWN && cb != CHARS_UNKNOWN).then(|| ca + cb);
+        // SAFETY: a concatenation of `str`s is UTF-8, of the operands'
+        // code points.
+        unsafe {
+            Self::build_unchecked(a.len() + b.len(), chars, |out| {
+                out.push(a.as_bytes());
+                out.push(b.as_bytes());
             })
         }
     }
@@ -920,7 +1157,7 @@ pub(crate) fn small_table_addr() -> Option<usize> {
 
 /// [`SharedStr::small`]'s strings: the 256 Latin-1 characters by code
 /// point, then the empty string.
-fn small_table() -> &'static [SharedStr; 257] {
+pub(crate) fn small_table() -> &'static [SharedStr; 257] {
     SMALL_TABLE.get_or_init(|| {
         std::array::from_fn(|i| {
             let mut buf = [0; 4];
@@ -941,9 +1178,10 @@ impl SharedStr {
     fn fresh(value: &str) -> Self {
         let len = value.len();
         // SAFETY: exactly `len` bytes of UTF-8 are copied; the count is
-        // left for first use.
+        // its length for short ASCII text, and left for first use
+        // otherwise.
         Self(unsafe {
-            StrStorage::alloc(len, if len == 0 { 0 } else { CHARS_UNKNOWN }, |dst| {
+            StrStorage::alloc(len, born_count(value.as_bytes()), |dst| {
                 copy_text(value.as_ptr(), dst, len);
             })
         })
@@ -960,9 +1198,10 @@ impl From<&str> for SharedStr {
         }
         let len = value.len();
         // SAFETY: exactly `len` bytes of UTF-8 are copied; the count is
-        // left for first use.
+        // its length for short ASCII text, and left for first use
+        // otherwise.
         Self(unsafe {
-            StrStorage::alloc(len, if len == 0 { 0 } else { CHARS_UNKNOWN }, |dst| {
+            StrStorage::alloc(len, born_count(value.as_bytes()), |dst| {
                 copy_text(value.as_ptr(), dst, len);
             })
         })
@@ -1121,20 +1360,22 @@ mod tests {
 
     #[test]
     fn indexing_cursor_does_not_block_in_place_appends() {
-        let mut text = SharedStr::from("mañana mañana");
-        assert_eq!(crate::object::str_char_at(&text, 9), Some('ñ'));
+        // (Ten words, so character 37 is past the short walk from either
+        // end and takes the thread's cursor entry.)
+        let mut text = SharedStr::from("mañana ".repeat(10).as_str());
+        assert_eq!(crate::object::str_char_at(&text, 37), Some('ñ'));
         assert_eq!(SharedStr::weak_count(&text), 1);
         assert!(SharedStr::try_append(&mut text, "ñ"));
-        assert_eq!(&*text, "mañana mañanañ");
-        assert_eq!(crate::object::str_char_at(&text, 13), Some('ñ'));
-        assert_eq!(crate::object::str_char_at(&text, 9), Some('ñ'));
+        assert_eq!(&*text, format!("{}ñ", "mañana ".repeat(10)));
+        assert_eq!(crate::object::str_char_at(&text, 70), Some('ñ'));
+        assert_eq!(crate::object::str_char_at(&text, 37), Some('ñ'));
         // Another strong owner still keeps the text in place.
         let other = text.clone();
         assert!(!SharedStr::try_append(&mut text, "x"));
         assert!(SharedStr::ptr_eq(&text, &other));
         drop(other);
         assert!(SharedStr::try_append(&mut text, "x"));
-        assert_eq!(crate::object::str_char_at(&text, 14), Some('x'));
+        assert_eq!(crate::object::str_char_at(&text, 71), Some('x'));
     }
 
     #[test]
@@ -1187,6 +1428,25 @@ mod tests {
     }
 
     #[test]
+    fn new_strings_are_born_counted_only_when_ascii() {
+        for len in 0..=300usize {
+            let ascii = vec![b'a'; len];
+            let want = if len <= BORN_COUNT_MAX {
+                len
+            } else {
+                CHARS_UNKNOWN
+            };
+            assert_eq!(born_count(&ascii), want, "{len}");
+            // One byte with its top bit set, at each place in turn.
+            for at in 0..len {
+                let mut bytes = ascii.clone();
+                bytes[at] = 0xC3;
+                assert_eq!(born_count(&bytes), CHARS_UNKNOWN, "{len} {at}");
+            }
+        }
+    }
+
+    #[test]
     fn strings_memoise_code_point_counts_through_appends() {
         for text in [
             "",
@@ -1199,11 +1459,12 @@ mod tests {
         ] {
             // A fresh allocation: a shared small string (see
             // `SharedStr::small`) has other owners, and its count may
-            // already be known.
+            // already be known. (A short ASCII one is born with its
+            // count: its bytes are its code points.)
             let value = SharedStr::fresh(text);
             assert_eq!(
                 SharedStr::known_char_count(&value),
-                text.is_empty().then_some(0)
+                text.is_ascii().then_some(text.len())
             );
             assert_eq!(SharedStr::char_count(&value), text.chars().count());
             assert_eq!(

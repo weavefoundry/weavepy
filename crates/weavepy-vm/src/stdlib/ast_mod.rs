@@ -79,6 +79,24 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
                 call_kw: None,
             })),
         );
+        d.insert(
+            DictKey(Object::from_static("_children")),
+            Object::Builtin(Rc::new(BuiltinFn {
+                name: "_children",
+                binds_instance: false,
+                call: Box::new(super::ast_validate::children),
+                call_kw: None,
+            })),
+        );
+        d.insert(
+            DictKey(Object::from_static("_validate_nodes")),
+            Object::Builtin(Rc::new(BuiltinFn {
+                name: "_validate_nodes",
+                binds_instance: false,
+                call: Box::new(super::ast_semantics::validate_nodes),
+                call_kw: None,
+            })),
+        );
         // `compile()` control flags (CPython `_ast` exposes these;
         // `ast.py` re-exports them) — RFC 0052.
         use weavepy_compiler::flags as cf;
@@ -471,7 +489,8 @@ pub(crate) struct Direct {
 struct CheckedClasses(FxHashMap<u64, Checked>);
 
 thread_local! {
-    static CHECKED: std::cell::RefCell<CheckedClasses> = std::cell::RefCell::default();
+    static CHECKED: crate::gil::ReleaseUnderGil<std::cell::RefCell<CheckedClasses>> =
+        crate::gil::ReleaseUnderGil::new(std::cell::RefCell::default());
 }
 
 struct Checked {

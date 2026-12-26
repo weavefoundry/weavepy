@@ -33,8 +33,8 @@
  *
  * Like `_stocktype.c`, each instance stashes its state in a malloc'd
  * `*Core` block whose pointer lives in `self.__dict__["_core_addr"]`
- * (the `_ndarray` idiom); `tp_basicsize == sizeof(PyObject)`, so this is
- * the dict-backed path, *not* wave-3 inline storage. The whole point is
+ * (the `_ndarray` idiom); the C struct has room for the dictionary and
+ * nothing else, so this is the dict-backed path. The whole point is
  * the slot *inheritance*, which is orthogonal to instance layout.
  */
 
@@ -44,6 +44,15 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stddef.h>
+
+/* An object with room for a `__dict__`: a static type whose instances take
+ * attributes has to say where the dictionary is (`tp_dictoffset`), or both
+ * CPython and WeavePy refuse to store them. */
+typedef struct {
+    PyObject_HEAD
+    PyObject *dict;
+} DictObject;
 
 /* Cython-generated code vendors its own `extern` declarations for the
  * private CPython helpers it links (they are not all in the public
@@ -204,7 +213,8 @@ static PySequenceMethods CyBase_as_sequence = {
 static PyTypeObject CyBase_Type = {
     PyVarObject_HEAD_INIT(NULL, 0)
     .tp_name = "_stockcython.CyBase",
-    .tp_basicsize = sizeof(PyObject),
+    .tp_basicsize = sizeof(DictObject),
+    .tp_dictoffset = offsetof(DictObject, dict),
     .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
     .tp_doc = "base type whose slots are inherited (inherit_slots proof)",
     .tp_new = PyType_GenericNew,
@@ -224,7 +234,8 @@ static PyTypeObject CyBase_Type = {
 static PyTypeObject CySub_Type = {
     PyVarObject_HEAD_INIT(NULL, 0)
     .tp_name = "_stockcython.CySub",
-    .tp_basicsize = sizeof(PyObject),
+    .tp_basicsize = sizeof(DictObject),
+    .tp_dictoffset = offsetof(DictObject, dict),
     .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
     .tp_doc = "pure subclass (inherits every slot from CyBase)",
     .tp_base = &CyBase_Type,
@@ -263,7 +274,8 @@ static PyNumberMethods CySub2_as_number = {
 static PyTypeObject CySub2_Type = {
     PyVarObject_HEAD_INIT(NULL, 0)
     .tp_name = "_stockcython.CySub2",
-    .tp_basicsize = sizeof(PyObject),
+    .tp_basicsize = sizeof(DictObject),
+    .tp_dictoffset = offsetof(DictObject, dict),
     .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
     .tp_doc = "partial subclass (own tp_repr + nb_subtract; inherits the rest)",
     .tp_base = &CyBase_Type,
@@ -344,8 +356,8 @@ static PyObject *cython_runtime_surface(PyObject *self, PyObject *obj) {
         return NULL;
     }
 
-    /* _PyObject_GetDictPtr → NULL (no tp_dictoffset); the Cython idiom
-     * then falls back to generic getattr. */
+    /* _PyObject_GetDictPtr → NULL on WeavePy, which keeps the dictionary
+     * itself; the Cython idiom then falls back to generic getattr. */
     PyObject **dictptr = _PyObject_GetDictPtr(obj);
     dict_set_int(res, "dictptr_null", dictptr == NULL);
 

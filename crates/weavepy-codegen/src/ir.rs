@@ -6,7 +6,7 @@ use std::fmt;
 
 /// A value's type.
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
-pub struct Type(u8);
+pub struct Type(pub(crate) u8);
 
 /// The value types.
 pub mod types {
@@ -427,6 +427,9 @@ pub(crate) enum Op {
     Fabs,
     Sqrt,
     FcvtFromSint,
+    /// An `f64` toward zero to an `i64`; the operand must be in range (the
+    /// targets answer differently for one that isn't).
+    FcvtToSint,
     /// `args[0]` is the callee.
     CallIndirect(SigRef),
     Call(FuncRef),

@@ -806,6 +806,10 @@ pub enum OpCode {
     /// `STORE_FAST_MAYBE_NULL`: a store that may write `NULL` (the
     /// inlined-comprehension restore); becomes `STORE_FAST`.
     StoreFastMaybeNull,
+    /// A place where a `sys.monitoring` tool waits for an event: the VM
+    /// writes it over the instruction (whose argument stays), fires the
+    /// events, and runs what [`Instructions::plain`] has there.
+    Instrumented,
 }
 
 impl OpCode {
@@ -943,6 +947,150 @@ impl OpCode {
             OpCode::PopIter => "POP_ITER",
             OpCode::BinarySlice => "BINARY_SLICE",
             OpCode::StoreSlice => "STORE_SLICE",
+            OpCode::Instrumented => "INSTRUMENTED",
+        }
+    }
+}
+
+/// A code object's instruction stream. The VM may write
+/// [`OpCode::Instrumented`] over instructions of a running program (see
+/// [`Self::instrument`]); [`Self::plain`] is the stream as it was compiled,
+/// which is what a copy has and what comparisons see.
+#[derive(Default)]
+pub struct Instructions {
+    live: Vec<Instruction>,
+    /// A copy of the stream from before the first of those writes, or null.
+    plain: std::sync::atomic::AtomicPtr<Vec<Instruction>>,
+}
+
+impl Instructions {
+    /// The stream as it was compiled.
+    #[inline]
+    pub fn plain(&self) -> &[Instruction] {
+        let plain = self.plain.load(std::sync::atomic::Ordering::Acquire);
+        if plain.is_null() {
+            &self.live
+        } else {
+            // SAFETY: published once, and freed with `self`.
+            unsafe { &*plain }
+        }
+    }
+
+    /// Whether [`Self::instrument`] has ever changed an instruction.
+    #[inline]
+    pub fn was_instrumented(&self) -> bool {
+        !self
+            .plain
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .is_null()
+    }
+
+    /// Put [`OpCode::Instrumented`] at every index that `at` says and the
+    /// compiled instruction at the others; whether that armed one that
+    /// wasn't, and whether any is.
+    ///
+    /// The caller holds the GIL, and has the running loops read the stream
+    /// again before they go on.
+    pub fn instrument(&self, at: impl Fn(usize) -> bool) -> (bool, bool) {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let (mut more, mut any) = (false, false);
+        for pc in 0..self.live.len() {
+            let want = at(pc);
+            any |= want;
+            if want && !self.was_instrumented() {
+                let copy = Box::into_raw(Box::new(self.live.clone()));
+                self.plain.store(copy, Ordering::Release);
+            }
+            let is = self.live[pc].op == OpCode::Instrumented;
+            if is == want {
+                continue;
+            }
+            more |= want;
+            let op = if want {
+                OpCode::Instrumented
+            } else {
+                self.plain()[pc].op
+            };
+            // SAFETY: the operation is one byte of a live instruction
+            // (`OpCode` is `repr(u8)`), which only this and `disarm` write, and
+            // only with the GIL.
+            unsafe {
+                let place = std::ptr::addr_of!((*self.live.as_ptr().add(pc)).op);
+                (*place.cast::<AtomicU8>()).store(op as u8, Ordering::Relaxed);
+            }
+        }
+        (more, any)
+    }
+
+    /// Put the compiled instruction at `pc` back. The caller holds the GIL.
+    pub fn disarm(&self, pc: usize) {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let op = self.plain()[pc].op;
+        assert!(pc < self.live.len());
+        // SAFETY: as in `instrument`.
+        unsafe {
+            let place = std::ptr::addr_of!((*self.live.as_ptr().add(pc)).op);
+            (*place.cast::<AtomicU8>()).store(op as u8, Ordering::Relaxed);
+        }
+    }
+}
+
+impl std::ops::Deref for Instructions {
+    type Target = Vec<Instruction>;
+    #[inline(always)]
+    fn deref(&self) -> &Vec<Instruction> {
+        &self.live
+    }
+}
+
+impl std::ops::DerefMut for Instructions {
+    fn deref_mut(&mut self) -> &mut Vec<Instruction> {
+        debug_assert!(!self.was_instrumented());
+        &mut self.live
+    }
+}
+
+impl From<Vec<Instruction>> for Instructions {
+    fn from(live: Vec<Instruction>) -> Self {
+        Instructions {
+            live,
+            plain: std::sync::atomic::AtomicPtr::default(),
+        }
+    }
+}
+
+impl Clone for Instructions {
+    fn clone(&self) -> Self {
+        self.plain().to_vec().into()
+    }
+}
+
+impl PartialEq for Instructions {
+    fn eq(&self, other: &Self) -> bool {
+        self.plain() == other.plain()
+    }
+}
+
+impl std::fmt::Debug for Instructions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.plain().fmt(f)
+    }
+}
+
+impl<'a> IntoIterator for &'a Instructions {
+    type Item = &'a Instruction;
+    type IntoIter = std::slice::Iter<'a, Instruction>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.live.iter()
+    }
+}
+
+impl Drop for Instructions {
+    fn drop(&mut self) {
+        let plain = *self.plain.get_mut();
+        if !plain.is_null() {
+            // SAFETY: `instrument` leaked the box, and nothing else frees it.
+            drop(unsafe { Box::from_raw(plain) });
         }
     }
 }
@@ -972,6 +1120,13 @@ impl Instruction {
 }
 
 // ---------- inline caches (RFC 0021) ----------
+
+/// The bits of a `CallPyKwNames` keyword permutation the cache keeps
+/// (see [`InlineCache::call_py_kw_names`]): 12 keywords' 4-bit slots.
+pub const KW_PERM_MASK: u64 = (1 << 48) - 1;
+
+/// The bits of a `CallPyKwNames` function fingerprint the cache keeps.
+const KW_ID_MASK: u64 = (1 << 48) - 1;
 
 /// Per-instruction inline cache slot. The dispatcher consults this
 /// before entering the generic handler for a hot opcode and, on
@@ -1107,6 +1262,9 @@ pub enum InlineCache {
     ForIterRange,
     /// `for c in s:` over a `str` iterator (RFC 0058 WS3).
     ForIterStr,
+    /// `for b in data:` over a `bytes` iterator: the step is the general
+    /// one, and the frame JIT reads the kind to step the cursor in line.
+    ForIterBytes,
     /// `for k in d:` / dict-view loops — one shape for keys, values
     /// and items cursors; the step runs the same checked `__next__`
     /// (size/keys-changed guards) as the generic path.
@@ -1159,14 +1317,18 @@ pub enum InlineCache {
     /// (one short string compare per keyword), so a rebound
     /// `__code__` with renamed parameters can never mis-bind — the
     /// permutation is self-validating against the live code. `perm`
-    /// packs the keyword→slot map 4 bits per keyword; sites with more
-    /// than 8 keywords, or callees with more than 16 parameter slots,
-    /// stay generic.
+    /// packs the keyword→slot map 4 bits per keyword, 48 bits in all;
+    /// sites with more than 12 keywords, or callees with more than 15
+    /// parameter slots, stay generic. The permutation's low 32 bits are
+    /// `perm_lo`; `id_hi` holds the function's 48-bit fingerprint with
+    /// the permutation's high 16 bits above it, so the entry stays 16
+    /// bytes. Made by [`InlineCache::call_py_kw_names`], read by
+    /// [`InlineCache::kw_names`].
     CallPyKwNames {
         argc: u8,
         kwc: u8,
-        perm: u32,
-        func_id: u64,
+        perm_lo: u32,
+        id_hi: u64,
     },
     /// Module-level native callable (`math.sqrt`, `ord`, …) with no
     /// interpreter-aware dispatch chain: straight to the Rust `fn`
@@ -1239,6 +1401,39 @@ pub enum InlineCache {
 pub const COOLDOWN: u8 = 64;
 
 impl InlineCache {
+    /// A `CallPyKwNames` entry for a call with `argc` positionals and
+    /// `kwc` keywords bound by the 48-bit permutation `perm` to the
+    /// function fingerprinted `func_id`; `None` for a fingerprint wider
+    /// than the entry keeps.
+    pub fn call_py_kw_names(argc: u8, kwc: u8, perm: u64, func_id: u64) -> Option<Self> {
+        (func_id & !KW_ID_MASK == 0).then_some(Self::CallPyKwNames {
+            argc,
+            kwc,
+            perm_lo: perm as u32,
+            id_hi: func_id | ((perm & KW_PERM_MASK) >> 32 << 48),
+        })
+    }
+
+    /// A `CallPyKwNames` entry's positional count, keyword count,
+    /// permutation and function fingerprint.
+    #[inline]
+    pub fn kw_names(self) -> Option<(u8, u8, u64, u64)> {
+        match self {
+            Self::CallPyKwNames {
+                argc,
+                kwc,
+                perm_lo,
+                id_hi,
+            } => Some((
+                argc,
+                kwc,
+                u64::from(perm_lo) | (id_hi >> 48 << 32),
+                id_hi & KW_ID_MASK,
+            )),
+            _ => None,
+        }
+    }
+
     // Explicit initialized bits, independent of Rust enum padding, target
     // endianness, and field alignment. Tags are private cache storage only.
     #[inline(always)]
@@ -1319,13 +1514,13 @@ impl InlineCache {
             Self::CallPyKwNames {
                 argc,
                 kwc,
-                perm,
-                func_id,
+                perm_lo,
+                id_hi,
             } => {
                 42 | ((argc as u128) << 8)
                     | ((kwc as u128) << 16)
-                    | ((perm as u128) << 24)
-                    | ((func_id as u128) << 56)
+                    | ((perm_lo as u128) << 24)
+                    | ((id_hi as u128) << 56)
             }
             Self::CallNative { argc, func_id } => {
                 43 | ((argc as u128) << 8) | ((func_id as u128) << 40)
@@ -1344,6 +1539,7 @@ impl InlineCache {
             Self::FuseLoadFastLoadAttr => 53,
             Self::FuseCompareIntPopJump => 54,
             Self::FuseBlocked => 55,
+            Self::ForIterBytes => 56,
         }
     }
 
@@ -1437,8 +1633,8 @@ impl InlineCache {
             42 => Self::CallPyKwNames {
                 argc: (bits >> 8) as u8,
                 kwc: (bits >> 16) as u8,
-                perm: (bits >> 24) as u32,
-                func_id: (bits >> 56) as u64,
+                perm_lo: (bits >> 24) as u32,
+                id_hi: (bits >> 56) as u64,
             },
             43 => Self::CallNative {
                 argc: (bits >> 8) as u32,
@@ -1459,6 +1655,7 @@ impl InlineCache {
             53 => Self::FuseLoadFastLoadAttr,
             54 => Self::FuseCompareIntPopJump,
             55 => Self::FuseBlocked,
+            56 => Self::ForIterBytes,
             _ => Self::Empty,
         }
     }
@@ -1954,6 +2151,8 @@ mod atomic_slot_tests {
             InlineCache::ForIterRange,
             InlineCache::ForIterStr,
             InlineCache::ForIterStr,
+            InlineCache::ForIterBytes,
+            InlineCache::ForIterBytes,
             InlineCache::ForIterDict,
             InlineCache::ForIterDict,
             InlineCache::UnpackSequenceTuple,
@@ -1997,14 +2196,14 @@ mod atomic_slot_tests {
             InlineCache::CallPyKwNames {
                 argc: 0,
                 kwc: 0,
-                perm: 0,
-                func_id: 0,
+                perm_lo: 0,
+                id_hi: 0,
             },
             InlineCache::CallPyKwNames {
                 argc: u8::MAX,
                 kwc: u8::MAX,
-                perm: u32::MAX,
-                func_id: u64::MAX,
+                perm_lo: u32::MAX,
+                id_hi: u64::MAX,
             },
             InlineCache::CallNative {
                 argc: 0,
@@ -2059,12 +2258,9 @@ mod atomic_slot_tests {
             key_idx: 0,
             ver: u64::MAX,
         };
-        let b = InlineCache::CallPyKwNames {
-            argc: 3,
-            kwc: 5,
-            perm: u32::MAX,
-            func_id: 1,
-        };
+        let b = InlineCache::call_py_kw_names(3, 5, KW_PERM_MASK, 1).unwrap();
+        assert_eq!(b.kw_names(), Some((3, 5, KW_PERM_MASK, 1)));
+        assert_eq!(InlineCache::call_py_kw_names(3, 5, 0, 1 << 48), None);
         let slot = Arc::new(CacheSlot::new(a));
         let barrier = Arc::new(Barrier::new(4));
         std::thread::scope(|scope| {

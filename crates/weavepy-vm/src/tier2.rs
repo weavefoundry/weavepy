@@ -166,6 +166,10 @@ struct InlineField {
     name: String,
     /// The value's lane when the method was resolved.
     lane: JitType,
+    /// The kind of container it was, when it's one but a list.
+    buf: Option<weavepy_jit::BufKind>,
+    /// An assignment to it is a plain store there.
+    stores: bool,
     /// Where the receiver's class keeps it (its names and slot layout
     /// never move).
     at: weavepy_jit::FieldAt,
@@ -203,6 +207,10 @@ struct InlineUpdate {
     /// pointer it must equal.
     code_at: Cell<usize>,
     code: Cell<usize>,
+    /// For a field that is a `__slots__` member (its [`Self::idx`] then
+    /// carries [`weavepy_jit::SLOT_FIELD`]): the class's slot layout's
+    /// word, as [`AttrGuard::slot_layout`]. `0` for a split field.
+    layout: Cell<usize>,
 }
 
 impl InlineUpdate {
@@ -214,6 +222,7 @@ impl InlineUpdate {
             inc: Cell::new(0),
             code_at: Cell::new(0),
             code: Cell::new(0),
+            layout: Cell::new(0),
         }
     }
 }
@@ -243,6 +252,23 @@ enum MethodCallee {
 
 /// One slot per method token (parallel to `cf.method_sites`).
 type MethodTable = Vec<MethodEntry>;
+
+/// Whether a method site's callee is a pure leaf small enough for the
+/// frame JIT to put in line (its inlining limit): tier 2 calls one through
+/// the leaf evaluator, so it doesn't repay a loop's element steps (see
+/// `weavepy_jit::analyze::MethodResolution::leaf`).
+fn method_callee_is_small_leaf(callee: &MethodCallee) -> bool {
+    match callee {
+        MethodCallee::Py { code, .. } => code_is_small_leaf(code),
+        MethodCallee::Native { .. } => false,
+    }
+}
+
+/// Whether `code` is a pure leaf small enough for the frame JIT to put in
+/// line (its inlining limit).
+fn code_is_small_leaf(code: &CodeObject) -> bool {
+    code.instructions.len() <= 64 && crate::code_is_pure_leaf_pub(code)
+}
 
 /// The widest positional arity a native method site admits (receiver
 /// included). The builtin validates its own arity, so this only bounds
@@ -443,6 +469,11 @@ struct DirectEntry {
     /// `true` = receiver-in-slot-0 shape ([`native_method_callable`]);
     /// `false` = all-scalar parameters ([`native_callable`]).
     method_shape: bool,
+    /// The leading locals a caller fills: the positional parameters, and
+    /// the keyword-only ones too when the body reads them at entry (a
+    /// caller that bound every parameter enters such a body; the
+    /// native-to-native lanes, which pass positionals only, never do).
+    nparams: usize,
 }
 
 /// Everything one successful compile produced (RFC 0069 — the pieces
@@ -479,6 +510,13 @@ struct Artifacts {
     /// Whether the body works on floats in their lanes (a float local,
     /// field or return, or a `math` intrinsic): see [`float_work`].
     float_work: bool,
+    /// Whether the body is a loop-free one taking an object that calls
+    /// itself, which native callers leave to the frame JIT (see
+    /// [`try_native_call`]).
+    frame_jit_recursion: bool,
+    /// The loops the analysis carved out for an opcode tier 2 never
+    /// compiles (see [`carved_loop_for_code`]).
+    carved_for_code: Vec<usize>,
 }
 
 /// Whether `cf` keeps floats unboxed: a float local, field site or
@@ -539,10 +577,19 @@ struct CacheEntry {
     /// they don't spend [`Self::osr_failures`], which would silence the
     /// code's other loops. Cleared when the code recompiles.
     osr_absent: Vec<u32>,
+    /// Consultations that landed on an [`Self::osr_absent`] header, which
+    /// vary the next one's distance (see `JitHint::backedge_retry_in`).
+    absent_hits: u8,
     /// Per OSR entry pc (a loop entered at its back edge): the entries
     /// counted toward the next verdict, and the loop iterations they ran
     /// natively (see [`note_osr_trips`]).
     osr_trips: Vec<(u32, u32, u64)>,
+    /// How many iterations the last OSR entry's run made.
+    last_trips: u64,
+    /// The loop iterations this code's native runs made since the frame
+    /// JIT last weighed them against the interpreting between them (see
+    /// [`take_native_work`]).
+    native_trips: u64,
     /// Back edges run while cold (counted a consultation's stride at a
     /// time) and the activations they ran in: the activations counted
     /// here, plus the lean ones the code's `jit_hint` counts (credited
@@ -564,6 +611,20 @@ struct CacheEntry {
     /// Framed native entries of this code (saturating), the
     /// denominator of the generic-call retirement ratio below.
     native_entries: u32,
+    /// Compile attempts that failed (saturating): see [`gave_up_often`].
+    failed_compiles: u8,
+    /// The analysis work the attempts on this code have done, and the
+    /// least budget its next attempt needs: twice that of one that ran
+    /// out, for code that waits (see [`analysis_due_at`]).
+    analysis_spent: u64,
+    analysis_floor: u64,
+    /// A compile of a caller found this code cold, and would serve its
+    /// calls better compiled: its next call compiles it (see [`want`]).
+    wanted: bool,
+    /// The caller's side: the [`Self::counter`] its next attempt waits
+    /// for, one that failed for a callee it then asked for (`0` if none
+    /// has: an attempt waits once).
+    awaiting: u32,
     /// OSR entries this code made (saturating), and requests at its region
     /// roots turned down as too short (see [`note_short_region`]).
     osr_runs: u32,
@@ -617,12 +678,17 @@ impl CacheEntry {
         CacheEntry {
             counter: 0,
             tier: Tier::Cold,
+            analysis_spent: 0,
+            analysis_floor: 0,
+            wanted: false,
+            awaiting: 0,
             defer_osr: false,
             osr_failures: 0,
             backedges: 0,
             calls: 0,
             deopts: 0,
             native_entries: 0,
+            failed_compiles: 0,
             osr_runs: 0,
             short_regions: 0,
             guard_failures: 0,
@@ -633,7 +699,10 @@ impl CacheEntry {
             recompile_at_osr: false,
             cold_recompiles: 0,
             osr_absent: Vec::new(),
+            absent_hits: 0,
             osr_trips: Vec::new(),
+            last_trips: 0,
+            native_trips: 0,
             native: None,
             method_native: None,
             direct: None,
@@ -962,15 +1031,23 @@ pub(crate) fn note_frameless_calls(code: &CodeObject, n: u32) -> Option<bool> {
             return None;
         }
         let threshold = st.threshold;
-        let sized = if st.range_budget {
-            size_budget(code)
-        } else {
-            0
-        };
+        let range_budget = st.range_budget;
         match st.cache.get_mut(&std::ptr::from_ref(code)) {
             None => Some(true),
             Some(entry) if matches!(entry.tier, Tier::Cold) => {
+                let sized = if entry.wanted {
+                    0
+                } else if range_budget {
+                    size_budget(code)
+                        .max(analysis_due_at(entry, code))
+                        .max(loop_free_calls(threshold))
+                } else {
+                    0
+                };
                 entry.counter = entry.counter.saturating_add(n);
+                if entry.wanted {
+                    entry.counter = entry.counter.max(threshold);
+                }
                 let next = entry.counter.saturating_add(1);
                 let due = next >= threshold.max(sized) && compile_allowed(next, threshold);
                 if !due {
@@ -1125,6 +1202,129 @@ fn size_budget(code: &CodeObject) -> u32 {
         .saturating_mul(WORK_PER_INSTRUCTION)
 }
 
+/// The back edges a loop runs before it is compiled again for a callee it
+/// asked for (see [`want`]), and the calls a loop-free body takes.
+const CALLEE_WAIT: u32 = 32;
+const CALLEE_WAIT_CALLS: u32 = 4;
+
+/// The calls a callee has had when a loop asks for it.
+const WANTED_CALLS: u32 = 8;
+
+/// Have `code`, a loop's callee, compile at its next call. A callee's own
+/// count of calls says nothing of the loop: left to it, a loop hot before
+/// its callee was compiled to call it the general way for good, or not at
+/// all, since only a call's arguments say what the callee returns.
+fn want(cache: &mut CodeMap<Box<CacheEntry>>, sweep_at: &mut usize, code: &Rc<CodeObject>) {
+    let entry = cache_entry(cache, sweep_at, code);
+    if matches!(entry.tier, Tier::Cold) && !entry.wanted {
+        entry.wanted = true;
+        entry.calls = entry.calls.wrapping_add(code.jit_hint.lean_entries());
+        code.jit_hint.warm_next_lean(lean_warm_at());
+    }
+}
+
+/// The work that makes a code object hot (`WEAVEPY_JIT_THRESHOLD`).
+const DEFAULT_THRESHOLD: u32 = 50;
+
+/// The calls a loop-free body needs before tier 2 analyzes it
+/// (`WEAVEPY_T2_CALLS` overrides it, a tuning aid), unless a hot loop asks
+/// for it sooner (see [`want`]). An analysis costs some 200,000
+/// instructions, on the thread that runs the program, and most end in a
+/// rejection: at the lean path's 24 calls, the first parser `argparse`
+/// built spent a tenth of its time analyzing 73 methods to compile seven.
+/// Three times that saves most of it. Twenty times saves little more, and
+/// leaves bodies to the frame JIT that tier 2 runs better (a fifth more
+/// instructions for `deltablue`). A `threshold` below the default asks for
+/// compiles sooner, and gets them.
+fn loop_free_calls(threshold: u32) -> u32 {
+    if threshold < DEFAULT_THRESHOLD {
+        return 0;
+    }
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    u32::try_from(analysis_knob(&V, "WEAVEPY_T2_CALLS", 72)).unwrap_or(u32::MAX)
+}
+
+/// A tuning knob of the analysis budget, read once from the environment.
+fn analysis_knob(cell: &'static std::sync::OnceLock<u64>, var: &str, default: u64) -> u64 {
+    *cell.get_or_init(|| {
+        std::env::var(var)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    })
+}
+
+/// Analysis work (see [`weavepy_jit::with_work_budget`]) a code object of
+/// `len` instructions may have done on it before its own work has paid
+/// for any: a base, which covers the callees a short driver types, and a
+/// number of passes over the code itself.
+fn analysis_free(len: usize) -> u64 {
+    static BASE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static PASSES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    analysis_knob(&BASE, "WEAVEPY_T2_FREE", 1024)
+        .saturating_add(analysis_knob(&PASSES, "WEAVEPY_T2_PASSES", 8).saturating_mul(len as u64))
+}
+
+/// The work (calls and loop iterations) of a code object that pays for
+/// one unit of analysis work on it.
+fn work_per_analysis_unit() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    analysis_knob(&V, "WEAVEPY_T2_WPP", 8).max(1)
+}
+
+/// The analysis work an attempt on `entry`'s code may do: the free
+/// allowance, and what the code's own work has paid for beyond the work
+/// already done on it.
+fn analysis_allowance(entry: &CacheEntry, code: &CodeObject) -> u64 {
+    analysis_free(code.instructions.len()).saturating_add(
+        (u64::from(entry.counter) / work_per_analysis_unit()).saturating_sub(entry.analysis_spent),
+    )
+}
+
+/// The counter `entry`'s code needs before tier 2 analyzes it again, for
+/// code waiting on an attempt that ran out of budget (zero otherwise).
+/// An analysis costs time in proportion to the code's length and to the
+/// passes it takes (one for each loop it carves out, each retry with
+/// other assumptions, each callee it types), all of it on the thread
+/// that runs the program, and most code is rejected: `argparse` building
+/// and running a parser 180 times spent 44 of its 200 ms analyzing 104
+/// functions to compile 12 trivial ones, 11 of them on two 160-pass
+/// attempts at one function. A kernel compiles in a few passes (the
+/// costliest among the benchmark fixtures takes seven, and a
+/// 29-instruction driver 950 units with its callees), so every attempt
+/// gets that much (see [`analysis_free`]) and what the code's own work
+/// has paid for. An attempt that runs out stands as a rejection, unless
+/// the code's calls run long loops (see [`BUDGET_WAIT_ITERATIONS`]): that
+/// waits, interpreted, until its work pays for twice the budget.
+fn analysis_due_at(entry: &CacheEntry, code: &CodeObject) -> u32 {
+    if entry.analysis_floor == 0 {
+        return 0;
+    }
+    let need = entry
+        .analysis_spent
+        .saturating_add(entry.analysis_floor)
+        .saturating_sub(analysis_free(code.instructions.len()));
+    u32::try_from(need.saturating_mul(work_per_analysis_unit())).unwrap_or(u32::MAX)
+}
+
+/// Loop iterations a call of a code object runs, on average, from which
+/// the code waits, interpreted, for its work to pay for another analysis
+/// after one ran out of budget (see [`analysis_due_at`]): a loop long
+/// enough to matter soon does. For any other the verdict stands, as it
+/// would for a shape tier 2 doesn't compile: waiting would keep the code
+/// from the frame JIT meanwhile.
+const BUDGET_WAIT_ITERATIONS: u32 = 16;
+
+/// Whether `entry`'s calls of `code` run loops long enough to wait for an
+/// analysis budget (see [`BUDGET_WAIT_ITERATIONS`]).
+fn waits_for_budget(entry: &CacheEntry, code: &CodeObject) -> bool {
+    let calls = entry
+        .calls
+        .wrapping_add(code.jit_hint.lean_entries())
+        .max(1);
+    entry.backedges / calls >= BUDGET_WAIT_ITERATIONS
+}
+
 /// [`compile_allowed`] for the frame compiler (see `frame_jit`), which
 /// keeps tier 2's start-up and import budgets.
 pub(crate) fn frame_compile_allowed(counter: u32, threshold: u32) -> bool {
@@ -1139,6 +1339,13 @@ pub(crate) fn jit_off_for_process() -> bool {
         2 => true,
         _ => jit_process_gate_init(),
     }
+}
+
+/// Keep tier 2 off (`on`) while monitoring tools have places armed, or let
+/// it run again as configured (see `crate::monitor`).
+pub(crate) fn set_aside(on: bool) {
+    let gate = if on { 2 } else { 0 };
+    JIT_PROCESS_GATE.store(gate, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cold]
@@ -1158,7 +1365,7 @@ impl JitState {
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
             .filter(|n| *n > 0);
-        let threshold = explicit_threshold.unwrap_or(50);
+        let threshold = explicit_threshold.unwrap_or(DEFAULT_THRESHOLD);
         set_lean_warm_from_threshold(threshold);
         // RFC 0059 WS3 — must precede the first compile of a frame
         // containing calls. Registered unconditionally (it only stores a
@@ -1172,6 +1379,8 @@ impl JitState {
         weavepy_jit::register_list_extra_helpers(wpjit_list_len, wpjit_list_append);
         // RFC 0071 WS4 — the list-loop step helper.
         weavepy_jit::register_list_next_helper(wpjit_list_next);
+        weavepy_jit::register_pin_copy_helper(wpjit_pin_copy);
+        weavepy_jit::register_pin_settle_helper(wpjit_pin_settle);
         // RFC 0071 WS4 — the opaque-iterator capture/step and the
         // list-construction helpers.
         weavepy_jit::register_iter_helpers(
@@ -1184,12 +1393,18 @@ impl JitState {
         );
         weavepy_jit::register_list_from_range_helper(wpjit_list_from_range);
         // RFC 0071 WS6 — the string/bytes read helpers.
-        weavepy_jit::register_str_helpers(
-            wpjit_str_eq,
-            wpjit_str_len,
-            wpjit_bytes_len,
-            wpjit_bytes_get,
-        );
+        weavepy_jit::register_str_helpers(wpjit_str_eq, wpjit_str_len);
+        weavepy_jit::register_buf_items_helper(wpjit_buf_items);
+        weavepy_jit::register_char_helpers(wpjit_char_str, wpjit_char_is);
+        weavepy_jit::register_str_char_helpers(wpjit_str_ord, wpjit_str_ord_at, wpjit_str_chr);
+        for (func, helper) in [
+            (weavepy_jit::MathFunc::Exp, wpjit_math_exp as _),
+            (weavepy_jit::MathFunc::Log, wpjit_math_log as _),
+            (weavepy_jit::MathFunc::Tan, wpjit_math_tan as _),
+            (weavepy_jit::MathFunc::Atan, wpjit_math_atan as _),
+        ] {
+            weavepy_jit::register_math_unary_helper(func, helper);
+        }
         weavepy_jit::register_attr_helpers(wpjit_attr_get, wpjit_attr_set);
         weavepy_jit::register_attr_get_chain_helper(wpjit_attr_get_chain);
         weavepy_jit::register_cached_attr_chain_helper(wpjit_cached_attr_chain);
@@ -1246,6 +1461,7 @@ impl JitState {
         // RFC 0076 WS8 — object-lane truthiness, generic membership,
         // and set literals.
         weavepy_jit::register_truth_helper(wpjit_truth);
+        weavepy_jit::register_release_fresh_helper(wpjit_release_fresh);
         weavepy_jit::register_contains_dyn_helper(wpjit_contains_dyn);
         weavepy_jit::register_dyn_op_helpers(wpjit_dyn_binop, wpjit_dyn_compare);
         weavepy_jit::register_dyn_item_helpers(
@@ -1284,7 +1500,12 @@ impl JitState {
         // a native entry to pay for the general call, and how many.
         let long_calls;
         let iters_per_call;
+        // The analysis work this attempt may do (see [`analysis_due_at`]).
+        let budget;
         let mut carved = weavepy_jit::Carved::default();
+        // A recompile's predecessor, put back if the recompile fails: the
+        // frame it compiled still serves the entries it has.
+        let mut predecessor: Option<Tier> = None;
         {
             let entry = cache_entry(&mut self.cache, &mut self.sweep_at, code);
             if entry_pc == 0 {
@@ -1297,7 +1518,10 @@ impl JitState {
             // here (see `CacheEntry::recompile_at_osr`).
             // A loop carved out for its code alone stays interpreted; one
             // carved out for want of live values recompiles from inside.
+            // (An entry pc that missed its probes already would miss them
+            // again: it observes the same frame state.)
             let recompile = entry_pc != 0
+                && !entry.probe_misses.contains(&entry_pc)
                 && matches!(&entry.tier, Tier::Compiled(a)
                     if !a.cf.osr_entries.iter().any(|e| e.pc == entry_pc)
                         && ((entry.recompile_at_osr && !a.cf.stayed_heads.contains(&entry_pc))
@@ -1308,7 +1532,7 @@ impl JitState {
                 entry.cold_recompiles = entry.cold_recompiles.saturating_add(1);
                 entry.osr_failures = 0;
                 entry.osr_absent.clear();
-                entry.tier = Tier::Cold;
+                predecessor = Some(std::mem::replace(&mut entry.tier, Tier::Cold));
                 entry.counter = entry.counter.max(self.threshold);
             }
             match &entry.tier {
@@ -1342,9 +1566,12 @@ impl JitState {
                         entry.calls = entry.calls.wrapping_add(1);
                     }
                     if entry.counter < self.threshold
+                        || entry.counter < entry.awaiting
                         || !compile_allowed(entry.counter, self.threshold)
                         || entry.counter < import_size_budget(code, admit_at(self.threshold))
-                        || (self.range_budget && entry.counter < size_budget(code))
+                        || (self.range_budget
+                            && !entry.wanted
+                            && entry.counter < size_budget(code).max(analysis_due_at(entry, code)))
                     {
                         return None;
                     }
@@ -1373,7 +1600,21 @@ impl JitState {
                 .max(1);
             iters_per_call = entry.backedges / calls;
             long_calls = iters_per_call >= LOOP_CALL_ITERATIONS;
+            // (A recompile comes with a frame that works: it gets at least
+            // what a first attempt needs.)
+            budget = if self.range_budget {
+                analysis_allowance(entry, code).max(entry.analysis_floor)
+            } else {
+                u64::MAX
+            };
         }
+        if predecessor.is_none() && self.await_callees(code, probes) {
+            if let Some(entry) = self.cache.get_mut(&key) {
+                entry.carved = carved;
+            }
+            return None;
+        }
+        crate::note_compile_event();
         // Threshold reached: compile (engine + cache borrowed disjointly).
         // The engine is built once an analysis admits some code (see
         // `JitEngine::compile_frame_lazily`).
@@ -1392,8 +1633,11 @@ impl JitState {
             ctor_field,
             cell,
             obj_live,
+            py_callee,
             stack_iter,
             pairs,
+            buf,
+            walk,
         } = probes;
         // RFC 0071 WS1 — an already-compiled callee's *actual* return
         // lane, from the code cache. The static re-analysis in
@@ -1424,6 +1668,13 @@ impl JitState {
         // call site's borrow is transient.
         let resolve_cell: std::cell::RefCell<&mut dyn FnMut(&str) -> Option<Object>> =
             std::cell::RefCell::new(&mut **resolve_obj);
+        // What this activation's parameters hold now.
+        let passed: Vec<Option<JitType>> = (0..code.arg_count).map(&mut *param).collect();
+        // Whether a callee of no known result may be a guarded call (see
+        // `in_line_shape`), and whether one was. Where that comes to
+        // nothing the compile starts over with such callees opaque.
+        let untyped_callees = Cell::new(true);
+        let saw_untyped = Cell::new(false);
         let mut run = |seed_params: bool| -> (
             Result<weavepy_jit::CompiledFrame, weavepy_jit::JitVerdict>,
             CalleeTable,
@@ -1453,8 +1704,13 @@ impl JitState {
                     } else {
                         compiled_ret(&fcode).or_else(|| ret_lane_of(f, &fcode))
                     };
+                    // (Its body may still run in line at each call, typed
+                    // by the objects that call passes.)
                     if !is_self && ret.is_none() {
-                        return ResolvedGlobal::Opaque;
+                        if !untyped_callees.get() || !in_line_shape(&fcode) {
+                            return ResolvedGlobal::Opaque;
+                        }
+                        saw_untyped.set(true);
                     }
                     let mut callees = callees.borrow_mut();
                     let token = callees.len() as u32;
@@ -1516,11 +1772,18 @@ impl JitState {
             // A `RefCell` because the direct-method lookup below reads the
             // table while `probe_method` (a sibling `&mut` closure) grows it.
             let methods: std::cell::RefCell<MethodTable> = std::cell::RefCell::new(Vec::new());
-            let mut method_tokens: HashMap<(u32, Vec<String>, String), u32> = HashMap::new();
+            // A triple that didn't resolve is remembered too: the probe
+            // reads the requesting frame and the receiver's class, which
+            // an analysis doesn't change, and resolving one types the
+            // method's body, a whole analysis of its own, which the
+            // analyzer would repeat for every pass over every such site.
+            let mut method_tokens: HashMap<(u32, Vec<String>, String), Option<u32>> =
+                HashMap::new();
             let mut probe_method =
                 |slot: u32, path: &[String], name: &str| -> Option<MethodResolution> {
-                    if let Some(&token) = method_tokens.get(&(slot, path.to_vec(), name.to_owned()))
-                    {
+                    let key = (slot, path.to_vec(), name.to_owned());
+                    if let Some(&known) = method_tokens.get(&key) {
+                        let token = known?;
                         let methods = methods.borrow();
                         let e = &methods[token as usize];
                         return Some(MethodResolution {
@@ -1531,12 +1794,20 @@ impl JitState {
                             native: matches!(e.callee, MethodCallee::Native { .. }),
                             elem: matches!(e.callee, MethodCallee::Native { op, .. }
                                 if crate::stdlib::collections_native::op_returns_element(op)),
+                            leaf: method_callee_is_small_leaf(&e.callee),
                         });
                     }
-                    let e = method(slot, path, name)?;
+                    let Some(e) = method(slot, path, name) else {
+                        // (Not one cut short by the work budget, which
+                        // ends the attempt anyway.)
+                        if !weavepy_jit::work_short() {
+                            method_tokens.insert(key, None);
+                        }
+                        return None;
+                    };
                     let mut methods = methods.borrow_mut();
                     let token = methods.len() as u32;
-                    method_tokens.insert((slot, path.to_vec(), name.to_owned()), token);
+                    method_tokens.insert(key, Some(token));
                     let res = MethodResolution {
                         token,
                         arg_count: e.arg_count,
@@ -1545,6 +1816,7 @@ impl JitState {
                         native: matches!(e.callee, MethodCallee::Native { .. }),
                         elem: matches!(e.callee, MethodCallee::Native { op, .. }
                                 if crate::stdlib::collections_native::op_returns_element(op)),
+                        leaf: method_callee_is_small_leaf(&e.callee),
                     };
                     methods.push(e);
                     Some(res)
@@ -1608,6 +1880,48 @@ impl JitState {
                 tbl.push((name.to_owned(), lane));
                 Some((token, lane))
             };
+            // The body a call of callee `token` passing `lanes` runs in
+            // line, its analysis remembered for the attempt: each pass over
+            // the call asks what it returns, and the lowering for the body.
+            // (A call passing objects has a body for the classes that call
+            // passes.)
+            let bodies = RefCell::new(Vec::<(
+                (u32, u32, Vec<JitType>),
+                Option<weavepy_jit::InlineMethod>,
+            )>::new());
+            let body_key = |token: u32, pc: u32, lanes: Vec<JitType>| {
+                let pc = if lanes.contains(&JitType::Obj) { pc } else { 0 };
+                (token, pc, lanes)
+            };
+            let known_body = |key: &(u32, u32, Vec<JitType>)| {
+                let bodies = bodies.borrow();
+                bodies.iter().find(|(k, _)| k == key).map(|b| b.1.clone())
+            };
+            let mut in_line_callee = |token: u32, pc: u32, args: &[weavepy_jit::CallArg]| {
+                let lanes: Vec<JitType> = args.iter().map(|a| a.lane).collect();
+                let key = body_key(token, pc, lanes);
+                if let Some(body) = known_body(&key) {
+                    return body;
+                }
+                let body = match callees.borrow().get(token as usize) {
+                    Some((Object::Function(f), fcode)) => {
+                        let fields = |a: &weavepy_jit::CallArg| {
+                            let (slot, path) = a.from.as_ref()?;
+                            let v = walk(*slot, path)?;
+                            let Object::Instance(inst) = &v else {
+                                return None;
+                            };
+                            let ver = inst.cls().attr_version.get();
+                            Some((ver, inline_fields_of(&v, fcode, ver)))
+                        };
+                        let fields: Vec<_> = args.iter().map(fields).collect();
+                        inline_function_body(f, fcode, &key.2, &fields)
+                    }
+                    _ => None,
+                };
+                bodies.borrow_mut().push((key, body.clone()));
+                body
+            };
             let mut path_arena = weavepy_jit::PathArena::default();
             let mut jit_probes = Probes {
                 list: &mut **list,
@@ -1621,9 +1935,64 @@ impl JitState {
                 obj_global: &mut probe_obj_global,
                 cell: &mut **cell,
                 obj: &mut **obj_live,
+                py_callee: &mut |slot| {
+                    if slot & weavepy_jit::PY_CALLEE_GLOBAL == 0 {
+                        return (py_callee)(slot);
+                    }
+                    let frameless = slot & weavepy_jit::PY_CALLEE_FRAMELESS != 0;
+                    let Some(name) = code.names.get(
+                        (slot & !(weavepy_jit::PY_CALLEE_GLOBAL | weavepy_jit::PY_CALLEE_FRAMELESS))
+                            as usize,
+                    ) else {
+                        return false;
+                    };
+                    (resolve_cell.borrow_mut())(name).is_some_and(|f| {
+                        if !frameless {
+                            return small_py_callee(&f);
+                        }
+                        // (A callee compiled as a scalar leaf is entered
+                        // natively, see `direct` below.)
+                        let func = match &f {
+                            Object::Function(func) => func,
+                            // (A class whose `__init__` the frame JIT runs
+                            // in line, on an instance it makes there: tier
+                            // 2 enters it, and pins the instance.)
+                            Object::Type(t) => {
+                                return !keeps_short_loops() && crate::type_ctor_in_line(t);
+                            }
+                            _ => return false,
+                        };
+                        let fcode = func.code.borrow();
+                        let k = Rc::as_ptr(&fcode).cast::<CodeObject>();
+                        let direct = cache_ref.get(&k).is_some_and(|e| match &e.tier {
+                            Tier::Compiled(a) => a.cf.direct_leaf(fcode.arg_count).is_some(),
+                            _ => false,
+                        });
+                        !direct && frameless_py_callee(&f)
+                    })
+                },
+                py_operator: &mut |pc| {
+                    crate::code_vm_ext(code).is_some_and(|ext| {
+                        crate::dunder_known(ext, pc as usize)
+                            || crate::instance_site(ext, pc as usize)
+                    })
+                },
+                call_ret: &mut |token, pc, args| {
+                    let body = in_line_callee(token, pc, args)?;
+                    Some(body.ret().unwrap_or(JitType::Obj))
+                },
                 local: &mut probe_local,
                 stack_iter: &mut **stack_iter,
                 pairs: &mut **pairs,
+                buf: &mut |slot, path| {
+                    if slot & weavepy_jit::PY_CALLEE_GLOBAL == 0 {
+                        return (buf)(slot, path);
+                    }
+                    let name = code
+                        .names
+                        .get((slot & !weavepy_jit::PY_CALLEE_GLOBAL) as usize)?;
+                    buf_kind(&(resolve_cell.borrow_mut())(name)?)
+                },
                 entry_pc: Some(entry_pc),
                 carve_env: seed_params,
                 carved: Some(&mut carved),
@@ -1690,6 +2059,10 @@ impl JitState {
             // computes over them and `self`'s scalar fields in line (see
             // `inline_method_body`).
             let mut inline_method = |token: u32, lanes: &[JitType], pc: u32| {
+                if token & weavepy_jit::INLINE_CALLEE != 0 {
+                    let token = token & !weavepy_jit::INLINE_CALLEE;
+                    return known_body(&body_key(token, pc, lanes.to_vec()))?;
+                }
                 let methods = methods.borrow();
                 let entry = methods.get(token as usize)?;
                 let body = inline_method_body(entry, lanes, pc)?;
@@ -1698,9 +2071,26 @@ impl JitState {
             };
             // An attribute site whose receiver keeps the attribute in a
             // laid-out member slot reads and writes it there in line.
-            let mut slot_member =
-                |site: &AttrSiteMeta| attr_guard_of(site).is_some_and(|g| g.slot_layout != 0);
+            // (And whether compiled code has a position to read or write
+            // the attribute at in line: a scalar lane's only.)
             ensure_obj_layout();
+            let layout = weavepy_jit::obj_layout_published();
+            let mut slot_member = |site: &AttrSiteMeta| {
+                let guard = attr_guard_of(site);
+                let member = guard.as_ref().is_some_and(|g| g.slot_layout != 0);
+                let position = guard
+                    .as_ref()
+                    .filter(|g| g.split_idx != u32::MAX)
+                    .map(|g| (g.ver, g.split_idx, g.slot_layout));
+                let in_line = matches!(layout, Some(slots_ok) if slots_ok || !member)
+                    && matches!(site.lane, JitType::Int | JitType::Float | JitType::Bool)
+                    && position.is_some();
+                weavepy_jit::SiteLayout {
+                    slot_member: member,
+                    in_line,
+                    position,
+                }
+            };
             let r = JitEngine::compile_frame_lazily(
                 engine,
                 code,
@@ -1710,6 +2100,11 @@ impl JitState {
                 &mut direct_method,
                 &mut inline_method,
                 &mut slot_member,
+                // (A read whose site the interpreter left a getter at.)
+                &mut |pc| {
+                    super::code_vm_ext(code)
+                        .is_some_and(|ext| super::property_site(ext, pc as usize))
+                },
             );
             if let Some(t0) = t0 {
                 eprintln!("jit compile-time {:?} {:?}", code.name, t0.elapsed());
@@ -1717,17 +2112,79 @@ impl JitState {
             let obj_names = obj_names.into_inner().into_iter().map(|(n, _)| n).collect();
             (r, callees.into_inner(), methods.into_inner(), obj_names)
         };
-        let (res, callees, methods, obj_names) = {
-            let first = run(false);
-            if matches!(
-                first.0,
-                Err(weavepy_jit::JitVerdict::TypeUnknown | weavepy_jit::JitVerdict::ProbeMiss(_))
-            ) {
-                run(true)
-            } else {
-                first
+        let ((res, callees, methods, obj_names), spent, short) =
+            weavepy_jit::with_work_budget(budget, || loop {
+                let first = run(false);
+                let res = if matches!(
+                    first.0,
+                    Err(weavepy_jit::JitVerdict::TypeUnknown
+                        | weavepy_jit::JitVerdict::ProbeMiss(_))
+                ) {
+                    run(true)
+                } else if first
+                    .0
+                    .as_ref()
+                    .is_ok_and(|cf| typed_otherwise(&cf.local_types, &passed))
+                {
+                    // The body alone makes `x * 2` an int's: a function
+                    // given floats would turn each of its calls away.
+                    let seeded = run(true);
+                    if seeded.0.is_ok() {
+                        seeded
+                    } else {
+                        first
+                    }
+                } else {
+                    first
+                };
+                if res.0.is_ok() || !saw_untyped.replace(false) {
+                    break res;
+                }
+                untyped_callees.set(false);
+            });
+        if crate::hot_gates::env_flags::jit_trace() {
+            eprintln!(
+                "jit analysis {:?}: {spent} of {budget} work units over {} instructions{}",
+                code.name,
+                code.instructions.len(),
+                if short { ", ran out" } else { "" }
+            );
+        }
+        if let Some(e) = self.cache.get_mut(&key) {
+            e.analysis_spent = e.analysis_spent.saturating_add(spent);
+            // Out of budget: code whose calls run long loops waits until
+            // its work pays for twice as much (the carving found so far
+            // is kept); for any other the verdict stands (see
+            // `analysis_due_at`).
+            if short && res.is_err() && waits_for_budget(e, code) {
+                e.analysis_floor = budget.saturating_mul(2);
+                e.carved = carved;
+                if let Some(prev) = predecessor {
+                    e.tier = prev;
+                }
+                return None;
             }
+        }
+        let res = if short && res.is_err() {
+            Err(weavepy_jit::JitVerdict::UnsupportedOpcode(
+                weavepy_jit::OVER_BUDGET,
+            ))
+        } else {
+            res
         };
+        if res.is_err() {
+            if let Some(e) = self.cache.get_mut(&key) {
+                e.failed_compiles = e.failed_compiles.saturating_add(1);
+                // Handed over (see `gave_up_often`): its back edges stop
+                // asking, so the loops each failing in turn don't analyze
+                // it again and again; the frame JIT takes them.
+                if e.failed_compiles >= FAILED_COMPILES_HANDOVER
+                    && !matches!(e.tier, Tier::Compiled(_))
+                {
+                    code.jit_hint.set_backedge_quiet();
+                }
+            }
+        }
         if matches!(
             res,
             Err(weavepy_jit::JitVerdict::UnsupportedOpcode(why)) if why == weavepy_jit::NO_HOST_ENGINE
@@ -1815,7 +2272,14 @@ impl JitState {
                     // scanner's `while s[i] in chars`) stays interpreted,
                     // entering its native form from the back edge when a
                     // call runs long.
+                    // (A body the interpreter never enters natively, see
+                    // `CompiledFrame::interp_entry`, has no native self to
+                    // reach from its calls: an `__init__` that names its
+                    // own class lists itself as a callee without calling
+                    // anything, and a claim would only keep its calls off
+                    // the lean paths and the frame JIT's direct ones.)
                     let recursive = entry_pc == 0
+                        && cf.interp_entry
                         && callees
                             .iter()
                             .any(|(_, c)| std::ptr::eq(Rc::as_ptr(c), std::ptr::from_ref(&**code)));
@@ -1823,16 +2287,20 @@ impl JitState {
                         && cf.interp_entry
                         && !(code.is_generator || code.is_coroutine || code.is_async_generator);
                     // A loop that calls no Python function or method
-                    // natively: a compiled caller's direct call of the
-                    // frame JIT's body serves it better than this one's
+                    // natively, or only small pure leaves (which the frame
+                    // JIT puts in line): a compiled caller's direct call of
+                    // the frame JIT's body serves it better than this one's
                     // framed entry when it runs a few iterations a call
-                    // (see `crate::SHORT_LOOP_ITERS`). One that does
-                    // (`raytrace`'s `first_hit`) runs its calls better
-                    // here.
-                    if callees.is_empty()
-                        && methods
-                            .iter()
-                            .all(|m| !matches!(m.callee, MethodCallee::Py { .. }))
+                    // (see `crate::SHORT_LOOP_ITERS`). One that calls more
+                    // (`raytrace`'s `first_hit`, whose callee calls Python)
+                    // runs its calls better here.
+                    if callees
+                        .iter()
+                        .all(|(f, c)| matches!(f, Object::Function(_)) && code_is_small_leaf(c))
+                        && methods.iter().all(|m| {
+                            !matches!(m.callee, MethodCallee::Py { .. })
+                                || method_callee_is_small_leaf(&m.callee)
+                        })
                     {
                         super::note_loop_iters(code, iters_per_call);
                     }
@@ -1862,6 +2330,11 @@ impl JitState {
                         })
                         .collect();
                     let float_work = float_work(&cf);
+                    // A loop-free body taking an object that calls itself:
+                    // native callers leave it to the frame JIT (see
+                    // `try_native_call`).
+                    let frame_jit_recursion =
+                        cf.obj_leaf && callees.iter().any(|(_, c)| Rc::ptr_eq(c, code));
                     let artifacts = StdRc::new(Artifacts {
                         code: code.clone(),
                         cf: StdRc::new(cf),
@@ -1877,6 +2350,8 @@ impl JitState {
                         callee_entries: Cell::new(0),
                         callee_roundtrips: Cell::new(0),
                         float_work,
+                        frame_jit_recursion,
+                        carved_for_code: carved.code_heads().to_vec(),
                     });
                     // RFC 0067 WS1 — a fresh compile can flip a
                     // `None` native-callee slot in *other* frames'
@@ -1916,6 +2391,9 @@ impl JitState {
                         if loop_headers(code).all(|pc| entry.probe_misses.contains(&pc)) {
                             code.jit_hint.set_backedge_quiet();
                         }
+                        if let Some(prev) = predecessor {
+                            entry.tier = prev;
+                        }
                     }
                     return None;
                 }
@@ -1923,11 +2401,23 @@ impl JitState {
                 (Tier::NotJitable, None)
             }
         };
+        if let (Tier::NotJitable, Some(prev)) = (&tier, predecessor) {
+            // The new entry is out of reach; the old frame isn't.
+            if let Some(entry) = self.cache.get_mut(&key) {
+                entry.tier = prev;
+            }
+            return None;
+        }
         if matches!(tier, Tier::NotJitable) {
             // RFC 0067 — denormalize the rejection onto the code
             // object so every later activation skips tier-up on one
             // relaxed load (see `JitHint`).
             code.jit_hint.mark_not_jitable();
+        }
+        // (The direct entry of a native caller takes only a body the
+        // interpreter may enter too: see `try_call_native_direct`.)
+        if matches!(&tier, Tier::Compiled(a) if a.cf.interp_entry) {
+            code.jit_hint.mark_tier2_entry();
         }
         if let Some(entry) = self.cache.get_mut(&key) {
             entry.tier = tier;
@@ -1941,6 +2431,82 @@ impl JitState {
                 ..entry
             }
         })
+    }
+
+    /// Before `code` is compiled for the first time: whether functions it
+    /// has been calling are still cold, which this asks to compile at
+    /// their next calls (see [`want`]). The caller's attempt then waits
+    /// for them, once. What a call site compiles to depends on its callee:
+    /// a loop compiled first called it the general way for good, or wasn't
+    /// compiled at all, since only the callee's own compile, with a call's
+    /// arguments, says what it returns.
+    ///
+    /// Only for code that loops, or that such code asked for: any other's
+    /// calls gain too little.
+    fn await_callees(&mut self, code: &Rc<CodeObject>, probes: &mut VmProbes<'_>) -> bool {
+        use weavepy_compiler::OpCode;
+        let key = Rc::as_ptr(code).cast::<CodeObject>();
+        let loop_free = code.jit_hint.loop_free(code);
+        if !self.range_budget
+            || !self
+                .cache
+                .get(&key)
+                .is_some_and(|e| e.awaiting == 0 && (e.wanted || !loop_free))
+        {
+            return false;
+        }
+        let mut asked = false;
+        let mut names = Vec::new();
+        for (pc, ins) in code.instructions.iter().enumerate() {
+            let callee = match ins.op {
+                OpCode::LoadGlobal if !names.contains(&ins.arg) => {
+                    names.push(ins.arg);
+                    let Some(name) = code.names.get(ins.arg as usize) else {
+                        continue;
+                    };
+                    match (probes.resolve_obj)(name) {
+                        Some(Object::Function(f)) => f.code.borrow().clone(),
+                        Some(Object::Type(t)) => match (probes.class_ctor)(&t) {
+                            Some(ctor) => ctor.init_code,
+                            None => continue,
+                        },
+                        _ => continue,
+                    }
+                }
+                OpCode::LoadMethodAttr => match super::site_method_code(code, pc) {
+                    Some(callee) => callee,
+                    None => continue,
+                },
+                _ => continue,
+            };
+            if Rc::ptr_eq(&callee, code)
+                || callee.jit_hint.is_not_jitable()
+                || !callee.jit_hint.loop_free(&callee)
+                || !py_callee_ok(&callee)
+            {
+                continue;
+            }
+            // (One this code reaches seldom, or hasn't yet, isn't worth an
+            // analysis.)
+            let k = Rc::as_ptr(&callee).cast::<CodeObject>();
+            let (cold, counted) = match self.cache.get(&k) {
+                Some(e) => (matches!(e.tier, Tier::Cold) && !e.wanted, e.counter),
+                None => (true, 0),
+            };
+            if cold && counted.saturating_add(callee.jit_hint.lean_entries()) >= WANTED_CALLS {
+                want(&mut self.cache, &mut self.sweep_at, &callee);
+                asked = true;
+            }
+        }
+        if let Some(e) = self.cache.get_mut(&key).filter(|_| asked) {
+            e.awaiting = e.counter.saturating_add(CALLEE_WAIT).max(1);
+            if loop_free {
+                e.counter = e.awaiting;
+                code.jit_hint
+                    .warm_next_lean(lean_warm_at().saturating_sub(CALLEE_WAIT_CALLS));
+            }
+        }
+        asked
     }
 
     /// RFC 0073 WS4 — the compiled entry for a *parked* generator
@@ -2051,19 +2617,45 @@ impl JitState {
             };
             (a.clone(), a.code.clone())
         };
+        // (Loop-free code that constructs an instance, or calls Python
+        // functions tier 2 itself leaves to the frame JIT, is the frame
+        // JIT's from here on: see `crate::calls_out`. Code that calls
+        // itself, or only functions tier 2 enters natively, keeps tier
+        // 2's body: a recursive function's calls of itself are native
+        // calls there.)
+        if code.jit_hint.loop_free(&code)
+            && !keeps_short_loops()
+            && !art.callees.iter().any(|(_, c)| Rc::ptr_eq(c, &code))
+            && art.callees.iter().any(|(f, c)| {
+                matches!(f, Object::Type(_)) || c.jit_hint.is_not_jitable() || leaves_short_loops(c)
+            })
+        {
+            crate::note_calls_out(&code);
+            if let Some(ce) = self.cache.get_mut(&key) {
+                ce.direct = Some((gen, None));
+            }
+            return None;
+        }
+        let argc = code.arg_count as usize;
+        let bound = argc + code.kwonly_count as usize;
         let method_shape = if native_callable(&art.cf, &code) {
-            Some(false)
+            Some((false, argc))
         } else if native_method_callable(&art.cf, &code) {
-            Some(true)
+            Some((true, argc))
+        } else if bound > argc && native_callable_n(&art.cf, &code, bound) {
+            // (Keyword-only parameters the body reads: a caller that
+            // bound them all fills their slots too.)
+            Some((false, bound))
         } else {
             None
         };
-        let out = method_shape.map(|method_shape| {
+        let out = method_shape.map(|(method_shape, nparams)| {
             StdRc::new(DirectEntry {
                 native: self.native_table_for(key),
                 method_native: self.method_native_table_for(key),
                 art,
                 method_shape,
+                nparams,
             })
         });
         if let Some(ce) = self.cache.get_mut(&key) {
@@ -2092,7 +2684,7 @@ impl JitState {
                     // `__new__` anywhere on the MRO, or an exception's
                     // seeded `args`, is the allocation the native
                     // construction doesn't run.)
-                    if ver != t.attr_version.get() || !plan_constructs_natively(t, &plan) {
+                    if ver != t.attr_version.peek() || !plan_constructs_natively(t, &plan) {
                         return None;
                     }
                     match plan.init_fn.as_ref() {
@@ -2164,7 +2756,8 @@ impl JitState {
                 }
                 entry.counter = entry.counter.saturating_add(stride);
                 entry.counter >= self.threshold
-                    && (!self.range_budget || entry.counter >= size_budget(code))
+                    && (!self.range_budget
+                        || entry.counter >= size_budget(code).max(analysis_due_at(entry, code)))
             }
             Tier::Compiled(..) => {
                 if entry.osr_failures < OSR_FAILURE_BUDGET {
@@ -2257,12 +2850,20 @@ struct VmProbes<'a> {
     /// the requesting activation (no grading), for the analyzer's
     /// generic-attribute probe-miss fallback.
     obj_live: &'a mut dyn FnMut(u32) -> bool,
+    /// Whether local `slot` holds a Python function or a method bound to
+    /// one (see [`probe_py_callee`]).
+    py_callee: &'a mut dyn FnMut(u32) -> bool,
     /// The lane of the live loop iterator at an interpreter-stack index
     /// of the requesting activation (see [`probe_stack_iter_lane`]).
-    stack_iter: &'a mut dyn FnMut(u32) -> Option<JitType>,
+    stack_iter: &'a mut dyn FnMut(u32, u32) -> Option<weavepy_jit::IterLane>,
     /// The pair lanes of a local list or tuple of 2-tuples (see
     /// [`probe_pair_lanes`]).
     pairs: &'a mut dyn FnMut(u32) -> Option<(JitType, JitType)>,
+    /// How the object at an attribute path from a local holds its items
+    /// (see [`probe_buf_kind`]).
+    buf: &'a mut dyn FnMut(u32, &[String]) -> Option<weavepy_jit::BufKind>,
+    /// That object itself.
+    walk: &'a mut dyn FnMut(u32, &[String]) -> Option<Object>,
 }
 
 /// RFC 0071 WS2 — one constructible class's burned-in call shape: the
@@ -2489,12 +3090,18 @@ fn marshalable_lane_ty(t: JitType) -> bool {
 /// - no cells (the analyzer rejects cell opcodes, so this is
 ///   defensive).
 fn native_callable(cf: &CompiledFrame, code: &CodeObject) -> bool {
+    native_callable_n(cf, code, code.arg_count as usize)
+}
+
+/// [`native_callable`] with the first `argc` locals as the parameters a
+/// caller fills (the positional ones, or those and the keyword-only ones
+/// after them).
+fn native_callable_n(cf: &CompiledFrame, code: &CodeObject, argc: usize) -> bool {
     // RFC 0070 WS2 — a compiled *generator* body is OSR-only: a call
     // must create the generator object, never run the body.
     if code.is_generator {
         return false;
     }
-    let argc = code.arg_count as usize;
     for j in 0..argc {
         match cf.local_types.get(j).copied().flatten() {
             Some(t) if marshalable_lane_ty(t) => {}
@@ -2552,9 +3159,9 @@ thread_local! {
     /// result at runtime — so staleness (e.g. the callee's own globals
     /// changing what its analysis would say) costs a deopt, never
     /// correctness.
-    static RET_LANE_CACHE: RefCell<
+    static RET_LANE_CACHE: crate::gil::ReleaseUnderGil<RefCell<
         CodeMap<(Option<JitType>, bool, crate::sync::Weak<CodeObject>)>,
-    > = RefCell::new(CodeMap::default());
+    >> = crate::gil::ReleaseUnderGil::new(RefCell::new(CodeMap::default()));
 }
 
 /// Infer a candidate callee's return typing — its stable scalar return
@@ -2610,10 +3217,13 @@ fn callee_ret_info(
             (None, weavepy_jit::returns_none_syntactically(fcode))
         }
     };
-    RET_LANE_CACHE.with(|c| {
-        c.borrow_mut()
-            .insert(key, (lane, ret_none, Rc::downgrade(fcode)))
-    });
+    // (An analysis that ran out of work budget says nothing of the code.)
+    if !weavepy_jit::work_short() {
+        RET_LANE_CACHE.with(|c| {
+            c.borrow_mut()
+                .insert(key, (lane, ret_none, Rc::downgrade(fcode)))
+        });
+    }
     (lane, ret_none)
 }
 
@@ -2717,9 +3327,20 @@ fn method_ret_info(
         cell: &mut |_| None,
         // Depth bound: no live locals to observe in the nested view.
         obj: &mut |_| false,
+        py_callee: &mut |_| false,
+        py_operator: &mut |_| false,
+        call_ret: &mut |_, _, _| None,
         local: &mut |_| None,
-        stack_iter: &mut |_| None,
+        stack_iter: &mut |_, _| None,
         pairs: &mut |_| None,
+        buf: &mut |slot, path| {
+            let (last, path) = path.split_last()?;
+            let mut cur = live(slot)?.clone();
+            for link in path {
+                cur = attr_chain_step(&cur, link)?;
+            }
+            buf_kind(&attr_chain_value(&cur, last)?)
+        },
         entry_pc: None,
         carve_env: false,
         carved: None,
@@ -2855,6 +3476,7 @@ fn unpack(bits: u64, tag: u32) -> Object {
         SlotTag::Bool => Object::Bool(bits != 0),
         // RFC 0069 WS1 — the `None` singleton (a `ReturnNone` exit).
         SlotTag::None => Object::None,
+        SlotTag::Char => char_object(bits),
         SlotTag::Boxed | SlotTag::ListPin | SlotTag::ObjPin | SlotTag::Default => Object::None,
     }
 }
@@ -2874,8 +3496,29 @@ fn unpack_pins(bits: u64, tag: u32, pins: &PinTable) -> Object {
     }
 }
 
+/// The one-character string a [`JitType::Char`] slot stands for.
+fn char_object(bits: u64) -> Object {
+    let c = u32::try_from(bits).ok().and_then(char::from_u32);
+    c.map_or(Object::None, Object::from_char)
+}
+
+/// The code point of the string `s` of one character.
+fn char_bits(s: &SharedStr) -> Option<u64> {
+    if let [b @ 0..0x80] = *s.as_bytes() {
+        return Some(u64::from(b));
+    }
+    let mut chars = s.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => Some(u64::from(u32::from(c))),
+        _ => None,
+    }
+}
+
 /// Reconstruct an [`Object`] from a slot whose lane is statically known.
 fn unpack_ty(bits: u64, ty: JitType, pins: &PinTable) -> Object {
+    if bits == weavepy_jit::UNSET_BITS {
+        return Object::Unbound;
+    }
     match ty {
         JitType::Int => Object::Int(bits as i64),
         JitType::Float => Object::Float(f64::from_bits(bits)),
@@ -2884,6 +3527,7 @@ fn unpack_ty(bits: u64, ty: JitType, pins: &PinTable) -> Object {
         JitType::Obj if bits == u64::MAX => Object::None,
         JitType::ListInt
         | JitType::ListFloat
+        | JitType::ListBool
         | JitType::ListObj
         | JitType::ListListFloat
         | JitType::ListListInt
@@ -2891,6 +3535,7 @@ fn unpack_ty(bits: u64, ty: JitType, pins: &PinTable) -> Object {
         | JitType::Str
         | JitType::Bytes
         | JitType::Dict => pins.get(bits as usize).map_or(Object::None, Pin::to_object),
+        JitType::Char => char_object(bits),
         JitType::Unknown => Object::None,
     }
 }
@@ -2903,6 +3548,7 @@ fn pack(obj: &Object, ty: JitType) -> Option<u64> {
         (JitType::Int, Object::Int(i)) => Some(*i as u64),
         (JitType::Bool, Object::Bool(b)) => Some(u64::from(*b)),
         (JitType::Float, Object::Float(f)) => Some(f.to_bits()),
+        (JitType::Char, Object::Str(s)) => char_bits(s),
         _ => None,
     }
 }
@@ -2958,6 +3604,7 @@ fn entry_local_ok(obj: &Object, ty: JitType) -> bool {
             (None, _)
                 | (Some(Object::Int(_)), JitType::Int)
                 | (Some(Object::Float(_)), JitType::Float)
+                | (Some(Object::Bool(_)), JitType::Bool)
                 | (
                     Some(Object::Instance(_) | Object::Str(_) | Object::None | Object::Tuple(_)),
                     JitType::Obj
@@ -3008,6 +3655,111 @@ fn probe_pair_lanes(frame: &super::Frame, slot: u32) -> Option<(JitType, JitType
     }
 }
 
+/// How the object reached by walking `path` from local `slot` holds its
+/// items, when compiled code can index it directly.
+fn probe_buf_kind(
+    frame: &super::Frame,
+    slot: u32,
+    path: &[String],
+) -> Option<weavepy_jit::BufKind> {
+    let Some((last, path)) = path.split_last() else {
+        return buf_kind(&walk_attr_path::<String>(frame, slot, &[])?);
+    };
+    buf_kind(&attr_chain_value(
+        &walk_attr_path(frame, slot, path)?,
+        last,
+    )?)
+}
+
+/// The kind of container `obj` is to compiled code that indexes it: an
+/// exact `bytes` or `bytearray`, an `array.array` of numbers, a contiguous
+/// view of bytes, or a tuple whose first items are all ints or all floats.
+fn buf_kind(obj: &Object) -> Option<weavepy_jit::BufKind> {
+    use weavepy_jit::BufKind;
+    /// Enough items to see a mixed tuple without scanning a long one.
+    const SAMPLE: usize = 32;
+    // (Threads that run at the same time could resize what a header
+    // points into.)
+    if crate::gil::free_threading_enabled() {
+        return None;
+    }
+    let kind = match obj {
+        Object::Bytes(_) => BufKind::Bytes,
+        Object::ByteArray(_) => BufKind::ByteArray,
+        // (Whatever its characters.)
+        Object::Str(_) => return Some(BufKind::Str),
+        Object::MemoryView(mv) if mv.readonly.get() => BufKind::View,
+        Object::MemoryView(_) => BufKind::ViewMut,
+        Object::Instance(inst) => crate::stdlib::struct_mod::array_buf_kind(inst)?,
+        Object::Tuple(items) => {
+            weavepy_jit::obj_layout_published()?;
+            let head = &items[..items.len().min(SAMPLE)];
+            match head.first()? {
+                Object::Int(_) if head.iter().all(|v| matches!(v, Object::Int(_))) => {
+                    BufKind::TupleInt
+                }
+                Object::Float(_) if head.iter().all(|v| matches!(v, Object::Float(_))) => {
+                    BufKind::TupleFloat
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    buf_items(obj, kind).map(|_| kind)
+}
+
+/// The address and count of `obj`'s items if it holds them as `kind`. They
+/// stay there until something that runs code, or lets another thread run,
+/// could resize or release the container.
+fn buf_items(obj: &Object, kind: weavepy_jit::BufKind) -> Option<(*const u8, usize)> {
+    use crate::object::MemoryViewBuffer;
+    use weavepy_jit::BufKind;
+    match (kind, obj) {
+        (BufKind::Bytes, Object::Bytes(b)) => Some((b.as_ref().as_ptr(), b.len())),
+        (BufKind::Str, Object::Str(s)) if SharedStr::is_ascii(s) => {
+            Some((s.as_bytes().as_ptr(), s.len()))
+        }
+        // SAFETY: nothing below runs code or keeps the borrow.
+        (BufKind::ByteArray, Object::ByteArray(b)) => {
+            unsafe { b.peek_mut() }.map(|v| (v.as_mut_ptr().cast_const(), v.len()))
+        }
+        (BufKind::View | BufKind::ViewMut, Object::MemoryView(mv)) => {
+            if mv.released.get()
+                || mv.zero_dim.get()
+                || mv.itemsize.get() != 1
+                || (kind == BufKind::ViewMut && mv.readonly.get())
+                || !mv.shape.borrow().is_empty()
+                || !mv.strides.borrow().is_empty()
+                || !mv.suboffsets.borrow().is_empty()
+                || mv.format.borrow().as_bytes() != b"B"
+            {
+                return None;
+            }
+            let (base, size) = match &mv.buffer {
+                MemoryViewBuffer::Bytes(b) => (b.as_ref().as_ptr(), b.len()),
+                MemoryViewBuffer::ByteArray(b) => {
+                    // SAFETY: as above.
+                    let v = unsafe { b.peek_mut() }?;
+                    (v.as_mut_ptr().cast_const(), v.len())
+                }
+                MemoryViewBuffer::Shared(s) => (s.data_ptr().cast_const(), s.byte_len()),
+            };
+            let (start, len) = (mv.start.get(), mv.len.get());
+            // SAFETY: the window is checked to lie in the region.
+            (start.checked_add(len)? <= size).then(|| (unsafe { base.add(start) }, len))
+        }
+        (BufKind::TupleInt | BufKind::TupleFloat, Object::Tuple(items)) => {
+            Some((items.as_ptr().cast(), items.len()))
+        }
+        (_, Object::Instance(inst)) => {
+            // SAFETY: as above.
+            unsafe { crate::stdlib::struct_mod::array_buf_items(inst, kind) }
+        }
+        _ => None,
+    }
+}
+
 fn probe_list_lane(frame: &super::Frame, slot: u32) -> Option<JitType> {
     let locals = frame.locals.borrow();
     let Some(Object::List(l)) = locals.get(slot as usize) else {
@@ -3028,6 +3780,7 @@ fn list_elem_lane(items: &[Object]) -> Option<JitType> {
         let t = match it {
             Object::Int(_) => JitType::Int,
             Object::Float(_) => JitType::Float,
+            Object::Bool(_) => JitType::Bool,
             // RFC 0071 WS4 — instances (and `None`) ride the object
             // element lane; the access helpers re-validate per element.
             // Tuples too (a list of pairs a `for a, b in` loop unpacks).
@@ -3055,22 +3808,198 @@ fn list_elem_lane(items: &[Object]) -> Option<JitType> {
     lane
 }
 
-/// The lane of the live loop iterator at index `depth` of the requesting
-/// activation's operand stack: `Int` for a unit-step `range` iterator,
-/// the list lane of a plain list iterator's items, `Obj` for any other
-/// iterator, `None` for anything else.
-fn probe_stack_iter_lane(frame: &super::Frame, depth: u32) -> Option<JitType> {
-    match frame.stack.get(depth as usize)? {
-        Object::Iter(it) => Some(match &*it.borrow() {
-            PyIterator::Range { step: 1, .. } => JitType::Int,
-            PyIterator::List {
-                items, owner: None, ..
-            } => list_elem_lane(&items.borrow())
-                .and_then(JitType::list_of)
-                .unwrap_or(JitType::Obj),
+/// The container the iterator `it` steps by an index, and the index it is
+/// at: a list's, a tuple's, a buffer's. `None` for any other, and for one
+/// something else holds.
+fn stepped_source(it: &Object) -> Option<(Object, usize)> {
+    match it {
+        Object::Iter(it) if Rc::strong_count(it) == 1 => cursor_source(&*it.try_borrow().ok()?),
+        Object::Instance(it) if Rc::strong_count(it) == 1 => {
+            crate::stdlib::struct_mod::array_iter_source(it)
+        }
+        _ => None,
+    }
+}
+
+/// [`stepped_source`] of a native iterator.
+fn cursor_source(cur: &PyIterator) -> Option<(Object, usize)> {
+    Some(match cur {
+        PyIterator::List {
+            items,
+            index,
+            owner: None,
+        } => (Object::List(items.clone()), *index),
+        PyIterator::Tuple { items, index } => (Object::Tuple(items.clone()), *index),
+        PyIterator::Bytes { data, index } => (Object::Bytes(data.clone()), *index),
+        PyIterator::ByteArray { data, index } => (Object::ByteArray(data.clone()), *index),
+        // (The iterator's index is an offset in the text.)
+        PyIterator::Str { s, index } => {
+            let at = if SharedStr::is_ascii(s) {
+                *index
+            } else {
+                s.get(..*index)?.chars().count()
+            };
+            (Object::Str(s.clone()), at)
+        }
+        _ => return None,
+    })
+}
+
+/// The containers an `enumerate` or `zip` object steps, the index every
+/// one of them is at, and `enumerate`'s start: `None` unless its sources
+/// are iterators [`stepped_source`] knows, all as far along, and the
+/// object is between steps. (The object itself is a loop's own: the shape
+/// the compiled loop takes makes it right before its `GET_ITER`.)
+fn adapter_sources(it: &Object) -> Option<(Vec<Object>, usize, Option<i64>)> {
+    let started = |index: usize, count: i64| count.checked_sub(i64::try_from(index).ok()?);
+    match it {
+        Object::Iter(it) if Rc::strong_count(it) == 1 => match &*it.try_borrow().ok()? {
+            PyIterator::Enumerate {
+                inner,
+                count,
+                count_big: None,
+            } if Rc::strong_count(inner) == 1 => {
+                let (items, index) = cursor_source(&*inner.try_borrow().ok()?)?;
+                let start = started(index, *count)?;
+                Some((vec![items], index, Some(start)))
+            }
+            _ => None,
+        },
+        Object::LazyIter(l) if l.cls.is_none() && Rc::strong_count(l) == 1 => {
+            match &*l.state.try_borrow().ok()? {
+                crate::object::LazyIterKind::Enumerate {
+                    source: source @ Object::Instance(_),
+                    count,
+                    count_big: None,
+                } => {
+                    let (items, index) = stepped_source(source)?;
+                    let start = started(index, *count)?;
+                    Some((vec![items], index, Some(start)))
+                }
+                crate::object::LazyIterKind::Zip {
+                    iters,
+                    strict: false,
+                    held,
+                    ..
+                } if held.is_empty() && !iters.is_empty() && iters.len() <= 4 => {
+                    let mut sources = Vec::new();
+                    let mut at = None;
+                    for it in iters {
+                        let (items, index) = stepped_source(it)?;
+                        if *at.get_or_insert(index) != index {
+                            return None;
+                        }
+                        sources.push(items);
+                    }
+                    Some((sources, at?, None))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The iterator over `source` at `index`: [`cursor_source`]'s inverse.
+fn cursor_over(source: Object, index: usize) -> PyIterator {
+    match source {
+        Object::List(items) => PyIterator::List {
+            items,
+            index,
+            owner: None,
+        },
+        Object::Tuple(items) => PyIterator::Tuple { items, index },
+        Object::Bytes(data) => PyIterator::Bytes { data, index },
+        Object::ByteArray(data) => PyIterator::ByteArray { data, index },
+        Object::Str(s) => {
+            let index = crate::object::str_byte_offset(&s, index).unwrap_or(s.len());
+            PyIterator::Str { s, index }
+        }
+        // (A loop steps no other: an empty list keeps this total.)
+        _ => PyIterator::List {
+            items: crate::object::detached_store(),
+            index: 0,
+            owner: None,
+        },
+    }
+}
+
+/// The iterator a rewritten list loop stands for, over `source(k)` for
+/// each container, all at `index` (see [`adapter_sources`], its inverse).
+fn list_loop_iterator(
+    kind: weavepy_jit::AdapterKind,
+    index: usize,
+    mut source: impl FnMut(u32) -> Object,
+) -> Object {
+    let iter = |from: Object| {
+        if matches!(from, Object::Instance(_)) {
+            let at = i64::try_from(index).unwrap_or(i64::MAX);
+            if let Some(it) = crate::stdlib::struct_mod::array_iter_at(&from, at) {
+                return it;
+            }
+        }
+        Object::Iter(Rc::new(crate::sync::RefCell::new(cursor_over(from, index))))
+    };
+    match kind {
+        weavepy_jit::AdapterKind::List => iter(source(0)),
+        weavepy_jit::AdapterKind::Enumerate { start } => {
+            let count = start + index as i64;
+            match iter(source(0)) {
+                Object::Iter(inner) => {
+                    Object::Iter(Rc::new(crate::sync::RefCell::new(PyIterator::Enumerate {
+                        inner,
+                        count,
+                        count_big: None,
+                    })))
+                }
+                it => crate::seqiter::enumerate_over(it, count),
+            }
+        }
+        weavepy_jit::AdapterKind::Zip(n) => {
+            crate::seqiter::zip_over((0..u32::from(n)).map(|k| iter(source(k))).collect())
+        }
+    }
+}
+
+/// How a loop steps `source`: a list's lane, or a buffer's kind. `None`
+/// for a container the loop's own step must take.
+fn source_lane(source: &Object) -> Option<weavepy_jit::IterLane> {
+    use weavepy_jit::IterLane;
+    match source {
+        Object::List(items) => list_elem_lane(&items.borrow())
+            .and_then(JitType::list_of)
+            .map(IterLane::Lane),
+        other => buf_kind(other).map(IterLane::Buf),
+    }
+}
+
+/// What the live loop iterator at index `depth` of the requesting
+/// activation's operand stack steps: a container by an index, or else
+/// `Int` for a `range` iterator and `Obj` for any other; `None` for no
+/// iterator. For an `enumerate` or `zip` the compiled loop steps itself,
+/// `k` picks one of its containers.
+fn probe_stack_iter_lane(
+    frame: &super::Frame,
+    depth: u32,
+    k: u32,
+) -> Option<weavepy_jit::IterLane> {
+    use weavepy_jit::IterLane;
+    let it = frame.stack.get(depth as usize)?;
+    if let Some((sources, _, _)) = adapter_sources(it) {
+        return source_lane(sources.get(k as usize)?);
+    }
+    if k != 0 {
+        return None;
+    }
+    if let Some(lane) = stepped_source(it).and_then(|(source, _)| source_lane(&source)) {
+        return Some(lane);
+    }
+    match it {
+        Object::Iter(it) => Some(IterLane::Lane(match &*it.borrow() {
+            PyIterator::Range { .. } => JitType::Int,
             _ => JitType::Obj,
-        }),
-        Object::Generator(_) => Some(JitType::Obj),
+        })),
+        Object::Generator(_) => Some(IterLane::Lane(JitType::Obj)),
         _ => None,
     }
 }
@@ -3086,6 +4015,51 @@ fn probe_obj_live(frame: &super::Frame, slot: u32) -> bool {
     locals
         .get(slot as usize)
         .is_some_and(|o| !matches!(o, Object::Unbound))
+}
+
+/// Whether local `slot` holds a small plain Python function, or a method
+/// bound to one, in the requesting activation (see `Probes::py_callee`).
+fn probe_py_callee(frame: &super::Frame, slot: u32) -> bool {
+    let locals = frame.locals.borrow();
+    locals.get(slot as usize).is_some_and(small_py_callee)
+}
+
+/// The most instructions a callee may have for [`small_py_callee`].
+const SMALL_PY_CALLEE: usize = 64;
+
+/// Whether `f` is a Python function, or a method bound to one, short
+/// enough that a generic call's cost (about 800 instructions more than the
+/// frame JIT's entry) is a large part of calling it. A longer body, which
+/// tier 2 likely compiles itself, repays the call.
+fn small_py_callee(f: &Object) -> bool {
+    let func = match f {
+        Object::Function(func) => func,
+        Object::BoundMethod(bm) => match &bm.function {
+            Object::Function(func) => func,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    func.code.borrow().instructions.len() <= SMALL_PY_CALLEE
+}
+
+/// Whether a guarded call of `f` (a `CallPy`) evaluates it frameless (see
+/// `wpjit_call_py`), given that tier 2 hasn't compiled it as a scalar leaf
+/// (which native code enters directly): a loop-free plain function short
+/// enough for [`small_py_callee`] that the frameless evaluator takes.
+/// Such a call costs several hundred instructions from native code, its
+/// tiny shapes (an argument's field, a constant) included, where the frame
+/// JIT lowers a short callee in line. (A callee with loops runs as tier
+/// 2's own native code.)
+fn frameless_py_callee(f: &Object) -> bool {
+    let Object::Function(func) = f else {
+        return false;
+    };
+    if !small_py_callee(f) {
+        return false;
+    }
+    let code = func.code.borrow();
+    code.jit_hint.loop_free(&code) && crate::code_is_pure_leaf_pub(&code)
 }
 
 /// RFC 0073 WS2 — the dict-lane probe: `(key lane, value lane)` of
@@ -3199,6 +4173,12 @@ fn scalar_lane(obj: &Object) -> Option<JitType> {
 /// `None` mid-chain value (the lane is nullable) or any ineligible
 /// shape ends the walk.
 fn attr_chain_step(obj: &Object, name: &str) -> Option<Object> {
+    attr_chain_value(obj, name).filter(|v| matches!(v, Object::Instance(_)))
+}
+
+/// The object-lane value a chain's load of `name` off `obj` gives, of any
+/// type.
+fn attr_chain_value(obj: &Object, name: &str) -> Option<Object> {
     let (lane, _, storage) = attr_fingerprint_obj(obj, name, false)?;
     if lane != JitType::Obj {
         return None;
@@ -3206,13 +4186,12 @@ fn attr_chain_step(obj: &Object, name: &str) -> Option<Object> {
     let Object::Instance(inst) = obj else {
         return None;
     };
-    let v = match storage {
-        AttrStorage::Slot(_) => inst.slot_get(name)?,
+    match storage {
+        AttrStorage::Slot(_) => inst.slot_get(name),
         // Either layout, without materializing a split one.
-        AttrStorage::Indexed(key_idx) => inst.attr_index_map(key_idx as usize, |_, v| v.clone())?,
-        AttrStorage::NewKey => return None,
-    };
-    matches!(v, Object::Instance(_)).then_some(v)
+        AttrStorage::Indexed(key_idx) => inst.attr_index_map(key_idx as usize, |_, v| v.clone()),
+        AttrStorage::NewKey => None,
+    }
 }
 
 /// RFC 0071 WS3 — resolve the live object an attribute chain reaches:
@@ -3367,7 +4346,9 @@ fn attr_site_guard(
         if storage != AttrStorage::NewKey {
             return None;
         }
-    } else if storage == AttrStorage::NewKey || lane != site.lane {
+    } else if storage == AttrStorage::NewKey
+        || (lane != site.lane && !(lane.is_list() && site.lane == JitType::Obj))
+    {
         return None;
     }
     let stable_descriptor = site.store
@@ -3499,6 +4480,10 @@ fn obj_layout(obj: &Object, inst: &Rc<crate::types::PyInstance>) -> Option<weave
         + GilCell::<SplitValues>::DATA_OFFSET
         + SplitValues::BLOCK_OFFSET;
     let arc_p = arc as *const u8;
+    // The first count is the owners'.
+    if word(arc_p, 0) != Rc::strong_count(inst) {
+        return None;
+    }
     // The class pointer is its `Arc` allocation too.
     let cls = inst.cls();
     let cls_arc = word(arc_p, inst_class);
@@ -3525,7 +4510,7 @@ fn obj_layout(obj: &Object, inst: &Rc<crate::types::PyInstance>) -> Option<weave
         if std::mem::size_of::<crate::types::CBody>() != 1
             || set != 1
             || flag(std::ptr::from_ref(&sample).cast::<u8>(), 0) != 0
-            || flag(arc as *const u8, inst_c_body) != u8::from(inst.c_body.get() != 0)
+            || flag(arc as *const u8, inst_c_body) != u8::from(inst.c_body.is_set())
         {
             return None;
         }
@@ -3542,7 +4527,7 @@ fn obj_layout(obj: &Object, inst: &Rc<crate::types::PyInstance>) -> Option<weave
         .get()
         .map_or(0, |k| std::ptr::from_ref(k) as usize);
     let published = inst.dict.published().is_some();
-    if ver != cls.attr_version.get()
+    if ver != cls.attr_version.peek()
         || word(cls_p, type_shared_keys) != keys
         || (word(arc_p, inst_dict_lazy) != 0) != published
     {
@@ -3664,11 +4649,15 @@ fn obj_layout(obj: &Object, inst: &Rc<crate::types::PyInstance>) -> Option<weave
         guard_ver: i32_of(std::mem::offset_of!(AttrGuard, ver))?,
         guard_split_idx: i32_of(std::mem::offset_of!(AttrGuard, split_idx))?,
         guard_slot_layout: i32_of(std::mem::offset_of!(AttrGuard, slot_layout))?,
+        guard_last_pin: i32_of(std::mem::offset_of!(AttrGuard, last_result_pin))?,
         tag_instance: tag(obj),
         tag_int: tag(&Object::Int(0)),
         tag_float: tag(&Object::Float(0.0)),
         tag_bool: tag(&Object::Bool(false)),
         tag_none: tag(&Object::None),
+        tag_list: tag(&Object::new_list(Vec::new())),
+        tag_str: tag(&Object::from_static("")),
+        tag_bytes: tag(&Object::Bytes(Vec::new().into())),
         tag_type: tag(&cls_obj),
         inst_class: i32_of(inst_class)?,
         inst_dict_lazy: i32_of(inst_dict_lazy)?,
@@ -3700,12 +4689,21 @@ fn obj_layout(obj: &Object, inst: &Rc<crate::types::PyInstance>) -> Option<weave
         method_upd_inc: i32_of(update + std::mem::offset_of!(InlineUpdate, inc))?,
         method_upd_code_at: i32_of(update + std::mem::offset_of!(InlineUpdate, code_at))?,
         method_upd_code: i32_of(update + std::mem::offset_of!(InlineUpdate, code))?,
-        observers: crate::trace::observer_count_flag() as usize,
+        method_upd_layout: i32_of(update + std::mem::offset_of!(InlineUpdate, layout))?,
+        observers: crate::trace::watcher_count_flag() as usize,
         dict_watchers: crate::capi_watchers::dicts_active_flag() as usize,
         exotic_keys: crate::object::exotic_str_keys_flag() as usize,
         hot_gates: crate::hot_gates::hot_ptr() as usize,
         recursion_limit: crate::recursion::recursion_limit_ptr() as usize,
         ctx_depth_cell: i32_of(std::mem::offset_of!(CallCtx, depth_cell))?,
+        inst_strong: 0,
+        // (A debug build's counts are always atomic: see `crate::rc`.)
+        counts_shared: if cfg!(debug_assertions) {
+            static ALWAYS: u8 = 1;
+            std::ptr::from_ref(&ALWAYS) as usize
+        } else {
+            crate::sync::rc_shared_flag().as_ptr() as usize
+        },
     })
 }
 
@@ -4017,7 +5015,10 @@ fn inline_fields_of(recv: &Object, code: &CodeObject, ver: u64) -> Vec<InlineFie
     };
     let mut out: Vec<InlineField> = Vec::new();
     for ins in code.instructions.iter() {
-        if ins.op != weavepy_compiler::OpCode::LoadAttr {
+        if !matches!(
+            ins.op,
+            weavepy_compiler::OpCode::LoadAttr | weavepy_compiler::OpCode::StoreAttr
+        ) {
             continue;
         }
         let Some(name) = code.names.get(ins.arg as usize) else {
@@ -4029,9 +5030,26 @@ fn inline_fields_of(recv: &Object, code: &CodeObject, ver: u64) -> Vec<InlineFie
         let Some((lane, fver, storage)) = attr_fingerprint_obj(recv, name, false) else {
             continue;
         };
-        if fver != ver || !matches!(lane, JitType::Int | JitType::Float | JitType::Bool) {
+        let buf = if lane == JitType::Obj {
+            attr_chain_value(recv, name).and_then(|v| buf_kind(&v))
+        } else {
+            None
+        };
+        let taken = buf.is_some()
+            || matches!(
+                lane,
+                JitType::Int
+                    | JitType::Float
+                    | JitType::Bool
+                    | JitType::ListInt
+                    | JitType::ListFloat
+                    | JitType::ListBool
+            );
+        if fver != ver || !taken {
             continue;
         }
+        let stores = attr_fingerprint_obj(recv, name, true)
+            .is_some_and(|(_, sver, at)| sver == ver && at == storage);
         let at = match storage {
             AttrStorage::Indexed(i) if split_index(&inst.cls(), storage, name) == i => {
                 weavepy_jit::FieldAt::Split(i)
@@ -4045,10 +5063,154 @@ fn inline_fields_of(recv: &Object, code: &CodeObject, ver: u64) -> Vec<InlineFie
         out.push(InlineField {
             name: name.to_string(),
             lane,
+            buf,
+            stores,
             at,
         });
     }
     out
+}
+
+/// Whether a compile typed one of the leading locals as another scalar than
+/// it was `passed`.
+fn typed_otherwise(locals: &[Option<JitType>], passed: &[Option<JitType>]) -> bool {
+    let scalar = |t: &JitType| matches!(t, JitType::Int | JitType::Float | JitType::Bool);
+    locals.iter().zip(passed).any(|(typed, seen)| {
+        matches!((typed, seen), (Some(t), Some(s)) if t != s && scalar(t) && scalar(s))
+    })
+}
+
+/// Whether `code`, a function whose result has no known type by itself, may
+/// run in line where it's called with objects (see
+/// [`inline_function_body`]): short, reading or setting fields, with no
+/// loop, call or global.
+fn in_line_shape(code: &CodeObject) -> bool {
+    use weavepy_compiler::OpCode;
+    const MAX_INSTRS: usize = 64;
+    code.arg_count >= 1
+        && code.instructions.len() <= MAX_INSTRS
+        && code
+            .instructions
+            .iter()
+            .any(|i| matches!(i.op, OpCode::LoadAttr | OpCode::StoreAttr))
+        && !code.instructions.iter().any(|i| {
+            matches!(
+                i.op,
+                OpCode::LoadGlobal
+                    | OpCode::LoadName
+                    | OpCode::LoadMethodAttr
+                    | OpCode::Call
+                    | OpCode::CallKw
+                    | OpCode::GetIter
+                    | OpCode::ForIter
+                    | OpCode::JumpBackward
+                    | OpCode::RaiseVarargs
+            )
+        })
+}
+
+/// The in-line body of a plain call of `func` whose positional arguments
+/// have the lanes `passed` (see
+/// [`weavepy_jit::InlineMethod::of_function`]), the instances among them of
+/// the classes and with the fields `objects` holds: the function analyzed
+/// with those and nothing else of the world, when the analysis takes the
+/// in-line shape.
+fn inline_function_body(
+    func: &PyFunction,
+    code: &CodeObject,
+    passed: &[JitType],
+    objects: &[Option<(u64, Vec<InlineField>)>],
+) -> Option<weavepy_jit::InlineMethod> {
+    /// (Past this the body has more operations than one may hold.)
+    const MAX_INSTRS: usize = 96;
+    let n = code.arg_count as usize;
+    if passed.len() > n
+        || code.kwonly_count != 0
+        || code.has_varargs
+        || code.has_varkeywords
+        || code.is_generator
+        || code.is_coroutine
+        || code.is_async_generator
+        || !code.cellvars.is_empty()
+        || !code.freevars.is_empty()
+        || code.instructions.len() > MAX_INSTRS
+    {
+        return None;
+    }
+    // Parameters the call leaves out take the function's own scalar
+    // defaults (guarded through `GuardSnapshot::defaults`).
+    let mut lanes = passed.to_vec();
+    let mut values = Vec::new();
+    if passed.len() < n {
+        if defaults_overridden(func) {
+            return None;
+        }
+        for k in passed.len()..n {
+            let d = func
+                .defaults
+                .get((k + func.defaults.len()).checked_sub(n)?)?;
+            let lane = match d {
+                Object::Int(_) => JitType::Int,
+                Object::Float(_) => JitType::Float,
+                Object::Bool(_) => JitType::Bool,
+                _ => return None,
+            };
+            lanes.push(lane);
+            values.push(pack(d, lane)?);
+        }
+    }
+    let mut classify = |_: &str| ResolvedGlobal::Opaque;
+    let mut param = |slot: u32| lanes.get(slot as usize).copied();
+    let object = |slot: u32| objects.get(slot as usize).and_then(Option::as_ref);
+    let mut attr = |slot: u32, path: &[String], name: &str, store: bool| -> Option<JitType> {
+        if !path.is_empty() {
+            return None;
+        }
+        let mut fields = object(slot)?.1.iter();
+        let f = fields.find(|f| f.name == name && (f.stores || !store))?;
+        Some(f.lane)
+    };
+    let mut buf = |slot: u32, path: &[String]| {
+        let [name] = path else {
+            return None;
+        };
+        object(slot)?.1.iter().find(|f| f.name == *name)?.buf
+    };
+    let mut path_arena = weavepy_jit::PathArena::default();
+    let mut probes = Probes {
+        list: &mut |_| None,
+        dict: &mut |_| None,
+        attr: &mut attr,
+        method: &mut |_, _, _| None,
+        math: &mut |_, _| false,
+        ctor_field: &mut |_, _| None,
+        param: &mut param,
+        kw_slot: &mut |_, _| None,
+        obj_global: &mut |_| None,
+        cell: &mut |_| None,
+        obj: &mut |_| false,
+        py_callee: &mut |_| false,
+        py_operator: &mut |_| false,
+        call_ret: &mut |_, _, _| None,
+        local: &mut |_| None,
+        stack_iter: &mut |_, _| None,
+        pairs: &mut |_| None,
+        buf: &mut buf,
+        entry_pc: None,
+        carve_env: false,
+        carved: None,
+        paths: &mut path_arena,
+    };
+    let tf = weavepy_jit::analyze_frame(code, &mut classify, &mut probes).ok()?;
+    let body = weavepy_jit::InlineMethod::of_function(&tf, code.arg_count)?;
+    let body = resolve_fields(body, code.arg_count, |slot| {
+        object(slot).map(|(ver, fields)| (fields.as_slice(), *ver))
+    })?;
+    Some(if values.is_empty() {
+        body
+    } else {
+        body.with_defaults(values)
+    })
 }
 
 /// The body of `entry`'s method as the call site at `pc` passing arguments
@@ -4084,11 +5246,21 @@ fn inline_method_body(
     };
     let mut classify = |_: &str| ResolvedGlobal::Opaque;
     let mut attr = |slot: u32, path: &[String], name: &str, store: bool| -> Option<JitType> {
-        if !path.is_empty() || store {
+        if !path.is_empty() {
             return None;
         }
         let (fields, _) = receiver(slot)?;
-        fields.iter().find(|f| f.name == name).map(|f| f.lane)
+        fields
+            .iter()
+            .find(|f| f.name == name && (f.stores || !store))
+            .map(|f| f.lane)
+    };
+    let mut buf = |slot: u32, path: &[String]| {
+        let [name] = path else {
+            return None;
+        };
+        let (fields, _) = receiver(slot)?;
+        fields.iter().find(|f| f.name == *name)?.buf
     };
     let mut param = |slot: u32| lanes.get((slot as usize).checked_sub(1)?).copied();
     let mut path_arena = weavepy_jit::PathArena::default();
@@ -4104,9 +5276,13 @@ fn inline_method_body(
         obj_global: &mut |_| None,
         cell: &mut |_| None,
         obj: &mut |_| false,
+        py_callee: &mut |_| false,
+        py_operator: &mut |_| false,
+        call_ret: &mut |_, _, _| None,
         local: &mut |_| None,
-        stack_iter: &mut |_| None,
+        stack_iter: &mut |_, _| None,
         pairs: &mut |_| None,
+        buf: &mut buf,
         entry_pc: None,
         carve_env: false,
         carved: None,
@@ -4114,18 +5290,39 @@ fn inline_method_body(
     };
     let tf = weavepy_jit::analyze_frame(code, &mut classify, &mut probes).ok()?;
     let body = weavepy_jit::InlineMethod::of(&tf, code.arg_count)?;
+    let body = resolve_fields(body, code.arg_count, receiver)?;
+    #[cfg(test)]
+    if body.field_stores().iter().any(|&store| store) {
+        crate::SCALAR_FIELD_UPDATE_IN_LINE.with(|hits| hits.set(hits.get() + 1));
+    }
+    Some(body)
+}
+
+/// `body` with the place of each field it uses, off the receiver in each
+/// parameter: `receiver` gives its fields and the version its class must
+/// have (`0` for a method's `self`).
+fn resolve_fields<'a>(
+    body: weavepy_jit::InlineMethod,
+    arg_count: u32,
+    receiver: impl Fn(u32) -> Option<(&'a [InlineField], u64)>,
+) -> Option<weavepy_jit::InlineMethod> {
     let at = body
         .field_names()
         .iter()
         .zip(body.field_lanes())
         .zip(body.field_receivers())
-        .map(|((name, &lane), &slot)| {
+        .zip(body.field_stores())
+        .map(|(((name, &lane), &slot), &store)| {
+            // (A store's site has its value's lane.)
             receiver(slot)
-                .and_then(|(fields, _)| fields.iter().find(|f| f.name == *name && f.lane == lane))
+                .and_then(|(fields, _)| {
+                    let mut fields = fields.iter();
+                    fields.find(|f| f.name == *name && (f.lane == lane || store))
+                })
                 .map_or(weavepy_jit::FieldAt::Unknown, |f| f.at)
         })
         .collect();
-    let vers = (0..code.arg_count)
+    let vers = (0..arg_count)
         .map(|slot| receiver(slot).map_or(0, |(_, ver)| ver))
         .collect();
     body.with_fields(at, vers)
@@ -4189,7 +5386,15 @@ fn math_builtin_ok(obj: &Object, attr: &str) -> bool {
     if b.name != attr {
         return false;
     }
-    matches!((b.call)(&[Object::Float(0.0)]), Ok(Object::Float(_)))
+    // (On 1.0, which every one of them takes.)
+    let Some(func) = weavepy_jit::MathFunc::from_attr(attr) else {
+        return false;
+    };
+    match (b.call)(&[Object::Float(1.0)]) {
+        Ok(Object::Float(_)) => func.ret() == JitType::Float,
+        Ok(Object::Int(_)) => func.ret() == JitType::Int,
+        _ => false,
+    }
 }
 
 /// The shared fingerprint body against an explicit receiver: classify
@@ -4244,7 +5449,14 @@ fn attr_fingerprint_obj(
         // lane per access — and an object-holding attribute is very
         // common (`self.constraints`, `self.cache`). Without this the
         // site stayed fully dynamic.
-        Object::Instance(_) | Object::None | Object::List(_) | Object::Dict(_) => JitType::Obj,
+        Object::Instance(_) | Object::None | Object::Dict(_) => JitType::Obj,
+        // (A load of a list of one kind keeps the list's own lane where a
+        // typed access, or a loop over it, follows.)
+        Object::List(l) if !store => list_elem_lane(&l.borrow())
+            .and_then(JitType::list_of)
+            .unwrap_or(JitType::Obj),
+        Object::List(_) => JitType::Obj,
+        Object::ByteArray(_) | Object::MemoryView(_) | Object::Tuple(_) if !store => JitType::Obj,
         Object::Str(_) => JitType::Str,
         Object::Bytes(_) => JitType::Bytes,
         _ => scalar_lane(v)?,
@@ -4307,6 +5519,16 @@ pub(crate) fn backedge_due(code: &Rc<CodeObject>) -> bool {
     !code.jit_hint.is_not_jitable() && !jit_off_for_process() && code.jit_hint.backedge_pending()
 }
 
+/// How many back edges [`backedge_due`] would say no to.
+#[inline]
+pub(crate) fn quiet_backedges(code: &CodeObject) -> u32 {
+    if code.jit_hint.is_not_jitable() || jit_off_for_process() {
+        u32::MAX
+    } else {
+        code.jit_hint.backedges_quiet()
+    }
+}
+
 pub(crate) fn note_backedge(code: &Rc<CodeObject>) -> bool {
     // RFC 0067 — same fast-out as `try_enter`: rejected code pays one
     // relaxed load per back edge, not a thread-local + map lookup. The
@@ -4359,16 +5581,23 @@ pub(crate) fn warm_compile(interp: &mut super::Interpreter, frame: &mut super::F
             // afterwards, even when pure-leaf calls skip frames).
             let interval = lean_warm_at();
             let sized = if st.range_budget {
-                size_budget(&frame.code)
+                size_budget(&frame.code).max(analysis_due_at(entry, &frame.code))
             } else {
                 0
+            };
+            let sized = if entry.wanted {
+                0
+            } else if frame.code.jit_hint.loop_free(&frame.code) {
+                sized.max(loop_free_calls(threshold))
+            } else {
+                sized
             };
             let need = if phase == CompilationPhase::Normal {
                 sized
             } else {
                 sized.max(interval.saturating_mul(IMPORT_THRESHOLD_FACTOR))
             };
-            if need > warm || phase != CompilationPhase::Normal {
+            if need > interval || phase != CompilationPhase::Normal {
                 entry.counter = entry.counter.saturating_add(interval);
                 if entry.counter < need {
                     let hint = &frame.code.jit_hint;
@@ -4402,8 +5631,11 @@ pub(crate) fn warm_compile(interp: &mut super::Interpreter, frame: &mut super::F
             |cls: &str, attr: &str| probe_ctor_field(interp_ref, frame_ref, cls, attr);
         let mut probe_cell = |idx: u32| probe_cell_lane(frame_ref, idx);
         let mut probe_obj = |slot: u32| probe_obj_live(frame_ref, slot);
-        let mut probe_iter = |depth: u32| probe_stack_iter_lane(frame_ref, depth);
+        let mut probe_py = |slot: u32| probe_py_callee(frame_ref, slot);
+        let mut probe_iter = |depth: u32, k: u32| probe_stack_iter_lane(frame_ref, depth, k);
         let mut probe_pairs = |slot: u32| probe_pair_lanes(frame_ref, slot);
+        let mut probe_buf = |slot: u32, path: &[String]| probe_buf_kind(frame_ref, slot, path);
+        let mut probe_walk = |slot: u32, path: &[String]| walk_attr_path(frame_ref, slot, path);
         let _ = st.get_compiled(
             &frame.code,
             0,
@@ -4421,8 +5653,11 @@ pub(crate) fn warm_compile(interp: &mut super::Interpreter, frame: &mut super::F
                 ctor_field: &mut probe_ctor_fld,
                 cell: &mut probe_cell,
                 obj_live: &mut probe_obj,
+                py_callee: &mut probe_py,
                 stack_iter: &mut probe_iter,
                 pairs: &mut probe_pairs,
+                buf: &mut probe_buf,
+                walk: &mut probe_walk,
             },
         );
     });
@@ -4525,6 +5760,21 @@ fn classify_global(obj: Option<&Object>) -> ResolvedGlobal {
         // Builtins reject attribute mutation, so identity (the entry
         // guard) implies unmodified call semantics.
         Some(Object::Builtin(b)) if b.name == "len" => ResolvedGlobal::LenBuiltin,
+        // The builtins with typed forms (`int` and `float` as the types
+        // or their function flavour). An extension's function of the same
+        // name carries its own mark in it, and a type's method binds.
+        Some(Object::Builtin(b))
+            if !b.binds_instance && weavepy_jit::PureFn::from_name(b.name).is_some() =>
+        {
+            weavepy_jit::PureFn::from_name(b.name)
+                .map_or(ResolvedGlobal::Opaque, ResolvedGlobal::PureBuiltin)
+        }
+        Some(Object::Type(t)) if Rc::ptr_eq(t, &crate::builtin_types::builtin_types().int_) => {
+            ResolvedGlobal::PureBuiltin(weavepy_jit::PureFn::Int)
+        }
+        Some(Object::Type(t)) if Rc::ptr_eq(t, &crate::builtin_types::builtin_types().float_) => {
+            ResolvedGlobal::PureBuiltin(weavepy_jit::PureFn::Float)
+        }
         // The canonical `list` type (builtins may hold the function
         // flavour): `list(range(...))` builds natively.
         Some(Object::Builtin(b)) if b.name == "list" => ResolvedGlobal::ListBuiltin,
@@ -4540,6 +5790,10 @@ fn classify_global(obj: Option<&Object>) -> ResolvedGlobal {
             if Rc::ptr_eq(t, &crate::builtin_types::builtin_types().enumerate_) =>
         {
             ResolvedGlobal::EnumerateBuiltin
+        }
+        Some(Object::Builtin(b)) if b.name == "zip" => ResolvedGlobal::ZipBuiltin,
+        Some(Object::Type(t)) if Rc::ptr_eq(t, &crate::builtin_types::builtin_types().zip_) => {
+            ResolvedGlobal::ZipBuiltin
         }
         Some(Object::Int(v)) => ResolvedGlobal::ConstInt(*v),
         Some(Object::Float(v)) => ResolvedGlobal::ConstFloat(v.to_bits()),
@@ -4572,7 +5826,7 @@ struct CallCtx {
     /// then `freevars`, shared with the interpreter `Frame`), read and
     /// written live by `wpjit_cell_get`/`_set`. Empty for frameless
     /// entries (the native call lanes exclude cell-bearing callees).
-    cells: Rc<Vec<Rc<GilRefCell<Object>>>>,
+    cells: crate::cells::Cells,
     /// A completed call's unrepresentable (or guard-invalidated) result,
     /// parked for the deopt-after-call reconstruction.
     parked: Option<Object>,
@@ -4600,6 +5854,10 @@ struct CallCtx {
     /// many of those held their object's last reference when it did.
     pins_counted: usize,
     last_ref_pins: usize,
+    /// The pin [`wpjit_call_py`]'s last call pushed fresh for its
+    /// object-lane result, the one new pin of the call (`u64::MAX` for
+    /// none): what [`wpjit_release_fresh`] may give back.
+    fresh_ret: u64,
     /// Set only when a helper is committed to a reconstruction exit.
     /// Generated code exits before another native operation can run.
     pin_pressure_exit: bool,
@@ -4638,6 +5896,13 @@ struct CallCtx {
     /// for reuse by its next call of the same callee (see
     /// `try_native_call`). Owns its handles; taken out while in use.
     child: Option<Box<CallCtx>>,
+    /// The context of the callee before that one: a loop that calls two
+    /// functions in turn has one for each (see [`quick_native_call`]).
+    spare: Option<Box<CallCtx>>,
+    /// The call this context, a [`Self::child`], is ready for.
+    quick: QuickCall,
+    /// The native frame a call through [`quick_native_call`] runs on.
+    ready: Option<Box<ReadyFrame>>,
     /// The executing thread's recursion-depth cell (see
     /// `crate::recursion::depth_cell`), resolved once per entry into
     /// native code and inherited by nested native calls.
@@ -4679,7 +5944,17 @@ struct CallCtx {
     /// object address (see [`pin_reusing`]): a loop over the same few
     /// objects reuses their pins instead of growing the table. Advisory;
     /// every hit is checked against the pin it names.
-    pin_memo: [u32; PIN_MEMO],
+    pin_memo: PinMemo,
+    /// Where the pin table last held each ASCII character's string (empty
+    /// until one is made, see [`wpjit_char_str`]): a hint, checked there.
+    char_pins: Vec<u32>,
+    /// Where dictionaries last had the keys looked up in them, by the
+    /// dictionary's and the key's low bits (empty until the first is
+    /// found): a hint, checked at the entry.
+    key_hints: Vec<u32>,
+    /// The pin last handed out for a list's element at each index (by
+    /// its low bits; see [`elem_memo_hit`]).
+    elem_memo: [u32; ELEM_MEMO],
     /// Python code inspected this activation's frame (its `f_locals`):
     /// the frame's locals were synced from the native buffers then, and
     /// the activation leaves native code after the call that did it,
@@ -4693,6 +5968,9 @@ struct CallCtx {
     /// activation shell the inspection found (a framed activation's are
     /// its frame's own).
     inspected_locals: std::cell::RefCell<Option<Rc<GilRefCell<Vec<Object>>>>>,
+    /// The state of the activation's method calls on builtin values (see
+    /// [`BoundLane`]).
+    bound: BoundLane,
     /// A frameless activation's frame object, made for its activation
     /// shell while a call ran (`sys._getframe()`): the interpreter
     /// continuation adopts it (see [`call_with_activation_shell`]).
@@ -4803,6 +6081,87 @@ pub(crate) fn sync_native_locals(locals: &Rc<GilRefCell<Vec<Object>>>) {
     });
 }
 
+/// One method-form load of a builtin value's method (`d.pop` of
+/// `d.pop(k)`) that tier 2 answers without building the bound method.
+///
+/// Tier 2 runs such a call as two operations, the load and the call. A
+/// builtin value's method table never changes and its lookup runs no
+/// code, so when the method is one the core loop's leaf lane runs in
+/// place, the load leaves the receiver where the bound method would go
+/// and arms this record, and the call at `call_pc` runs the builtin on
+/// the receiver and its arguments. An exit between the two rebuilds the
+/// bound method the interpreter expects there (see `rebuild_stack`).
+struct BoundSite {
+    /// The load's pc and its call's.
+    load_pc: u32,
+    call_pc: u32,
+    /// Whether the load's last run left its receiver for the call. Every
+    /// run of the load sets it, so it is exact whenever the call (which
+    /// only that load reaches) or an exit inside the pair reads it.
+    armed: bool,
+    /// The receiver kind (`builtins::method_memo_tag`) the rest is for.
+    tag: u8,
+    /// The leaf registry's generation `kind` was read at.
+    gen: u64,
+    builtin: Rc<crate::object::BuiltinFn>,
+    kind: super::LeafKind,
+}
+
+/// What an activation keeps for its method calls on builtin values.
+struct BoundLane {
+    /// The activation's deferred method loads (a handful at most).
+    sites: Vec<BoundSite>,
+    /// The builtin the last bound-method call ran as a leaf, with the
+    /// leaf registry's generation and its kind.
+    kind: Option<(Rc<crate::object::BuiltinFn>, u64, super::LeafKind)>,
+}
+
+impl BoundLane {
+    fn new() -> Self {
+        Self {
+            sites: Vec::new(),
+            kind: None,
+        }
+    }
+
+    /// The armed record of the load whose call is at `call_pc`.
+    #[inline(always)]
+    fn armed_call(&self, call_pc: u32) -> Option<&BoundSite> {
+        if self.sites.is_empty() {
+            return None;
+        }
+        self.sites.iter().find(|s| s.call_pc == call_pc && s.armed)
+    }
+
+    /// The armed record of the load at `load_pc`.
+    fn armed_load(&self, load_pc: u32) -> Option<&BoundSite> {
+        self.sites.iter().find(|s| s.load_pc == load_pc && s.armed)
+    }
+}
+
+/// The most deferred method loads an activation records.
+const BOUND_SITES_MAX: usize = 16;
+
+/// The size of [`CallCtx::elem_memo`].
+const ELEM_MEMO: usize = 32;
+
+/// The pin that holds `v`, a list's element at `idx`, when the pin last
+/// handed out for an element at that index (by its low bits) holds this
+/// very object: a loop over the same list finds each element's pin where
+/// its place in the list says, with no hashing of its address, whose
+/// sets a few objects a fixed stride apart can share and thrash. A hit
+/// is checked against the pin it names, as [`pin_memo_hit`]'s is.
+#[inline(always)]
+fn elem_memo_hit(v: &Object, idx: usize, pins: &PinTable, memo: &[u32; ELEM_MEMO]) -> Option<u64> {
+    let hint = memo[idx % ELEM_MEMO] as usize;
+    match (pins.get(hint), v) {
+        (Some(Pin::Obj(Object::Instance(p))), Object::Instance(i)) if Rc::ptr_eq(p, i) => {
+            Some(hint as u64)
+        }
+        _ => None,
+    }
+}
+
 /// The size of [`CallCtx::pin_memo`]: sets of [`PIN_MEMO_WAYS`] slots.
 const PIN_MEMO: usize = 64;
 
@@ -4823,7 +6182,8 @@ fn pin_identity(v: &Object) -> usize {
 }
 
 /// The [`CallCtx::pin_memo`] home entry for an object identity, whose set
-/// (`s ^ w` for each of [`PIN_MEMO_WAYS`]) it may sit in. The address is mixed multiplicatively: allocations a
+/// (`s ^ w` for each of [`PIN_MEMO_WAYS`], four entries that lie together)
+/// it may sit in. The address is mixed multiplicatively: allocations a
 /// fixed stride apart (a loop's few instances) would otherwise share
 /// entries, and each would evict the other on every read.
 #[inline]
@@ -4832,33 +6192,65 @@ fn pin_memo_slot(id: usize) -> usize {
         >> (usize::BITS - PIN_MEMO.trailing_zeros())
 }
 
-/// The identity of the object `pins[ix]` holds (`0` for none).
+/// Pin indices recently handed out, each beside a tag of the identity it
+/// was handed out for (see [`pin_memo_tag`]). A tag only screens: a match
+/// is checked against the pin it names, so a stale or colliding entry is a
+/// miss, and a miss compares the set's tags without reading any pin. An
+/// entry holds its tag beside its index, and a set's entries lie together
+/// (32 bytes): a lookup reads one stretch of memory, not one per field.
+#[derive(Clone, Copy)]
+struct PinMemo {
+    entries: [PinMemoEntry; PIN_MEMO],
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct PinMemoEntry {
+    tag: u32,
+    ix: u32,
+}
+
+impl PinMemo {
+    const EMPTY: PinMemo = PinMemo {
+        entries: [PinMemoEntry {
+            tag: 0,
+            ix: u32::MAX,
+        }; PIN_MEMO],
+    };
+}
+
+/// An identity's [`PinMemo`] tag (never `0`, which marks an unused entry).
 #[inline]
-fn pin_memo_holds(pins: &PinTable, ix: u32) -> usize {
-    match pins.get(ix as usize) {
-        Some(Pin::Obj(p)) => pin_identity(p),
-        Some(Pin::List(l, _)) => Rc::as_ptr(l) as usize,
-        None => 0,
-    }
+fn pin_memo_tag(id: usize) -> u32 {
+    ((id >> 3) as u32) | 1
+}
+
+/// The pin index in the entry of `id`'s set whose tag is its own, if one
+/// is (the identity's own entry first).
+#[inline]
+fn pin_memo_find(id: usize, memo: &PinMemo) -> Option<usize> {
+    let s = pin_memo_slot(id);
+    let tag = pin_memo_tag(id);
+    (0..PIN_MEMO_WAYS)
+        .map(|w| &memo.entries[s ^ w])
+        .find(|e| e.tag == tag)
+        .map(|e| e.ix as usize)
 }
 
 /// The pin that already holds this very object, when `memo` remembers
 /// one. A pin only owns its object, so two sites that pin the same object
 /// can share one.
 #[inline]
-fn pin_memo_hit(v: &Object, pins: &PinTable, memo: &[u32; PIN_MEMO]) -> Option<u64> {
+fn pin_memo_hit(v: &Object, pins: &PinTable, memo: &PinMemo) -> Option<u64> {
     let id = pin_identity(v);
     if id == 0 {
         return None;
     }
-    let s = pin_memo_slot(id);
-    (0..PIN_MEMO_WAYS).map(|w| s ^ w).find_map(|k| {
-        let hint = memo[k] as usize;
-        match pins.get(hint) {
-            Some(Pin::Obj(p)) if pin_identity(p) == id => Some(hint as u64),
-            _ => None,
-        }
-    })
+    let hint = pin_memo_find(id, memo)?;
+    match pins.get(hint) {
+        Some(Pin::Obj(p)) if pin_identity(p) == id => Some(hint as u64),
+        _ => None,
+    }
 }
 
 /// The pin that already holds this very list (a row of a nested list
@@ -4867,22 +6259,43 @@ fn pin_memo_hit(v: &Object, pins: &PinTable, memo: &[u32; PIN_MEMO]) -> Option<u
 fn list_pin_memo_hit(
     l: &Rc<crate::sync::RefCell<Vec<Object>>>,
     pins: &PinTable,
-    memo: &[u32; PIN_MEMO],
+    memo: &PinMemo,
 ) -> Option<u64> {
-    let s = pin_memo_slot(Rc::as_ptr(l) as usize);
-    (0..PIN_MEMO_WAYS).map(|w| s ^ w).find_map(|k| {
-        let hint = memo[k] as usize;
-        match pins.get(hint) {
-            Some(Pin::List(p, _)) if Rc::ptr_eq(p, l) => Some(hint as u64),
-            _ => None,
-        }
-    })
+    let hint = pin_memo_find(Rc::as_ptr(l) as usize, memo)?;
+    match pins.get(hint) {
+        Some(Pin::List(p, _)) if Rc::ptr_eq(p, l) => Some(hint as u64),
+        _ => None,
+    }
 }
 
-/// Remember that pin `ix` will hold `p`'s object: in its first entry,
-/// unless that one remembers another live object, then in its second.
+/// The pin that already holds the row `l`, a nested list's element at
+/// `idx`: the one last handed out for that place (see [`elem_memo_hit`]),
+/// or one the memo by identity remembers.
+#[inline(always)]
+fn row_memo_hit(
+    l: &Rc<crate::sync::RefCell<Vec<Object>>>,
+    idx: usize,
+    pins: &PinTable,
+    memo: &PinMemo,
+    places: &mut [u32; ELEM_MEMO],
+) -> Option<u64> {
+    let hint = places[idx % ELEM_MEMO];
+    match pins.get(hint as usize) {
+        Some(Pin::List(p, _)) if Rc::ptr_eq(p, l) => Some(u64::from(hint)),
+        _ => {
+            let bits = list_pin_memo_hit(l, pins, memo)?;
+            places[idx % ELEM_MEMO] = bits as u32;
+            Some(bits)
+        }
+    }
+}
+
+/// Remember that pin `ix` (the table's next) will hold `p`'s object: in
+/// this identity's own entry or a free one of its set (unused, or naming a
+/// pin past the table's end, which a cleared table left), else in one by
+/// the pin's index, so that a set's entries take turns.
 #[inline]
-fn pin_memo_note(p: &Pin, ix: usize, pins: &PinTable, memo: &mut [u32; PIN_MEMO]) {
+fn pin_memo_note(p: &Pin, ix: usize, memo: &mut PinMemo) {
     let id = match p {
         Pin::Obj(v) => pin_identity(v),
         Pin::List(l, _) => Rc::as_ptr(l) as usize,
@@ -4891,34 +6304,62 @@ fn pin_memo_note(p: &Pin, ix: usize, pins: &PinTable, memo: &mut [u32; PIN_MEMO]
         return;
     }
     let s = pin_memo_slot(id);
-    // A free entry of the set, or this identity's own; else one by the
-    // pin's index, so that a set's entries take turns.
+    let tag = pin_memo_tag(id);
     let k = (0..PIN_MEMO_WAYS)
         .map(|w| s ^ w)
         .find(|&k| {
-            matches!(pin_memo_holds(pins, memo[k]), 0) || pin_memo_holds(pins, memo[k]) == id
+            let e = &memo.entries[k];
+            e.tag == tag || e.tag == 0 || e.ix as usize >= ix
         })
         .unwrap_or(s ^ (ix % PIN_MEMO_WAYS));
-    memo[k] = ix as u32;
+    memo.entries[k] = PinMemoEntry { tag, ix: ix as u32 };
 }
 
 /// Pin `v` in `pins`, reusing the pin that already holds this very object
 /// (see [`pin_memo_hit`]); `None` at the pin cap.
 #[inline]
-fn pin_reusing(v: &Object, pins: &mut PinTable, memo: &mut [u32; PIN_MEMO]) -> Option<u64> {
-    if let Some(bits) = pin_memo_hit(v, pins, memo) {
-        return Some(bits);
+fn pin_reusing(v: &Object, pins: &mut PinTable, memo: &mut PinMemo) -> Option<u64> {
+    // (An instance whose only reference is `v`, a call's fresh result
+    // above all, has no pin to reuse: a pin holds a reference.)
+    let sole = matches!(v, Object::Instance(i) if Rc::strong_count(i) == 1);
+    if !sole {
+        if let Some(bits) = pin_memo_hit(v, pins, memo) {
+            return Some(bits);
+        }
     }
     if pins.len() >= RUNTIME_PIN_CAP || finalizes_on_release(v) {
         return None;
     }
     let p = Pin::Obj(v.clone());
-    pin_memo_note(&p, pins.len(), pins, memo);
+    pin_memo_note(&p, pins.len(), memo);
     pins.push(p);
     Some((pins.len() - 1) as u64)
 }
 
 impl CallCtx {
+    /// Ready a callee's context for its next activation of `nc`. The
+    /// handles and tables stay; a previous call left `parked` and `raised`
+    /// empty.
+    #[inline(always)]
+    fn reset_for(&mut self, nc: &NativeCallee) {
+        if !self.const_pins.is_empty() {
+            self.const_pins.clear();
+        }
+        self.pin_pressure_exit = false;
+        self.pin_limit = RUNTIME_PIN_SOFT_LIMIT;
+        self.pins_counted = 0;
+        self.last_ref_pins = 0;
+        if !self.obj_global_pins.is_empty() {
+            self.obj_global_pins.clear();
+        }
+        self.cf = StdRc::as_ptr(&nc.cf);
+        self.dirty = false;
+        self.interp_calls = 0;
+        self.dyn_py_calls = 0;
+        self.native_calls = 0;
+        self.polls = 0;
+    }
+
     fn temporary_pin_limit_reached(&self) -> bool {
         self.pins.len().saturating_sub(self.entry_pin_count) >= self.pin_limit
     }
@@ -4935,6 +6376,10 @@ impl CallCtx {
         self.table_gen = gen;
         self.native = resolved_native_table(self.code_ptr);
         self.method_native = resolved_method_native_table(self.code_ptr);
+        // (They were made ready for the old tables' callees.)
+        for c in [&mut self.child, &mut self.spare].into_iter().flatten() {
+            c.quick = QuickCall::NONE;
+        }
         true
     }
 }
@@ -4958,7 +6403,7 @@ fn guards_hold(
     // (A call that installed a trace function or monitoring events, as
     // `pdb.set_trace` does, leaves the rest of the loop to the
     // interpreter, which reports them.)
-    if guard_snapshot.introspected.get() != 0 || crate::trace::any_observers_active() {
+    if guard_snapshot.introspected.get() != 0 || crate::trace::any_watchers_active() {
         return false;
     }
     // SAFETY (stamp reads): GIL-serialized raw reads of the dicts'
@@ -4973,7 +6418,7 @@ fn guards_hold(
         // A rebinding in place leaves the stamps alone (see `STORE_GLOBAL`).
         crate::object::global_value_epoch(),
     );
-    if (guard_snapshot.last_ok.get() != key || interp.globals_missing_any.get())
+    if (guard_snapshot.last_ok.get() != key || interp.globals_missing_gate())
         && !global_guards_hold(interp, globals, builtins, guard_snapshot, key)
     {
         return false;
@@ -4984,6 +6429,32 @@ fn guards_hold(
             .defaults
             .iter()
             .any(|f| defaults_overridden(f))
+}
+
+/// Whether nothing [`guards_hold`] found holding for the namespaces has
+/// changed since, going by their stamps; it has more to look at.
+#[inline(always)]
+fn stamps_hold(
+    interp: &super::Interpreter,
+    globals: &Rc<GilRefCell<DictData>>,
+    builtins: &Rc<GilRefCell<DictData>>,
+    guard_snapshot: &GuardSnapshot,
+) -> bool {
+    let last = guard_snapshot.last_ok.get();
+    // SAFETY: as in [`guards_hold`].
+    let stamps = unsafe {
+        (
+            (*globals.as_ptr()).mutation_stamp(),
+            (*builtins.as_ptr()).mutation_stamp(),
+        )
+    };
+    guard_snapshot.introspected.get() == 0
+        && last.0 == Rc::as_ptr(globals) as usize
+        && last.1 == stamps.0
+        && last.2 == Rc::as_ptr(builtins) as usize
+        && last.3 == stamps.1
+        && last.4 == crate::object::global_value_epoch()
+        && !interp.globals_missing_gate()
 }
 
 /// [`guards_hold`]'s globals, resolved name by name (and remembered as
@@ -5034,9 +6505,10 @@ fn callee_guards_hold(
             // is memoised on `attr_version`, so an unchanged class
             // revalidates with a version compare.
             Object::Type(t) => {
-                let ver = t.attr_version.get();
+                let ver = t.attr_version.peek();
                 let memo = ctor_vers.get(i);
-                if memo.is_some_and(|m| m.get() == ver) && ctor_still_inits_with(t, ver, code_snap)
+                if memo.is_some_and(|m| m.get() == ver)
+                    && ctor_still_inits_with(t, ver.key(), code_snap)
                 {
                     continue;
                 }
@@ -5048,7 +6520,8 @@ fn callee_guards_hold(
                     return false;
                 }
                 if let Some(m) = memo {
-                    m.set(ver);
+                    // (The constructor's shape: no plain value.)
+                    m.set(ver.quiet());
                 }
             }
             _ => return false,
@@ -5327,7 +6800,7 @@ unsafe extern "C" fn wpjit_poll(frame: *mut JitFrame) -> i64 {
         }
     }
     crate::gil::yield_checkpoint();
-    if crate::hot_gates::load() != 0 || crate::trace::any_observers_active() {
+    if crate::hot_gates::load() != 0 || crate::trace::any_watchers_active() {
         return 1;
     }
     // SAFETY: see wpjit_call_py — same live-buffer contract; `ctx` is
@@ -5373,6 +6846,7 @@ fn lane_tag(t: JitType) -> u32 {
         JitType::Obj => SlotTag::ObjPin as u32,
         JitType::ListInt
         | JitType::ListFloat
+        | JitType::ListBool
         | JitType::ListObj
         | JitType::ListListFloat
         | JitType::ListListInt => SlotTag::ListPin as u32,
@@ -5384,7 +6858,7 @@ fn lane_tag(t: JitType) -> u32 {
 /// `None` singleton is the nullable lane's `-1`; an instance pins into
 /// the caller's table (capped), reusing the pin that already holds it
 /// (a method returning `self`). Anything else can't ride the lane.
-fn obj_ret_bits(v: &Object, pins: &mut PinTable, memo: &mut [u32; PIN_MEMO]) -> Option<u64> {
+fn obj_ret_bits(v: &Object, pins: &mut PinTable, memo: &mut PinMemo) -> Option<u64> {
     match v {
         Object::None => Some(u64::MAX),
         Object::Instance(_) => pin_reusing(v, pins, memo),
@@ -5518,7 +6992,7 @@ fn scalar_update_class_value_stable(receiver: &Object, name: &str, ver: u64) -> 
                     | Object::Complex(_)
             )
         )
-        && cls.attr_version.get() == ver
+        && cls.attr_version.peek() == ver
 }
 
 /// [`scalar_update_class_value_stable`] for a `__slots__` member: the
@@ -5535,7 +7009,7 @@ fn scalar_update_slot_stable(receiver: &Object, name: &str, ver: u64) -> bool {
     cls.native_kind.get() == 0
         && super::Interpreter::default_getattribute(&cls)
         && matches!(cls.lookup(name), Some(Object::SlotDescriptor(sd)) if sd.name == name)
-        && cls.attr_version.get() == ver
+        && cls.attr_version.peek() == ver
 }
 
 fn scalar_field_update_plan(
@@ -5681,7 +7155,7 @@ unsafe fn native_scalar_field_update(
     #[cfg(test)]
     crate::SCALAR_FIELD_UPDATE_ATTEMPTS.with(|hits| hits.set(hits.get() + 1));
     if crate::gil::free_threading_enabled()
-        || crate::trace::any_observers_active()
+        || crate::trace::any_watchers_active()
         || crate::capi_watchers::dicts_active()
         || crate::object::exotic_str_keys_possible()
     {
@@ -5698,7 +7172,7 @@ unsafe fn native_scalar_field_update(
         return None;
     };
     let cls = inst.cls_raw();
-    if cls.attr_version.get() != guard.ver
+    if cls.attr_version.peek() != guard.ver
         || cls.native_kind.get() != 0
         || !super::Interpreter::default_getattribute(cls)
     {
@@ -5766,7 +7240,9 @@ unsafe fn native_scalar_field_update(
 /// have just held, so what compiled code still checks per call (the
 /// receiver's class version and split names, the shadow bound, the code
 /// identity, the observer and key gates) is all that can change. A split
-/// field and the plain increments only; anything else stays unarmed.
+/// field, or a `__slots__` member of a class whose instances have no
+/// dictionary (so none can shadow the method's name), and the plain
+/// increments only; anything else stays unarmed.
 fn arm_update(entry: &MethodEntry, nc: &NativeCallee, receiver: &Object, argc: u32) {
     let Some(plan) = nc.scalar_update.as_deref() else {
         return;
@@ -5782,24 +7258,36 @@ fn arm_update(entry: &MethodEntry, nc: &NativeCallee, receiver: &Object, argc: u
         return;
     };
     let cls = inst.cls_raw();
-    let Some(keys) = cls.shared_keys.get() else {
-        return;
-    };
     let (from_arg, inc) = match (plan.increment, argc) {
         (Some(inc), 0) => (0, inc),
         (None, 1) => (1, 0),
         _ => return,
     };
-    if guard.split_idx == u32::MAX
-        || guard.ver != entry.ver
-        || cls.attr_version.get() != entry.ver
-        || !matches!(guard.storage, AttrStorage::Indexed(i) if i == guard.split_idx)
+    if guard.split_idx == u32::MAX || guard.ver != entry.ver || cls.attr_version.peek() != entry.ver
     {
         return;
     }
-    let shadow = keys.names_before(&entry.name, entry.name_hash);
     let u = &entry.update;
-    u.shadow.set(u32::try_from(shadow).unwrap_or(0));
+    if guard.split_idx & weavepy_jit::SLOT_FIELD != 0 {
+        // A member slot, at its position in the class's layout.
+        if guard.slot_layout == 0
+            || !entry.no_dict
+            || !cls.forbids_dict
+            || !matches!(guard.storage, AttrStorage::Slot(_))
+        {
+            return;
+        }
+        u.layout.set(guard.slot_layout);
+    } else {
+        let Some(keys) = cls.shared_keys.get() else {
+            return;
+        };
+        if !matches!(guard.storage, AttrStorage::Indexed(i) if i == guard.split_idx) {
+            return;
+        }
+        let shadow = keys.names_before(&entry.name, entry.name_hash);
+        u.shadow.set(u32::try_from(shadow).unwrap_or(0));
+    }
     u.from_arg.set(from_arg);
     u.inc.set(inc);
     u.code_at.set(func.code.as_ptr() as usize);
@@ -5929,7 +7417,9 @@ unsafe fn call_py_with_gaps(
 ///
 /// Same contract as [`wpjit_call_py`] — `jf`/`ctx` are the live,
 /// exclusive buffers of the current native activation and `argc`
-/// entries of the marshal buffers are initialized. `nc` must have been
+/// entries of the marshal buffers are initialized. `key` is
+/// [`QuickCall::key`]'s for the site when `nc` is its table's entry, and
+/// `u32::MAX` otherwise. `nc` must have been
 /// resolved from this thread's tier cache (its `CompiledFrame` is
 /// backed by the thread's engine).
 #[allow(clippy::too_many_lines)]
@@ -5941,6 +7431,7 @@ unsafe fn try_native_call(
     argc: u32,
     expect_tag: u32,
     recv: Option<&Object>,
+    key: u32,
 ) -> Option<i64> {
     // Deep native call trees have no back edges, so this is their poll
     // point (RFC 0067 WS2): hand the GIL off inline; route pending
@@ -5951,7 +7442,7 @@ unsafe fn try_native_call(
         interp.gil_countdown = crate::gil::GIL_CHECK_INTERVAL;
         crate::gil::yield_checkpoint();
     }
-    if crate::hot_gates::load() != 0 || crate::trace::any_observers_active() {
+    if crate::hot_gates::load() != 0 || crate::trace::any_watchers_active() {
         return None;
     }
     // A callee retired since this activation resolved its callee table
@@ -5960,6 +7451,12 @@ unsafe fn try_native_call(
     // moves, and a chronic side-exiter would otherwise keep paying an
     // entry plus a full frame materialization per call.
     if nc.code.jit_hint.is_not_jitable() {
+        return None;
+    }
+    // A recursive tree walk (`count(node.l)`) costs its native levels a
+    // callee context, pins and buffers each: the interpreter path hands it
+    // to the frame JIT's direct calls, which run it in a third of that.
+    if nc.frame_jit_recursion {
         return None;
     }
     // RFC 0073 WS5 — an under-arity call site splices the missing
@@ -6108,7 +7605,11 @@ unsafe fn try_native_call(
     // the tests of these calls keep them native.) Not a body working on
     // floats in their lanes, which the frame JIT would box (see
     // `float_work`).
-    if !pure_leaf && !nc.float_work && nc.code.jit_hint.loop_free(&nc.code) && call_dense_retires()
+    // (Not a body whose loops measured short, though the frame JIT takes
+    // those from its own callers: a kernel that builds a list and tests
+    // it before a loop that seldom runs reads as short too, and costs a
+    // third less called from here than as the frame JIT's body.)
+    if !pure_leaf && !nc.float_work && call_dense_retires() && nc.code.jit_hint.loop_free(&nc.code)
     {
         ctx.dyn_py_calls = ctx.dyn_py_calls.saturating_add(1);
     }
@@ -6171,34 +7672,26 @@ unsafe fn try_native_call(
     // is sound), else a fresh one. Reuse resets only the per-activation
     // state; the handles and resolved tables carry over (stale tables
     // re-resolve on demand, as for any long-lived activation).
-    let reusable = ctx.child.as_deref().is_some_and(|c| {
-        c.code_ptr == callee_key
-            && StdRc::ptr_eq(&c.callees, &nc.callees)
-            && StdRc::ptr_eq(&c.guard_snapshot, &nc.snap)
-            && Rc::ptr_eq(&c.globals, &nc.func.globals)
-            && Rc::ptr_eq(&c.builtins, &nc.func.builtins)
-    });
+    let suits = |c: &Option<Box<CallCtx>>| {
+        c.as_deref().is_some_and(|c| {
+            c.code_ptr == callee_key
+                && StdRc::ptr_eq(&c.callees, &nc.callees)
+                && StdRc::ptr_eq(&c.guard_snapshot, &nc.snap)
+                && Rc::ptr_eq(&c.globals, &nc.func.globals)
+                && Rc::ptr_eq(&c.builtins, &nc.func.builtins)
+        })
+    };
+    let mut reusable = suits(&ctx.child);
+    if !reusable && suits(&ctx.spare) {
+        std::mem::swap(&mut ctx.child, &mut ctx.spare);
+        reusable = true;
+    }
     let mut child: Box<CallCtx> = if reusable {
         let mut c = ctx.child.take().expect("checked above");
-        // (A previous call left `parked`/`raised` empty.)
-        if !c.const_pins.is_empty() {
-            c.const_pins.clear();
-        }
-        c.pin_pressure_exit = false;
-        c.pin_limit = RUNTIME_PIN_SOFT_LIMIT;
-        c.pins_counted = 0;
-        c.last_ref_pins = 0;
-        if !c.obj_global_pins.is_empty() {
-            c.obj_global_pins.clear();
-        }
-        c.cf = StdRc::as_ptr(&nc.cf);
-        c.dirty = false;
-        c.interp_calls = 0;
-        c.dyn_py_calls = 0;
-        c.native_calls = 0;
-        c.polls = 0;
+        c.reset_for(nc);
         c
     } else {
+        ctx.spare = ctx.child.take();
         fresh_child(ctx, nc, callee_key)
     };
     // The callee's pins: the receiver, then the arguments' objects (the
@@ -6207,8 +7700,9 @@ unsafe fn try_native_call(
     if !pins.is_empty() {
         pins.clear();
     }
+    reserve_own_pins(pins, &nc.cf);
     if let Some(r) = recv {
-        // The receiver slot carries pin index 0 (`take_u64` zeroed it).
+        locals_buf[0] = pins.len() as u64;
         pins.push(Pin::Obj(r.clone()));
     }
     for j in 0..argc_usize {
@@ -6266,6 +7760,10 @@ unsafe fn try_native_call(
         };
     }
     child.entry_pin_count = child.pins.len();
+    // (Another code object's pcs.)
+    if !child.bound.sites.is_empty() {
+        child.bound.sites.clear();
+    }
     child.interp = ctx.interp;
     let nctx: &mut CallCtx = &mut child;
     let mut njf = JitFrame {
@@ -6287,78 +7785,21 @@ unsafe fn try_native_call(
     // SAFETY: the buffers are sized per the compiled frame's analysis
     // (the same invariants `enter_compiled` documents); the engine
     // backing `nc.cf` lives in this thread's `JIT` state for the
-    // process lifetime; `nctx` outlives the call. The stack-growth
-    // discipline mirrors `run_until_yield_or_return`: grow in segments
-    // (probed every few nested levels — a native call level is far
-    // smaller than the red zone divided by the probe interval), except
-    // on a greenlet's dedicated (large, non-growable) stack.
-    let status = if recursion_guard.depth() % 4 != 0
-        || crate::stdlib::greenlet_native::on_greenlet_stack()
-    {
-        unsafe { nc.cf.enter(&raw mut njf) }
-    } else {
-        stacker::maybe_grow(512 * 1024, 8 * 1024 * 1024, || unsafe {
-            nc.cf.enter(&raw mut njf)
-        })
-    };
+    // process lifetime; `nctx` outlives the call.
+    let status = unsafe { enter_callee(&nc.cf, &raw mut njf, recursion_guard.depth()) };
     end_introspection(&child);
 
-    // The common returns, from a callee that ran no Python (nothing needs
-    // revalidating): a scalar in the expected lane, or `None` or an
-    // instance on the object lane where the site takes `None` (the
-    // procedure shape) or an object.
     if status == JitStatus::Returned && !child.dirty {
-        let expect = SlotTag::from_raw(expect_tag);
-        let ret = if njf.ret_tag == expect_tag
-            && matches!(
-                expect,
-                SlotTag::Int | SlotTag::Float | SlotTag::Bool | SlotTag::None
-            ) {
-            Some(njf.ret_bits)
-        } else if njf.ret_tag == SlotTag::ObjPin as u32 && njf.ret_bits == u64::MAX {
-            // `None`.
-            match expect {
-                SlotTag::None => Some(0),
-                SlotTag::ObjPin => Some(u64::MAX),
-                _ => None,
-            }
-        } else if njf.ret_tag == SlotTag::ObjPin as u32 && expect == SlotTag::ObjPin {
-            // An instance pins into this activation's table (a method
-            // returning `self` finds its existing pin).
-            match child.pins.get(njf.ret_bits as usize) {
-                Some(Pin::Obj(v @ Object::Instance(_))) => {
-                    pin_reusing(v, &mut ctx.pins, &mut ctx.pin_memo)
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-        if let Some(bits) = ret {
-            note_callee_exit(&nc.art, &nc.code, &child);
+        if let Some(bits) = plain_return(&njf, expect_tag, &child, ctx) {
             if !inline_bufs {
                 put_u64(u64_buf);
                 put_u32(u32_buf);
             }
-            child.pins.clear();
-            ctx.child = Some(child);
-            // An argument the callee held last died with its pins: the
-            // caller leaves native code after the call, so the queued
-            // finalizer runs before its next instruction, as the
-            // interpreter's own call runs it.
-            if finalizer_queued() {
-                ctx.parked = Some(match expect {
-                    SlotTag::Int | SlotTag::Float | SlotTag::Bool => unpack(bits, expect_tag),
-                    SlotTag::ObjPin if bits != u64::MAX => unpack_pins(bits, expect_tag, &ctx.pins),
-                    _ => Object::None,
-                });
-                return Some(CallStatus::Boxed as i64);
-            }
-            jf.ret_bits = bits;
-            jf.ret_tag = expect_tag;
-            return Some(CallStatus::Ok as i64);
+            child.make_ready(nc, key, argc_usize, offset);
+            return Some(settle_plain_return(jf, ctx, nc, child, bits, expect_tag));
         }
     }
+    child.quick = QuickCall::NONE;
     // SAFETY: as above; the buffers are the ones the callee ran on.
     let status = unsafe {
         finish_native_call(
@@ -6383,6 +7824,421 @@ unsafe fn try_native_call(
         put_u32(u32_buf);
     }
     Some(status)
+}
+
+/// How many arguments (a method's receiver aside) a [`QuickCall`] takes.
+const QUICK_ARGS: usize = 6;
+
+/// What an earlier native call through the same call site settled about the
+/// next one (see [`quick_native_call`]): it belongs to the callee's
+/// context, which the caller keeps.
+#[derive(Clone, Copy)]
+struct QuickCall {
+    /// The site's token in the caller's callee table, or in its method
+    /// table with [`QuickCall::METHOD`] set. The table entry the token
+    /// names is the callee the context was made for: a caller that takes
+    /// new tables forgets this.
+    key: u32,
+    argc: u32,
+    /// The callee is a short body without a loop, which the caller is
+    /// charged for (see `try_native_call`).
+    charge: bool,
+    /// Whether an argument is a pin.
+    pinned: bool,
+    /// Whether the namespaces' stamps are all that `guards_hold` has to
+    /// look at.
+    stamps: bool,
+    /// The arguments' lanes.
+    tags: [u32; QUICK_ARGS],
+}
+
+/// A callee's native frame, set up but for its arguments, and its buffers.
+struct ReadyFrame {
+    jf: JitFrame,
+    buf: Vec<u64>,
+}
+
+impl QuickCall {
+    const METHOD: u32 = 1 << 31;
+    /// In `key`: a call of this callee doesn't suit the lane.
+    const REFUSED: u32 = 1 << 30;
+    const NONE: Self = Self {
+        key: u32::MAX,
+        argc: 0,
+        charge: false,
+        pinned: false,
+        stamps: false,
+        tags: [0; QUICK_ARGS],
+    };
+}
+
+impl CallCtx {
+    /// After a call of `nc` that needed nothing special: let the site's
+    /// next one, with the same number of arguments, take
+    /// [`quick_native_call`].
+    #[inline]
+    fn make_ready(self: &mut Box<Self>, nc: &NativeCallee, key: u32, argc: usize, offset: usize) {
+        if key == u32::MAX {
+            self.quick = QuickCall::NONE;
+        } else if self.quick.key & !QuickCall::REFUSED != key || self.quick.argc as usize != argc {
+            self.quick = self.readied(nc, key, argc, offset).unwrap_or(QuickCall {
+                key: key | QuickCall::REFUSED,
+                argc: argc as u32,
+                ..QuickCall::NONE
+            });
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn readied(
+        self: &mut Box<Self>,
+        nc: &NativeCallee,
+        key: u32,
+        argc: usize,
+        offset: usize,
+    ) -> Option<QuickCall> {
+        if argc > QUICK_ARGS
+            || argc + offset != nc.code.arg_count as usize
+            || nc.ctor.is_some()
+            || nc.scalar_update.is_some()
+            || nc.cf.own_pins != 0
+            || (offset == 0 && nc.cf.is_scalar_leaf())
+            || nc.code.jit_hint.pure_leaf() != Some(false)
+        {
+            return None;
+        }
+        let mut tags = [0; QUICK_ARGS];
+        for (j, tag) in tags.iter_mut().take(argc).enumerate() {
+            *tag = lane_tag(nc.cf.local_types.get(j + offset).copied().flatten()?);
+        }
+        // The callee's locals, stack and call arguments, and the tags of
+        // the last two (two to a word).
+        let n_locals = nc.cf.n_locals as usize;
+        let cap = nc.cf.max_stack as usize + 1;
+        let args = (nc.cf.max_call_args as usize).max(1);
+        let mut buf = vec![0u64; n_locals + cap + args + (cap + args).div_ceil(2)];
+        let locals = buf.as_mut_ptr();
+        // SAFETY: `buf` has room for the regions, in this order.
+        let jf = unsafe {
+            let stack_spill = locals.add(n_locals);
+            let call_args = stack_spill.add(cap);
+            let stack_tags = call_args.add(args).cast::<u32>();
+            JitFrame {
+                locals,
+                n_locals: nc.cf.n_locals,
+                entry_pc: 0,
+                ret_bits: 0,
+                ret_tag: 0,
+                deopt_pc: 0,
+                stack_spill,
+                stack_tags,
+                stack_len: 0,
+                stack_cap: cap as u32,
+                // (The box stays where it is while it's anyone's child.)
+                ctx: std::ptr::from_mut::<CallCtx>(&mut **self).cast::<u8>(),
+                call_args,
+                call_tags: stack_tags.add(cap),
+                poll_left: weavepy_jit::JIT_POLL_STRIDE,
+            }
+        };
+        self.ready = Some(Box::new(ReadyFrame { jf, buf }));
+        let pin = |t: &u32| *t == SlotTag::ObjPin as u32 || *t == SlotTag::ListPin as u32;
+        Some(QuickCall {
+            key,
+            argc: argc as u32,
+            charge: !nc.float_work && nc.code.jit_hint.loop_free(&nc.code),
+            pinned: tags[..argc].iter().any(pin),
+            stamps: nc.callees.is_empty() && nc.math.is_empty() && nc.snap.defaults.is_empty(),
+            tags,
+        })
+    }
+}
+
+/// [`try_native_call`] for a call site whose last call went to the same
+/// callee: `ctx.child` is that callee's context, and [`QuickCall`] has what
+/// the general path looks up. `None` has touched nothing.
+///
+/// # Safety
+///
+/// As [`try_native_call`]; `ctx.child.quick.key` names `nc`.
+#[inline]
+unsafe fn quick_native_call(
+    jf: &mut JitFrame,
+    ctx: &mut CallCtx,
+    interp: &mut super::Interpreter,
+    nc: &NativeCallee,
+    expect_tag: u32,
+    recv: Option<&Object>,
+) -> Option<i64> {
+    // (The poll is the general path's.)
+    if interp.gil_countdown <= 1
+        || crate::hot_gates::load() != 0
+        || crate::trace::any_watchers_active()
+        || nc.code.jit_hint.is_not_jitable()
+    {
+        return None;
+    }
+    let quick = &ctx.child.as_deref()?.quick;
+    let argc = quick.argc as usize;
+    let offset = usize::from(recv.is_some());
+    for (j, want) in quick.tags.iter().enumerate().take(argc) {
+        // SAFETY: `argc` marshaled entries are live.
+        let (bits, tag) = unsafe { (*jf.call_args.add(j), *jf.call_tags.add(j)) };
+        if tag != *want {
+            return None;
+        }
+        if !quick.pinned {
+            continue;
+        }
+        if tag == SlotTag::ObjPin as u32 {
+            if bits != u64::MAX && !matches!(ctx.pins.get(bits as usize), Some(Pin::Obj(_))) {
+                return None;
+            }
+        } else if tag == SlotTag::ListPin as u32 {
+            let lane = nc.cf.local_types[j + offset].and_then(JitType::elem_lane);
+            if !matches!(ctx.pins.get(bits as usize), Some(Pin::List(_, e)) if Some(*e) == lane) {
+                return None;
+            }
+        }
+    }
+    if !(quick.stamps && stamps_hold(interp, &nc.func.globals, &nc.func.builtins, &nc.snap)) {
+        let same_ns = StdRc::ptr_eq(&nc.snap, &ctx.guard_snapshot)
+            && Rc::ptr_eq(&nc.func.globals, &ctx.globals);
+        if !same_ns
+            && !guards_hold(
+                interp,
+                &nc.func.globals,
+                &nc.func.builtins,
+                &nc.snap,
+                &nc.callees,
+                &nc.math,
+            )
+        {
+            return None;
+        }
+    }
+    let (charge, pinned) = (quick.charge, quick.pinned);
+    let recursion_guard = match crate::recursion::enter_with(ctx.depth_cell) {
+        crate::recursion::Enter::Ok(g) => g,
+        crate::recursion::Enter::Overflow => return None,
+    };
+    let mut child = ctx.child.take()?;
+    interp.gil_countdown -= 1;
+    native_stat(|s| s.calls.set(s.calls.get() + 1));
+    ctx.interp_calls = ctx.interp_calls.saturating_add(1);
+    if charge && call_dense_retires() {
+        ctx.dyn_py_calls = ctx.dyn_py_calls.saturating_add(1);
+    }
+    child.reset_for(nc);
+    let pins = &mut child.pins;
+    if !pins.is_empty() {
+        pins.clear();
+    }
+    let njf: *mut JitFrame = match child.ready.as_deref_mut() {
+        Some(ready) => &raw mut ready.jf,
+        None => unreachable!("a quick call's context has its frame"),
+    };
+    // SAFETY: the frame is the context's own, which stays where it is; its
+    // buffer has the callee's locals.
+    let (locals, n_locals) = unsafe {
+        (*njf).ret_tag = 0;
+        (*njf).stack_len = 0;
+        (*njf).poll_left = weavepy_jit::JIT_POLL_STRIDE;
+        ((*njf).locals, (*njf).n_locals as usize)
+    };
+    if let Some(r) = recv {
+        // SAFETY: a method's callee has its receiver's local.
+        unsafe { *locals = 0 };
+        pins.push(Pin::Obj(r.clone()));
+    }
+    for j in 0..argc {
+        // SAFETY: as above.
+        let (bits, tag) = unsafe { (*jf.call_args.add(j), *jf.call_tags.add(j)) };
+        let bits = if pinned
+            && ((tag == SlotTag::ObjPin as u32 && bits != u64::MAX)
+                || tag == SlotTag::ListPin as u32)
+        {
+            let pin = match &ctx.pins[bits as usize] {
+                Pin::Obj(o) => Pin::Obj(o.clone()),
+                Pin::List(l, e) => Pin::List(l.clone(), *e),
+            };
+            pins.push(pin);
+            pins.len() as u64 - 1
+        } else {
+            bits
+        };
+        // SAFETY: the parameters are the first locals.
+        unsafe { *locals.add(offset + j) = bits };
+    }
+    for j in offset + argc..n_locals {
+        // (Volatile, so that a few stores don't become a call of `memset`.)
+        // SAFETY: as above.
+        unsafe { locals.add(j).write_volatile(0) };
+    }
+    child.entry_pin_count = child.pins.len();
+    if !child.bound.sites.is_empty() {
+        child.bound.sites.clear();
+    }
+    child.interp = ctx.interp;
+    // SAFETY: as in [`try_native_call`].
+    let status = unsafe { enter_callee(&nc.cf, njf, recursion_guard.depth()) };
+    // SAFETY: the callee is done with it.
+    let njf = unsafe { &*njf };
+    end_introspection(&child);
+    if status == JitStatus::Returned && !child.dirty {
+        if let Some(bits) = plain_return(njf, expect_tag, &child, ctx) {
+            return Some(settle_plain_return(jf, ctx, nc, child, bits, expect_tag));
+        }
+    }
+    // (Whatever this was, the next call goes the general way.)
+    child.quick = QuickCall::NONE;
+    let Some(ready) = child.ready.take() else {
+        unreachable!("a quick call's context has its frame");
+    };
+    let (njf, cap) = (&ready.jf, ready.jf.stack_cap as usize);
+    // SAFETY: as in [`try_native_call`]; the regions are the buffer's.
+    let status = unsafe {
+        finish_native_call(
+            jf,
+            ctx,
+            interp,
+            nc,
+            child,
+            NativeExit {
+                status,
+                njf,
+                locals: std::slice::from_raw_parts(njf.locals, n_locals),
+                spill: std::slice::from_raw_parts(njf.stack_spill, cap),
+                tags: std::slice::from_raw_parts(njf.stack_tags, cap),
+                expect_tag,
+            },
+            recursion_guard,
+        )
+    };
+    drop(ready.buf);
+    Some(status)
+}
+
+/// Enter a native callee's compiled code. The stack-growth discipline
+/// mirrors `run_until_yield_or_return`: grow in segments (probed every few
+/// nested levels: a native call level is far smaller than the red zone
+/// divided by the probe interval), except on a greenlet's dedicated (large,
+/// non-growable) stack.
+///
+/// # Safety
+///
+/// `njf` and its buffers are sized for `cf`, and its context is live.
+#[inline(always)]
+unsafe fn enter_callee(cf: &CompiledFrame, njf: *mut JitFrame, depth: usize) -> JitStatus {
+    if depth & 3 != 0 || crate::stdlib::greenlet_native::on_greenlet_stack() {
+        // SAFETY: the caller's contract.
+        unsafe { cf.enter(njf) }
+    } else {
+        // SAFETY: as above.
+        stacker::maybe_grow(512 * 1024, 8 * 1024 * 1024, || unsafe { cf.enter(njf) })
+    }
+}
+
+/// The common returns, from a callee that ran no Python (nothing needs
+/// revalidating): a scalar in the expected lane, or `None` or an instance
+/// on the object lane where the site takes `None` (the procedure shape) or
+/// an object. The caller's bits for it.
+#[inline(always)]
+fn plain_return(
+    njf: &JitFrame,
+    expect_tag: u32,
+    child: &CallCtx,
+    ctx: &mut CallCtx,
+) -> Option<u64> {
+    let expect = SlotTag::from_raw(expect_tag);
+    if njf.ret_tag == expect_tag
+        && matches!(
+            expect,
+            SlotTag::Int | SlotTag::Float | SlotTag::Bool | SlotTag::None
+        )
+    {
+        Some(njf.ret_bits)
+    } else if njf.ret_tag == SlotTag::ObjPin as u32 && njf.ret_bits == u64::MAX {
+        // `None`.
+        match expect {
+            SlotTag::None => Some(0),
+            SlotTag::ObjPin => Some(u64::MAX),
+            _ => None,
+        }
+    } else if njf.ret_tag == SlotTag::ObjPin as u32 && expect == SlotTag::ObjPin {
+        // An instance pins into this activation's table (a method
+        // returning `self` finds its existing pin).
+        match child.pins.get(njf.ret_bits as usize) {
+            Some(Pin::Obj(v @ Object::Instance(_))) => {
+                pin_reusing(v, &mut ctx.pins, &mut ctx.pin_memo)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// Hand the caller what [`plain_return`] found, and keep the callee's
+/// context for the next call.
+#[inline(always)]
+fn settle_plain_return(
+    jf: &mut JitFrame,
+    ctx: &mut CallCtx,
+    nc: &NativeCallee,
+    mut child: Box<CallCtx>,
+    bits: u64,
+    expect_tag: u32,
+) -> i64 {
+    note_callee_exit(&nc.art, &nc.code, &child);
+    if !child.pins.is_empty() {
+        child.pins.clear();
+    }
+    if let Some(old) = ctx.child.replace(child) {
+        // (A direct call of this activation's own code shares its context,
+        // and left a child of its own.)
+        drop_child(old);
+    }
+    // An argument the callee held last died with its pins: the
+    // caller leaves native code after the call, so the queued
+    // finalizer runs before its next instruction, as the
+    // interpreter's own call runs it.
+    if finalizer_queued() {
+        ctx.parked = Some(match SlotTag::from_raw(expect_tag) {
+            SlotTag::Int | SlotTag::Float | SlotTag::Bool => unpack(bits, expect_tag),
+            SlotTag::ObjPin if bits != u64::MAX => unpack_pins(bits, expect_tag, &ctx.pins),
+            _ => Object::None,
+        });
+        return CallStatus::Boxed as i64;
+    }
+    jf.ret_bits = bits;
+    jf.ret_tag = expect_tag;
+    CallStatus::Ok as i64
+}
+
+#[cold]
+#[inline(never)]
+fn drop_child(child: Box<CallCtx>) {
+    drop(child);
+}
+
+/// Bring the context made ready for the call site `key`, if there's one, to
+/// `ctx.child`.
+#[inline(always)]
+fn quick_ready(ctx: &mut CallCtx, key: u32, argc: u32) -> bool {
+    let suits = |c: &Option<Box<CallCtx>>| {
+        c.as_deref()
+            .is_some_and(|c| c.quick.key == key && c.quick.argc == argc)
+    };
+    if suits(&ctx.child) {
+        return true;
+    }
+    if suits(&ctx.spare) {
+        std::mem::swap(&mut ctx.child, &mut ctx.spare);
+        return true;
+    }
+    false
 }
 
 /// [`try_native_call`]'s under-arity check: every parameter from
@@ -6497,7 +8353,7 @@ fn fresh_child(ctx: &CallCtx, nc: &NativeCallee, callee_key: *const CodeObject) 
         globals: nc.func.globals.clone(),
         builtins: nc.func.builtins.clone(),
         // Native callees are cell-free by `py_callee_ok`.
-        cells: crate::object::empty_cells(),
+        cells: crate::cells::Cells::none().clone(),
         parked: None,
         raised: None,
         const_pins: Vec::new(),
@@ -6505,6 +8361,7 @@ fn fresh_child(ctx: &CallCtx, nc: &NativeCallee, callee_key: *const CodeObject) 
         entry_pin_count: 0,
         pin_pressure_exit: false,
         pin_limit: RUNTIME_PIN_SOFT_LIMIT,
+        fresh_ret: u64::MAX,
         pins_counted: 0,
         last_ref_pins: 0,
         obj_globals: nc.obj_globals.clone(),
@@ -6518,6 +8375,9 @@ fn fresh_child(ctx: &CallCtx, nc: &NativeCallee, callee_key: *const CodeObject) 
         native_calls: 0,
         polls: 0,
         child: None,
+        spare: None,
+        quick: QuickCall::NONE,
+        ready: None,
         depth_cell: ctx.depth_cell,
         code_ptr: callee_key,
         native,
@@ -6527,9 +8387,13 @@ fn fresh_child(ctx: &CallCtx, nc: &NativeCallee, callee_key: *const CodeObject) 
         // callee — keep it observable to callee-side stack walkers.
         frameless_code: Some(nc.code.clone()),
         dyn_callee: None,
-        pin_memo: [u32::MAX; PIN_MEMO],
+        pin_memo: PinMemo::EMPTY,
+        char_pins: Vec::new(),
+        key_hints: Vec::new(),
+        elem_memo: [u32::MAX; ELEM_MEMO],
         introspected: Cell::new(false),
         inspected_locals: std::cell::RefCell::new(None),
+        bound: BoundLane::new(),
         inspected_frame: std::cell::RefCell::new(None),
         cell_list_pins: Vec::new(),
     })
@@ -6754,6 +8618,7 @@ unsafe fn finish_native_call(
                 | SlotTag::Boxed
                 | SlotTag::ListPin
                 | SlotTag::ObjPin
+                | SlotTag::Char
                 | SlotTag::Default => JitType::Unknown,
             };
             match pack(&v, expect) {
@@ -6796,7 +8661,7 @@ unsafe fn try_native_ctor(
     {
         let plan = cls.instance_plan.try_borrow().ok()?;
         let (ver, plan) = plan.as_ref()?;
-        if *ver != cls.attr_version.get() || !plan_constructs_natively(cls, plan) {
+        if *ver != cls.attr_version.peek() || !plan_constructs_natively(cls, plan) {
             return None;
         }
     }
@@ -6831,9 +8696,18 @@ unsafe fn try_native_ctor(
     // A `try_native_call` rejection discards the fresh (empty, never
     // `__init__`-ed) instance and re-allocates on the interpreter path.
     // Python never saw it, so it dies without its finalizer.
-    let Some(status) =
-        (unsafe { try_native_call(jf, ctx, interp, nc, argc, SlotTag::None as u32, Some(&inst)) })
-    else {
+    let Some(status) = (unsafe {
+        try_native_call(
+            jf,
+            ctx,
+            interp,
+            nc,
+            argc,
+            SlotTag::None as u32,
+            Some(&inst),
+            u32::MAX,
+        )
+    }) else {
         if let Object::Instance(i) = &inst {
             i.finalize_ran.set(true);
         }
@@ -6965,7 +8839,7 @@ fn finish_deopted(
         locals: crate::frame_slots::FrameLocals::from_shared(
             shared_locals.unwrap_or_else(|| Rc::new(GilRefCell::new(locals_v))),
         ),
-        cells: crate::object::empty_cells(),
+        cells: crate::cells::Cells::none().clone(),
         stack: crate::frame_slots::FrameStack::new(),
         globals: func.globals.clone(),
         builtins: func.builtins.clone(),
@@ -6989,7 +8863,16 @@ fn finish_deopted(
         nctx.parked.take()
     };
     rebuild_stack(
-        interp, &mut frame, entry, locals_buf, spill, tags, njf, &nctx.pins, parked,
+        interp,
+        &mut frame,
+        entry,
+        locals_buf,
+        spill,
+        tags,
+        njf,
+        &nctx.pins,
+        &nctx.bound,
+        parked,
     );
     if raised.is_some() {
         // As though the raising CALL just executed: pc points past it
@@ -7068,6 +8951,12 @@ fn call_with_activation_shell<T>(
         tb_refs: std::sync::atomic::AtomicU32::new(0),
         departed: crate::object::Departed::default(),
     });
+    // The callers still waiting on the pending list (a lean activation
+    // whose builtin, `map` or a sort, called this one) are older than this
+    // activation: their shells go on the spine first, or a walk from the
+    // call below would find them above it (`sys._getframe()` answered the
+    // caller's frame, and the pop below took the caller's shell).
+    interp.flush_pending_callers();
     interp.frame_stack.borrow_mut().push(shell.clone());
     // Inspection of the shell's frame finds this activation's locals.
     let out = with_native_frame(&shell_locals, jf, || {
@@ -7100,11 +8989,187 @@ unsafe extern "C" fn wpjit_call_py(
     argc: u32,
     expect_tag: u32,
 ) -> i64 {
+    // SAFETY: the wrapper passes its own contract on.
+    if let Some(status) = unsafe { quick_call_again(frame, token, argc, expect_tag) } {
+        return status;
+    }
+    // SAFETY: as above.
+    if let Some(status) = unsafe { quick_construct_call(frame, token, argc, expect_tag) } {
+        return status;
+    }
+    // SAFETY: as above.
+    unsafe { call_py_whole(frame, token, argc, expect_tag) }
+}
+
+/// [`wpjit_call_py`] of the function the site called last (or the last but
+/// one), as [`quick_native_call`] runs it.
+///
+/// # Safety
+///
+/// As [`wpjit_call_py`]'s.
+#[inline(always)]
+unsafe fn quick_call_again(
+    frame: *mut JitFrame,
+    token: u32,
+    argc: u32,
+    expect_tag: u32,
+) -> Option<i64> {
+    // SAFETY: as in [`wpjit_call_py_inner`], whose views these are. The
+    // callee's table stays while its caller's activation is inside the
+    // call: only the caller's own helpers replace it.
+    unsafe {
+        let jf = &mut *frame;
+        #[allow(clippy::cast_ptr_alignment)]
+        let ctx = &mut *jf.ctx.cast::<CallCtx>();
+        if !quick_ready(ctx, token, argc) {
+            return None;
+        }
+        let nc: *const NativeCallee = ctx.native.as_deref()?.get(token as usize)?.as_ref()?;
+        let epoch = crate::stdlib::weakref_real::weakref_epoch();
+        let before = ctx.pins.len();
+        let interp = &mut *ctx.interp;
+        let status = quick_native_call(jf, ctx, interp, &*nc, expect_tag, None)?;
+        let status = deopt_after_weakrefs(frame, epoch, status);
+        note_fresh_ret(&*frame, before, status);
+        Some(status)
+    }
+}
+
+/// Remember whether the call that just returned `status` pushed one pin, its
+/// result's: no other native value can carry its index.
+///
+/// # Safety
+///
+/// `jf` is the caller's live native frame.
+#[inline(always)]
+unsafe fn note_fresh_ret(jf: &JitFrame, before: usize, status: i64) {
+    // SAFETY: the caller's contract.
+    #[allow(clippy::cast_ptr_alignment)]
+    let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
+    ctx.fresh_ret = if status == CallStatus::Ok as i64
+        && jf.ret_tag == SlotTag::ObjPin as u32
+        && jf.ret_bits == before as u64
+        && ctx.pins.len() == before + 1
+    {
+        before as u64
+    } else {
+        u64::MAX
+    };
+}
+
+/// [`wpjit_call_py`] past its first lane.
+///
+/// # Safety
+///
+/// As [`wpjit_call_py`]'s.
+#[inline(never)]
+unsafe extern "C" fn call_py_whole(
+    frame: *mut JitFrame,
+    token: u32,
+    argc: u32,
+    expect_tag: u32,
+) -> i64 {
     let epoch = crate::stdlib::weakref_real::weakref_epoch();
+    // SAFETY: the wrapper's contract: `ctx` is the activation's own.
+    #[allow(clippy::cast_ptr_alignment)]
+    let before = unsafe { (*(*frame).ctx.cast::<CallCtx>()).pins.len() };
     // SAFETY: the wrapper passes its own contract on.
     let status = unsafe { wpjit_call_py_inner(frame, token, argc, expect_tag) };
     // SAFETY: as above.
-    unsafe { deopt_after_weakrefs(frame, epoch, status) }
+    let status = unsafe { deopt_after_weakrefs(frame, epoch, status) };
+    // SAFETY: as above.
+    unsafe { note_fresh_ret(&*frame, before, status) };
+    status
+}
+
+/// `POP_TOP` of a call's object-lane result ([`weavepy_jit`]'s
+/// `TOp::ReleaseFresh`, right after the call): the pin goes back when
+/// [`wpjit_call_py`] pushed it fresh for this result and it holds a
+/// plain instance whose release runs no code of its own (its last
+/// reference, no weak reference, no `__del__`, and either only atomic
+/// values or a place in the young set: any finalizer its values owe is
+/// queued), so the instance dies (and pools) here, as the interpreter's
+/// `POP_TOP` releases it.
+/// Any other pin stays for the activation to retire. Never fails.
+///
+/// # Safety
+///
+/// `frame` is the live native activation's frame, as for every helper.
+unsafe extern "C" fn wpjit_release_fresh(frame: *mut JitFrame, pin: i64, _: i64) -> i64 {
+    // SAFETY: per the function contract.
+    let jf = unsafe { &mut *frame };
+    #[allow(clippy::cast_ptr_alignment)]
+    let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
+    let fresh = std::mem::replace(&mut ctx.fresh_ret, u64::MAX);
+    if fresh == pin as u64
+        && (fresh as usize) + 1 == ctx.pins.len()
+        && fresh as usize >= ctx.entry_pin_count
+        && matches!(
+            ctx.pins.last(),
+            Some(Pin::Obj(Object::Instance(i)))
+                if Rc::strong_count(i) == 1 && Rc::weak_count(i) == 0
+                    && (i.dies_by_plain_drop() || i.dies_young_and_plainly())
+        )
+    {
+        ctx.pins.pop();
+    }
+    0
+}
+
+/// [`wpjit_call_py`] of a class an earlier construction showed to only
+/// store its arguments (see `Interpreter::quick_construct`): the instance in
+/// a pin of its own. It runs no code. `None` has touched nothing.
+///
+/// # Safety
+///
+/// As [`wpjit_call_py`]'s.
+#[inline(always)]
+unsafe fn quick_construct_call(
+    frame: *mut JitFrame,
+    token: u32,
+    argc: u32,
+    expect_tag: u32,
+) -> Option<i64> {
+    // SAFETY: as in [`wpjit_call_py_inner`], whose views these are.
+    unsafe {
+        let jf = &mut *frame;
+        #[allow(clippy::cast_ptr_alignment)]
+        let ctx = &mut *jf.ctx.cast::<CallCtx>();
+        // (Unpassed arguments mark `argc`, which then exceeds any class's.)
+        let argc = argc as usize;
+        if argc > crate::park::FIELDS
+            || expect_tag != SlotTag::ObjPin as u32
+            || ctx.pins.len() >= RUNTIME_PIN_CAP
+        {
+            return None;
+        }
+        let (Object::Type(ty), _) = ctx.callees.get(token as usize)? else {
+            return None;
+        };
+        let (args, tags, pins) = (jf.call_args, jf.call_tags, &ctx.pins);
+        let inst = (*ctx.interp).quick_construct_with(ty, argc, ctx.depth_cell, |j, place| {
+            let (bits, tag) = (*args.add(j), *tags.add(j));
+            if tag == SlotTag::Float as u32 {
+                place.write(Object::Float(f64::from_bits(bits)));
+                true
+            } else if tag == SlotTag::Int as u32 {
+                place.write(Object::Int(bits as i64));
+                true
+            } else {
+                let v = unpack_pins(bits, tag, pins);
+                let atomic = v.is_gc_atomic();
+                place.write(v);
+                atomic
+            }
+        })?;
+        // (A new object: no other pin holds it.)
+        let bits = ctx.pins.len() as u64;
+        ctx.pins.push(Pin::Obj(inst));
+        jf.ret_bits = bits;
+        jf.ret_tag = expect_tag;
+        ctx.fresh_ret = bits;
+        Some(CallStatus::Ok as i64)
+    }
 }
 
 /// [`wpjit_call_py`]'s body.
@@ -7187,7 +9252,7 @@ unsafe fn wpjit_call_py_inner(frame: *mut JitFrame, token: u32, argc: u32, expec
             let attempted = if nc.ctor.is_some() {
                 unsafe { try_native_ctor(jf, ctx, interp, nc, argc, expect_tag) }
             } else {
-                unsafe { try_native_call(jf, ctx, interp, nc, argc, expect_tag, None) }
+                unsafe { try_native_call(jf, ctx, interp, nc, argc, expect_tag, None, token) }
             };
             match attempted {
                 Some(status) => return status,
@@ -7206,6 +9271,31 @@ unsafe fn wpjit_call_py_inner(frame: *mut JitFrame, token: u32, argc: u32, expec
         }
         tried_refresh = true;
         native_table = ctx.native.clone();
+    }
+
+    // A class whose `__init__` only stores its parameters, which the
+    // interpreter or the frame JIT proved: the instance built with its
+    // fields in place, as they build it, with no `__init__` frame. No
+    // Python code runs, so no guard can have moved.
+    if expect_tag == SlotTag::ObjPin as u32 {
+        if let Some((Object::Type(ty), _)) = ctx.callees.get(token as usize) {
+            let pins = &ctx.pins;
+            let inst = interp.store_init_call(ty, argc as usize, ctx.depth_cell, |j| {
+                // SAFETY: native code wrote `argc` entries (`j` counts
+                // from 1).
+                let (bits, tag) = unsafe { (*jf.call_args.add(j - 1), *jf.call_tags.add(j - 1)) };
+                unpack_pins(bits, tag, pins)
+            });
+            if let Some(inst) = inst {
+                if let Some(bits) = obj_ret_bits(&inst, &mut ctx.pins, &mut ctx.pin_memo) {
+                    jf.ret_bits = bits;
+                    jf.ret_tag = expect_tag;
+                    return CallStatus::Ok as i64;
+                }
+                ctx.parked = Some(inst);
+                return CallStatus::Boxed as i64;
+            }
+        }
     }
 
     // Interpreter path: arbitrary Python runs on behalf of this
@@ -7273,6 +9363,7 @@ unsafe fn wpjit_call_py_inner(frame: *mut JitFrame, token: u32, argc: u32, expec
                     | SlotTag::Boxed
                     | SlotTag::ListPin
                     | SlotTag::ObjPin
+                    | SlotTag::Char
                     | SlotTag::Default => JitType::Unknown,
                 };
                 if let Some(bits) = pack(&v, expect) {
@@ -7364,7 +9455,7 @@ fn deliver_call_result(jf: &mut JitFrame, ctx: &mut CallCtx, v: Object, expect_t
                 return CallStatus::Ok as i64;
             }
         }
-        SlotTag::Boxed | SlotTag::ListPin | SlotTag::Default => {}
+        SlotTag::Boxed | SlotTag::ListPin | SlotTag::Default | SlotTag::Char => {}
     }
     ctx.parked = Some(v);
     CallStatus::Boxed as i64
@@ -7429,7 +9520,7 @@ unsafe fn pure_leaf_call(
             .pure_leaf()
             .unwrap_or_else(|| crate::code_is_pure_leaf_pub(code))
         || crate::hot_gates::load() != 0
-        || crate::trace::any_observers_active()
+        || crate::trace::any_watchers_active()
     {
         return None;
     }
@@ -7490,7 +9581,7 @@ unsafe extern "C" fn wpjit_self_enter(frame: *mut JitFrame) -> i64 {
         interp.gil_countdown = crate::gil::GIL_CHECK_INTERVAL;
         crate::gil::yield_checkpoint();
     }
-    if crate::hot_gates::load() != 0 || crate::trace::any_observers_active() {
+    if crate::hot_gates::load() != 0 || crate::trace::any_watchers_active() {
         return 1;
     }
     // SAFETY: this thread's own depth cell (see `CallCtx::depth_cell`).
@@ -7533,7 +9624,7 @@ unsafe extern "C" fn wpjit_method_enter(frame: *mut JitFrame, pin: i64, token: i
         interp.gil_countdown = crate::gil::GIL_CHECK_INTERVAL;
         crate::gil::yield_checkpoint();
     }
-    if crate::hot_gates::load() != 0 || crate::trace::any_observers_active() {
+    if crate::hot_gates::load() != 0 || crate::trace::any_watchers_active() {
         return 1;
     }
     let Some(entry) = usize::try_from(token).ok().and_then(|t| ctx.methods.get(t)) else {
@@ -7807,6 +9898,22 @@ thread_local! {
     static KEEP_CALL_DENSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Whether tier 2 enters code whose loops measured short (see
+/// [`crate::short_loops`]): only under `force_enable_for_test`, whose
+/// threshold has a compile measure a couple of back edges a call, so every
+/// test kernel would read as short.
+#[inline(always)]
+fn keeps_short_loops() -> bool {
+    #[cfg(test)]
+    {
+        KEEP_CALL_DENSE.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 /// Recompiles one code object may take after cold exits (see
 /// `CacheEntry::recompile_at_osr`): one per later loop is the common
 /// shape (a function running several loops over containers it builds in
@@ -7833,6 +9940,16 @@ const NATIVE_CALLS_PER_POLL: u32 = (weavepy_jit::JIT_POLL_STRIDE / 4) as u32;
 /// native iteration is the break-even measured against the
 /// interpreter's inline-activation call path.
 const INTERP_CALLS_PER_POLL: u32 = (weavepy_jit::JIT_POLL_STRIDE / 4) as u32;
+
+/// Operators on complex numbers in a row that one code's activations may
+/// run before it's handed over (see [`wpjit_dyn_binop`]).
+const COMPLEX_OPS_RETIRE: u32 = 512;
+
+thread_local! {
+    /// The code whose compiled activation last ran an operator on complex
+    /// numbers, and how many it has run in a row.
+    static COMPLEX_OPS: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
 
 fn charge_roundtrip(ctx: &mut CallCtx) -> bool {
     ctx.interp_calls = ctx.interp_calls.saturating_add(1);
@@ -7966,6 +10083,11 @@ unsafe fn wpjit_call_method_inner(
         // here exactly as the interpreter's `LOAD_ATTR` would.
         native_stat(|s| s.method_guard_misses.set(s.method_guard_misses.get() + 1));
         ctx.dirty = true;
+        // A generic resolution and call: a loop whose receivers keep
+        // missing the burned class (a site seeing two classes in turn)
+        // is judged like any other driver around generic calls, and
+        // handed back to tier 1's per-site method caches.
+        ctx.dyn_py_calls = ctx.dyn_py_calls.saturating_add(1);
         let bound = match interp.load_attr_public(&recv, &entry.name) {
             Err(err) => {
                 ctx.raised = Some(err);
@@ -7995,6 +10117,26 @@ unsafe fn wpjit_call_method_inner(
         if let Object::Instance(inst) = &recv {
             if !crate::gil::free_threading_enabled() {
                 arm_method_guard(entry, inst.cls_raw());
+            }
+        }
+    }
+
+    // The method the site called last, natively.
+    if quick_ready(ctx, token | QuickCall::METHOD, argc) {
+        let nc: Option<*const NativeCallee> = ctx
+            .method_native
+            .as_deref()
+            .and_then(|t| t.get(token as usize))
+            .and_then(Option::as_ref)
+            .filter(|nc| Rc::ptr_eq(&nc.func, func) && Rc::ptr_eq(&nc.code, code))
+            .map(std::ptr::from_ref);
+        if let Some(nc) = nc {
+            // SAFETY: as for [`try_native_call`] below; the callee's table
+            // stays while this activation is inside the call.
+            let status =
+                unsafe { quick_native_call(jf, ctx, interp, &*nc, expect_tag, Some(&recv)) };
+            if let Some(status) = status {
+                return status;
             }
         }
     }
@@ -8069,8 +10211,18 @@ unsafe fn wpjit_call_method_inner(
                 // SAFETY: `jf`/`ctx` are this activation's live buffers
                 // (see the function contract) and `nc` came from this
                 // thread's tier cache via the activation's resolved table.
-                match unsafe { try_native_call(jf, ctx, interp, nc, argc, expect_tag, Some(&recv)) }
-                {
+                match unsafe {
+                    try_native_call(
+                        jf,
+                        ctx,
+                        interp,
+                        nc,
+                        argc,
+                        expect_tag,
+                        Some(&recv),
+                        token | QuickCall::METHOD,
+                    )
+                } {
                     Some(status) => return status,
                     None => {
                         native_stat(|s| s.fallbacks.set(s.fallbacks.get() + 1));
@@ -8292,7 +10444,7 @@ unsafe fn call_native_method(
     let MethodCallee::Native { op, .. } = &entry.callee else {
         return CallStatus::Reject as i64;
     };
-    if *op != 0 && !crate::trace::any_observers_active() {
+    if *op != 0 && !crate::trace::any_watchers_active() {
         // SAFETY: per the function contract.
         if let Some(v) = unsafe { direct_native_op(jf, ctx, *op, recv_pin, argc) } {
             return deliver_native_result(jf, ctx, v, expect_tag);
@@ -8322,7 +10474,7 @@ unsafe fn call_native_body(
     let MethodCallee::Native { builtin, fast, .. } = &entry.callee else {
         return CallStatus::Reject as i64;
     };
-    if !crate::trace::any_observers_active() {
+    if !crate::trace::any_watchers_active() {
         // SAFETY: per the function contract.
         match unsafe { direct_native_call(jf, ctx, builtin, *fast, recv_pin, argc) } {
             Some(Ok(v)) => return deliver_native_result(jf, ctx, v, expect_tag),
@@ -8415,7 +10567,7 @@ unsafe fn wpjit_call_native_method_inner(
         if let Some(Pin::Obj(recv)) = ctx.pins.get(recv_pin as usize) {
             let bound = !guard_at_call
                 || matches!(recv, Object::Instance(inst) if method_guard_ok(entry, inst));
-            if bound && *op != 0 && argc <= 1 && !crate::trace::any_observers_active() {
+            if bound && *op != 0 && argc <= 1 && !crate::trace::any_watchers_active() {
                 let arg = if argc == 1 {
                     // SAFETY: native code wrote one entry.
                     let (bits, tag) = unsafe { (*jf.call_args, *jf.call_tags) };
@@ -8548,7 +10700,7 @@ unsafe extern "C" fn wpjit_obj_getitem(
     let jf = unsafe { &mut *frame };
     #[allow(clippy::cast_ptr_alignment)]
     let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
-    if argc != 1 || crate::trace::any_observers_active() {
+    if argc != 1 || crate::trace::any_watchers_active() {
         return CallStatus::Reject as i64;
     }
     let Some(MethodEntry {
@@ -8759,7 +10911,11 @@ unsafe extern "C" fn wpjit_str_method(
                         }
                     }
                 }
-                SlotTag::None | SlotTag::Float | SlotTag::Boxed | SlotTag::Default => {}
+                SlotTag::None
+                | SlotTag::Float
+                | SlotTag::Boxed
+                | SlotTag::Char
+                | SlotTag::Default => {}
             }
             // Lane surprise (`WStr` result, huge `int`, pin-cap
             // pressure): park the exact result and deopt after the
@@ -8779,6 +10935,24 @@ unsafe extern "C" fn wpjit_str_method(
 /// turns into `ValueError`.
 extern "C" fn wpjit_math_sin(x: f64) -> f64 {
     x.sin()
+}
+
+/// The `exp`, `log`, `tan` and `atan` intrinsic helpers; see
+/// [`wpjit_math_sin`].
+extern "C" fn wpjit_math_exp(x: f64) -> f64 {
+    x.exp()
+}
+
+extern "C" fn wpjit_math_log(x: f64) -> f64 {
+    x.ln()
+}
+
+extern "C" fn wpjit_math_tan(x: f64) -> f64 {
+    x.tan()
+}
+
+extern "C" fn wpjit_math_atan(x: f64) -> f64 {
+    x.atan()
 }
 
 /// The `cos` intrinsic helper (RFC 0069 WS2); see [`wpjit_math_sin`].
@@ -8842,27 +11016,43 @@ unsafe extern "C" fn wpjit_list_get(frame: *mut JitFrame, pin: i64, idx: i64) ->
         match (&items[i as usize], elem) {
             (Object::Int(v), JitType::Int) => Ok(*v as u64),
             (Object::Float(f), JitType::Float) => Ok(f.to_bits()),
+            (Object::Bool(b), JitType::Bool) => Ok(u64::from(*b)),
             // RFC 0071 WS4 — the object element lane: `None` rides as
             // the nullable `-1`; an instance pins below.
             (Object::None, JitType::Obj) => Ok(u64::MAX),
             // RFC 0073 WS3 — exact-`str` elements pin on the object
             // lane (indexing into a `split` result).
             (v @ (Object::Instance(_) | Object::Str(_) | Object::Tuple(_)), JitType::Obj) => {
+                let at = i as usize;
+                if let Some(bits) = elem_memo_hit(v, at, &ctx.pins, &ctx.elem_memo) {
+                    jf.ret_bits = bits;
+                    return 0;
+                }
                 match pin_memo_hit(v, &ctx.pins, &ctx.pin_memo) {
-                    Some(bits) => Ok(bits),
-                    None => Err(Pin::Obj(v.clone())),
+                    Some(bits) => {
+                        ctx.elem_memo[at % ELEM_MEMO] = bits as u32;
+                        Ok(bits)
+                    }
+                    None => {
+                        ctx.elem_memo[at % ELEM_MEMO] = ctx.pins.len() as u32;
+                        Err(Pin::Obj(v.clone()))
+                    }
                 }
             }
             // The nested lanes: a list element pins on the float-list or
             // int-list lane (its reads re-validate each element), reusing
             // the pin of a row read before.
             (Object::List(inner), lane @ (JitType::ListFloat | JitType::ListInt)) => {
-                match list_pin_memo_hit(inner, &ctx.pins, &ctx.pin_memo) {
+                let at = idx as usize;
+                match row_memo_hit(inner, at, &ctx.pins, &ctx.pin_memo, &mut ctx.elem_memo) {
                     Some(bits) => Ok(bits),
-                    None => Err(Pin::List(
-                        inner.clone(),
-                        lane.elem_lane().unwrap_or(JitType::Int),
-                    )),
+                    None => {
+                        ctx.elem_memo[at % ELEM_MEMO] = ctx.pins.len() as u32;
+                        Err(Pin::List(
+                            inner.clone(),
+                            lane.elem_lane().unwrap_or(JitType::Int),
+                        ))
+                    }
                 }
             }
             _ => return 1,
@@ -8878,7 +11068,7 @@ unsafe extern "C" fn wpjit_list_get(frame: *mut JitFrame, pin: i64, idx: i64) ->
                 return 1;
             }
             jf.ret_bits = ctx.pins.len() as u64;
-            pin_memo_note(&p, ctx.pins.len(), &ctx.pins, &mut ctx.pin_memo);
+            pin_memo_note(&p, ctx.pins.len(), &mut ctx.pin_memo);
             ctx.pins.push(p);
             0
         }
@@ -8922,6 +11112,7 @@ unsafe extern "C" fn wpjit_list_set(frame: *mut JitFrame, pin: i64, idx: i64) ->
     let v = match elem {
         JitType::Int => Object::Int(jf.ret_bits as i64),
         JitType::Float => Object::Float(f64::from_bits(jf.ret_bits)),
+        JitType::Bool => Object::Bool(jf.ret_bits != 0),
         JitType::Obj => match staged_obj {
             Some(o) => o,
             None => return 1,
@@ -9121,17 +11312,34 @@ unsafe extern "C" fn wpjit_list_append(frame: *mut JitFrame, pin: i64) -> i64 {
         (JitType::Float | JitType::Obj, tag) if tag == SlotTag::Float as u32 => {
             Object::Float(f64::from_bits(jf.ret_bits))
         }
-        (JitType::Obj, tag) if tag == SlotTag::Bool as u32 => Object::Bool(jf.ret_bits != 0),
+        (JitType::Bool | JitType::Obj, tag) if tag == SlotTag::Bool as u32 => {
+            Object::Bool(jf.ret_bits != 0)
+        }
         (JitType::Obj, tag) if tag == SlotTag::ObjPin as u32 => {
             if jf.ret_bits == u64::MAX {
                 Object::None
             } else {
                 match ctx.pins.get(jf.ret_bits as usize) {
-                    Some(Pin::Obj(o)) => o.clone(),
+                    Some(Pin::Obj(o)) => super::clone_hot(o),
                     _ => return 1,
                 }
             }
         }
+        (JitType::Obj, tag) if tag == SlotTag::Char as u32 => char_object(jf.ret_bits),
+        (JitType::Obj, tag) if tag == SlotTag::ListPin as u32 => {
+            match ctx.pins.get(jf.ret_bits as usize) {
+                Some(Pin::List(row, _)) => Object::List(row.clone()),
+                _ => return 1,
+            }
+        }
+        // A row, whose own lane is the one its elements are read in.
+        (JitType::ListInt | JitType::ListFloat, tag) if tag == SlotTag::ListPin as u32 => match ctx
+            .pins
+            .get(jf.ret_bits as usize)
+        {
+            Some(Pin::List(row, of)) if elem.elem_lane() == Some(*of) => Object::List(row.clone()),
+            _ => return 1,
+        },
         _ => return 1,
     };
     // SAFETY: a push runs no code and drops no object, so the guard-free
@@ -9221,54 +11429,74 @@ unsafe extern "C" fn wpjit_str_len(frame: *mut JitFrame, pin: i64) -> i64 {
     let Some(Pin::Obj(Object::Str(s))) = ctx.pins.get(pin as usize) else {
         return -1;
     };
-    s.chars().count() as i64
-}
-
-/// The `wpjit_bytes_len` helper (RFC 0071 WS6): `len` of a pinned
-/// `bytes`. Negative return deopts (pin miss).
-///
-/// # Safety
-///
-/// Same contract as [`wpjit_call_py`].
-unsafe extern "C" fn wpjit_bytes_len(frame: *mut JitFrame, pin: i64) -> i64 {
-    // SAFETY: see wpjit_call_py — same live-buffer contract.
-    let jf = unsafe { &mut *frame };
-    #[allow(clippy::cast_ptr_alignment)]
-    let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
-    let Some(Pin::Obj(Object::Bytes(b))) = ctx.pins.get(pin as usize) else {
-        return -1;
-    };
-    b.len() as i64
-}
-
-/// The `wpjit_bytes_get` helper (RFC 0071 WS6): `bytes[i]` on a pinned
-/// `bytes` (negative index normalized; out of range deopts and the
-/// interpreter re-executes the subscript to raise the exact
-/// `IndexError`). The byte lands in [`JitFrame::ret_bits`].
-///
-/// # Safety
-///
-/// Same contract as [`wpjit_call_py`].
-unsafe extern "C" fn wpjit_bytes_get(frame: *mut JitFrame, pin: i64, idx: i64) -> i64 {
-    // SAFETY: see wpjit_call_py — same live-buffer contract.
-    let jf = unsafe { &mut *frame };
-    #[allow(clippy::cast_ptr_alignment)]
-    let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
-    let Some(Pin::Obj(Object::Bytes(b))) = ctx.pins.get(pin as usize) else {
-        return 1;
-    };
-    let len = b.len() as i64;
-    let i = if idx < 0 { idx + len } else { idx };
-    if i < 0 || i >= len {
-        return 1;
-    }
-    jf.ret_bits = u64::from(b[i as usize]);
-    0
+    // (The count the string keeps: text past ASCII was counted again at
+    // every call, a scan of the whole string for each `len(s)`.)
+    crate::shared_value::SharedStr::char_count(s) as i64
 }
 
 /// RFC 0073 WS2 — resolve a dict-helper call's pinned dict and its key
 /// operand (`key_tag` selects the decoding: `Int` bits, or a `str`
 /// pin). `None` = pin-table surprise (deopt).
+/// Room for a machine int as a key, which has nothing to release.
+type IntKey = std::mem::ManuallyDrop<Object>;
+const NO_KEY: IntKey = IntKey::new(Object::None);
+
+/// The pinned dict and the key a dictionary helper is given, where they
+/// are; `int_key` holds a machine int's.
+#[inline(always)]
+fn dict_and_key<'a>(
+    pins: &'a PinTable,
+    pin: i64,
+    (key_bits, key_tag): (i64, i64),
+    int_key: &'a mut IntKey,
+) -> Option<(&'a Rc<GilRefCell<DictData>>, &'a Object)> {
+    let Some(Pin::Obj(Object::Dict(d))) = pins.get(pin as usize) else {
+        return None;
+    };
+    if key_tag == weavepy_jit::DICT_KEY_STR {
+        return match pins.get(key_bits as usize) {
+            Some(Pin::Obj(o @ Object::Str(_))) => Some((d, o)),
+            _ => None,
+        };
+    }
+    *int_key = IntKey::new(Object::Int(key_bits));
+    Some((d, int_key))
+}
+
+const KEY_HINTS: usize = 64;
+
+/// [`crate::dictmap::Table::find_object_native`], looking first where
+/// `hints` (see [`CallCtx::key_hints`]) had the key: a loop that asks for a
+/// key, reads its value and stores another finds it once.
+#[inline(always)]
+fn find_hinted(
+    hints: &mut Vec<u32>,
+    d: &Rc<GilRefCell<DictData>>,
+    m: &DictData,
+    key: &Object,
+) -> Option<Result<usize, usize>> {
+    let of = match key {
+        Object::Str(s) => SharedStr::as_ptr(s).cast::<u8>() as usize >> 5,
+        Object::Int(i) => *i as usize,
+        _ => return Some(m.find_object_native(key)?.1),
+    };
+    let at = (of ^ (Rc::as_ptr(d).cast::<()>() as usize >> 6)) % KEY_HINTS;
+    if let Some(&i) = hints.get(at) {
+        if m.entry_has_key(i as usize, key) {
+            return Some(Ok(i as usize));
+        }
+    }
+    let found = m.find_object_native(key)?.1;
+    if let Ok(i) = found {
+        if hints.is_empty() {
+            hints.resize(KEY_HINTS, u32::MAX);
+        }
+        hints[at] = i as u32;
+    }
+    Some(found)
+}
+
+/// [`dict_and_key`], with references of their own.
 fn dict_pin_and_key(
     ctx: &CallCtx,
     pin: i64,
@@ -9351,18 +11579,42 @@ unsafe extern "C" fn wpjit_dict_get(
     let jf = unsafe { &mut *frame };
     #[allow(clippy::cast_ptr_alignment)]
     let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
-    let Some(Pin::Obj(Object::Dict(d))) = ctx.pins.get(pin as usize) else {
-        return 1;
-    };
-    let int_key;
-    let key: &Object = if key_tag == weavepy_jit::DICT_KEY_STR {
-        match ctx.pins.get(key_bits as usize) {
-            Some(Pin::Obj(o @ Object::Str(_))) => o,
-            _ => return 1,
+    // (A number is read where it is.)
+    let mut int_key = NO_KEY;
+    if let Some((d, key)) = dict_and_key(&ctx.pins, pin, (key_bits, key_tag), &mut int_key) {
+        // SAFETY: a read that runs no code (the probe compares natively).
+        if let Some(m) = unsafe { d.peek() } {
+            if let Some(Ok(i)) = find_hinted(&mut ctx.key_hints, d, m, key) {
+                // SAFETY: a found position.
+                match (val_tag, unsafe { m.value_at_unchecked(i) }) {
+                    (weavepy_jit::DICT_VAL_INT, Object::Int(i)) => {
+                        jf.ret_bits = *i as u64;
+                        return 0;
+                    }
+                    (weavepy_jit::DICT_VAL_FLOAT, Object::Float(f)) => {
+                        jf.ret_bits = f.to_bits();
+                        return 0;
+                    }
+                    _ => {}
+                }
+            }
         }
-    } else {
-        int_key = Object::Int(key_bits);
-        &int_key
+    }
+    dict_get_slow(jf, ctx, pin, (key_bits, key_tag), val_tag)
+}
+
+/// [`wpjit_dict_get`] of anything but a number that native code finds.
+#[inline(never)]
+fn dict_get_slow(
+    jf: &mut JitFrame,
+    ctx: &mut CallCtx,
+    pin: i64,
+    key: (i64, i64),
+    val_tag: i64,
+) -> i64 {
+    let mut int_key = NO_KEY;
+    let Some((d, key)) = dict_and_key(&ctx.pins, pin, key, &mut int_key) else {
+        return 1;
     };
     let found = match dict_probe_native(d, key) {
         Ok(f) => f,
@@ -9425,6 +11677,47 @@ unsafe extern "C" fn wpjit_dict_set(
     if crate::capi_watchers::dicts_active() {
         return 1;
     }
+    // A number stored over another, where a lookup just found the key.
+    let number = match val_tag {
+        weavepy_jit::DICT_VAL_INT => Some(Object::Int(jf.ret_bits as i64)),
+        weavepy_jit::DICT_VAL_FLOAT => Some(Object::Float(f64::from_bits(jf.ret_bits))),
+        _ => None,
+    };
+    let number = std::mem::ManuallyDrop::new(number);
+    let mut int_key = NO_KEY;
+    if let (Some(v), Some((d, key))) = (
+        &*number,
+        dict_and_key(&ctx.pins, pin, (key_bits, key_tag), &mut int_key),
+    ) {
+        // SAFETY: a store between two instructions: nothing here runs code.
+        if let Some(m) = unsafe { d.peek_mut() } {
+            if let Some(Ok(i)) = find_hinted(&mut ctx.key_hints, d, m, key) {
+                // SAFETY: a found position.
+                let old = unsafe { m.value_at_unchecked(i) };
+                if matches!(old, Object::Int(_) | Object::Float(_)) && !m.has_deferred_owner() {
+                    if !super::same_object(old, v) {
+                        // SAFETY: as above; neither number has anything to
+                        // release or to count.
+                        unsafe { std::ptr::write(m.value_at_unchecked_mut(i), std::ptr::read(v)) };
+                        crate::object::dict_mutation_event(d);
+                    }
+                    return 0;
+                }
+            }
+        }
+    }
+    dict_set_slow(jf, ctx, pin, (key_bits, key_tag), val_tag)
+}
+
+/// [`wpjit_dict_set`] of anything but a number over a number.
+#[inline(never)]
+fn dict_set_slow(
+    jf: &mut JitFrame,
+    ctx: &mut CallCtx,
+    pin: i64,
+    (key_bits, key_tag): (i64, i64),
+    val_tag: i64,
+) -> i64 {
     let v = match val_tag {
         weavepy_jit::DICT_VAL_INT => Object::Int(jf.ret_bits as i64),
         weavepy_jit::DICT_VAL_FLOAT => Object::Float(f64::from_bits(jf.ret_bits)),
@@ -9439,6 +11732,20 @@ unsafe extern "C" fn wpjit_dict_set(
             }
         }
         _ => return 1,
+    };
+    let mut int_key = NO_KEY;
+    let mut v = Some(v);
+    if let Some((d, key)) = dict_and_key(&ctx.pins, pin, (key_bits, key_tag), &mut int_key) {
+        // SAFETY: the value is made already.
+        let old =
+            unsafe { super::Interpreter::dict_set_hot(d, key, || v.take().expect("one store")) };
+        if let Some(old) = old {
+            drop(old);
+            return stored_status();
+        }
+    }
+    let Some(v) = v else {
+        return 1;
     };
     let Some((d, key)) = dict_pin_and_key(ctx, pin, key_bits, key_tag) else {
         return 1;
@@ -9525,10 +11832,27 @@ unsafe extern "C" fn wpjit_dict_contains(
     let jf = unsafe { &mut *frame };
     #[allow(clippy::cast_ptr_alignment)]
     let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
-    let Some((d, key)) = dict_pin_and_key(ctx, pin, key_bits, key_tag) else {
+    let mut int_key = NO_KEY;
+    if let Some((d, key)) = dict_and_key(&ctx.pins, pin, (key_bits, key_tag), &mut int_key) {
+        // SAFETY: a read that runs no code (the probe compares natively).
+        if let Some(m) = unsafe { d.peek() } {
+            if let Some(r) = find_hinted(&mut ctx.key_hints, d, m, key) {
+                jf.ret_bits = u64::from(r.is_ok());
+                return 0;
+            }
+        }
+    }
+    dict_contains_slow(jf, ctx, pin, (key_bits, key_tag))
+}
+
+/// [`wpjit_dict_contains`] where a key needs more than a native probe.
+#[inline(never)]
+fn dict_contains_slow(jf: &mut JitFrame, ctx: &CallCtx, pin: i64, key: (i64, i64)) -> i64 {
+    let mut int_key = NO_KEY;
+    let Some((d, key)) = dict_and_key(&ctx.pins, pin, key, &mut int_key) else {
         return 1;
     };
-    match dict_probe_native(&d, &key) {
+    match dict_probe_native(d, key) {
         Ok(found) => {
             jf.ret_bits = u64::from(found.is_some());
             0
@@ -9624,14 +11948,43 @@ unsafe extern "C" fn wpjit_tuple_len(frame: *mut JitFrame, pin: i64) -> i64 {
         // (`deque.__len__`): its body runs no Python and has no effects,
         // so anything but a plain length deopts for the interpreter to
         // call it again.
-        Some(Pin::Obj(obj @ Object::Instance(_))) if !crate::gil::free_threading_enabled() => {
+        Some(Pin::Obj(obj @ Object::Instance(inst))) if !crate::gil::free_threading_enabled() => {
             // SAFETY: the `&mut Interpreter` is dormant while the helper runs.
             let interp = unsafe { &*ctx.interp };
-            match interp
-                .leaf_instance_dunder(obj, "__len__")
-                .map(|b| (b.call)(std::slice::from_ref(obj)))
+            // (`Interpreter::leaf_instance_dunder`'s lookup, with a deque's
+            // own `__len__` read by its direct operation.)
+            if !crate::Interpreter::default_getattribute(inst.cls_raw())
+                || crate::object::exotic_str_keys_possible()
             {
-                Some(Ok(Object::Int(n))) if n >= 0 => n,
+                return -1;
+            }
+            let Some(b) = crate::Interpreter::instance_native_dunder(
+                inst,
+                crate::types::AttrKey::vm(crate::types::vm_key::LEAF_LEN),
+                "__len__",
+                false,
+            ) else {
+                return -1;
+            };
+            if crate::stdlib::collections_native::is_deque_len(&b) {
+                if let Some(Object::Int(n)) = crate::stdlib::collections_native::fast_op(
+                    crate::stdlib::collections_native::OP_LEN,
+                    obj,
+                    None,
+                ) {
+                    if n >= 0 {
+                        return n;
+                    }
+                }
+            }
+            if !(b.binds_instance
+                && b.call_kw.is_none()
+                && interp.leaf_call_kind(&b) == Some(crate::LeafKind::Opaque))
+            {
+                return -1;
+            }
+            match (b.call)(std::slice::from_ref(obj)) {
+                Ok(Object::Int(n)) if n >= 0 => n,
                 _ => -1,
             }
         }
@@ -9767,13 +12120,14 @@ unsafe extern "C" fn wpjit_dict_len(frame: *mut JitFrame, pin: i64) -> i64 {
 /// and re-validates the element lane per step. Returns `0` with the
 /// element's lane bits in [`JitFrame::ret_bits`] (an instance element
 /// pins; `None` rides as `-1`), `1` on exhaustion, `2` to deopt at the
-/// header (element-shape surprise or pin-cap pressure). Never runs
-/// Python code.
+/// header (element-shape surprise or pin-cap pressure). An object goes in
+/// the pin `own` when the loop keeps one for its elements (see
+/// [`reserve_own_pins`]), `-1` otherwise. Never runs Python code.
 ///
 /// # Safety
 ///
 /// Same contract as [`wpjit_call_py`].
-unsafe extern "C" fn wpjit_list_next(frame: *mut JitFrame, pin: i64, idx: i64) -> i64 {
+unsafe extern "C" fn wpjit_list_next(frame: *mut JitFrame, pin: i64, idx: i64, own: i64) -> i64 {
     // SAFETY: see wpjit_call_py — same live-buffer contract.
     let jf = unsafe { &mut *frame };
     #[allow(clippy::cast_ptr_alignment)]
@@ -9799,23 +12153,51 @@ unsafe extern "C" fn wpjit_list_next(frame: *mut JitFrame, pin: i64, idx: i64) -
             (Object::Float(f), JitType::Float) => Ok(f.to_bits()),
             (Object::Bool(b), JitType::Bool) => Ok(u64::from(*b)),
             (Object::None, JitType::Obj) => Ok(u64::MAX),
+            (v @ (Object::Instance(_) | Object::Str(_) | Object::Tuple(_)), JitType::Obj)
+                if own >= 0 =>
+            {
+                let v = v.clone();
+                return if refill_own_pin(&mut ctx.pins, own as usize, v) {
+                    jf.ret_bits = own as u64;
+                    0
+                } else {
+                    2
+                };
+            }
             // RFC 0073 WS3 — exact-`str` elements pin on the object
             // lane (a `split` result's `ForList` consumer).
             // A loop over the same few objects reuses their pins.
             (v @ (Object::Instance(_) | Object::Str(_) | Object::Tuple(_)), JitType::Obj) => {
+                let at = idx as usize;
+                if let Some(bits) = elem_memo_hit(v, at, &ctx.pins, &ctx.elem_memo) {
+                    jf.ret_bits = bits;
+                    return 0;
+                }
                 match pin_memo_hit(v, &ctx.pins, &ctx.pin_memo) {
-                    Some(bits) => Ok(bits),
-                    None => Err(Pin::Obj(v.clone())),
+                    Some(bits) => {
+                        ctx.elem_memo[at % ELEM_MEMO] = bits as u32;
+                        Ok(bits)
+                    }
+                    // (The pin it gets below, if the table has room: a
+                    // wrong guess is only a miss.)
+                    None => {
+                        ctx.elem_memo[at % ELEM_MEMO] = ctx.pins.len() as u32;
+                        Err(Pin::Obj(v.clone()))
+                    }
                 }
             }
             // The nested lanes (see `wpjit_list_get`).
             (Object::List(inner), lane @ (JitType::ListFloat | JitType::ListInt)) => {
-                match list_pin_memo_hit(inner, &ctx.pins, &ctx.pin_memo) {
+                let at = idx as usize;
+                match row_memo_hit(inner, at, &ctx.pins, &ctx.pin_memo, &mut ctx.elem_memo) {
                     Some(bits) => Ok(bits),
-                    None => Err(Pin::List(
-                        inner.clone(),
-                        lane.elem_lane().unwrap_or(JitType::Int),
-                    )),
+                    None => {
+                        ctx.elem_memo[at % ELEM_MEMO] = ctx.pins.len() as u32;
+                        Err(Pin::List(
+                            inner.clone(),
+                            lane.elem_lane().unwrap_or(JitType::Int),
+                        ))
+                    }
                 }
             }
             _ => return 2,
@@ -9824,7 +12206,7 @@ unsafe extern "C" fn wpjit_list_next(frame: *mut JitFrame, pin: i64, idx: i64) -
     let pinned = match outcome {
         Ok(bits) => Some(bits),
         Err(p) => (ctx.pins.len() < RUNTIME_PIN_CAP).then(|| {
-            pin_memo_note(&p, ctx.pins.len(), &ctx.pins, &mut ctx.pin_memo);
+            pin_memo_note(&p, ctx.pins.len(), &mut ctx.pin_memo);
             ctx.pins.push(p);
             (ctx.pins.len() - 1) as u64
         }),
@@ -9835,6 +12217,156 @@ unsafe extern "C" fn wpjit_list_next(frame: *mut JitFrame, pin: i64, idx: i64) -
             0
         }
         None => 2,
+    }
+}
+
+/// Put `v` in the pin `own` that a loop keeps for its elements. What the
+/// pin held is let go of, unless this was its last reference: that stays in
+/// a pin of its own until the activation leaves, as every element used to
+/// (its release may run code). `false`, with nothing changed, when that
+/// needs a pin and the table is full.
+fn refill_own_pin(pins: &mut PinTable, own: usize, v: Object) -> bool {
+    let last = match pins.get(own) {
+        Some(Pin::Obj(Object::Str(_))) => false,
+        Some(Pin::Obj(Object::Tuple(t))) => crate::shared_value::ThinArc::strong_count(t) <= 1,
+        Some(p) => !pin_is_shared(p),
+        None => return false,
+    };
+    if last && pins.len() >= RUNTIME_PIN_CAP {
+        return false;
+    }
+    let old = std::mem::replace(&mut pins[own], Pin::Obj(v));
+    if last {
+        pins.push(old);
+    }
+    true
+}
+
+/// Give the loops of `cf` that keep a pin for their elements theirs (see
+/// `weavepy_jit::CompiledFrame::own_pins`), the first of the activation's
+/// table, still empty; and one more that nothing fills, so that no value
+/// finds a loop's pin where it looks for the newest one to share.
+#[inline]
+fn reserve_own_pins(pins: &mut PinTable, cf: &CompiledFrame) {
+    if cf.own_pins != 0 {
+        debug_assert!(pins.is_empty());
+        for _ in 0..=cf.own_pins {
+            pins.push(Pin::Obj(Object::None));
+        }
+    }
+}
+
+/// The `wpjit_pin_copy` helper: another pin for what `pin` holds when it's
+/// one a loop refills (see [`reserve_own_pins`]), `pin` itself otherwise:
+/// `into`, a local's own, refilled with it, or a new one for `-1` (the
+/// loop's next poll bounds how many it makes). Never fails, and never runs
+/// Python code.
+///
+/// # Safety
+///
+/// Same contract as [`wpjit_call_py`].
+unsafe extern "C" fn wpjit_pin_copy(frame: *mut JitFrame, pin: i64, into: i64) -> i64 {
+    // SAFETY: see wpjit_call_py — same live-buffer contract.
+    let jf = unsafe { &mut *frame };
+    #[allow(clippy::cast_ptr_alignment)]
+    let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
+    // SAFETY: the compiled frame outlives its activations.
+    let own = unsafe { (*ctx.cf).own_pins };
+    if pin < 0 || pin >= i64::from(own) {
+        return pin;
+    }
+    let Some(Pin::Obj(v)) = ctx.pins.get(pin as usize) else {
+        return pin;
+    };
+    if into >= 0 {
+        let v = v.clone();
+        if refill_own_pin(&mut ctx.pins, into as usize, v) {
+            return into;
+        }
+    }
+    let Some(Pin::Obj(v)) = ctx.pins.get(pin as usize) else {
+        return pin;
+    };
+    if let Some(Pin::Obj(last)) = ctx.pins.last() {
+        if pin_reusable(last, v) {
+            return (ctx.pins.len() - 1) as i64;
+        }
+    }
+    if let Some(bits) = pin_memo_hit(v, &ctx.pins, &ctx.pin_memo) {
+        return bits as i64;
+    }
+    let p = Pin::Obj(v.clone());
+    pin_memo_note(&p, ctx.pins.len(), &mut ctx.pin_memo);
+    ctx.pins.push(p);
+    (ctx.pins.len() - 1) as i64
+}
+
+/// The `wpjit_pin_settle` helper: the result of the call just made, in
+/// `pin`, moves into the pin `own` that the local it's stored in keeps (see
+/// [`reserve_own_pins`]) when the call pinned it fresh: no other value then
+/// names its pin, the table's last. What the local held is released here
+/// (what that sets off in Python code, a weak reference's callback, waits
+/// for the next safe point), unless its class has a finalizer or it's of a
+/// kind this doesn't know: that stays in a pin until the activation leaves,
+/// as every result otherwise does. Never fails, and never runs Python code.
+///
+/// # Safety
+///
+/// Same contract as [`wpjit_call_py`].
+unsafe extern "C" fn wpjit_pin_settle(frame: *mut JitFrame, pin: i64, own: i64) -> i64 {
+    // SAFETY: see wpjit_call_py — same live-buffer contract.
+    let jf = unsafe { &mut *frame };
+    #[allow(clippy::cast_ptr_alignment)]
+    let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
+    let fresh = std::mem::replace(&mut ctx.fresh_ret, u64::MAX);
+    let last = ctx.pins.len().wrapping_sub(1);
+    let new = if pin == -1 && (own as usize) < ctx.pins.len() {
+        // (`None`, which has no pin.)
+        Pin::Obj(Object::None)
+    } else if fresh != pin as u64 || pin as usize != last || own as usize >= last {
+        return pin;
+    } else {
+        match ctx.pins.pop() {
+            Some(new) => new,
+            None => return pin,
+        }
+    };
+    let old = std::mem::replace(&mut ctx.pins[own as usize], new);
+    let quiet = match &old {
+        Pin::Obj(Object::Instance(i)) => {
+            // SAFETY: with one reference, this one, which goes with it.
+            if Rc::strong_count(i) == 1 && unsafe { crate::park::park(Rc::as_ptr(i)) } {
+                std::mem::forget(old);
+                return if pin == -1 { -1 } else { own };
+            }
+            // (A weak reference's callback is queued for the next safe
+            // point.)
+            Rc::strong_count(i) > 1
+                || i.c_body.get() == 0
+                    // SAFETY: a read that runs no code.
+                    && unsafe { i.class.peek() }.is_some_and(|cls| !cls.instances_need_finalize())
+        }
+        // (What any of these holds goes the same way.)
+        Pin::Obj(
+            Object::Str(_)
+            | Object::Bytes(_)
+            | Object::Long(_)
+            | Object::Tuple(_)
+            | Object::Dict(_)
+            | Object::Set(_)
+            | Object::List(_),
+        ) => true,
+        p => pin_is_shared(p),
+    };
+    if quiet {
+        drop(old);
+    } else {
+        ctx.pins.push(old);
+    }
+    if pin == -1 {
+        -1
+    } else {
+        own
     }
 }
 
@@ -9873,17 +12405,38 @@ unsafe extern "C" fn wpjit_get_iter(frame: *mut JitFrame, pin: i64) -> i64 {
 #[inline]
 fn builtin_seq_step(cell: &Rc<GilRefCell<crate::object::PyIterator>>) -> Option<Option<Object>> {
     use crate::object::PyIterator;
-    let mut it = cell.try_borrow_mut().ok()?;
-    match &*it {
-        PyIterator::List { .. } | PyIterator::Tuple { .. } | PyIterator::Range { .. } => {
-            Some(it.next_value())
+    // SAFETY: the view ends with the step, which runs no code.
+    let it = unsafe { cell.peek_mut() }?;
+    match it {
+        PyIterator::List { .. }
+        | PyIterator::Tuple { .. }
+        | PyIterator::Range { .. }
+        | PyIterator::Reversed { .. }
+        | PyIterator::Bytes { .. } => Some(it.next_value()),
+        // A buffer's next byte while it has one (its end detaches the
+        // iterator, which is the general step's).
+        PyIterator::ByteArray { data, index } => {
+            // SAFETY: a read of a distinct cell, ended before anything runs.
+            let b = *unsafe { data.peek() }?.get(*index)?;
+            *index += 1;
+            Some(Some(Object::Int(i64::from(b))))
         }
-        PyIterator::DictKeys { .. } => {
-            match super::Interpreter::core_dict_next(&mut it, false, false) {
-                crate::DictStep::Item(v, _) => Some(Some(v)),
-                crate::DictStep::Exhausted | crate::DictStep::Decline => None,
+        // A set's next element while it keeps its size (a change, and the
+        // end, are the general step's to report).
+        PyIterator::Set { set, len, index } => {
+            // SAFETY: a read of a distinct cell, ended before anything runs.
+            let items = unsafe { set.peek() }?;
+            if items.len() != *len {
+                return None;
             }
+            let v = crate::clone_hot(&items.get_index(*index)?.0);
+            *index += 1;
+            Some(Some(v))
         }
+        PyIterator::DictKeys { .. } => match super::Interpreter::core_dict_next(it, false, false) {
+            crate::DictStep::Item(v, _) => Some(Some(v)),
+            crate::DictStep::Exhausted | crate::DictStep::Decline => None,
+        },
         _ => None,
     }
 }
@@ -9894,16 +12447,39 @@ fn builtin_seq_step(cell: &Rc<GilRefCell<crate::object::PyIterator>>) -> Option<
 /// the lane, any other iterator, or one already borrowed.
 #[inline]
 fn seq_scalar_step(cell: &Rc<GilRefCell<PyIterator>>, elem_tag: i64) -> Option<u64> {
-    let lane = match u32::try_from(elem_tag).ok().map(SlotTag::from_raw) {
-        Some(SlotTag::Int) => JitType::Int,
-        Some(SlotTag::Float) => JitType::Float,
-        Some(SlotTag::Bool) => JitType::Bool,
+    // (The tag's discriminants compared directly: a conversion first
+    // cost a tenth of a step.)
+    const INT: i64 = SlotTag::Int as i64;
+    const FLOAT: i64 = SlotTag::Float as i64;
+    const BOOL: i64 = SlotTag::Bool as i64;
+    let lane = match elem_tag {
+        INT => JitType::Int,
+        FLOAT => JitType::Float,
+        BOOL => JitType::Bool,
         _ => return None,
     };
     // SAFETY: the views end before anything that could borrow either cell
     // runs (reading an element and packing its bits run no code).
     let it = unsafe { cell.peek_mut()? };
     match it {
+        // A range's next int either way (a counted loop the compiler left
+        // opaque: `range(n, -1, -1)`, `reversed(range(n))`); its end is the
+        // general step's.
+        PyIterator::Range {
+            current,
+            stop,
+            step,
+        } if lane == JitType::Int
+            && (if *step > 0 {
+                *current < *stop
+            } else {
+                *step < 0 && *current > *stop
+            }) =>
+        {
+            let v = *current;
+            *current = current.wrapping_add(*step);
+            pack(&Object::Int(v), lane)
+        }
         PyIterator::Tuple { items, index } => {
             let bits = pack(items.get(*index)?, lane)?;
             *index += 1;
@@ -9912,6 +12488,64 @@ fn seq_scalar_step(cell: &Rc<GilRefCell<PyIterator>>, elem_tag: i64) -> Option<u
         PyIterator::List { items, index, .. } => {
             // SAFETY: as above.
             let bits = pack(unsafe { items.peek()? }.get(*index)?, lane)?;
+            *index += 1;
+            Some(bits)
+        }
+        // A byte string's or buffer's next byte, an int (the end is the
+        // general step's, which detaches a finished buffer's iterator).
+        PyIterator::Bytes { data, index } if lane == JitType::Int => {
+            let b = *data.get(*index)?;
+            *index += 1;
+            pack(&Object::Int(i64::from(b)), lane)
+        }
+        PyIterator::ByteArray { data, index } if lane == JitType::Int => {
+            // SAFETY: as above.
+            let b = *unsafe { data.peek()? }.get(*index)?;
+            *index += 1;
+            pack(&Object::Int(i64::from(b)), lane)
+        }
+        // A reversed list's (its end, and a list that shrank under it, are
+        // the general step's).
+        PyIterator::Reversed { items, index, .. } => {
+            let at = usize::try_from(*index).ok()?;
+            // SAFETY: as above.
+            let bits = pack(unsafe { items.peek()? }.get(at)?, lane)?;
+            *index -= 1;
+            Some(bits)
+        }
+        // A plain dict's next key or value, after the first step set its
+        // watch, while the dict keeps its size and keys (see
+        // `Interpreter::core_dict_next`, whose step this is; its end, and
+        // an `OrderedDict`'s values, are the general step's).
+        PyIterator::DictKeys {
+            kind,
+            index,
+            dict: Some(d),
+            len,
+            watch: Some(watch),
+            reverse: false,
+            odict,
+            ..
+        } => {
+            use crate::object::DictViewKind;
+            let take_value = match kind {
+                DictViewKind::Keys => false,
+                DictViewKind::Values if odict.is_none() => true,
+                _ => return None,
+            };
+            // SAFETY: as above.
+            let data = unsafe { d.peek()? };
+            // (An `OrderedDict`'s size is its payload's.)
+            let size = match odict {
+                // SAFETY: as above.
+                Some(p) => unsafe { p.peek()? }.len(),
+                None => data.len(),
+            };
+            if size != *len || watch.changed() {
+                return None;
+            }
+            let (k, v) = data.get_index(*index)?;
+            let bits = pack(if take_value { v } else { &k.0 }, lane)?;
             *index += 1;
             Some(bits)
         }
@@ -9948,6 +12582,63 @@ unsafe extern "C" fn wpjit_iter_next(frame: *mut JitFrame, pin: i64, elem_tag: i
             return 0;
         }
     }
+    // (The rest in a frame of its own, so this step's stays small.)
+    // SAFETY: the caller's contract.
+    unsafe { iter_next_rest(frame, pin, elem_tag) }
+}
+
+/// [`wpjit_iter_next`] past its scalar list-or-tuple step.
+///
+/// # Safety
+///
+/// Same contract as [`wpjit_call_py`].
+#[inline(never)]
+unsafe fn iter_next_rest(frame: *mut JitFrame, pin: i64, elem_tag: i64) -> i64 {
+    // SAFETY: see wpjit_call_py — same live-buffer contract.
+    let jf = unsafe { &mut *frame };
+    #[allow(clippy::cast_ptr_alignment)]
+    let ctx = unsafe { &*jf.ctx.cast::<CallCtx>() };
+    // A list, tuple, range, set or dict iterator's next element for any
+    // lane it packs into (a dict's keys, a set's strings): stepped in place,
+    // no Python run. Its end, and an element outside the lane, take the
+    // general step.
+    let step = match ctx.pins.get(pin as usize) {
+        Some(Pin::Obj(Object::Iter(cell))) => builtin_seq_step(cell),
+        // `islice`'s, `chain`'s, `count`'s and `cycle`'s commonest steps,
+        // which run no code either (their ends are the general step's).
+        Some(Pin::Obj(Object::LazyIter(l))) => crate::seqiter::lazy_hot_next(l).map(Some),
+        _ => None,
+    };
+    if let Some(Some(v)) = step {
+        #[allow(clippy::cast_ptr_alignment)]
+        let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
+        // (A string for the `str` lane is pinned itself, with room checked
+        // first.)
+        if elem_tag == weavepy_jit::ITER_ELEM_STR
+            && matches!(v, Object::Str(_))
+            && ctx.pins.len() < RUNTIME_PIN_CAP
+        {
+            ctx.pins.push(Pin::Obj(v));
+            jf.ret_bits = (ctx.pins.len() - 1) as u64;
+            return 0;
+        }
+        if let Some(bits) = pack_iter_elem(&v, elem_tag, &mut ctx.pins, &mut ctx.pin_memo) {
+            jf.ret_bits = bits;
+            return 0;
+        }
+        // Consumed but outside the lane: pinned raw (`None` rides the
+        // nullable `-1`), resumed interpreted at the fused store.
+        jf.ret_bits = if matches!(v, Object::None) {
+            u64::MAX
+        } else {
+            ctx.pins.push(Pin::Obj(v));
+            (ctx.pins.len() - 1) as u64
+        };
+        return 3;
+    }
+    if let Some(None) = step {
+        return 1;
+    }
     // SAFETY: the caller's contract.
     unsafe { iter_next_general(frame, pin, elem_tag) }
 }
@@ -9972,7 +12663,7 @@ unsafe fn iter_next_general(frame: *mut JitFrame, pin: i64, elem_tag: i64) -> i6
     if let Some(Pin::Obj(it @ Object::Instance(inst))) = ctx.pins.get(pin as usize) {
         if !crate::gil::free_threading_enabled()
             && crate::hot_gates::load() == 0
-            && !crate::trace::any_observers_active()
+            && !crate::trace::any_watchers_active()
             && super::Interpreter::default_getattribute(inst.cls_raw())
             && !crate::object::exotic_str_keys_possible()
         {
@@ -10016,7 +12707,7 @@ unsafe fn iter_next_general(frame: *mut JitFrame, pin: i64, elem_tag: i64) -> i6
             // pending interpreter work and active observers route the loop
             // through the interpreter.
             crate::gil::yield_checkpoint();
-            if crate::hot_gates::load() != 0 || crate::trace::any_observers_active() {
+            if crate::hot_gates::load() != 0 || crate::trace::any_watchers_active() {
                 return 2;
             }
             let it = match ctx.pins.get(pin as usize) {
@@ -10196,18 +12887,35 @@ unsafe extern "C" fn wpjit_build_list(
     let n = n as usize;
     let elem = if elem_tag < 0 {
         JitType::Obj
+    } else if elem_tag & weavepy_jit::ROWS_OF != 0 {
+        match SlotTag::from_raw((elem_tag & !weavepy_jit::ROWS_OF) as u32) {
+            SlotTag::Int => JitType::ListInt,
+            SlotTag::Float => JitType::ListFloat,
+            _ => return -1,
+        }
     } else {
         match SlotTag::from_raw(elem_tag as u32) {
             SlotTag::Int => JitType::Int,
             SlotTag::Float => JitType::Float,
+            SlotTag::Bool => JitType::Bool,
             SlotTag::ObjPin => JitType::Obj,
             _ => return -1,
         }
     };
-    let items: Vec<Object> = if none_fill != 0 {
+    // (See `BuildListHelper`.)
+    let room = match (n, none_fill) {
+        (0, 2..) => (none_fill - 2) as usize,
+        (0, ..0) => match ctx.pins.get(!none_fill as usize) {
+            Some(Pin::List(l, _)) => l.try_borrow().map_or(0, |l| l.len()),
+            _ => 0,
+        },
+        _ => 0,
+    };
+    let room = room.min(super::MAX_COMP_ROOM);
+    let items: Vec<Object> = if none_fill == 1 {
         vec![Object::None; n]
     } else {
-        let mut out = Vec::with_capacity(n);
+        let mut out = Vec::with_capacity(n.max(room));
         for j in 0..n {
             // SAFETY: per the function contract, `n` marshaled
             // entries are live.
@@ -10223,13 +12931,16 @@ unsafe extern "C" fn wpjit_build_list(
                 match elem {
                     JitType::Int => Object::Int(bits as i64),
                     JitType::Float => Object::Float(f64::from_bits(bits)),
+                    JitType::Bool => Object::Bool(bits != 0),
                     // The object lane: `-1` is the nullable `None`;
                     // any pin resolves to its real object.
                     JitType::Obj if bits == u64::MAX => Object::None,
-                    JitType::Obj => match ctx.pins.get(bits as usize) {
-                        Some(p) => p.to_object(),
-                        None => return -1,
-                    },
+                    JitType::Obj | JitType::ListInt | JitType::ListFloat => {
+                        match ctx.pins.get(bits as usize) {
+                            Some(p) => p.to_object(),
+                            None => return -1,
+                        }
+                    }
                     _ => return -1,
                 }
             };
@@ -10241,8 +12952,10 @@ unsafe extern "C" fn wpjit_build_list(
     // RFC 0073 WS1 — the interpreter tracks *every* list it builds
     // (`gc.is_tracked([])` is True and any list can close a cycle by
     // later mutation); a natively built list is no different, and a
-    // comprehension accumulator in particular always escapes.
-    crate::gc_trace::track(&Object::List(list.clone()));
+    // comprehension accumulator in particular always escapes. (Deferred
+    // as a built list is, a collection promoting it once it can anchor a
+    // cycle.)
+    crate::gc_trace::track_built(&Object::List(list.clone()));
     let idx = ctx.pins.len() as i64;
     ctx.pins.push(Pin::List(list, elem));
     idx
@@ -10265,34 +12978,73 @@ unsafe extern "C" fn wpjit_build_tuple(frame: *mut JitFrame, n: i64) -> i64 {
     let jf = unsafe { &mut *frame };
     #[allow(clippy::cast_ptr_alignment)]
     let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
-    if ctx.pins.len() >= RUNTIME_PIN_CAP || n < 0 {
+    // (The list to append the tuple to, see `BuildTupleHelper`.)
+    let list = (n >> 32) as usize;
+    if n < 0 || (list == 0 && ctx.pins.len() >= RUNTIME_PIN_CAP) {
         return -1;
     }
-    let n = n as usize;
+    let n = n as u32 as usize;
     // SAFETY: per the function contract, `n` marshaled entries and tags
     // are live.
     let entry = |j: usize| unsafe { (*jf.call_args.add(j), *jf.call_tags.add(j)) };
+    // SAFETY: the interpreter that entered compiled code is dormant while
+    // a helper runs.
+    let interp = unsafe { &*ctx.interp };
+    if list != 0 {
+        let Some(Pin::List(to, _)) = ctx.pins.get(list - 1) else {
+            return -1;
+        };
+        let Some(tuple) = build_tuple(interp, ctx, n, entry) else {
+            return -1;
+        };
+        // SAFETY: a push runs no code and drops no object.
+        match unsafe { to.peek_mut() } {
+            Some(items) => items.push(tuple),
+            None => to.borrow_mut().push(tuple),
+        }
+        return 0;
+    }
+    let Some(tuple) = build_tuple(interp, ctx, n, entry) else {
+        return -1;
+    };
+    let idx = ctx.pins.len() as i64;
+    ctx.pins.push(Pin::Obj(tuple));
+    idx
+}
+
+/// The tuple of `n` marshaled elements, `None` for one that can't be made
+/// a value.
+#[inline(always)]
+fn build_tuple(
+    interp: &super::Interpreter,
+    ctx: &CallCtx,
+    n: usize,
+    entry: impl Fn(usize) -> (u64, u32),
+) -> Option<Object> {
+    let element = |j: usize| {
+        let (bits, tag) = entry(j);
+        boxed_element(ctx, bits, tag)
+    };
+    // (A pair or a triple in a fixed-size allocation. An element's pin
+    // holds it, so dropping one again runs nothing.)
+    match n {
+        0 => return Some(Object::new_tuple(Vec::new())),
+        2 => return Some(interp.alloc_tuple_array([element(0)?, element(1)?])),
+        3 => return Some(interp.alloc_tuple_array([element(0)?, element(1)?, element(2)?])),
+        _ => {}
+    }
     // Every element checked first, so the tuple is built in its own
     // allocation with no staging vector.
     if (0..n).any(|j| {
         let (bits, tag) = entry(j);
         !boxable_element(ctx, bits, tag)
     }) {
-        return -1;
+        return None;
     }
-    let tuple = if n == 0 {
-        Object::new_tuple(Vec::new())
-    } else {
-        Object::Tuple(crate::tuple_storage::TupleStorage::from_exact_iter(
-            (0..n).map(|j| {
-                let (bits, tag) = entry(j);
-                boxed_element(ctx, bits, tag).unwrap_or(Object::None)
-            }),
-        ))
-    };
-    let idx = ctx.pins.len() as i64;
-    ctx.pins.push(Pin::Obj(tuple));
-    idx
+    let boxed = (0..n).map(|j| element(j).unwrap_or(Object::None));
+    Some(Object::Tuple(
+        crate::tuple_storage::TupleStorage::from_exact_iter(boxed),
+    ))
 }
 
 /// Resolve a pin to its exact-`str` payload (RFC 0073 WS3). `None`
@@ -10368,6 +13120,169 @@ unsafe extern "C" fn wpjit_str_get(frame: *mut JitFrame, pin: i64, idx: i64) -> 
     }
 }
 
+/// The `wpjit_str_ord` helper: `ord` of a pinned `str` of one character.
+/// Negative deopts (another length, or a pin miss).
+///
+/// # Safety
+///
+/// Same contract as [`wpjit_call_py`].
+unsafe extern "C" fn wpjit_str_ord(frame: *mut JitFrame, pin: i64) -> i64 {
+    // SAFETY: see wpjit_call_py: same live-buffer contract.
+    let jf = unsafe { &mut *frame };
+    #[allow(clippy::cast_ptr_alignment)]
+    let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
+    let Some(Pin::Obj(Object::Str(s))) = ctx.pins.get(pin as usize) else {
+        return -1;
+    };
+    char_bits(s).map_or(-1, |c| c as i64)
+}
+
+/// The `wpjit_char_str` helper of `weavepy_jit::TOp::CharToStr`: the pin of
+/// the string of one character. (Past the table's cap too: the strings are
+/// few, and a loop's later ones reuse its earlier ones' pins.)
+///
+/// # Safety
+///
+/// Same contract as [`wpjit_call_py`].
+unsafe extern "C" fn wpjit_char_str(frame: *mut JitFrame, code: i64) -> i64 {
+    // SAFETY: see wpjit_call_py: same live-buffer contract.
+    let jf = unsafe { &mut *frame };
+    #[allow(clippy::cast_ptr_alignment)]
+    let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
+    // (A character this activation has pinned before, while its place in
+    // the table still holds it.)
+    if let Some(&at) = ctx.char_pins.get(code as usize) {
+        if let Some(Pin::Obj(Object::Str(s))) = ctx.pins.get(at as usize) {
+            if *s.as_bytes() == [code as u8] {
+                return i64::from(at);
+            }
+        }
+    }
+    let v = char_object(code as u64);
+    let pin = char_pin(ctx, v);
+    if (0..128).contains(&code) {
+        if ctx.char_pins.is_empty() {
+            ctx.char_pins.resize(128, u32::MAX);
+        }
+        ctx.char_pins[code as usize] = pin as u32;
+    }
+    pin
+}
+
+fn char_pin(ctx: &mut CallCtx, v: Object) -> i64 {
+    if let Some(bits) = pin_reusing(&v, &mut ctx.pins, &mut ctx.pin_memo) {
+        return bits as i64;
+    }
+    ctx.pins.push(Pin::Obj(v));
+    ctx.pins.len() as i64 - 1
+}
+
+/// The `wpjit_char_is` helper of `weavepy_jit::TOp::CharIs`: whether the
+/// `str` method `test` holds for a character. For
+/// `weavepy_jit::TOp::CharCase`, the character `test` gives, negative for
+/// several. It never fails and runs no Python code.
+///
+/// # Safety
+///
+/// Same contract as [`wpjit_call_py`].
+unsafe extern "C" fn wpjit_char_is(_: *mut JitFrame, code: i64, test: i64) -> i64 {
+    let bf = &str_method_table()[test as usize];
+    let said = (bf.call)(&[char_object(code as u64)]);
+    match said {
+        Ok(Object::Bool(b)) => i64::from(b),
+        Ok(Object::Str(s)) => char_bits(&s).map_or(-1, |c| c as i64),
+        _ => -1,
+    }
+}
+
+/// The container-header helper of `weavepy_jit::TOp::BufGet`: the address
+/// of the items of the pinned container, their count in
+/// [`JitFrame::ret_bits`]. Zero deopts (another kind of container). Never
+/// runs Python code.
+///
+/// # Safety
+///
+/// Same contract as [`wpjit_call_py`].
+unsafe extern "C" fn wpjit_buf_items(frame: *mut JitFrame, pin: i64, kind: i64) -> i64 {
+    // SAFETY: see wpjit_call_py: same live-buffer contract.
+    let jf = unsafe { &mut *frame };
+    #[allow(clippy::cast_ptr_alignment)]
+    let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
+    let obj = if kind & weavepy_jit::BUF_AT_ADDRESS != 0 {
+        // SAFETY: compiled code passes the address of a field it has just
+        // found in a live instance, which nothing changes meanwhile.
+        unsafe { (pin as usize as *const Object).as_ref() }
+    } else {
+        match ctx.pins.get(pin as usize) {
+            Some(Pin::Obj(obj)) => Some(obj),
+            _ => None,
+        }
+    };
+    let kind = weavepy_jit::BufKind::from_code(kind & !weavepy_jit::BUF_AT_ADDRESS);
+    let (Some(obj), Some(kind)) = (obj, kind) else {
+        return 0;
+    };
+    let Some((items, len)) = buf_items(obj, kind) else {
+        return 0;
+    };
+    jf.ret_bits = len as u64;
+    items as usize as i64
+}
+
+/// The `wpjit_str_ord_at` helper: `ord(s[i])` of a pinned `str`. Negative
+/// deopts (an index out of range, or a pin miss).
+///
+/// # Safety
+///
+/// Same contract as [`wpjit_call_py`].
+unsafe extern "C" fn wpjit_str_ord_at(frame: *mut JitFrame, pin: i64, idx: i64) -> i64 {
+    // SAFETY: see wpjit_call_py: same live-buffer contract.
+    let jf = unsafe { &mut *frame };
+    #[allow(clippy::cast_ptr_alignment)]
+    let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
+    let Some(Pin::Obj(Object::Str(s))) = ctx.pins.get(pin as usize) else {
+        return -1;
+    };
+    let bytes = s.as_bytes();
+    let n = SharedStr::char_count(s);
+    let i = if idx < 0 {
+        idx.wrapping_add(n as i64)
+    } else {
+        idx
+    };
+    if i < 0 || i >= n as i64 {
+        return -1;
+    }
+    if n == bytes.len() {
+        return i64::from(bytes[i as usize]);
+    }
+    match crate::object::str_item_at(s, i as usize) {
+        Some(Object::Str(c)) => c.chars().next().map_or(-1, |c| i64::from(u32::from(c))),
+        _ => -1,
+    }
+}
+
+/// The `wpjit_str_chr` helper: `chr(i)`, the new string's pin (a loop that
+/// makes the same characters reuses theirs). Negative deopts (no code
+/// point a `str` holds, or cap pressure).
+///
+/// # Safety
+///
+/// Same contract as [`wpjit_call_py`].
+unsafe extern "C" fn wpjit_str_chr(frame: *mut JitFrame, code: i64) -> i64 {
+    // SAFETY: see wpjit_call_py: same live-buffer contract.
+    let jf = unsafe { &mut *frame };
+    #[allow(clippy::cast_ptr_alignment)]
+    let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
+    let Some(c) = u32::try_from(code).ok().and_then(char::from_u32) else {
+        return -1;
+    };
+    match pin_reusing(&Object::from_char(c), &mut ctx.pins, &mut ctx.pin_memo) {
+        Some(bits) => bits as i64,
+        None => -1,
+    }
+}
+
 /// The `wpjit_build_string` helper (RFC 0073 WS3): `BUILD_STRING n` —
 /// concatenate `n` `str` pins staged in order in the marshal buffer
 /// and pin the joined string. Negative deopts (pin surprise, cap
@@ -10430,6 +13345,9 @@ unsafe extern "C" fn wpjit_build_map(frame: *mut JitFrame, n: i64) -> i64 {
     }
     let n = n as usize;
     let mut d = DictData::with_capacity_and_hasher(n, crate::fasthash::FxBuildHasher);
+    // (Keys whose hashes differ from every earlier key's go in without the
+    // probe for an equal one; a repeated key replaces, as the literal's.)
+    let mut seen = [0i64; 8];
     for p in 0..n {
         // SAFETY: per the function contract, `2n` marshaled entries
         // and tags are live.
@@ -10438,18 +13356,30 @@ unsafe extern "C" fn wpjit_build_map(frame: *mut JitFrame, n: i64) -> i64 {
         let Some(k) = boxed_element(ctx, kbits, ktag) else {
             return -1;
         };
-        if !matches!(k, Object::Str(_) | Object::Int(_)) {
-            return -1;
-        }
+        let h = match &k {
+            Object::Str(s) => crate::shared_value::SharedStr::hash_cached(s),
+            Object::Int(i) => crate::object::py_hash_long_i64(*i),
+            _ => return -1,
+        };
         let Some(v) = boxed_element(ctx, vbits, vtag) else {
             return -1;
         };
-        d.insert(DictKey(k), v);
+        if p < seen.len() && !seen[..p].contains(&h) {
+            seen[p] = h;
+            d.insert_unique_hashed(h, DictKey(k), v);
+        } else {
+            if p < seen.len() {
+                seen[p] = h;
+            }
+            d.insert(DictKey(k), v);
+        }
     }
     let obj = Object::Dict(Rc::new(GilRefCell::new(d)));
-    // The interpreter tracks every dict it builds; a natively built
-    // dict is no different.
-    crate::gc_trace::track(&obj);
+    // The interpreter tracks every dict it builds; a natively built one
+    // is deferred as a built dict is, a collection promoting it once it
+    // can anchor a cycle. (Not in a dead predecessor's allocation: this
+    // code's pins keep the ones before it alive.)
+    crate::gc_trace::track_built(&obj);
     let idx = ctx.pins.len() as i64;
     ctx.pins.push(Pin::Obj(obj));
     idx
@@ -10472,9 +13402,31 @@ unsafe extern "C" fn wpjit_list_repeat(frame: *mut JitFrame, pin: i64, count: i6
     if ctx.pins.len() >= RUNTIME_PIN_CAP {
         return -1;
     }
+    let in_place = pin & weavepy_jit::REPEAT_IN_PLACE != 0;
+    let pin = pin & !weavepy_jit::REPEAT_IN_PLACE;
     let Some(Pin::List(list, elem)) = ctx.pins.get(pin as usize) else {
         return -1;
     };
+    // (Only the expression held it, and so nothing sees it change. An
+    // object dropped here could run code: that takes the other way.)
+    if in_place && Rc::strong_count(list) == 1 && Rc::weak_count(list) == 0 {
+        // SAFETY: nothing here runs code or borrows the list.
+        if let Some(items) = unsafe { list.peek_mut() } {
+            let scalar = |o: &Object| {
+                matches!(
+                    o,
+                    Object::None | Object::Bool(_) | Object::Int(_) | Object::Float(_)
+                )
+            };
+            if let ([one], Ok(n @ 0..=0xFF_FFFF)) = (&items[..], usize::try_from(count)) {
+                if scalar(one) {
+                    let one = one.clone();
+                    items.resize(n, one);
+                    return pin;
+                }
+            }
+        }
+    }
     let elem = *elem;
     let items = list.borrow();
     let reps = usize::try_from(count).unwrap_or(0);
@@ -10486,14 +13438,16 @@ unsafe extern "C" fn wpjit_list_repeat(frame: *mut JitFrame, pin: i64, count: i6
     if total > (isize::MAX as usize) / size_of::<Object>() {
         return -1;
     }
-    let mut out = Vec::with_capacity(total);
-    for _ in 0..reps {
-        out.extend(items.iter().cloned());
-    }
+    let mut out = Vec::new();
+    crate::repeat_objects(&items, reps, &mut out);
     drop(items);
-    let fresh = Rc::new(crate::sync::RefCell::new(out));
-    // See `wpjit_build_list`: every built list is GC-tracked.
-    crate::gc_trace::track(&Object::List(fresh.clone()));
+    let fresh = Object::List(Rc::new(crate::sync::RefCell::new(out)));
+    // See `wpjit_build_list`: deferred without scanning its elements (each
+    // collection promotes the deferred lists that could close a cycle).
+    crate::gc_trace::track_built(&fresh);
+    let Object::List(fresh) = fresh else {
+        unreachable!("built above")
+    };
     let idx = ctx.pins.len() as i64;
     ctx.pins.push(Pin::List(fresh, elem));
     idx
@@ -10522,9 +13476,18 @@ unsafe extern "C" fn wpjit_list_from_range(frame: *mut JitFrame, start: i64, sto
     if len > MAX_LEN {
         return -1;
     }
-    let items: Vec<Object> = (start..start + len).map(Object::Int).collect();
-    let list = Rc::new(crate::sync::RefCell::new(items));
-    let obj = Object::List(list.clone());
+    let n = len as usize;
+    let mut items: Vec<Object> = Vec::with_capacity(n);
+    // (Written in place: an iterator over the range tests its end twice an
+    // item.)
+    let to = items.as_mut_ptr();
+    for i in 0..n {
+        // SAFETY: `i` is below the capacity just reserved.
+        unsafe { to.add(i).write(Object::Int(start + i as i64)) };
+    }
+    // SAFETY: the `n` items just written.
+    unsafe { items.set_len(n) };
+    let obj = Object::List(Rc::new(crate::sync::RefCell::new(items)));
     // A short list of integers can't close a cycle (a long one is
     // registered without the scan as well).
     if len <= 32 {
@@ -10535,6 +13498,9 @@ unsafe extern "C" fn wpjit_list_from_range(frame: *mut JitFrame, start: i64, sto
     if crate::stdlib::tracemalloc_real::is_tracking() {
         crate::stdlib::tracemalloc_real::track_new_object(&obj);
     }
+    let Object::List(list) = obj else {
+        unreachable!("built above")
+    };
     let idx = ctx.pins.len() as i64;
     ctx.pins.push(Pin::List(list, JitType::Int));
     idx
@@ -10585,9 +13551,13 @@ unsafe extern "C" fn wpjit_list_slice(
         Vec::new()
     };
     drop(items);
-    let fresh = Rc::new(crate::sync::RefCell::new(out));
-    // See `wpjit_build_list`: every built list is GC-tracked.
-    crate::gc_trace::track(&Object::List(fresh.clone()));
+    let fresh = Object::List(Rc::new(crate::sync::RefCell::new(out)));
+    // See `wpjit_build_list`: deferred without scanning its elements (each
+    // collection promotes the deferred lists that could close a cycle).
+    crate::gc_trace::track_built(&fresh);
+    let Object::List(fresh) = fresh else {
+        unreachable!("built above")
+    };
     let idx = ctx.pins.len() as i64;
     ctx.pins.push(Pin::List(fresh, elem));
     idx
@@ -10608,9 +13578,9 @@ fn key_is(key: &DictKey, name: &SharedStr) -> bool {
 #[inline(always)]
 fn attr_class_ok(inst: &crate::types::PyInstance, ver: u64) -> bool {
     if crate::gil::free_threading_enabled() {
-        return inst.class.borrow().attr_version.get() == ver;
+        return inst.class.borrow().attr_version.peek() == ver;
     }
-    inst.cls_raw().attr_version.get() == ver
+    inst.cls_raw().attr_version.peek() == ver
 }
 
 /// Reuse a pin only when it still owns the exact attribute result. A hint
@@ -10625,6 +13595,11 @@ fn attr_result_pin(value: &Object, pins: &[Pin], hint: usize) -> Option<u64> {
         (Object::Instance(a), Object::Instance(b)) => Rc::ptr_eq(a, b),
         (Object::Str(a), Object::Str(b)) => SharedStr::ptr_eq(a, b),
         (Object::Bytes(a), Object::Bytes(b)) => crate::shared_value::SharedSlice::ptr_eq(a, b),
+        (Object::List(a), Object::List(b)) => Rc::ptr_eq(a, b),
+        (Object::Dict(a), Object::Dict(b)) => Rc::ptr_eq(a, b),
+        (Object::ByteArray(a), Object::ByteArray(b)) => Rc::ptr_eq(a, b),
+        (Object::MemoryView(a), Object::MemoryView(b)) => Rc::ptr_eq(a, b),
+        (Object::Tuple(a), Object::Tuple(b)) => std::ptr::eq(a.as_ptr(), b.as_ptr()),
         _ => false,
     };
     same.then_some(hint as u64)
@@ -10833,7 +13808,7 @@ unsafe extern "C" fn wpjit_attr_get(frame: *mut JitFrame, pin: i64, site: i64) -
     }
     // Scoped so the receiver borrow of `ctx.pins` ends before an
     // object-lane result appends a fresh pin (RFC 0070 WS1).
-    let outcome: Result<u64, Object> = {
+    let outcome: Result<u64, Pin> = {
         let Some(Pin::Obj(Object::Instance(inst))) = ctx.pins.get(pin as usize) else {
             return 1;
         };
@@ -10843,27 +13818,8 @@ unsafe extern "C" fn wpjit_attr_get(frame: *mut JitFrame, pin: i64, site: i64) -
         if !attr_class_ok(inst, g.ver) {
             return 1;
         }
-        // RFC 0070 WS1 — the nullable object lane: `None` is the
-        // machine value `-1`; an instance value reuses its last pin
-        // when identity still matches, or gets a fresh runtime pin.
-        // Any other value drifted from the compiled lane and deopts.
-        let pinned_result = |v: &Object| {
-            attr_result_pin(v, &ctx.pins, g.last_result_pin.get()).ok_or_else(|| v.clone())
-        };
-        let classify = |v: &Object| -> Option<Result<u64, Object>> {
-            match (g.lane, v) {
-                (JitType::Obj, Object::None) => Some(Ok(u64::MAX)),
-                (JitType::Obj, Object::Instance(_)) => Some(pinned_result(v)),
-                (JitType::Obj, _) => None,
-                // RFC 0071 WS6 — `str`/`bytes` read lanes pin the
-                // value; a drifted type deopts like any lane miss.
-                (JitType::Str, Object::Str(_)) | (JitType::Bytes, Object::Bytes(_)) => {
-                    Some(pinned_result(v))
-                }
-                (JitType::Str | JitType::Bytes, _) => None,
-                _ => pack(v, g.lane).map(Ok),
-            }
-        };
+        // (A value that drifted from the compiled lane deopts.)
+        let classify = |v: &Object| chain_attr_value(g, v, &ctx.pins);
         match g.storage {
             AttrStorage::Slot(key_idx) => {
                 // SAFETY: a read between two native ops; nothing here
@@ -10913,7 +13869,7 @@ unsafe extern "C" fn wpjit_attr_get(frame: *mut JitFrame, pin: i64, site: i64) -
                 return 1;
             }
             let next = ctx.pins.len();
-            ctx.pins.push(Pin::Obj(obj));
+            ctx.pins.push(obj);
             ctx.attr_guards[site as usize].last_result_pin.set(next);
             jf.ret_bits = next as u64;
             0
@@ -10966,19 +13922,41 @@ unsafe fn chain_attr_peek<'a>(
 }
 
 #[inline(always)]
-fn chain_attr_value(
-    guard: &AttrGuard,
-    value: &Object,
-    pins: &[Pin],
-) -> Option<Result<u64, Object>> {
+fn chain_attr_value(guard: &AttrGuard, value: &Object, pins: &[Pin]) -> Option<Result<u64, Pin>> {
+    let hint = guard.last_result_pin.get();
     match (guard.lane, value) {
+        // RFC 0070 WS1 — the nullable object lane: `None` is the machine
+        // value `-1`; any other value reuses its last pin while that one
+        // still holds it, or gets a fresh runtime pin.
         (JitType::Obj, Object::None) => Some(Ok(u64::MAX)),
-        (JitType::Obj, Object::Instance(_))
+        (
+            JitType::Obj,
+            Object::Instance(_)
+            | Object::List(_)
+            | Object::Dict(_)
+            | Object::ByteArray(_)
+            | Object::MemoryView(_)
+            | Object::Tuple(_),
+        )
         | (JitType::Str, Object::Str(_))
-        | (JitType::Bytes, Object::Bytes(_)) => Some(
-            attr_result_pin(value, pins, guard.last_result_pin.get()).ok_or_else(|| value.clone()),
-        ),
+        | (JitType::Bytes, Object::Bytes(_)) => {
+            Some(attr_result_pin(value, pins, hint).ok_or_else(|| Pin::Obj(value.clone())))
+        }
         (JitType::Obj | JitType::Str | JitType::Bytes, _) => None,
+        // A list of the site's element lane, by its first element (each
+        // access checks its own).
+        (lane, Object::List(items)) if lane.is_list() => {
+            if !entry_local_ok(value, lane) {
+                return None;
+            }
+            let elem = lane.elem_lane()?;
+            let held = matches!(pins.get(hint), Some(Pin::List(l, e)) if *e == elem && Rc::ptr_eq(l, items));
+            Some(if held {
+                Ok(hint as u64)
+            } else {
+                Err(Pin::List(items.clone(), elem))
+            })
+        }
         _ => pack(value, guard.lane).map(Ok),
     }
 }
@@ -10990,7 +13968,7 @@ fn attr_chain_peek_result(
     mut inst: &crate::types::PyInstance,
     guards: &[AttrGuard],
     pins: &[Pin],
-) -> Result<Result<u64, Object>, AttrChainMiss> {
+) -> Result<Result<u64, Pin>, AttrChainMiss> {
     let (last, prefix) = guards.split_last().ok_or(AttrChainMiss::Guard)?;
     for guard in prefix {
         if guard.lane != JitType::Obj {
@@ -11041,7 +14019,7 @@ fn attr_chain_borrowed_result(
     inst: &crate::types::PyInstance,
     guards: &[AttrGuard],
     pins: &[Pin],
-) -> Option<Result<u64, Object>> {
+) -> Option<Result<u64, Pin>> {
     let (guard, rest) = guards.split_first()?;
     chain_attr_read(inst, guard, |value| {
         if !rest.is_empty() {
@@ -11062,7 +14040,7 @@ fn attr_chain_result(
     inst: &crate::types::PyInstance,
     guards: &[AttrGuard],
     pins: &[Pin],
-) -> Option<Result<u64, Object>> {
+) -> Option<Result<u64, Pin>> {
     match attr_chain_peek_result(inst, guards, pins) {
         Ok(value) => Some(value),
         Err(AttrChainMiss::Guard) => None,
@@ -11135,7 +14113,7 @@ unsafe extern "C" fn wpjit_attr_get_chain(
                 return 1;
             }
             let next = ctx.pins.len();
-            ctx.pins.push(Pin::Obj(value));
+            ctx.pins.push(value);
             ctx.attr_guards[end - 1].last_result_pin.set(next);
             jf.ret_bits = next as u64;
         }
@@ -11282,7 +14260,7 @@ unsafe extern "C" fn wpjit_cached_attr_chain(
     }
     enum Outcome {
         Complete(Object),
-        Prefix(Result<u64, Object>),
+        Prefix(Result<u64, Pin>),
     }
     #[cfg(test)]
     let mut read_kinds = [0; 5];
@@ -11341,7 +14319,7 @@ unsafe extern "C" fn wpjit_cached_attr_chain(
                         return 1;
                     }
                     let index = ctx.pins.len();
-                    ctx.pins.push(Pin::Obj(value));
+                    ctx.pins.push(value);
                     ctx.attr_guards[end - 1].last_result_pin.set(index);
                     index as u64
                 }
@@ -11644,14 +14622,39 @@ fn pin_any(v: Object, pins: &mut PinTable) -> Option<u64> {
     Some((pins.len() - 1) as u64)
 }
 
+/// [`pin_any`] of a value its caller owns, which comes back when it takes
+/// no pin (cap pressure): no reference is counted and dropped again, as
+/// `pin_any(v.clone(), ..)` does on every generic result.
+fn pin_owned(v: Object, pins: &mut PinTable) -> Result<u64, Object> {
+    if matches!(v, Object::None) {
+        return Ok(u64::MAX);
+    }
+    if let Some(Pin::Obj(last)) = pins.last() {
+        if pin_reusable(last, &v) {
+            return Ok((pins.len() - 1) as u64);
+        }
+    }
+    if pins.len() >= RUNTIME_PIN_CAP || finalizes_on_release(&v) {
+        return Err(v);
+    }
+    pins.push(Pin::Obj(v));
+    Ok((pins.len() - 1) as u64)
+}
+
 /// Whether releasing `v` runs a finalizer (an instance of a class with
-/// `__del__`): a pin keeps its object alive until the activation retires
-/// its table, so such a value (a call's fresh result above all, `D(i)`)
-/// never rides one: its holder pays the deopt, and the interpreter
-/// releases it when its last reference goes, as CPython does.
+/// `__del__`, or a generator, whose release closes it: a suspended one's
+/// `finally` blocks and `with` exits run then): a pin keeps its object
+/// alive until the activation retires its table, so such a value (a
+/// call's fresh result above all, `D(i)` or `gen(i)`) never rides one:
+/// its holder pays the deopt, and the interpreter releases it when its
+/// last reference goes, as CPython does.
 #[inline]
 fn finalizes_on_release(v: &Object) -> bool {
-    matches!(v, Object::Instance(i) if i.cls_raw().instances_need_finalize())
+    match v {
+        Object::Instance(i) => i.cls_raw().instances_need_finalize(),
+        Object::Generator(_) | Object::Coroutine(_) | Object::AsyncGenerator(_) => true,
+        _ => false,
+    }
 }
 
 /// Whether a pin holding `last` can stand for `v`: the same object (or an
@@ -11746,7 +14749,7 @@ unsafe fn try_dyn_native(
                 // (Only the default pipeline: a class whose `__new__` is
                 // Python code allocates through it, see
                 // `plan_constructs_natively`.)
-                if ver != t.attr_version.get() || !plan_constructs_natively(t, &plan) {
+                if ver != t.attr_version.peek() || !plan_constructs_natively(t, &plan) {
                     return None;
                 }
                 match plan.init_fn.as_ref() {
@@ -11802,7 +14805,7 @@ unsafe fn enter_dyn_native(
         }
         tag
     };
-    let status = unsafe { try_native_call(jf, ctx, interp, nc, argc, expect, recv) }?;
+    let status = unsafe { try_native_call(jf, ctx, interp, nc, argc, expect, recv, u32::MAX) }?;
     Some(if status == CallStatus::Ok as i64 {
         finish_dyn_native_result(jf, ctx, int_result)
     } else {
@@ -11831,12 +14834,12 @@ fn finish_dyn_native_result(jf: &mut JitFrame, ctx: &mut CallCtx, int_result: bo
     }
     if jf.ret_tag != SlotTag::ObjPin as u32 {
         let v = unpack(jf.ret_bits, jf.ret_tag);
-        match pin_any(v.clone(), &mut ctx.pins) {
-            Some(bits) => {
+        match pin_owned(v, &mut ctx.pins) {
+            Ok(bits) => {
                 jf.ret_bits = bits;
                 jf.ret_tag = SlotTag::ObjPin as u32;
             }
-            None => {
+            Err(v) => {
                 // Cap pressure: the call completed — park and deopt
                 // after it, never re-executing (the `Boxed` contract).
                 ctx.parked = Some(v);
@@ -11921,7 +14924,7 @@ unsafe fn try_borrowed_dyn_scalar(
             crate::gil::yield_checkpoint();
         }
         if crate::hot_gates::load() != 0
-            || crate::trace::any_observers_active()
+            || crate::trace::any_watchers_active()
             || code.jit_hint.is_not_jitable()
             || !Rc::ptr_eq(&func.code.borrow(), code)
         {
@@ -11986,6 +14989,79 @@ unsafe fn try_borrowed_dyn_scalar(
 /// Same contract as [`wpjit_call_py`] — `argc + kwc` marshal entries
 /// and tags are initialized.
 unsafe extern "C" fn wpjit_call_dyn(
+    frame: *mut JitFrame,
+    callee_pin: i64,
+    argc: u32,
+    kwc: u32,
+    names: u32,
+) -> i64 {
+    if kwc == 0 && matches!(argc, 2 | 3) {
+        // SAFETY: the wrapper preserves the live-buffer contract above.
+        if let Some(status) = unsafe { call_dyn_quick(frame, callee_pin, argc) } {
+            return status;
+        }
+    }
+    // SAFETY: as above.
+    unsafe { call_dyn_general(frame, callee_pin, argc, kwc, names) }
+}
+
+/// `isinstance(x, C)`, `getattr(x, name[, default])`, `hasattr` and
+/// `setattr` where no Python code decides them, answered off the borrowed
+/// pins ahead of everything else [`wpjit_call_dyn`] does. `None` touches
+/// nothing.
+///
+/// # Safety
+///
+/// Same contract as [`wpjit_call_dyn`].
+#[inline(always)]
+unsafe fn call_dyn_quick(frame: *mut JitFrame, callee_pin: i64, argc: u32) -> Option<i64> {
+    // SAFETY: see wpjit_call_py — same live-buffer contract.
+    let jf = unsafe { &mut *frame };
+    #[allow(clippy::cast_ptr_alignment)]
+    let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
+    // SAFETY: the interpreter that entered native code is dormant while
+    // the helper runs.
+    let interp = unsafe { &*ctx.interp };
+    let Some(Pin::Obj(Object::Builtin(b))) = ctx.pins.get(callee_pin as usize) else {
+        return None;
+    };
+    let b = Rc::as_ptr(b);
+    let is = argc == 2 && interp.is_builtin_isinstance_fn(b);
+    let which = interp.attr_builtin_fn(b, argc as usize);
+    if (!is && which.is_none()) || ctx.bound.armed_call(jf.deopt_pc).is_some() {
+        return None;
+    }
+    // SAFETY: native code wrote `argc` entries.
+    let at = |j: usize| unsafe { (*jf.call_args.add(j), *jf.call_tags.add(j)) };
+    let (mut t1, mut t2, mut t3) = (None, None, None);
+    let ((ob, ot), (nb, nt)) = (at(0), at(1));
+    let obj = staged_ref(ob, ot, &ctx.pins, &mut t1)?;
+    let second = staged_ref(nb, nt, &ctx.pins, &mut t2)?;
+    let v = match which {
+        None => Object::Bool(crate::frame_jit::isinstance_no_code(obj, second)?),
+        Some(which) => {
+            let third = if argc == 3 {
+                let (vb, vt) = at(2);
+                Some(match staged_ref(vb, vt, &ctx.pins, &mut t3) {
+                    Some(v) => v,
+                    None => t3.insert(unpack_pins(vb, vt, &ctx.pins)),
+                })
+            } else {
+                None
+            };
+            crate::Interpreter::attr_builtin_quick(which, obj, second, third)?
+        }
+    };
+    Some(dyn_leaf_result(jf, ctx, v, false))
+}
+
+/// [`wpjit_call_dyn`] past its quick answers.
+///
+/// # Safety
+///
+/// As [`wpjit_call_dyn`]'s.
+#[inline(never)]
+unsafe fn call_dyn_general(
     frame: *mut JitFrame,
     callee_pin: i64,
     argc: u32,
@@ -12059,7 +15135,96 @@ unsafe fn call_dyn_impl(
     // SAFETY: the `&mut Interpreter` that entered native code is
     // dormant while the helper runs.
     let interp = unsafe { &mut *ctx.interp };
-    let retry_python = if kwc == 0 {
+    // A builtin value's method whose load left the receiver in the bound
+    // method's place (see `BoundSite`): the builtin runs on the receiver
+    // and the arguments as the core loop's leaf lane runs it. A call the
+    // lane declines (keywords, an argument that needs Python) goes on
+    // below with the bound method the load would have made.
+    let mut deferred = None;
+    if let Some(site) = ctx.bound.armed_call(jf.deopt_pc) {
+        let (b, kind) = (Rc::as_ptr(&site.builtin), site.kind);
+        // SAFETY: the record keeps the builtin alive, and nothing changes
+        // the records before the leaf call below returns (it runs no
+        // Python and enters no helper).
+        let b = unsafe { &*b };
+        let Some(recv) = ctx.pins.get(callee_pin as usize).map(Pin::to_object) else {
+            return CallStatus::Reject as i64;
+        };
+        let mut staged = [const { Object::None }; 4];
+        staged[0] = recv;
+        if kwc == 0 && argc < 4 {
+            for j in 0..argc as usize {
+                // SAFETY: native code wrote `argc` entries.
+                let (bits, tag) = unsafe { (*jf.call_args.add(j), *jf.call_tags.add(j)) };
+                staged[j + 1] = unpack_pins(bits, tag, &ctx.pins);
+            }
+            match interp.leaf_builtin_call(kind, b, &staged[..=(argc as usize)]) {
+                Some(Ok(v)) => return dyn_leaf_result(jf, ctx, v, int_result),
+                Some(Err(e)) => {
+                    ctx.raised = Some(e);
+                    return CallStatus::Raised as i64;
+                }
+                None => {}
+            }
+        }
+        let [recv, ..] = staged;
+        let builtin = ctx
+            .bound
+            .armed_call(jf.deopt_pc)
+            .map(|site| site.builtin.clone());
+        deferred = builtin.map(|b| {
+            Object::BoundMethod(Rc::new(crate::object::BoundMethod::new(
+                recv,
+                Object::Builtin(b),
+            )))
+        });
+    }
+    // `type(x)`: the argument's class, read off the borrowed pins (no
+    // callee clone or staged arguments), as `builtin_ctor_arms` answers it.
+    if deferred.is_none() && kwc == 0 && argc == 1 {
+        if let Some(Pin::Obj(Object::Type(t))) = ctx.pins.get(callee_pin as usize) {
+            if Rc::ptr_eq(t, &crate::builtin_types::builtin_types().type_) {
+                // SAFETY: native code wrote the one entry.
+                let (bits, tag) = unsafe { (*jf.call_args, *jf.call_tags) };
+                let mut tmp = None;
+                if let Some(x) = staged_ref(bits, tag, &ctx.pins, &mut tmp) {
+                    let v = Object::Type(crate::builtins::class_of(x));
+                    return dyn_leaf_result(jf, ctx, v, int_result);
+                }
+            }
+        }
+    }
+    // A builtin function the core loop's leaf lane runs (`isinstance(x,
+    // int)`, `divmod(i, 7)`, `round(f, 1)`): run as the lane runs it, on
+    // arguments staged in place, with no activation shell. (A call the
+    // lane declines goes on below.)
+    if deferred.is_none() && kwc == 0 && argc <= 4 {
+        if let Some(Pin::Obj(Object::Builtin(b))) = ctx.pins.get(callee_pin as usize) {
+            if let Some(kind) = interp.leaf_call_kind(b) {
+                // SAFETY: the pin keeps the builtin alive, and nothing
+                // touches the pin table before the leaf call below returns
+                // (it runs no Python and enters no helper).
+                let b = unsafe { &*std::ptr::from_ref(b) };
+                let mut staged = [const { Object::None }; 4];
+                for (j, slot) in staged.iter_mut().enumerate().take(argc as usize) {
+                    // SAFETY: native code wrote `argc` entries.
+                    let (bits, tag) = unsafe { (*jf.call_args.add(j), *jf.call_tags.add(j)) };
+                    *slot = unpack_pins(bits, tag, &ctx.pins);
+                }
+                match interp.leaf_builtin_call(kind, b, &staged[..argc as usize]) {
+                    Some(Ok(v)) => return dyn_leaf_result(jf, ctx, v, int_result),
+                    Some(Err(e)) => {
+                        ctx.raised = Some(e);
+                        return CallStatus::Raised as i64;
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    let retry_python = if deferred.is_some() {
+        false
+    } else if kwc == 0 {
         // SAFETY: the same live buffers; the borrowed path releases every
         // borrow before this code updates the result or enters Python.
         match unsafe { try_borrowed_dyn_scalar(jf, ctx, interp, callee_pin, argc) } {
@@ -12086,19 +15251,30 @@ unsafe fn call_dyn_impl(
     };
     // The callee rode a pinned lane; `-1` is the nullable `None`
     // (calling `None` raises) — both misses re-execute generically.
-    let callee = match ctx.pins.get(callee_pin as usize) {
-        Some(p) => p.to_object(),
-        None => return CallStatus::Reject as i64,
+    let was_deferred = deferred.is_some();
+    let callee = match deferred {
+        Some(bound) => bound,
+        None => match ctx.pins.get(callee_pin as usize) {
+            Some(p) => p.to_object(),
+            None => return CallStatus::Reject as i64,
+        },
     };
     // A native method bound to its exact builtin receiver whose call the
     // core loop's leaf lane runs (`groups[k].append(x)`, `s.strip()`):
     // run as the lane runs it, with no bound-method call or activation
     // shell. (Only the kinds whose releases can't finalize anything.)
-    if kwc == 0 && argc < 4 {
-        if let Object::BoundMethod(bm) = &callee {
-            if let Some(status) = dyn_bound_leaf(jf, ctx, interp, bm, argc, int_result) {
-                return status;
+    if kwc == 0 && argc < 4 && !was_deferred {
+        let ran = match &callee {
+            Object::BoundMethod(bm) => dyn_bound_leaf(jf, ctx, interp, bm, argc),
+            _ => None,
+        };
+        match ran {
+            Some(Ok(v)) => return dyn_leaf_result(jf, ctx, v, int_result),
+            Some(Err(e)) => {
+                ctx.raised = Some(e);
+                return CallStatus::Raised as i64;
             }
+            None => {}
         }
     }
     // RFC 0076 WS7 — the per-kind fast path: a compiled Python callee
@@ -12129,6 +15305,71 @@ unsafe fn call_dyn_impl(
         if let Some(status) = unsafe { try_dyn_native(jf, ctx, interp, &callee, argc, int_result) }
         {
             return status;
+        }
+    }
+    // `dict(k=v, ...)`: the keywords' own name objects are the keys.
+    // (Ahead of the function binders below, which all decline a class.)
+    if kwc > 0 && argc == 0 {
+        if let Object::Type(t) = &callee {
+            if Rc::ptr_eq(t, &crate::builtin_types::builtin_types().dict_) {
+                // SAFETY: per the function contract, the activation keeps
+                // its code object alive.
+                let code = unsafe { &*ctx.code_ptr };
+                if let Some(Object::Tuple(name_items)) =
+                    crate::code_const_objects(code).get(names as usize)
+                {
+                    let mut vals = [const { Object::None }; 8];
+                    if name_items.len() == kwc as usize && kwc as usize <= vals.len() {
+                        for (j, slot) in vals.iter_mut().enumerate().take(kwc as usize) {
+                            // SAFETY: native code wrote `kwc` entries.
+                            let (bits, tag) =
+                                unsafe { (*jf.call_args.add(j), *jf.call_tags.add(j)) };
+                            *slot = unpack_pins(bits, tag, &ctx.pins);
+                        }
+                        if let Some(d) =
+                            crate::Interpreter::dict_of_keywords(name_items, &vals[..kwc as usize])
+                        {
+                            return dyn_leaf_result(jf, ctx, d, int_result);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // `deque(xs, maxlen=5)`: a class whose pure constructor takes its
+    // keywords in their parameters' places (see
+    // `Interpreter::core_pure_new_kw`), as the frame JIT's `CALL_KW`
+    // builds it. (The general call below ran the class's `__init__` in
+    // Python: 7,000 instructions against the lane's 1,500.)
+    if kwc > 0 && (argc + kwc) as usize <= 4 {
+        if let Object::Type(t) = &callee {
+            if t.pure_new_kw.get().is_some() {
+                // SAFETY: per the function contract, the activation keeps
+                // its code object alive.
+                let code = unsafe { &*ctx.code_ptr };
+                if let Some(names_obj @ Object::Tuple(name_items)) =
+                    crate::code_const_objects(code).get(names as usize)
+                {
+                    let n = (argc + kwc) as usize;
+                    if name_items.len() == kwc as usize {
+                        let mut ops = [const { Object::None }; 7];
+                        ops[0] = callee.clone();
+                        ops[1] = Object::Unbound;
+                        for (j, slot) in ops[2..2 + n].iter_mut().enumerate() {
+                            // SAFETY: native code wrote `argc + kwc` entries.
+                            let (bits, tag) =
+                                unsafe { (*jf.call_args.add(j), *jf.call_tags.add(j)) };
+                            *slot = unpack_pins(bits, tag, &ctx.pins);
+                        }
+                        ops[2 + n] = names_obj.clone();
+                        if let Some(v) =
+                            crate::Interpreter::core_pure_new_kw(&ops[..n + 3], argc as usize)
+                        {
+                            return dyn_leaf_result(jf, ctx, v, int_result);
+                        }
+                    }
+                }
+            }
         }
     }
     // A keyword call of a warm pure leaf evaluates frameless on its
@@ -12186,34 +15427,6 @@ unsafe fn call_dyn_impl(
         });
         // SAFETY: as above.
         return unsafe { dyn_call_result(jf, ctx, called, false, true, int_result) };
-    }
-    // `dict(k=v, ...)`: the keywords' own name objects are the keys.
-    if kwc > 0 && argc == 0 {
-        if let Object::Type(t) = &callee {
-            if Rc::ptr_eq(t, &crate::builtin_types::builtin_types().dict_) {
-                // SAFETY: per the function contract, the activation keeps
-                // its code object alive.
-                let code = unsafe { &*ctx.code_ptr };
-                if let Some(Object::Tuple(name_items)) =
-                    crate::code_const_objects(code).get(names as usize)
-                {
-                    let mut vals = [const { Object::None }; 8];
-                    if name_items.len() == kwc as usize && kwc as usize <= vals.len() {
-                        for (j, slot) in vals.iter_mut().enumerate().take(kwc as usize) {
-                            // SAFETY: native code wrote `kwc` entries.
-                            let (bits, tag) =
-                                unsafe { (*jf.call_args.add(j), *jf.call_tags.add(j)) };
-                            *slot = unpack_pins(bits, tag, &ctx.pins);
-                        }
-                        if let Some(d) =
-                            crate::Interpreter::dict_of_keywords(name_items, &vals[..kwc as usize])
-                        {
-                            return dyn_leaf_result(jf, ctx, d, int_result);
-                        }
-                    }
-                }
-            }
-        }
     }
     let n = (argc + kwc) as usize;
     let mut args: Vec<Object> = Vec::with_capacity(n);
@@ -12356,19 +15569,25 @@ unsafe fn dyn_call_result(
                 &ctx.callees,
                 &ctx.math,
             );
-            if still_valid {
-                if int_result {
-                    if let Object::Int(value) = &v {
-                        jf.ret_bits = *value as u64;
-                        jf.ret_tag = SlotTag::Int as u32;
-                        return CallStatus::Ok as i64;
-                    }
-                } else if let Some(bits) = pin_any(v.clone(), &mut ctx.pins) {
-                    jf.ret_bits = bits;
-                    jf.ret_tag = SlotTag::ObjPin as u32;
+            let v = if !still_valid {
+                v
+            } else if int_result {
+                if let Object::Int(value) = &v {
+                    jf.ret_bits = *value as u64;
+                    jf.ret_tag = SlotTag::Int as u32;
                     return CallStatus::Ok as i64;
                 }
-            }
+                v
+            } else {
+                match pin_owned(v, &mut ctx.pins) {
+                    Ok(bits) => {
+                        jf.ret_bits = bits;
+                        jf.ret_tag = SlotTag::ObjPin as u32;
+                        return CallStatus::Ok as i64;
+                    }
+                    Err(v) => v,
+                }
+            };
             ctx.parked = Some(v);
             CallStatus::Boxed as i64
         }
@@ -12451,15 +15670,14 @@ unsafe fn dyn_kw_pure_leaf(
 /// [`call_dyn_impl`]'s call of a native method `bm` bound to its exact
 /// builtin receiver, over the `argc` marshaled arguments, when the core
 /// loop's leaf lane runs it in place (see `LeafKind::runs_in_core`): the
-/// call's status, or `None` (nothing done) for the general call.
+/// call's outcome, or `None` (nothing done) for the general call.
 fn dyn_bound_leaf(
-    jf: &mut JitFrame,
+    jf: &JitFrame,
     ctx: &mut CallCtx,
     interp: &super::Interpreter,
     bm: &crate::object::BoundMethod,
     argc: u32,
-    int_result: bool,
-) -> Option<i64> {
+) -> Option<Result<Object, RuntimeError>> {
     let Object::Builtin(b) = &bm.function else {
         return None;
     };
@@ -12469,7 +15687,17 @@ fn dyn_bound_leaf(
     {
         return None;
     }
-    let kind = interp.leaf_call_kind(b).filter(|k| k.runs_in_core())?;
+    // The builtin's kind, remembered from the site's last call (the
+    // remembered builtin is kept alive, so its address is its identity).
+    let gen = super::leaf_builtins::generation();
+    let kind = match &ctx.bound.kind {
+        Some((last, g, kind)) if Rc::ptr_eq(last, b) && *g == gen => *kind,
+        _ => {
+            let kind = interp.leaf_call_kind(b).filter(|k| k.runs_in_core())?;
+            ctx.bound.kind = Some((b.clone(), gen, kind));
+            kind
+        }
+    };
     let mut staged = [const { Object::None }; 4];
     staged[0] = bm.receiver.clone();
     for j in 0..argc as usize {
@@ -12477,27 +15705,27 @@ fn dyn_bound_leaf(
         let (bits, tag) = unsafe { (*jf.call_args.add(j), *jf.call_tags.add(j)) };
         staged[j + 1] = unpack_pins(bits, tag, &ctx.pins);
     }
-    match interp.leaf_builtin_call(kind, b, &staged[..=(argc as usize)])? {
-        Ok(v) => Some(dyn_leaf_result(jf, ctx, v, int_result)),
-        Err(e) => {
-            ctx.raised = Some(e);
-            Some(CallStatus::Raised as i64)
-        }
-    }
+    interp.leaf_builtin_call(kind, b, &staged[..=(argc as usize)])
 }
 
 fn dyn_leaf_result(jf: &mut JitFrame, ctx: &mut CallCtx, v: Object, int_result: bool) -> i64 {
-    if int_result {
+    let v = if int_result {
         if let Object::Int(value) = &v {
             jf.ret_bits = *value as u64;
             jf.ret_tag = SlotTag::Int as u32;
             return CallStatus::Ok as i64;
         }
-    } else if let Some(bits) = pin_any(v.clone(), &mut ctx.pins) {
-        jf.ret_bits = bits;
-        jf.ret_tag = SlotTag::ObjPin as u32;
-        return CallStatus::Ok as i64;
-    }
+        v
+    } else {
+        match pin_owned(v, &mut ctx.pins) {
+            Ok(bits) => {
+                jf.ret_bits = bits;
+                jf.ret_tag = SlotTag::ObjPin as u32;
+                return CallStatus::Ok as i64;
+            }
+            Err(v) => v,
+        }
+    };
     ctx.parked = Some(v);
     CallStatus::Boxed as i64
 }
@@ -12584,19 +15812,10 @@ unsafe fn dyn_kw_site_bind(
     kwc: u32,
     names: u32,
 ) -> Option<(Rc<crate::object::PyFunction>, Vec<Object>)> {
-    use weavepy_compiler::InlineCache as IC;
     // SAFETY: per the function contract, the activation keeps its code
     // object alive.
     let code = unsafe { &*ctx.code_ptr };
-    let IC::CallPyKwNames {
-        func_id,
-        perm,
-        argc: ca,
-        kwc: ck,
-    } = code.caches.get(jf.deopt_pc)
-    else {
-        return None;
-    };
+    let (ca, ck, perm, func_id) = code.caches.get(jf.deopt_pc).kw_names()?;
     let Some(Object::Tuple(name_items)) = crate::code_const_objects(code).get(names as usize)
     else {
         return None;
@@ -12638,6 +15857,7 @@ unsafe fn dyn_kw_site_bind(
         covered,
         kwc,
         eff_argc,
+        None,
     );
     interp.recycle_scratch(staged);
     Some((f.clone(), locals))
@@ -12703,6 +15923,32 @@ unsafe extern "C" fn wpjit_dyn_attr_get(frame: *mut JitFrame, pin: i64, name: i6
     };
     // SAFETY: the activation retains the code object until native return.
     let code = unsafe { &*ctx.code_ptr };
+    // This run of the load decides anew whether its call finds the
+    // receiver in the bound method's place (see `BoundSite`): at once
+    // for a receiver of the kind the site saw last.
+    let site = if ctx.bound.sites.is_empty() {
+        None
+    } else {
+        ctx.bound
+            .sites
+            .iter()
+            .position(|s| s.load_pc == jf.deopt_pc)
+    };
+    if let Some(at) = site {
+        let s = &mut ctx.bound.sites[at];
+        s.armed = crate::builtins::method_memo_tag(receiver) == Some(s.tag)
+            && s.gen == super::leaf_builtins::generation();
+        if s.armed {
+            jf.ret_bits = pin as u64;
+            #[cfg(test)]
+            DYN_ATTR_NATIVE_READS.with(|reads| {
+                let mut counts = reads.get();
+                counts[3] += 1;
+                reads.set(counts);
+            });
+            return 0;
+        }
+    }
     let (value, kind) = match receiver {
         Object::Instance(inst) if inst.cls_raw().native_kind.get() == 0 => {
             // The site's split-layout shortcut first (the interpreter's
@@ -12773,10 +16019,46 @@ unsafe extern "C" fn wpjit_dyn_attr_get(frame: *mut JitFrame, pin: i64, name: i6
         | Object::Bool(_)
         | Object::Float(_)
         | Object::Complex(_) => {
+            // A method the call can run on the receiver directly: the
+            // receiver stays where it is (see `BoundSite`).
+            let tag = crate::builtins::method_memo_tag(receiver);
+            let gen = super::leaf_builtins::generation();
             let Some(name) = code.names.get(name_idx as usize) else {
                 return 3;
             };
-            let method = crate::builtins::lookup_method(receiver, name).map(|method| {
+            let method = crate::builtins::lookup_method(receiver, name);
+            if let (Some(tag), Some(Object::Builtin(b))) = (tag, &method) {
+                // SAFETY: the entering interpreter is dormant, and the
+                // lookup below neither calls Python nor changes it.
+                let interp = unsafe { &*ctx.interp };
+                let deferred = (site.is_some() || ctx.bound.sites.len() < BOUND_SITES_MAX)
+                    .then(|| defer_method_load(ctx, interp, code, jf.deopt_pc, b))
+                    .flatten();
+                if let Some((call_pc, kind)) = deferred {
+                    let record = BoundSite {
+                        load_pc: jf.deopt_pc,
+                        call_pc,
+                        armed: true,
+                        tag,
+                        gen,
+                        builtin: b.clone(),
+                        kind,
+                    };
+                    match site {
+                        Some(at) => ctx.bound.sites[at] = record,
+                        None => ctx.bound.sites.push(record),
+                    }
+                    jf.ret_bits = pin as u64;
+                    #[cfg(test)]
+                    DYN_ATTR_NATIVE_READS.with(|reads| {
+                        let mut counts = reads.get();
+                        counts[3] += 1;
+                        reads.set(counts);
+                    });
+                    return 0;
+                }
+            }
+            let method = method.map(|method| {
                 if matches!(&method, Object::Builtin(b) if !b.binds_instance) {
                     method
                 } else {
@@ -12812,11 +16094,13 @@ unsafe extern "C" fn wpjit_dyn_attr_get(frame: *mut JitFrame, pin: i64, name: i6
         ctx.parked = Some(value);
         return 2;
     }
-    // Consume the completed value once. On cap pressure retain that same
-    // value for the interpreter; None still uses its allocation-free sentinel.
+    // Consume the completed value once. On cap pressure, or for a value no
+    // pin may hold (an instance whose release runs a finalizer, which
+    // `pin_any` refuses whatever the table's size), retain that same value
+    // for the interpreter; None still uses its allocation-free sentinel.
     let bits = match value {
-        value if ctx.pins.len() < RUNTIME_PIN_CAP => {
-            pin_any(value, &mut ctx.pins).expect("below the cap")
+        value if ctx.pins.len() < RUNTIME_PIN_CAP && !finalizes_on_release(&value) => {
+            pin_any(value, &mut ctx.pins).expect("pinnable, below the cap")
         }
         value => {
             ctx.parked = Some(value);
@@ -12833,6 +16117,37 @@ unsafe extern "C" fn wpjit_dyn_attr_get(frame: *mut JitFrame, pin: i64, name: i6
     #[cfg(not(test))]
     let _ = kind;
     0
+}
+
+/// Whether the method-form load at `load_pc` of the builtin value's
+/// method `b` can leave its receiver for the call (see [`BoundSite`]):
+/// the call's pc and the kind of leaf `b` is, when the load is the
+/// method form, its call is a dynamic call this activation compiled (the
+/// one whose marker span opens at the load), and `b` binds its receiver
+/// and runs as a leaf in place.
+fn defer_method_load(
+    ctx: &CallCtx,
+    interp: &super::Interpreter,
+    code: &CodeObject,
+    load_pc: u32,
+    b: &Rc<crate::object::BuiltinFn>,
+) -> Option<(u32, super::LeafKind)> {
+    if !b.binds_instance || ctx.cf.is_null() {
+        return None;
+    }
+    let method_form = code
+        .instructions
+        .get(load_pc as usize)
+        .is_some_and(|i| i.op == weavepy_compiler::OpCode::LoadMethodAttr);
+    if !method_form {
+        return None;
+    }
+    // SAFETY: the activation's compiled frame outlives it (see the field).
+    let cf = unsafe { &*ctx.cf };
+    let span = cf.null_spans.iter().find(|s| s.live_from == load_pc)?;
+    let call_pc = span.live_to.checked_sub(1)?;
+    let kind = interp.leaf_call_kind(b).filter(|k| k.runs_in_core())?;
+    Some((call_pc, kind))
 }
 
 /// The `wpjit_dyn_attr_set` helper (RFC 0074 WS4): the interpreter's
@@ -13162,6 +16477,14 @@ unsafe fn dyn_leaf_getitem(jf: &JitFrame, ctx: &CallCtx) -> Option<Object> {
         let i = if i < 0 { i + n as i64 } else { i };
         usize::try_from(i).ok().filter(|&i| i < n)
     };
+    // A plain class's native `__getitem__` with a leaf half (an `array`'s
+    // item): the half's answer (an error is the full path's to raise
+    // again).
+    if let Object::Instance(inst) = container {
+        if let Some(fast) = super::Interpreter::instance_getitem_leaf(inst) {
+            return fast(&[container.clone(), key.clone()])?.ok();
+        }
+    }
     match (container, key) {
         (Object::List(l), Object::Int(i)) => {
             // SAFETY: nothing runs code while the items are viewed.
@@ -13169,6 +16492,7 @@ unsafe fn dyn_leaf_getitem(jf: &JitFrame, ctx: &CallCtx) -> Option<Object> {
             xs.get(at(*i, xs.len())?).map(super::clone_hot)
         }
         (Object::Tuple(t), Object::Int(i)) => t.get(at(*i, t.len())?).map(super::clone_hot),
+
         // A `dict` subclass's instance that keeps `dict.__getitem__` (a
         // `defaultdict`, a `Counter`) by a present key, as compiled code's
         // `h_inst_dict_get` reads it (a miss may run `__missing__`).
@@ -13179,13 +16503,44 @@ unsafe fn dyn_leaf_getitem(jf: &JitFrame, ctx: &CallCtx) -> Option<Object> {
                 // SAFETY: written on success.
                 .then(|| unsafe { out.assume_init() })
         }
+        // Likewise by any other key that compares natively (a tuple).
+        (Object::Instance(inst), _) => {
+            let Some(Object::Dict(d)) = inst.native.get() else {
+                return None;
+            };
+            if !inst
+                .class_dunder(crate::types::Dunder::GetItem)
+                .dict_owner()
+            {
+                return None;
+            }
+            let probe = crate::object::LeafProbe::new(key)?;
+            // SAFETY: nothing runs code while the table is viewed.
+            match unsafe { d.peek() }?.get(&probe) {
+                Some(v) => Some(super::clone_hot(v)),
+                None => crate::stdlib::collections_native::dd_missing_pure(inst, d, key),
+            }
+        }
         // A key whose Python `__hash__` is a pure leaf, found as itself (a
         // miss is the full path's to raise).
         (Object::Dict(d), Object::Instance(_)) if crate::object::LeafProbe::new(key).is_none() => {
             crate::object::leaf_hashed_instance_get(d, key)?
         }
         (Object::Dict(d), _) => {
-            let probe = crate::object::LeafProbe::new(key)?;
+            let probe = match crate::object::LeafProbe::new(key) {
+                Some(probe) => probe,
+                // A tuple holding such instances (`table[state, event]`),
+                // hashed over its items' hashes.
+                None => {
+                    let Object::Tuple(t) = key else {
+                        return None;
+                    };
+                    // SAFETY: the running thread's interpreter, under the
+                    // GIL; a pure-leaf evaluation runs no other code.
+                    let interp = unsafe { &*crate::vm_singletons::current_interpreter_ptr()? };
+                    crate::object::LeafProbe::with_hash(key, interp.pure_tuple_hash(t)?)
+                }
+            };
             // SAFETY: as above.
             unsafe { d.peek() }?.get(&probe).map(super::clone_hot)
         }
@@ -13198,7 +16553,24 @@ unsafe fn dyn_leaf_getitem(jf: &JitFrame, ctx: &CallCtx) -> Option<Object> {
 /// counting only when the probe met no key of another kind (see
 /// [`crate::object::LeafProbe::miss_is_exact`]).
 fn dyn_leaf_contains(container: &Object, item: &Object) -> Option<bool> {
-    let probe = crate::object::LeafProbe::new(item)?;
+    // `s in ('a', 'b')`: a scan the needle's kind settles natively.
+    match container {
+        Object::Tuple(t) => return crate::seq_contains_scalar(t, item),
+        // SAFETY: nothing runs code while the items are viewed.
+        Object::List(l) => return crate::seq_contains_scalar(unsafe { l.peek() }?, item),
+        _ => {}
+    }
+    let Some(probe) = crate::object::LeafProbe::new(item) else {
+        // A key whose Python `__hash__` is a pure leaf (an enum member),
+        // or a tuple holding one: hashed and found frameless, as the
+        // frame JIT's helper finds it.
+        return match container {
+            Object::Dict(_) | Object::Set(_) | Object::FrozenSet(_) => {
+                super::Interpreter::leaf_contains(container, item)
+            }
+            _ => None,
+        };
+    };
     let found = match container {
         // SAFETY: nothing runs code while the table is viewed.
         Object::Dict(d) => unsafe { d.peek() }?.contains_key(&probe),
@@ -13226,17 +16598,101 @@ fn deliver_dyn_result(
         &ctx.callees,
         &ctx.math,
     );
-    if still_valid {
-        if ctx.temporary_pin_limit_reached() {
-            // Leave to reclaim the temporaries (see `relax_pin_limit`).
-            ctx.pin_pressure_exit = true;
-        } else if let Some(bits) = pin_any(v.clone(), &mut ctx.pins) {
-            jf.ret_bits = bits;
-            return 0;
+    let v = if !still_valid {
+        v
+    } else if ctx.temporary_pin_limit_reached() {
+        // Leave to reclaim the temporaries (see `relax_pin_limit`).
+        ctx.pin_pressure_exit = true;
+        v
+    } else {
+        match pin_owned(v, &mut ctx.pins) {
+            Ok(bits) => {
+                jf.ret_bits = bits;
+                return 0;
+            }
+            Err(v) => v,
         }
-    }
+    };
     ctx.parked = Some(v);
     2
+}
+
+/// `a <op> b` of the two staged operands when it runs no Python code,
+/// by the helpers compiled frames use (`frame_jit::h_binop`): two exact
+/// lists' or tuples' concatenation, two dicts' union and two sets'
+/// algebra over keys that hash and compare natively, two `bytes`'
+/// concatenation. `None` leaves the operation to the interpreter.
+///
+/// # Safety
+///
+/// As [`dyn_operands`].
+unsafe fn dyn_leaf_binop(
+    jf: &JitFrame,
+    ctx: &CallCtx,
+    kind: weavepy_compiler::BinOpKind,
+    inplace: bool,
+) -> Option<Object> {
+    use weavepy_compiler::BinOpKind as K;
+    // SAFETY: per the function contract.
+    let (a_bits, a_tag, b_bits, b_tag) = unsafe {
+        (
+            *jf.call_args,
+            *jf.call_tags,
+            *jf.call_args.add(1),
+            *jf.call_tags.add(1),
+        )
+    };
+    // (A pinned list is its real list, whatever element lane the compile
+    // assumed for it.)
+    fn operand<'a>(
+        bits: u64,
+        tag: u32,
+        pins: &'a PinTable,
+        tmp: &'a mut Option<Object>,
+    ) -> Option<&'a Object> {
+        match SlotTag::from_raw(tag) {
+            SlotTag::ListPin | SlotTag::ObjPin => match pins.get(bits as usize)? {
+                Pin::Obj(o) => Some(o),
+                Pin::List(l, _) => Some(tmp.insert(Object::List(l.clone()))),
+            },
+            _ => staged_ref(bits, tag, pins, tmp),
+        }
+    }
+    let (mut a_tmp, mut b_tmp) = (None, None);
+    let a = operand(a_bits, a_tag, &ctx.pins, &mut a_tmp)?;
+    let b = operand(b_bits, b_tag, &ctx.pins, &mut b_tmp)?;
+    // A natively served left operand (a `Decimal`, `datetime`, `date` or
+    // `timedelta` of its sealed class, which defines no in-place method,
+    // so `s += d` is `s + d`); a raise goes by the full path.
+    if let Object::Instance(i) = a {
+        if i.cls_raw().native_kind.get() != 0 {
+            return crate::stdlib::datetime_native::leaf_binop(kind, a, b)?.ok();
+        }
+    }
+    // (The containers below mutate in place under `+=`.)
+    if inplace {
+        return None;
+    }
+    match (a, b) {
+        (Object::List(_), Object::List(_)) | (Object::Tuple(_), Object::Tuple(_))
+            if kind == K::Add =>
+        {
+            super::Interpreter::core_seq_concat(a, b)
+        }
+        (Object::Dict(_), Object::Dict(_)) if kind == K::BitOr => super::dict_union_plain(a, b),
+        (Object::Set(_) | Object::FrozenSet(_), Object::Set(_) | Object::FrozenSet(_))
+            if matches!(kind, K::BitOr | K::BitAnd | K::Sub | K::BitXor) =>
+        {
+            super::set_algebra_fast(a, b, kind)
+        }
+        (Object::Bytes(x), Object::Bytes(y)) if kind == K::Add => {
+            let mut out = Vec::with_capacity(x.len() + y.len());
+            out.extend_from_slice(x);
+            out.extend_from_slice(y);
+            Some(Object::new_bytes(out))
+        }
+        _ => None,
+    }
 }
 
 /// The `wpjit_dyn_binop` helper (`weavepy_jit::TOp::DynBinary`): run the
@@ -13256,12 +16712,51 @@ unsafe extern "C" fn wpjit_dyn_binop(frame: *mut JitFrame, arg: i64, _unused: i6
     let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
     // SAFETY: the `&mut Interpreter` is dormant while the helper runs.
     let interp = unsafe { &mut *ctx.interp };
-    // SAFETY: native code staged both operands.
-    let (a, b) = unsafe { dyn_operands(jf, ctx) };
     let arg = arg as u32;
     // SAFETY: `BinOpKind` is `repr(u8)` and the compiler only emits valid
     // kinds (the interpreter's `binary_op_step` decodes it the same way).
     let kind: weavepy_compiler::BinOpKind = unsafe { std::mem::transmute(arg as u8) };
+    // A result no Python code computes, built off the borrowed operands
+    // (as `wpjit_dyn_getitem` reads one): no guard can have changed, so
+    // none is rechecked.
+    {
+        let inplace = arg & weavepy_compiler::BINARY_OP_INPLACE_FLAG != 0;
+        // SAFETY: native code staged both operands.
+        if let Some(v) = unsafe { dyn_leaf_binop(jf, ctx, kind, inplace) } {
+            let v = if ctx.temporary_pin_limit_reached() {
+                ctx.pin_pressure_exit = true;
+                v
+            } else {
+                match pin_owned(v, &mut ctx.pins) {
+                    Ok(bits) => {
+                        jf.ret_bits = bits;
+                        return 0;
+                    }
+                    Err(v) => v,
+                }
+            };
+            ctx.parked = Some(v);
+            return 2;
+        }
+    }
+    // SAFETY: native code staged both operands.
+    let (a, b) = unsafe { dyn_operands(jf, ctx) };
+    // Complex arithmetic stays generic here, where the frame JIT does it in
+    // place (`z = z * z + c`: 3,169 instructions a turn against 878), so it
+    // counts toward handing the loop over (see `wpjit_poll`), a short
+    // loop's over its many entries.
+    if matches!(a, Object::Complex(_)) || matches!(b, Object::Complex(_)) {
+        let code = ctx.code_ptr as usize;
+        let n = COMPLEX_OPS.with(|c| {
+            let (at, n) = c.get();
+            let n = if at == code { n.saturating_add(1) } else { 1 };
+            c.set((code, n));
+            n
+        });
+        if n > COMPLEX_OPS_RETIRE {
+            ctx.dyn_py_calls = INTERP_CALLS_PER_POLL + 1;
+        }
+    }
     let globals = ctx.globals.clone();
     ctx.dirty = true;
     let r = if arg & weavepy_compiler::BINARY_OP_INPLACE_FLAG != 0 {
@@ -13300,14 +16795,18 @@ unsafe extern "C" fn wpjit_dyn_getitem(frame: *mut JitFrame, _arg: i64, _unused:
     // guard can have changed, so none is rechecked.
     // SAFETY: native code staged both operands.
     if let Some(v) = unsafe { dyn_leaf_getitem(jf, ctx) } {
-        if !ctx.temporary_pin_limit_reached() {
-            if let Some(bits) = pin_any(v.clone(), &mut ctx.pins) {
-                jf.ret_bits = bits;
-                return 0;
-            }
-        } else {
+        let v = if ctx.temporary_pin_limit_reached() {
             ctx.pin_pressure_exit = true;
-        }
+            v
+        } else {
+            match pin_owned(v, &mut ctx.pins) {
+                Ok(bits) => {
+                    jf.ret_bits = bits;
+                    return 0;
+                }
+                Err(v) => v,
+            }
+        };
         ctx.parked = Some(v);
         return 2;
     }
@@ -13343,6 +16842,31 @@ unsafe extern "C" fn wpjit_dyn_setitem(frame: *mut JitFrame, _arg: i64, _unused:
         unpack_pins(*jf.call_args.add(k), *jf.call_tags.add(k), &ctx.pins)
     });
     ctx.dirty = true;
+    // A built-in base's own `__setitem__` with a leaf half (an
+    // `OrderedDict`'s): the half stores it, running no code, so no guard can
+    // have broken.
+    if let Object::Instance(inst) = &container {
+        if let Some(fast) = super::Interpreter::instance_setitem_leaf(inst) {
+            let args = [container, index, value];
+            match fast(&args) {
+                Some(Ok(_)) => {
+                    if finalizer_queued() {
+                        ctx.parked = None;
+                        return 2;
+                    }
+                    return 0;
+                }
+                Some(Err(err)) => {
+                    ctx.raised = Some(err);
+                    return 1;
+                }
+                None => {
+                    let [c, i, v] = args;
+                    return dyn_setitem_full(interp, ctx, &c, &i, v);
+                }
+            }
+        }
+    }
     // A `dict` subclass's instance that keeps `dict.__setitem__`, by a key
     // that compares natively: stored as compiled code's `h_inst_dict_set`
     // stores it (the store runs no code, so no guard can have broken).
@@ -13360,7 +16884,70 @@ unsafe extern "C" fn wpjit_dyn_setitem(frame: *mut JitFrame, _arg: i64, _unused:
             return 0;
         }
     }
-    match interp.subscr_set_public(&container, &index, value) {
+    // An exact dict by a key that hashes and compares natively: stored as
+    // the core loop's `STORE_SUBSCR` arm stores it (no code runs, so no
+    // guard can have broken; a displaced value's release may queue a
+    // finalizer). Likewise the payload of a `dict` subclass's instance
+    // that keeps `dict.__setitem__`, by a key the lane above left (a
+    // tuple).
+    let payload = match &container {
+        Object::Dict(cell) => Some(cell),
+        Object::Instance(inst) => match inst.native.get() {
+            Some(Object::Dict(cell))
+                if inst
+                    .class_dunder(crate::types::Dunder::SetItem)
+                    .dict_owner() =>
+            {
+                Some(cell)
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(cell) = payload {
+        if !crate::capi_watchers::dicts_active() {
+            if let Some(probe) = crate::object::LeafProbe::new(&index) {
+                if let Ok(mut d) = cell.try_borrow_mut() {
+                    let stored = match d.probe_entry(&probe) {
+                        crate::dictmap::ProbeEntry::Occupied(e) => {
+                            let slot = e.into_mut();
+                            let old = std::mem::replace(slot, value.clone());
+                            Some((!old.is_same(slot), old))
+                        }
+                        crate::dictmap::ProbeEntry::Vacant(e) if probe.miss_is_exact() => {
+                            e.insert(DictKey(index.clone()), value.clone());
+                            Some((true, Object::None))
+                        }
+                        crate::dictmap::ProbeEntry::Vacant(_) => None,
+                    };
+                    drop(d);
+                    if let Some((changed, old)) = stored {
+                        if changed {
+                            crate::object::dict_mutation_event(cell);
+                        }
+                        drop(old);
+                        if finalizer_queued() {
+                            ctx.parked = None;
+                            return 2;
+                        }
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+    dyn_setitem_full(interp, ctx, &container, &index, value)
+}
+
+/// [`wpjit_dyn_setitem`]'s general store.
+fn dyn_setitem_full(
+    interp: &mut super::Interpreter,
+    ctx: &mut CallCtx,
+    container: &Object,
+    index: &Object,
+    value: Object,
+) -> i64 {
+    match interp.subscr_set_public(container, index, value) {
         Err(err) => {
             ctx.raised = Some(err);
             1
@@ -13430,14 +17017,33 @@ unsafe extern "C" fn wpjit_dyn_compare(frame: *mut JitFrame, arg: i64, _unused: 
     let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
     // SAFETY: the `&mut Interpreter` is dormant while the helper runs.
     let interp = unsafe { &mut *ctx.interp };
-    // SAFETY: native code staged both operands.
-    let (a, b) = unsafe { dyn_operands(jf, ctx) };
     let arg = arg as u32;
     let to_bool = arg & weavepy_compiler::COMPARE_OP_TO_BOOL_FLAG != 0;
     // SAFETY: `CompareKind` is `repr(u8)`; decoded as `compare_op_step`
     // decodes it.
     let kind: weavepy_compiler::CompareKind =
         unsafe { std::mem::transmute((arg & !weavepy_compiler::COMPARE_OP_TO_BOOL_FLAG) as u8) };
+    // An answer no Python code computes (see `plain_compare`: numbers,
+    // strings, tuples of them), or a plain instance's comparison method
+    // that is a warm pure leaf, off the borrowed operands, as
+    // `wpjit_dyn_binop`'s leaf results: no guard can have changed, so
+    // none is rechecked.
+    // SAFETY: native code staged both operands.
+    if let Some(t) = unsafe { dyn_leaf_compare(jf, ctx, interp, kind) } {
+        if to_bool {
+            jf.ret_bits = u64::from(t);
+            return 0;
+        }
+        // (Pin pressure, and a full table, are the general path's.)
+        if !ctx.temporary_pin_limit_reached() {
+            if let Some(bits) = pin_any(Object::Bool(t), &mut ctx.pins) {
+                jf.ret_bits = bits;
+                return 0;
+            }
+        }
+    }
+    // SAFETY: native code staged both operands.
+    let (a, b) = unsafe { dyn_operands(jf, ctx) };
     let globals = ctx.globals.clone();
     ctx.dirty = true;
     let r = interp.rich_compare_obj(&a, &b, kind, &globals);
@@ -13474,6 +17080,57 @@ unsafe extern "C" fn wpjit_dyn_compare(frame: *mut JitFrame, arg: i64, _unused: 
         }
         Ok(v) => deliver_dyn_result(jf, ctx, interp, v),
     }
+}
+
+/// `a <op> b` of the two staged operands when no Python code answers it
+/// (see [`crate::plain_compare`]). `None` leaves it to the interpreter.
+///
+/// # Safety
+///
+/// As [`dyn_operands`].
+unsafe fn dyn_leaf_compare(
+    jf: &JitFrame,
+    ctx: &CallCtx,
+    interp: &mut crate::Interpreter,
+    kind: weavepy_compiler::CompareKind,
+) -> Option<bool> {
+    // SAFETY: per the function contract.
+    let (a_bits, a_tag, b_bits, b_tag) = unsafe {
+        (
+            *jf.call_args,
+            *jf.call_tags,
+            *jf.call_args.add(1),
+            *jf.call_tags.add(1),
+        )
+    };
+    let (mut ta, mut tb) = (None, None);
+    let a = staged_ref(a_bits, a_tag, &ctx.pins, &mut ta)?;
+    let b = staged_ref(b_bits, b_tag, &ctx.pins, &mut tb)?;
+    // A plain instance's own method (see
+    // `Interpreter::compare_instance_dunder`), a warm pure leaf, evaluated
+    // on the operands where they are, as the frame JIT's `compare_leaf`
+    // evaluates it: only a `bool` answer is taken (anything else,
+    // `NotImplemented` among them, is the full protocol's, which may run
+    // the method again: a pure leaf has no effects).
+    if let Object::Instance(_) = a {
+        if let Some(f) = crate::Interpreter::compare_instance_dunder(a, b, kind) {
+            // SAFETY: GIL-serialized raw read of the function's code cell.
+            let code = unsafe { &*f.code.as_ptr() };
+            if code.arg_count != 2
+                || !crate::code_is_pure_leaf(code)
+                || !crate::pure_leaf_warm(code)
+                || crate::recursion::current_depth() >= crate::recursion::recursion_limit()
+            {
+                return None;
+            }
+            let ptrs: [*const Object; 2] = [a, b];
+            return match interp.pure_leaf_eval::<false, false>(code, &f, &ptrs)? {
+                Object::Bool(r) => Some(r),
+                _ => None,
+            };
+        }
+    }
+    crate::plain_compare(a, b, kind)
 }
 
 /// The `wpjit_build_set` helper (RFC 0076 WS8): build a fresh set from
@@ -13549,6 +17206,28 @@ unsafe extern "C" fn wpjit_iter_new(frame: *mut JitFrame, pin: i64) -> i64 {
     if ctx.pins.len() >= RUNTIME_PIN_CAP {
         return -1;
     }
+    // A list's or tuple's cursor (an opaque loop's commonest iterable)
+    // directly, without the general dispatch.
+    let direct = match ctx.pins.get(pin as usize) {
+        Some(Pin::Obj(Object::List(l)) | Pin::List(l, _)) => Some(PyIterator::List {
+            items: l.clone(),
+            index: 0,
+            owner: None,
+        }),
+        Some(Pin::Obj(Object::Tuple(t))) => Some(PyIterator::Tuple {
+            items: t.clone(),
+            index: 0,
+        }),
+        _ => None,
+    };
+    if let Some(it) = direct {
+        let idx = ctx.pins.len() as i64;
+        ctx.pins
+            .push(Pin::Obj(Object::Iter(Rc::new(crate::sync::RefCell::new(
+                it,
+            )))));
+        return idx;
+    }
     let recv = match ctx.pins.get(pin as usize) {
         Some(Pin::Obj(o)) => o.clone(),
         Some(Pin::List(l, _)) => Object::List(l.clone()),
@@ -13592,12 +17271,7 @@ unsafe extern "C" fn wpjit_iter_new(frame: *mut JitFrame, pin: i64) -> i64 {
 /// Pack one yielded element into a compiled loop-variable lane
 /// (RFC 0074 WS3 — the [`weavepy_jit::ITER_ELEM_STR`]-aware sibling
 /// of `wpjit_iter_next`'s packing). `None` = outside the lane.
-fn pack_iter_elem(
-    v: &Object,
-    tag: i64,
-    pins: &mut PinTable,
-    memo: &mut [u32; PIN_MEMO],
-) -> Option<u64> {
+fn pack_iter_elem(v: &Object, tag: i64, pins: &mut PinTable, memo: &mut PinMemo) -> Option<u64> {
     if tag == weavepy_jit::ITER_ELEM_STR {
         return match v {
             Object::Str(_) if pins.len() < RUNTIME_PIN_CAP => {
@@ -13639,6 +17313,48 @@ enum NativeBytePair {
     Unsupported,
     Exhausted,
     Value(i64, u8),
+}
+
+/// `enumerate` over a list or tuple iterator whose next item packs into the
+/// scalar lane `lane` (`for i, x in enumerate(xs)` over a list of ints): the
+/// count and the item's bits, both cursors advanced. `None` consumes
+/// nothing: any other shape, an item outside the lane, the source's end
+/// (the general step reports it), or a counter that would overflow.
+#[inline]
+fn next_enumerated_scalar(it: &Object, lane: JitType) -> Option<(i64, u64)> {
+    let Object::Iter(it) = it else {
+        return None;
+    };
+    // SAFETY: the views end before anything that could borrow either cell
+    // runs (reading an item and packing its bits run no code).
+    let state = unsafe { it.peek_mut()? };
+    let PyIterator::Enumerate {
+        inner,
+        count,
+        count_big: None,
+    } = state
+    else {
+        return None;
+    };
+    let next_count = count.checked_add(1)?;
+    // SAFETY: as above (the source is a cell of its own).
+    let bits = match unsafe { inner.peek_mut()? } {
+        PyIterator::Tuple { items, index } => {
+            let bits = pack(items.get(*index)?, lane)?;
+            *index += 1;
+            bits
+        }
+        PyIterator::List { items, index, .. } => {
+            // SAFETY: as above.
+            let bits = pack(unsafe { items.peek()? }.get(*index)?, lane)?;
+            *index += 1;
+            bits
+        }
+        _ => return None,
+    };
+    let current = *count;
+    *count = next_count;
+    Some((current, bits))
 }
 
 /// Read exact native byte enumeration without constructing a Python tuple.
@@ -13790,13 +17506,67 @@ unsafe extern "C" fn wpjit_iter_next_pair(
     let jf = unsafe { &mut *frame };
     #[allow(clippy::cast_ptr_alignment)]
     let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
+    // The commonest step by itself: a list's or tuple's next element, a
+    // pair of numbers of the two lanes.
+    if let Some(Pin::Obj(Object::Iter(cell))) = ctx.pins.get(pin as usize) {
+        // SAFETY: nothing below runs code while the views are live.
+        let next = match unsafe { cell.peek_mut() } {
+            Some(PyIterator::List {
+                items,
+                index,
+                owner: None,
+            }) => unsafe { items.peek() }.and_then(|xs| Some((xs.get(*index)?, index))),
+            Some(PyIterator::Tuple { items, index }) => items.get(*index).map(|v| (v, index)),
+            _ => None,
+        };
+        if let Some((Object::Tuple(t), index)) = next {
+            if let [a, b] = &t[..] {
+                if let (Some(a), Some(b)) = (number_bits(a, tag1), number_bits(b, tag2)) {
+                    *index += 1;
+                    jf.ret_bits = a;
+                    // SAFETY: the marshal buffer is at least one slot wide.
+                    unsafe { *jf.call_args = b };
+                    return 0;
+                }
+            }
+        }
+    }
+    // SAFETY: as this function's.
+    unsafe { iter_next_pair_slow(frame, pin, tag1, tag2) }
+}
+
+/// The bits of an `int` or `float` in the lane `tag` of its type.
+#[inline(always)]
+fn number_bits(v: &Object, tag: i64) -> Option<u64> {
+    match v {
+        Object::Int(i) if tag == SlotTag::Int as i64 => Some(*i as u64),
+        Object::Float(f) if tag == SlotTag::Float as i64 => Some(f.to_bits()),
+        _ => None,
+    }
+}
+
+/// [`wpjit_iter_next_pair`]'s step of any other source.
+#[inline(never)]
+unsafe fn iter_next_pair_slow(frame: *mut JitFrame, pin: i64, tag1: i64, tag2: i64) -> i64 {
+    // SAFETY: see wpjit_call_py — same live-buffer contract.
+    let jf = unsafe { &mut *frame };
+    #[allow(clippy::cast_ptr_alignment)]
+    let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
     // SAFETY: the `&mut Interpreter` is dormant while the helper runs.
     let interp = unsafe { &mut *ctx.interp };
-    // `enumerate` over bytes or tuples into typed lanes first: one peek
-    // tells any other iterator apart, where the list, tuple and
+    // `enumerate` over bytes into two int lanes first (a byte loop's
+    // every step): one peek tells any other iterator apart, where the list, tuple and
     // `dict.items()` steps below would each borrow and inspect it (an
     // `enumerate(bytes)` step cost a third more behind them).
-    if tag1 == SlotTag::Int as i64 && tag2 == SlotTag::Int as i64 {
+    // (A dictionary's iterator, told apart first, takes none of the steps
+    // before its own.)
+    let of_dict = matches!(
+        ctx.pins.get(pin as usize),
+        // SAFETY: a read of the iterator's variant.
+        Some(Pin::Obj(Object::Iter(cell)))
+            if matches!(unsafe { cell.peek() }, Some(PyIterator::DictKeys { .. }))
+    );
+    if !of_dict && tag1 == SlotTag::Int as i64 && tag2 == SlotTag::Int as i64 {
         let pair = match ctx.pins.get(pin as usize) {
             Some(Pin::Obj(it)) => next_enumerated_byte(it),
             _ => NativeBytePair::Unsupported,
@@ -13812,7 +17582,66 @@ unsafe extern "C" fn wpjit_iter_next_pair(
             NativeBytePair::Exhausted => return 1,
             NativeBytePair::Unsupported => {}
         }
-    } else if tag1 == SlotTag::Int as i64 && tag2 == SlotTag::ObjPin as i64 {
+    }
+    // A list's or tuple's next element that is a pair whose halves pack
+    // into the two lanes (`for a, b in pairs`): read where it sits, the
+    // cursor advanced once both packed. (The views are guard-free: nothing
+    // below runs code, and packing touches only the pin table.)
+    let at: Option<(*const Object, *mut usize)> = match ctx.pins.get(pin as usize) {
+        // SAFETY: as above.
+        Some(Pin::Obj(Object::Iter(cell))) => match unsafe { cell.peek_mut() } {
+            Some(PyIterator::List {
+                items,
+                index,
+                owner: None,
+            }) => unsafe { items.peek() }
+                .and_then(|xs| xs.get(*index))
+                .map(|v| (std::ptr::from_ref(v), std::ptr::from_mut(index))),
+            Some(PyIterator::Tuple { items, index }) => items
+                .get(*index)
+                .map(|v| (std::ptr::from_ref(v), std::ptr::from_mut(index))),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some((v, index)) = at {
+        // SAFETY: the element and the cursor live in the source's and the
+        // iterator's own allocations, which the pinned iterator keeps, and
+        // packing pushes only onto the pin table.
+        if let Object::Tuple(t) = unsafe { &*v } {
+            if let [a, b] = &t[..] {
+                let packed1 = pack_iter_elem(a, tag1, &mut ctx.pins, &mut ctx.pin_memo);
+                let packed2 =
+                    packed1.and_then(|_| pack_iter_elem(b, tag2, &mut ctx.pins, &mut ctx.pin_memo));
+                if let (Some(b1), Some(b2)) = (packed1, packed2) {
+                    // SAFETY: as above.
+                    unsafe { *index += 1 };
+                    jf.ret_bits = b1;
+                    // SAFETY: the marshal buffer is at least one slot wide.
+                    unsafe { *jf.call_args = b2 };
+                    return 0;
+                }
+            }
+        }
+    }
+    // `enumerate` over a list or tuple into an int lane and a scalar one.
+    if !of_dict && tag1 == SlotTag::Int as i64 {
+        let lane = match u32::try_from(tag2).ok().map(SlotTag::from_raw) {
+            Some(SlotTag::Int) => Some(JitType::Int),
+            Some(SlotTag::Float) => Some(JitType::Float),
+            Some(SlotTag::Bool) => Some(JitType::Bool),
+            _ => None,
+        };
+        if let (Some(lane), Some(Pin::Obj(it))) = (lane, ctx.pins.get(pin as usize)) {
+            if let Some((index, bits)) = next_enumerated_scalar(it, lane) {
+                jf.ret_bits = index as u64;
+                // SAFETY: the marshal buffer has at least one slot.
+                unsafe { *jf.call_args = bits };
+                return 0;
+            }
+        }
+    }
+    if !of_dict && tag1 == SlotTag::Int as i64 && tag2 == SlotTag::ObjPin as i64 {
         let pair = match ctx.pins.get(pin as usize) {
             Some(Pin::Obj(it)) => next_enumerated_tuple(it, ctx.pins.len() < RUNTIME_PIN_CAP),
             _ => NativeObjectPair::Unsupported,
@@ -13954,7 +17783,7 @@ unsafe extern "C" fn wpjit_iter_next_pair(
     }
     // The loop's poll point — see `wpjit_iter_next`.
     crate::gil::yield_checkpoint();
-    if crate::hot_gates::load() != 0 || crate::trace::any_observers_active() {
+    if crate::hot_gates::load() != 0 || crate::trace::any_watchers_active() {
         return 2;
     }
     let it = match ctx.pins.get(pin as usize) {
@@ -14058,6 +17887,16 @@ unsafe extern "C" fn wpjit_str_mod(
         _ => return 3,
     };
     let rhs = unpack_pins(rhs_bits as u64, rhs_tag as u32, &ctx.pins);
+    // `"%s" % SomeStrEnum.A`: payloads, formatted without running Python.
+    if let Object::Str(t) = &lhs {
+        if let Some(out) = crate::percent_format_payloads_checked(t, &rhs) {
+            if ctx.pins.len() < RUNTIME_PIN_CAP {
+                jf.ret_bits = ctx.pins.len() as u64;
+                ctx.pins.push(Pin::Obj(Object::from_str(out)));
+                return 0;
+            }
+        }
+    }
     // Scalar and exact-`str`/tuple-of-scalar operands format without
     // running Python; anything else may dispatch `__str__`/`__repr__`.
     let may_run_python = !matches!(
@@ -14139,6 +17978,47 @@ unsafe extern "C" fn wpjit_str_slice(frame: *mut JitFrame, pin: i64, start: i64,
     idx
 }
 
+/// Whether [`try_call_native_direct`] leaves every call of `code` alone,
+/// whatever its arguments: one relaxed load gates every never-compilable
+/// callee, another every callee tier 2 hasn't compiled (yet) with an entry
+/// to take. So does code whose loops run a few iterations a call (a
+/// callback with a loop over a short tuple, a `while` that settles in a
+/// step or two): the entry here costs more than the whole call does in
+/// the frame JIT's body, which the lean call warms and enters (see
+/// `crate::SHORT_LOOP_ITERS`, and `try_enter`, which leaves the
+/// interpreter's calls of such code alone the same way).
+#[inline]
+pub(crate) fn leaves_calls(code: &CodeObject) -> bool {
+    code.jit_hint.is_not_jitable()
+        || !code.jit_hint.tier2_entry()
+        || jit_off_for_process()
+        || leaves_short_loops(code)
+}
+
+/// Whether [`try_call_native_direct`] leaves this thread's calls of `code`
+/// alone, past [`leaves_calls`]'s flags: a compiled body whose parameters
+/// or locals its native callers can't pass (a closure that stores into its
+/// cell's list, say) has an entry nothing here takes. (A lookup: for a
+/// caller that asks once in a while.)
+pub(crate) fn takes_no_calls(code: &Rc<CodeObject>) -> bool {
+    leaves_calls(code)
+        || JIT.with(|cell| {
+            let mut st = cell.borrow_mut();
+            !st.enabled
+                || !st
+                    .direct_entry_for(Rc::as_ptr(code).cast::<CodeObject>())
+                    .is_some_and(|e| e.art.cf.interp_entry)
+        })
+}
+
+/// Whether tier 2's entries from the interpreter and from native drivers
+/// leave `code` to the frame JIT's body because its loops measured short
+/// (see [`crate::short_loops`]).
+#[inline]
+pub(crate) fn leaves_short_loops(code: &CodeObject) -> bool {
+    (crate::short_loops(code) || crate::calls_out(code)) && !keeps_short_loops()
+}
+
 /// Attempt native entry after the ordinary argument binder has finished.
 /// Keep this eligibility check out of the caller so argument counts and layout
 /// flags don't stay live across its inlined keyword/default binding code.
@@ -14152,7 +18032,6 @@ pub(crate) fn try_call_native_bound(
 ) -> Option<Result<Object, RuntimeError>> {
     if code.has_varargs
         || code.has_varkeywords
-        || code.kwonly_count != 0
         || !f.closure.is_empty()
         || code.is_generator
         || code.is_coroutine
@@ -14160,7 +18039,9 @@ pub(crate) fn try_call_native_bound(
     {
         return None;
     }
-    let args = bound.get(..code.arg_count as usize)?;
+    // (Every parameter is bound: the keyword-only ones follow the
+    // positional ones.)
+    let args = bound.get(..code.arg_count as usize + code.kwonly_count as usize)?;
     try_call_native_direct(interp, f, code, args)
 }
 
@@ -14191,16 +18072,20 @@ pub(crate) fn try_call_native_direct(
     code: &Rc<CodeObject>,
     args: &[Object],
 ) -> Option<Result<Object, RuntimeError>> {
-    // One relaxed load gates every never-compilable callee.
-    if code.jit_hint.is_not_jitable() || jit_off_for_process() {
+    // One relaxed load gates every never-compilable callee, another
+    // every callee tier 2 hasn't compiled (yet) with an entry to take.
+    if leaves_calls(code) {
         return None;
     }
     // Pending interpreter work and active observers (which need the
     // callee's trace events fired) route through the framed path.
-    if crate::hot_gates::load() != 0 || crate::trace::any_observers_active() {
+    if crate::hot_gates::load() != 0 || crate::trace::any_watchers_active() {
         return None;
     }
-    if args.len() != code.arg_count as usize {
+    // (The positional parameters, or every parameter: the keyword-only
+    // ones too, from a caller that bound them.)
+    let argc = code.arg_count as usize;
+    if args.len() != argc && args.len() != argc + code.kwonly_count as usize {
         return None;
     }
     let key = Rc::as_ptr(code).cast::<CodeObject>();
@@ -14215,6 +18100,9 @@ pub(crate) fn try_call_native_direct(
     if !cf.interp_entry {
         return None;
     }
+    // The slots the body takes from its caller (a keyword-only parameter
+    // it reads at entry must come bound).
+    let args = args.get(..entry.nparams)?;
     let method_shape = entry.method_shape;
     if method_shape && !matches!(args[0], Object::Instance(_)) {
         return None;
@@ -14271,8 +18159,9 @@ pub(crate) fn try_call_native_direct(
     let mut u32_buf = take_u32(cap + call_cap);
     let (tags, call_tags) = u32_buf.split_at_mut(cap);
     let mut pins: PinTable = Vec::new();
+    reserve_own_pins(&mut pins, cf);
     if method_shape {
-        // The receiver slot carries pin index 0 (`take_u64` zeroed it).
+        locals_buf[0] = pins.len() as u64;
         pins.push(Pin::Obj(args[0].clone()));
     }
     for (j, a) in args.iter().enumerate().skip(offset) {
@@ -14301,7 +18190,7 @@ pub(crate) fn try_call_native_direct(
         globals: f.globals.clone(),
         builtins: f.builtins.clone(),
         // Direct-callable code is cell-free (`native_callable`).
-        cells: crate::object::empty_cells(),
+        cells: crate::cells::Cells::none().clone(),
         parked: None,
         raised: None,
         const_pins: Vec::new(),
@@ -14309,6 +18198,7 @@ pub(crate) fn try_call_native_direct(
         entry_pin_count,
         pin_pressure_exit: false,
         pin_limit: RUNTIME_PIN_SOFT_LIMIT,
+        fresh_ret: u64::MAX,
         pins_counted: 0,
         last_ref_pins: 0,
         obj_globals: entry.art.obj_globals.clone(),
@@ -14322,6 +18212,9 @@ pub(crate) fn try_call_native_direct(
         native_calls: 0,
         polls: 0,
         child: None,
+        spare: None,
+        quick: QuickCall::NONE,
+        ready: None,
         depth_cell: crate::recursion::depth_cell(),
         code_ptr: key,
         native: entry.native.clone(),
@@ -14331,9 +18224,13 @@ pub(crate) fn try_call_native_direct(
         // keep the activation observable to callee-side stack walkers.
         frameless_code: Some(code.clone()),
         dyn_callee: None,
-        pin_memo: [u32::MAX; PIN_MEMO],
+        pin_memo: PinMemo::EMPTY,
+        char_pins: Vec::new(),
+        key_hints: Vec::new(),
+        elem_memo: [u32::MAX; ELEM_MEMO],
         introspected: Cell::new(false),
         inspected_locals: std::cell::RefCell::new(None),
+        bound: BoundLane::new(),
         inspected_frame: std::cell::RefCell::new(None),
         cell_list_pins: Vec::new(),
     };
@@ -14444,6 +18341,13 @@ pub(crate) fn try_enter(interp: &mut super::Interpreter, frame: &mut super::Fram
     if frame.code.is_generator {
         return JitEntry::Skip;
     }
+    // Code whose loops run a few iterations a call: the frame JIT's body,
+    // which the core loop warms and enters next, as compiled callers call
+    // it (see `crate::SHORT_LOOP_ITERS`), costs a fraction of the framed
+    // entry here.
+    if crate::short_loops(&frame.code) && !keeps_short_loops() {
+        return JitEntry::Skip;
+    }
     // Phase 1: counter + compilation, holding the state borrow briefly.
     let entry = JIT.with(|cell| {
         let mut st = cell.borrow_mut();
@@ -14472,8 +18376,11 @@ pub(crate) fn try_enter(interp: &mut super::Interpreter, frame: &mut super::Fram
             |cls: &str, attr: &str| probe_ctor_field(interp_ref, frame_ref, cls, attr);
         let mut probe_cell = |idx: u32| probe_cell_lane(frame_ref, idx);
         let mut probe_obj = |slot: u32| probe_obj_live(frame_ref, slot);
-        let mut probe_iter = |depth: u32| probe_stack_iter_lane(frame_ref, depth);
+        let mut probe_py = |slot: u32| probe_py_callee(frame_ref, slot);
+        let mut probe_iter = |depth: u32, k: u32| probe_stack_iter_lane(frame_ref, depth, k);
         let mut probe_pairs = |slot: u32| probe_pair_lanes(frame_ref, slot);
+        let mut probe_buf = |slot: u32, path: &[String]| probe_buf_kind(frame_ref, slot, path);
+        let mut probe_walk = |slot: u32, path: &[String]| walk_attr_path(frame_ref, slot, path);
         st.get_compiled(
             &frame.code,
             frame.pc as u32,
@@ -14491,8 +18398,11 @@ pub(crate) fn try_enter(interp: &mut super::Interpreter, frame: &mut super::Fram
                 ctor_field: &mut probe_ctor_fld,
                 cell: &mut probe_cell,
                 obj_live: &mut probe_obj,
+                py_callee: &mut probe_py,
                 stack_iter: &mut probe_iter,
                 pairs: &mut probe_pairs,
+                buf: &mut probe_buf,
+                walk: &mut probe_walk,
             },
         )
     });
@@ -14575,6 +18485,15 @@ fn note_entry_guard_failure(code: &Rc<CodeObject>) {
             return;
         };
         ce.guard_failures = ce.guard_failures.saturating_add(1);
+        if matches!(ce.tier, Tier::Compiled(_)) && chronically_missed(ce) {
+            ce.tier = Tier::NotJitable;
+            code.jit_hint.mark_not_jitable();
+            code.jit_hint.unmark_compiled();
+            if crate::hot_gates::env_flags::jit_trace() {
+                eprintln!("jit miss retire {:?}", code.qualname);
+            }
+            return;
+        }
         if !ce.no_interp_entry
             && ce.guard_failures >= GUARD_FAILURE_BUDGET
             && ce.guard_failures / ce.native_entries.max(1) >= GUARD_FAILURES_PER_ENTRY
@@ -14591,7 +18510,7 @@ fn note_entry_guard_failure(code: &Rc<CodeObject>) {
 /// Below this much remaining straight-line scalar work, a first activation
 /// can finish in the interpreter before compilation is likely to pay off.
 /// Calls, nested loops, and unknown iteration counts keep the usual policy.
-const FIRST_RANGE_WORK_BUDGET: u64 = 64 * 1024;
+const FIRST_RANGE_WORK_BUDGET: u64 = 16 * 1024;
 
 fn short_scalar_range(frame: &super::Frame) -> bool {
     use weavepy_compiler::{BinOpKind, OpCode, BINARY_OP_INPLACE_FLAG};
@@ -14681,12 +18600,25 @@ pub(crate) fn try_enter_osr(interp: &mut super::Interpreter, frame: &mut super::
         let key = Rc::as_ptr(&frame.code).cast::<CodeObject>();
         // A header known to have no entry (or, while cold, to miss its
         // probes from here) asks for nothing.
-        if st.cache.get(&key).is_some_and(|e| match e.tier {
-            Tier::Compiled(_) => !e.recompile_at_osr && e.osr_absent.contains(&frame.pc),
-            Tier::Cold => e.counter >= st.threshold && e.probe_misses.contains(&frame.pc),
-            Tier::NotJitable => false,
-        }) {
-            return None;
+        let threshold = st.threshold;
+        if let Some(e) = st.cache.get_mut(&key) {
+            let skip = match e.tier {
+                Tier::Compiled(_) => {
+                    let absent = !e.recompile_at_osr && e.osr_absent.contains(&frame.pc);
+                    if absent {
+                        // (The next consultation five to eight back edges
+                        // on, varied, so it can land on another header.)
+                        e.absent_hits = e.absent_hits.wrapping_add(1);
+                        frame.code.jit_hint.backedge_retry_in(5 + e.absent_hits % 4);
+                    }
+                    absent
+                }
+                Tier::Cold => e.counter >= threshold && e.probe_misses.contains(&frame.pc),
+                Tier::NotJitable => false,
+            };
+            if skip {
+                return None;
+            }
         }
         if st.range_budget {
             if let Some(entry) = st.cache.get_mut(&key) {
@@ -14728,8 +18660,11 @@ pub(crate) fn try_enter_osr(interp: &mut super::Interpreter, frame: &mut super::
             |cls: &str, attr: &str| probe_ctor_field(interp_ref, frame_ref, cls, attr);
         let mut probe_cell = |idx: u32| probe_cell_lane(frame_ref, idx);
         let mut probe_obj = |slot: u32| probe_obj_live(frame_ref, slot);
-        let mut probe_iter = |depth: u32| probe_stack_iter_lane(frame_ref, depth);
+        let mut probe_py = |slot: u32| probe_py_callee(frame_ref, slot);
+        let mut probe_iter = |depth: u32, k: u32| probe_stack_iter_lane(frame_ref, depth, k);
         let mut probe_pairs = |slot: u32| probe_pair_lanes(frame_ref, slot);
+        let mut probe_buf = |slot: u32, path: &[String]| probe_buf_kind(frame_ref, slot, path);
+        let mut probe_walk = |slot: u32, path: &[String]| walk_attr_path(frame_ref, slot, path);
         st.get_compiled(
             &frame.code,
             frame.pc as u32,
@@ -14747,8 +18682,11 @@ pub(crate) fn try_enter_osr(interp: &mut super::Interpreter, frame: &mut super::
                 ctor_field: &mut probe_ctor_fld,
                 cell: &mut probe_cell,
                 obj_live: &mut probe_obj,
+                py_callee: &mut probe_py,
                 stack_iter: &mut probe_iter,
                 pairs: &mut probe_pairs,
+                buf: &mut probe_buf,
+                walk: &mut probe_walk,
             },
         )
     });
@@ -14819,17 +18757,12 @@ pub(crate) fn try_enter_osr(interp: &mut super::Interpreter, frame: &mut super::
         for slot in 0..n_real {
             if let Some(ty) = cf.local_types.get(slot).copied().flatten() {
                 let ok = locals.get(slot).is_some_and(|o| {
+                    // (An unbound local written before any native read from
+                    // this entry: an inlined comprehension's target, an
+                    // accumulator bound after the loop, what the loop's
+                    // body binds first. Its slot says so to an exit.)
                     entry_local_ok(o, ty)
-                        || (ty == JitType::Obj
-                            && matches!(o, Object::Unbound)
-                            && !osr.unassigned_reads.contains(&(slot as u32)))
-                        // An unbound scalar-lane local written before
-                        // any native read from this entry (an inlined
-                        // comprehension's target, an accumulator bound
-                        // after the loop): the packed placeholder is
-                        // never read.
                         || (matches!(o, Object::Unbound)
-                            && matches!(ty, JitType::Int | JitType::Float | JitType::Bool)
                             && !osr.unassigned_reads.contains(&(slot as u32)))
                 });
                 if !ok {
@@ -14881,10 +18814,13 @@ const OSR_VERDICT_ENTRIES: u32 = 16;
 
 /// The fewest loop iterations an OSR entry's runs must average: an entry
 /// and its exit (the frame rebuilt for the interpreter) cost several
-/// interpreted iterations, though a float kernel's iteration gains enough
-/// natively for a short loop to pay (`scimark`'s `lu` runs 16 a pass in
-/// its last rows).
-const OSR_MIN_TRIPS: u64 = 8;
+/// interpreted iterations, and a loop given up goes to the frame JIT,
+/// which runs it and the loops around it with no hand-off at all
+/// (`difflib`'s `find_longest_match` entered its inner loop about nine
+/// times a pass, its outer loop interpreted: `ratio()` ran 2.4 times
+/// slower). A float kernel's iteration gains enough natively for a short
+/// loop to pay (`scimark`'s `lu` runs 16 a pass in its last rows).
+const OSR_MIN_TRIPS: u64 = 16;
 
 /// [`OSR_MIN_TRIPS`] for compiled code of `stmts` statements. Small code
 /// gains little an iteration over the frame JIT's loop, while the
@@ -14920,6 +18856,7 @@ fn note_osr_trips(code: &Rc<CodeObject>, pc: u32, trips: u64, stmts: u32) {
         let r = &mut e.osr_trips[k];
         r.1 += 1;
         r.2 = r.2.saturating_add(trips);
+        e.last_trips = trips;
         if r.1 < OSR_VERDICT_ENTRIES {
             return false;
         }
@@ -14969,6 +18906,28 @@ fn note_short_region(code: &Rc<CodeObject>) {
     }
 }
 
+/// The iterator of a loop over the constant tuple `items` of `code`, `at`
+/// items along (see `weavepy_jit::RangeLoopMeta::items`).
+fn table_iterator(code: &CodeObject, items: u32, at: i64) -> Object {
+    match super::code_const_objects(code).get(items as usize) {
+        Some(Object::Tuple(t)) => {
+            Object::Iter(Rc::new(crate::sync::RefCell::new(PyIterator::Tuple {
+                items: t.clone(),
+                index: at as usize,
+            })))
+        }
+        _ => Object::None,
+    }
+}
+
+/// The step of a rewritten `range` loop, over the activation's `locals`.
+fn range_step(step: weavepy_jit::RangeStep, locals: &[u64]) -> i64 {
+    match step {
+        weavepy_jit::RangeStep::Const(k) => k,
+        weavepy_jit::RangeStep::Slot(slot) => locals[slot as usize] as i64,
+    }
+}
+
 /// Whether the innermost live loop iterator (the top of an OSR request's
 /// stack) has fewer than `weavepy_jit::MIN_REGION_TRIPS` items left.
 fn short_live_loop(stack: &[Object]) -> bool {
@@ -14979,11 +18938,15 @@ fn short_live_loop(stack: &[Object]) -> bool {
         PyIterator::Range {
             current,
             stop,
-            step: 1,
-        } => stop.saturating_sub(*current),
+            step,
+        } => {
+            let span = i128::from(*stop) - i128::from(*current);
+            i64::try_from((span / i128::from(*step).abs().max(1)).abs()).unwrap_or(i64::MAX)
+        }
         PyIterator::List { items, index, .. } => {
             (items.borrow().len() as i64).saturating_sub(*index as i64)
         }
+        PyIterator::Tuple { items, index } => (items.len() as i64).saturating_sub(*index as i64),
         _ => return false,
     };
     left < weavepy_jit::MIN_REGION_TRIPS as i64
@@ -15043,50 +19006,75 @@ fn decompose_live_loops(
             synth.push((lp.iter_slot, SynthSeed::PinObj(o.clone())));
             continue;
         }
-        let Object::Iter(it) = &stack[idx] else {
+        if let LiveLoop::List(lp) = lp {
+            let (sources, index, start) = if lp.kind == weavepy_jit::AdapterKind::List {
+                let (source, index) = stepped_source(&stack[idx])?;
+                (vec![source], index, None)
+            } else {
+                adapter_sources(&stack[idx])?
+            };
+            let same = match lp.kind {
+                weavepy_jit::AdapterKind::Enumerate { start: want } => start == Some(want),
+                kind => start.is_none() && sources.len() == kind.lists() as usize,
+            };
+            if !same {
+                return None;
+            }
+            for (k, source) in sources.into_iter().enumerate() {
+                let slot = weavepy_jit::AdapterKind::list_slot(lp.seq_slot, k as u32);
+                let kind = cf.buf_slots.iter().find(|(s, _)| *s == slot);
+                let seed = if let Some(&(_, kind)) = kind {
+                    let fits = if kind == weavepy_jit::BufKind::Str {
+                        matches!(source, Object::Str(_))
+                    } else {
+                        buf_items(&source, kind).is_some()
+                    };
+                    if !fits {
+                        return None;
+                    }
+                    SynthSeed::PinObj(source)
+                } else {
+                    // (Whose current shape matches the compiled element
+                    // lane; the step re-validates each element anyway.)
+                    let lane = cf.local_types.get(slot as usize).copied().flatten()?;
+                    if !lane.is_list() || !entry_local_ok(&source, lane) {
+                        return None;
+                    }
+                    let Object::List(items) = source else {
+                        return None;
+                    };
+                    SynthSeed::PinList(items, lane.elem_lane().unwrap_or(JitType::Unknown))
+                };
+                synth.push((slot, seed));
+            }
+            synth.push((lp.idx_slot, SynthSeed::Bits(index as u64)));
+            continue;
+        }
+        let (LiveLoop::Range(lp), Object::Iter(it)) = (lp, &stack[idx]) else {
             return None;
         };
-        match lp {
-            LiveLoop::Range(lp) => {
-                let decomposed = match &*it.borrow() {
-                    PyIterator::Range {
-                        current,
-                        stop,
-                        step: 1,
-                    } => Some((*current as u64, *stop as u64)),
-                    _ => None,
-                };
-                let (cur, stop) = decomposed?;
-                synth.push((lp.cur_slot, SynthSeed::Bits(cur)));
-                synth.push((lp.stop_slot, SynthSeed::Bits(stop)));
+        let (cur, stop, step) = match &*it.borrow() {
+            PyIterator::Range {
+                current,
+                stop,
+                step,
+            } if lp.items.is_none() => (*current as u64, *stop as u64, *step),
+            // (The loop's own constant: nothing else reaches this stack
+            // entry.)
+            PyIterator::Tuple { items, index } if lp.items.is_some() => {
+                (*index as u64, items.len() as u64, 1)
             }
-            // RFC 0071 WS4 — a live *list* iterator decomposes into
-            // (pinned list, index). Only a plain-list source (no
-            // subclass keepalive) whose current shape matches the
-            // compiled element lane is admitted; the step helper
-            // re-validates each element anyway.
-            LiveLoop::List(lp) => {
-                let lane = match cf.local_types.get(lp.seq_slot as usize).copied().flatten() {
-                    Some(t) if t.is_list() => t,
-                    _ => return None,
-                };
-                let decomposed = match &*it.borrow() {
-                    PyIterator::List {
-                        items,
-                        index,
-                        owner: None,
-                    } if entry_local_ok(&Object::List(items.clone()), lane) => {
-                        Some((items.clone(), *index as u64))
-                    }
-                    _ => None,
-                };
-                let (items, index) = decomposed?;
-                let elem = lane.elem_lane().unwrap_or(JitType::Unknown);
-                synth.push((lp.seq_slot, SynthSeed::PinList(items, elem)));
-                synth.push((lp.idx_slot, SynthSeed::Bits(index)));
+            _ => return None,
+        };
+        match lp.step {
+            weavepy_jit::RangeStep::Const(k) if k == step => {}
+            weavepy_jit::RangeStep::Slot(slot) if step != 0 => {
+                synth.push((slot, SynthSeed::Bits(step as u64)));
             }
-            LiveLoop::Iter(_) => unreachable!("handled above"),
+            _ => return None,
         }
+        synth.push((lp.cur_slot, SynthSeed::Bits(cur)));
+        synth.push((lp.stop_slot, SynthSeed::Bits(stop)));
     }
     Some(synth)
 }
@@ -15137,8 +19125,11 @@ pub(crate) fn try_enter_resume(
             |cls: &str, attr: &str| probe_ctor_field(interp_ref, frame_ref, cls, attr);
         let mut probe_cell = |idx: u32| probe_cell_lane(frame_ref, idx);
         let mut probe_obj = |slot: u32| probe_obj_live(frame_ref, slot);
-        let mut probe_iter = |depth: u32| probe_stack_iter_lane(frame_ref, depth);
+        let mut probe_py = |slot: u32| probe_py_callee(frame_ref, slot);
+        let mut probe_iter = |depth: u32, k: u32| probe_stack_iter_lane(frame_ref, depth, k);
         let mut probe_pairs = |slot: u32| probe_pair_lanes(frame_ref, slot);
+        let mut probe_buf = |slot: u32, path: &[String]| probe_buf_kind(frame_ref, slot, path);
+        let mut probe_walk = |slot: u32, path: &[String]| walk_attr_path(frame_ref, slot, path);
         st.get_compiled(
             &frame.code,
             frame.pc as u32,
@@ -15156,8 +19147,11 @@ pub(crate) fn try_enter_resume(
                 ctor_field: &mut probe_ctor_fld,
                 cell: &mut probe_cell,
                 obj_live: &mut probe_obj,
+                py_callee: &mut probe_py,
                 stack_iter: &mut probe_iter,
                 pairs: &mut probe_pairs,
+                buf: &mut probe_buf,
+                walk: &mut probe_walk,
             },
         )
     });
@@ -15253,10 +19247,15 @@ fn enter_compiled(
     // keeps the object alive and reachable for the access helpers and
     // the deopt rebuild.
     let mut pins: PinTable = take_pins();
+    reserve_own_pins(&mut pins, cf);
     {
         let locals = frame.locals.borrow();
         for (slot, dst) in locals_buf.iter_mut().enumerate() {
             if let Some(ty) = cf.local_types[slot] {
+                if ty != JitType::Obj && matches!(locals.get(slot), Some(Object::Unbound)) {
+                    *dst = weavepy_jit::UNSET_BITS;
+                    continue;
+                }
                 if let Some(elem) = ty.elem_lane() {
                     if let Some(Object::List(l)) = locals.get(slot) {
                         *dst = pins.len() as u64;
@@ -15361,6 +19360,7 @@ fn enter_compiled(
         entry_pin_count,
         pin_pressure_exit: false,
         pin_limit: RUNTIME_PIN_SOFT_LIMIT,
+        fresh_ret: u64::MAX,
         pins_counted: 0,
         last_ref_pins: 0,
         obj_globals: entry.obj_globals.clone(),
@@ -15374,6 +19374,9 @@ fn enter_compiled(
         native_calls: 0,
         polls: 0,
         child: None,
+        spare: None,
+        quick: QuickCall::NONE,
+        ready: None,
         depth_cell: crate::recursion::depth_cell(),
         code_ptr: Rc::as_ptr(&frame.code).cast::<CodeObject>(),
         native: entry.native.clone(),
@@ -15383,9 +19386,13 @@ fn enter_compiled(
         // spine already.
         frameless_code: None,
         dyn_callee: None,
-        pin_memo: [u32::MAX; PIN_MEMO],
+        pin_memo: PinMemo::EMPTY,
+        char_pins: Vec::new(),
+        key_hints: Vec::new(),
+        elem_memo: [u32::MAX; ELEM_MEMO],
         introspected: Cell::new(false),
         inspected_locals: std::cell::RefCell::new(None),
+        bound: BoundLane::new(),
         inspected_frame: std::cell::RefCell::new(None),
         cell_list_pins: Vec::new(),
     };
@@ -15421,15 +19428,17 @@ fn enter_compiled(
 
     // A loop's entry at its back edge: how many iterations it ran before
     // handing the frame back.
-    if matches!(status, JitStatus::Deopt) && entry_pc != 0 && resume_bits.is_none() {
+    let trips = {
         let left = jf.poll_left.clamp(0, weavepy_jit::JIT_POLL_STRIDE);
-        let trips = u64::from(ctx.polls) * weavepy_jit::JIT_POLL_STRIDE as u64
-            + (weavepy_jit::JIT_POLL_STRIDE - left) as u64;
+        u64::from(ctx.polls) * weavepy_jit::JIT_POLL_STRIDE as u64
+            + (weavepy_jit::JIT_POLL_STRIDE - left) as u64
+    };
+    if matches!(status, JitStatus::Deopt) && entry_pc != 0 && resume_bits.is_none() {
         note_osr_trips(&frame.code, entry_pc, trips, cf.op_mix().1);
     }
     // A cold exit is an expected hand-off, never a deopt charge.
     let cold_exit = matches!(status, JitStatus::Deopt) && cf.cold_exits.contains(&jf.deopt_pc);
-    note_native_exit(frame, &jf, status, ctx.pin_pressure_exit, cold_exit);
+    note_native_exit(frame, &jf, status, ctx.pin_pressure_exit, cold_exit, trips);
     retire_if_call_dense(&ctx);
     // A raise before the first poll left native code after a short run,
     // and the handler's loop enters again: charged like a deopt, so a loop
@@ -15513,6 +19522,7 @@ fn note_native_exit(
     status: JitStatus,
     pin_pressure_exit: bool,
     cold_exit: bool,
+    trips: u64,
 ) {
     JIT.with(|cell| {
         let mut st = cell.borrow_mut();
@@ -15521,6 +19531,7 @@ fn note_native_exit(
             st.stats.cold_exits += 1;
             let key = Rc::as_ptr(&frame.code).cast::<CodeObject>();
             if let Some(ce) = st.cache.get_mut(&key) {
+                ce.native_trips = ce.native_trips.saturating_add(trips);
                 if ce.cold_recompiles < COLD_RECOMPILE_BUDGET {
                     ce.recompile_at_osr = true;
                 }
@@ -15547,6 +19558,7 @@ fn note_native_exit(
         {
             let key = Rc::as_ptr(&frame.code).cast::<CodeObject>();
             if let Some(ce) = st.cache.get_mut(&key) {
+                ce.native_trips = ce.native_trips.saturating_add(trips);
                 ce.native_entries = ce.native_entries.saturating_add(1);
                 if ce.native_entries >= GENERIC_RETIRE_MIN_ENTRIES
                     && ce.generic_dyn_calls / ce.native_entries >= GENERIC_CALL_RETIRE_RATIO
@@ -15579,7 +19591,7 @@ fn note_native_exit(
             let key = Rc::as_ptr(&frame.code).cast::<CodeObject>();
             if let Some(ce) = st.cache.get_mut(&key) {
                 ce.deopts += 1;
-                if ce.deopts >= DEOPT_BUDGET {
+                if ce.deopts >= DEOPT_BUDGET || chronically_missed(ce) {
                     ce.tier = Tier::NotJitable;
                     frame.code.jit_hint.mark_not_jitable();
                 }
@@ -15587,6 +19599,20 @@ fn note_native_exit(
         }
     });
 }
+
+/// Compiled code that mostly misses: its side exits and failed entry
+/// guards reach [`MISS_RETIRE_EVENTS`] and outnumber the native runs that
+/// finished two to one. Its activations run in the interpreter, which the
+/// frame JIT would otherwise take over (it leaves code tier 2 holds
+/// compiled alone), so it retires well before the absolute budgets.
+fn chronically_missed(ce: &CacheEntry) -> bool {
+    let misses = ce.deopts.saturating_add(ce.guard_failures);
+    let finished = ce.native_entries.saturating_sub(ce.deopts);
+    misses >= MISS_RETIRE_EVENTS && misses >= finished.saturating_mul(2)
+}
+
+/// See [`chronically_missed`].
+const MISS_RETIRE_EVENTS: u32 = 16;
 
 /// Charge one side exit of `frame`'s compiled code against its
 /// [`DEOPT_BUDGET`], retiring the code once spent.
@@ -15596,7 +19622,7 @@ fn charge_deopt(frame: &super::Frame) {
         let key = Rc::as_ptr(&frame.code).cast::<CodeObject>();
         if let Some(ce) = st.cache.get_mut(&key) {
             ce.deopts += 1;
-            if ce.deopts >= DEOPT_BUDGET {
+            if ce.deopts >= DEOPT_BUDGET || chronically_missed(ce) {
                 ce.tier = Tier::NotJitable;
                 frame.code.jit_hint.mark_not_jitable();
             }
@@ -15641,7 +19667,7 @@ fn native_exit_writeback(
     // after the call.
     let parked = if raised { None } else { ctx.parked.take() };
     rebuild_stack(
-        interp, frame, entry, locals_buf, spill, tags, jf, &ctx.pins, parked,
+        interp, frame, entry, locals_buf, spill, tags, jf, &ctx.pins, &ctx.bound, parked,
     );
     if raised {
         // As though the CALL instruction just executed and
@@ -15676,6 +19702,7 @@ fn rebuild_stack(
     tags: &[u32],
     jf: &JitFrame,
     pins: &PinTable,
+    lane: &BoundLane,
     parked: Option<Object>,
 ) {
     let cf = &entry.cf;
@@ -15692,34 +19719,31 @@ fn rebuild_stack(
         if lp.live_from <= jf.deopt_pc && jf.deopt_pc < lp.live_to {
             let current = locals_buf[lp.cur_slot as usize] as i64;
             let stop = locals_buf[lp.stop_slot as usize] as i64;
+            if let Some(items) = lp.items {
+                let it = table_iterator(&frame.code, items, current);
+                inserts.push((lp.interp_depth, it));
+                continue;
+            }
             inserts.push((
                 lp.interp_depth,
                 Object::Iter(Rc::new(crate::sync::RefCell::new(PyIterator::Range {
                     current,
                     stop,
-                    step: 1,
+                    step: range_step(lp.step, locals_buf),
                 }))),
             ));
         }
     }
     for lp in &cf.list_loops {
         if lp.live_from <= jf.deopt_pc && jf.deopt_pc < lp.live_to {
-            let items = match pins.get(locals_buf[lp.seq_slot as usize] as usize) {
-                Some(Pin::List(l, _)) => l.clone(),
-                // Unreachable by construction (the seq slot holds a
-                // valid pin throughout the live span); an empty list
-                // keeps the rebuild total.
-                _ => Rc::new(crate::sync::RefCell::new(Vec::new())),
+            // (The slot holds a valid pin throughout the live span.)
+            let items = |k: u32| {
+                let slot = weavepy_jit::AdapterKind::list_slot(lp.seq_slot, k);
+                pins.get(locals_buf[slot as usize] as usize)
+                    .map_or(Object::None, Pin::to_object)
             };
             let index = locals_buf[lp.idx_slot as usize] as usize;
-            inserts.push((
-                lp.interp_depth,
-                Object::Iter(Rc::new(crate::sync::RefCell::new(PyIterator::List {
-                    items,
-                    index,
-                    owner: None,
-                }))),
-            ));
+            inserts.push((lp.interp_depth, list_loop_iterator(lp.kind, index, items)));
         }
     }
     // RFC 0071 WS4 — an opaque loop's iterator was never decomposed:
@@ -15789,6 +19813,21 @@ fn rebuild_stack(
     {
         inserts.push((s.interp_depth, Object::Unbound));
     }
+    // A builtin value's method load that left its receiver for the call
+    // (see `BoundSite`), open here: the interpreter holds the bound
+    // method one below the span's marker.
+    let deferred: Vec<(usize, &BoundSite)> = if lane.sites.is_empty() {
+        Vec::new()
+    } else {
+        cf.null_spans
+            .iter()
+            .filter(|s| s.live_from < jf.deopt_pc && jf.deopt_pc < s.live_to)
+            .filter_map(|s| {
+                let site = lane.armed_load(s.live_from)?;
+                Some(((s.interp_depth as usize).checked_sub(1)?, site))
+            })
+            .collect()
+    };
     inserts.sort_unstable_by_key(|(depth, _)| *depth);
     // Open method spans: the spilled entry at `native_index` must
     // rebuild as the bound method, not the bare pin — via a fresh
@@ -15858,6 +19897,15 @@ fn rebuild_stack(
             // fallback.
             v = interp.load_attr_public(&v, name).unwrap_or(Object::None);
         }
+        if let Some((_, site)) = deferred
+            .iter()
+            .find(|(depth, _)| *depth == frame.stack.len())
+        {
+            v = Object::BoundMethod(Rc::new(crate::object::BoundMethod::new(
+                v,
+                Object::Builtin(site.builtin.clone()),
+            )));
+        }
         frame.stack.push(v);
         if rebound.is_some() {
             // RFC 0068 — LOAD_ATTR in method form leaves the
@@ -15905,10 +19953,18 @@ enum PlanSlot {
     /// A rewritten `range` loop's live iterator, rebuilt from the
     /// synthetic locals slots (step is always 1 in the admitted shape,
     /// as in [`rebuild_stack`]).
-    RangeIter { cur_slot: u32, stop_slot: u32 },
+    RangeIter {
+        cur_slot: u32,
+        stop_slot: u32,
+        step: weavepy_jit::RangeStep,
+    },
     /// A decomposed list loop's live iterator: the pinned source list
     /// plus the synthetic index slot.
-    ListIter { seq_slot: u32, idx_slot: u32 },
+    ListIter {
+        seq_slot: u32,
+        idx_slot: u32,
+        kind: weavepy_jit::AdapterKind,
+    },
     /// An opaque loop's identity iterable, pinned whole.
     OpaqueIter { iter_slot: u32 },
 }
@@ -16005,7 +20061,7 @@ fn park_plan(frame: &super::Frame, entry: &CompiledEntry, jf: &JitFrame) -> Opti
     {
         return None;
     }
-    if crate::trace::any_observers_active() {
+    if crate::trace::any_watchers_active() {
         return None;
     }
     let pc = jf.deopt_pc;
@@ -16023,11 +20079,17 @@ fn park_plan(frame: &super::Frame, entry: &CompiledEntry, jf: &JitFrame) -> Opti
     let mut inserts: Vec<(u32, PlanSlot)> = Vec::new();
     for lp in &cf.range_loops {
         if lp.live_from <= pc && pc < lp.live_to {
+            // (A constant tuple's iterator isn't one a parked activation
+            // puts back.)
+            if lp.items.is_some() {
+                return None;
+            }
             inserts.push((
                 lp.interp_depth,
                 PlanSlot::RangeIter {
                     cur_slot: lp.cur_slot,
                     stop_slot: lp.stop_slot,
+                    step: lp.step,
                 },
             ));
         }
@@ -16039,6 +20101,7 @@ fn park_plan(frame: &super::Frame, entry: &CompiledEntry, jf: &JitFrame) -> Opti
                 PlanSlot::ListIter {
                     seq_slot: lp.seq_slot,
                     idx_slot: lp.idx_slot,
+                    kind: lp.kind,
                 },
             ));
         }
@@ -16156,23 +20219,24 @@ fn materialize_parked_native(frame: &mut super::Frame) {
             PlanSlot::RangeIter {
                 cur_slot,
                 stop_slot,
+                step,
             } => Object::Iter(Rc::new(crate::sync::RefCell::new(PyIterator::Range {
                 current: act.locals_buf[*cur_slot as usize] as i64,
                 stop: act.locals_buf[*stop_slot as usize] as i64,
-                step: 1,
+                step: range_step(*step, &act.locals_buf),
             }))),
-            PlanSlot::ListIter { seq_slot, idx_slot } => {
-                let items = match act.pins.get(act.locals_buf[*seq_slot as usize] as usize) {
-                    Some(Pin::List(l, _)) => l.clone(),
-                    // Unreachable by construction (the seq slot holds a
-                    // valid pin throughout the live span).
-                    _ => Rc::new(crate::sync::RefCell::new(Vec::new())),
-                };
-                Object::Iter(Rc::new(crate::sync::RefCell::new(PyIterator::List {
-                    items,
-                    index: act.locals_buf[*idx_slot as usize] as usize,
-                    owner: None,
-                })))
+            PlanSlot::ListIter {
+                seq_slot,
+                idx_slot,
+                kind,
+            } => {
+                let index = act.locals_buf[*idx_slot as usize] as usize;
+                list_loop_iterator(*kind, index, |k| {
+                    let slot = weavepy_jit::AdapterKind::list_slot(*seq_slot, k);
+                    act.pins
+                        .get(act.locals_buf[slot as usize] as usize)
+                        .map_or(Object::None, Pin::to_object)
+                })
             }
             PlanSlot::OpaqueIter { iter_slot } => act
                 .pins
@@ -16285,6 +20349,7 @@ fn resume_parked(interp: &mut super::Interpreter, frame: &mut super::Frame) -> J
         entry_pin_count: act.entry_pin_count,
         pin_pressure_exit: false,
         pin_limit: RUNTIME_PIN_SOFT_LIMIT,
+        fresh_ret: u64::MAX,
         pins_counted: 0,
         last_ref_pins: 0,
         obj_globals: entry.obj_globals.clone(),
@@ -16298,6 +20363,9 @@ fn resume_parked(interp: &mut super::Interpreter, frame: &mut super::Frame) -> J
         native_calls: 0,
         polls: 0,
         child: None,
+        spare: None,
+        quick: QuickCall::NONE,
+        ready: None,
         depth_cell: crate::recursion::depth_cell(),
         code_ptr: Rc::as_ptr(&frame.code).cast::<CodeObject>(),
         native: entry.native.clone(),
@@ -16307,9 +20375,13 @@ fn resume_parked(interp: &mut super::Interpreter, frame: &mut super::Frame) -> J
         // is on the spine already.
         frameless_code: None,
         dyn_callee: None,
-        pin_memo: [u32::MAX; PIN_MEMO],
+        pin_memo: PinMemo::EMPTY,
+        char_pins: Vec::new(),
+        key_hints: Vec::new(),
+        elem_memo: [u32::MAX; ELEM_MEMO],
         introspected: Cell::new(false),
         inspected_locals: std::cell::RefCell::new(None),
+        bound: BoundLane::new(),
         inspected_frame: std::cell::RefCell::new(None),
         cell_list_pins: Vec::new(),
     };
@@ -16345,7 +20417,12 @@ fn resume_parked(interp: &mut super::Interpreter, frame: &mut super::Frame) -> J
     });
     end_introspection(&ctx);
     let cold_exit = matches!(status, JitStatus::Deopt) && cf.cold_exits.contains(&jf.deopt_pc);
-    note_native_exit(frame, &jf, status, ctx.pin_pressure_exit, cold_exit);
+    let trips = {
+        let left = jf.poll_left.clamp(0, weavepy_jit::JIT_POLL_STRIDE);
+        u64::from(ctx.polls) * weavepy_jit::JIT_POLL_STRIDE as u64
+            + (weavepy_jit::JIT_POLL_STRIDE - left) as u64
+    };
+    note_native_exit(frame, &jf, status, ctx.pin_pressure_exit, cold_exit, trips);
     if matches!(status, JitStatus::Yielded) {
         if let Some(plan) = park_plan(frame, &entry, &jf) {
             // Re-park in place: same box, same buffers, zero moves.
@@ -16452,6 +20529,381 @@ pub(crate) fn stats_for_test() -> (u64, u64, u64) {
 
 /// Whether this thread's tier-2 state holds compiled code for `code` (an
 /// entry that may run its loops), or can't say right now.
+/// Whether tier 2's analysis already missed its probes for `code`'s
+/// call entry (pc 0), which it never attempts again (see
+/// `CacheEntry::probe_misses`), and none of the code's loops has run a
+/// back edge: a call can't reach tier 2 any more, and no loop asks it to
+/// enter by OSR.
+pub(crate) fn missed_call_entry(code: &CodeObject) -> bool {
+    if code.jit_hint.backedges_seen() {
+        return false;
+    }
+    JIT.with(|cell| {
+        cell.try_borrow().is_ok_and(|st| {
+            st.cache
+                .get(&std::ptr::from_ref(code))
+                .is_some_and(|entry| {
+                    matches!(entry.tier, Tier::Cold) && entry.probe_misses.contains(&0)
+                })
+        })
+    })
+}
+
+/// Whether tier 2 holds compiled code for `code` (loop regions, entered by
+/// OSR) but missed its call entry, which it never attempts again, or keeps
+/// the interpreter's calls out of it, and none of its loops has run: its
+/// calls stay in the interpreter (`asyncio`'s `_cancel_all_tasks` with no
+/// task to cancel), so the frame JIT may take
+/// them, as it takes the calls of cold code whose call entry missed (see
+/// [`missed_call_entry`]).
+pub(crate) fn compiled_without_call_entry(code: &CodeObject) -> bool {
+    if code.jit_hint.backedges_seen() {
+        return false;
+    }
+    JIT.with(|cell| {
+        cell.try_borrow().is_ok_and(|st| {
+            st.cache
+                .get(&std::ptr::from_ref(code))
+                .is_some_and(|entry| match &entry.tier {
+                    // (Or the interpreter's calls don't enter what it
+                    // compiled: see `CompiledFrame::interp_entry`.)
+                    Tier::Compiled(a) => {
+                        entry.probe_misses.contains(&0)
+                            || entry.no_interp_entry
+                            || !a.cf.interp_entry
+                    }
+                    _ => false,
+                })
+        })
+    })
+}
+
+/// Compile attempts that fail before the frame JIT takes code whose loops
+/// tier 2 keeps trying (see [`gave_up_often`]).
+const FAILED_COMPILES_HANDOVER: u8 = 3;
+
+/// Whether tier 2 has failed to compile `code` [`FAILED_COMPILES_HANDOVER`]
+/// times and holds nothing compiled for it: code it keeps trying from new
+/// entries (`argparse`'s `_parse_known_args`, whose every attempt meets an
+/// unsupported shape), which the frame JIT would otherwise leave to it,
+/// interpreted, for good.
+pub(crate) fn gave_up_often(code: &CodeObject) -> bool {
+    JIT.with(|cell| {
+        cell.try_borrow().is_ok_and(|st| {
+            st.cache
+                .get(&std::ptr::from_ref(code))
+                .is_some_and(|entry| {
+                    entry.failed_compiles >= FAILED_COMPILES_HANDOVER
+                        && !matches!(entry.tier, Tier::Compiled(_))
+                })
+        })
+    })
+}
+
+/// Whether tier 2 has carved the loop headed at `head` out of its plan
+/// for an opcode it never compiles (see
+/// [`weavepy_jit::Carved::excludes_for_code`]), or compiled the code with
+/// that loop left interpreted for the same reason: it will never run that
+/// loop natively.
+pub(crate) fn carved_loop_for_code(code: &CodeObject, head: usize) -> bool {
+    JIT.with(|cell| {
+        cell.try_borrow().is_ok_and(|st| {
+            st.cache
+                .get(&std::ptr::from_ref(code))
+                .is_some_and(|entry| match &entry.tier {
+                    Tier::Cold => entry.carved.excludes_for_code(head),
+                    Tier::Compiled(a) => {
+                        u32::try_from(head).is_ok_and(|h| {
+                            a.cf.stayed_heads.contains(&h) && !a.cf.env_heads.contains(&h)
+                        }) && a.carved_for_code.contains(&head)
+                    }
+                    Tier::NotJitable => false,
+                })
+        })
+    })
+}
+
+/// Whether the loop of `code` from `head` to its back edge at `back` calls
+/// something and computes nothing itself: no arithmetic, comparison,
+/// subscript or iteration.
+fn only_calls(code: &CodeObject, head: usize, back: usize) -> bool {
+    use weavepy_compiler::OpCode as Op;
+    let Some(body) = code.instructions.get(head..=back) else {
+        return false;
+    };
+    let mut calls = false;
+    for ins in body {
+        match ins.op {
+            Op::Call | Op::CallKw => calls = true,
+            Op::BinaryOp
+            | Op::CompareOp
+            | Op::UnaryOp
+            | Op::BinarySubscr
+            | Op::StoreSubscr
+            | Op::GetIter
+            | Op::ForIter => return false,
+            _ => {}
+        }
+    }
+    calls
+}
+
+/// Whether tier 2 leaves the loop of `code` headed at `head` (its back
+/// edge at `back`) interpreted for good: it holds compiled code with no
+/// entry at the header, at a loop nested in it or at one around it, and
+/// no recompile due from there (see `get_compiled`); or the code is cold
+/// and its attempt from this header missed its probes, which is never
+/// repeated. The interpreter's heat at such a back edge is a loop nothing
+/// native will ever run (a later loop of a long function run once, whose
+/// entry tier 2 rejected for its live values), unless the frame JIT takes
+/// the code.
+pub(crate) fn loop_stays_interpreted(code: &CodeObject, head: usize, back: usize) -> bool {
+    let Ok(h) = u32::try_from(head) else {
+        return false;
+    };
+    JIT.with(|cell| {
+        cell.try_borrow().is_ok_and(|st| {
+            st.cache
+                .get(&std::ptr::from_ref(code))
+                .is_some_and(|entry| {
+                    let a = match &entry.tier {
+                        Tier::Compiled(a) => a,
+                        // (Cold code whose attempt from this header missed
+                        // its probes: the header asks for nothing again,
+                        // see `try_enter_osr`.)
+                        // (Or code whose analysis ran out of budget, at a
+                        // loop that only makes calls and tests what they
+                        // left, an event loop's `while True`: compiling it
+                        // here gains nothing over the frame JIT's code,
+                        // and it would wait interpreted until its work
+                        // pays for another analysis.)
+                        Tier::Cold => {
+                            return entry.counter >= st.threshold
+                                && (entry.probe_misses.contains(&h)
+                                    || (entry.analysis_spent > 0 && only_calls(code, head, back)))
+                        }
+                        Tier::NotJitable => return false,
+                    };
+                    let cf = &a.cf;
+                    let recompiles = !entry.probe_misses.contains(&h)
+                        && ((entry.recompile_at_osr && !cf.stayed_heads.contains(&h))
+                            || (cf.env_heads.contains(&h)
+                                && entry.cold_recompiles < COLD_RECOMPILE_BUDGET));
+                    if recompiles {
+                        return false;
+                    }
+                    let inside = |pc: u32| (head..=back).contains(&(pc as usize));
+                    if cf.osr_entries.iter().any(|o| inside(o.pc))
+                        || cf.region_roots.iter().any(|&r| inside(r))
+                    {
+                        return false;
+                    }
+                    // (A loop around this one that the frame enters runs
+                    // this one natively too.)
+                    !code
+                        .instructions
+                        .iter()
+                        .enumerate()
+                        .skip(back + 1)
+                        .any(|(pc, ins)| {
+                            ins.op == weavepy_compiler::OpCode::JumpBackward
+                                && (pc + 1).checked_sub(ins.arg as usize).is_some_and(|outer| {
+                                    outer < head
+                                        && cf.osr_entries.iter().any(|o| o.pc as usize == outer)
+                                })
+                        })
+                })
+        })
+    })
+}
+
+/// Whether `code` enters a `with` block before its first loop
+/// (`with self._condition:` around a method's whole body): tier 2 has no
+/// lane for the block's `LOAD_SPECIAL`, so a call entry of its would
+/// leave at the block's first instruction, and a missed one says only
+/// that.
+pub(crate) fn with_before_loops(code: &CodeObject) -> bool {
+    let first = loop_headers(code)
+        .min()
+        .map_or(usize::MAX, |pc| pc as usize);
+    code.instructions
+        .iter()
+        .take(first)
+        .any(|ins| ins.op == weavepy_compiler::OpCode::LoadSpecial)
+}
+
+/// Whether `code` is a large body tier 2 hasn't analyzed and won't until
+/// its work reaches [`size_budget`].
+pub(crate) fn waits_for_size(code: &CodeObject) -> bool {
+    if code.instructions.len() <= LARGE_BODY {
+        return false;
+    }
+    JIT.with(|cell| {
+        cell.try_borrow().is_ok_and(|st| {
+            st.cache.get(&std::ptr::from_ref(code)).is_none_or(|entry| {
+                matches!(entry.tier, Tier::Cold)
+                    && entry.analysis_spent == 0
+                    && entry.counter < size_budget(code)
+            })
+        })
+    })
+}
+
+/// Whether tier 2 has an entry at a loop's header (see [`loop_entry`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoopEntry {
+    /// It has, and the last run through it made so many iterations.
+    Taken(u64),
+    /// It may yet have one.
+    Later,
+    /// It never will, or its runs were too short to pay.
+    Never,
+}
+
+/// Whether tier 2 has an entry for the loop of `code` headed at `head`.
+pub(crate) fn loop_entry(code: &CodeObject, head: u32) -> LoopEntry {
+    if code.jit_hint.is_not_jitable() {
+        return LoopEntry::Never;
+    }
+    JIT.with(|cell| {
+        let Ok(st) = cell.try_borrow() else {
+            return LoopEntry::Later;
+        };
+        let Some(entry) = st.cache.get(&std::ptr::from_ref(code)) else {
+            return LoopEntry::Later;
+        };
+        let missed = entry.probe_misses.contains(&head);
+        match &entry.tier {
+            Tier::NotJitable => LoopEntry::Never,
+            Tier::Cold if missed => LoopEntry::Never,
+            Tier::Cold => LoopEntry::Later,
+            Tier::Compiled(a) => {
+                if entry.osr_absent.contains(&head) {
+                    LoopEntry::Never
+                } else if a.cf.osr_entries.iter().any(|e| e.pc == head) {
+                    LoopEntry::Taken(entry.last_trips)
+                } else if !missed
+                    && a.cf.env_heads.contains(&head)
+                    && entry.cold_recompiles < COLD_RECOMPILE_BUDGET
+                {
+                    LoopEntry::Later
+                } else {
+                    LoopEntry::Never
+                }
+            }
+        }
+    })
+}
+
+/// `edges` back edges of `code` ran in its frame JIT's code: they count as
+/// the interpreter's do toward compiling it.
+pub(crate) fn note_loop_heat(code: &Rc<CodeObject>, edges: u32) {
+    JIT.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let st = &mut *st;
+        let entry = cache_entry(&mut st.cache, &mut st.sweep_at, code);
+        entry.backedges = entry.backedges.saturating_add(edges);
+        entry.counter = entry.counter.saturating_add(edges);
+    });
+}
+
+/// The bytecode instructions the loops of `code` ran natively since the
+/// last call, about: its native runs' loop iterations times the average
+/// body of its loops (each loop's instructions without the loops inside
+/// it). `None` for code tier 2 holds nothing for.
+///
+/// The frame JIT weighs it against the interpreting the code did
+/// meanwhile (see `frame_jit::Slot::try_compile`): a region entered once
+/// an iteration of a loop around it, that loop's body interpreted for an
+/// instruction tier 2 has no lane for, runs a small share of the code's
+/// work natively while its claim keeps the rest interpreted for good.
+pub(crate) fn take_native_work(code: &CodeObject) -> Option<u64> {
+    use weavepy_compiler::OpCode;
+    let trips = JIT.with(|cell| {
+        let mut st = cell.try_borrow_mut().ok()?;
+        let entry = st.cache.get_mut(&std::ptr::from_ref(code))?;
+        matches!(entry.tier, Tier::Compiled(_)).then(|| std::mem::take(&mut entry.native_trips))
+    })?;
+    // (An instruction in two nested loops counts once, in the inner.)
+    let ins = &code.instructions;
+    let mut loops = 0u64;
+    let mut in_loop = vec![false; ins.len()];
+    for (at, i) in ins.iter().enumerate() {
+        if i.op == OpCode::JumpBackward {
+            if let Some(head) = (at + 1).checked_sub(i.arg as usize) {
+                loops += 1;
+                in_loop[head..=at].fill(true);
+            }
+        }
+    }
+    let looped = in_loop.iter().filter(|&&b| b).count() as u64;
+    let body = (looped / loops.max(1)).max(1);
+    Some(trips.saturating_mul(body))
+}
+
+/// Calls of a code object after which its loop iterations a call say
+/// whether its calls are what makes it hot (see [`call_bound_unanalyzed`]).
+const CALL_BOUND_CALLS: u32 = 32;
+
+/// Whether `code` is call-bound code tier 2 hasn't looked at: it holds
+/// nothing for the code and has spent no analysis on it (a body past
+/// [`LARGE_BODY`] waits for work in proportion to its length), and over at
+/// least [`CALL_BOUND_CALLS`] calls its loops ran fewer than
+/// [`BUDGET_WAIT_ITERATIONS`] iterations a call, none included. What made
+/// such code hot is its calls, and a loop that short isn't one tier 2
+/// enters at a back edge (see `crate::SHORT_LOOP_ITERS`), so the frame JIT
+/// needn't wait for a verdict that is a long way off: `inspect`'s
+/// `_signature_from_callable`, some two iterations a call, ran interpreted
+/// for thousands of calls, as did `argparse`'s `_parse_known_args`. Code
+/// tier 2 has analyzed and missed keeps its waits: `raytrace`'s
+/// `Scene.trace`, taken before its callees have compiled code, settles
+/// on slower call lanes for good.
+pub(crate) fn call_bound_unanalyzed(code: &CodeObject) -> bool {
+    JIT.with(|cell| {
+        cell.try_borrow().is_ok_and(|st| {
+            st.cache
+                .get(&std::ptr::from_ref(code))
+                .is_some_and(|entry| {
+                    let calls = entry.calls.wrapping_add(code.jit_hint.lean_entries());
+                    matches!(entry.tier, Tier::Cold)
+                        && entry.analysis_spent == 0
+                        && entry.failed_compiles == 0
+                        && (CALL_BOUND_CALLS..u32::MAX / 2).contains(&calls)
+                        && entry.backedges / calls < BUDGET_WAIT_ITERATIONS
+                })
+        })
+    })
+}
+
+/// What tier 2 holds for `code` and what it has counted, for the frame
+/// JIT's statistics (`WEAVEPY_FRAME_JIT_STATS`).
+pub(crate) fn describe_for_stats(code: &CodeObject) -> String {
+    JIT.with(|cell| {
+        let Ok(st) = cell.try_borrow() else {
+            return "busy".to_owned();
+        };
+        let Some(entry) = st.cache.get(&std::ptr::from_ref(code)) else {
+            return "no entry".to_owned();
+        };
+        let tier = match &entry.tier {
+            Tier::Cold => "cold",
+            Tier::Compiled(_) => "compiled",
+            Tier::NotJitable => "not jitable",
+        };
+        format!(
+            "{tier}, counter {} of {}, backedges {}, calls {}, lean {}, spent {}, failed {}, misses {:?}",
+            entry.counter,
+            st.threshold,
+            entry.backedges,
+            entry.calls,
+            code.jit_hint.lean_entries(),
+            entry.analysis_spent,
+            entry.failed_compiles,
+            entry.probe_misses,
+        )
+    })
+}
+
 pub(crate) fn holds_compiled(code: &CodeObject) -> bool {
     JIT.with(|cell| {
         cell.try_borrow().map_or(true, |st| {

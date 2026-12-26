@@ -23,6 +23,7 @@ use num_traits::ToPrimitive;
 use weavepy_vm::object::Object;
 use weavepy_vm::sync::Rc;
 
+use crate::addrmap::AddrMap;
 use crate::lifecycle::PyThreadState;
 use crate::object::{PyObject, PySsizeT};
 
@@ -254,9 +255,8 @@ pub unsafe extern "C" fn PyThreadState_Delete(_tstate: *mut PyThreadState) {}
 // ---------------------------------------------------------------------------
 
 /// `PyType_GetDict(t)` — 3.12 accessor for a **new** reference to the
-/// type's dict. WeavePy type mirrors have no C-visible `tp_dict`; hand
-/// back a snapshot dict of the native type's namespace (the consumers —
-/// orjson's schema cache — only read it).
+/// type's dict, the one that `tp_dict` has: what C stores in it is the
+/// type's from the next `PyType_Modified` on.
 #[no_mangle]
 pub unsafe extern "C" fn PyType_GetDict(ty: *mut PyObject) -> *mut PyObject {
     if ty.is_null() {
@@ -264,10 +264,7 @@ pub unsafe extern "C" fn PyType_GetDict(ty: *mut PyObject) -> *mut PyObject {
         return ptr::null_mut();
     }
     match unsafe { crate::object::clone_object(ty) } {
-        Object::Type(t) => {
-            let data = t.dict.borrow().clone();
-            crate::object::into_owned(Object::Dict(Rc::new(weavepy_vm::sync::RefCell::new(data))))
-        }
+        Object::Type(t) => crate::object::into_owned(Object::Dict(t.dict.clone())),
         _ => {
             crate::errors::set_type_error("PyType_GetDict: not a type");
             ptr::null_mut()
@@ -293,7 +290,7 @@ pub unsafe extern "C" fn PyType_GetModuleName(ty: *mut PyObject) -> *mut PyObjec
 
 /// `(heap type ptr, module ptr)` registrations behind
 /// [`PyType_GetModuleByDef`]; filled by `PyType_FromModuleAndSpec`.
-pub(crate) static TYPE_MODULES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static TYPE_MODULES: AddrMap = AddrMap::new();
 
 /// Record that heap type `ty` was created for `module`
 /// (`PyType_FromModuleAndSpec`). The module pointer gets one extra
@@ -303,22 +300,15 @@ pub(crate) fn register_type_module(ty: *mut PyObject, module: *mut PyObject) {
         return;
     }
     unsafe { crate::object::Py_IncRef(module) };
-    TYPE_MODULES
-        .lock()
-        .unwrap()
-        .push((ty as usize, module as usize));
+    TYPE_MODULES.get_or_insert(ty as usize, || module as usize);
 }
 
 /// The module registered for heap type `ty` (or NULL) — shared lookup
 /// for `PyType_GetModuleByDef` and `PyType_GetModule` (borrowed ref).
 pub(crate) fn lookup_type_module(ty: *mut PyObject) -> *mut PyObject {
-    let reg = TYPE_MODULES.lock().unwrap();
-    for (t, m) in reg.iter() {
-        if *t == ty as usize {
-            return *m as *mut PyObject;
-        }
-    }
-    core::ptr::null_mut()
+    TYPE_MODULES
+        .get(ty as usize)
+        .map_or(ptr::null_mut(), |m| m as *mut PyObject)
 }
 
 /// `PyType_GetModuleByDef(type, def)` — the module a heap type (or one
@@ -338,21 +328,21 @@ pub unsafe extern "C" fn PyType_GetModuleByDef(
         let mod_def = unsafe { crate::modsupport_ext::PyModule_GetDef(m as *mut PyObject) };
         mod_def.is_null() || def.is_null() || mod_def == def
     }
-    let reg = TYPE_MODULES.lock().unwrap();
-    for (t, m) in reg.iter() {
-        if *t == ty as usize && module_matches_def(*m, def) {
-            return *m as *mut PyObject;
-        }
+    let module_of = |ty: *mut PyObject| {
+        TYPE_MODULES
+            .get(ty as usize)
+            .filter(|&m| module_matches_def(m, def))
+            .map(|m| m as *mut PyObject)
+    };
+    if let Some(m) = module_of(ty) {
+        return m;
     }
     // Fall back to walking the MRO for a registered base.
     if let Object::Type(t) = unsafe { crate::object::clone_object(ty) } {
         let mro = t.mro.borrow().clone();
         for base in mro.iter() {
-            let base_ptr = crate::types::install_user_type(base) as usize;
-            for (t, m) in reg.iter() {
-                if *t == base_ptr && module_matches_def(*m, def) {
-                    return *m as *mut PyObject;
-                }
+            if let Some(m) = module_of(crate::types::install_user_type(base).cast()) {
+                return m;
             }
         }
     }
@@ -817,7 +807,7 @@ pub unsafe extern "C" fn _PyUnicodeWriter_Finish(w: *mut UnicodeWriter) -> *mut 
             .collect()
     };
     unsafe { _PyUnicodeWriter_Dealloc(w) };
-    crate::object::into_owned(Object::from_str(out))
+    crate::texts::make(&out)
 }
 
 #[no_mangle]

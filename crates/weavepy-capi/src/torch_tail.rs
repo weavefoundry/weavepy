@@ -40,28 +40,6 @@ use crate::types::PyTypeObject;
 // Integer conversion
 // ---------------------------------------------------------------------------
 
-/// `PyLong_AsSize_t(o)` — like `PyLong_AsSsize_t` but unsigned:
-/// negative values raise `OverflowError` and report `(size_t)-1`.
-#[no_mangle]
-pub unsafe extern "C" fn PyLong_AsSize_t(o: *mut PyObject) -> usize {
-    let v = unsafe { crate::numbers::PyLong_AsSsize_t(o) };
-    if v == -1 && crate::errors::has_pending() {
-        return usize::MAX;
-    }
-    if v < 0 {
-        crate::errors::set_pending(
-            Some(
-                weavepy_vm::builtin_types::builtin_types()
-                    .overflow_error
-                    .clone(),
-            ),
-            Object::from_static("can't convert negative value to size_t"),
-        );
-        return usize::MAX;
-    }
-    v as usize
-}
-
 // ---------------------------------------------------------------------------
 // Warnings
 // ---------------------------------------------------------------------------

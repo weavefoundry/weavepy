@@ -12,13 +12,18 @@
 //! and a call saves the values in registers it clobbers that are used
 //! after it.
 //!
+//! In a loop, the values it uses come first: at its header, and when a
+//! register has to be emptied, a value only the code after or around the
+//! loop reads goes to its slot before one the loop does (see [`Loops`]).
+//!
 //! A handful of values used in most blocks (the frame JIT's state and
 //! frame pointers) are *pinned*: kept in callee-saved registers for the
 //! whole function.
 
-use crate::asm::{bit, is_float, Abi, Asm, Cond, Frame, Label, Opnd, Reg, NOREG};
-use crate::ir::{condcodes::FloatCC, Alu, Block, Function, Inst, Op, Type, Value, ValueDef};
-use crate::liveness::{analyze, each_use, successors, Analysis, NO_BLOCK};
+use crate::asm::{bit, is_float, Abi, Asm, Cond, Frame, Label, Mem, Opnd, Reg, NOREG};
+use crate::ir::{condcodes::FloatCC, Alu, Block, Ext, Function, Inst, Op, Type, Value, ValueDef};
+use crate::liveness::{analyze, successors, Analysis, NO_BLOCK};
+use crate::loops::Loops;
 use crate::Error;
 
 const NONE: u32 = u32::MAX;
@@ -60,18 +65,54 @@ enum Pending {
     Float(FloatCC, Value),
 }
 
+/// What a compare with memory compares it with.
+#[derive(Copy, Clone, Debug)]
+enum MemArg {
+    I(i64),
+    V(Value),
+}
+
+/// A value's location state (see [`Gen::track`]).
+#[derive(Copy, Clone)]
+struct VState {
+    /// Its next use (`NONE`: none).
+    next: u32,
+    /// Its spill slot, once it has one.
+    slot: u32,
+    /// Its index in `Gen::live`, while tracked.
+    live_pos: u32,
+    reg: Reg,
+    pin: Reg,
+    /// Whether its slot holds it.
+    home: bool,
+    tracked: bool,
+}
+
+impl VState {
+    const EMPTY: Self = Self {
+        next: NONE,
+        slot: NONE,
+        live_pos: 0,
+        reg: NOREG,
+        pin: NOREG,
+        home: false,
+        tracked: false,
+    };
+}
+
 struct Gen<'f, A: Asm> {
     f: &'f Function,
     an: Analysis,
+    loops: Loops,
+    /// Each value's register to be in when it's passed back to its loop's
+    /// header, if known.
+    hint: Vec<Reg>,
     a: A,
     abi: &'static Abi,
     // By value.
-    reg_of: Vec<Reg>,
-    home_ok: Vec<bool>,
-    next: Vec<u32>,
-    slot_of: Vec<u32>,
-    tracked: Vec<bool>,
-    pin: Vec<Reg>,
+    /// Each value's location state, one record a value (what tracking a
+    /// value touches together, in one cache line).
+    vs: Vec<VState>,
     /// Values that are a pinned value plus a constant (recomputed where
     /// used, and folded into addresses): the pinned value and the constant.
     lea: Vec<Option<(Reg, i64)>>,
@@ -81,11 +122,11 @@ struct Gen<'f, A: Asm> {
     explicit: u32,
     /// The values in registers or slots, in no order.
     live: Vec<Value>,
-    /// Each tracked value's index in `live`.
-    live_pos: Vec<u32>,
     /// The block being generated.
     cur: Block,
     holds: [u32; 64],
+    /// The registers `holds` has a value in, a bit each.
+    held: u64,
     pinned: u64,
     locked: u64,
     callee_saved: u64,
@@ -108,8 +149,9 @@ struct Gen<'f, A: Asm> {
     // The block being generated.
     arg_next: Vec<u32>,
     def_next: Vec<u32>,
-    nu: Vec<u32>,
-    nu_stamp: Vec<u32>,
+    /// Each value's next use in the block `next_uses` ran over, with the
+    /// stamp of that run (an entry of another run is stale).
+    nu: Vec<(u32, u32)>,
     stamp: u32,
     /// Instructions an earlier one generated with it (see
     /// [`Gen::add_in_place`]): their uses are taken, nothing emitted.
@@ -124,6 +166,8 @@ struct Gen<'f, A: Asm> {
     /// still to make.
     mv_written: Vec<i32>,
     mv_pending: Vec<(Reg, Reg)>,
+    /// Emptied move lists, for the next edges (see [`Self::recycle_moves`]).
+    mv_spare: Vec<Vec<Mv>>,
     tmp2: Vec<Value>,
     srcs: Vec<Src>,
     /// Each signature's argument locations and stack slots, once computed.
@@ -141,12 +185,14 @@ pub(crate) fn compile<A: Asm>(f: &mut Function) -> Result<crate::Code, Error> {
     if f.layout.is_empty() {
         return Err(Error::Unsupported("an empty function"));
     }
+    crate::replay::save_if_asked(f);
     crate::simplify::simplify(f);
     let f = &*f;
     let conv = f.signature.call_conv;
     let abi = A::abi(conv).ok_or(Error::Unsupported("the function's calling convention"))?;
     let t0 = std::time::Instant::now();
     let an = analyze(f);
+    let loops = Loops::find(f, &an, an.hot);
     let t_an = t0.elapsed();
     let nv = f.dfg.values.len();
     let nb = f.dfg.blocks.len();
@@ -157,19 +203,14 @@ pub(crate) fn compile<A: Asm>(f: &mut Function) -> Result<crate::Code, Error> {
         f,
         a,
         abi,
-        reg_of: vec![NOREG; nv],
-        home_ok: vec![false; nv],
-        next: vec![NONE; nv],
-        slot_of: vec![NONE; nv],
-        tracked: vec![false; nv],
-        pin: vec![NOREG; nv],
+        vs: vec![VState::EMPTY; nv],
         lea: vec![None; nv],
         slot_offs: Vec::new(),
         explicit: 0,
         live: Vec::new(),
-        live_pos: vec![0; nv],
         cur: Block(0),
         holds: [NONE; 64],
+        held: 0,
         pinned: 0,
         locked: 0,
         callee_saved: A::callee_saved(conv),
@@ -186,8 +227,7 @@ pub(crate) fn compile<A: Asm>(f: &mut Function) -> Result<crate::Code, Error> {
         epi,
         arg_next: Vec::new(),
         def_next: Vec::new(),
-        nu: vec![NONE; nv],
-        nu_stamp: vec![u32::MAX; nv],
+        nu: vec![(u32::MAX, NONE); nv],
         stamp: 0,
         skip: 0,
         calls_after: Vec::new(),
@@ -196,10 +236,13 @@ pub(crate) fn compile<A: Asm>(f: &mut Function) -> Result<crate::Code, Error> {
         snap_pool: Vec::new(),
         mv_written: Vec::new(),
         mv_pending: Vec::new(),
+        mv_spare: Vec::new(),
         tmp2: Vec::new(),
         srcs: Vec::new(),
         sig_locs: vec![None; f.dfg.sigs.len()],
         an,
+        loops,
+        hint: vec![NOREG; nv],
     };
     g.out = g.outgoing_area()?;
     g.layout_slots();
@@ -221,6 +264,7 @@ pub(crate) fn compile<A: Asm>(f: &mut Function) -> Result<crate::Code, Error> {
             t_gen.saturating_sub(t_an)
         );
     }
+    g.a.hot(false);
     g.a.bind(g.epi);
     let frame = Frame {
         saved: g.used & g.callee_saved,
@@ -241,6 +285,9 @@ impl<A: Asm> Gen<'_, A> {
 
     /// The bytes below the spill slots that calls' stack arguments take.
     fn outgoing_area(&self) -> Result<u32, Error> {
+        // (Each signature's arguments placed once: a function has a
+        // handful of signatures and can have hundreds of calls.)
+        let mut placed = vec![false; self.f.dfg.sigs.len()];
         let mut most = 0;
         for &b in &self.an.order {
             for &inst in &self.f.dfg.blocks[b.index()].insts {
@@ -250,6 +297,9 @@ impl<A: Asm> Gen<'_, A> {
                     _ => None,
                 };
                 if let Some(sig) = sig {
+                    if std::mem::replace(&mut placed[sig.index()], true) {
+                        continue;
+                    }
                     let sig = &self.f.dfg.sigs[sig.index()];
                     let abi = A::abi(sig.call_conv)
                         .ok_or(Error::Unsupported("a callee's calling convention"))?;
@@ -294,7 +344,7 @@ impl<A: Asm> Gen<'_, A> {
             .rev();
         for &(_, v) in cands.iter().take(A::MAX_PINNED) {
             let Some(r) = regs.next() else { break };
-            self.pin[v.index()] = r;
+            self.vs[v.index()].pin = r;
             self.pinned |= bit(r);
             self.used |= bit(r);
         }
@@ -320,7 +370,7 @@ impl<A: Asm> Gen<'_, A> {
                 let d = &f.dfg.insts[inst.index()];
                 if let Op::StackAddr(slot, off) = d.op {
                     let v = f.dfg.slice(d.results)[0];
-                    if self.pin[v.index()] == NOREG {
+                    if self.vs[v.index()].pin == NOREG {
                         let at = i64::from(self.slot_offs[slot.index()]) + i64::from(off);
                         self.lea[v.index()] = Some((A::SP, at));
                         self.an.remat[v.index()] = true;
@@ -331,12 +381,12 @@ impl<A: Asm> Gen<'_, A> {
                     continue;
                 };
                 let v = f.dfg.slice(d.results)[0];
-                if d.ty.bits() != 64 || self.pin[v.index()] != NOREG {
+                if d.ty.bits() != 64 || self.vs[v.index()].pin != NOREG {
                     continue;
                 }
                 let x = f.dfg.slice(d.args)[0];
-                let base = if self.pin[x.index()] != NOREG {
-                    Some((self.pin[x.index()], 0))
+                let base = if self.vs[x.index()].pin != NOREG {
+                    Some((self.vs[x.index()].pin, 0))
                 } else {
                     self.lea[x.index()]
                 };
@@ -389,56 +439,66 @@ impl<A: Asm> Gen<'_, A> {
 
     fn track(&mut self, v: Value, reg: Reg, home: bool, next: u32) {
         let i = v.index();
-        if !self.tracked[i] {
-            self.tracked[i] = true;
-            self.live_pos[i] = self.live.len() as u32;
+        if !self.vs[i].tracked {
+            self.vs[i].tracked = true;
+            self.vs[i].live_pos = self.live.len() as u32;
             self.live.push(v);
         }
-        self.reg_of[i] = reg;
-        self.home_ok[i] = home;
-        self.next[i] = next;
+        self.vs[i].reg = reg;
+        self.vs[i].home = home;
+        self.vs[i].next = next;
         if reg != NOREG {
             self.holds[reg as usize] = v.0;
+            self.held |= bit(reg);
             self.used |= bit(reg);
         }
     }
 
     fn untrack(&mut self, v: Value) {
         let i = v.index();
-        if !self.tracked[i] {
+        if !self.vs[i].tracked {
             return;
         }
         self.drop_reg(v);
-        self.tracked[i] = false;
-        let p = self.live_pos[i] as usize;
+        self.vs[i].tracked = false;
+        let p = self.vs[i].live_pos as usize;
         debug_assert_eq!(self.live[p], v);
         self.live.swap_remove(p);
         if let Some(&moved) = self.live.get(p) {
-            self.live_pos[moved.index()] = p as u32;
+            self.vs[moved.index()].live_pos = p as u32;
         }
         // A value of one block gives its slot back.
-        if self.recyclable(v) && self.slot_of[i] != NONE {
-            self.free_slots.push(self.slot_of[i]);
-            self.slot_of[i] = NONE;
+        if self.recyclable(v) && self.vs[i].slot != NONE {
+            self.free_slots.push(self.vs[i].slot);
+            self.vs[i].slot = NONE;
         }
     }
 
     fn drop_reg(&mut self, v: Value) {
-        let r = self.reg_of[v.index()];
-        if r != NOREG && self.pin[v.index()] == NOREG {
+        let r = self.vs[v.index()].reg;
+        if r != NOREG && self.vs[v.index()].pin == NOREG {
             self.holds[r as usize] = NONE;
-            self.reg_of[v.index()] = NOREG;
+            self.held &= !bit(r);
+            self.vs[v.index()].reg = NOREG;
         }
     }
 
     fn reset(&mut self) {
-        for v in std::mem::take(&mut self.live) {
+        // (The vector keeps its room: a reset comes at every block.)
+        let mut live = std::mem::take(&mut self.live);
+        for v in live.drain(..) {
             let i = v.index();
-            self.tracked[i] = false;
-            self.reg_of[i] = NOREG;
-            self.home_ok[i] = false;
+            self.vs[i].tracked = false;
+            self.vs[i].reg = NOREG;
+            self.vs[i].home = false;
         }
-        self.holds = [NONE; 64];
+        self.live = live;
+        let mut held = self.held;
+        while held != 0 {
+            self.holds[held.trailing_zeros() as usize] = NONE;
+            held &= held - 1;
+        }
+        self.held = 0;
     }
 
     fn snapshot(&mut self) -> Snap {
@@ -446,15 +506,15 @@ impl<A: Asm> Gen<'_, A> {
         vals.extend(
             self.live
                 .iter()
-                .map(|&v| (v, self.reg_of[v.index()], self.home_ok[v.index()])),
+                .map(|&v| (v, self.vs[v.index()].reg, self.vs[v.index()].home)),
         );
         Snap { vals }
     }
 
     fn slot(&mut self, v: Value) -> i32 {
         let i = v.index();
-        if self.slot_of[i] == NONE {
-            self.slot_of[i] = if self.recyclable(v) {
+        if self.vs[i].slot == NONE {
+            self.vs[i].slot = if self.recyclable(v) {
                 self.free_slots.pop()
             } else {
                 None
@@ -464,7 +524,7 @@ impl<A: Asm> Gen<'_, A> {
                 self.nslots - 1
             });
         }
-        (self.out + self.explicit + 8 * self.slot_of[i]) as i32
+        (self.out + self.explicit + 8 * self.vs[i].slot) as i32
     }
 
     /// Whether `v`'s slot goes back for reuse when it dies: a value of one
@@ -504,13 +564,13 @@ impl<A: Asm> Gen<'_, A> {
     /// Where `v` is, for a move.
     fn src(&mut self, v: Value) -> Result<Src, Error> {
         let i = v.index();
-        if self.tracked[i] && self.reg_of[i] != NOREG {
-            return Ok(Src::R(self.reg_of[i]));
+        if self.vs[i].tracked && self.vs[i].reg != NOREG {
+            return Ok(Src::R(self.vs[i].reg));
         }
         if let Some(c) = self.const_of(v) {
             return Ok(c);
         }
-        if self.tracked[i] && self.home_ok[i] {
+        if self.vs[i].tracked && self.vs[i].home {
             let float = self.ty(v).is_float();
             return Ok(Src::Slot(self.slot(v), float));
         }
@@ -521,8 +581,7 @@ impl<A: Asm> Gen<'_, A> {
 
     fn free_reg(&self, float: bool, prefer_saved: bool) -> Option<Reg> {
         let regs = if float { A::FLOAT_REGS } else { A::INT_REGS };
-        let avail =
-            |r: Reg| self.holds[r as usize] == NONE && (self.pinned | self.locked) & bit(r) == 0;
+        let avail = |r: Reg| (self.held | self.pinned | self.locked) & bit(r) == 0;
         if prefer_saved {
             if let Some(&r) = regs
                 .iter()
@@ -548,15 +607,24 @@ impl<A: Asm> Gen<'_, A> {
             return Ok(r);
         }
         let regs = if float { A::FLOAT_REGS } else { A::INT_REGS };
-        let mut best: Option<(u32, Reg)> = None;
+        let mut best: Option<((u32, u32, bool), Reg)> = None;
         for &r in regs {
             let held = self.holds[r as usize];
             if held == NONE || (self.pinned | self.locked) & bit(r) != 0 {
                 continue;
             }
-            let n = self.next[held as usize];
-            if best.is_none_or(|(bn, _)| n > bn) {
-                best = Some((n, r));
+            // (Of the values used after the block, the one the loops
+            // around it need least; then one that is saved already.)
+            let st = &self.vs[held as usize];
+            let out = if st.next == LIVEOUT {
+                let g = self.an.gidx[held as usize];
+                self.loops.levels_out(self.cur, g)
+            } else {
+                0
+            };
+            let key = (st.next, out, st.home);
+            if best.is_none_or(|(b, _)| key > b) {
+                best = Some((key, r));
             }
         }
         let (_, r) = best.ok_or(Error::Internal("out of registers"))?;
@@ -578,20 +646,20 @@ impl<A: Asm> Gen<'_, A> {
     /// Make sure `v` is in its slot (or can be recomputed).
     fn spill(&mut self, v: Value) {
         let i = v.index();
-        if self.home_ok[i] || self.is_remat(v) || self.pin[i] != NOREG {
+        if self.vs[i].home || self.is_remat(v) || self.vs[i].pin != NOREG {
             return;
         }
-        let r = self.reg_of[i];
+        let r = self.vs[i].reg;
         let off = self.slot(v);
         self.a.st_sp(r, off);
-        self.home_ok[i] = true;
+        self.vs[i].home = true;
     }
 
     /// `v` in a register (locked for the current instruction).
     fn use_reg(&mut self, v: Value) -> Result<Reg, Error> {
         let i = v.index();
-        let r = if self.tracked[i] && self.reg_of[i] != NOREG {
-            self.reg_of[i]
+        let r = if self.vs[i].tracked && self.vs[i].reg != NOREG {
+            self.vs[i].reg
         } else {
             let float = self.ty(v).is_float();
             let src = self.src(v)?;
@@ -603,8 +671,12 @@ impl<A: Asm> Gen<'_, A> {
                 Src::Lea(base, off) => self.lea_into(r, base, off),
                 Src::R(_) => unreachable!(),
             }
-            let home = self.tracked[i] && self.home_ok[i];
-            let next = if self.tracked[i] { self.next[i] } else { NONE };
+            let home = self.vs[i].tracked && self.vs[i].home;
+            let next = if self.vs[i].tracked {
+                self.vs[i].next
+            } else {
+                NONE
+            };
             self.track(v, r, home, next);
             r
         };
@@ -637,7 +709,7 @@ impl<A: Asm> Gen<'_, A> {
     /// `v` as an operand that may be an immediate `ok` accepts.
     fn opnd(&mut self, v: Value, ok: impl Fn(i64) -> bool) -> Result<Opnd, Error> {
         if let Some(i) = self.imm_of(v) {
-            if ok(i) && !(self.tracked[v.index()] && self.reg_of[v.index()] != NOREG) {
+            if ok(i) && !(self.vs[v.index()].tracked && self.vs[v.index()].reg != NOREG) {
                 return Ok(Opnd::I(i));
             }
         }
@@ -649,19 +721,20 @@ impl<A: Asm> Gen<'_, A> {
     fn consume(&mut self, inst: Inst, at: &mut usize) {
         let mut dead = std::mem::take(&mut self.tmp);
         dead.clear();
-        let f = self.f;
-        each_use(f, inst, |v| {
+        let (s, e) = self.an.use_span[inst.index()];
+        for j in s as usize..e as usize {
+            let v = self.an.use_vals[j];
             let n = self.arg_next[*at];
             *at += 1;
-            if self.tracked[v.index()] {
-                self.next[v.index()] = n;
-                if n == NONE && self.pin[v.index()] == NOREG {
+            if self.vs[v.index()].tracked {
+                self.vs[v.index()].next = n;
+                if n == NONE && self.vs[v.index()].pin == NOREG {
                     dead.push(v);
                 }
             }
-        });
+        }
         for &v in &dead {
-            if self.tracked[v.index()] && self.next[v.index()] == NONE {
+            if self.vs[v.index()].tracked && self.vs[v.index()].next == NONE {
                 self.untrack(v);
             }
         }
@@ -671,24 +744,30 @@ impl<A: Asm> Gen<'_, A> {
     /// A register for the result `v`, defined at `k` with its next use
     /// `next`: its pinned one, `prefer` (a dying operand's), or a new one.
     fn def(&mut self, v: Value, k: usize, next: u32, prefer: Option<Reg>) -> Result<Reg, Error> {
-        let pinned = self.pin[v.index()];
+        let pinned = self.vs[v.index()].pin;
         if pinned != NOREG {
             self.track(v, pinned, false, next);
             return Ok(pinned);
         }
         let float = self.ty(v).is_float();
         let across = next != NONE && self.calls_after[k] != NONE && next > self.calls_after[k];
-        let r = match prefer {
-            Some(p)
-                if self.holds[p as usize] == NONE
-                    && (A::INT_REGS.contains(&p) || A::FLOAT_REGS.contains(&p))
-                    && self.pinned & bit(p) == 0
-                    && is_float(p) == float
-                    && (!across || self.callee_saved & bit(p) != 0) =>
-            {
-                p
+        let suits = |g: &Self, p: Reg| {
+            p != NOREG
+                && g.holds[p as usize] == NONE
+                && (A::INT_REGS.contains(&p) || A::FLOAT_REGS.contains(&p))
+                && g.pinned & bit(p) == 0
+                && is_float(p) == float
+                && (!across || g.callee_saved & bit(p) != 0)
+        };
+        let hint = self.hint[v.index()];
+        let r = if suits(self, hint) && self.locked & bit(hint) == 0 {
+            self.used |= bit(hint);
+            hint
+        } else {
+            match prefer {
+                Some(p) if suits(self, p) => p,
+                _ => self.alloc(float, across)?,
             }
-            _ => self.alloc(float, across)?,
         };
         self.track(v, r, false, next);
         Ok(r)
@@ -699,8 +778,16 @@ impl<A: Asm> Gen<'_, A> {
     /// The registers `b`'s parameters arrive in (chosen, the first time,
     /// from those not in `avoid`).
     fn param_regs(&mut self, b: Block, avoid: u64) -> Vec<Reg> {
+        self.fill_param_regs(b, avoid, &[]);
+        self.params[b.index()].clone()
+    }
+
+    /// Decide `b`'s parameter registers (see [`Self::param_regs`]) if they
+    /// aren't yet, into `self.params`: where the first edge's `args` are, if
+    /// it needs them no more.
+    fn fill_param_regs(&mut self, b: Block, avoid: u64, args: &[Value]) {
         if !self.params[b.index()].is_empty() || self.f.dfg.blocks[b.index()].params.is_empty() {
-            return self.params[b.index()].clone();
+            return;
         }
         let mut taken = self.pinned | avoid;
         // The entry's parameters stay where the caller put them.
@@ -717,13 +804,37 @@ impl<A: Asm> Gen<'_, A> {
             Vec::new()
         };
         let pool_has = |r: Reg| A::INT_REGS.contains(&r) || A::FLOAT_REGS.contains(&r);
-        let regs: Vec<Reg> = self.f.dfg.blocks[b.index()]
+        let saved = self.loops.headed_by(b).is_some_and(|h| h.calls());
+        // The registers the arguments are in, for the parameters that can
+        // stay there.
+        let mut stay = vec![NOREG; self.f.dfg.blocks[b.index()].params.len()];
+        for (i, (&p, &a)) in self.f.dfg.blocks[b.index()]
+            .params
+            .iter()
+            .zip(args)
+            .enumerate()
+        {
+            let (st, want) = (&self.vs[a.index()], &mut stay[i]);
+            if st.tracked
+                && st.reg != NOREG
+                && taken & bit(st.reg) == 0
+                && pool_has(st.reg)
+                && self.vs[p.index()].pin == NOREG
+                && is_float(st.reg) == self.ty(p).is_float()
+                && !self.loops.headed_by(b).is_some_and(|h| h.passes(p))
+                && (!saved || self.callee_saved & bit(st.reg) != 0)
+            {
+                *want = st.reg;
+                taken |= bit(st.reg);
+            }
+        }
+        let mut regs: Vec<Reg> = self.f.dfg.blocks[b.index()]
             .params
             .iter()
             .enumerate()
             .map(|(i, &p)| {
-                if self.pin[p.index()] != NOREG {
-                    return self.pin[p.index()];
+                if self.vs[p.index()].pin != NOREG {
+                    return self.vs[p.index()].pin;
                 }
                 if let Some(&r) = entry_locs.get(i) {
                     if r < 64 && pool_has(r) && taken & bit(r) == 0 {
@@ -732,15 +843,21 @@ impl<A: Asm> Gen<'_, A> {
                         return r;
                     }
                 }
-                let pool = if self.ty(p).is_float() {
-                    A::FLOAT_REGS
-                } else {
-                    A::INT_REGS
-                };
+                if stay[i] != NOREG {
+                    self.used |= bit(stay[i]);
+                    return stay[i];
+                }
+                let float = self.ty(p).is_float();
+                let pool = if float { A::FLOAT_REGS } else { A::INT_REGS };
+                let head = self.loops.headed_by(b);
+                if head.is_some_and(|h| h.passes(p)) {
+                    return NOREG;
+                }
+                // (Callee-saved ones last, or first for a loop that calls.)
                 let r = pool
                     .iter()
                     .copied()
-                    .find(|&r| taken & bit(r) == 0 && self.callee_saved & bit(r) == 0)
+                    .find(|&r| taken & bit(r) == 0 && (self.callee_saved & bit(r) != 0) == saved)
                     .or_else(|| pool.iter().copied().find(|&r| taken & bit(r) == 0));
                 // (Past the registers, a parameter arrives in its slot.)
                 let Some(r) = r else { return NOREG };
@@ -751,8 +868,52 @@ impl<A: Asm> Gen<'_, A> {
                 r
             })
             .collect();
-        self.params[b.index()] = regs.clone();
-        regs
+        if let Some(head) = self.loops.headed_by(b) {
+            // The parameters that only pass through the loop take the
+            // registers it leaves over.
+            for float in [false, true] {
+                let pool = if float { A::FLOAT_REGS } else { A::INT_REGS };
+                let room = pool.iter().filter(|&&r| self.pinned & bit(r) == 0).count();
+                let kept = pool.iter().filter(|&&r| avoid & bit(r) != 0);
+                let through = kept.filter(|&&r| {
+                    let v = self.holds[r as usize];
+                    v != NONE && !head.uses(self.an.gidx[v as usize])
+                });
+                let mut spare = head.spare(float, room).saturating_sub(through.count());
+                let params = &self.f.dfg.blocks[b.index()].params;
+                for (&p, r) in params.iter().zip(&mut regs) {
+                    if spare == 0 {
+                        break;
+                    }
+                    if *r != NOREG || self.ty(p).is_float() != float || !head.passes(p) {
+                        continue;
+                    }
+                    let free = pool.iter().rev().find(|&&r| taken & bit(r) == 0);
+                    let Some(&free) = free else { break };
+                    taken |= bit(free);
+                    self.used |= bit(free);
+                    *r = free;
+                    spare -= 1;
+                }
+            }
+            // What each back edge passes had best be made in place.
+            for &l in head.latches() {
+                let Some(&last) = self.f.dfg.blocks[l.index()].insts.last() else {
+                    continue;
+                };
+                let edges = match &self.f.dfg.insts[last.index()].op {
+                    Op::Jump(e) => [Some(*e), None],
+                    Op::Brif(t, e) => [Some(*t), Some(*e)],
+                    _ => [None, None],
+                };
+                for e in edges.into_iter().flatten().filter(|e| e.block == b) {
+                    for (&a, &r) in self.f.dfg.slice(e.args).iter().zip(&regs) {
+                        self.hint[a.index()] = r;
+                    }
+                }
+            }
+        }
+        self.params[b.index()] = regs;
     }
 
     /// The uses of `b`'s instructions, each with the position of the next
@@ -762,79 +923,74 @@ impl<A: Asm> Gen<'_, A> {
         let insts = &f.dfg.blocks[b.index()].insts;
         self.stamp = self.stamp.wrapping_add(1);
         let stamp = self.stamp;
+        let Self {
+            an,
+            nu,
+            arg_next,
+            def_next,
+            calls_after,
+            ..
+        } = self;
         // Live out: the successors' live-ins.
         if let Some(&last) = insts.last() {
-            let an = &self.an;
-            let (nu, nu_stamp) = (&mut self.nu, &mut self.nu_stamp);
             successors(f, last, |s| {
-                for (w, &word) in an.live_in(s).iter().enumerate() {
-                    let mut bits = word;
+                for (word, globals) in an.live_in(s).iter().zip(an.globals.chunks(64)) {
+                    let mut bits = *word;
                     while bits != 0 {
                         let i = bits.trailing_zeros() as usize;
                         bits &= bits - 1;
-                        let v = an.globals[w * 64 + i];
-                        nu[v.index()] = LIVEOUT;
-                        nu_stamp[v.index()] = stamp;
+                        nu[globals[i].index()] = (stamp, LIVEOUT);
                     }
                 }
             });
         }
-        let mut nuses = 0;
+        let uses = an.uses_in(b);
         let mut nres = 0;
         for &inst in insts {
-            each_use(f, inst, |_| nuses += 1);
             nres += f.dfg.results(inst).len();
         }
-        self.arg_next.clear();
-        self.arg_next.resize(nuses, NONE);
-        self.def_next.clear();
-        self.def_next.resize(nres, NONE);
-        self.calls_after.clear();
-        self.calls_after.resize(insts.len(), NONE);
-        let mut at = nuses;
+        arg_next.clear();
+        arg_next.resize(uses.len(), NONE);
+        def_next.clear();
+        def_next.resize(nres, NONE);
+        calls_after.clear();
+        calls_after.resize(insts.len(), NONE);
+        let mut at = uses.len();
         let mut rat = nres;
         let mut call = NONE;
-        let mut occ = std::mem::take(&mut self.tmp2);
-        for (k, &inst) in insts.iter().enumerate().rev() {
+        let next = |e: (u32, u32)| if e.0 == stamp { e.1 } else { NONE };
+        for ((k, &inst), after) in insts.iter().enumerate().zip(calls_after.iter_mut()).rev() {
             let res = f.dfg.results(inst);
             rat -= res.len();
-            for (j, &r) in res.iter().enumerate() {
-                self.def_next[rat + j] = if self.nu_stamp[r.index()] == stamp {
-                    self.nu[r.index()]
-                } else {
-                    NONE
-                };
+            for (slot, &r) in def_next[rat..rat + res.len()].iter_mut().zip(res) {
+                *slot = next(nu[r.index()]);
             }
             // The first call after `k`.
-            self.calls_after[k] = call;
+            *after = call;
             if matches!(
                 f.dfg.insts[inst.index()].op,
                 Op::CallIndirect(_) | Op::Call(_)
             ) {
                 call = k as u32;
             }
-            occ.clear();
-            each_use(f, inst, |v| occ.push(v));
-            at -= occ.len();
-            for (j, &v) in occ.iter().enumerate() {
-                self.arg_next[at + j] = if self.nu_stamp[v.index()] == stamp {
-                    self.nu[v.index()]
-                } else {
-                    NONE
-                };
+            let (s, e) = an.use_span[inst.index()];
+            let n = (e - s) as usize;
+            at -= n;
+            let occ = &uses[at..at + n];
+            for (slot, &v) in arg_next[at..at + n].iter_mut().zip(occ) {
+                *slot = next(nu[v.index()]);
             }
-            for &v in &occ {
-                self.nu[v.index()] = k as u32;
-                self.nu_stamp[v.index()] = stamp;
+            for &v in occ {
+                nu[v.index()] = (stamp, k as u32);
             }
         }
-        self.tmp2 = occ;
     }
 
     /// The first use of `v` in the block `next_uses` ran over.
     fn first_use(&self, v: Value) -> u32 {
-        if self.nu_stamp[v.index()] == self.stamp {
-            self.nu[v.index()]
+        let (st, n) = self.nu[v.index()];
+        if st == self.stamp {
+            n
         } else {
             NONE
         }
@@ -849,7 +1005,7 @@ impl<A: Asm> Gen<'_, A> {
             let mut vals = snap.vals;
             for &(v, r, home) in &vals {
                 let n = self.first_use(v);
-                if n != NONE || self.pin[v.index()] != NOREG {
+                if n != NONE || self.vs[v.index()].pin != NOREG {
                     self.track(v, r, home, n);
                 }
             }
@@ -878,17 +1034,18 @@ impl<A: Asm> Gen<'_, A> {
             let params = &f.dfg.blocks[b.index()].params;
             for (&p, &r) in params.iter().zip(&regs) {
                 let n = self.first_use(p);
-                if n != NONE || self.pin[p.index()] != NOREG {
+                if n != NONE || self.vs[p.index()].pin != NOREG {
                     // (A parameter with no register is in its slot.)
                     self.track(p, r, r == NOREG, n);
                 }
             }
             for v in self.pinned_into(b) {
                 let n = self.first_use(v);
-                self.track(v, self.pin[v.index()], false, n);
+                self.track(v, self.vs[v.index()].pin, false, n);
             }
         }
         self.done[b.index()] = true;
+        self.a.hot(self.loops.holds(b));
         self.a.bind(self.labels[b.index()]);
         let f = self.f;
         let insts = &f.dfg.blocks[b.index()].insts;
@@ -973,6 +1130,70 @@ impl<A: Asm> Gen<'_, A> {
             .then_some(c)
     }
 
+    /// The compare-and-branch the load at `k` starts, when the loaded value
+    /// is used only there: the condition, what the memory is compared with,
+    /// the value the branch tests, and the instructions after the load it
+    /// takes (constants among them, which emit nothing).
+    fn compared_in_place(&self, k: usize) -> Option<(Cond, MemArg, Value, u8)> {
+        let f = self.f;
+        let insts = &f.dfg.blocks[self.cur.index()].insts;
+        let load = &f.dfg.insts[insts[k].index()];
+        let Op::Load { bytes, ext, .. } = load.op else {
+            return None;
+        };
+        let v = f.dfg.results(insts[k])[0];
+        if self.an.uses[v.index()] != 1 || bytes == 2 || load.ty.is_float() {
+            return None;
+        }
+        if self.fuses(v, k) {
+            return Some((Cond::Ne, MemArg::I(0), v, 0));
+        }
+        let mut n = 0u8;
+        let (at, d) = loop {
+            n += 1;
+            let at = k + usize::from(n);
+            let d = &f.dfg.insts[insts.get(at)?.index()];
+            match d.op {
+                Op::Iconst(_) | Op::Fconst(_) if n < 8 => {}
+                _ => break (at, d),
+            }
+        };
+        let args = f.dfg.slice(d.args);
+        let full = u32::from(bytes) * 8 == load.ty.bits();
+        let (c, x) = match d.op {
+            Op::IcmpImm(cc, imm) if args[0] == v => (Cond::from_int(cc), MemArg::I(imm)),
+            Op::Icmp(cc) if args[0] == v => (Cond::from_int(cc), MemArg::V(args[1])),
+            Op::Icmp(cc) if args[1] == v => (Cond::from_int(cc).swapped(), MemArg::V(args[0])),
+            _ => return None,
+        };
+        let r = f.dfg.results(insts[at])[0];
+        if !self.fuses(r, at) {
+            return None;
+        }
+        let imm = match x {
+            MemArg::I(i) => Some(i),
+            MemArg::V(y) => self.imm_of(y),
+        };
+        // The comparison at the memory's own width.
+        let (c, x) = if full {
+            (c, imm.map_or(x, MemArg::I))
+        } else {
+            let i = imm?;
+            let bits = u32::from(bytes) * 8;
+            match ext {
+                Ext::Zero if (0..1i64 << bits).contains(&i) => {
+                    let shift = 64 - bits;
+                    (c.unsigned(), MemArg::I(i << shift >> shift))
+                }
+                Ext::Sign if (-(1i64 << (bits - 1))..1i64 << (bits - 1)).contains(&i) => {
+                    (c, MemArg::I(i))
+                }
+                _ => return None,
+            }
+        };
+        Some((c, x, r, n))
+    }
+
     #[allow(clippy::too_many_lines)]
     fn inst(
         &mut self,
@@ -999,6 +1220,39 @@ impl<A: Asm> Gen<'_, A> {
                         self.a.add_mem(base, off, c);
                         self.consume(inst, at);
                         self.skip = 2;
+                        return Ok(());
+                    }
+                }
+                // A value only compared, and that only for a branch: compared
+                // where it lies.
+                if A::CMP_MEM {
+                    if let Some((c, x, r, n)) = self.compared_in_place(k) {
+                        let abs = self
+                            .imm_of(args[0])
+                            .filter(|_| !self.in_reg(args[0]))
+                            .map(|c| c.wrapping_add(i64::from(*off)) as u64)
+                            .filter(|&a| self.a.reaches(a));
+                        let m = match abs {
+                            Some(addr) => Mem::Abs(addr),
+                            None => {
+                                let (base, off) = self.address(args[0], *off)?;
+                                Mem::At(base, off)
+                            }
+                        };
+                        let b = match x {
+                            MemArg::I(i) if A::cmp_imm_ok(i) => Opnd::I(i),
+                            MemArg::I(i) => {
+                                let t = self.alloc(false, false)?;
+                                self.a.imm(t, i);
+                                self.locked |= bit(t);
+                                Opnd::R(t)
+                            }
+                            MemArg::V(y) => Opnd::R(self.use_reg(y)?),
+                        };
+                        self.a.cmp_mem(*bytes, m, b);
+                        self.consume(inst, at);
+                        self.skip = n;
+                        self.pending = Some(Pending::Int(c, r));
                         return Ok(());
                     }
                 }
@@ -1220,6 +1474,8 @@ impl<A: Asm> Gen<'_, A> {
                     let c = self.a.overflow(*op, ty, r, a, b);
                     self.pending = Some(Pending::Int(c, flag));
                 } else {
+                    // (Not where the result goes: it isn't there yet.)
+                    self.locked |= bit(r);
                     let fr = self.def(flag, k, dn(self, 1), None)?;
                     let c = self.a.overflow(*op, ty, r, a, b);
                     self.a.setcc(c, fr);
@@ -1254,6 +1510,14 @@ impl<A: Asm> Gen<'_, A> {
                 self.a.fcvt_from_sint(from, d.ty, r, a);
                 self.unused(v, dn(self, 0));
             }
+            Op::FcvtToSint => {
+                let a = self.use_reg(args[0])?;
+                self.consume(inst, at);
+                let v = self.res(inst, 0);
+                let r = self.def(v, k, dn(self, 0), None)?;
+                self.a.fcvt_to_sint(r, a);
+                self.unused(v, dn(self, 0));
+            }
             Op::CallIndirect(sig) => self.call(inst, k, at, rat, *sig, None)?,
             Op::Call(fr) => {
                 let data = f.dfg.funcs[fr.index()];
@@ -1277,7 +1541,9 @@ impl<A: Asm> Gen<'_, A> {
                     None => {
                         let ty = self.ty(cond);
                         let r = self.use_reg(cond)?;
-                        self.a.test(ty, r);
+                        if !self.a.zero_flag(ty, r) {
+                            self.a.test(ty, r);
+                        }
                         Ok(Cond::Ne)
                     }
                 };
@@ -1334,12 +1600,12 @@ impl<A: Asm> Gen<'_, A> {
     }
 
     fn in_reg(&self, v: Value) -> bool {
-        self.tracked[v.index()] && self.reg_of[v.index()] != NOREG
+        self.vs[v.index()].tracked && self.vs[v.index()].reg != NOREG
     }
 
     /// Drop a result no one uses.
     fn unused(&mut self, v: Value, next: u32) {
-        if next == NONE && self.pin[v.index()] == NOREG {
+        if next == NONE && self.vs[v.index()].pin == NOREG {
             self.untrack(v);
         }
     }
@@ -1361,7 +1627,8 @@ impl<A: Asm> Gen<'_, A> {
                 self.a.mov(to, r);
                 self.holds[r as usize] = NONE;
                 self.holds[to as usize] = held;
-                self.reg_of[v.index()] = to;
+                self.held = self.held & !bit(r) | bit(to);
+                self.vs[v.index()].reg = to;
                 self.used |= bit(to);
             }
             None => self.evict(r),
@@ -1384,7 +1651,11 @@ impl<A: Asm> Gen<'_, A> {
         let v = self.res(inst, 0);
         if self.fuses(v, k) {
             self.consume(inst, at);
-            self.a.cmp(ty, a, b);
+            let known =
+                matches!(c, Cond::Eq | Cond::Ne) && b == Opnd::I(0) && self.a.zero_flag(ty, a);
+            if !known {
+                self.a.cmp(ty, a, b);
+            }
             self.pending = Some(Pending::Int(c, v));
             return Ok(());
         }
@@ -1440,30 +1711,32 @@ impl<A: Asm> Gen<'_, A> {
         // Take the uses: what dies here needn't survive the call.
         let mut dead = std::mem::take(&mut self.tmp);
         dead.clear();
-        each_use(f, inst, |v| {
+        let (s, e) = self.an.use_span[inst.index()];
+        for j in s as usize..e as usize {
+            let v = self.an.use_vals[j];
             let n = self.arg_next[*at];
             *at += 1;
-            if self.tracked[v.index()] {
-                self.next[v.index()] = n;
+            if self.vs[v.index()].tracked {
+                self.vs[v.index()].next = n;
                 if n == NONE {
                     dead.push(v);
                 }
             }
-        });
+        }
         // Save what lives on in the registers the call clobbers: in a free
         // callee-saved register, or in its slot.
         let mut survivors = std::mem::take(&mut self.tmp2);
         survivors.clear();
         survivors.extend(self.live.iter().copied().filter(|&v| {
-            let r = self.reg_of[v.index()];
+            let r = self.vs[v.index()].reg;
             r != NOREG
                 && abi.clobbers & bit(r) != 0
-                && self.pin[v.index()] == NOREG
-                && self.next[v.index()] != NONE
+                && self.vs[v.index()].pin == NOREG
+                && self.vs[v.index()].next != NONE
         }));
         let mut stored: Vec<Value> = Vec::new();
         for &v in &survivors {
-            let r = self.reg_of[v.index()];
+            let r = self.vs[v.index()].reg;
             let float = is_float(r);
             let to = (if float { A::FLOAT_REGS } else { A::INT_REGS })
                 .iter()
@@ -1479,7 +1752,8 @@ impl<A: Asm> Gen<'_, A> {
                     self.a.mov(s, r);
                     self.holds[r as usize] = NONE;
                     self.holds[s as usize] = v.0;
-                    self.reg_of[v.index()] = s;
+                    self.held = self.held & !bit(r) | bit(s);
+                    self.vs[v.index()].reg = s;
                     self.used |= bit(s);
                     for src in &mut srcs {
                         if *src == Src::R(r) {
@@ -1514,18 +1788,18 @@ impl<A: Asm> Gen<'_, A> {
             self.drop_reg(v);
         }
         for &v in &dead {
-            if self.tracked[v.index()] && self.next[v.index()] == NONE {
+            if self.vs[v.index()].tracked && self.vs[v.index()].next == NONE {
                 self.untrack(v);
             }
         }
         self.tmp = dead;
-        let mut clobbered = abi.clobbers;
+        let mut clobbered = abi.clobbers & self.held;
         while clobbered != 0 {
             let r = clobbered.trailing_zeros() as usize;
             clobbered &= clobbered - 1;
             if self.holds[r] != NONE {
                 let v = Value(self.holds[r]);
-                if self.pin[v.index()] == NOREG {
+                if self.vs[v.index()].pin == NOREG {
                     self.untrack(v);
                 }
             }
@@ -1552,7 +1826,7 @@ impl<A: Asm> Gen<'_, A> {
                     .ok_or(Error::Unsupported("returns"))?
             };
             let n = self.def_next[rat + j];
-            let pinned = self.pin[v.index()];
+            let pinned = self.vs[v.index()].pin;
             if pinned != NOREG {
                 self.a.mov(pinned, r);
                 self.track(v, pinned, false, n);
@@ -1563,19 +1837,20 @@ impl<A: Asm> Gen<'_, A> {
         // A result that outlives the next call goes to a callee-saved
         // register now, while one's free.
         for &v in results {
-            if !self.in_reg(v) || self.pin[v.index()] != NOREG {
+            if !self.in_reg(v) || self.vs[v.index()].pin != NOREG {
                 continue;
             }
-            let n = self.next[v.index()];
+            let n = self.vs[v.index()].next;
             let call = self.calls_after[k];
             if call != NONE && n > call && n != NONE {
-                let r = self.reg_of[v.index()];
+                let r = self.vs[v.index()].reg;
                 if let Some(s) = self.free_reg(is_float(r), true) {
                     if self.callee_saved & bit(s) != 0 {
                         self.a.mov(s, r);
                         self.holds[r as usize] = NONE;
                         self.holds[s as usize] = v.0;
-                        self.reg_of[v.index()] = s;
+                        self.held = self.held & !bit(r) | bit(s);
+                        self.vs[v.index()].reg = s;
                         self.used |= bit(s);
                     }
                 }
@@ -1595,62 +1870,87 @@ impl<A: Asm> Gen<'_, A> {
             self.snaps[t.index()] = Some(self.snapshot());
             return Ok(Vec::new());
         }
-        let mut moves = Vec::new();
+        let mut moves = self.mv_spare.pop().unwrap_or_default();
         if self.canon[t.index()].is_none() && !self.done[t.index()] {
             // The first edge in: the block starts in this edge's state.
             let live = self.live_into(t);
             let mut avoid = 0;
             let mut canon = Vec::with_capacity(live.len());
             for v in live {
-                if !self.tracked[v.index()] {
+                if !self.vs[v.index()].tracked {
                     return Err(Error::Internal("a live value with no location"));
                 }
-                let r = self.reg_of[v.index()];
+                let r = self.vs[v.index()].reg;
                 if r != NOREG {
                     avoid |= bit(r);
                 }
-                canon.push((v, r, self.home_ok[v.index()]));
+                canon.push((v, r, self.vs[v.index()].home));
             }
-            // Room for the parameters: values beyond it start in their slots.
+            // Room for the parameters, and for what a loop needs besides:
+            // values beyond it start in their slots, the ones the loop
+            // doesn't use first.
             for float in [false, true] {
                 let pool = if float { A::FLOAT_REGS } else { A::INT_REGS };
                 let need = self.f.dfg.blocks[t.index()]
                     .params
                     .iter()
-                    .filter(|&&p| self.ty(p).is_float() == float && self.pin[p.index()] == NOREG)
+                    .filter(|&&p| {
+                        self.ty(p).is_float() == float
+                            && self.vs[p.index()].pin == NOREG
+                            && !self.loops.headed_by(t).is_some_and(|h| h.passes(p))
+                    })
                     .count();
                 let mut free = pool
                     .iter()
                     .filter(|&&r| (avoid | self.pinned) & bit(r) == 0)
                     .count();
-                for e in canon.iter_mut() {
-                    if free >= need {
-                        break;
+                // (A loop's own values come first: the ones that only live
+                // through it keep the registers it leaves over.)
+                let mut over = 0;
+                if let Some(head) = self.loops.headed_by(t) {
+                    let room = pool.iter().filter(|&&r| self.pinned & bit(r) == 0);
+                    let through = canon.iter().filter(|e| {
+                        e.1 != NOREG
+                            && is_float(e.1) == float
+                            && !head.uses(self.an.gidx[e.0.index()])
+                    });
+                    let spare = head.spare(float, room.count());
+                    over = through.count().saturating_sub(spare);
+                }
+                for through in [true, false] {
+                    for e in canon.iter_mut() {
+                        if free >= need && over == 0 {
+                            break;
+                        }
+                        let (v, r, home) = *e;
+                        if r == NOREG || is_float(r) != float {
+                            continue;
+                        }
+                        let head = self.loops.headed_by(t);
+                        if through && !head.is_some_and(|h| !h.uses(self.an.gidx[v.index()])) {
+                            continue;
+                        }
+                        if !home {
+                            let off = self.slot(v);
+                            moves.push((Dst::Sp(off), Src::R(r)));
+                        }
+                        *e = (v, NOREG, true);
+                        avoid &= !bit(r);
+                        free += 1;
+                        over = over.saturating_sub(1);
                     }
-                    let (v, r, home) = *e;
-                    if r == NOREG || is_float(r) != float {
-                        continue;
-                    }
-                    if !home {
-                        let off = self.slot(v);
-                        moves.push((Dst::Sp(off), Src::R(r)));
-                    }
-                    *e = (v, NOREG, true);
-                    avoid &= !bit(r);
-                    free += 1;
                 }
             }
             self.canon[t.index()] = Some(canon);
-            let regs = self.param_regs(t, avoid);
-            self.param_moves(t, &regs, args, &mut moves)?;
+            self.edge_param_moves(t, avoid, args, &mut moves)?;
             return Ok(moves);
         }
         let canon = self.canon[t.index()].take().unwrap_or_default();
         for &(v, r, home) in &canon {
             let i = v.index();
-            if home && !self.home_ok[i] {
-                let cur = self.reg_of[i];
-                if !self.tracked[i] || cur == NOREG {
+            if home && !self.vs[i].home {
+                let cur = self.vs[i].reg;
+                if !self.vs[i].tracked || cur == NOREG {
                     return Err(Error::Internal("a live value with no location"));
                 }
                 let off = self.slot(v);
@@ -1664,9 +1964,24 @@ impl<A: Asm> Gen<'_, A> {
             }
         }
         self.canon[t.index()] = Some(canon);
-        let regs = self.param_regs(t, 0);
-        self.param_moves(t, &regs, args, &mut moves)?;
+        self.edge_param_moves(t, 0, args, &mut moves)?;
         Ok(moves)
+    }
+
+    /// [`Self::param_moves`] into `t`'s parameter registers, read where
+    /// [`Self::fill_param_regs`] keeps them (no copy made).
+    fn edge_param_moves(
+        &mut self,
+        t: Block,
+        avoid: u64,
+        args: &[Value],
+        moves: &mut Vec<Mv>,
+    ) -> Result<(), Error> {
+        self.fill_param_regs(t, avoid, args);
+        let regs = std::mem::take(&mut self.params[t.index()]);
+        let r = self.param_moves(t, &regs, args, moves);
+        self.params[t.index()] = regs;
+        r
     }
 
     /// The moves of an edge's arguments to `t`'s parameters: their
@@ -1704,7 +2019,7 @@ impl<A: Asm> Gen<'_, A> {
                 let i = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 let v = self.an.globals[w * 64 + i];
-                if !self.is_remat(v) && self.pin[v.index()] == NOREG {
+                if !self.is_remat(v) && self.vs[v.index()].pin == NOREG {
                     out.push(v);
                 }
             }
@@ -1721,7 +2036,7 @@ impl<A: Asm> Gen<'_, A> {
                 let i = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 let v = self.an.globals[w * 64 + i];
-                if self.pin[v.index()] != NOREG {
+                if self.vs[v.index()].pin != NOREG {
                     out.push(v);
                 }
             }
@@ -1737,6 +2052,7 @@ impl<A: Asm> Gen<'_, A> {
         }
         let moves = self.edge(t, args)?;
         if moves.is_empty() {
+            self.recycle_moves(moves);
             return Ok(self.labels[t.index()]);
         }
         let l = self.a.new_label();
@@ -1789,6 +2105,7 @@ impl<A: Asm> Gen<'_, A> {
     /// The label for an edge to `t` with `moves`.
     fn stub(&mut self, t: Block, moves: Vec<Mv>) -> Label {
         if moves.is_empty() {
+            self.recycle_moves(moves);
             return self.labels[t.index()];
         }
         let l = self.a.new_label();
@@ -1891,6 +2208,16 @@ impl<A: Asm> Gen<'_, A> {
                 Src::F(bits, ty) => self.a.fimm(r, bits, ty),
                 Src::Lea(base, o) => self.lea_into(r, base, o),
             }
+        }
+        self.recycle_moves(moves);
+    }
+
+    /// Keep an edge's move list's vector for a later edge's (an edge
+    /// makes one, and branches and stubs hold two or more at once).
+    fn recycle_moves(&mut self, mut moves: Vec<Mv>) {
+        if moves.capacity() != 0 && self.mv_spare.len() < 8 {
+            moves.clear();
+            self.mv_spare.push(moves);
         }
     }
 }

@@ -1,6 +1,6 @@
 //! The x86-64 assembler: System V and Win64.
 
-use crate::asm::{bit, is_float, Abi, Asm, Cond, Frame, Label, Opnd, Reg, FLOAT};
+use crate::asm::{bit, is_float, Abi, Asm, Cond, Frame, Label, Mem, Opnd, Reg, FLOAT};
 use crate::ir::{condcodes::FloatCC, Alu, CallConv, Div, Ext, Fop, Overflow, Type};
 use crate::Error;
 
@@ -131,7 +131,89 @@ pub(crate) struct X64 {
     relocs: Vec<(u32, u64)>,
     /// The fixups that are `jmp rel32`s and `jcc rel32`s (`true`), which
     /// `relax` may shorten.
-    branches: Vec<(u32, bool)>,
+    branches: Vec<Branch>,
+    /// Whether the code being written runs often enough to keep its
+    /// branches clear of 32-byte boundaries, where that matters.
+    hot: bool,
+    /// The last instruction that set the flags, while nothing follows it:
+    /// where it starts, whether it was a `test` (which fuses with a branch
+    /// on any condition), and the register its zero flag is about, with
+    /// whether that's all 64 bits.
+    flags: Option<(u32, bool, Option<(Reg, bool)>)>,
+    flags_end: u32,
+    /// The labels in the order they were bound: at increasing offsets,
+    /// since the code only grows (see `relax`).
+    bound: Vec<u32>,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct Branch {
+    fixup: u32,
+    jcc: bool,
+    /// Where the compare fused with it starts, or it does.
+    fuse: u32,
+    hot: bool,
+}
+
+/// Whether this processor drops a 32-byte block of code from its cache of
+/// decoded instructions when a branch crosses the block's end or stops
+/// right at it (a microcode fix for the 2015 to 2019 Intel cores' "JCC
+/// erratum"). A small loop then runs at half its speed or less, as its
+/// code happens to fall.
+fn branches_need_room() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if let Some(v) = std::env::var_os("WPCG_BRANCH_ROOM") {
+            return v != "0";
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            #[allow(unused_unsafe)]
+            // SAFETY: every x86-64 processor has `cpuid`.
+            let (id, v) = unsafe {
+                use std::arch::x86_64::__cpuid;
+                (__cpuid(0), __cpuid(1).eax)
+            };
+            // ("GenuineIntel", family 6.)
+            let intel = (id.ebx, id.edx, id.ecx) == (0x756e_6547, 0x4965_6e69, 0x6c65_746e);
+            let model = (v >> 4 & 0xf) | (v >> 12 & 0xf0);
+            intel
+                && v >> 8 & 0xf == 6
+                && matches!(model, 0x4e | 0x5e | 0x55 | 0x8e | 0x9e | 0xa5 | 0xa6 | 0xae)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        false
+    })
+}
+
+/// `n` bytes that do nothing, in as few instructions as they take.
+fn nops(out: &mut Vec<u8>, mut n: u8) {
+    const LONG: [&[u8]; 9] = [
+        &[0x90],
+        &[0x66, 0x90],
+        &[0x0f, 0x1f, 0x00],
+        &[0x0f, 0x1f, 0x40, 0x00],
+        &[0x0f, 0x1f, 0x44, 0x00, 0x00],
+        &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
+        &[0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00],
+        &[0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+        &[0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+    ];
+    while n > 0 {
+        let k = n.min(9);
+        out.extend_from_slice(LONG[k as usize - 1]);
+        n -= k;
+    }
+}
+
+/// The alignment code is installed at: the blocks [`branches_need_room`]
+/// is about, where it is.
+pub(crate) fn code_align() -> usize {
+    if branches_need_room() {
+        32
+    } else {
+        16
+    }
 }
 
 impl std::fmt::Debug for Fix {
@@ -303,9 +385,38 @@ impl X64 {
     }
 
     fn jcc_raw(&mut self, code: u8, l: Label) {
+        let at = self.buf.len() as u32;
+        // (A compare or add doesn't fuse with a branch on the overflow, sign
+        // or parity flag alone.)
+        let fuse = match self.flags_now() {
+            Some((start, any, _)) if any || !matches!(code, 0x0 | 0x1 | 0x8..=0xb) => start,
+            _ => at,
+        };
         self.bytes(&[0x0f, 0x80 + code]);
-        self.branches.push((self.fixups.len() as u32, true));
+        self.branch(true, fuse);
         self.rel32(l);
+    }
+
+    fn branch(&mut self, jcc: bool, fuse: u32) {
+        self.branches.push(Branch {
+            fixup: self.fixups.len() as u32,
+            jcc,
+            fuse,
+            hot: self.hot,
+        });
+    }
+
+    /// The instruction from `start` on, just written, set the flags (see
+    /// [`Self::flags`]).
+    fn set_flags(&mut self, start: usize, test: bool, zero: Option<(Reg, bool)>) {
+        self.flags = Some((start as u32, test, zero));
+        self.flags_end = self.buf.len() as u32;
+    }
+
+    /// The flags' setter, if it's the last instruction written.
+    fn flags_now(&self) -> Option<(u32, bool, Option<(Reg, bool)>)> {
+        self.flags
+            .filter(|_| self.flags_end == self.buf.len() as u32)
     }
 
     /// Extend `a`'s `from` bits into `dst`'s 32 (or 64, signed) bits.
@@ -418,6 +529,10 @@ impl Asm for X64 {
             self_calls: Vec::new(),
             relocs: Vec::new(),
             branches: Vec::new(),
+            hot: false,
+            flags: None,
+            flags_end: 0,
+            bound: Vec::new(),
         }
     }
 
@@ -427,7 +542,11 @@ impl Asm for X64 {
     }
 
     fn bind(&mut self, l: Label) {
+        debug_assert_eq!(self.labels[l.0 as usize], u32::MAX, "a label bound twice");
         self.labels[l.0 as usize] = self.buf.len() as u32;
+        self.bound.push(l.0);
+        // (Code from elsewhere joins here, with flags of its own.)
+        self.flags = None;
     }
 
     fn mov(&mut self, dst: Reg, src: Reg) {
@@ -522,6 +641,41 @@ impl Asm for X64 {
             self.emit(&[], true, &[0x81], 0, Rm::M(base, off), false);
             self.d32(imm as i32);
         }
+    }
+
+    const CMP_MEM: bool = true;
+
+    fn cmp_mem(&mut self, bytes: u8, m: Mem, b: Opnd) {
+        let start = self.buf.len();
+        let wide = bytes == 8;
+        let (short, imm) = match b {
+            Opnd::I(i) => (bytes == 1 || fits8(i), i),
+            Opnd::R(_) => (false, 0),
+        };
+        let tail = match b {
+            Opnd::R(_) => 0,
+            Opnd::I(_) if short => 1,
+            Opnd::I(_) => 4,
+        };
+        let rm = match m {
+            Mem::At(base, off) => Rm::M(base, off),
+            // (The displacement counts from the instruction's end, past the
+            // immediate.)
+            Mem::Abs(addr) => Rm::Abs(addr.wrapping_sub(tail)),
+        };
+        match b {
+            Opnd::R(r) if bytes == 1 => self.emit(&[], false, &[0x38], r, rm, true),
+            Opnd::R(r) => self.emit(&[], wide, &[0x39], r, rm, false),
+            Opnd::I(_) if bytes == 1 => self.emit(&[], false, &[0x80], 7, rm, false),
+            Opnd::I(_) if short => self.emit(&[], wide, &[0x83], 7, rm, false),
+            Opnd::I(_) => self.emit(&[], wide, &[0x81], 7, rm, false),
+        }
+        match tail {
+            0 => {}
+            1 => self.byte(imm as u8),
+            _ => self.d32(imm as i32),
+        }
+        self.set_flags(start, false, None);
     }
 
     fn load_abs(&mut self, bytes: u8, ext: Ext, ty: Type, dst: Reg, addr: u64) {
@@ -642,7 +796,11 @@ impl Asm for X64 {
                         }
                         self.mov64(dst, a);
                         if i != 0 || matches!(op, Alu::And) {
+                            let start = self.buf.len();
                             self.alu_ri(ext, w, dst, i);
+                            if bits >= 32 {
+                                self.set_flags(start, op == Alu::And, Some((dst, w)));
+                            }
                         }
                     }
                     Opnd::R(rb) => {
@@ -724,7 +882,18 @@ impl Asm for X64 {
         self.widen(signed, from.bits(), dst, a);
     }
 
+    fn hot(&mut self, on: bool) {
+        self.hot = on;
+    }
+
+    fn zero_flag(&self, ty: Type, a: Reg) -> bool {
+        self.flags_now().is_some_and(|(_, _, z)| {
+            z == Some((a, ty.bits() == 64)) && matches!(ty.bits(), 32 | 64)
+        })
+    }
+
     fn cmp(&mut self, ty: Type, a: Reg, b: Opnd) {
+        let start = self.buf.len();
         match b {
             Opnd::R(rb) => self.alu_rr(0x39, ty, a, rb),
             // (`test a, a` sets the flags `cmp a, 0` does, in fewer bytes.)
@@ -746,6 +915,7 @@ impl Asm for X64 {
                 bits => self.alu_ri(7, bits == 64, a, i),
             },
         }
+        self.set_flags(start, b == Opnd::I(0), None);
     }
 
     fn cmp_imm_ok(imm: i64) -> bool {
@@ -753,7 +923,9 @@ impl Asm for X64 {
     }
 
     fn test(&mut self, ty: Type, a: Reg) {
+        let start = self.buf.len();
         self.alu_rr(0x85, ty, a, a);
+        self.set_flags(start, true, None);
     }
 
     fn setcc(&mut self, c: Cond, dst: Reg) {
@@ -910,6 +1082,10 @@ impl Asm for X64 {
         );
     }
 
+    fn fcvt_to_sint(&mut self, dst: Reg, a: Reg) {
+        self.emit(&[0xf2], true, &[0x0f, 0x2c], dst, Rm::R(a - FLOAT), false);
+    }
+
     fn bitcast(&mut self, ty: Type, dst: Reg, a: Reg) {
         let w = ty.bits() == 64;
         if is_float(dst) {
@@ -1004,8 +1180,9 @@ impl Asm for X64 {
     }
 
     fn jmp(&mut self, l: Label) {
+        let at = self.buf.len() as u32;
         self.byte(0xe9);
-        self.branches.push((self.fixups.len() as u32, false));
+        self.branch(false, at);
         self.rel32(l);
     }
 
@@ -1058,7 +1235,9 @@ impl Asm for X64 {
     }
 
     fn finish(mut self, frame: &Frame) -> Result<crate::Code, Error> {
-        self.relax();
+        let pro = Self::prologue(frame);
+        let p = pro.len() as i64;
+        self.relax(pro.len() as u32);
         // The pool and the tables after the code, 8-byte aligned.
         while !self.buf.len().is_multiple_of(8) {
             self.byte(0xcc);
@@ -1095,7 +1274,27 @@ impl Asm for X64 {
             let rel = i64::from(label(&self, l)?) - i64::from(label(&self, tl)?);
             self.buf[at as usize..at as usize + 8].copy_from_slice(&rel.to_le_bytes());
         }
-        // The prologue in front: everything above is position-independent.
+        // (The prologue goes in front: everything above is
+        // position-independent.)
+        for &at in &self.self_calls {
+            // The prologue is `p` bytes before the body.
+            let rel = -(p + i64::from(at) + 4);
+            self.buf[at as usize..at as usize + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+        }
+        let mut out = pro;
+        out.extend_from_slice(&self.buf);
+        let relocs = self
+            .relocs
+            .iter()
+            .map(|&(at, target)| (p as u32 + at, target))
+            .collect();
+        Ok(crate::Code { bytes: out, relocs })
+    }
+}
+
+impl X64 {
+    /// The code that sets `frame` up.
+    fn prologue(frame: &Frame) -> Vec<u8> {
         let mut pro = X64::new();
         pro.push(RBP);
         pro.emit(&[], true, &[0x8b], RBP, Rm::R(RSP), false);
@@ -1113,68 +1312,109 @@ impl Asm for X64 {
         if size > 0 {
             pro.alu_ri(5, true, RSP, i64::from(size));
         }
-        let p = pro.buf.len() as i64;
-        for &at in &self.self_calls {
-            // The prologue is `p` bytes before the body.
-            let rel = -(p + i64::from(at) + 4);
-            self.buf[at as usize..at as usize + 4].copy_from_slice(&(rel as i32).to_le_bytes());
-        }
-        let mut out = pro.buf;
-        out.extend_from_slice(&self.buf);
-        let relocs = self
-            .relocs
-            .iter()
-            .map(|&(at, target)| (p as u32 + at, target))
-            .collect();
-        Ok(crate::Code { bytes: out, relocs })
+        pro.buf
     }
-}
 
-impl X64 {
     /// Shorten each branch whose target lies within a signed byte of it to
-    /// its 2-byte form (`jmp rel8`, `jcc rel8`), moving everything after
-    /// it back and the labels, fixups and displacements with it. Starts
-    /// from every branch short and lengthens the ones that don't fit until
-    /// none changes (each lengthening only moves targets apart).
-    fn relax(&mut self) {
+    /// its 2-byte form (`jmp rel8`, `jcc rel8`), and put room before the hot
+    /// ones that would touch the end of a 32-byte block, where that matters
+    /// (see [`branches_need_room`]), moving everything after and the labels,
+    /// fixups and displacements with it. Starts from every branch short and
+    /// lengthens the ones that don't fit until none changes. The code goes
+    /// `lead` bytes after an aligned address.
+    fn relax(&mut self, lead: u32) {
         if self.branches.is_empty() {
             return;
         }
-        // Each branch: its start, its old length, its target, and its
-        // fixup's index.
-        let mut sites: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(self.branches.len());
-        for &(i, jcc) in &self.branches {
-            let (at, fix) = self.fixups[i as usize];
+        struct Site {
+            start: u32,
+            len: u32,
+            target: u32,
+            fixup: u32,
+            fuse: u32,
+            hot: bool,
+        }
+        let mut sites: Vec<Site> = Vec::with_capacity(self.branches.len());
+        let mut site_label: Vec<u32> = Vec::with_capacity(self.branches.len());
+        let room = branches_need_room();
+        for b in &self.branches {
+            let (at, fix) = self.fixups[b.fixup as usize];
             let Fix::Rel(l) = fix else { continue };
-            let target = self.labels[l.0 as usize];
-            let len = if jcc { 6 } else { 5 };
-            sites.push((at + 4 - len, len, target, i));
+            let len = if b.jcc { 6 } else { 5 };
+            sites.push(Site {
+                start: at + 4 - len,
+                len,
+                target: self.labels[l.0 as usize],
+                fixup: b.fixup,
+                fuse: b.fuse,
+                hot: b.hot && room,
+            });
+            site_label.push(l.0);
         }
         let n = sites.len();
-        let mut short: Vec<bool> = sites.iter().map(|s| s.2 != u32::MAX).collect();
-        // `saved[j]`: bytes the first `j` branches save.
-        let mut saved = vec![0u32; n + 1];
-        let fill = |saved: &mut Vec<u32>, short: &[bool]| {
-            for j in 0..n {
-                saved[j + 1] = saved[j] + if short[j] { sites[j].1 - 2 } else { 0 };
+        let mut short: Vec<bool> = sites.iter().map(|s| s.target != u32::MAX).collect();
+        // `shift[j]`: how far the first `j` branches and the room before
+        // them move what follows; `pads[j]`: the room before branch `j`.
+        let mut shift = vec![0i64; n + 1];
+        let mut pads = vec![0u8; n];
+        let place = |shift: &mut Vec<i64>, pads: &mut Vec<u8>, short: &[bool]| {
+            for (j, s) in sites.iter().enumerate() {
+                let len = if short[j] { 2 } else { s.len };
+                pads[j] = 0;
+                if s.hot {
+                    let from = i64::from(lead + s.fuse) + shift[j];
+                    let end = i64::from(lead + s.start + len) + shift[j];
+                    if from / 32 != end / 32 {
+                        pads[j] = (32 - from % 32) as u8 % 32;
+                    }
+                }
+                shift[j + 1] = shift[j] + i64::from(pads[j]) - i64::from(s.len - len);
             }
         };
-        // Where offset `o` moves (the branches before it shortened).
-        let moved = |saved: &[u32], o: u32| -> u32 {
-            let j = sites.partition_point(|s| s.0 < o);
-            o - saved[j]
+        // Where offset `o` moves, for offsets given in increasing order
+        // (labels in the order they were bound, fixups and relocations as
+        // the code was written: the code only grows), `j` the branches found
+        // to start before the last. (What sits where a branch's room goes
+        // moves past it: a loop's header, whose jumps skip the room.)
+        let moved = |shift: &[i64], pads: &[u8], j: &mut usize, o: u32| -> u32 {
+            debug_assert!(*j == 0 || sites[*j - 1].start < o);
+            while *j < n && sites[*j].start < o {
+                *j += 1;
+            }
+            let mut at = i64::from(o) + shift[*j];
+            if *j < n && sites[*j].fuse <= o {
+                at += i64::from(pads[*j]);
+            }
+            at as u32
+        };
+        // (The sites are in code order: a branch is the `j`th to start, and
+        // its target's place among them, the branches that start before
+        // it, is found once, for every label in one walk.)
+        debug_assert!(sites.windows(2).all(|w| w[0].start < w[1].fuse));
+        let mut label_at = vec![n as u32; self.labels.len()];
+        let mut j = 0;
+        for &l in &self.bound {
+            let at = self.labels[l as usize];
+            while j < n && sites[j].start < at {
+                j += 1;
+            }
+            label_at[l as usize] = j as u32;
+        }
+        let target_at: Vec<usize> = site_label
+            .iter()
+            .map(|&l| label_at[l as usize] as usize)
+            .collect();
+        let rel = |shift: &[i64], pads: &[u8], j: usize| -> i64 {
+            let from = i64::from(sites[j].start) + shift[j] + i64::from(pads[j]) + 2;
+            let mut at = target_at[j];
+            i64::from(moved(shift, pads, &mut at, sites[j].target)) - from
         };
         loop {
-            fill(&mut saved, &short);
+            place(&mut shift, &mut pads, &short);
             let mut changed = false;
-            for j in 0..n {
-                if !short[j] {
-                    continue;
-                }
-                let from = i64::from(moved(&saved, sites[j].0)) + 2;
-                let to = i64::from(moved(&saved, sites[j].2));
-                if !(-128..=127).contains(&(to - from)) {
-                    short[j] = false;
+            for (j, short) in short.iter_mut().enumerate() {
+                if *short && !(-128..=127).contains(&rel(&shift, &pads, j)) {
+                    *short = false;
                     changed = true;
                 }
             }
@@ -1182,52 +1422,57 @@ impl X64 {
                 break;
             }
         }
-        if !short.iter().any(|&s| s) {
+        if !short.iter().any(|&s| s) && pads.iter().all(|&p| p == 0) {
             return;
         }
-        let mut out = Vec::with_capacity(self.buf.len());
+        let mut out = Vec::with_capacity(self.buf.len() + 64);
         let mut prev = 0usize;
-        for (j, &(start, len, target, _)) in sites.iter().enumerate() {
+        for (j, s) in sites.iter().enumerate() {
+            if pads[j] > 0 {
+                out.extend_from_slice(&self.buf[prev..s.fuse as usize]);
+                prev = s.fuse as usize;
+                nops(&mut out, pads[j]);
+            }
             if !short[j] {
                 continue;
             }
-            out.extend_from_slice(&self.buf[prev..start as usize]);
-            let op = if len == 6 {
-                0x70 | (self.buf[start as usize + 1] & 0x0f)
+            out.extend_from_slice(&self.buf[prev..s.start as usize]);
+            out.push(if s.len == 6 {
+                0x70 | (self.buf[s.start as usize + 1] & 0x0f)
             } else {
                 0xeb
-            };
-            let from = i64::from(moved(&saved, start)) + 2;
-            let rel = i64::from(moved(&saved, target)) - from;
-            out.push(op);
-            out.push(rel as i8 as u8);
-            prev = (start + len) as usize;
+            });
+            out.push(rel(&shift, &pads, j) as i8 as u8);
+            prev = (s.start + s.len) as usize;
         }
         out.extend_from_slice(&self.buf[prev..]);
         self.buf = out;
         // The fixups of the shortened branches, which their bytes replace.
         let mut gone = vec![false; self.fixups.len()];
         for (site, _) in sites.iter().zip(&short).filter(|(_, &s)| s) {
-            gone[site.3 as usize] = true;
+            gone[site.fixup as usize] = true;
         }
-        for l in &mut self.labels {
-            if *l != u32::MAX {
-                *l = moved(&saved, *l);
-            }
+        let mut j = 0;
+        for &l in &self.bound {
+            let at = &mut self.labels[l as usize];
+            *at = moved(&shift, &pads, &mut j, *at);
         }
         let mut k = 0;
         self.fixups.retain(|_| {
             k += 1;
             !gone[k - 1]
         });
+        let mut j = 0;
         for (at, _) in &mut self.fixups {
-            *at = moved(&saved, *at);
+            *at = moved(&shift, &pads, &mut j, *at);
         }
+        let mut j = 0;
         for at in &mut self.self_calls {
-            *at = moved(&saved, *at);
+            *at = moved(&shift, &pads, &mut j, *at);
         }
+        let mut j = 0;
         for (at, _) in &mut self.relocs {
-            *at = moved(&saved, *at);
+            *at = moved(&shift, &pads, &mut j, *at);
         }
         self.branches.clear();
     }

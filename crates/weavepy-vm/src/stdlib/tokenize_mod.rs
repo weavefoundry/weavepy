@@ -16,12 +16,13 @@
 //! (`SyntaxError` / `IndentationError` / `TabError` with CPython's exact
 //! messages and locations).
 //!
-//! The single entry point is `tokens(lines, extra_tokens)` where `lines`
-//! is the list of source lines a `readline` callable produced (the
-//! frozen `_tokenize.TokenizerIter` slurps them — WeavePy builtins keep
-//! the readline dispatch in Python). It returns `(token_tuples, error)`
-//! where `error` is `None` or a structured descriptor the shim re-raises
-//! faithfully.
+//! The single entry point is `tokenizer(extra_tokens)`: a function that
+//! holds the lexer's state and answers `step(readline, encoding)` with the
+//! next tokens, as far as they go without another line, as `(token_tuples,
+//! error)`, where `error` is `None` or a structured descriptor the frozen
+//! `_tokenize.TokenizerIter` re-raises faithfully. A line is read only
+//! when a token needs it, as CPython's lexer reads one, so a consumer that
+//! stops early (`inspect.getblock`) leaves the rest of the file unread.
 
 use crate::sync::Rc;
 use crate::sync::RefCell;
@@ -286,6 +287,61 @@ impl Mode {
     }
 }
 
+/// The `readline` callable of a step, and the encoding of the bytes it
+/// returns (`None` where it returns `str`).
+struct Source {
+    readline: Object,
+    encoding: Option<Object>,
+}
+
+impl Source {
+    /// The next line, empty at the end of the input, as
+    /// `tok_readline_string` reads it.
+    fn line(&self) -> Result<Object, RuntimeError> {
+        let ptr = crate::vm_singletons::current_interpreter_ptr()
+            .ok_or_else(|| type_error("tokenizer: no active interpreter"))?;
+        // SAFETY: published by the enclosing VM frame on this thread.
+        let line = match unsafe { &mut *ptr }.call_object(self.readline.clone(), &[], &[]) {
+            Ok(line) => line,
+            Err(e) if crate::seqiter::is_stop_iteration(&e) => return Ok(Object::from_static("")),
+            Err(e) => return Err(e),
+        };
+        // (An instance of a subclass is its value.)
+        let line = match &line {
+            Object::Instance(inst) => match inst.native.get() {
+                Some(native) => native.clone(),
+                None => line,
+            },
+            _ => line,
+        };
+        match (&self.encoding, &line) {
+            (None, Object::Str(_)) => Ok(line),
+            (None, Object::WStr(cps)) => {
+                let at = cps
+                    .iter()
+                    .position(|c| (0xD800..=0xDFFF).contains(c))
+                    .unwrap_or(0);
+                Err(crate::error::unicode_encode_error_obj(
+                    "utf-8",
+                    line.clone(),
+                    at,
+                    at + 1,
+                    "surrogates not allowed",
+                ))
+            }
+            (None, _) => Err(type_error("readline() returned a non-string object")),
+            (Some(encoding), Object::Bytes(b)) => {
+                let encoding = match encoding {
+                    Object::Str(s) => s.to_string(),
+                    _ => return Err(type_error("tokenizer encoding must be str")),
+                };
+                super::codecs_mod::decode_bytes_obj(b, &encoding, "replace")
+            }
+            (Some(_), _) => Err(type_error("readline() returned a non-bytes object")),
+        }
+    }
+}
+
 /// `struct tok_state` for the readline flavour, with C pointers replaced
 /// by indices into `buf`.
 struct Tok {
@@ -297,9 +353,14 @@ struct Tok {
     /// start of the current token (None between tokens).
     start: Option<usize>,
     done: Done,
-    /// remaining input lines (the shim's slurped readline output).
-    lines: Vec<String>,
-    next_line: usize,
+    /// where lines come from, for the length of a step.
+    source: Option<Source>,
+    /// what `readline` raised, for the step to raise.
+    raised: Option<RuntimeError>,
+    /// lines read so far.
+    lines: usize,
+    /// the last token is out.
+    ended: bool,
     indent: usize,
     indstack: [i64; MAXINDENT],
     altindstack: [i64; MAXINDENT],
@@ -325,15 +386,17 @@ struct Tok {
 }
 
 impl Tok {
-    fn new(lines: Vec<String>, extra_tokens: bool) -> Self {
+    fn new(extra_tokens: bool) -> Self {
         Tok {
             buf: Vec::new(),
             cur: 0,
             inp: 0,
             start: None,
             done: Done::Ok,
-            lines,
-            next_line: 0,
+            source: None,
+            raised: None,
+            lines: 0,
+            ended: false,
             indent: 0,
             indstack: [0; MAXINDENT],
             altindstack: [0; MAXINDENT],
@@ -489,14 +552,18 @@ impl Tok {
             self.cur = 0;
             self.inp = 0;
         }
-        let line = match self.lines.get(self.next_line) {
-            Some(l) => {
-                self.next_line += 1;
-                l.clone()
+        match self.source.as_ref().map(Source::line) {
+            Some(Ok(Object::Str(line))) => {
+                self.lines += 1;
+                self.buf.extend_from_slice(line.as_bytes());
             }
-            None => String::new(),
-        };
-        self.buf.extend_from_slice(line.as_bytes());
+            // (A codec's surrogates: nothing the lexer can hold.)
+            Some(Ok(_)) => {
+                self.raised = Some(type_error("readline() returned undecodable text"));
+            }
+            Some(Err(e)) => self.raised = Some(e),
+            None => {}
+        }
         self.inp = self.buf.len();
         // tok_readline_string resets line_start even when nothing was
         // read (so EOF doesn't leave it dangling past a buffer reset).
@@ -1771,29 +1838,50 @@ fn is_string_lit(ty: i32) -> bool {
     ty == STRING || ty == FSTRING_MIDDLE || ty == TSTRING_MIDDLE
 }
 
+/// The text of `bytes`: the buffer holds what `str` lines encode to, so
+/// it's valid as it is (cut inside a character, as an error's position
+/// may be, it reads with replacement characters).
+fn text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        Err(_) => String::from_utf8_lossy(bytes),
+    }
+}
+
 fn chars_of(bytes: &[u8]) -> i64 {
-    String::from_utf8_lossy(bytes).chars().count() as i64
+    if bytes.is_ascii() {
+        return bytes.len() as i64;
+    }
+    text(bytes).chars().count() as i64
 }
 
 /// The driver: `tokenizeriter_next` in a loop, producing the finished
-/// 5-tuples plus an optional structured error.
-fn run(lines: Vec<String>, extra_tokens: bool) -> (Vec<Object>, Option<Object>) {
-    let mut tok = Tok::new(lines, extra_tokens);
+/// 5-tuples up to where the next would read another line, plus an optional
+/// structured error.
+fn run(tok: &mut Tok) -> (Vec<Object>, Option<Object>) {
     let mut out: Vec<Object> = Vec::new();
+    // The tokens of a line share its text: the lines read when it was
+    // made, where it lies in the buffer, and the object.
+    let mut last_line: Option<(usize, usize, usize, Object)> = None;
 
     loop {
+        // (The line is used up: what follows waits for its consumer.)
+        if !out.is_empty() && tok.cur == tok.inp && tok.done == Done::Ok && tok.pendin == 0 {
+            return (out, None);
+        }
         let raw = tok.get();
+        if tok.raised.is_some() {
+            return (out, None);
+        }
         let mut ty = raw.ty;
         if ty == ERRORTOKEN {
-            let err = tok.err.take().unwrap_or_else(|| tokenizer_error(&tok));
+            let err = tok.err.take().unwrap_or_else(|| tokenizer_error(tok));
             return (out, Some(error_object(err)));
         }
 
-        let mut string: String = match (raw.start, raw.end) {
-            (Some(s), Some(e)) if s <= e && e <= tok.buf.len() => {
-                String::from_utf8_lossy(&tok.buf[s..e]).into_owned()
-            }
-            _ => String::new(),
+        let mut string = match (raw.start, raw.end) {
+            (Some(s), Some(e)) if s <= e && e <= tok.buf.len() => text(&tok.buf[s..e]),
+            _ => std::borrow::Cow::Borrowed(""),
         };
 
         let is_trailing_token = ty == ENDMARKER || (ty == DEDENT && tok.done == Done::Eof);
@@ -1803,15 +1891,24 @@ fn run(lines: Vec<String>, extra_tokens: bool) -> (Vec<Object>, Option<Object>) 
         } else {
             tok.line_start
         };
-        let line: String = if tok.extra_tokens && is_trailing_token {
-            String::new()
+        let line = if tok.extra_tokens && is_trailing_token {
+            Object::from_static("")
         } else {
             let ls = line_start.min(tok.inp);
             let mut size = tok.inp - ls;
             if size >= 1 && tok.implicit_newline {
                 size -= 1;
             }
-            String::from_utf8_lossy(&tok.buf[ls..ls + size]).into_owned()
+            match &last_line {
+                Some((read, at, len, line)) if (*read, *at, *len) == (tok.lines, ls, size) => {
+                    line.clone()
+                }
+                _ => {
+                    let line = Object::from_str(text(&tok.buf[ls..ls + size]));
+                    last_line = Some((tok.lines, ls, size, line.clone()));
+                    line
+                }
+            }
         };
 
         let mut lineno = if is_string_lit(ty) {
@@ -1851,16 +1948,16 @@ fn run(lines: Vec<String>, extra_tokens: bool) -> (Vec<Object>, Option<Object>) 
             if ty > DEDENT && ty < OP {
                 ty = OP;
             } else if ty == NEWLINE {
-                string = if tok.implicit_newline {
-                    String::new()
+                string = std::borrow::Cow::Borrowed(if tok.implicit_newline {
+                    ""
                 } else if raw.start.is_some_and(|s| tok.buf.get(s) == Some(&b'\r')) {
-                    "\r\n".to_owned()
+                    "\r\n"
                 } else {
-                    "\n".to_owned()
-                };
+                    "\n"
+                });
                 end_col_offset += 1;
             } else if ty == NL && tok.implicit_newline {
-                string = String::new();
+                string = std::borrow::Cow::Borrowed("");
             }
         }
 
@@ -1869,10 +1966,11 @@ fn run(lines: Vec<String>, extra_tokens: bool) -> (Vec<Object>, Option<Object>) 
             Object::from_str(string),
             Object::new_tuple_array([Object::Int(lineno), Object::Int(col_offset)]),
             Object::new_tuple_array([Object::Int(end_lineno), Object::Int(end_col_offset)]),
-            Object::from_str(line),
+            line,
         ]));
 
         if ty == ENDMARKER {
+            tok.ended = true;
             return (out, None);
         }
     }
@@ -1948,30 +2046,53 @@ fn error_object(e: PendingError) -> Object {
     ])
 }
 
-/// `_tokenize_core.tokens(lines, extra_tokens)` →
-/// `(list[token-5-tuple], error-descriptor | None)`.
-fn tokens_fn(args: &[Object]) -> Result<Object, RuntimeError> {
-    let lines_obj = args
-        .first()
-        .ok_or_else(|| type_error("tokens() missing required argument 'lines'"))?;
-    let extra_tokens = matches!(args.get(1), Some(Object::Bool(true)) | Some(Object::Int(1)));
-    let mut lines: Vec<String> = Vec::new();
-    match lines_obj {
-        Object::List(l) => {
-            for item in l.borrow().iter() {
-                match item {
-                    Object::Str(s) => lines.push(s.to_string()),
-                    _ => return Err(type_error("tokens() lines must be a list of str")),
-                }
+/// `_tokenize_core.tokenizer(extra_tokens)` → `step(readline, encoding)` →
+/// `(list[token-5-tuple], error-descriptor | None)`, the list empty past
+/// the last token.
+fn tokenizer_fn(args: &[Object]) -> Result<Object, RuntimeError> {
+    let extra_tokens = matches!(args.first(), Some(Object::Bool(true) | Object::Int(1)));
+    let state = RefCell::new((Box::new(Tok::new(extra_tokens)), false));
+    let step = move |args: &[Object]| -> Result<Object, RuntimeError> {
+        let [readline, encoding] = args else {
+            return Err(type_error("step() takes readline and encoding"));
+        };
+        let Ok(mut state) = state.try_borrow_mut() else {
+            return Err(crate::error::value_error("tokenizer already executing"));
+        };
+        let (tok, ended) = &mut *state;
+        if let Some(e) = tok.raised.take() {
+            *ended = true;
+            return Err(e);
+        }
+        let (tokens, error) = if *ended {
+            (Vec::new(), None)
+        } else {
+            tok.source = Some(Source {
+                readline: readline.clone(),
+                encoding: (!matches!(encoding, Object::None)).then(|| encoding.clone()),
+            });
+            let (tokens, error) = run(tok);
+            tok.source = None;
+            *ended = tok.ended || error.is_some();
+            (tokens, error)
+        };
+        if tokens.is_empty() {
+            if let Some(e) = tok.raised.take() {
+                *ended = true;
+                return Err(e);
             }
         }
-        _ => return Err(type_error("tokens() lines must be a list of str")),
-    }
-    let (toks, err) = run(lines, extra_tokens);
-    Ok(Object::new_tuple_array([
-        Object::new_list(toks),
-        err.unwrap_or(Object::None),
-    ]))
+        Ok(Object::new_tuple_array([
+            Object::new_list(tokens),
+            error.unwrap_or(Object::None),
+        ]))
+    };
+    Ok(Object::Builtin(Rc::new(BuiltinFn {
+        name: ".tokenizer.step",
+        binds_instance: false,
+        call: Box::new(step),
+        call_kw: None,
+    })))
 }
 
 pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
@@ -1988,9 +2109,9 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
                 "WeavePy native tokenizer core (RFC 0052) — CPython 3.13 lexer port.",
             ),
         );
-        let f = Object::Builtin(Rc::new(BuiltinFn::new("tokens", tokens_fn)));
+        let f = Object::Builtin(Rc::new(BuiltinFn::new("tokenizer", tokenizer_fn)));
         crate::descr_registry::register_module(&f, "_tokenize_core");
-        d.insert(DictKey(Object::from_static("tokens")), f);
+        d.insert(DictKey(Object::from_static("tokenizer")), f);
     }
     Rc::new(PyModule {
         name: "_tokenize_core".to_owned(),

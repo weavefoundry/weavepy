@@ -39,32 +39,35 @@ pub(crate) struct Mimalloc;
 unsafe impl GlobalAlloc for Mimalloc {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        #[cfg(target_vendor = "apple")]
+        if layout.size() > large::MIN {
+            // SAFETY: the caller's contract.
+            return unsafe { large::alloc(layout, false) };
+        }
         // SAFETY: plain FFI allocation calls.
-        let p: *mut u8 = unsafe {
-            if plain(layout.size(), layout.align()) {
-                mi_malloc(layout.size()).cast()
-            } else {
-                mi_malloc_aligned(layout.size(), layout.align()).cast()
-            }
-        };
-        p
+        unsafe { mi_alloc(layout) }
     }
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: as in `alloc`.
-        let p: *mut u8 = unsafe {
-            if plain(layout.size(), layout.align()) {
-                mi_zalloc(layout.size()).cast()
-            } else {
-                mi_zalloc_aligned(layout.size(), layout.align()).cast()
-            }
-        };
-        p
+        #[cfg(target_vendor = "apple")]
+        if layout.size() > large::MIN {
+            // SAFETY: the caller's contract.
+            return unsafe { large::alloc(layout, true) };
+        }
+        // SAFETY: plain FFI allocation calls.
+        unsafe { mi_alloc_zeroed(layout) }
     }
 
     #[inline]
-    unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        #[cfg(target_vendor = "apple")]
+        if layout.size() > large::MIN {
+            // SAFETY: the caller's contract.
+            return unsafe { large::free(ptr) };
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        let _ = layout;
         // SAFETY: `ptr` came from this allocator (the caller's contract).
         unsafe { mi_free(ptr.cast::<c_void>()) }
     }
@@ -83,8 +86,215 @@ unsafe impl GlobalAlloc for Mimalloc {
     }
 }
 
+/// A block for `layout` from mimalloc's plain or aligned entry point.
+///
+/// # Safety
+///
+/// As [`GlobalAlloc::alloc`]'s.
+#[inline(always)]
+unsafe fn mi_alloc(layout: Layout) -> *mut u8 {
+    // SAFETY: plain FFI allocation calls.
+    unsafe {
+        if plain(layout.size(), layout.align()) {
+            mi_malloc(layout.size()).cast()
+        } else {
+            mi_malloc_aligned(layout.size(), layout.align()).cast()
+        }
+    }
+}
+
+/// [`mi_alloc`], zeroed.
+///
+/// # Safety
+///
+/// As [`GlobalAlloc::alloc_zeroed`]'s.
+#[inline(always)]
+unsafe fn mi_alloc_zeroed(layout: Layout) -> *mut u8 {
+    // SAFETY: as in `mi_alloc`.
+    unsafe {
+        if plain(layout.size(), layout.align()) {
+            mi_zalloc(layout.size()).cast()
+        } else {
+            mi_zalloc_aligned(layout.size(), layout.align()).cast()
+        }
+    }
+}
+
+/// Freed blocks too large for mimalloc's arenas, kept a while for reuse.
+///
+/// mimalloc maps a block over [`ARENA_MAX_OBJECT_KIB`] from the OS and
+/// unmaps it when it's freed, so a program that builds and drops such a
+/// buffer over and over (`b"x" * 4_000_000`, a whole-file read, `[0] *
+/// 1_000_000`) faulted every page of it in again each time: five to eight
+/// times CPython's time, whose allocator keeps freed large blocks for
+/// reuse as this does. A few blocks stay, each taken by an allocation of
+/// about its size, and [`trim`] frees any idle past the purge delay, so
+/// a block nothing reuses leaves the resident set soon after.
+#[cfg(target_vendor = "apple")]
+mod large {
+    use super::{mi_free, mi_usable_size};
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Blocks above this many bytes are mapped from the OS.
+    pub(super) const MIN: usize = super::ARENA_MAX_OBJECT_KIB as usize * 1024;
+    /// The largest block kept, and the most kept in all.
+    const MAX: usize = 32 << 20;
+    const TOTAL: usize = 64 << 20;
+    const SLOTS: usize = 4;
+
+    struct Cache {
+        /// (block, usable size, when it was kept in microseconds).
+        slots: [(usize, usize, u64); SLOTS],
+    }
+
+    static LOCK: AtomicBool = AtomicBool::new(false);
+    static mut CACHE: Cache = Cache {
+        slots: [(0, 0, 0); SLOTS],
+    };
+
+    /// The cache under its spin lock (held for a few instructions).
+    fn with<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
+        while LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
+        }
+        // SAFETY: the lock gives exclusive access.
+        let r = f(unsafe { &mut *std::ptr::addr_of_mut!(CACHE) });
+        LOCK.store(false, Ordering::Release);
+        r
+    }
+
+    /// Microseconds on a monotonic clock that doesn't allocate.
+    fn now() -> u64 {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: a plain clock read into a local.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts) };
+        ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000
+    }
+
+    /// [`super::Mimalloc`]'s allocation of more than [`MIN`] bytes: a kept
+    /// block of about the size (zeroed if asked), else mimalloc's. Out of
+    /// line, so the small allocations' path stays a compare and a jump.
+    ///
+    /// # Safety
+    ///
+    /// As [`std::alloc::GlobalAlloc::alloc`]'s.
+    #[cold]
+    #[inline(never)]
+    pub(super) unsafe fn alloc(layout: std::alloc::Layout, zeroed: bool) -> *mut u8 {
+        if layout.align() <= super::MAX_ALIGN {
+            if let Some(p) = take(layout.size()) {
+                if zeroed {
+                    // (Zeroing resident pages costs a fraction of faulting
+                    // in fresh ones.)
+                    // SAFETY: the block holds at least `layout.size()` bytes.
+                    unsafe { std::ptr::write_bytes(p, 0, layout.size()) };
+                }
+                return p;
+            }
+        }
+        // SAFETY: the caller's contract.
+        unsafe {
+            if zeroed {
+                super::mi_alloc_zeroed(layout)
+            } else {
+                super::mi_alloc(layout)
+            }
+        }
+    }
+
+    /// [`super::Mimalloc`]'s release of a block of more than [`MIN`] bytes:
+    /// kept if there's room, else freed.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` is a live block of this allocator.
+    #[cold]
+    #[inline(never)]
+    pub(super) unsafe fn free(ptr: *mut u8) {
+        if !keep(ptr) {
+            // SAFETY: the caller's contract.
+            unsafe { mi_free(ptr.cast::<c_void>()) };
+        }
+    }
+
+    /// A kept block of at least `size` bytes, and not much more.
+    fn take(size: usize) -> Option<*mut u8> {
+        if size > MAX {
+            return None;
+        }
+        with(|c| {
+            let i = c.slots.iter().position(|&(p, usable, _)| {
+                p != 0 && usable >= size && usable - size <= size / 4
+            })?;
+            let p = c.slots[i].0;
+            c.slots[i] = (0, 0, 0);
+            Some(p as *mut u8)
+        })
+    }
+
+    /// Keep the freed block `ptr` if there's room: `false` to free it.
+    fn keep(ptr: *mut u8) -> bool {
+        // SAFETY: `ptr` is a live mimalloc block being freed.
+        let usable = unsafe { mi_usable_size(ptr.cast::<c_void>().cast_const()) };
+        if usable > MAX {
+            return false;
+        }
+        let at = now();
+        with(|c| {
+            let held: usize = c.slots.iter().map(|s| s.1).sum();
+            match c.slots.iter().position(|&(p, _, _)| p == 0) {
+                Some(i) if held + usable <= TOTAL => {
+                    c.slots[i] = (ptr as usize, usable, at);
+                    true
+                }
+                _ => false,
+            }
+        })
+    }
+
+    /// Free the kept blocks idle for longer than `idle_micros`.
+    pub(super) fn trim(idle_micros: u64) {
+        let at = now();
+        let mut old = [0usize; SLOTS];
+        with(|c| {
+            for (slot, out) in c.slots.iter_mut().zip(old.iter_mut()) {
+                if slot.0 != 0 && at.saturating_sub(slot.2) > idle_micros {
+                    *out = slot.0;
+                    *slot = (0, 0, 0);
+                }
+            }
+        });
+        for p in old.into_iter().filter(|&p| p != 0) {
+            // SAFETY: a block this cache owned.
+            unsafe { mi_free(p as *mut c_void) };
+        }
+    }
+}
+
+/// Free the large blocks kept for reuse that have sat idle past the purge
+/// delay (see [`large`]): from the runtime's memory ticks.
+pub(crate) fn trim_large_blocks() {
+    #[cfg(target_vendor = "apple")]
+    large::trim(
+        if PURGE_DELAY_OURS.load(std::sync::atomic::Ordering::Relaxed) {
+            PURGE_DELAY_MS as u64 * 1000
+        } else {
+            LARGE_PURGE_DELAY_MS as u64 * 1000
+        },
+    );
+}
+
 extern "C" {
     fn mi_option_set(option: c_int, value: c_long);
+    #[cfg(target_vendor = "apple")]
+    fn mi_usable_size(p: *const c_void) -> usize;
     fn mi_collect(force: bool);
     #[cfg(unix)]
     #[allow(clippy::too_many_arguments)]
@@ -134,17 +344,21 @@ const LARGE_PURGE_DELAY_MS: c_long = 500;
 #[cfg(target_vendor = "apple")]
 static PURGE_DELAY_OURS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The process's resident set is `resident` bytes: past [`LARGE_HEAP`], the
-/// arenas keep their free ranges resident longer from here on.
-pub(crate) fn note_resident(resident: usize) {
+/// The process's resident set is `resident` bytes, `files` of them backed
+/// by files, `at` microseconds into its life and after `imports` import
+/// events (a JIT compile counts as one). On macOS, past [`LARGE_HEAP`], the arenas keep their free ranges
+/// resident longer from here on; on Linux, a heap that is large or growing
+/// fast takes huge pages from here on (see [`lean_verdict`]).
+pub(crate) fn note_resident(resident: usize, files: usize, at: u64, imports: usize) {
     #[cfg(target_vendor = "apple")]
     if resident >= LARGE_HEAP && PURGE_DELAY_OURS.swap(false, std::sync::atomic::Ordering::Relaxed)
     {
         // SAFETY: only stores the value.
         unsafe { mi_option_set(MI_OPTION_PURGE_DELAY, LARGE_PURGE_DELAY_MS) };
     }
-    #[cfg(not(target_vendor = "apple"))]
-    let _ = resident;
+    #[cfg(target_os = "linux")]
+    lean_look(resident.saturating_sub(files), at, imports);
+    let _ = (resident, files, at, imports);
 }
 
 /// mimalloc 3's `mi_option_arena_reserve` (its position in `mi_option_t`).
@@ -211,15 +425,45 @@ const MI_OPTION_ARENA_MAX_OBJECT_SIZE: c_int = 45;
 #[cfg(not(target_os = "linux"))]
 const ARENA_MAX_OBJECT_KIB: c_long = 2 * 1024;
 
-/// The size of the first arena on Linux: mimalloc's smallest (see
-/// [`reserve_lean_arena`]).
+/// The size of the first arena on Linux (see [`reserve_lean_arena`]): four
+/// of mimalloc's 32 MiB chunks, as it keeps its small, medium and large
+/// pages in chunks of their own.
 #[cfg(target_os = "linux")]
-const LEAN_ARENA: libc::size_t = 32 << 20;
+const LEAN_ARENA: libc::size_t = 128 << 20;
 
-/// The part of the first arena on Linux without huge pages: about what a small
-/// program's heap takes (see [`reserve_lean_arena`]).
+/// The start of the first arena on Linux that never takes huge pages: about
+/// what the small objects of a small program come to.
 #[cfg(target_os = "linux")]
 const LEAN_ARENA_SMALL: libc::size_t = 16 << 20;
+
+/// The anonymous resident memory at which the rest of the first arena on
+/// Linux takes huge pages (see [`lean_verdict`]).
+#[cfg(any(target_os = "linux", test))]
+const LEAN_HEAP: usize = 16 << 20;
+
+/// Growth that counts as fast for [`lean_verdict`]: this much anonymous
+/// resident memory, at no less than this much every [`LEAN_WINDOW`]
+/// microseconds, with no import or JIT compile in between.
+#[cfg(any(target_os = "linux", test))]
+const LEAN_BURST: usize = 2 << 20;
+#[cfg(any(target_os = "linux", test))]
+const LEAN_WINDOW: u64 = 6_000;
+
+/// The first arena on Linux while it is without huge pages: its start (zero
+/// once it has them, or if there is none) and its size.
+#[cfg(target_os = "linux")]
+static LEAN_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(target_os = "linux")]
+static LEAN_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Where [`lean_look`] measures growth from: when (in microseconds), at
+/// what anonymous resident size, and after how many import events.
+#[cfg(target_os = "linux")]
+static LEAN_FROM: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(u64::MAX),
+];
 
 /// Give mimalloc a first arena on Linux that starts without transparent huge
 /// pages, unless the environment sets `MIMALLOC_ALLOW_THP`.
@@ -230,8 +474,20 @@ const LEAN_ARENA_SMALL: libc::size_t = 16 << 20;
 /// halves (`deltablue` 62 to 33 MB, `str_methods` 50 to 25 MB, `startup` 30
 /// to 20 MB) at the same speed. Large heaps do gain from huge pages (a
 /// program growing large deques ran 11% slower without them, with ten
-/// times the page faults), and they keep them: past [`LEAN_ARENA_SMALL`], and in
-/// the arenas mimalloc reserves once this one is full, with its usual advice.
+/// times the page faults), and they get them: once the heap is large or
+/// growing fast (see [`lean_verdict`]) the arena past its first
+/// [`LEAN_ARENA_SMALL`] bytes is advised for them, and the arenas mimalloc
+/// reserves once this one is full have its usual advice.
+///
+/// The arena is lean by what the process holds, and not only by address:
+/// mimalloc gives every size class of blocks from 84 to 512 KiB a 4 MiB
+/// page of its own, at an aligned and wholly free range, so the ten such
+/// blocks a short library program allocates (the files it imports, a
+/// cache's table) each landed past the small objects, in memory with huge
+/// pages: 12 MB resident for 1.4 MB of data, most of it freed again. (The
+/// JIT worker used to purge every free range after each compile, which
+/// broke those huge pages up as a side effect; see
+/// [`collect_thread_heap`].)
 ///
 /// `madvise` applies to this mapping alone, where `prctl`'s
 /// `PR_SET_THP_DISABLE`, which is how mimalloc's `allow_thp` option turns
@@ -257,14 +513,117 @@ fn reserve_lean_arena() {
         if start == libc::MAP_FAILED {
             return;
         }
-        libc::madvise(start, LEAN_ARENA_SMALL, libc::MADV_NOHUGEPAGE);
-        libc::madvise(
-            start.cast::<u8>().add(LEAN_ARENA_SMALL).cast(),
-            size - LEAN_ARENA_SMALL,
-            libc::MADV_HUGEPAGE,
-        );
-        if !manage_first_arena(start, size) {
+        libc::madvise(start, size, libc::MADV_NOHUGEPAGE);
+        if manage_first_arena(start, size) {
+            LEAN_LEN.store(size, std::sync::atomic::Ordering::Relaxed);
+            LEAN_AT.store(start as usize, std::sync::atomic::Ordering::Release);
+        } else {
             libc::munmap(start, size);
+        }
+    }
+}
+
+/// One look at the process for [`lean_look`]: when (microseconds into its
+/// life), its anonymous resident memory, and its count of import events.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LeanPoint {
+    at: u64,
+    anon: usize,
+    imports: u64,
+}
+
+/// What [`lean_look`] does after a look.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeanVerdict {
+    /// The heap is one huge pages pay for.
+    HugePages,
+    /// Measure growth from this look on.
+    Restart,
+    /// Keep measuring from where growth is measured from.
+    Wait,
+}
+
+/// Whether the heap at `now`, with growth measured from `from`, is one huge
+/// pages pay for: it has reached [`LEAN_HEAP`], or has grown by
+/// [`LEAN_BURST`] at [`LEAN_BURST`] a [`LEAN_WINDOW`] or faster with no
+/// import or JIT compile in between.
+///
+/// A program building a large structure takes a page fault for every 4 KiB
+/// of it without them, and such a heap is dense, so a huge page wastes
+/// little. A small program's heap is sparse and grows slowly (a megabyte
+/// every ten milliseconds while its code warms up, where the bench gate's
+/// `float_math` and `deque_ops` grow five times as fast), except through
+/// its imports, which every program runs and which are not counted, and
+/// its JIT compiles, which are not counted either. A compile's working
+/// memory comes and goes in a burst, on the JIT's worker thread (whose
+/// heap pages are its own) as often as not: `deltablue`'s first compiles
+/// read as fast growth in two runs of three, and the huge pages they then
+/// got took its peak from 29 to 36 MB.
+#[cfg(any(target_os = "linux", test))]
+fn lean_verdict(from: LeanPoint, now: LeanPoint) -> LeanVerdict {
+    if now.anon >= LEAN_HEAP {
+        return LeanVerdict::HugePages;
+    }
+    if from.imports != now.imports || now.anon < from.anon || now.at < from.at {
+        return LeanVerdict::Restart;
+    }
+    let (grown, since) = (now.anon - from.anon, now.at - from.at);
+    // (The rate as a product, so a look long after the last one counts for
+    // what it averaged.)
+    if grown >= LEAN_BURST
+        && grown as u128 * u128::from(LEAN_WINDOW) >= LEAN_BURST as u128 * u128::from(since)
+    {
+        LeanVerdict::HugePages
+    } else if since > LEAN_WINDOW {
+        LeanVerdict::Restart
+    } else {
+        LeanVerdict::Wait
+    }
+}
+
+/// Advise huge pages for the first arena on Linux, past its first
+/// [`LEAN_ARENA_SMALL`] bytes, once [`lean_verdict`] says the heap is one
+/// they pay for: `anon` is the process's anonymous resident memory, `at`
+/// microseconds into its life and after `imports` import events.
+#[cfg(target_os = "linux")]
+fn lean_look(anon: usize, at: u64, imports: usize) {
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+    if LEAN_AT.load(Relaxed) == 0 {
+        return;
+    }
+    let from = LeanPoint {
+        at: LEAN_FROM[0].load(Relaxed),
+        anon: LEAN_FROM[1].load(Relaxed) as usize,
+        imports: LEAN_FROM[2].load(Relaxed),
+    };
+    let now = LeanPoint {
+        at,
+        anon,
+        imports: imports as u64,
+    };
+    match lean_verdict(from, now) {
+        LeanVerdict::Wait => {}
+        LeanVerdict::Restart => {
+            LEAN_FROM[0].store(now.at, Relaxed);
+            LEAN_FROM[1].store(now.anon as u64, Relaxed);
+            LEAN_FROM[2].store(now.imports, Relaxed);
+        }
+        LeanVerdict::HugePages => {
+            let start = LEAN_AT.swap(0, AcqRel);
+            let len = LEAN_LEN.load(Relaxed);
+            if start != 0 && len > LEAN_ARENA_SMALL {
+                // SAFETY: advice on part of the mapping `reserve_lean_arena`
+                // made.
+                unsafe {
+                    libc::madvise(
+                        (start + LEAN_ARENA_SMALL) as *mut c_void,
+                        len - LEAN_ARENA_SMALL,
+                        libc::MADV_HUGEPAGE,
+                    );
+                }
+            }
         }
     }
 }
@@ -410,8 +769,99 @@ pub extern "C" fn configure() {
 /// Hand the calling thread's free pages back (the JIT worker's, between
 /// compiles): another thread's allocations can then take them. The compiles
 /// are also code the process has just finished running (see `memory`).
-extern "C" fn collect_thread_heap() {
+///
+/// Right after a compile (`settled` false) the pages go back to their
+/// arenas and stay resident for the purge delay, as any freed page does. A
+/// forced collection also purges every free range of every arena at once,
+/// the interpreter's thread's among them, and code warms up in bursts: with
+/// one after each compile, the next compile, a few milliseconds later,
+/// faulted its scratch memory in again page by page, and so did whatever
+/// the program had just freed (31 MiB purged over a 13 ms `pathlib` run
+/// that compiled fifteen functions, and 600 page faults for it; the eight
+/// short library runs took 3.6% less time without). Once the worker has
+/// had nothing to do for a while (`settled`), the burst is over and the
+/// memory goes back to the system.
+///
+/// (On Linux those purges had a side effect a small program's peak relied
+/// on: each one broke up the huge pages its sparse heap had been given.
+/// See [`reserve_lean_arena`] for what keeps the peak down instead.)
+extern "C" fn collect_thread_heap(settled: bool) {
     // SAFETY: collects the calling thread's own heap.
-    unsafe { mi_collect(true) };
+    unsafe { mi_collect(settled) };
     crate::memory::tick();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{lean_verdict, LeanPoint, LeanVerdict, LEAN_BURST, LEAN_HEAP, LEAN_WINDOW};
+
+    const MIB: usize = 1 << 20;
+
+    fn point(at_ms: u64, anon: usize, imports: u64) -> LeanPoint {
+        LeanPoint {
+            at: at_ms * 1000,
+            anon,
+            imports,
+        }
+    }
+
+    #[test]
+    fn a_large_heap_takes_huge_pages() {
+        let from = point(10, 4 * MIB, 40);
+        assert_eq!(
+            lean_verdict(from, point(500, LEAN_HEAP, 90)),
+            LeanVerdict::HugePages
+        );
+        assert_eq!(
+            lean_verdict(from, point(500, LEAN_HEAP - 1, 40)),
+            LeanVerdict::Restart
+        );
+    }
+
+    #[test]
+    fn fast_growth_takes_huge_pages() {
+        let from = point(10, 4 * MIB, 40);
+        // Two megabytes in four milliseconds.
+        assert_eq!(
+            lean_verdict(from, point(14, 4 * MIB + LEAN_BURST, 40)),
+            LeanVerdict::HugePages
+        );
+        // A look that comes late counts for the rate it averaged: six
+        // megabytes over eight milliseconds.
+        assert_eq!(
+            lean_verdict(from, point(18, 10 * MIB, 40)),
+            LeanVerdict::HugePages
+        );
+        // Not yet a burst's worth.
+        assert_eq!(
+            lean_verdict(from, point(12, 5 * MIB, 40)),
+            LeanVerdict::Wait
+        );
+    }
+
+    #[test]
+    fn slow_growth_and_imports_stay_lean() {
+        let from = point(10, 4 * MIB, 40);
+        // Code warming up: a megabyte every ten milliseconds.
+        assert_eq!(
+            lean_verdict(from, point(30, 6 * MIB, 40)),
+            LeanVerdict::Restart
+        );
+        // The same two megabytes with an import in between.
+        assert_eq!(
+            lean_verdict(from, point(14, 6 * MIB, 41)),
+            LeanVerdict::Restart
+        );
+        // A heap that shrank is measured afresh.
+        assert_eq!(
+            lean_verdict(from, point(12, 3 * MIB, 40)),
+            LeanVerdict::Restart
+        );
+        // Within the window, below the rate: keep measuring.
+        let window_ms = LEAN_WINDOW / 1000;
+        assert_eq!(
+            lean_verdict(from, point(10 + window_ms, 4 * MIB + LEAN_BURST - 1, 40)),
+            LeanVerdict::Wait
+        );
+    }
 }

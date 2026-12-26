@@ -23,6 +23,9 @@
 //! * `load(file)` / `loads(bytes)`.
 //! * `version` — the protocol version; 5 (RFC 0077 WS9).
 
+use std::borrow::Cow;
+
+use crate::fasthash::{FxHashMap, FxHashSet};
 use crate::sync::Rc;
 use crate::sync::RefCell;
 
@@ -192,6 +195,12 @@ fn loads_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runt
         std::slice::from_ref(args.first().expect("checked above")),
     )?;
     let allow_code = allow_code_kw(kwargs, "loads")?;
+    // (A module from a `.pyc` WeavePy wrote: see `pycache`.)
+    if allow_code && bytes.first().is_some_and(|b| b & !FLAG_REF == TYPE_CODE) {
+        if let Some(code) = crate::pycache::from_native_tail(&bytes, None) {
+            return Ok(Object::Code(Rc::new(code)));
+        }
+    }
     let mut reader = MarshalReader::from_bytes(&bytes, allow_code);
     reader.read_value()
 }
@@ -256,6 +265,18 @@ pub fn b_loads(args: &[Object]) -> Result<Object, RuntimeError> {
 /// (test_marshal `test_recursion_limit` / `test_loads_recursion`).
 const MAX_MARSHAL_STACK_DEPTH: usize = 2000;
 
+/// The writer's maps from an object's identity: its allocation's address
+/// or a scalar's fixed id, neither of them a caller's to choose, so the
+/// address hasher does (the default one's SipHash was most of what
+/// `dumps` of a list of small ints took).
+type IdMap = std::collections::HashMap<
+    u64,
+    u32,
+    std::hash::BuildHasherDefault<crate::fasthash::ObjectIdHasher>,
+>;
+type IdSet =
+    std::collections::HashSet<u64, std::hash::BuildHasherDefault<crate::fasthash::ObjectIdHasher>>;
+
 struct MarshalWriter {
     buf: Vec<u8>,
     depth: usize,
@@ -266,14 +287,14 @@ struct MarshalWriter {
     /// occurrence is written as `TYPE_REF idx` — this is what makes
     /// recursive containers marshallable and preserves aliasing
     /// (test_marshal.InstancingTestCase).
-    refs: std::collections::HashMap<u64, u32>,
+    refs: IdMap,
     /// Identities of the code and slice objects whose bodies are still
     /// being written. CPython 3.14 (`w_ref`/`w_complete`) tags these two
     /// kinds as incomplete until their children are out: the reader
     /// builds them only after their parts, so a back-reference from
     /// inside would land on an unfilled slot — `dumps` raises "cannot
     /// marshal recursion slice objects" instead.
-    in_progress: std::collections::HashSet<u64>,
+    in_progress: IdSet,
     /// Strong clones of every ref-registered object. Identity is the
     /// allocation address, so a registered temporary (e.g. the tuples
     /// `write_code` synthesizes) must stay alive for the whole dump or
@@ -310,8 +331,8 @@ impl MarshalWriter {
             depth: 0,
             version,
             allow_code,
-            refs: std::collections::HashMap::new(),
-            in_progress: std::collections::HashSet::new(),
+            refs: IdMap::default(),
+            in_progress: IdSet::default(),
             keepalive: Vec::new(),
             plan: None,
             next_ref: 0,
@@ -358,6 +379,17 @@ impl MarshalWriter {
         let r = self.write_dispatch(value);
         self.depth -= 1;
         r
+    }
+
+    /// Make room for the identities of a container's `n` items, which
+    /// are about to be written: growing the map a doubling at a time
+    /// re-placed every identity in it at each.
+    fn expect_refs(&mut self, n: usize) {
+        if self.version >= 3 && self.plan.is_none() {
+            let n = n.min(1 << 16);
+            self.refs.reserve(n);
+            self.keepalive.reserve(n);
+        }
     }
 
     fn write_dispatch(&mut self, value: &Object) -> Result<(), RuntimeError> {
@@ -442,7 +474,7 @@ impl MarshalWriter {
     fn write_planned(&mut self, value: &Object) -> Result<(), RuntimeError> {
         let forced = std::mem::take(&mut self.force_flag_next);
         let unshared = std::mem::take(&mut self.force_unshared_next);
-        let key = ConstKey::of_ctx(
+        let key = Key::of_ctx(
             value,
             self.force_interned,
             self.plan.as_ref().map(|p| &*p.strings),
@@ -511,8 +543,9 @@ impl MarshalWriter {
             let mut sub = MarshalWriter::new(self.version, self.allow_code);
             sub.plan = self.plan.as_ref().map(|p| CodePlan {
                 shared: Rc::clone(&p.shared),
-                refs: std::collections::HashMap::new(),
+                refs: FxHashMap::default(),
                 strings: Rc::clone(&p.strings),
+                consts: Rc::clone(&p.consts),
             });
             sub.force_flag_next = true;
             sub.write_value(&item)?;
@@ -549,7 +582,7 @@ impl MarshalWriter {
     /// is the empty-bytes singleton.
     fn write_kinds_bytes(&mut self, kinds: &[u8]) -> Result<(), RuntimeError> {
         if self.plan.is_none() || kinds.is_empty() {
-            return self.write_table_bytes(&Object::new_bytes(kinds.to_vec()));
+            return self.write_table_bytes(&Object::new_bytes(kinds));
         }
         self.write_byte(TYPE_STRING);
         self.write_int(kinds.len() as i32);
@@ -678,6 +711,7 @@ impl MarshalWriter {
                     self.write_byte(TYPE_TUPLE | flag);
                     self.write_int(items.len() as i32);
                 }
+                self.expect_refs(items.len());
                 for item in items.iter() {
                     self.write_value(item)?;
                 }
@@ -686,6 +720,7 @@ impl MarshalWriter {
                 let items = items.borrow();
                 self.write_byte(TYPE_LIST | flag);
                 self.write_int(items.len() as i32);
+                self.expect_refs(items.len());
                 for item in items.iter() {
                     self.write_value(item)?;
                 }
@@ -693,6 +728,7 @@ impl MarshalWriter {
             Object::Dict(d) => {
                 self.write_byte(TYPE_DICT | flag);
                 let d = d.borrow();
+                self.expect_refs(2 * d.len());
                 for (k, v) in d.iter() {
                     self.write_value(&k.0)?;
                     self.write_value(v)?;
@@ -810,13 +846,11 @@ impl MarshalWriter {
         } else {
             self.write_value(&Object::new_bytes(cp.co_code.clone()))?;
         }
-        let consts: Vec<Object> = co
-            .constants
-            .iter()
-            .cloned()
-            .map(crate::constant_to_object_public)
-            .collect();
-        self.write_value(&Object::new_tuple(consts))?;
+        let made = self
+            .plan
+            .as_ref()
+            .and_then(|p| p.consts.get(&(std::ptr::from_ref(co) as usize)).cloned());
+        self.write_value(&made.unwrap_or_else(|| consts_tuple(co)))?;
         self.write_interned_str(&strs_to_tuple(&co.names))?;
         // `codegen_leave_annotations_scope` rebuilds an `__annotate__`
         // code object's `co_localsplusnames` (`.format` -> `format`) as a
@@ -875,14 +909,52 @@ enum ConstKey {
     Float(u64),
     Complex(u64, u64),
     Bytes(Vec<u8>),
-    Tuple(Vec<ConstKey>),
-    FrozenSet(Vec<ConstKey>),
-    Slice(Box<ConstKey>, Box<ConstKey>, Box<ConstKey>),
+    Tuple(Vec<Key>),
+    FrozenSet(Vec<Key>),
+    Slice(Key, Key, Key),
     Code(usize),
 }
 
-impl ConstKey {
-    fn of(value: &Object) -> Option<ConstKey> {
+/// A [`ConstKey`] with its hash, taken once: a container's key holds its
+/// elements' keys, and each is looked up, counted and kept several times.
+#[derive(Clone, Debug)]
+struct Key(std::rc::Rc<(u64, ConstKey)>);
+
+impl Key {
+    fn new(key: ConstKey) -> Self {
+        let hash = std::hash::BuildHasher::hash_one(&crate::fasthash::FxBuildHasher, &key);
+        Self(std::rc::Rc::new((hash, key)))
+    }
+}
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        std::rc::Rc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
+impl Eq for Key {}
+
+impl std::hash::Hash for Key {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.0 .0);
+    }
+}
+
+impl PartialOrd for Key {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Key {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0 .1.cmp(&other.0 .1)
+    }
+}
+
+impl Key {
+    fn of(value: &Object) -> Option<Key> {
         Self::of_ctx(value, false, None)
     }
 
@@ -891,8 +963,8 @@ impl ConstKey {
     /// `co_qualname`), so its strings are interned whatever their
     /// characters. `rules`: the compilation's string facts, deciding
     /// which constant strings CPython ends up interning.
-    fn of_ctx(value: &Object, interned: bool, rules: Option<&StringRules>) -> Option<ConstKey> {
-        Some(match value {
+    fn of_ctx(value: &Object, interned: bool, rules: Option<&StringRules>) -> Option<Key> {
+        Some(Key::new(match value {
             Object::None => ConstKey::None,
             Object::Bool(b) => ConstKey::Bool(*b),
             Object::Str(s) => {
@@ -924,22 +996,20 @@ impl ConstKey {
             Object::Tuple(items) => ConstKey::Tuple(
                 items
                     .iter()
-                    .map(|x| ConstKey::of_ctx(x, interned, rules))
+                    .map(|x| Key::of_ctx(x, interned, rules))
                     .collect::<Option<_>>()?,
             ),
             Object::FrozenSet(s) => {
                 let mut keys = s
                     .iter()
-                    .map(|k| ConstKey::of_ctx(&k.0, interned, rules))
+                    .map(|k| Key::of_ctx(&k.0, interned, rules))
                     .collect::<Option<Vec<_>>>()?;
                 keys.sort();
                 ConstKey::FrozenSet(keys)
             }
-            Object::Slice(s) => ConstKey::Slice(
-                Box::new(ConstKey::of(&s.start)?),
-                Box::new(ConstKey::of(&s.stop)?),
-                Box::new(ConstKey::of(&s.step)?),
-            ),
+            Object::Slice(s) => {
+                ConstKey::Slice(Key::of(&s.start)?, Key::of(&s.stop)?, Key::of(&s.step)?)
+            }
             Object::Code(c) => ConstKey::Code(Rc::as_ptr(c) as usize),
             Object::Instance(inst)
                 if Rc::ptr_eq(
@@ -950,13 +1020,13 @@ impl ConstKey {
                 ConstKey::Ellipsis
             }
             _ => return None,
-        })
+        }))
     }
 
     /// The immediate constituents the compiler's `merge_consts_recursive`
     /// descends into (tuple and frozenset elements).
-    fn children(&self) -> &[ConstKey] {
-        match self {
+    fn children(&self) -> &[Key] {
+        match &self.0 .1 {
             ConstKey::Tuple(xs) | ConstKey::FrozenSet(xs) => xs,
             _ => &[],
         }
@@ -972,9 +1042,23 @@ impl ConstKey {
 /// occur more than once; `refs` the slot each flagged value was written
 /// at.
 struct CodePlan {
-    shared: Rc<std::collections::HashSet<ConstKey>>,
-    refs: std::collections::HashMap<ConstKey, u32>,
+    shared: Rc<FxHashSet<Key>>,
+    refs: FxHashMap<Key, u32>,
     strings: Rc<StringRules>,
+    /// Each code object's `co_consts` as values, by its address (the tree
+    /// is held by the dump's root): made once for the three walks.
+    consts: Rc<FxHashMap<usize, Object>>,
+}
+
+/// A code object's `co_consts` tuple.
+fn consts_tuple(co: &CodeObject) -> Object {
+    Object::new_tuple(
+        co.constants
+            .iter()
+            .cloned()
+            .map(crate::constant_to_object_public)
+            .collect(),
+    )
 }
 
 /// Which strings of a compilation CPython ends up interning, and which
@@ -993,10 +1077,10 @@ struct CodePlan {
 struct StringRules {
     /// Every identifier of the tree (parser-interned before any code
     /// object existed).
-    identifiers: std::collections::HashSet<String>,
+    identifiers: FxHashSet<String>,
     /// Non-name-character string values whose canonical object is
     /// interned.
-    interned_consts: std::collections::HashSet<String>,
+    interned_consts: FxHashSet<String>,
 }
 
 impl StringRules {
@@ -1022,16 +1106,22 @@ impl StringRules {
 static STARTUP_INTERNED: &str = include_str!("cpython314_startup_interned.txt");
 
 fn startup_interned(name: &str) -> bool {
-    STARTUP_INTERNED
-        .lines()
-        .filter(|l| !l.starts_with('#'))
-        .any(|l| l == name)
+    static NAMES: std::sync::OnceLock<FxHashSet<&'static str>> = std::sync::OnceLock::new();
+    NAMES
+        .get_or_init(|| {
+            STARTUP_INTERNED
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+                .collect()
+        })
+        .contains(name)
 }
 
 impl CodePlan {
     fn for_code(co: &Rc<CodeObject>) -> Self {
         let mut scan = Scan::default();
         scan.unit(co);
+        let consts = std::mem::take(&mut scan.consts);
         let strings = StringRules {
             identifiers: scan.identifiers,
             interned_consts: scan
@@ -1040,8 +1130,8 @@ impl CodePlan {
                 .filter_map(|(v, interned)| interned.then_some(v))
                 .collect(),
         };
-        let mut counts: std::collections::HashMap<ConstKey, u32> = std::collections::HashMap::new();
-        Self::count_code(co, &strings, &mut counts);
+        let mut counts: FxHashMap<Key, u32> = FxHashMap::default();
+        Self::count_code(co, &strings, &consts, &mut counts);
         Self {
             shared: Rc::new(
                 counts
@@ -1049,8 +1139,9 @@ impl CodePlan {
                     .filter_map(|(k, n)| (n > 1).then_some(k))
                     .collect(),
             ),
-            refs: std::collections::HashMap::new(),
+            refs: FxHashMap::default(),
             strings: Rc::new(strings),
+            consts: Rc::new(consts),
         }
     }
 
@@ -1076,7 +1167,7 @@ impl CodePlan {
     /// `merge_consts_recursive`: a container already in the cache is
     /// replaced wholesale, so its elements are only merged (counted) the
     /// first time the container is seen.
-    fn count(key: ConstKey, counts: &mut std::collections::HashMap<ConstKey, u32>) {
+    fn count(key: Key, counts: &mut FxHashMap<Key, u32>) {
         let n = counts.entry(key.clone()).or_insert(0);
         *n += 1;
         if *n == 1 {
@@ -1089,32 +1180,36 @@ impl CodePlan {
     fn count_code(
         co: &Rc<CodeObject>,
         strings: &StringRules,
-        counts: &mut std::collections::HashMap<ConstKey, u32>,
+        made: &FxHashMap<usize, Object>,
+        counts: &mut FxHashMap<Key, u32>,
     ) {
         let cp = co.to_cpython();
-        let consts: Vec<Object> = co
-            .constants
-            .iter()
+        let consts = made
+            .get(&(Rc::as_ptr(co) as usize))
             .cloned()
-            .map(crate::constant_to_object_public)
-            .collect();
-        if let Some(k) = ConstKey::of_ctx(&Object::new_tuple(consts.clone()), false, Some(strings))
-        {
+            .unwrap_or_else(|| consts_tuple(co));
+        if let Some(k) = Key::of_ctx(&consts, false, Some(strings)) {
             Self::count(k, counts);
         }
-        if let Some(k) = ConstKey::of_ctx(&strs_to_tuple(&co.names), true, None) {
+        if let Some(k) = Key::of_ctx(&strs_to_tuple(&co.names), true, None) {
             Self::count(k, counts);
         }
         if !Self::is_annotate(co) {
-            if let Some(k) = ConstKey::of_ctx(&strs_to_tuple(&cp.localsplusnames), true, None) {
+            if let Some(k) = Key::of_ctx(&strs_to_tuple(&cp.localsplusnames), true, None) {
                 Self::count(k, counts);
             }
         }
-        Self::count(ConstKey::Bytes(cp.co_linetable.clone()), counts);
-        Self::count(ConstKey::Bytes(cp.co_exceptiontable.clone()), counts);
-        for c in &consts {
+        Self::count(Key::new(ConstKey::Bytes(cp.co_linetable.clone())), counts);
+        Self::count(
+            Key::new(ConstKey::Bytes(cp.co_exceptiontable.clone())),
+            counts,
+        );
+        let Object::Tuple(consts) = &consts else {
+            return;
+        };
+        for c in consts.iter() {
             if let Object::Code(inner) = c {
-                Self::count_code(inner, strings, counts);
+                Self::count_code(inner, strings, made, counts);
             }
         }
     }
@@ -1123,14 +1218,16 @@ impl CodePlan {
 /// The registration-order walk behind [`StringRules`].
 #[derive(Default)]
 struct Scan {
-    identifiers: std::collections::HashSet<String>,
+    identifiers: FxHashSet<String>,
     /// Value -> whether the first object registered for it is interned.
     /// Only non-name-character strings are tracked (the others are
     /// interned regardless).
-    canonical: std::collections::HashMap<String, bool>,
+    canonical: FxHashMap<String, bool>,
     /// `co_qualname` of every code object created so far (units finish,
     /// and `init_code` interns their qualname, in post-order).
-    qualnames_done: std::collections::HashSet<String>,
+    qualnames_done: FxHashSet<String>,
+    /// See [`CodePlan::consts`].
+    consts: FxHashMap<usize, Object>,
 }
 
 impl Scan {
@@ -1143,12 +1240,11 @@ impl Scan {
 
     fn unit(&mut self, co: &Rc<CodeObject>) {
         let cp = co.to_cpython();
-        let consts: Vec<Object> = co
-            .constants
-            .iter()
-            .cloned()
-            .map(crate::constant_to_object_public)
-            .collect();
+        let made = consts_tuple(co);
+        self.consts.insert(Rc::as_ptr(co) as usize, made.clone());
+        let Object::Tuple(consts) = &made else {
+            return;
+        };
         // Class names pushed for `__build_class__` are the parser's
         // (interned) identifier objects.
         let class_names: Vec<&str> = consts
@@ -1158,7 +1254,7 @@ impl Scan {
                 _ => None,
             })
             .collect();
-        for c in &consts {
+        for c in consts.iter() {
             match c {
                 Object::Str(s) => {
                     let text: &str = s;
@@ -1345,16 +1441,26 @@ impl<'a> MarshalReader<'a> {
     /// Read exactly `n` bytes from the source. A stream that hands back
     /// *more* than requested is corrupt (CPython raises ValueError,
     /// test_bad_reader); one that hands back fewer is truncated.
-    fn take(&mut self, n: usize) -> Result<Vec<u8>, RuntimeError> {
+    ///
+    /// (An in-memory source lends the bytes: most reads are of one byte or
+    /// four, and a copy of each on the heap was most of what `loads` took.)
+    #[inline]
+    fn take(&mut self, n: usize) -> Result<Cow<'a, [u8]>, RuntimeError> {
+        if let MarshalSrc::Bytes { bytes, pos } = &mut self.src {
+            let bytes: &'a [u8] = bytes;
+            let end = pos.checked_add(n);
+            let Some(out) = end.and_then(|end| bytes.get(*pos..end)) else {
+                return Err(Self::truncated_error());
+            };
+            *pos += n;
+            return Ok(Cow::Borrowed(out));
+        }
+        self.take_from_file(n).map(Cow::Owned)
+    }
+
+    fn take_from_file(&mut self, n: usize) -> Result<Vec<u8>, RuntimeError> {
         match &mut self.src {
-            MarshalSrc::Bytes { bytes, pos } => {
-                if *pos + n > bytes.len() {
-                    return Err(Self::truncated_error());
-                }
-                let out = bytes[*pos..*pos + n].to_vec();
-                *pos += n;
-                Ok(out)
-            }
+            MarshalSrc::Bytes { .. } => Err(Self::truncated_error()),
             MarshalSrc::NativeFile { file } => {
                 let data = file.read_bytes(Some(n))?;
                 if data.len() < n {
@@ -1431,7 +1537,7 @@ impl<'a> MarshalReader<'a> {
         Ok(u16::from_le_bytes([b[0], b[1]]))
     }
 
-    fn read_n_bytes(&mut self, n: usize) -> Result<Vec<u8>, RuntimeError> {
+    fn read_n_bytes(&mut self, n: usize) -> Result<Cow<'a, [u8]>, RuntimeError> {
         self.take(n)
     }
 
@@ -1587,9 +1693,15 @@ impl<'a> MarshalReader<'a> {
                 // CPython reads unicode with surrogatepass, so WTF-8 bytes
                 // carrying lone surrogates rebuild an `Object::WStr`; pure
                 // UTF-8 folds back to `Object::Str`.
-                let s =
-                    crate::stdlib::codecs_mod::decode_bytes_obj(&bytes, "utf-8", "surrogatepass")
-                        .map_err(|_| value_error("bad marshal string"))?;
+                let s = match std::str::from_utf8(&bytes) {
+                    Ok(text) => Object::Str(crate::shared_value::SharedStr::from(text)),
+                    Err(_) => crate::stdlib::codecs_mod::decode_bytes_obj(
+                        &bytes,
+                        "utf-8",
+                        "surrogatepass",
+                    )
+                    .map_err(|_| value_error("bad marshal string"))?,
+                };
                 if matches!(tag, TYPE_INTERNED | TYPE_ASCII_INTERNED) {
                     intern_loaded(s)
                 } else {
@@ -1599,12 +1711,12 @@ impl<'a> MarshalReader<'a> {
             TYPE_SHORT_ASCII | TYPE_SHORT_ASCII_INTERNED => {
                 let len = self.read_byte()? as usize;
                 let bytes = self.read_n_bytes(len)?;
-                let s =
-                    String::from_utf8(bytes).map_err(|_| value_error("bad marshal short ascii"))?;
+                let s = std::str::from_utf8(&bytes)
+                    .map_err(|_| value_error("bad marshal short ascii"))?;
                 if tag == TYPE_SHORT_ASCII_INTERNED {
-                    crate::stdlib::sys::intern_name(&s)
+                    crate::stdlib::sys::intern_name(s)
                 } else {
-                    Object::from_str(s)
+                    Object::Str(crate::shared_value::SharedStr::from(s))
                 }
             }
             TYPE_TUPLE | TYPE_SMALL_TUPLE => {
@@ -1743,7 +1855,7 @@ impl<'a> MarshalReader<'a> {
             filename: string_of(&filename, "co_filename")?.into(),
             body: weavepy_compiler::CodeBody {
                 caches: CacheTable::with_len(decoded.instructions.len()),
-                instructions: decoded.instructions,
+                instructions: decoded.instructions.into(),
                 constants,
                 names: tuple_of_strings(&names, "co_names")?
                     .iter()

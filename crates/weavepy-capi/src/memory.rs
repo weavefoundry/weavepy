@@ -19,6 +19,8 @@
 //! needs no size bookkeeping, so any pointer from any malloc-family
 //! source is freeable everywhere.
 
+use std::cell::Cell;
+
 extern "C" {
     fn malloc(size: usize) -> *mut std::ffi::c_void;
     fn calloc(nelem: usize, elsize: usize) -> *mut std::ffi::c_void;
@@ -82,8 +84,120 @@ pub unsafe extern "C" fn PyMem_RawFree(p: *mut std::ffi::c_void) {
     unsafe { PyMem_Free(p) };
 }
 
+/// The largest block [`Spares`] keeps, in words.
+const SPARE_WORDS: usize = 32;
+/// How many blocks of a size it keeps.
+const SPARES_EACH: u8 = 16;
+
+/// Blocks that dead objects of extensions leave for the next ones, as the
+/// interpreter's own allocator does for CPython: a program that computes
+/// with an array library's numbers makes and drops one at every operation.
+/// They're all `malloc`'s, so whatever takes one may `free` it.
+struct Spares {
+    /// The object whose `tp_dealloc` runs, which no table of the bridge has,
+    /// and the words its type says it takes at least.
+    dying: Cell<(usize, usize)>,
+    /// By size in words: the first block, which holds the next one's
+    /// address, and how many there are.
+    lists: [Cell<(usize, u8)>; SPARE_WORDS + 1],
+}
+
+impl Drop for Spares {
+    fn drop(&mut self) {
+        for list in &self.lists {
+            let (mut at, _) = list.replace((0, SPARES_EACH));
+            while at != 0 {
+                // SAFETY: a block kept by `keep_spare`, its first word the
+                // next one's address.
+                unsafe {
+                    let next = (at as *const usize).read();
+                    free(at as *mut std::ffi::c_void);
+                    at = next;
+                }
+            }
+        }
+    }
+}
+
+thread_local! {
+    static SPARES: Spares = const {
+        Spares {
+            dying: Cell::new((0, 0)),
+            lists: [const { Cell::new((0, 0)) }; SPARE_WORDS + 1],
+        }
+    };
+}
+
+/// Run `dealloc` of `p`, an extension's own object: the block it gives back
+/// with `PyObject_Free` is known to be no object of the bridge's, and how
+/// large it is at least.
+///
+/// # Safety
+/// `p` must be live, of a type whose `tp_dealloc` is `dealloc`, and no
+/// object or body of the bridge's.
+pub(crate) unsafe fn dealloc_own(
+    p: *mut crate::object::PyObject,
+    dealloc: unsafe extern "C" fn(*mut crate::object::PyObject),
+) {
+    let ty = unsafe { (*p).ob_type };
+    let size = unsafe { (*ty).tp_basicsize }.max(0) as usize;
+    let finalizes = !unsafe { (*ty).tp_finalize }.is_null();
+    // (An object that owns others may drop them on its way, each of which
+    // takes the note: the outer one's is put back.)
+    let before = SPARES.try_with(|s| s.dying.replace((p as usize, size / 8)));
+    unsafe { dealloc(p) };
+    if let Ok(before) = before {
+        let _ = SPARES.try_with(|s| s.dying.set(before));
+    }
+    if finalizes {
+        crate::instance::forget_finalized(p);
+    }
+}
+
+/// Whether `p` is the object whose `tp_dealloc` runs (see [`dealloc_own`]):
+/// its block is kept for another, or freed.
+#[inline]
+unsafe fn keep_spare(p: *mut std::ffi::c_void) -> bool {
+    SPARES
+        .try_with(|s| {
+            let (dying, words) = s.dying.get();
+            if dying != p as usize {
+                return false;
+            }
+            s.dying.set((0, 0));
+            if let Some(list) = s.lists.get(words).filter(|_| words >= 2) {
+                let (first, n) = list.get();
+                if n < SPARES_EACH {
+                    // SAFETY: the block is the caller's to free, and two
+                    // words long at least.
+                    unsafe { p.cast::<usize>().write(first) };
+                    list.set((p as usize, n + 1));
+                    return true;
+                }
+            }
+            unsafe { free(p) };
+            true
+        })
+        .unwrap_or(false)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_Malloc(n: usize) -> *mut std::ffi::c_void {
+    let words = n.div_ceil(8);
+    if words <= SPARE_WORDS {
+        let spare = SPARES.try_with(|s| {
+            let list = &s.lists[words];
+            let (first, n) = list.get();
+            if first != 0 {
+                // SAFETY: a block kept by `keep_spare`.
+                list.set((unsafe { (first as *const usize).read() }, n - 1));
+            }
+            first
+        });
+        if let Ok(at @ 1..) = spare {
+            return at as *mut std::ffi::c_void;
+        }
+    }
     unsafe { PyMem_Malloc(n) }
 }
 
@@ -110,9 +224,21 @@ pub unsafe extern "C" fn PyObject_Free(p: *mut std::ffi::c_void) {
     // negative-offset prefix) would corrupt the heap. The check is strict
     // (mirror magic + `Weak` back-ref), so it never mistakes a genuine
     // `PyObject_Free` scratch buffer for one.
-    if !p.is_null() && unsafe { crate::mirror::is_instance_body(p as *mut crate::object::PyObject) }
-    {
-        crate::instance::note_body_free_consented(p as usize);
+    if p.is_null() || unsafe { keep_spare(p) } {
+        return;
+    }
+    if crate::instance::note_body_free_consented(p as usize) {
+        return;
+    }
+    // (Asked first: `p` may be any block at all, and only one of WeavePy's
+    // own is known to begin as an object does. A Cython array frees its
+    // shape and strides this way, and the word where an object has its type
+    // is a stride there.)
+    if !crate::object::is_weavepy_owned(p as *mut crate::object::PyObject) {
+        unsafe { PyMem_Free(p) };
+        return;
+    }
+    if unsafe { crate::mirror::is_instance_body(p as *mut crate::object::PyObject) } {
         return;
     }
     // A WeavePy-minted *object* (box or mirror) must never reach the raw
@@ -121,11 +247,7 @@ pub unsafe extern "C" fn PyObject_Free(p: *mut std::ffi::c_void) {
     // chain (`_Py_Dealloc` → extension dealloc → `tp_free` == this
     // function) can land one here; route it through the owning release
     // path instead.
-    if !p.is_null() && crate::object::is_weavepy_owned(p as *mut crate::object::PyObject) {
-        unsafe { crate::object::free_owned_storage(p as *mut crate::object::PyObject) };
-        return;
-    }
-    unsafe { PyMem_Free(p) };
+    unsafe { crate::object::free_owned_storage(p as *mut crate::object::PyObject) };
 }
 
 // `Py_AtExit` lives in `crate::embed` since RFC 0075: registered

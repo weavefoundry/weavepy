@@ -126,7 +126,18 @@ pub enum SlotTag {
     /// binds the callee's default there before anything reads it. Only
     /// ever appears in a call marshal buffer under [`CALL_GAPS`].
     Default = 7,
+    /// A code point → the `str` of that one character (see
+    /// [`JitType::Char`]). Only in spills and locals.
+    Char = 8,
 }
+
+/// Set in the element tag `wpjit_build_list` is given for a list of lists:
+/// the rest is the tag of the rows' own elements.
+pub const ROWS_OF: i64 = 1 << 8;
+
+/// Set in the pin `wpjit_list_repeat` is given for a list only the
+/// expression holds: the result may take its place.
+pub const REPEAT_IN_PLACE: i64 = 1 << 32;
 
 /// Set in a `wpjit_call_py` argument count when some marshaled slots
 /// are tagged [`SlotTag::Default`].
@@ -137,6 +148,10 @@ pub const CALL_GAPS: u32 = 1 << 31;
 /// two can run code (see `TOp::GuardMethod`), so the call helper checks
 /// the receiver itself and resolves a miss generically.
 pub const METHOD_GUARD_AT_CALL: u32 = 1 << 31;
+
+/// Set in the token the in-line body lookup is asked with for a plain call
+/// site: the rest is a callee token, not a method's.
+pub const INLINE_CALLEE: u32 = 1 << 29;
 
 /// Set in a [`crate::TOp::CallMethod`] token when the site resolved a
 /// native leaf method: its helper never runs Python on this activation's
@@ -162,6 +177,7 @@ impl SlotTag {
             5 => SlotTag::ObjPin,
             6 => SlotTag::None,
             7 => SlotTag::Default,
+            8 => SlotTag::Char,
             _ => SlotTag::Int,
         }
     }
@@ -196,6 +212,10 @@ pub struct ObjLayout {
     pub guard_ver: i32,
     pub guard_split_idx: i32,
     pub guard_slot_layout: i32,
+    /// A guard's hint (a word): the pin that held the value its site last
+    /// read into the object, `str` or `bytes` lane. A read that finds the
+    /// same value in the field takes that pin again in line.
+    pub guard_last_pin: i32,
     /// Object tags (the first byte of a value); a word payload is at 8, a
     /// `bool`'s at 1.
     pub tag_instance: u8,
@@ -203,6 +223,9 @@ pub struct ObjLayout {
     pub tag_float: u8,
     pub tag_bool: u8,
     pub tag_none: u8,
+    pub tag_str: u8,
+    pub tag_bytes: u8,
+    pub tag_list: u8,
     /// A class value's tag (its payload pointer is the class pointer).
     pub tag_type: u8,
     /// An instance value's payload pointer → the instance's class pointer,
@@ -260,6 +283,10 @@ pub struct ObjLayout {
     pub method_upd_inc: i32,
     pub method_upd_code_at: i32,
     pub method_upd_code: i32,
+    /// The slot layout's word (a word) of an update whose field is a
+    /// `__slots__` member: its index then carries [`SLOT_FIELD`] and is
+    /// the member's position in that layout, as an attribute guard's.
+    pub method_upd_layout: i32,
     /// Words (or a byte, for `dict_watchers`) that are nonzero while a
     /// call can't be skipped: an observer may be active, a dict watcher
     /// is, or a class may hold an exotic key.
@@ -273,6 +300,10 @@ pub struct ObjLayout {
     pub hot_gates: usize,
     pub recursion_limit: usize,
     pub ctx_depth_cell: i32,
+    /// An instance value's payload pointer → its strong count (a word).
+    pub inst_strong: i32,
+    /// The byte that is nonzero while counts need atomic updates.
+    pub counts_shared: usize,
     /// An instance value's payload pointer → its member slots' borrow
     /// counter (`i32`) and their storage word. While the slots are laid
     /// out over a class's names, the word's low three bits are clear and
@@ -302,6 +333,14 @@ pub fn set_obj_layout(layout: ObjLayout) {
 #[must_use]
 pub(crate) fn obj_layout() -> Option<&'static ObjLayout> {
     OBJ_LAYOUT.get()
+}
+
+/// Whether an object layout is published, and if so whether it covers
+/// member slots (see [`ObjLayout::slots_ok`]): what an embedder needs to
+/// tell which attribute sites compiled code handles in line.
+#[must_use]
+pub fn obj_layout_published() -> Option<bool> {
+    OBJ_LAYOUT.get().map(|l| l.slots_ok)
 }
 
 /// The exchange buffer the VM passes to a compiled frame.
@@ -589,8 +628,13 @@ pub(crate) fn cell_set_helper_addr() -> usize {
 /// - any other value — deopt at the header pc (element-shape
 ///   surprise, pin miss, or pin-cap pressure).
 ///
+/// `own` is the pin the loop keeps for its elements (see
+/// [`crate::lower::own_steps`]), which an object element is put in, or
+/// `-1` for a step without one, whose object gets a pin of its own.
+///
 /// Never runs Python code; same safety contract as [`ListGetHelper`].
-pub type ListNextHelper = unsafe extern "C" fn(frame: *mut JitFrame, pin: i64, idx: i64) -> i64;
+pub type ListNextHelper =
+    unsafe extern "C" fn(frame: *mut JitFrame, pin: i64, idx: i64, own: i64) -> i64;
 
 static LIST_NEXT_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -604,6 +648,43 @@ pub fn register_list_next_helper(next: ListNextHelper) {
 #[must_use]
 pub(crate) fn list_next_helper_addr() -> usize {
     LIST_NEXT_HELPER.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The embedder's *pin copy* helper: another pin for what the pin `pin`
+/// holds, a loop's own (see [`crate::lower::own_steps`]) that its next
+/// step refills (`-1`, `None`, stays); `into`, one of a local's own, when
+/// it isn't negative. Never fails, and never runs Python
+/// code; same safety contract as [`ListGetHelper`].
+pub type PinCopyHelper = unsafe extern "C" fn(frame: *mut JitFrame, pin: i64, into: i64) -> i64;
+
+static PIN_COPY_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Register the process-wide pin copy helper. Without one, no loop keeps
+/// a pin of its own.
+pub fn register_pin_copy_helper(copy: PinCopyHelper) {
+    PIN_COPY_HELPER.store(copy as usize, std::sync::atomic::Ordering::Release);
+}
+
+#[must_use]
+pub(crate) fn pin_copy_helper_addr() -> usize {
+    PIN_COPY_HELPER.load(std::sync::atomic::Ordering::Acquire)
+}
+
+static PIN_SETTLE_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Register the process-wide pin settling helper, of [`PinCopyHelper`]'s
+/// shape: `pin`, the result of the call just made, moves into the pin
+/// `into` that the local it's stored in keeps, when the call pinned it
+/// fresh, and what that held is let go of. Answers the pin that holds the
+/// value then: `into`, or `pin` when it stays. Without one, no local keeps
+/// a pin for the results of calls.
+pub fn register_pin_settle_helper(settle: PinCopyHelper) {
+    PIN_SETTLE_HELPER.store(settle as usize, std::sync::atomic::Ordering::Release);
+}
+
+#[must_use]
+pub(crate) fn pin_settle_helper_addr() -> usize {
+    PIN_SETTLE_HELPER.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// RFC 0071 WS6 — the embedder's pinned-`str` equality helper. Both
@@ -643,22 +724,89 @@ pub(crate) fn is_obj_helper_addr() -> usize {
     IS_OBJ_HELPER.load(std::sync::atomic::Ordering::Acquire)
 }
 static STR_LEN_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static BYTES_LEN_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static BYTES_GET_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Register the process-wide string/bytes read helpers (RFC 0071 WS6).
 /// Must precede the first compile of a frame containing `StrEq`,
-/// `StrLen`, `BytesLen`, or `BytesGetItem` ops.
-pub fn register_str_helpers(
-    eq: StrEqHelper,
-    str_len: StrLenHelper,
-    bytes_len: StrLenHelper,
-    bytes_get: BytesGetHelper,
-) {
+/// or `StrLen` ops.
+pub fn register_str_helpers(eq: StrEqHelper, str_len: StrLenHelper) {
     STR_EQ_HELPER.store(eq as usize, std::sync::atomic::Ordering::Release);
     STR_LEN_HELPER.store(str_len as usize, std::sync::atomic::Ordering::Release);
-    BYTES_LEN_HELPER.store(bytes_len as usize, std::sync::atomic::Ordering::Release);
-    BYTES_GET_HELPER.store(bytes_get as usize, std::sync::atomic::Ordering::Release);
+}
+
+static BUF_ITEMS_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Register the process-wide container-header helper: `(frame, pin,
+/// kind) -> items`, the address of the items of the pinned container,
+/// their count in `ret_bits`, or zero when the pin holds no container of
+/// that [`crate::ir::BufKind`]. It runs no Python code. Must precede the
+/// first compile of a frame containing `BufGet`, `BufSet` or `BufLen` ops.
+pub fn register_buf_items_helper(items: BytesGetHelper) {
+    BUF_ITEMS_HELPER.store(items as usize, std::sync::atomic::Ordering::Release);
+}
+
+/// Set in the kind passed to the container-header helper when what it's
+/// given is the address of the container's value (an instance's field)
+/// rather than a pin.
+pub const BUF_AT_ADDRESS: i64 = 1 << 8;
+
+#[must_use]
+pub(crate) fn buf_items_helper_addr() -> usize {
+    BUF_ITEMS_HELPER.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The `wpjit_char_str` helper (see [`crate::ir::TOp::CharToStr`]): the pin
+/// of the one-character string of a code point. It never fails and runs no
+/// Python code.
+///
+/// Beside it the `wpjit_char_is` helper: what a test of `str` (a
+/// [`crate::ir::StrMethod`]'s number) says of a character that isn't ASCII,
+/// 0 or 1, or the character a change of case makes it, negative where
+/// that's no single one.
+pub fn register_char_helpers(f: StrLenHelper, is: BytesGetHelper) {
+    CHAR_IS_HELPER.store(is as usize, std::sync::atomic::Ordering::Release);
+    CHAR_STR_HELPER.store(f as usize, std::sync::atomic::Ordering::Release);
+}
+
+#[must_use]
+pub(crate) fn char_str_helper_addr() -> usize {
+    CHAR_STR_HELPER.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[must_use]
+pub(crate) fn char_is_helper_addr() -> usize {
+    CHAR_IS_HELPER.load(std::sync::atomic::Ordering::Acquire)
+}
+
+static CHAR_IS_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static CHAR_STR_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static STR_ORD_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static STR_ORD_AT_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static STR_CHR_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Register the process-wide character helpers: `ord` of a pinned `str`
+/// (its one code point), `ord` of the character at an index of one, and
+/// `chr` of an int (the new `str`'s pin). A negative answer deopts. Must
+/// precede the first compile of a frame containing `StrOrd`, `StrOrdAt`
+/// or `StrChr` ops.
+pub fn register_str_char_helpers(ord: StrLenHelper, ord_at: BytesGetHelper, chr: StrLenHelper) {
+    STR_ORD_AT_HELPER.store(ord_at as usize, std::sync::atomic::Ordering::Release);
+    STR_CHR_HELPER.store(chr as usize, std::sync::atomic::Ordering::Release);
+    STR_ORD_HELPER.store(ord as usize, std::sync::atomic::Ordering::Release);
+}
+
+#[must_use]
+pub(crate) fn str_ord_helper_addr() -> usize {
+    STR_ORD_HELPER.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[must_use]
+pub(crate) fn str_ord_at_helper_addr() -> usize {
+    STR_ORD_AT_HELPER.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[must_use]
+pub(crate) fn str_chr_helper_addr() -> usize {
+    STR_CHR_HELPER.load(std::sync::atomic::Ordering::Acquire)
 }
 
 #[must_use]
@@ -669,16 +817,6 @@ pub(crate) fn str_eq_helper_addr() -> usize {
 #[must_use]
 pub(crate) fn str_len_helper_addr() -> usize {
     STR_LEN_HELPER.load(std::sync::atomic::Ordering::Acquire)
-}
-
-#[must_use]
-pub(crate) fn bytes_len_helper_addr() -> usize {
-    BYTES_LEN_HELPER.load(std::sync::atomic::Ordering::Acquire)
-}
-
-#[must_use]
-pub(crate) fn bytes_get_helper_addr() -> usize {
-    BYTES_GET_HELPER.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// RFC 0073 WS2 — key-lane discriminant passed to the dict helpers
@@ -805,6 +943,10 @@ pub type IterNextHelper =
 /// (a mixed-lane literal); each element boxes by its own tag and the
 /// result rides the object-element lane. Never runs Python code;
 /// same safety contract as [`ListGetHelper`].
+///
+/// For an empty list (`n` of 0), `none_fill` of 2 or more is two more than
+/// the items to make room for, and a negative one is less by one than the
+/// complement of the pin of a list with as many items as will come.
 pub type BuildListHelper =
     unsafe extern "C" fn(frame: *mut JitFrame, n: i64, elem_tag: i64, none_fill: i64) -> i64;
 
@@ -814,6 +956,9 @@ pub type BuildListHelper =
 /// lane, and return the pin index — or a negative value to deopt
 /// (cap pressure). Never runs Python code; same safety contract as
 /// [`ListGetHelper`].
+///
+/// For a tuple literal, `n` holds the pin of a list to append the tuple to,
+/// plus one, in its high half (0 for none); the answer is then 0.
 pub type BuildTupleHelper = unsafe extern "C" fn(frame: *mut JitFrame, n: i64) -> i64;
 
 /// RFC 0071 WS4 — the embedder's `list * int` helper: build the
@@ -1078,6 +1223,12 @@ pub type PollHelper = unsafe extern "C" fn(frame: *mut JitFrame) -> i64;
 /// is one register decrement + predictable branch per iteration.
 pub const JIT_POLL_STRIDE: i64 = 1024;
 
+/// What the slot of a local that isn't bound holds, in any lane: an exit
+/// leaves such a local unbound. (A quiet NaN whose payload no arithmetic
+/// makes; no pin index; as an int, a number some 2^53 short of the largest,
+/// which nothing arrives at but by chance, once in 2^64.)
+pub const UNSET_BITS: u64 = 0x7ff8_6b1d_93c5_e2a7;
+
 static POLL_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Register the process-wide eval-breaker poll helper (RFC 0067 WS2).
@@ -1338,6 +1489,16 @@ static FLOAT_FLOORDIV_HELPER: std::sync::atomic::AtomicUsize =
 static FLOAT_MOD_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static FLOAT_POW_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// `a ** b` of two machine integers, for native code: [`i64::MIN`] when
+/// the answer is the interpreter's to compute (a negative exponent's
+/// float, a result wider than the machine word, or `i64::MIN` itself).
+pub(crate) extern "C" fn int_pow(a: i64, b: i64) -> i64 {
+    u32::try_from(b)
+        .ok()
+        .and_then(|e| a.checked_pow(e))
+        .unwrap_or(i64::MIN)
+}
+
 /// Register the float `**` helper (libm `pow`, as the interpreter's
 /// `float_pow`). Must precede the first compile of a frame containing
 /// float `**` ops.
@@ -1364,6 +1525,36 @@ pub fn register_math_helpers(
     MATH_COS_HELPER.store(cos as usize, std::sync::atomic::Ordering::Release);
     FLOAT_FLOORDIV_HELPER.store(floordiv as usize, std::sync::atomic::Ordering::Release);
     FLOAT_MOD_HELPER.store(fmod as usize, std::sync::atomic::Ordering::Release);
+}
+
+/// The libm helpers of [`crate::MathFunc`]s past `sin` and `cos`.
+static MATH_UNARY_HELPERS: [std::sync::atomic::AtomicUsize; 4] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
+
+fn math_unary_slot(func: crate::ir::MathFunc) -> Option<&'static std::sync::atomic::AtomicUsize> {
+    use crate::ir::MathFunc as M;
+    let k = match func {
+        M::Exp => 0,
+        M::Log => 1,
+        M::Tan => 2,
+        M::Atan => 3,
+        _ => return None,
+    };
+    Some(&MATH_UNARY_HELPERS[k])
+}
+
+/// Register the libm function behind `func` (`exp`, `log`, `tan` or
+/// `atan`; the others have registrations of their own). Must precede the
+/// first compile of a frame that calls it.
+pub fn register_math_unary_helper(func: crate::ir::MathFunc, f: MathUnaryHelper) {
+    if let Some(slot) = math_unary_slot(func) {
+        slot.store(f as usize, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[must_use]
+pub(crate) fn math_unary_helper_addr(func: crate::ir::MathFunc) -> usize {
+    math_unary_slot(func).map_or(0, |s| s.load(std::sync::atomic::Ordering::Acquire))
 }
 
 #[must_use]
@@ -1481,6 +1672,24 @@ pub(crate) fn dyn_attr_get_helper_addr() -> usize {
 #[must_use]
 pub(crate) fn dyn_attr_set_helper_addr() -> usize {
     DYN_ATTR_SET_HELPER.load(std::sync::atomic::Ordering::Acquire)
+}
+
+static RELEASE_FRESH_HELPER: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Register the process-wide release helper ([`crate::ir::TOp::ReleaseFresh`]).
+/// Shape: `(frame, pin, reserved) -> status` (the [`ListGetHelper`]
+/// signature; `reserved` is unused, and so is the status). It gives the
+/// pin back when the call just before pinned it fresh and releasing the
+/// object runs no code; otherwise it leaves the pin. Must precede the
+/// first compile of a frame containing `ReleaseFresh` ops.
+pub fn register_release_fresh_helper(f: DynAttrHelper) {
+    RELEASE_FRESH_HELPER.store(f as usize, std::sync::atomic::Ordering::Release);
+}
+
+#[must_use]
+pub(crate) fn release_fresh_helper_addr() -> usize {
+    RELEASE_FRESH_HELPER.load(std::sync::atomic::Ordering::Acquire)
 }
 
 static TRUTH_HELPER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

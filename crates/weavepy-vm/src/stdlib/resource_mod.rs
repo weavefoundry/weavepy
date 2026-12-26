@@ -65,7 +65,12 @@ fn rlim_from_obj(obj: &Object) -> Result<u64, RuntimeError> {
             let low64 = low.to_u64().unwrap_or(0);
             (neg, fits, low64)
         }
-        _ => return Err(type_error("an integer is required")),
+        other => {
+            return Err(type_error(format!(
+                "'{}' object cannot be interpreted as an integer",
+                other.type_name()
+            )))
+        }
     };
     let infinity = rlim_infinity() as u64;
     if neg && (low64 != infinity || !fits_8_bytes) {
@@ -77,6 +82,18 @@ fn rlim_from_obj(obj: &Object) -> Result<u64, RuntimeError> {
         ));
     }
     Ok(low64)
+}
+
+/// CPython's `rlim2py`: a limit as an `int`, "no limit" as the module's
+/// `RLIM_INFINITY`.
+fn rlim_to_obj(limit: u64) -> Object {
+    if limit == rlim_infinity() as u64 {
+        return Object::Int(rlim_infinity());
+    }
+    i64::try_from(limit).map_or_else(
+        |_| Object::int_from_bigint(num_bigint::BigInt::from(limit)),
+        Object::Int,
+    )
 }
 
 pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
@@ -164,8 +181,8 @@ fn resource_getrlimit(args: &[Object]) -> Result<Object, RuntimeError> {
         )));
     }
     Ok(Object::new_tuple_array([
-        Object::Int(rlim.rlim_cur as i64),
-        Object::Int(rlim.rlim_max as i64),
+        rlim_to_obj(rlim.rlim_cur),
+        rlim_to_obj(rlim.rlim_max),
     ]))
 }
 
@@ -400,7 +417,13 @@ unsafe fn libc_getpagesize() -> i32 {
     4096
 }
 
-#[cfg(target_pointer_width = "64")]
+// (Linux's is every bit set, which Python shows as -1.)
+#[cfg(all(target_pointer_width = "64", target_os = "linux"))]
+fn rlim_infinity() -> i64 {
+    -1
+}
+
+#[cfg(all(target_pointer_width = "64", not(target_os = "linux")))]
 fn rlim_infinity() -> i64 {
     i64::MAX
 }

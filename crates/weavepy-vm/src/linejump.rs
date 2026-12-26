@@ -204,7 +204,7 @@ fn mark_bound_exits(code: &CodeObject) -> Option<Vec<u64>> {
     if !any {
         return None;
     }
-    let n = code.instructions.len();
+    let n = code.instructions.plain().len();
     const TOP: u64 = u64::MAX; // unreached
     let mut bound = vec![TOP; n + 1];
     bound[0] = 0;
@@ -226,7 +226,7 @@ fn mark_bound_exits(code: &CodeObject) -> Option<Vec<u64>> {
             if cur == TOP {
                 continue;
             }
-            let ins = code.instructions[i];
+            let ins = code.instructions.plain()[i];
             let arg = ins.arg as usize;
             let next_i = i + 1;
             match ins.op {
@@ -282,7 +282,7 @@ fn mark_bound_exits(code: &CodeObject) -> Option<Vec<u64>> {
 /// First offsets of each line: `linestarts[i] = line` when instruction
 /// `i` starts a new line (mirrors CPython's `marklines`), else -1.
 fn marklines(code: &CodeObject) -> Vec<i64> {
-    let n = code.instructions.len();
+    let n = code.instructions.plain().len();
     let mut out = vec![-1i64; n];
     let mut last_line: i64 = -1;
     #[allow(clippy::needless_range_loop)] // `i` also indexes the neighbours
@@ -298,13 +298,13 @@ fn marklines(code: &CodeObject) -> Vec<i64> {
         // None` and silently end the function instead of raising
         // (test_no_jump_into_bare_except_block).
         let is_return_stub = i > 0
-            && matches!(code.instructions[i].op, OpCode::LoadConst)
+            && matches!(code.instructions.plain()[i].op, OpCode::LoadConst)
             && matches!(
-                code.instructions.get(i + 1).map(|x| x.op),
+                code.instructions.plain().get(i + 1).map(|x| x.op),
                 Some(OpCode::ReturnValue)
             )
             && matches!(
-                code.instructions[i - 1].op,
+                code.instructions.plain()[i - 1].op,
                 OpCode::ReturnValue | OpCode::Reraise
             );
         if line != 0 {
@@ -324,7 +324,7 @@ fn callkw_names_len(code: &CodeObject, i: usize) -> Option<usize> {
     if i == 0 {
         return None;
     }
-    let prev = code.instructions.get(i - 1)?;
+    let prev = code.instructions.plain().get(i - 1)?;
     if prev.op != OpCode::LoadConst {
         return None;
     }
@@ -466,7 +466,8 @@ fn plain_effect(code: &CodeObject, i: usize, ins: Instruction) -> Option<(u32, u
         | O::SetupCleanup
         | O::SetupWith
         | O::PopBlock
-        | O::StoreFastMaybeNull => return None,
+        | O::StoreFastMaybeNull
+        | O::Instrumented => return None,
     })
 }
 
@@ -540,7 +541,7 @@ fn join_stacks(a: i64, b: i64) -> i64 {
 /// instruction set and split exception bookkeeping).
 fn mark_stacks(code: &CodeObject) -> Marked {
     use OpCode as O;
-    let n = code.instructions.len();
+    let n = code.instructions.plain().len();
     let mut stacks = vec![UNINITIALIZED; n + 1];
     let mut exc_depths = vec![-1i32; n + 1];
     stacks[0] = EMPTY_STACK;
@@ -554,7 +555,7 @@ fn mark_stacks(code: &CodeObject) -> Marked {
                 continue;
             }
             let exc = exc_depths[i].max(0);
-            let ins = code.instructions[i];
+            let ins = code.instructions.plain()[i];
             let next_i = i + 1;
             let arg = ins.arg;
             match ins.op {
@@ -744,17 +745,25 @@ fn kind_of(raw: i64) -> Kind {
 /// a different line (see `_Py_call_instrumentation_line`).
 pub(crate) fn line_event_starts(code: &CodeObject) -> Vec<bool> {
     use OpCode as O;
-    let n = code.instructions.len();
+    let n = code.instructions.plain().len();
     let mut out = vec![false; n];
     let line_at = |i: usize| code.linetable.get(i).copied().unwrap_or(0);
+    // What comes before the first `RESUME` (a generator's making, its
+    // cells) has no events (CPython's `_co_firsttraceable`).
+    let first = code
+        .instructions
+        .plain()
+        .iter()
+        .position(|i| i.op == O::Resume)
+        .unwrap_or(0);
     // Pass 1: line starts. `current_line` tracks the previous
     // instruction's line; 0 ("no line", e.g. a handler-entry
     // PUSH_EXC_INFO) resets it so the next real-line instruction starts
     // a run even if it repeats the pre-gap line — exactly CPython's
     // NO_LINE behaviour.
     let mut current_line: u32 = u32::MAX;
-    for (i, slot) in out.iter_mut().enumerate() {
-        match code.instructions[i].op {
+    for (i, slot) in out.iter_mut().enumerate().skip(first) {
+        match code.instructions.plain()[i].op {
             // Never carry line events: RESUME is needed for
             // instrumentation bookkeeping, END_FOR/END_SEND are skipped
             // over by FOR_ITER/SEND, END_ASYNC_FOR merely closes an
@@ -771,7 +780,7 @@ pub(crate) fn line_event_starts(code: &CodeObject) -> Vec<bool> {
     }
     // Pass 2: jump targets (branch landings can be mid-line).
     for i in 0..n {
-        let ins = code.instructions[i];
+        let ins = code.instructions.plain()[i];
         let arg = ins.arg as usize;
         let target = match ins.op {
             O::PopJumpIfFalse
@@ -789,7 +798,7 @@ pub(crate) fn line_event_starts(code: &CodeObject) -> Vec<bool> {
         let mut t = target;
         while t < n
             && matches!(
-                code.instructions[t].op,
+                code.instructions.plain()[t].op,
                 O::EndFor | O::EndSend | O::EndAsyncFor
             )
         {
@@ -802,7 +811,7 @@ pub(crate) fn line_event_starts(code: &CodeObject) -> Vec<bool> {
     // Pass 3: exception-handler entries.
     for h in &code.exception_table {
         let t = h.handler as usize;
-        if t < n && line_at(t) != 0 && !matches!(code.instructions[t].op, O::EndAsyncFor) {
+        if t < n && line_at(t) != 0 && !matches!(code.instructions.plain()[t].op, O::EndAsyncFor) {
             out[t] = true;
         }
     }
@@ -816,7 +825,7 @@ pub(crate) fn line_event_starts(code: &CodeObject) -> Vec<bool> {
     if !out.iter().any(|&b| b) && (0..n).all(|i| line_at(i) == 0) {
         for (i, slot) in out.iter_mut().enumerate() {
             if !matches!(
-                code.instructions[i].op,
+                code.instructions.plain()[i].op,
                 O::Resume | O::EndFor | O::EndSend | O::EndAsyncFor
             ) {
                 *slot = true;
@@ -853,7 +862,7 @@ pub fn compute_jump(
             "line {new_lineno} comes before the current code block"
         )));
     }
-    let n = code.instructions.len();
+    let n = code.instructions.plain().len();
     let lines = marklines(code);
     let marked = mark_stacks(code);
     // First line at-or-after the requested one that actually starts an

@@ -270,6 +270,8 @@ struct FutState {
     this: crate::sync::Weak<PyInstance>,
     scheduled: bool,
     eager: bool,
+    /// Its place in the registry (see [`Registry`]).
+    place: u32,
 }
 
 /// A done callback's context: the one it was added with, or a copy of
@@ -398,12 +400,14 @@ impl Default for FutState {
             this: crate::sync::Weak::new(),
             scheduled: false,
             eager: false,
+            place: 0,
         }
     }
 }
 
-/// Every live Future/Task state, indexed by handle - 1 (a slab with a
-/// free list, so attaching, finding and releasing a state are O(1)).
+/// Every live Future/Task state (a slab with a free list, so attaching
+/// and releasing a state are O(1)). An instance's hidden slot holds its
+/// state's address, which the entry keeps alive until the instance dies.
 #[derive(Default)]
 struct Registry {
     entries: Vec<Option<Rc<RefCell<FutState>>>>,
@@ -411,8 +415,8 @@ struct Registry {
 }
 
 impl Registry {
-    fn insert(&mut self, st: Rc<RefCell<FutState>>) -> i64 {
-        let index = match self.free.pop() {
+    fn insert(&mut self, st: Rc<RefCell<FutState>>) -> usize {
+        match self.free.pop() {
             Some(i) => {
                 self.entries[i] = Some(st);
                 i
@@ -421,17 +425,10 @@ impl Registry {
                 self.entries.push(Some(st));
                 self.entries.len() - 1
             }
-        };
-        index as i64 + 1
+        }
     }
 
-    fn get(&self, handle: i64) -> Option<&Rc<RefCell<FutState>>> {
-        let index = usize::try_from(handle - 1).ok()?;
-        self.entries.get(index)?.as_ref()
-    }
-
-    fn remove(&mut self, handle: i64) -> Option<Rc<RefCell<FutState>>> {
-        let index = usize::try_from(handle - 1).ok()?;
+    fn remove(&mut self, index: usize) -> Option<Rc<RefCell<FutState>>> {
         let st = self.entries.get_mut(index)?.take()?;
         self.free.push(index);
         Some(st)
@@ -447,7 +444,7 @@ fn registry() -> &'static RefCell<Registry> {
     REGISTRY.get_or_init(|| RefCell::new(Registry::default()))
 }
 
-/// The hidden slot holding an instance's registry handle. Slot storage
+/// The hidden slot holding the address of an instance's state. Slot storage
 /// (rather than the instance dict) keeps a future dict-less, and no
 /// slot descriptor exposes the name to Python code.
 const HANDLE_KEY: &str = "__wp_fut__";
@@ -457,11 +454,14 @@ fn attach_state(inst: &Rc<PyInstance>) -> Rc<RefCell<FutState>> {
         this: Rc::downgrade(inst),
         ..FutState::default()
     }));
-    let handle = registry().borrow_mut().insert(st.clone());
+    let place = registry().borrow_mut().insert(st.clone());
+    st.borrow_mut().place = u32::try_from(place).expect("fewer futures than that");
+    // (The word's bits, as an integer the slot can hold.)
+    let handle = Rc::as_ptr(&st) as usize as i64;
     let mut slots = inst.slots.borrow_mut();
     if slots.is_empty_default() {
         // (The usual case: laid out alone, the handle needs no key of its
-        // own, and `handle_of` reads it without comparing names.)
+        // own, and `state_cell` reads it without comparing names.)
         *slots = crate::types::SlotStorage::from_layout_array(
             handle_layout().clone(),
             [Object::Int(handle)],
@@ -489,36 +489,61 @@ fn handle_key() -> &'static str {
     })
 }
 
-/// The registry handle stored on `inst`, if a state is attached.
-#[inline]
-fn handle_of(inst: &PyInstance) -> Option<i64> {
-    let read = |slots: &crate::types::SlotStorage| {
-        let slot = match slots.values_for_layout(handle_layout()) {
-            Some(values) => values.first(),
-            None => slots.get_hinted(0, handle_key()),
-        };
-        match slot {
-            Some(Object::Int(h)) => Some(*h),
-            _ => None,
-        }
-    };
+/// [`handle_layout`]'s [`SharedSlice::word`], once made.
+///
+/// [`SharedSlice::word`]: crate::shared_value::SharedSlice::word
+static HANDLE_LAYOUT_WORD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The state of `inst`, if one is attached.
+#[inline(always)]
+fn state_cell(inst: &PyInstance) -> Option<&RefCell<FutState>> {
     // SAFETY: a read of one slot that runs no code.
-    if let Some(slots) = unsafe { inst.slots.peek() } {
-        return read(slots);
-    }
+    let found = match unsafe { inst.slots.peek() } {
+        Some(slots) => {
+            let word = HANDLE_LAYOUT_WORD.load(std::sync::atomic::Ordering::Relaxed);
+            match slots.first_for_layout(word) {
+                Some(Object::Int(h)) if word != 0 => *h,
+                _ => state_word_slow(inst)?,
+            }
+        }
+        None => state_word_slow(inst)?,
+    };
+    // SAFETY: the hidden slot only ever holds the address of the state the
+    // registry keeps for this instance (`attach_state`), and nothing once
+    // it's released (`release_state`, as the instance dies).
+    Some(unsafe { &*(found as usize as *const RefCell<FutState>) })
+}
+
+/// [`state_cell`]'s word for an instance with other slots too.
+#[inline(never)]
+fn state_word_slow(inst: &PyInstance) -> Option<i64> {
     let slots = inst.slots.try_borrow().ok()?;
-    read(&slots)
+    let slot = match slots.values_for_layout(handle_layout()) {
+        Some(values) => {
+            HANDLE_LAYOUT_WORD.store(
+                crate::shared_value::SharedSlice::word(handle_layout()),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            values.first()
+        }
+        None => slots.get_hinted(0, handle_key()),
+    };
+    match slot {
+        Some(Object::Int(h)) => Some(*h),
+        _ => None,
+    }
 }
 
 /// The already-attached state cell of a Future/Task instance, without
 /// creating one. Safe to call from GC callbacks.
+#[inline]
 fn existing_state_of(inst: &PyInstance) -> Option<Rc<RefCell<FutState>>> {
-    let h = handle_of(inst)?;
-    let reg = registry();
-    // SAFETY: a read that runs no code.
-    match unsafe { reg.peek() } {
-        Some(r) => r.get(h).cloned(),
-        None => reg.borrow().get(h).cloned(),
+    let cell: *const RefCell<FutState> = state_cell(inst)?;
+    // SAFETY: the registry's count keeps it alive (see `state_cell`); this
+    // is another.
+    unsafe {
+        Rc::increment_strong_count(cell);
+        Some(Rc::from_raw(cell))
     }
 }
 
@@ -526,6 +551,7 @@ fn existing_state_of(inst: &PyInstance) -> Option<Rc<RefCell<FutState>>> {
 /// (uninitialized) one on first touch — `Future.__new__(Future)` without
 /// `__init__` still supports `repr()`, `done()`, `_loop`, … (CPython's
 /// "not initialized" surface).
+#[inline]
 fn state_of_instance(inst: &Rc<PyInstance>) -> Rc<RefCell<FutState>> {
     if let Some(st) = existing_state_of(inst) {
         return st;
@@ -572,10 +598,20 @@ fn is_native_future(obj: &Object) -> bool {
 fn is_exact_native(obj: &Object) -> bool {
     match obj {
         Object::Instance(inst) => {
-            let cls = inst.class.borrow();
-            Rc::ptr_eq(&cls, future_class_ref()) || Rc::ptr_eq(&cls, task_class_ref())
+            let cls = class_addr(inst);
+            cls == future_class_addr() || cls == task_class_addr()
         }
         _ => false,
+    }
+}
+
+/// The address of `inst`'s class.
+#[inline(always)]
+fn class_addr(inst: &PyInstance) -> usize {
+    // SAFETY: a read that runs no code.
+    match unsafe { inst.class.peek() } {
+        Some(cls) => Rc::as_ptr(cls) as usize,
+        None => Rc::as_ptr(&inst.class.borrow()) as usize,
     }
 }
 
@@ -652,7 +688,12 @@ fn awaited_by_discard(fut: &Object, waiter: &Object) {
 /// drop hook we accept the state living until process exit for leaked
 /// futures — bounded by the same lifetime CPython gives them.
 fn release_state(inst: &PyInstance) {
-    let Some(h) = handle_of(inst) else { return };
+    let Some(cell) = state_cell(inst) else {
+        return;
+    };
+    // SAFETY: the field is written once, before the instance holds the
+    // state.
+    let place = unsafe { std::ptr::addr_of!((*cell.as_ptr()).place).read() };
     // Unhook the handle first: a resurrected instance must attach a fresh
     // state rather than find whatever later reuses this slab entry.
     if let Ok(mut slots) = inst.slots.try_borrow_mut() {
@@ -660,7 +701,7 @@ fn release_state(inst: &PyInstance) {
             *slot = Object::None;
         }
     }
-    let released = registry().borrow_mut().remove(h);
+    let released = registry().borrow_mut().remove(place as usize);
     drop(released);
 }
 
@@ -749,7 +790,7 @@ fn native_finalizer_kind(
 
 fn fut_gc_matches(obj: &Object) -> bool {
     match obj {
-        Object::Instance(i) => handle_of(i).is_some(),
+        Object::Instance(i) => state_cell(i).is_some(),
         _ => false,
     }
 }
@@ -872,7 +913,7 @@ fn register_gc_hooks() {
 // ---- running-loop slot (per OS thread) ----
 
 thread_local! {
-    static RUNNING_LOOP: RefCell<Object> = const { RefCell::new(Object::None) };
+    static RUNNING_LOOP: crate::gil::ReleaseUnderGil<RefCell<Object>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(Object::None)) };
 }
 
 fn running_loop() -> Object {
@@ -883,6 +924,14 @@ fn set_running_loop(loop_: Object) {
     let old = THREAD_TASK.try_with(|slot| std::mem::replace(&mut slot.lock().loop_, loop_.clone()));
     drop(old);
     RUNNING_LOOP.with(|slot| *slot.borrow_mut() = loop_);
+}
+
+/// For an OS thread that goes on to run another Python thread (see
+/// `thread_real`'s worker pool): no running loop or current task, as a new thread starts with.
+pub(crate) fn reset_thread() {
+    set_running_loop(Object::None);
+    let old = THREAD_TASK.try_with(|slot| std::mem::replace(&mut slot.lock().task, Object::None));
+    drop(old);
 }
 
 /// Whether `loop_` is this thread's running loop.
@@ -1430,25 +1479,84 @@ fn py_eq(interp: &mut Interp, a: &Object, b: &Object) -> bool {
 
 // ---- Future method bindings ----
 
+/// Argument Clinic's keyword parsing (CPython's `_PyArg_UnpackKeywords`)
+/// for `fname(...)` with the parameters `params`, the first `maxpos` of
+/// them positional-or-keyword and the rest keyword-only, the first
+/// `minpos` required: each parameter's value, or the TypeError CPython
+/// raises for the call, with its wording and in its order of checks.
+pub(crate) fn clinic_args(
+    fname: &str,
+    pos: &[Object],
+    kwargs: &[(String, Object)],
+    params: &[&str],
+    maxpos: usize,
+    minpos: usize,
+) -> Result<Vec<Option<Object>>, RuntimeError> {
+    let maxargs = params.len();
+    let (nargs, nkw) = (pos.len(), kwargs.len());
+    if nargs + nkw > maxargs {
+        return Err(type_error(format!(
+            "{fname}() takes at most {maxargs} {}argument{} ({} given)",
+            if nargs == 0 { "keyword " } else { "" },
+            if maxargs == 1 { "" } else { "s" },
+            nargs + nkw
+        )));
+    }
+    if nargs > maxpos {
+        return Err(type_error(if maxpos == 0 {
+            format!("{fname}() takes no positional arguments")
+        } else {
+            format!(
+                "{fname}() takes {} {maxpos} positional argument{} ({nargs} given)",
+                if minpos == maxpos {
+                    "exactly"
+                } else {
+                    "at most"
+                },
+                if maxpos == 1 { "" } else { "s" }
+            )
+        }));
+    }
+    let mut out: Vec<Option<Object>> = vec![None; maxargs];
+    for (slot, v) in out.iter_mut().zip(pos) {
+        *slot = Some(v.clone());
+    }
+    for (i, p) in params.iter().enumerate() {
+        if let Some((_, v)) = kwargs.iter().find(|(k, _)| k == p) {
+            if i < nargs {
+                return Err(type_error(format!(
+                    "argument for {fname}() given by name ('{p}') and position ({})",
+                    i + 1
+                )));
+            }
+            out[i] = Some(v.clone());
+        } else if i >= nargs && i < minpos {
+            return Err(type_error(format!(
+                "{fname}() missing required argument '{p}' (pos {})",
+                i + 1
+            )));
+        }
+    }
+    if let Some((k, _)) = kwargs.iter().find(|(k, _)| !params.contains(&k.as_str())) {
+        return Err(type_error(format!(
+            "{fname}() got an unexpected keyword argument '{k}'"
+        )));
+    }
+    Ok(out)
+}
+
 fn fut_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
     let (inst, st) = state_of(args)?;
     let interp = interp()?;
-    let mut loop_ = Object::None;
-    for (k, v) in kwargs {
-        match k.as_str() {
-            "loop" => loop_ = v.clone(),
-            other => {
-                return Err(type_error(format!(
-                    "__init__() got an unexpected keyword argument '{other}'"
-                )))
-            }
+    let loop_ = match (args.len(), kwargs) {
+        (1, []) => Object::None,
+        (1, [(k, v)]) if k == "loop" => v.clone(),
+        _ => {
+            let pos = args.get(1..).unwrap_or_default();
+            let mut vals = clinic_args("Future", pos, kwargs, &["loop"], 0, 0)?;
+            vals[0].take().unwrap_or(Object::None)
         }
-    }
-    if args.len() > 1 {
-        return Err(type_error(
-            "Future.__init__() takes no positional arguments",
-        ));
-    }
+    };
     let loop_ = if matches!(loop_, Object::None) {
         get_event_loop_impl(interp)?
     } else {
@@ -2038,16 +2146,23 @@ pub(crate) fn future_iter_send(it: &Object) -> Option<FutureIterStep> {
 /// [`fut_await`] makes it); `None` for anything else.
 pub(crate) fn native_future_await(obj: &Object) -> Option<Object> {
     thread_local! {
-        /// The last class found to resolve `__await__` natively, and its
-        /// attribute version then.
-        static NATIVE_AWAIT: std::cell::Cell<(usize, u64)> = const { std::cell::Cell::new((0, 0)) };
+        /// The last class asked about, its attribute version then, and
+        /// whether it resolved `__await__` natively (a coroutine awaiting
+        /// its own awaitable class asks about that class every time).
+        static NATIVE_AWAIT: std::cell::Cell<(usize, u64, bool)> =
+            const { std::cell::Cell::new((0, 0, false)) };
     }
     let Object::Instance(inst) = obj else {
         return None;
     };
     let cls = inst.cls_raw();
     let key = (std::ptr::from_ref(cls) as usize, cls.attr_version.get());
-    if NATIVE_AWAIT.with(std::cell::Cell::get) != key {
+    let (c, v, native_hit) = NATIVE_AWAIT.with(std::cell::Cell::get);
+    if (c, v) == key {
+        if !native_hit {
+            return None;
+        }
+    } else {
         let native = |c: &Rc<TypeObject>| {
             c.dict
                 .try_borrow()
@@ -2058,10 +2173,10 @@ pub(crate) fn native_future_await(obj: &Object) -> Option<Object> {
         let ok = matches!(&found, Some(Object::Builtin(b)) if [future_class_ref(), task_class_ref()]
             .into_iter()
             .any(|c| matches!(native(c), Some(Object::Builtin(n)) if Rc::ptr_eq(&n, b))));
+        NATIVE_AWAIT.with(|c| c.set((key.0, key.1, ok)));
         if !ok {
             return None;
         }
-        NATIVE_AWAIT.with(|c| c.set(key));
     }
     Some(future_iter_new(obj))
 }
@@ -2302,27 +2417,41 @@ fn task_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Run
     let (inst, st) = state_of(args)?;
     let interp = interp()?;
     let self_obj = Object::Instance(inst.clone());
-    let coro = args
-        .get(1)
-        .cloned()
-        .ok_or_else(|| type_error("Task.__init__() missing 1 required argument: 'coro'"))?;
+    const PARAMS: [&str; 5] = ["coro", "loop", "name", "context", "eager_start"];
     let mut loop_ = Object::None;
     let mut name = Object::None;
     let mut context = Object::None;
     let mut eager_start = false;
-    for (k, v) in kwargs {
-        match k.as_str() {
-            "loop" => loop_ = v.clone(),
-            "name" => name = v.clone(),
-            "context" => context = v.clone(),
-            "eager_start" => eager_start = truthy(v),
-            other => {
-                return Err(type_error(format!(
-                    "Task.__init__() got an unexpected keyword argument '{other}'"
-                )))
+    let coro = if args.len() == 2
+        && kwargs.len() <= 4
+        && kwargs
+            .iter()
+            .all(|(k, _)| PARAMS[1..].contains(&k.as_str()))
+        && kwargs
+            .iter()
+            .enumerate()
+            .all(|(i, (k, _))| kwargs[..i].iter().all(|(j, _)| j != k))
+    {
+        for (k, v) in kwargs {
+            match k.as_str() {
+                "loop" => loop_ = v.clone(),
+                "name" => name = v.clone(),
+                "context" => context = v.clone(),
+                _ => eager_start = truthy(v),
             }
         }
-    }
+        args[1].clone()
+    } else {
+        let pos = args.get(1..).unwrap_or_default();
+        let mut vals = clinic_args("Task", pos, kwargs, &PARAMS, 1, 1)?;
+        let mut take = |i: usize| vals[i].take().unwrap_or(Object::None);
+        let coro = take(0);
+        loop_ = take(1);
+        name = take(2);
+        context = take(3);
+        eager_start = truthy(&take(4));
+        coro
+    };
     // Future.__init__(loop=loop) part.
     let loop_ = if matches!(loop_, Object::None) {
         get_event_loop_impl(interp)?
@@ -2893,6 +3022,27 @@ fn task_get_name(args: &[Object]) -> Result<Object, RuntimeError> {
         }
         name => name,
     })
+}
+
+/// `asyncio.current_task().get_name()`, `None` where either raises (no
+/// running loop, or no task), for a log record; no answer for a task whose
+/// class has a `get_name` of its own.
+pub(crate) fn running_task_name() -> Option<Object> {
+    if matches!(running_loop(), Object::None) {
+        return Some(Object::None);
+    }
+    let task = THREAD_TASK.with(|slot| slot.lock().task.clone());
+    match &task {
+        Object::None => Some(Object::None),
+        Object::Instance(inst) => {
+            if !matches!(inst.cls_raw().lookup("get_name"), Some(Object::Builtin(b)) if b.name == "get_name")
+            {
+                return None;
+            }
+            task_get_name(&[task]).ok()
+        }
+        _ => None,
+    }
 }
 
 fn task_set_name(args: &[Object]) -> Result<Object, RuntimeError> {

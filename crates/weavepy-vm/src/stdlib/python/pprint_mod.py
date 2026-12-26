@@ -37,7 +37,8 @@ saferepr()
 import collections as _collections
 import sys as _sys
 import types as _types
-from io import StringIO as _StringIO
+from io import StringIO as _StringIO, TextIOWrapper as _TextIOWrapper
+from _weave_collections import _pformat_plain
 
 __all__ = ["pprint","pformat","isreadable","isrecursive","saferepr",
            "PrettyPrinter", "pp"]
@@ -159,10 +160,29 @@ class PrettyPrinter:
 
     def pprint(self, object):
         if self._stream is not None:
+            # (One write in place of many, to a stream that can't tell.)
+            if type(self._stream) in (_TextIOWrapper, _StringIO):
+                text = self._plain_text(object)
+                if text is not None:
+                    self._stream.write(text + "\n")
+                    return
             self._format(object, self._stream, 0, 0, {}, 0)
             self._stream.write("\n")
 
+    def _plain_text(self, object):
+        """The text of a tree of plain values, or None."""
+        if (type(self) is PrettyPrinter and self._depth is None
+                and not self._underscore_numbers
+                and PrettyPrinter.format is _plain_format):
+            return _pformat_plain(object, self._indent_per_level, self._width,
+                                  self._compact, self._sort_dicts,
+                                  self._dispatch, _plain_dispatch)
+        return None
+
     def pformat(self, object):
+        text = self._plain_text(object)
+        if text is not None:
+            return text
         sio = _StringIO()
         self._format(object, sio, 0, 0, {}, 0)
         return sio.getvalue()
@@ -647,6 +667,9 @@ class PrettyPrinter:
         rep = repr(object)
         return rep, (rep and not rep.startswith('<')), False
 
+
+_plain_format = PrettyPrinter.format
+_plain_dispatch = dict(PrettyPrinter._dispatch)
 
 _builtin_scalars = frozenset({str, bytes, bytearray, float, complex,
                               bool, type(None)})

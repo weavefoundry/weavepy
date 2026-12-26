@@ -33,6 +33,16 @@ fn monotonic_elapsed() -> Duration {
     EPOCH.get_or_init(Instant::now).elapsed()
 }
 
+/// `time.monotonic()`'s value.
+pub(crate) fn monotonic_secs() -> f64 {
+    monotonic_elapsed().as_secs_f64()
+}
+
+/// Whether `f` is `time.monotonic` itself.
+pub(crate) fn is_monotonic(f: &Object) -> bool {
+    matches!(f, Object::Builtin(b) if b.name == "monotonic" && !b.binds_instance)
+}
+
 pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
     let dict = Rc::new(RefCell::new(DictData::default()));
     {
@@ -293,8 +303,7 @@ fn struct_time_type() -> Rc<crate::types::TypeObject> {
     // (The registry memoises the type per thread too; this skips building
     // the layout and the name lookup for every `localtime`.)
     thread_local! {
-        static TYPE: std::cell::OnceCell<Rc<crate::types::TypeObject>> =
-            const { std::cell::OnceCell::new() };
+        static TYPE: crate::gil::ReleaseUnderGil<std::cell::OnceCell<Rc<crate::types::TypeObject>>> = const { crate::gil::ReleaseUnderGil::new(std::cell::OnceCell::new()) };
     }
     TYPE.with(|t| {
         t.get_or_init(|| {
@@ -321,8 +330,7 @@ fn make_struct_time(values: Vec<Object>) -> Object {
 /// `tm_gmtoff` and `tm_zone` (the order `with_tz_extras` stores them in).
 fn struct_time_keys() -> std::rc::Rc<[DictKey]> {
     thread_local! {
-        static KEYS: std::cell::OnceCell<std::rc::Rc<[DictKey]>> =
-            const { std::cell::OnceCell::new() };
+        static KEYS: crate::gil::ReleaseUnderGil<std::cell::OnceCell<std::rc::Rc<[DictKey]>>> = const { crate::gil::ReleaseUnderGil::new(std::cell::OnceCell::new()) };
     }
     KEYS.with(|k| {
         k.get_or_init(|| {
@@ -353,8 +361,7 @@ fn make_struct_time_tz(values: Vec<Object>, gmtoff: i64, zone: Object) -> Object
 #[cfg(unix)]
 fn zone_str(bytes: &[u8]) -> Object {
     thread_local! {
-        static LAST: std::cell::RefCell<Option<(Vec<u8>, Object)>> =
-            const { std::cell::RefCell::new(None) };
+        static LAST: crate::gil::ReleaseUnderGil<std::cell::RefCell<Option<(Vec<u8>, Object)>>> = const { crate::gil::ReleaseUnderGil::new(std::cell::RefCell::new(None)) };
     }
     LAST.with(|last| {
         if let Some((b, z)) = &*last.borrow() {
@@ -429,8 +436,7 @@ fn time_get_clock_info(args: &[Object]) -> Result<Object, RuntimeError> {
         other => return Err(crate::error::value_error(format!("unknown clock: {other}"))),
     };
     thread_local! {
-        static CLOCK_INFO_TYPE: RefCell<Option<Rc<crate::types::TypeObject>>> =
-            const { RefCell::new(None) };
+        static CLOCK_INFO_TYPE: crate::gil::ReleaseUnderGil<RefCell<Option<Rc<crate::types::TypeObject>>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
     }
     let cls = CLOCK_INFO_TYPE.with(|slot| {
         if let Some(c) = slot.borrow().as_ref() {
@@ -952,6 +958,24 @@ fn strftime_chunk(chunk: &str, tm: &libc::tm) -> String {
     }
 }
 
+/// `fmt`, an ASCII format with no `%Z`, rendered for a `date`, `time` or
+/// `datetime`'s fields as `time.strftime` renders it for their time tuple.
+#[cfg(unix)]
+pub(crate) fn strftime_fields(fmt: &str, [y, m, d, hh, mm, ss, wday, yday]: [i64; 8]) -> String {
+    // SAFETY: an all-zero `tm` is a valid one (its zone a null pointer).
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = (y - 1900) as i32;
+    tm.tm_mon = (m - 1) as i32;
+    tm.tm_mday = d as i32;
+    tm.tm_hour = hh as i32;
+    tm.tm_min = mm as i32;
+    tm.tm_sec = ss as i32;
+    tm.tm_wday = wday as i32;
+    tm.tm_yday = (yday - 1) as i32;
+    tm.tm_isdst = -1;
+    strftime_chunk(fmt, &tm)
+}
+
 fn time_strftime(args: &[Object]) -> Result<Object, RuntimeError> {
     // A format string may carry lone surrogates: `_pydatetime._wrap_strftime`
     // splices the object's `%Z`/`%z`/`%f` values in *before* calling us, so a
@@ -1175,7 +1199,8 @@ fn float_to_timestamp(f: f64) -> Result<i64, RuntimeError> {
             "timestamp out of range for platform time_t",
         ));
     }
-    Ok(f as i64)
+    // (Rounded down, as `_PyTime_ROUND_FLOOR` does: `-1.5` is in second -2.)
+    Ok(f.floor() as i64)
 }
 
 #[cfg(not(unix))]
@@ -1296,6 +1321,52 @@ fn time_localtime(args: &[Object]) -> Result<Object, RuntimeError> {
     #[cfg(not(unix))]
     {
         Ok(struct_time_from_local(local_from_timestamp(secs)?))
+    }
+}
+
+/// The year, month, day, hour, minute and second of the time `secs`, in
+/// UTC or as `time.localtime` gives it.
+pub(crate) fn civil_fields(secs: i64, utc: bool) -> Option<[i64; 6]> {
+    if utc {
+        let dt = utc_from_timestamp(secs).ok()?;
+        return Some([
+            i64::from(dt.year()),
+            i64::from(dt.month()),
+            i64::from(dt.day()),
+            i64::from(dt.hour()),
+            i64::from(dt.minute()),
+            i64::from(dt.second()),
+        ]);
+    }
+    #[cfg(unix)]
+    {
+        let t: libc::time_t = secs as libc::time_t;
+        // SAFETY: an all-zero `tm` is a valid one, and `localtime_r`
+        // fills it.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        if unsafe { libc::localtime_r(&raw const t, &raw mut tm) }.is_null() {
+            return None;
+        }
+        Some([
+            i64::from(tm.tm_year) + 1900,
+            i64::from(tm.tm_mon) + 1,
+            i64::from(tm.tm_mday),
+            i64::from(tm.tm_hour),
+            i64::from(tm.tm_min),
+            i64::from(tm.tm_sec),
+        ])
+    }
+    #[cfg(not(unix))]
+    {
+        let dt = local_from_timestamp(secs).ok()?;
+        Some([
+            i64::from(dt.year()),
+            i64::from(dt.month()),
+            i64::from(dt.day()),
+            i64::from(dt.hour()),
+            i64::from(dt.minute()),
+            i64::from(dt.second()),
+        ])
     }
 }
 

@@ -93,6 +93,52 @@ class KeyComparisonTests(unittest.TestCase):
         self.assertEqual(table["needle"], "replacement")
         self.assertEqual(table, {"needle": "replacement"})
 
+    def test_a_table_filled_again_in_the_same_block(self):
+        # A cleared table's block can go straight to its replacement, of the
+        # same length and holding a key of the same hash.
+        def refill(use, make=dict):
+            table = make()
+            calls = []
+
+            def mutate():
+                if not calls:
+                    calls.append(True)
+                    table.clear()
+                    if make is dict:
+                        table["needle"] = "replacement"
+                    else:
+                        table.add("needle")
+
+            key = StringKey("needle", mutate)
+            if make is dict:
+                table[key] = "old"
+            else:
+                table.add(key)
+            return use(table), len(table)
+
+        def store(table):
+            table["needle"] = "s"
+            return list(table.items())
+
+        def remove(table):
+            del table["needle"]
+
+        for _ in range(300):
+            self.assertEqual(refill(lambda t: t["needle"]), ("replacement", 1))
+            self.assertEqual(refill(lambda t: t.get("needle")),
+                             ("replacement", 1))
+            self.assertEqual(refill(lambda t: "needle" in t), (True, 1))
+            self.assertEqual(refill(lambda t: t.setdefault("needle", 5)),
+                             ("replacement", 1))
+            self.assertEqual(refill(lambda t: t.pop("needle")),
+                             ("replacement", 0))
+            self.assertEqual(refill(store), ([("needle", "s")], 1))
+            self.assertEqual(refill(remove), (None, 0))
+            self.assertEqual(refill(lambda t: "needle" in t, set), (True, 1))
+            self.assertEqual(refill(lambda t: t.add("needle"), set), (None, 1))
+            self.assertEqual(refill(lambda t: t.remove("needle"), set),
+                             (None, 0))
+
     def test_thread_local_errors_remain_independent(self):
         barrier = threading.Barrier(4)
         failures = []

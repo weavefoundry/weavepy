@@ -19,7 +19,6 @@
 
 use crate::sync::Rc;
 use crate::sync::RefCell;
-use std::collections::HashMap;
 use std::os::raw::{c_int, c_uint, c_void};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -138,17 +137,35 @@ impl Drop for DState {
 unsafe impl Send for CState {}
 unsafe impl Send for DState {}
 
-type CompReg = Mutex<HashMap<i64, Rc<RefCell<CState>>>>;
-type DecompReg = Mutex<HashMap<i64, Rc<RefCell<DState>>>>;
+type CompReg = Mutex<super::handle_table::HandleTable<CState>>;
+type DecompReg = Mutex<super::handle_table::HandleTable<DState>>;
 
 fn comp_reg() -> &'static CompReg {
     static REG: OnceLock<CompReg> = OnceLock::new();
-    REG.get_or_init(|| Mutex::new(HashMap::new()))
+    REG.get_or_init(Mutex::default)
+}
+
+/// A compressor's state goes with it (see `handle_table`).
+fn comp_died(inst: &PyInstance) {
+    if let Some(id) = super::handle_table::handle_of(inst) {
+        if let Ok(mut reg) = comp_reg().try_lock() {
+            reg.remove(id);
+        }
+    }
+}
+
+/// A decompressor's state goes with it (see `handle_table`).
+fn decomp_died(inst: &PyInstance) {
+    if let Some(id) = super::handle_table::handle_of(inst) {
+        if let Ok(mut reg) = decomp_reg().try_lock() {
+            reg.remove(id);
+        }
+    }
 }
 
 fn decomp_reg() -> &'static DecompReg {
     static REG: OnceLock<DecompReg> = OnceLock::new();
-    REG.get_or_init(|| Mutex::new(HashMap::new()))
+    REG.get_or_init(Mutex::default)
 }
 
 fn next_id() -> i64 {
@@ -303,8 +320,9 @@ fn compress_step(
     end_op: zstd_sys::ZSTD_EndDirective,
 ) -> Result<Vec<u8>, RuntimeError> {
     let mut out = Vec::new();
+    // (zstd writes its output only: the buffer needs no zero-filling.)
     let chunk = unsafe { zstd_sys::ZSTD_CStreamOutSize() };
-    let mut buf = vec![0u8; chunk];
+    let mut buf = Vec::<u8>::with_capacity(chunk);
     let mut in_buf = zstd_sys::ZSTD_inBuffer {
         src: input.as_ptr().cast::<c_void>(),
         size: input.len(),
@@ -314,7 +332,7 @@ fn compress_step(
     loop {
         let mut out_buf = zstd_sys::ZSTD_outBuffer {
             dst: buf.as_mut_ptr().cast::<c_void>(),
-            size: buf.len(),
+            size: chunk,
             pos: 0,
         };
         let remaining = check_zstd(
@@ -323,7 +341,8 @@ fn compress_step(
             },
             "Unable to compress Zstandard data",
         )?;
-        out.extend_from_slice(&buf[..out_buf.pos]);
+        // SAFETY: zstd wrote the first `pos` bytes.
+        out.extend_from_slice(unsafe { std::slice::from_raw_parts(buf.as_ptr(), out_buf.pos) });
         if remaining == 0 {
             break;
         }
@@ -359,11 +378,11 @@ fn decompress_step(
         pos: 0,
     };
     let mut frame_end = false;
-    let mut buf = vec![0u8; chunk];
+    let mut buf = Vec::<u8>::with_capacity(chunk);
     loop {
         let room = match limit {
-            Some(l) => l.saturating_sub(out.len()).min(buf.len()),
-            None => buf.len(),
+            Some(l) => l.saturating_sub(out.len()).min(chunk),
+            None => chunk,
         };
         let mut out_buf = zstd_sys::ZSTD_outBuffer {
             dst: buf.as_mut_ptr().cast::<c_void>(),
@@ -374,7 +393,8 @@ fn decompress_step(
             unsafe { zstd_sys::ZSTD_decompressStream(dctx, &raw mut out_buf, &raw mut in_buf) },
             "Unable to decompress Zstandard data",
         )?;
-        out.extend_from_slice(&buf[..out_buf.pos]);
+        // SAFETY: zstd wrote the first `pos` bytes.
+        out.extend_from_slice(unsafe { std::slice::from_raw_parts(buf.as_ptr(), out_buf.pos) });
         if ret == 0 {
             // Frame complete; anything left in `in_buf` is trailing data.
             frame_end = true;
@@ -830,7 +850,7 @@ fn compressor_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Objec
     }
     let id = next_id();
     if let Ok(mut reg) = comp_reg().lock() {
-        reg.insert(id, Rc::new(RefCell::new(state)));
+        reg.insert(id, &inst, state);
     }
     let mut d = inst.dict_cell().borrow_mut();
     d.insert(DictKey(Object::from_static("_handle")), Object::Int(id));
@@ -845,7 +865,7 @@ fn comp_state(id: i64) -> Result<Rc<RefCell<CState>>, RuntimeError> {
     comp_reg()
         .lock()
         .ok()
-        .and_then(|reg| reg.get(&id).cloned())
+        .and_then(|reg| reg.get(id))
         .ok_or_else(|| value_error("stale ZstdCompressor"))
 }
 
@@ -1068,6 +1088,7 @@ fn compressor_class() -> Rc<TypeObject> {
                 is_builtin: true,
             },
         )
+        .inspect(|cls| super::handle_table::watch_owner_class(cls, comp_died))
         .expect("ZstdCompressor must linearise")
     })
     .clone()
@@ -1131,7 +1152,7 @@ fn decompressor_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Obj
     sync_decompressor_flags(args, &state);
     let id = next_id();
     if let Ok(mut reg) = decomp_reg().lock() {
-        reg.insert(id, Rc::new(RefCell::new(state)));
+        reg.insert(id, &inst, state);
     }
     inst.dict_cell()
         .borrow_mut()
@@ -1162,7 +1183,7 @@ fn decompressor_decompress(
     let state = decomp_reg()
         .lock()
         .ok()
-        .and_then(|reg| reg.get(&id).cloned())
+        .and_then(|reg| reg.get(id))
         .ok_or_else(|| value_error("stale ZstdDecompressor"))?;
     let mut st = state.borrow_mut();
     if st.eof {
@@ -1228,6 +1249,7 @@ fn decompressor_class() -> Rc<TypeObject> {
                 is_builtin: true,
             },
         )
+        .inspect(|cls| super::handle_table::watch_owner_class(cls, decomp_died))
         .expect("ZstdDecompressor must linearise")
     })
     .clone()

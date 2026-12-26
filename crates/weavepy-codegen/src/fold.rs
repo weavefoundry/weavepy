@@ -250,28 +250,26 @@ impl Emit<'_> {
 /// replaced values' new values go in `alias` (grown for the values this
 /// makes).
 pub(crate) fn fold(f: &mut Function, alias: &mut Vec<Value>) {
-    // (Each block's list is rebuilt in the vector the previous block's
-    // list gave up.)
-    let mut spare: Vec<Inst> = Vec::new();
+    // (Each block's list is rebuilt in one scratch vector, which grows to
+    // the largest block once, and copied back into the block's own: a
+    // block's vector holds its list again unless folding lengthened it.
+    // Handing each block the vector the previous one gave up grew one
+    // in two of them.)
+    let mut out: Vec<Inst> = Vec::new();
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
         let mut insts = std::mem::take(&mut f.dfg.blocks[b.index()].insts);
-        spare.clear();
-        spare.reserve(insts.len());
-        let mut e = Emit {
-            f,
-            alias,
-            out: spare,
-        };
+        out.clear();
+        let mut e = Emit { f, alias, out };
         // Quotients made in this block, by dividend and divisor.
         let mut quotients: HashMap<(Value, i64), Value> = HashMap::default();
         for &inst in &insts {
             fold_one(&mut e, b, inst, &mut quotients);
         }
-        let out = std::mem::take(&mut e.out);
-        f.dfg.blocks[b.index()].insts = out;
+        out = std::mem::take(&mut e.out);
         insts.clear();
-        spare = insts;
+        insts.extend_from_slice(&out);
+        f.dfg.blocks[b.index()].insts = insts;
     }
 }
 

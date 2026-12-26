@@ -230,6 +230,14 @@ thread_local! {
     static CHAIN: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
+/// For an OS thread that goes on to run another Python thread (see
+/// `thread_real`'s worker pool): no current or main greenlet (`on_thread_teardown` reaped their bodies), as a new thread starts with.
+pub(crate) fn reset_thread() {
+    let _ = CURRENT.try_with(|c| c.set(0));
+    let _ = MAIN_ID.try_with(|c| c.set(0));
+    let _ = CHAIN.try_with(|c| c.borrow_mut().clear());
+}
+
 fn body(id: u64) -> Option<Rc<GreenletBody>> {
     REGISTRY.lock().ok()?.as_ref()?.get(&id).cloned()
 }
@@ -271,6 +279,11 @@ pub(crate) fn on_thread_teardown() {
 
 fn chain_contains(id: u64) -> bool {
     CHAIN.with(|c| c.borrow().contains(&id))
+}
+
+/// Whether any thread ever made a greenlet.
+pub(crate) fn greenlets_ever() -> bool {
+    GREENLETS_EVER.load(Ordering::Relaxed)
 }
 
 /// True while a non-main greenlet is current on this thread — the eval
@@ -497,6 +510,7 @@ fn ensure_main() -> Rc<GreenletBody> {
     );
     *b.instance.borrow_mut() = InstanceRef::Strong(inst);
     GREENLETS_EVER.store(true, Ordering::Relaxed);
+    crate::hot_gates::bump_loop_gen();
     MAIN_ID.with(|m| m.set(b.id));
     CURRENT.with(|c| c.set(b.id));
     CHAIN.with(|c| c.borrow_mut().push(b.id));

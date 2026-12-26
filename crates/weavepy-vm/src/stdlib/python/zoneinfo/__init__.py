@@ -15,14 +15,34 @@ back to the usual system zoneinfo directories so that
 """
 
 import bisect
-import calendar
 import collections
 import functools
 import os
 import re
 import struct
 import weakref
-from datetime import datetime, timedelta, tzinfo
+from datetime import date as _date, datetime, timedelta, tzinfo
+
+
+# WeavePy: the two answers this module wants of `calendar`, worked out
+# here. Importing `calendar` (with `locale` and the enums behind it) cost
+# as much as the rest of this module, for a leap-year test and a month's
+# first weekday that only a date past a zone's last listed transition
+# asks for; CPython's C accelerator doesn't import it either.
+def _isleap(year):
+    return year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+
+
+_DAYS_IN_MONTH = (0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+
+
+def _monthrange(year, month):
+    """The weekday of the month's first day (Monday is 0) and the number
+    of days in the month, as `monthrange` of `calendar` gives them."""
+    days = _DAYS_IN_MONTH[month] + (month == 2 and _isleap(year))
+    if not 1 <= year <= 9999:
+        year = 2000 + year % 400
+    return _date(year, month, 1).weekday(), days
 
 
 __all__ = ['ZoneInfo', 'ZoneInfoNotFoundError', 'reset_tzpath', 'TZPATH',
@@ -925,7 +945,7 @@ class _DayOffset:
         days_before_year = _post_epoch_days_before_year(year)
 
         d = self.d
-        if self.julian and d >= 59 and calendar.isleap(year):
+        if self.julian and d >= 59 and _isleap(year):
             d += 1
 
         epoch = (days_before_year + d) * 86400
@@ -975,7 +995,7 @@ class _CalendarOffset:
         return (
             _post_epoch_days_before_year(year)
             + cls._DAYS_BEFORE_MONTH[month]
-            + (month > 2 and calendar.isleap(year))
+            + (month > 2 and _isleap(year))
             + day
         )
 
@@ -984,7 +1004,7 @@ class _CalendarOffset:
     def year_to_epoch(self, year):
         """Calculates the datetime of the occurrence from the year"""
         # We know year and month, we need to convert w, d into day of month
-        first_day, days_in_month = calendar.monthrange(year, self.m)
+        first_day, days_in_month = _monthrange(year, self.m)
 
         # 1. calendar says 0 = Monday, POSIX says 0 = Sunday
         #    so we need first_day + 1 to get 1 = Monday -> 7 = Sunday,
@@ -1168,6 +1188,18 @@ def _parse_tz_delta(tz_delta):
 
     return total
 
+
+# WeavePy: let the `datetime` natives read a zone's data in place (the
+# role CPython's C `_zoneinfo` plays for an aware `datetime`). The classes
+# above stay as they are; anything unusual about a zone, its class or its
+# data runs their code.
+try:
+    from _weave_zoneinfo import install as _install_native
+except ImportError:
+    pass
+else:
+    _install_native(globals())
+    del _install_native
 
 # CPython's `zoneinfo/__init__.py` prefers the C accelerator when it
 # imports (`from _zoneinfo import ZoneInfo`), keeping the pure class as

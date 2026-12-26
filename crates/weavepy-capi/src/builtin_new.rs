@@ -335,7 +335,7 @@ pub unsafe extern "C" fn str_new(
         Err(()) => return std::ptr::null_mut(),
     };
     if unsafe { is_exact(ty, &crate::types::PyUnicode_Type) } {
-        return crate::object::into_owned(Object::from_str(value));
+        return crate::texts::make(&value);
     }
     unsafe { unicode_subtype_new(ty, &value) }
 }

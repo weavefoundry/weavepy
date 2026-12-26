@@ -7,8 +7,8 @@
 
 use weavepy_compiler::{compile_module, CodeObject, Constant};
 use weavepy_jit::{
-    analyze_frame, Carved, JitType, JitVerdict, PathArena, Probes, ResolvedGlobal, SliceOrigin,
-    TFunc, TOp, TTerm,
+    analyze_frame, BufKind, Carved, JitType, JitVerdict, PathArena, Probes, ResolvedGlobal,
+    SliceOrigin, TFunc, TOp, TTerm,
 };
 use weavepy_parser::parse_module;
 
@@ -121,9 +121,13 @@ fn analyze_code_carved(
         obj_global: &mut obj_global,
         cell: &mut |_| None,
         obj: &mut |_| false,
+        py_callee: &mut |_| false,
+        py_operator: &mut |_| false,
+        call_ret: &mut |_, _, _| None,
         local: &mut |_| None,
-        stack_iter: &mut |_| None,
+        stack_iter: &mut |_, _| None,
         pairs: &mut |_| None,
+        buf: &mut |_, _| None,
         entry_pc: None,
         carve_env: false,
         carved,
@@ -286,7 +290,7 @@ fn keyword_builtin_callee_keeps_runtime_argument_validation() {
 }
 
 #[test]
-fn explicit_raises_exit_at_the_original_opcode() {
+fn explicit_raises_exit_within_their_statement() {
     use weavepy_compiler::OpCode;
     for body in [
         "raise",
@@ -305,10 +309,18 @@ fn explicit_raises_exit_at_the_original_opcode() {
             .position(|i| i.op == OpCode::RaiseVarargs)
             .unwrap();
         let tf = analyze_code_cfg(&code, &Cfg::default()).expect("normal path should compile");
-        assert!(tf
-            .blocks
+        // (At the raise, or at a name it reads that isn't resolved.)
+        let start = code
+            .instructions
             .iter()
-            .any(|b| b.term == TTerm::Deopt { pc: pc as u32 }));
+            .position(|i| i.op == OpCode::PopJumpIfFalse)
+            .unwrap();
+        assert!(
+            tf.blocks.iter().any(|b| matches!(b.term,
+                TTerm::Deopt { pc: at } if (start..=pc).contains(&(at as usize)))),
+            "{body} at {pc}: {:?}",
+            tf.blocks
+        );
         assert!(tf.blocks.iter().any(|b| b.term == TTerm::Return));
         assert_eq!(tf.ret_lane, Some(JitType::Int));
     }
@@ -669,11 +681,13 @@ fn enumerate_pair_loop_trains_lanes() {
         },
     )
     .expect("enumerate pair loop should analyze");
-    let pair = tf.blocks.iter().find_map(|b| match b.term {
-        TTerm::ForIterPair { elem1, elem2, .. } => Some((elem1, elem2)),
+    let counted = tf.blocks.iter().find_map(|b| match b.term {
+        TTerm::ForLists {
+            n, elems, count, ..
+        } => Some((n, elems[0], count.map(|c| c.1))),
         _ => None,
     });
-    assert_eq!(pair, Some((JitType::Int, JitType::Int)), "{pair:?}");
+    assert_eq!(counted, Some((1, JitType::Int, Some(0))));
 }
 
 #[test]
@@ -705,11 +719,13 @@ fn enumerate_bytes_pair_loop_trains_integer_lanes() {
         },
     )
     .expect("exact bytes enumeration should analyze");
-    let pair = tf.blocks.iter().find_map(|b| match b.term {
-        TTerm::ForIterPair { elem1, elem2, .. } => Some((elem1, elem2)),
+    let counted = tf.blocks.iter().find_map(|b| match b.term {
+        TTerm::ForLists {
+            elems, bufs, count, ..
+        } => Some((elems[0], bufs[0], count.map(|c| c.1))),
         _ => None,
     });
-    assert_eq!(pair, Some((JitType::Int, JitType::Int)));
+    assert_eq!(counted, Some((JitType::Int, Some(BufKind::Bytes), Some(0))));
     assert_eq!(tf.local_types[0], Some(JitType::Bytes));
 }
 
@@ -784,9 +800,13 @@ fn shadowed_enumerate_gets_no_trained_lanes() {
         obj_global: &mut obj_global,
         cell: &mut |_| None,
         obj: &mut |_| false,
+        py_callee: &mut |_| false,
+        py_operator: &mut |_| false,
+        call_ret: &mut |_, _, _| None,
         local: &mut |_| None,
-        stack_iter: &mut |_| None,
+        stack_iter: &mut |_, _| None,
         pairs: &mut |_| None,
+        buf: &mut |_, _| None,
         entry_pc: None,
         carve_env: false,
         carved: None,

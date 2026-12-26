@@ -43,12 +43,11 @@ thread_local! {
     /// Pending `__del__` finalizer invocations queued by the cycle
     /// GC. Drained at the next eval-loop tick by the interpreter.
     /// See [`crate::gc_trace::run_finalizer`] for the producer side.
-    pub(crate) static PENDING_FINALIZERS: RefCell<Vec<Object>> = const { RefCell::new(Vec::new()) };
+    pub(crate) static PENDING_FINALIZERS: crate::gil::ReleaseUnderGil<RefCell<Vec<Object>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(Vec::new())) };
     /// Pending weakref-callback invocations `(callback, weakref_obj)`
     /// queued when a referent dies (cycle GC, refcount reap, registry
     /// sweep). Drained alongside the finalizer queue.
-    pub(crate) static PENDING_WEAKREF_CALLBACKS: RefCell<Vec<(Object, Object)>> =
-        const { RefCell::new(Vec::new()) };
+    pub(crate) static PENDING_WEAKREF_CALLBACKS: crate::gil::ReleaseUnderGil<RefCell<Vec<(Object, Object)>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(Vec::new())) };
 }
 
 /// Process-wide count of parked `__del__` requests and weakref callbacks
@@ -113,14 +112,32 @@ pub fn try_push_pending_finalizer(obj: Object) {
 /// never awaited) is queued, still alive at its own address, for the next
 /// safe point; anything else is released.
 pub(crate) fn finalize_on_last_release<T: ?Sized + 'static>(arc: std::sync::Arc<T>) {
+    #[cfg(unix)]
+    use crate::stdlib::select_mod::poll_released;
+    #[cfg(not(unix))]
+    let poll_released = |_: &crate::types::PyInstance| false;
     use crate::object::{CoroutineKind, GeneratorState, PyGenerator};
     use crate::types::PyInstance;
     use std::any::TypeId;
     use std::sync::Arc;
     let t = TypeId::of::<T>();
     if t == TypeId::of::<PyInstance>() {
-        // SAFETY: `T` is `PyInstance` (the cast drops no metadata).
-        let inst = unsafe { Arc::from_raw(Arc::into_raw(arc).cast::<PyInstance>()) };
+        let inst = Arc::into_raw(arc).cast::<PyInstance>();
+        // SAFETY: `T` is `PyInstance` (the cast drops no metadata), and
+        // this is its last reference.
+        if unsafe { crate::park::park(inst) } {
+            return;
+        }
+        // SAFETY: the reference is still this function's.
+        let inst = unsafe { Arc::from_raw(inst) };
+        let inst = if inst.c_body.is_set() {
+            match crate::types::keep_for_c(Rc::from_arc(inst)) {
+                Ok(()) => return,
+                Err(inst) => Rc::into_arc(inst),
+            }
+        } else {
+            inst
+        };
         // A natively served `datetime` value: back to its pool (see
         // `stdlib::datetime_native::recycle`). With no weak reference the
         // last owner is the only one who can reach the class.
@@ -144,14 +161,19 @@ pub(crate) fn finalize_on_last_release<T: ?Sized + 'static>(arc: std::sync::Arc<
                     .try_borrow()
                     .is_ok_and(|cls| cls.instances_need_finalize())
             }
-            // An asyncio future with nothing to log needs no `__del__`.
-            && !crate::stdlib::asyncio_mod::finalizer_is_noop(&inst);
+            // An asyncio future with nothing to log needs no `__del__`, nor
+            // does a closed socket, a poll object or a database cursor
+            // (its registration dropped here).
+            && !crate::stdlib::asyncio_mod::finalizer_is_noop(&inst)
+            && !crate::stdlib::socket_mod::finalizer_is_noop(&inst)
+            && !crate::stdlib::sqlite3_native::cursor_released(&inst)
+            && !poll_released(&inst);
         if owes {
             try_push_pending_finalizer(Object::Instance(Rc::from_arc(inst)));
         } else if Arc::weak_count(&inst) == 0
             // (One with a native payload, a named tuple's, never pools.)
             && inst.native.get().is_none()
-            && inst.dies_by_plain_drop()
+            && (inst.dies_by_plain_drop() || inst.dies_young_and_plainly())
         {
             // Back to the pool, as `Interpreter::release` sends one (see
             // `PyInstance::try_recycle`), for the next instance's allocation.
@@ -265,16 +287,29 @@ pub fn push_pending_weakref_callback(callback: Object, weakref_obj: Object) {
 /// can skip publishing the interpreter pointer when there is nothing to
 /// run. Teardown-safe: reports `false` once TLS is gone.
 pub fn has_pending_weakref_callbacks() -> bool {
+    // (The count covers this queue too: none pending anywhere answers
+    // without the TLS borrow.)
+    if PENDING_FINALIZER_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
     PENDING_WEAKREF_CALLBACKS
         .try_with(|cell| cell.try_borrow().map(|q| !q.is_empty()).unwrap_or(false))
         .unwrap_or(false)
 }
 
-/// Drain the pending weakref-callback queue.
+/// Drain the pending weakref-callback queue. The hot gate is lowered as
+/// [`drain_pending_finalizers`] lowers it (clear, drain, recheck): that
+/// drain, which runs first, re-raises the gate for the callbacks still
+/// parked here, and a gate left raised while they run would send every
+/// call they make down the slow paths.
 pub fn drain_pending_weakref_callbacks() -> Vec<(Object, Object)> {
+    crate::hot_gates::clear(crate::hot_gates::PENDING_FINALIZERS);
     let taken = PENDING_WEAKREF_CALLBACKS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
     if !taken.is_empty() {
         PENDING_FINALIZER_COUNT.fetch_sub(taken.len(), std::sync::atomic::Ordering::Release);
+    }
+    if PENDING_FINALIZER_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
+        crate::hot_gates::set(crate::hot_gates::PENDING_FINALIZERS);
     }
     taken
 }
@@ -541,15 +576,31 @@ pub fn clear_thread_python_tls() {
         }
     }
     let _ = CURRENT_THREAD_HANDLES.try_with(|cell| cell.borrow_mut().clear());
+    let _ = TOP_FRAME_STACK.try_with(|top| top.set(std::ptr::null()));
     let dropped_cext =
         PENDING_CEXT_DROPS.try_with(|cell| std::mem::take(&mut *cell.borrow_mut()).len());
     if let Ok(n) = dropped_cext {
+        let n = n.saturating_sub(take_held_drops());
         if n > 0 {
             PENDING_CEXT_COUNT.fetch_sub(n, std::sync::atomic::Ordering::Release);
         }
     }
+    let _ = PENDING_CEXT_FLAG.try_with(|c| c.set(false));
+    // (Messages only; a thread that goes on to run another Python thread
+    // mustn't report them there.)
+    let _ = PENDING_RESOURCE_WARNINGS.try_with(|cell| cell.borrow_mut().clear());
     crate::builtin_types::clear_thread_type_registry();
     crate::stdlib::local_native::forget_thread();
+    // The thread's entry in the traceback dumper's registry (its frame
+    // and exception stacks) and its interned names: objects, released
+    // here, where the caller still holds the GIL, not by the thread's
+    // destructors after it has given the GIL back.
+    let _ = FAULTHANDLER_REG.try_with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            slot.take();
+        }
+    });
+    crate::stdlib::sys::forget_thread_interns();
 }
 
 /// Look up the worker thread id for the currently-running OS thread,
@@ -636,6 +687,10 @@ thread_local! {
     /// frame/exception state on unwind.
     static CURRENT_THREAD_HANDLES: RefCell<Vec<ThreadHandles>> =
         const { RefCell::new(Vec::new()) };
+    /// Where the frame stack of the handles on top is, or null: what every
+    /// callback from C asks (see [`thread_handles_are`]).
+    static TOP_FRAME_STACK: std::cell::Cell<*const ()> =
+        const { std::cell::Cell::new(std::ptr::null()) };
 
     /// RFC 0057 WS6: one-shot registration of this OS thread's frame
     /// stack with `faulthandler`'s cross-thread registry (the analogue of
@@ -681,8 +736,53 @@ pub fn activate_thread_handles(handles: ThreadHandles) -> ThreadHandlesGuard {
             *slot.borrow_mut() = Some(FaulthandlerThreadGuard { ident });
         }
     });
-    CURRENT_THREAD_HANDLES.with(|cell| cell.borrow_mut().push(handles));
-    ThreadHandlesGuard { _private: () }
+    CURRENT_THREAD_HANDLES.with(|cell| {
+        let mut all = cell.borrow_mut();
+        all.push(handles);
+        note_top(&all);
+    });
+    ThreadHandlesGuard { pushed: true }
+}
+
+/// Whether the handles on top of this thread's stack are exactly these
+/// (every one the same shared cell): activating them again would push a
+/// copy of the top, so [`ThreadHandlesGuard::unpushed`] stands in.
+pub(crate) fn thread_handles_top_is(
+    frame_stack: &crate::object::FrameStack,
+    exc_info_stack: &Rc<RefCell<Vec<Object>>>,
+    excepthook: &Rc<RefCell<Object>>,
+    unraisable_hook: &Rc<RefCell<Object>>,
+) -> bool {
+    CURRENT_THREAD_HANDLES
+        .try_with(|cell| {
+            cell.try_borrow().is_ok_and(|v| {
+                v.last().is_some_and(|h| {
+                    Rc::ptr_eq(&h.frame_stack, frame_stack)
+                        && Rc::ptr_eq(&h.exc_info_stack, exc_info_stack)
+                        && Rc::ptr_eq(&h.excepthook, excepthook)
+                        && Rc::ptr_eq(&h.unraisable_hook, unraisable_hook)
+                })
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Whether the handles on top of this thread's stack are the ones whose
+/// frame stack is `frame_stack`: its interpreter activated them already
+/// (an embedder entry's re-activation would only push the same again).
+#[inline]
+pub(crate) fn thread_handles_are(frame_stack: &crate::object::FrameStack) -> bool {
+    TOP_FRAME_STACK
+        .try_with(|top| std::ptr::eq(top.get(), Rc::as_ptr(frame_stack).cast()))
+        .unwrap_or(false)
+}
+
+/// Keep [`TOP_FRAME_STACK`] at the top of `all`, this thread's handles.
+fn note_top(all: &[ThreadHandles]) {
+    let top = all
+        .last()
+        .map_or(std::ptr::null(), |h| Rc::as_ptr(&h.frame_stack).cast());
+    let _ = TOP_FRAME_STACK.try_with(|cell| cell.set(top));
 }
 
 /// Read-only view of the current thread's handles. Returns `None`
@@ -708,20 +808,39 @@ pub fn current_frame_stack() -> Option<crate::object::FrameStack> {
 /// entries. Swapping the vector at every switch keeps each greenlet's
 /// pushes/pops perfectly nested on its own stack.
 pub fn swap_thread_handles_stack(new: Vec<ThreadHandles>) -> Vec<ThreadHandles> {
-    CURRENT_THREAD_HANDLES.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), new))
+    CURRENT_THREAD_HANDLES.with(|cell| {
+        note_top(&new);
+        std::mem::replace(&mut *cell.borrow_mut(), new)
+    })
 }
 
 /// Scope guard returned by [`activate_thread_handles`]. Pops the
 /// most-recently-pushed handles on drop.
 #[derive(Debug)]
 pub struct ThreadHandlesGuard {
-    _private: (),
+    /// Whether this guard pushed (see [`thread_handles_top_is`]).
+    pushed: bool,
+}
+
+impl ThreadHandlesGuard {
+    /// A guard for handles already on top: it pushed nothing, so it pops
+    /// nothing.
+    pub(crate) fn unpushed() -> Self {
+        Self { pushed: false }
+    }
 }
 
 impl Drop for ThreadHandlesGuard {
     fn drop(&mut self) {
+        if !self.pushed {
+            return;
+        }
         CURRENT_THREAD_HANDLES.with(|cell| {
-            let _ = cell.borrow_mut().pop();
+            let mut all = cell.borrow_mut();
+            let gone = all.pop();
+            note_top(&all);
+            drop(all);
+            drop(gone);
         });
     }
 }
@@ -737,8 +856,24 @@ thread_local! {
     /// Stored as a raw pointer because the VM owns the storage —
     /// the guard pops on drop so the pointer never outlives the
     /// owning `&mut Interpreter` borrow.
-    static CURRENT_INTERPRETER_PTR: RefCell<Vec<*mut crate::Interpreter>> =
-        const { RefCell::new(Vec::new()) };
+    static CURRENT_INTERPRETER_PTR: RefCell<InterpStack> =
+        const { RefCell::new(InterpStack(Vec::new())) };
+    /// The top of [`CURRENT_INTERPRETER_PTR`] (null when it is empty), so a
+    /// lookup is one thread-local load: a constant-initialized cell with no
+    /// destructor, readable through thread teardown.
+    static CURRENT_INTERPRETER_TOP: std::cell::Cell<*mut crate::Interpreter> =
+        const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+/// The published interpreters (see [`CURRENT_INTERPRETER_PTR`]); its
+/// destruction with the thread clears the top's mirror, so a lookup past
+/// it finds none.
+struct InterpStack(Vec<*mut crate::Interpreter>);
+
+impl Drop for InterpStack {
+    fn drop(&mut self) {
+        let _ = CURRENT_INTERPRETER_TOP.try_with(|t| t.set(std::ptr::null_mut()));
+    }
 }
 
 /// RAII guard that pushes `interp` onto [`CURRENT_INTERPRETER_PTR`]
@@ -746,16 +881,27 @@ thread_local! {
 /// might run user code which re-enters the C-API.
 #[derive(Debug)]
 pub struct InterpreterGuard {
-    _private: (),
+    /// Whether this guard pushed: publishing the interpreter already on
+    /// top pushes nothing (lookups read the top, which stays the same), so
+    /// its guard pops nothing either.
+    pushed: bool,
 }
 
 impl Drop for InterpreterGuard {
     fn drop(&mut self) {
+        if !self.pushed {
+            return;
+        }
         // `try_with`: guards can unwind during thread teardown after the
         // TLS slot is gone; the stack died with it, so popping is moot.
-        let _ = CURRENT_INTERPRETER_PTR.try_with(|cell| {
-            let _ = cell.borrow_mut().pop();
-        });
+        let top = CURRENT_INTERPRETER_PTR
+            .try_with(|cell| {
+                let mut stack = cell.borrow_mut();
+                let _ = stack.0.pop();
+                stack.0.last().copied().unwrap_or(std::ptr::null_mut())
+            })
+            .unwrap_or(std::ptr::null_mut());
+        let _ = CURRENT_INTERPRETER_TOP.try_with(|t| t.set(top));
     }
 }
 
@@ -938,7 +1084,13 @@ thread_local! {
     /// is executing plain bytecode with no extension frame below it, no
     /// borrow can be in flight, and reclaiming is exactly as safe as
     /// CPython's own refcount-driven `tp_dealloc` at the same point.
-    static CEXT_CALL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    ///
+    /// The low half is the depth. The high half counts the objects that
+    /// were parked at `depth > 0` and that the interpreter's loop hasn't been
+    /// told of: none of them can go before the outermost call ends, and to
+    /// raise the gate for one sooner would keep every loop beneath that call,
+    /// the Python functions that C calls, on its slow path to no end.
+    static CEXT_CALL_DEPTH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 thread_local! {
@@ -953,7 +1105,7 @@ thread_local! {
     /// here instead; the eval loop reaps it at the next
     /// between-bytecodes safe point — before any subsequent Python-level
     /// weakref read can observe the stale referent.
-    static PENDING_CEXT_DROPS: RefCell<Vec<Object>> = const { RefCell::new(Vec::new()) };
+    static PENDING_CEXT_DROPS: crate::gil::ReleaseUnderGil<RefCell<Vec<Object>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(Vec::new())) };
     /// Cheap "is this thread's C-drop queue non-empty?" probe for the
     /// eval-loop safe point. Thread-local (unlike `PENDING_RW_FLAG`)
     /// because the queues are: a global flag cleared by whichever thread
@@ -979,10 +1131,62 @@ pub fn queue_cext_dropped(obj: &Object) {
             | Object::Generator(_)
             | Object::Coroutine(_)
             | Object::AsyncGenerator(_)
-    ) {
+    ) || drop_shows_nothing(obj)
+    {
         return;
     }
     queue_parked_drop(obj);
+}
+
+/// Whether the container `obj` can go at once: whatever is in it is a
+/// number, a string or the like, with no finalizer and no weak reference,
+/// or is held elsewhere too and stays.
+pub fn drop_shows_nothing(obj: &Object) -> bool {
+    if crate::gil::free_threading_enabled() {
+        return false;
+    }
+    // (`n`: as many references as the container could have to one item.)
+    fn stays(o: &Object, n: usize) -> bool {
+        match o {
+            Object::None
+            | Object::Bool(_)
+            | Object::Int(_)
+            | Object::Long(_)
+            | Object::Float(_)
+            | Object::Complex(_)
+            | Object::Str(_)
+            | Object::WStr(_)
+            | Object::Bytes(_) => true,
+            Object::Instance(rc) => Rc::strong_count(rc) > n,
+            Object::Type(rc) => Rc::strong_count(rc) > n,
+            Object::Function(rc) => Rc::strong_count(rc) > n,
+            Object::List(rc) => Rc::strong_count(rc) > n,
+            Object::Dict(rc) => Rc::strong_count(rc) > n,
+            Object::Foreign(rc) => Rc::strong_count(rc) > n,
+            _ => false,
+        }
+    }
+    match obj {
+        // (In a short tuple, such as an argument `(a, b)`, the references
+        // it has to an item are counted, if the bound doesn't do.)
+        Object::Tuple(t) => t.iter().all(|o| {
+            stays(o, t.len())
+                || (t.len() <= 8 && stays(o, t.iter().filter(|other| other.is_same(o)).count()))
+        }),
+        Object::List(l) => l
+            .try_borrow()
+            .is_ok_and(|l| l.iter().all(|o| stays(o, l.len()))),
+        Object::Dict(d) => d.try_borrow().is_ok_and(|d| {
+            let n = 2 * d.len();
+            // (In a short one, such as a call's keywords, as in a tuple.)
+            let same = |o: &Object| d.values().filter(|other| other.is_same(o)).count();
+            d.iter().all(|(k, v)| {
+                let text = matches!(k.0, Object::Str(_));
+                (text || stays(&k.0, n)) && (stays(v, n) || (text && n <= 16 && stays(v, same(v))))
+            })
+        }),
+        _ => false,
+    }
 }
 
 /// As [`queue_cext_dropped`] but with **no kind filter**. Native side exits
@@ -1025,10 +1229,40 @@ pub fn queue_parked_drop(obj: &Object) {
         })
         .unwrap_or(false);
     if pushed {
-        let _ = PENDING_CEXT_FLAG.try_with(|c| c.set(true));
-        PENDING_CEXT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
-        crate::hot_gates::set(crate::hot_gates::PENDING_CEXT);
+        let held = CEXT_CALL_DEPTH
+            .try_with(|c| {
+                let v = c.get();
+                let inside = v & DEPTH_MASK != 0;
+                if inside {
+                    c.set(v + HELD_ONE);
+                }
+                inside
+            })
+            .unwrap_or(false);
+        if !held {
+            announce_cext_drops(1);
+        }
     }
+}
+
+/// The depth in a [`CEXT_CALL_DEPTH`], and one object more in its count.
+const DEPTH_MASK: u64 = 0xffff_ffff;
+const HELD_ONE: u64 = 1 << 32;
+
+/// Tell the interpreter's loop of `n` objects in this thread's queue.
+#[cold]
+fn announce_cext_drops(n: usize) {
+    let _ = PENDING_CEXT_FLAG.try_with(|c| c.set(true));
+    PENDING_CEXT_COUNT.fetch_add(n, std::sync::atomic::Ordering::Release);
+    crate::hot_gates::set(crate::hot_gates::PENDING_CEXT);
+}
+
+/// How many objects of this thread's queue the loop hasn't been told of,
+/// which the caller answers for from now on.
+fn take_held_drops() -> usize {
+    CEXT_CALL_DEPTH
+        .try_with(|c| (c.replace(c.get() & DEPTH_MASK) >> 32) as usize)
+        .unwrap_or(0)
 }
 
 /// Process-wide count of parked C-dropped objects (RFC 0058 WS2): the
@@ -1039,7 +1273,15 @@ static PENDING_CEXT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::A
 
 /// Cheap probe for the eval-loop safe point: are any C-dropped objects
 /// awaiting a prompt-reap pass on this thread?
+#[inline]
 pub fn has_pending_cext_drops() -> bool {
+    // (Parked by a call that has ended, whose caller asks at once.)
+    if CEXT_CALL_DEPTH
+        .try_with(|c| c.get() & DEPTH_MASK == 0 && c.get() != 0)
+        .unwrap_or(false)
+    {
+        return true;
+    }
     if PENDING_CEXT_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return false;
     }
@@ -1051,8 +1293,13 @@ pub fn has_pending_cext_drops() -> bool {
 /// Drain this thread's queue of C-dropped objects.
 pub fn drain_pending_cext_drops() -> Vec<Object> {
     // Clear-drain-recheck (RFC 0059 WS2): see `drain_pending_finalizers`.
-    crate::hot_gates::clear(crate::hot_gates::PENDING_CEXT);
-    let _ = PENDING_CEXT_FLAG.try_with(|c| c.set(false));
+    let held = take_held_drops();
+    let announced = PENDING_CEXT_FLAG
+        .try_with(|c| c.replace(false))
+        .unwrap_or(false);
+    if announced {
+        crate::hot_gates::clear(crate::hot_gates::PENDING_CEXT);
+    }
     let taken: Vec<Object> = PENDING_CEXT_DROPS
         .try_with(|cell| {
             cell.try_borrow_mut()
@@ -1060,10 +1307,10 @@ pub fn drain_pending_cext_drops() -> Vec<Object> {
                 .unwrap_or_default()
         })
         .unwrap_or_default();
-    if !taken.is_empty() {
-        PENDING_CEXT_COUNT.fetch_sub(taken.len(), std::sync::atomic::Ordering::Release);
+    if taken.len() > held {
+        PENDING_CEXT_COUNT.fetch_sub(taken.len() - held, std::sync::atomic::Ordering::Release);
     }
-    if PENDING_CEXT_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
+    if announced && PENDING_CEXT_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
         crate::hot_gates::set(crate::hot_gates::PENDING_CEXT);
     }
     taken
@@ -1071,26 +1318,55 @@ pub fn drain_pending_cext_drops() -> Vec<Object> {
 
 /// RAII guard for one VM→C-extension transition; see [`enter_cext_call`].
 #[derive(Debug)]
-pub struct CextCallGuard(());
+pub struct CextCallGuard {
+    /// Whether the caller releases what the call dropped (with
+    /// `Interpreter::release_cext_drops`) before any bytecode runs, so that
+    /// the loop need not be told of it.
+    released: bool,
+}
 
 impl Drop for CextCallGuard {
+    #[inline]
     fn drop(&mut self) {
-        let _ = CEXT_CALL_DEPTH.try_with(|c| c.set(c.get().saturating_sub(1)));
+        let _ = CEXT_CALL_DEPTH.try_with(|c| {
+            let v = c.get();
+            if v & DEPTH_MASK == 0 {
+                return;
+            }
+            let v = v - 1;
+            if v != 0 && v & DEPTH_MASK == 0 && !self.released {
+                c.set(0);
+                announce_cext_drops((v >> 32) as usize);
+            } else {
+                c.set(v);
+            }
+        });
     }
 }
 
 /// Record that a C-extension call is now live on this thread's stack.
 /// The returned guard decrements the depth when dropped.
+#[inline]
 pub fn enter_cext_call() -> CextCallGuard {
     let _ = CEXT_CALL_DEPTH.try_with(|c| c.set(c.get() + 1));
-    CextCallGuard(())
+    CextCallGuard { released: false }
+}
+
+/// [`enter_cext_call`] by a caller that releases what the call dropped as soon
+/// as it has the call's result.
+#[inline]
+pub fn enter_released_cext_call() -> CextCallGuard {
+    let _ = CEXT_CALL_DEPTH.try_with(|c| c.set(c.get() + 1));
+    CextCallGuard { released: true }
 }
 
 /// Is any C-extension call live on this thread's stack? `false` means
 /// the VM is executing plain bytecode and no extension can hold a
 /// borrowed pointer across the current instruction.
 pub fn cext_call_active() -> bool {
-    CEXT_CALL_DEPTH.try_with(|c| c.get() > 0).unwrap_or(true)
+    CEXT_CALL_DEPTH
+        .try_with(|c| c.get() & DEPTH_MASK != 0)
+        .unwrap_or(true)
 }
 
 /// `True` once interpreter shutdown (finalizer sweep) has begun —
@@ -1259,6 +1535,14 @@ static HOST_STDOUT_BUF: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::n
 /// the first write asks whether fd 1 is a terminal, then 1 (it holds) or 2.
 static HOST_STDOUT_HOLDS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// Whether what standard output holds goes out at every line end:
+/// `sys.stdout.reconfigure(line_buffering=True)`.
+static HOST_STDOUT_LINES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_host_stdout_lines(on: bool) {
+    HOST_STDOUT_LINES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn host_stdout_buf() -> std::sync::MutexGuard<'static, Vec<u8>> {
     HOST_STDOUT_BUF.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1364,7 +1648,10 @@ impl std::io::Write for HostStdout {
         }
         let mut buf = host_stdout_buf();
         buf.extend_from_slice(data);
-        if buf.len() >= HOST_STDOUT_BLOCK {
+        if buf.len() >= HOST_STDOUT_BLOCK
+            || HOST_STDOUT_LINES.load(std::sync::atomic::Ordering::Relaxed)
+                && memchr::memchr2(b'\n', b'\r', data).is_some()
+        {
             host_stdout_drain(&mut buf)?;
         }
         Ok(data.len())
@@ -1422,8 +1709,14 @@ pub fn warn_default_encoding() -> bool {
 /// the returned guard. Re-entrant calls produce a stack so the
 /// most recent guard wins on `current_interpreter_ptr` lookups.
 pub fn publish_interpreter_ptr(interp: *mut crate::Interpreter) -> InterpreterGuard {
-    CURRENT_INTERPRETER_PTR.with(|cell| cell.borrow_mut().push(interp));
-    InterpreterGuard { _private: () }
+    // (Re-entering the interpreter already on top, the common nested
+    // call, leaves the stack as it is.)
+    if !interp.is_null() && CURRENT_INTERPRETER_TOP.with(std::cell::Cell::get) == interp {
+        return InterpreterGuard { pushed: false };
+    }
+    CURRENT_INTERPRETER_PTR.with(|cell| cell.borrow_mut().0.push(interp));
+    CURRENT_INTERPRETER_TOP.with(|t| t.set(interp));
+    InterpreterGuard { pushed: true }
 }
 
 /// Read the most recently published interpreter pointer, or
@@ -1434,10 +1727,12 @@ pub fn publish_interpreter_ptr(interp: *mut crate::Interpreter) -> InterpreterGu
 /// shm-manager child) probe `Py_IsInitialized` after this thread's
 /// TLS has been destroyed — report "no interpreter" rather than
 /// aborting the process (RFC 0076 WS5).
+#[inline]
 pub fn current_interpreter_ptr() -> Option<*mut crate::Interpreter> {
-    CURRENT_INTERPRETER_PTR
-        .try_with(|cell| cell.borrow().last().copied())
-        .unwrap_or(None)
+    let top = CURRENT_INTERPRETER_TOP
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(std::ptr::null_mut());
+    (!top.is_null()).then_some(top)
 }
 
 /// `quit` and `exit` — interactive sentinels that raise `SystemExit`.
