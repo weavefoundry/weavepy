@@ -118,7 +118,7 @@ impl Builder<'_> {
         match builder {
             Object::Function(function)
                 if !crate::gil::free_threading_enabled()
-                    && !crate::trace::any_observers_active()
+                    && !crate::trace::any_watchers_active()
                     && !crate::trace::eval_frame_record_active()
                     && !super::greenlet_native::on_greenlet_stack()
                     && !crate::object::exotic_str_keys_possible()

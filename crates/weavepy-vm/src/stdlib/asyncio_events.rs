@@ -733,9 +733,14 @@ pub(crate) fn call_soon(
         }
     }
     let ctx = crate::stdlib::asyncio_mod::context_for_python(&cb, ctx)?;
-    let interp = interp()?;
-    let m = interp.load_attr_public(loop_, "call_soon")?;
-    let mut all = Vec::with_capacity(cb_args.len() + 1);
+    // An extension's loop (`uvloop`'s): its method, given the loop.
+    let n = &names().call_soon;
+    let (m, own) = match crate::Interpreter::ext_method_named(loop_, n.name, n.hash) {
+        Some(m) => (m, Some(loop_.clone())),
+        None => (interp()?.load_attr_public(loop_, "call_soon")?, None),
+    };
+    let mut all = Vec::with_capacity(cb_args.len() + 2);
+    all.extend(own);
     all.push(cb);
     all.extend_from_slice(cb_args);
     call(&m, &all, &[("context".to_owned(), ctx)])

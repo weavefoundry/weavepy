@@ -370,7 +370,7 @@ impl State {
         let (Object::Int(_), Object::Str(path_s)) = (level, path) else {
             return None;
         };
-        if crate::trace::any_observers_active()
+        if crate::trace::any_watchers_active()
             || crate::object::exotic_str_keys_possible()
             || !self.stock_helpers()
             || !self.plain_stores(rec)
@@ -659,7 +659,7 @@ impl State {
         let [Object::Instance(fmt), Object::Instance(rec)] = a else {
             return None;
         };
-        if crate::trace::any_observers_active()
+        if crate::trace::any_watchers_active()
             || crate::object::exotic_str_keys_possible()
             || !stock_class(fmt, &self.formatter)
             || !stock_class(rec, &self.record)

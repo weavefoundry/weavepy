@@ -391,6 +391,11 @@ pub unsafe extern "C" fn PyObject_GenericGetAttr(
             };
         }
     }
+    if matches!(obj, Object::Foreign(_)) {
+        if let Object::Str(key) = unsafe { crate::object::clone_object(name) } {
+            return crate::abstract_::foreign_generic_getattr(o, &obj, &key);
+        }
+    }
     unsafe { crate::abstract_::PyObject_GetAttr(o, name) }
 }
 
@@ -410,7 +415,7 @@ pub unsafe extern "C" fn PyObject_GenericSetAttr(
         return -1;
     }
     let obj = unsafe { crate::object::clone_object(o) };
-    if matches!(obj, Object::Instance(_)) {
+    if matches!(obj, Object::Instance(_) | Object::Foreign(_)) {
         let key = match unsafe { crate::object::clone_object(name) } {
             Object::Str(s) => s.to_string(),
             _ => {
@@ -458,6 +463,18 @@ pub unsafe extern "C" fn PyObject_GenericGetDict(
         return ptr::null_mut();
     }
     let obj = unsafe { crate::object::clone_object(o) };
+    if let Object::Foreign(_) = &obj {
+        // (Its type's own memory holds the dictionary, made when it's first
+        // asked for.)
+        if let Some(place) = unsafe { crate::foreign::dict_place(o) } {
+            return unsafe {
+                if (*place).is_null() {
+                    *place = crate::containers::PyDict_New();
+                }
+                crate::object::Py_XNewRef(*place)
+            };
+        }
+    }
     let dict = match &obj {
         Object::Module(m) => m.dict.clone(),
         Object::Instance(inst) => inst.dict.share(),
@@ -481,6 +498,10 @@ pub unsafe extern "C" fn PyObject_GenericSetDict(
         return -1;
     }
     let obj = unsafe { crate::object::clone_object(o) };
+    if value.is_null() {
+        crate::errors::set_type_error("cannot delete __dict__");
+        return -1;
+    }
     let new_dict = match unsafe { crate::object::clone_object(value) } {
         Object::Dict(rc) => rc,
         _ => {
@@ -489,6 +510,15 @@ pub unsafe extern "C" fn PyObject_GenericSetDict(
         }
     };
     match obj {
+        Object::Foreign(_) if unsafe { crate::foreign::dict_place(o) }.is_some() => {
+            if let Some(place) = unsafe { crate::foreign::dict_place(o) } {
+                unsafe {
+                    let old = std::mem::replace(&mut *place, crate::object::Py_NewRef(value));
+                    crate::object::Py_DecRef(old);
+                }
+            }
+            0
+        }
         Object::Instance(inst) => {
             // Replace contents (we can't replace the Rc since
             // PyInstance::dict is borrowed by reference elsewhere).

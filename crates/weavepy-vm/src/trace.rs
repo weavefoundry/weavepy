@@ -2,9 +2,9 @@
 //! PEP 669 `sys.monitoring`, PEP 578 `sys.audit`, and the
 //! `tracemalloc` allocator hook (RFC 0031).
 //!
-//! All state lives in thread-locals so `sys.gettrace()` /
-//! `sys.getprofile()` / `sys.monitoring` see the right value per
-//! thread. The dispatch loop in [`crate::Interpreter::step`] checks
+//! The hooks live in thread-locals so `sys.gettrace()` /
+//! `sys.getprofile()` see the right value per thread; the tools of
+//! `sys.monitoring` are the process's, and see every thread. The dispatch loop in [`crate::Interpreter::step`] checks
 //! [`any_observers_active`] before paying for any of this; once a
 //! debugger / profiler / coverage tool calls `settrace` /
 //! `setprofile` / `sys.monitoring.set_events`, the slow path runs
@@ -26,34 +26,122 @@
 //!   raises events must not infinitely recurse. We disable hook
 //!   firing for the duration of any hook callout.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use crate::object::Object;
 use crate::sync::RefCell;
 
 /// Process-wide count of registered observers (per-thread trace/profile
-/// hooks, the all-threads fallbacks, and monitoring tools with a
-/// non-empty event mask). Zero ⇒ definitely no observer anywhere, which
+/// hooks, the all-threads fallbacks, and monitoring tools whose events the
+/// general loop fires: see [`MODE`]). Zero ⇒ definitely no observer anywhere, which
 /// lets [`any_observers_active`] — called every bytecode step — bail on
 /// a single relaxed load instead of three thread-local borrows. Every
 /// registration path routes through the setters below, which keep the
 /// count in sync on None↔Some transitions.
 static OBSERVER_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// Adjust [`OBSERVER_COUNT`] for a slot transitioning between empty and
-/// occupied.
+/// [`OBSERVER_COUNT`]'s part that isn't monitoring tools.
+static HOOK_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// [`OBSERVER_COUNT`], with monitoring tools of any kind counted: what tier
+/// 2's compiled code, which fires no events, stops for.
+static WATCHER_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// How the events of the active monitoring tools fire.
+static MODE: AtomicU8 = AtomicU8::new(MODE_OFF);
+
+/// No tool wants an event.
+const MODE_OFF: u8 = 0;
+
+/// At the places [`crate::monitor`] arms: nothing else watches, and the
+/// tools want events of places only.
+const MODE_LOCATED: u8 = 1;
+
+/// In the general loop, which all code runs on meanwhile.
+const MODE_GENERAL: u8 = 2;
+
+/// Whether `cProfile`'s profiler is the only tool that wants events, and
+/// they fire at armed places.
+static PROFILER_ALONE: AtomicBool = AtomicBool::new(false);
+
+/// See [`PROFILER_ALONE`].
+#[inline]
+pub(crate) fn profiler_alone() -> bool {
+    PROFILER_ALONE.load(Ordering::Relaxed)
+}
+
+/// Whether monitoring events fire at armed places (see [`crate::monitor`]).
+#[inline]
+pub(crate) fn located() -> bool {
+    MODE.load(Ordering::Relaxed) == MODE_LOCATED
+}
+
+/// Adjust the counts for a slot transitioning between empty and occupied.
 fn observer_transition(was: bool, is: bool) {
-    match (was, is) {
-        (false, true) => {
-            OBSERVER_COUNT.fetch_add(1, Ordering::AcqRel);
+    if was != is {
+        for count in [&OBSERVER_COUNT, &HOOK_COUNT, &WATCHER_COUNT] {
+            step_count(count, is);
         }
-        (true, false) => {
-            OBSERVER_COUNT.fetch_sub(1, Ordering::AcqRel);
+        if MODE.load(Ordering::Relaxed) != MODE_OFF {
+            settle_mode(None);
         }
-        _ => {}
     }
     bump_observer_gen();
+}
+
+fn step_count(count: &AtomicUsize, up: bool) {
+    if up {
+        count.fetch_add(1, Ordering::AcqRel);
+    } else {
+        count.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Choose how events fire, after the tools or the hooks changed (the events
+/// of `code` alone, if given), and arm the places they need.
+fn settle_mode(code: Option<&weavepy_compiler::CodeObject>) {
+    let mask = read_monitoring(MonitoringTools::union_mask);
+    let mode = if mask == 0 {
+        MODE_OFF
+    } else if mask & !crate::monitor::LOCATABLE == 0
+        && HOOK_COUNT.load(Ordering::Acquire) == 0
+        && !crate::gil::free_threading_enabled()
+        && !crate::monitor::worn_out()
+    {
+        MODE_LOCATED
+    } else {
+        MODE_GENERAL
+    };
+    let alone = mode == MODE_LOCATED
+        && crate::stdlib::lsprof_native::on()
+        && read_monitoring(|m| {
+            m.local_events.is_empty()
+                && (0..m.events.len())
+                    .all(|t| m.events[t] == 0 || t == crate::stdlib::lsprof_native::TOOL)
+        });
+    PROFILER_ALONE.store(alone, Ordering::Release);
+    let was = MODE.swap(mode, Ordering::AcqRel);
+    if (was == MODE_GENERAL) != (mode == MODE_GENERAL) {
+        step_count(&OBSERVER_COUNT, mode == MODE_GENERAL);
+    }
+    if (was == MODE_OFF) != (mode == MODE_OFF) {
+        step_count(&WATCHER_COUNT, mode != MODE_OFF);
+    }
+    #[cfg(feature = "jit")]
+    if (was == MODE_LOCATED) != (mode == MODE_LOCATED) {
+        crate::tier2::set_aside(mode == MODE_LOCATED);
+    }
+    bump_observer_gen();
+    match code {
+        Some(code) if was == mode => {
+            if mode == MODE_LOCATED {
+                crate::monitor::code_changed(code);
+            }
+        }
+        _ if was == MODE_LOCATED || mode == MODE_LOCATED => crate::monitor::all_changed(),
+        _ => {}
+    }
 }
 
 /// `tracemalloc` started (`on`) or stopped tracing. While it traces, code
@@ -134,7 +222,6 @@ impl Default for ObserverSnapshot {
 thread_local! {
     static TRACE_HOOK: crate::gil::ReleaseUnderGil<RefCell<Option<Object>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
     static PROFILE_HOOK: crate::gil::ReleaseUnderGil<RefCell<Option<Object>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
-    static MONITORING_TOOLS: RefCell<MonitoringTools> = RefCell::new(MonitoringTools::new());
     /// Re-entrance guard. Set while inside any hook callout so a
     /// hook calling Python code (which itself triggers more events)
     /// doesn't infinitely recurse.
@@ -145,6 +232,10 @@ thread_local! {
     /// carries a truthy `__cantrace__` — test_audit test_cantrace).
     static TRACING_SUPPRESS: RefCell<u32> = const { RefCell::new(0) };
 }
+
+/// The tools of `sys.monitoring`. Nothing runs code while the lock is held.
+static MONITORING_TOOLS: LazyLock<Mutex<MonitoringTools>> =
+    LazyLock::new(|| Mutex::new(MonitoringTools::new()));
 
 // PEP 578 audit hooks are *per-interpreter* in CPython, not per-thread:
 // a hook added on the main thread observes `sys.audit` calls made from
@@ -251,11 +342,11 @@ pub struct MonitoringTools {
     pub events: [u32; 6],
     /// `code id -> per-tool local event masks` for
     /// `sys.monitoring.set_local_events` (PEP 669 local events).
-    pub local_events: std::collections::HashMap<u64, [u32; 6]>,
+    pub local_events: std::collections::HashMap<u64, [u32; 6], crate::monitor::BuildHash>,
     /// Locations a callback returned `sys.monitoring.DISABLE` for:
     /// `(code id, instruction offset, tool, event index)`. Cleared by
     /// `sys.monitoring.restart_events`.
-    pub disabled: std::collections::HashSet<(u64, u32, u8, u8)>,
+    pub disabled: std::collections::HashSet<(u64, u32, u8, u8), crate::monitor::BuildHash>,
     /// Tools whose BRANCH_LEFT/RIGHT callbacks were installed through
     /// the deprecated composite `BRANCH` event: a `DISABLE` from one
     /// half then also disables the other half at the same branch
@@ -277,19 +368,16 @@ impl MonitoringTools {
                 [const { None }; 32],
             ],
             events: [0; 6],
-            local_events: std::collections::HashMap::new(),
-            disabled: std::collections::HashSet::new(),
+            local_events: std::collections::HashMap::default(),
+            disabled: std::collections::HashSet::default(),
         }
     }
 
-    /// Whether nothing was ever set: as [`Self::new`] makes it.
-    fn is_pristine(&self) -> bool {
-        self.tools.iter().all(Option::is_none)
-            && self.events.iter().all(|m| *m == 0)
-            && self.local_events.is_empty()
-            && self.disabled.is_empty()
-            && !self.legacy_branch.iter().any(|b| *b)
-            && self.callbacks.iter().flatten().all(Option::is_none)
+    /// Whether `tool` disabled `event` at the instruction `pc` of the code
+    /// object `code_id`.
+    pub fn is_disabled(&self, code_id: u64, pc: u32, tool: usize, event: usize) -> bool {
+        self.disabled
+            .contains(&(code_id, pc, tool as u8, event as u8))
     }
 
     /// Union of every tool's active event mask — global and local.
@@ -424,27 +512,39 @@ pub fn set_profile_all_threads(hook: Object) {
 }
 
 /// For an OS thread that goes on to run another Python thread (see
-/// `thread_real`'s worker pool): no trace or profile function and no `sys.monitoring` tools, as a new thread starts with.
+/// `thread_real`'s worker pool): no trace or profile function, as a new
+/// thread starts with.
 pub(crate) fn reset_thread() {
     set_trace_hook(Object::None);
     set_profile_hook(Object::None);
-    // (Most threads never touch `sys.monitoring`: no fresh 3 KB table.)
-    let used = MONITORING_TOOLS
-        .try_with(|cell| cell.try_borrow().map_or(true, |t| !t.is_pristine()))
-        .unwrap_or(false);
-    if used {
-        with_monitoring(|tools| *tools = MonitoringTools::new());
-    }
 }
 
-pub fn with_monitoring<R>(f: impl FnOnce(&mut MonitoringTools) -> R) -> R {
-    MONITORING_TOOLS.with(|cell| {
-        let mut tools = cell.borrow_mut();
-        let was = tools.union_mask() != 0;
-        let r = f(&mut tools);
-        observer_transition(was, tools.union_mask() != 0);
-        r
-    })
+fn monitoring_tools() -> MutexGuard<'static, MonitoringTools> {
+    MONITORING_TOOLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Read the tools.
+pub fn read_monitoring<R>(f: impl FnOnce(&MonitoringTools) -> R) -> R {
+    f(&monitoring_tools())
+}
+
+/// Change something about the tools other than the events they want.
+/// (`f` hands out what it takes from them, to be dropped after.)
+pub fn edit_monitoring<R>(f: impl FnOnce(&mut MonitoringTools) -> R) -> R {
+    f(&mut monitoring_tools())
+}
+
+/// Change the tools' events (or what's disabled): those of `code` alone, if
+/// it's given.
+pub fn change_events<R>(
+    code: Option<&weavepy_compiler::CodeObject>,
+    f: impl FnOnce(&mut MonitoringTools) -> R,
+) -> R {
+    let r = edit_monitoring(f);
+    settle_mode(code);
+    r
 }
 
 /// Add an audit hook (PEP 578). Hooks fire in the order they were
@@ -478,22 +578,46 @@ pub fn any_observers_active() -> bool {
     any_observers_active_slow()
 }
 
-/// The observer count [`any_observers_active`] tests first, for native
-/// code that tests it in line (a `usize`: nonzero while any observer may
-/// be active).
-pub(crate) fn observer_count_flag() -> *const usize {
-    OBSERVER_COUNT.as_ptr()
+/// The count [`any_watchers_active`] tests first, for native code that
+/// tests it in line (a `usize`: nonzero while any may be active).
+pub(crate) fn watcher_count_flag() -> *const usize {
+    WATCHER_COUNT.as_ptr()
+}
+
+/// [`any_observers_active`], or monitoring tools whose events fire at armed
+/// places: what stands in for Python code that a tool could want events of
+/// steps aside.
+#[inline(always)]
+pub fn any_watchers_active() -> bool {
+    if WATCHER_COUNT.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    (located() && !in_hook()) || any_observers_active_slow()
+}
+
+/// Whether a trace, profile, or monitoring callback runs on this thread, in
+/// which no event fires.
+pub(crate) fn in_hook() -> bool {
+    HOOK_REENTRY.with(|cell| *cell.borrow() > 0)
 }
 
 #[cold]
 #[inline(never)]
 fn any_observers_active_slow() -> bool {
+    if crate::stdlib::tracemalloc_real::is_tracking() {
+        return true;
+    }
+    // No event fires in a callback, so a debugger's or a tracer's own code
+    // runs as it would with nothing watching. (What code the callback leaves
+    // on the stack below it asks again once it's over.)
+    if in_hook() {
+        return false;
+    }
     TRACE_HOOK.with(|cell| cell.borrow().is_some())
         || PROFILE_HOOK.with(|cell| cell.borrow().is_some())
         || ALL_TRACE_SET.load(Ordering::Acquire)
         || ALL_PROFILE_SET.load(Ordering::Acquire)
-        || MONITORING_TOOLS.with(|cell| cell.borrow().union_mask() != 0)
-        || crate::stdlib::tracemalloc_real::is_tracking()
+        || MODE.load(Ordering::Acquire) == MODE_GENERAL
 }
 
 /// True when any audit hook is registered.
@@ -753,7 +877,7 @@ pub fn monitoring_event_name(event_idx: usize) -> &'static str {
 
 /// Union of every tool's active monitoring mask (global + local).
 pub fn monitoring_union_mask() -> u32 {
-    MONITORING_TOOLS.with(|cell| cell.borrow().union_mask())
+    read_monitoring(MonitoringTools::union_mask)
 }
 
 /// RFC 0061 (WS1a): generation-cached [`monitoring_union_mask`] for hot
@@ -786,22 +910,21 @@ pub fn monitoring_union_mask_cached() -> u32 {
 // object access is GIL-serial.
 static MON_SENTINELS: Mutex<Option<(Object, Object)>> = Mutex::new(None);
 
+/// Whether a callback returned `DISABLE`.
+pub(crate) fn is_disable(value: &Object) -> bool {
+    matches!(value, Object::Instance(_)) && value.is_same(&monitoring_sentinels().0)
+}
+
 /// `(DISABLE, MISSING)`.
 pub fn monitoring_sentinels() -> (Object, Object) {
     let mut guard = MON_SENTINELS.lock().unwrap();
     if guard.is_none() {
-        // Tag each sentinel so the two never compare `==` to each
-        // other (SimpleNamespace equality is dict-based) and reprs
-        // are self-describing.
-        let mk = |tag: &'static str| {
-            let mut d = crate::object::DictData::default();
-            d.insert(
-                crate::object::DictKey(Object::from_static("_name")),
-                Object::from_static(tag),
-            );
-            Object::SimpleNamespace(crate::sync::Rc::new(RefCell::new(d)))
+        // CPython's are plain objects.
+        let object = Object::Type(crate::builtin_types::builtin_types().object_.clone());
+        let mk = || {
+            crate::builtin_types::object_new(std::slice::from_ref(&object)).unwrap_or(Object::None)
         };
-        *guard = Some((mk("DISABLE"), mk("MISSING")));
+        *guard = Some((mk(), mk()));
     }
     guard.clone().expect("just initialized")
 }

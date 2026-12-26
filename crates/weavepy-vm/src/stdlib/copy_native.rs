@@ -358,7 +358,7 @@ pub(super) fn deepcopy_plain(args: &[Object]) -> Result<Object, RuntimeError> {
         return Err(type_error("_deepcopy_plain() takes three arguments"));
     };
     // (A trace or profile hook sees `copy`'s Python frames, as CPython's.)
-    if crate::trace::any_observers_active() {
+    if crate::trace::any_watchers_active() {
         return Ok(Object::None);
     }
     let mut deep = Deep {
@@ -375,7 +375,7 @@ pub(super) fn copy_plain(args: &[Object]) -> Result<Object, RuntimeError> {
     let [x, tables @ ..] = args else {
         return Err(type_error("_copy_plain() takes two arguments"));
     };
-    if crate::trace::any_observers_active() {
+    if crate::trace::any_watchers_active() {
         return Ok(Object::None);
     }
     Ok(shallow(x, tables).unwrap_or(Object::None))

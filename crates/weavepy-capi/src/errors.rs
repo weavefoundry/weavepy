@@ -405,6 +405,16 @@ pub(crate) unsafe fn raise_kept(ty: *mut PyObject, text: Option<&[u8]>) -> bool 
     true
 }
 
+/// Raise `cls(msg)`, `cls` the built-in exception that C knows as `ty`: the
+/// one that was kept, if it's the same.
+fn raise_text(cls: &Rc<TypeObject>, ty: *mut PyObject, msg: String) {
+    // (`ty` is null until the bridge has started.)
+    if !ty.is_null() && unsafe { raise_kept(ty, Some(msg.as_bytes())) } {
+        return;
+    }
+    set_pending(Some(cls.clone()), Object::from_str(msg));
+}
+
 /// Shared failure tail for the C-API `*GetOptional*` probes (CPython 3.13
 /// additions). CPython suppresses (only) the probe's designated "absent"
 /// exception — `AttributeError` for the attribute probes, `KeyError` for
@@ -515,9 +525,10 @@ pub(crate) fn message_for(o: &Object) -> String {
 /// Ergonomic helper used by Rust-side bridge code that wants to
 /// install a synthetic `RuntimeError`.
 pub fn set_runtime_error(msg: impl Into<String>) {
-    set_pending(
-        Some(builtin_types().runtime_error.clone()),
-        Object::from_str(msg.into()),
+    raise_text(
+        &builtin_types().runtime_error,
+        unsafe { PyExc_RuntimeError },
+        msg.into(),
     );
 }
 
@@ -574,10 +585,7 @@ pub fn set_type_error(msg: impl Into<String>) {
             }
         }
     }
-    set_pending(
-        Some(builtin_types().type_error.clone()),
-        Object::from_str(msg),
-    );
+    raise_text(&builtin_types().type_error, unsafe { PyExc_TypeError }, msg);
 }
 
 /// RFC 0069 WS5 — install a `RecursionError` (the C-API recursion
@@ -591,32 +599,36 @@ pub fn set_recursion_error(msg: impl Into<String>) {
 }
 
 pub fn set_value_error(msg: impl Into<String>) {
-    set_pending(
-        Some(builtin_types().value_error.clone()),
-        Object::from_str(msg.into()),
+    raise_text(
+        &builtin_types().value_error,
+        unsafe { PyExc_ValueError },
+        msg.into(),
     );
 }
 
 pub fn set_overflow_error(msg: impl Into<String>) {
-    set_pending(
-        Some(builtin_types().overflow_error.clone()),
-        Object::from_str(msg.into()),
+    raise_text(
+        &builtin_types().overflow_error,
+        unsafe { PyExc_OverflowError },
+        msg.into(),
     );
 }
 
 /// Helper used by buffer-protocol code to install a `BufferError`.
 pub fn set_buffer_error(msg: impl Into<String>) {
-    set_pending(
-        Some(builtin_types().buffer_error.clone()),
-        Object::from_str(msg.into()),
+    raise_text(
+        &builtin_types().buffer_error,
+        unsafe { PyExc_BufferError },
+        msg.into(),
     );
 }
 
 /// Helper used by attribute-lookup code to install an `AttributeError`.
 pub fn set_attribute_error(msg: impl Into<String>) {
-    set_pending(
-        Some(builtin_types().attribute_error.clone()),
-        Object::from_str(msg.into()),
+    raise_text(
+        &builtin_types().attribute_error,
+        unsafe { PyExc_AttributeError },
+        msg.into(),
     );
 }
 
@@ -631,9 +643,10 @@ pub fn set_import_error(msg: impl Into<String>) {
 /// Helper used by descriptor / generic-allocator code to install a
 /// `RuntimeError`.
 pub fn set_index_error(msg: impl Into<String>) {
-    set_pending(
-        Some(builtin_types().index_error.clone()),
-        Object::from_str(msg.into()),
+    raise_text(
+        &builtin_types().index_error,
+        unsafe { PyExc_IndexError },
+        msg.into(),
     );
 }
 

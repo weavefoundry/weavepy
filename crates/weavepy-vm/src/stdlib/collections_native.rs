@@ -3015,7 +3015,7 @@ fn asdict_plain(args: &[Object]) -> Result<Object, RuntimeError> {
     let [obj @ Object::Instance(_), Object::Instance(marker)] = args else {
         return Ok(Object::None);
     };
-    if crate::trace::any_observers_active() || crate::object::exotic_str_keys_possible() {
+    if crate::trace::any_watchers_active() || crate::object::exotic_str_keys_possible() {
         return Ok(Object::None);
     }
     Ok(asdict_value(obj, marker, 0, false).unwrap_or(Object::None))
@@ -3031,7 +3031,7 @@ fn static_attr(args: &[Object]) -> Result<Object, RuntimeError> {
     let [obj, Object::Str(name), missing, unknown] = args else {
         return Ok(args.last().cloned().unwrap_or(Object::None));
     };
-    if crate::trace::any_observers_active() || crate::object::exotic_str_keys_possible() {
+    if crate::trace::any_watchers_active() || crate::object::exotic_str_keys_possible() {
         return Ok(unknown.clone());
     }
     Ok(match static_attr_find(obj, name) {
@@ -3159,7 +3159,7 @@ fn astuple_plain(args: &[Object]) -> Result<Object, RuntimeError> {
     let [obj @ Object::Instance(_), Object::Instance(marker)] = args else {
         return Ok(Object::None);
     };
-    if crate::trace::any_observers_active() || crate::object::exotic_str_keys_possible() {
+    if crate::trace::any_watchers_active() || crate::object::exotic_str_keys_possible() {
         return Ok(Object::None);
     }
     Ok(asdict_value(obj, marker, 0, true).unwrap_or(Object::None))
@@ -3329,7 +3329,7 @@ fn most_common_plain(args: &[Object]) -> Result<Object, RuntimeError> {
     let [Object::Instance(inst), Object::Int(n)] = args else {
         return Ok(Object::None);
     };
-    if crate::trace::any_observers_active() {
+    if crate::trace::any_watchers_active() {
         return Ok(Object::None);
     }
     let Some(Object::Dict(d)) = inst.native.get() else {
@@ -3467,7 +3467,7 @@ fn log_disabled(args: &[Object], level: i64) -> Option<Result<Object, RuntimeErr
     let [Object::Instance(inst), _msg, ..] = args else {
         return None;
     };
-    if crate::trace::any_observers_active() {
+    if crate::trace::any_watchers_active() {
         return None;
     }
     let enabled = crate::Interpreter::instance_dunder_function(

@@ -345,6 +345,7 @@ impl QuickCode {
             return None;
         }
         let ins = &code.instructions[..];
+        let plain = code.instructions.plain();
         let n = ins.len();
         let nlocals = code.varnames.len();
         let consts = ext.objects.len();
@@ -357,7 +358,9 @@ impl QuickCode {
         for (pc, i) in ins.iter().enumerate() {
             let plan = PLANS[i.op as usize];
             let rank = sites;
-            sites += u32::from(plan & SITE != 0);
+            // (By the plain stream: one that a monitoring tool waits for has
+            // its rank all the same.)
+            sites += u32::from(PLANS[plain[pc].op as usize] & SITE != 0);
             let (op, arg) = if plan & MORE == 0 {
                 bad |= plan & LOCAL != 0 && i.arg as usize >= nlocals;
                 (plan as u8 & 0x3f, if plan & ARG != 0 { i.arg } else { 0 })

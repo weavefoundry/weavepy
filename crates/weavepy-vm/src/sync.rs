@@ -76,6 +76,9 @@ pub struct GilCell<T: ?Sized> {
     /// 32-bit, like `owner` below, so the two share one word: `GilCell`
     /// is embedded by value in every instance, list, dict and set,
     /// where each word of header is a word per object on the heap.
+    ///
+    /// [`WATCHED`] is added to it while the cell is watched: more readers
+    /// than there are, to whoever only asks whether it may read or write.
     borrow: AtomicI32,
     /// The cross-thread reentrant lock, hand-rolled for the hot path.
     /// `0` means unowned; otherwise it holds the owning thread's
@@ -1154,7 +1157,69 @@ impl<T> GilCell<T> {
     }
 }
 
+/// What a watched cell's borrow counter has on top of its readers (see
+/// [`GilCell::watch`]).
+const WATCHED: i32 = 1 << 30;
+
+/// Whether a watched cell was borrowed to be written to.
+static WATCHED_WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a watched cell was borrowed mutably since
+/// [`take_watched_written`] was last called.
+#[inline]
+pub fn watched_written() -> bool {
+    WATCHED_WRITTEN.load(Ordering::Relaxed)
+}
+
+/// [`watched_written`], answered once.
+#[inline]
+pub fn take_watched_written() -> bool {
+    WATCHED_WRITTEN.swap(false, Ordering::Relaxed)
+}
+
+/// Have [`watched_written`] say yes.
+#[inline]
+pub fn note_watched_written() {
+    WATCHED_WRITTEN.store(true, Ordering::Relaxed);
+}
+
 impl<T: ?Sized> GilCell<T> {
+    /// Watch the cell: the next mutable borrow of it, which ends the watch,
+    /// sets [`watched_written`]. `false` if it can't be watched now.
+    ///
+    /// Whoever keeps a copy of a value and has to know whether the value
+    /// changed asks one flag, then, and not each value. (Everything that may
+    /// write in the value finds that the counter isn't zero, compiled code
+    /// included, and comes to [`Self::claim_watched`].)
+    #[inline]
+    pub fn watch(&self) -> bool {
+        let borrow = self.borrow.load(Ordering::Relaxed);
+        if cells_unguarded() || borrow < 0 {
+            return false;
+        }
+        self.borrow.store(borrow | WATCHED, Ordering::Relaxed);
+        true
+    }
+
+    /// Whether the cell is watched, and wasn't written to since.
+    #[inline]
+    pub fn is_watched(&self) -> bool {
+        let borrow = self.borrow.load(Ordering::Relaxed);
+        borrow > 0 && borrow & WATCHED != 0
+    }
+
+    /// Whether the counter, `borrow`, isn't zero only because the cell is
+    /// watched. If so it no longer is.
+    #[cold]
+    fn claim_watched(&self, borrow: i32) -> bool {
+        if borrow != WATCHED {
+            return false;
+        }
+        note_watched_written();
+        self.borrow.store(0, Ordering::Relaxed);
+        true
+    }
+
     /// Acquire the cross-thread reentrant lock; `true` if this call took
     /// it (and so must release it), `false` on a same-thread reentry.
     ///
@@ -1218,6 +1283,7 @@ impl<T: ?Sized> GilCell<T> {
                     && crate::stdlib::os_process::count_os_threads() == Some(1)
                 {
                     // Fork orphan: no living owner. Steal.
+                    note_watched_written();
                     self.borrow.store(0, Ordering::Release);
                     self.owner.store(me, Ordering::Release);
                     return;
@@ -1242,6 +1308,7 @@ impl<T: ?Sized> GilCell<T> {
     /// cell for the duration of the call (the lone surviving thread of a
     /// `fork(2)` child satisfies this).
     unsafe fn rebuild_lock(&self) {
+        note_watched_written();
         self.borrow.store(0, Ordering::Release);
         self.owner.store(0, Ordering::Release);
     }
@@ -1372,7 +1439,8 @@ impl<T: ?Sized> GilCell<T> {
     /// (`fresh`) and reports failure otherwise.
     #[inline]
     fn borrow_exclusive(&self, fresh: bool) -> bool {
-        if self.borrow.load(Ordering::Relaxed) != 0 {
+        let borrow = self.borrow.load(Ordering::Relaxed);
+        if borrow != 0 && !self.claim_watched(borrow) {
             if fresh {
                 self.lock_release();
             }
@@ -1489,12 +1557,11 @@ impl<T: ?Sized> GilCell<T> {
     #[inline]
     #[allow(clippy::mut_from_ref)]
     pub unsafe fn peek_mut(&self) -> Option<&mut T> {
-        if cells_unguarded() || self.borrow.load(Ordering::Relaxed) != 0 {
+        if cells_unguarded() {
             return None;
         }
-        // SAFETY: no borrow is live (checked above) and the caller keeps
-        // this view from outliving any code that could take one.
-        Some(unsafe { &mut *self.data.get() })
+        // SAFETY: just tested; the rest is the caller's.
+        unsafe { self.peek_guarded_mut() }
     }
 
     /// [`Self::peek`] for a caller that has tested [`cells_unguarded`]
@@ -1520,10 +1587,12 @@ impl<T: ?Sized> GilCell<T> {
     #[inline(always)]
     #[allow(clippy::mut_from_ref)]
     pub(crate) unsafe fn peek_guarded_mut(&self) -> Option<&mut T> {
-        if self.borrow.load(Ordering::Relaxed) != 0 {
+        let borrow = self.borrow.load(Ordering::Relaxed);
+        if borrow != 0 && !self.claim_watched(borrow) {
             return None;
         }
-        // SAFETY: as in `peek_mut`.
+        // SAFETY: no borrow is live (checked above) and the caller keeps
+        // this view from outliving any code that could take one.
         Some(unsafe { &mut *self.data.get() })
     }
 
@@ -1736,7 +1805,7 @@ impl<T: ?Sized> Drop for Ref<'_, T> {
         self.cell.borrow.store(count - 1, Ordering::Relaxed);
         // The last of this thread's guards on the cell releases the lock
         // (all of them hold it, so they are all this thread's).
-        if self.locked && count == 1 {
+        if self.locked && count & !WATCHED == 1 {
             self.cell.lock_release();
         }
         note_cell_guard_released(self.tls);
@@ -2625,6 +2694,33 @@ mod tests {
             *m = 9;
         }
         assert_eq!(c.get(), 9);
+    }
+
+    #[test]
+    fn a_watched_cell_tells_of_the_first_write() {
+        // (Another test may set the flag meanwhile, but none clears it.)
+        let c = GilCell::new(vec![1]);
+        if !c.watch() {
+            return;
+        }
+        {
+            let (a, b) = (c.borrow(), c.borrow());
+            assert_eq!((a.len(), b.len()), (1, 1));
+            assert!(c.is_watched() && c.try_borrow_mut().is_err());
+        }
+        // SAFETY: nothing borrows it meanwhile.
+        assert_eq!(unsafe { c.peek() }.map(Vec::len), Some(1));
+        assert!(c.is_watched());
+        c.borrow_mut().push(2);
+        assert!(watched_written() && !c.is_watched());
+        assert!(c.watch());
+        // SAFETY: as above.
+        unsafe { c.peek_mut() }.expect("borrowed by nobody").push(3);
+        assert!(!c.is_watched());
+        assert_eq!(c.borrow().len(), 3);
+        let held = c.borrow_mut();
+        assert!(!c.watch() && !c.is_watched());
+        drop(held);
     }
 
     #[test]

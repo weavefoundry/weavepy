@@ -1855,7 +1855,7 @@ impl<'a> MarshalReader<'a> {
             filename: string_of(&filename, "co_filename")?.into(),
             body: weavepy_compiler::CodeBody {
                 caches: CacheTable::with_len(decoded.instructions.len()),
-                instructions: decoded.instructions,
+                instructions: decoded.instructions.into(),
                 constants,
                 names: tuple_of_strings(&names, "co_names")?
                     .iter()

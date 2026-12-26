@@ -26,11 +26,9 @@
 //!   preserve the dotted-name → import-and-fetch behaviour
 //!   numpy / scipy rely on.
 
-use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
 use std::ptr;
-use weavepy_vm::shared_value::SharedStr;
 
 use weavepy_vm::object::{Object, PyCapsuleSoul};
 use weavepy_vm::sync::Rc;
@@ -55,14 +53,31 @@ fn refcnt_of(p: *mut PyObject) -> i64 {
 /// True if `p` is a capsule box that still has a live VM-side soul
 /// (used by `free_box` to detect a use-after-free).
 pub fn soul_alive(p: *mut PyObject) -> bool {
-    let key = p as usize;
-    CAPSULE_SOULS.lock().is_ok_and(|g| {
-        g.as_ref().is_some_and(|m| {
-            m.get(&key)
-                .and_then(weavepy_vm::sync::Weak::upgrade)
-                .is_some()
-        })
-    })
+    capsule_state(p).and_then(kept_soul).is_some()
+}
+
+/// Free the state of `p`, if it's a capsule, whose destructor has run and
+/// whose box goes next.
+///
+/// # Safety
+/// `p` must be a box that nothing else refers to.
+pub(crate) unsafe fn drop_state(p: *mut PyObject) {
+    if let Some(state) = capsule_state(p).filter(|s| !s.is_null()) {
+        // SAFETY: made by `PyCapsule_New`, and freed here alone.
+        unsafe {
+            (*p.cast::<PyObjectBox>()).payload.user_data = ptr::null_mut();
+            drop(Box::from_raw(state));
+        }
+    }
+}
+
+/// The soul that the capsule of `state` has.
+fn kept_soul(state: *mut CapsuleState) -> Option<Rc<PyCapsuleSoul>> {
+    if state.is_null() {
+        return None;
+    }
+    // SAFETY: a live capsule's state, which goes with its box.
+    unsafe { &(*state).soul }.lock().ok()?.as_ref()?.upgrade()
 }
 
 #[repr(C)]
@@ -78,6 +93,10 @@ struct CapsuleState {
     /// modules can free state owned by the capsule when nothing
     /// references it any more.
     destructor: Option<CapsuleDestructor>,
+    /// What stands for the capsule in the VM, for as long as it lasts: a
+    /// capsule that crosses more than once is the *same* object there (so
+    /// `cap is cap` holds, and exactly one VM-side retain is kept).
+    soul: crate::lock::GilMutex<Option<weavepy_vm::sync::Weak<PyCapsuleSoul>>>,
 }
 
 type CapsuleDestructor = unsafe extern "C" fn(*mut PyObject);
@@ -100,6 +119,7 @@ pub unsafe extern "C" fn PyCapsule_New(
         name: name_owned,
         context: ptr::null_mut(),
         destructor,
+        soul: crate::lock::GilMutex::new(None),
     });
     let user_data = Box::into_raw(state) as *mut std::ffi::c_void;
     let bx = Box::new(PyObjectBox {
@@ -172,19 +192,6 @@ fn capsule_state(p: *mut PyObject) -> Option<*mut CapsuleState> {
 // the retain when the last soul drops (the [`capsule_soul_free`] hook).
 // ---------------------------------------------------------------------------
 
-/// Dedup map `capsule box pointer -> Weak<soul>`. Lets a capsule that
-/// crosses into the VM more than once resolve to the *same* soul (so
-/// `cap is cap` holds and exactly one VM-side retain is kept). Advisory:
-/// a missing/stale entry only costs an extra soul, never correctness —
-/// each soul independently balances its own retain.
-///
-/// Process-global (RFC 0047, wave 5): capsules registered at import time
-/// (numpy's `_ARRAY_API`) are re-resolved from worker threads; a per-thread
-/// map would mint duplicate souls and duplicate lifelong retains per thread.
-static CAPSULE_SOULS: std::sync::Mutex<
-    Option<HashMap<usize, weavepy_vm::sync::Weak<PyCapsuleSoul>>>,
-> = std::sync::Mutex::new(None);
-
 /// Install the VM hook that releases a capsule's retained box when its
 /// VM-side [`PyCapsuleSoul`] drops (RFC 0045, wave 3). Idempotent; called
 /// from [`crate::interp::ensure_initialised`].
@@ -206,10 +213,8 @@ pub fn is_capsule(p: *mut PyObject) -> bool {
 /// `p` must be a live capsule box ([`is_capsule`]).
 pub unsafe fn capsule_soul(p: *mut PyObject) -> Object {
     let key = p as usize;
-    if let Some(existing) = CAPSULE_SOULS.lock().ok().and_then(|g| {
-        g.as_ref()
-            .and_then(|m| m.get(&key).and_then(weavepy_vm::sync::Weak::upgrade))
-    }) {
+    let state = capsule_state(p).filter(|s| !s.is_null());
+    if let Some(existing) = state.and_then(kept_soul) {
         if cap_trace_enabled() {
             eprintln!(
                 "[CAP] soul_in p=0x{:x} REUSE existing soul refcnt={}",
@@ -220,22 +225,21 @@ pub unsafe fn capsule_soul(p: *mut PyObject) -> Object {
         return Object::Capsule(existing);
     }
     // First crossing: read the name for `repr`, take the soul's lifelong
-    // retain on the box, and register the soul for dedup.
-    let name = capsule_state(p).and_then(|s| unsafe {
-        (*s).name.as_deref().map(|bytes| {
-            let text = CStr::from_bytes_with_nul(bytes)
-                .ok()
-                .map(|c| c.to_string_lossy().into_owned())
-                .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned());
-            SharedStr::from(text.as_str())
-        })
+    // retain on the box, and note the soul for the next one.
+    let name = state.and_then(|s| {
+        let bytes = unsafe { &(*s).name }.as_deref()?;
+        match crate::names::of(CStr::from_bytes_with_nul(bytes).ok()?) {
+            Object::Str(name) => Some(name),
+            _ => None,
+        }
     });
     let before = refcnt_of(p);
     unsafe { crate::object::Py_IncRef(p) };
     let soul = Rc::new(PyCapsuleSoul { name, handle: key });
-    if let Ok(mut g) = CAPSULE_SOULS.lock() {
-        g.get_or_insert_with(HashMap::new)
-            .insert(key, Rc::downgrade(&soul));
+    if let Some(s) = state {
+        if let Ok(mut kept) = unsafe { &(*s).soul }.lock() {
+            *kept = Some(Rc::downgrade(&soul));
+        }
     }
     if cap_trace_enabled() {
         eprintln!(
@@ -275,20 +279,22 @@ pub fn capsule_box_from_soul(soul: &Rc<PyCapsuleSoul>) -> *mut PyObject {
 
 /// VM hook (registered by [`install`]): the last [`PyCapsuleSoul`] for a
 /// capsule has dropped, so release the lifelong retain its box was holding.
-/// Drops the dedup entry first, then decrefs — the decref may reach zero and
-/// free the box (running any `PyCapsule` destructor), which must not see the
-/// [`CAPSULE_SOULS`] lock held.
+/// The capsule forgets the soul first, then loses the reference: that may
+/// free the box (running any `PyCapsule` destructor).
 fn capsule_soul_free(handle: usize) {
     if handle == 0 {
         return;
     }
-    // Best-effort dedup cleanup. Advisory only: removing the wrong entry (a
-    // pathological cross-thread reuse of the same address) costs at most an
-    // extra soul later, never a refcount imbalance.
-    if let Ok(mut g) = CAPSULE_SOULS.lock() {
-        if let Some(m) = g.as_mut() {
-            m.remove(&handle);
-        }
+    // (Another thread may have made one since, which stays.)
+    if let Some(s) = capsule_state(handle as *mut PyObject).filter(|s| !s.is_null()) {
+        let old = unsafe { &(*s).soul }.lock().ok().and_then(|mut kept| {
+            if kept.as_ref().is_some_and(|w| w.upgrade().is_none()) {
+                kept.take()
+            } else {
+                None
+            }
+        });
+        drop(old);
     }
     if cap_trace_enabled() {
         eprintln!(

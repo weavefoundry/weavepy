@@ -97,6 +97,7 @@ static CLASSES: crate::lock::GilMutex<[Option<(usize, Rc<ForeignClass>)>; CLASSE
 
 /// The names of `Py_TYPE(p)`: `tp_name` as it stands, which is what CPython
 /// uses in error messages, and its last component, which is `__name__`.
+#[inline]
 unsafe fn class_of(p: *mut PyObject) -> Rc<ForeignClass> {
     let ty = unsafe { (*p).ob_type };
     let slot = (ty as usize >> 4) % CLASSES_KEPT;
@@ -111,6 +112,16 @@ unsafe fn class_of(p: *mut PyObject) -> Rc<ForeignClass> {
             }
         }
     }
+    unsafe { class_of_other(ty, slot, lasts) }
+}
+
+/// [`class_of`] of an object whose type isn't in [`LASTING`].
+#[inline(never)]
+unsafe fn class_of_other(
+    ty: *mut crate::types::PyTypeObject,
+    slot: usize,
+    lasts: bool,
+) -> Rc<ForeignClass> {
     let name = if ty.is_null() || unsafe { (*ty).tp_name }.is_null() {
         c"object"
     } else {
@@ -205,7 +216,7 @@ fn fwd_incref(p: usize) {
 
 fn fwd_decref(p: usize) {
     if !foreign::debugging() {
-        return unsafe { crate::object::Py_DecRef(p as *mut PyObject) };
+        return unsafe { crate::object::release_foreign(p as *mut PyObject) };
     }
     if weavepy_vm::foreign::soul_trace_enabled() {
         eprintln!("[SOUL-DECREF] ptr=0x{p:x} refcnt_before={}", unsafe {
@@ -331,23 +342,44 @@ pub(crate) fn plain_getattr(ty: usize) -> bool {
         && t.tp_flags & (1 << 4) == 0
 }
 
-fn fwd_setattr(p: usize, name: &str, value: Option<&Object>) -> Result<(), RuntimeError> {
-    let cname = std::ffi::CString::new(name)
-        .map_err(|_| runtime_error("attribute name contains a NUL byte"))?;
-    let val = match value {
-        Some(v) => crate::object::into_owned(v.clone()),
-        None => std::ptr::null_mut(),
+/// Where the type of the live object at `p` gives it room for a dictionary.
+pub(crate) unsafe fn dict_place(p: *mut PyObject) -> Option<*mut *mut PyObject> {
+    let t = unsafe { &*(*p).ob_type };
+    let at = usize::try_from(t.tp_dictoffset).ok().filter(|at| *at > 0)?;
+    (at + size_of::<*mut PyObject>() <= t.tp_basicsize as usize)
+        .then(|| unsafe { p.byte_add(at).cast() })
+}
+
+fn fwd_set_in_dict(p: usize, name: &str, value: Option<&Object>) -> Result<bool, RuntimeError> {
+    // SAFETY: a live object, whose type says where its dictionary is.
+    let Some(place) = (unsafe { dict_place(p as *mut PyObject) }) else {
+        return Ok(false);
     };
-    let rc = c_call(|| unsafe {
-        crate::abstract_::PyObject_SetAttrString(p as *mut PyObject, cname.as_ptr(), val)
-    });
-    if !val.is_null() {
-        unsafe { crate::object::Py_DecRef(val) };
+    unsafe {
+        if (*place).is_null() {
+            if value.is_none() {
+                return Ok(false);
+            }
+            *place = crate::containers::PyDict_New();
+        }
+        let key = crate::texts::make(name);
+        let done = match value {
+            Some(v) => {
+                let v = crate::object::into_owned(v.clone());
+                let done = crate::containers::PyDict_SetItem(*place, key, v);
+                crate::object::Py_DecRef(v);
+                done
+            }
+            None => crate::containers::PyDict_DelItem(*place, key),
+        };
+        crate::object::Py_DecRef(key);
+        if done < 0 {
+            let missing = value.is_none();
+            let e = pending_or_default();
+            return if missing { Ok(false) } else { Err(e) };
+        }
     }
-    if rc < 0 {
-        return Err(pending_or_default());
-    }
-    Ok(())
+    Ok(true)
 }
 
 fn fwd_getitem(p: usize, key: &Object) -> Result<Object, RuntimeError> {
@@ -670,7 +702,7 @@ pub fn install() {
         call: fwd_call,
         getattr: fwd_getattr,
         plain_getattr: fwd_plain_getattr,
-        setattr: fwd_setattr,
+        set_in_dict: fwd_set_in_dict,
         getitem: fwd_getitem,
         setitem: fwd_setitem,
         length: fwd_length,

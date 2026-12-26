@@ -184,6 +184,8 @@ extern int _WeavePy_Arg_Object(PyObject *arg, PyObject **dest);
 extern int _WeavePy_Arg_Bool(PyObject *arg, int *dest);
 extern PyObject *_WeavePy_Kwargs_Pop(PyObject *kwargs, const char *key);
 extern int _WeavePy_Kwargs_Len(PyObject *kwargs);
+extern int _WeavePy_Kwargs_Match(PyObject *kwargs, char **kwlist, int n, PyObject **found);
+extern PyObject *const *_WeavePy_Arg_Slots(PyObject *args);
 extern const char *_WeavePy_Kwargs_KeyAt(PyObject *kwargs, int i);
 extern void _WeavePy_Arg_Tether(PyObject *owner, PyObject *arg);
 
@@ -798,6 +800,7 @@ static int parse_args_from(PyObject *args, const char *fmt, va_list *ap) {
     fmt_init(&st, fmt);
     int n_args = _WeavePy_Arg_Length(args);
     int idx = 0;
+    PyObject *const *slots = n_args > 0 ? _WeavePy_Arg_Slots(args) : NULL;
     int min_required = 0;
     /* First pass: count required slots (units before `|`). A `(...)`
      * group is a *single* argument (a nested sequence), so its inner
@@ -861,21 +864,21 @@ static int parse_args_from(PyObject *args, const char *fmt, va_list *ap) {
             skip_one(&st, ap);
             continue;
         }
-        PyObject *arg = fetch_arg(args, idx);
+        PyObject *arg = slots ? slots[idx] : fetch_arg(args, idx);
         if (!arg) {
             PyErr_SetString(PyExc_RuntimeError, "PyArg_ParseTuple: NULL arg");
             return 0;
         }
         int rc = parse_one(&st, arg, ap);
         if (rc != 0) {
-            Py_DECREF(arg);
+            if (!slots) Py_DECREF(arg);
             return 0;
         }
         /* An `O`/`U` unit stored `arg` borrowed (CPython semantics);
          * transfer the fetch reference to the args tuple's lifetime so
          * the borrow stays valid until the bridge releases the tuple
          * after the C call returns — exactly CPython's contract. */
-        _WeavePy_Arg_Tether(args, arg);
+        if (!slots) _WeavePy_Arg_Tether(args, arg);
         idx++;
     }
     return 1;
@@ -924,6 +927,7 @@ int PyArg_VaParse(PyObject *args, const char *fmt, va_list ap) {
  * Format-string conventions: a leading `$` (CPython 3.8+) makes
  * subsequent units keyword-only. We honour it.
  * -------------------------------------------------------------- */
+#define MATCHED 40
 static int parse_args_kw_from(PyObject *args, PyObject *kwargs, const char *fmt,
                               char **kwlist, va_list *ap) {
     fmt_state st;
@@ -934,6 +938,12 @@ static int parse_args_kw_from(PyObject *args, PyObject *kwargs, const char *fmt,
     int slot_idx = 0;
     bool keyword_only = false;
     int n_consumed_kw = 0;
+    /* What `args` has, when it can be read in place: each item then lasts as
+     * long as `args` does. And what `kwargs` has under each name, looked up
+     * together, which `kwargs` keeps. */
+    PyObject *const *slots = n_args > 0 ? _WeavePy_Arg_Slots(args) : NULL;
+    PyObject *found[MATCHED];
+    bool matched = false;
     const char *fname = strchr(fmt, ':');
     fname = fname && fname[1] ? fname + 1 : NULL;
     const char *parens = fname ? "()" : "";
@@ -948,6 +958,14 @@ static int parse_args_kw_from(PyObject *args, PyObject *kwargs, const char *fmt,
                          n_args == 0 ? "keyword " : "", len == 1 ? "" : "s",
                          n_args + kw_remaining);
             return 0;
+        }
+    }
+
+    if (kwlist && kw_remaining > 0) {
+        int len = 0;
+        while (len < MATCHED && kwlist[len]) len++;
+        if (len < MATCHED) {
+            matched = _WeavePy_Kwargs_Match(kwargs, kwlist, len, found) != 0;
         }
     }
 
@@ -971,12 +989,15 @@ static int parse_args_kw_from(PyObject *args, PyObject *kwargs, const char *fmt,
         const char *name = kwlist ? kwlist[slot_idx] : NULL;
         PyObject *arg = NULL;
         bool got_positional = false;
+        bool lent = false;
         if (!keyword_only && positional_idx < n_args) {
-            arg = fetch_arg(args, positional_idx);
+            lent = slots != NULL;
+            arg = lent ? slots[positional_idx] : fetch_arg(args, positional_idx);
             positional_idx++;
             got_positional = true;
         } else if (name && n_consumed_kw < kw_remaining) {
-            arg = _WeavePy_Kwargs_Pop(kwargs, name);
+            lent = matched;
+            arg = matched ? found[slot_idx] : _WeavePy_Kwargs_Pop(kwargs, name);
             if (arg) n_consumed_kw++;
         }
         if (!arg) {
@@ -1002,26 +1023,25 @@ static int parse_args_kw_from(PyObject *args, PyObject *kwargs, const char *fmt,
          * implement that by additionally popping the kw and erroring
          * out if present. */
         if (got_positional && name && n_consumed_kw < kw_remaining) {
-            PyObject *dup = _WeavePy_Kwargs_Pop(kwargs, name);
+            PyObject *dup = matched ? Py_XNewRef(found[slot_idx]) : _WeavePy_Kwargs_Pop(kwargs, name);
             if (dup) {
                 PyErr_Format(PyExc_TypeError,
                              "argument for %.200s%s given by name ('%s') and position (%d)",
                              fname ? fname : "function", parens, name, slot_idx + 1);
                 Py_DECREF(dup);
-                Py_DECREF(arg);
+                if (!lent) Py_DECREF(arg);
                 return 0;
             }
         }
         int rc = parse_one(&st, arg, ap);
         if (rc != 0) {
-            Py_DECREF(arg);
+            if (!lent) Py_DECREF(arg);
             return 0;
         }
         /* Same borrowed-`O` contract as the positional loop: park the
-         * fetch reference on the args tuple (present for both positional
-         * and keyword-sourced values — the bridge frees args and kwargs
-         * together after the call). */
-        _WeavePy_Arg_Tether(args ? args : kwargs, arg);
+         * fetch reference on what it came from. (Never a keyword's on the
+         * args tuple: the empty one stays for good.) */
+        if (!lent) _WeavePy_Arg_Tether(got_positional ? args : kwargs, arg);
         slot_idx++;
     }
 

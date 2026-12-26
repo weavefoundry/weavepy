@@ -806,6 +806,10 @@ pub enum OpCode {
     /// `STORE_FAST_MAYBE_NULL`: a store that may write `NULL` (the
     /// inlined-comprehension restore); becomes `STORE_FAST`.
     StoreFastMaybeNull,
+    /// A place where a `sys.monitoring` tool waits for an event: the VM
+    /// writes it over the instruction (whose argument stays), fires the
+    /// events, and runs what [`Instructions::plain`] has there.
+    Instrumented,
 }
 
 impl OpCode {
@@ -943,6 +947,150 @@ impl OpCode {
             OpCode::PopIter => "POP_ITER",
             OpCode::BinarySlice => "BINARY_SLICE",
             OpCode::StoreSlice => "STORE_SLICE",
+            OpCode::Instrumented => "INSTRUMENTED",
+        }
+    }
+}
+
+/// A code object's instruction stream. The VM may write
+/// [`OpCode::Instrumented`] over instructions of a running program (see
+/// [`Self::instrument`]); [`Self::plain`] is the stream as it was compiled,
+/// which is what a copy has and what comparisons see.
+#[derive(Default)]
+pub struct Instructions {
+    live: Vec<Instruction>,
+    /// A copy of the stream from before the first of those writes, or null.
+    plain: std::sync::atomic::AtomicPtr<Vec<Instruction>>,
+}
+
+impl Instructions {
+    /// The stream as it was compiled.
+    #[inline]
+    pub fn plain(&self) -> &[Instruction] {
+        let plain = self.plain.load(std::sync::atomic::Ordering::Acquire);
+        if plain.is_null() {
+            &self.live
+        } else {
+            // SAFETY: published once, and freed with `self`.
+            unsafe { &*plain }
+        }
+    }
+
+    /// Whether [`Self::instrument`] has ever changed an instruction.
+    #[inline]
+    pub fn was_instrumented(&self) -> bool {
+        !self
+            .plain
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .is_null()
+    }
+
+    /// Put [`OpCode::Instrumented`] at every index that `at` says and the
+    /// compiled instruction at the others; whether that armed one that
+    /// wasn't, and whether any is.
+    ///
+    /// The caller holds the GIL, and has the running loops read the stream
+    /// again before they go on.
+    pub fn instrument(&self, at: impl Fn(usize) -> bool) -> (bool, bool) {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let (mut more, mut any) = (false, false);
+        for pc in 0..self.live.len() {
+            let want = at(pc);
+            any |= want;
+            if want && !self.was_instrumented() {
+                let copy = Box::into_raw(Box::new(self.live.clone()));
+                self.plain.store(copy, Ordering::Release);
+            }
+            let is = self.live[pc].op == OpCode::Instrumented;
+            if is == want {
+                continue;
+            }
+            more |= want;
+            let op = if want {
+                OpCode::Instrumented
+            } else {
+                self.plain()[pc].op
+            };
+            // SAFETY: the operation is one byte of a live instruction
+            // (`OpCode` is `repr(u8)`), which only this and `disarm` write, and
+            // only with the GIL.
+            unsafe {
+                let place = std::ptr::addr_of!((*self.live.as_ptr().add(pc)).op);
+                (*place.cast::<AtomicU8>()).store(op as u8, Ordering::Relaxed);
+            }
+        }
+        (more, any)
+    }
+
+    /// Put the compiled instruction at `pc` back. The caller holds the GIL.
+    pub fn disarm(&self, pc: usize) {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let op = self.plain()[pc].op;
+        assert!(pc < self.live.len());
+        // SAFETY: as in `instrument`.
+        unsafe {
+            let place = std::ptr::addr_of!((*self.live.as_ptr().add(pc)).op);
+            (*place.cast::<AtomicU8>()).store(op as u8, Ordering::Relaxed);
+        }
+    }
+}
+
+impl std::ops::Deref for Instructions {
+    type Target = Vec<Instruction>;
+    #[inline(always)]
+    fn deref(&self) -> &Vec<Instruction> {
+        &self.live
+    }
+}
+
+impl std::ops::DerefMut for Instructions {
+    fn deref_mut(&mut self) -> &mut Vec<Instruction> {
+        debug_assert!(!self.was_instrumented());
+        &mut self.live
+    }
+}
+
+impl From<Vec<Instruction>> for Instructions {
+    fn from(live: Vec<Instruction>) -> Self {
+        Instructions {
+            live,
+            plain: std::sync::atomic::AtomicPtr::default(),
+        }
+    }
+}
+
+impl Clone for Instructions {
+    fn clone(&self) -> Self {
+        self.plain().to_vec().into()
+    }
+}
+
+impl PartialEq for Instructions {
+    fn eq(&self, other: &Self) -> bool {
+        self.plain() == other.plain()
+    }
+}
+
+impl std::fmt::Debug for Instructions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.plain().fmt(f)
+    }
+}
+
+impl<'a> IntoIterator for &'a Instructions {
+    type Item = &'a Instruction;
+    type IntoIter = std::slice::Iter<'a, Instruction>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.live.iter()
+    }
+}
+
+impl Drop for Instructions {
+    fn drop(&mut self) {
+        let plain = *self.plain.get_mut();
+        if !plain.is_null() {
+            // SAFETY: `instrument` leaked the box, and nothing else frees it.
+            drop(unsafe { Box::from_raw(plain) });
         }
     }
 }

@@ -1308,6 +1308,8 @@ static FORCE_LINK: &[FnPtr] = &[
     addr!(argparse::_WeavePy_Arg_Tether),
     addr!(argparse::_WeavePy_Kwargs_Pop),
     addr!(argparse::_WeavePy_Kwargs_Len),
+    addr!(argparse::_WeavePy_Kwargs_Match),
+    addr!(argparse::_WeavePy_Arg_Slots),
     addr!(argparse::_WeavePy_Kwargs_KeyAt),
     addr!(ab::PyNumber_InPlaceLshift),
     addr!(ab::PyNumber_InPlaceOr),

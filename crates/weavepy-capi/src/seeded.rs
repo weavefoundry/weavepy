@@ -8,9 +8,20 @@
 //! `len(array)` cost. So the lists that have been found to agree stand in a
 //! row, with all of their words beside them; the table is asked only about a
 //! list that doesn't match its words.
+//!
+//! And most of a row needn't be looked at. The VM's side of a list is watched
+//! ([`weavepy_vm::sync::GilCell::watch`]): the first write to it sets a flag,
+//! and while the flag is clear no list has changed. C's side can't be, but a
+//! list that C has no reference to any more is asleep: only a dictionary
+//! that C put it in still holds its struct (the `__all__` that each of
+//! Cython's modules makes), so nothing writes in it until the struct
+//! goes out again, which wakes it.
+
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use weavepy_vm::fasthash::FxHashMap;
 use weavepy_vm::object::Object;
+use weavepy_vm::sync::{note_watched_written, take_watched_written, watched_written};
 
 use crate::layout::PyListObject;
 use crate::mirror::prefix_of;
@@ -55,6 +66,27 @@ struct Settled {
     /// for a list of up to [`FEW`]; the others' are in `more`.
     few: [u64; FEW * EACH],
     more: Box<[u64]>,
+    /// The VM's list was watched when it was last looked at.
+    watched: bool,
+    /// See [`Seeded::doze`].
+    asleep: bool,
+}
+
+/// How many lists the VM may have changed without [`watched_written`] saying
+/// so, and how many C may have.
+static UNWATCHED: AtomicUsize = AtomicUsize::new(0);
+static AWAKE: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the VM may have changed one of the lists since they were compared.
+#[inline]
+pub(crate) fn vm_may_have_written() -> bool {
+    UNWATCHED.load(Relaxed) != 0 || watched_written()
+}
+
+/// Whether C may have.
+#[inline]
+pub(crate) fn c_may_have_written() -> bool {
+    AWAKE.load(Relaxed) != 0
 }
 
 /// Whether the words from `at` are `words`.
@@ -75,6 +107,45 @@ unsafe fn same_words(at: *const u64, words: &[u64]) -> bool {
 }
 
 impl Settled {
+    /// Whether the VM's list is watched, and wasn't written to since.
+    ///
+    /// # Safety
+    /// The list must be live, with its prefix intact.
+    #[inline(always)]
+    unsafe fn still_watched(&self) -> bool {
+        self.watched
+            && matches!(unsafe { &(*prefix_of(self.p as *mut PyObject)).obj },
+                Object::List(rc) if rc.is_watched())
+    }
+
+    /// Watch the VM's list.
+    ///
+    /// # Safety
+    /// As [`Self::still_watched`]'s.
+    unsafe fn watch(&mut self) {
+        self.watched = matches!(unsafe { &(*prefix_of(self.p as *mut PyObject)).obj },
+            Object::List(rc) if rc.watch());
+    }
+
+    /// Put the list to sleep if only dictionaries have its struct: whether
+    /// it was awake, and is no more.
+    ///
+    /// # Safety
+    /// As [`Self::still_watched`]'s.
+    unsafe fn may_sleep(&mut self) -> bool {
+        let p = self.p as *mut PyObject;
+        let pre = unsafe { &mut *prefix_of(p) };
+        let may = !self.asleep
+            && pre.kept_by_dicts != 0
+            && pre.kept_by_dicts != u8::MAX
+            && unsafe { (*p).ob_refcnt } == PySsizeT::from(pre.kept_by_dicts);
+        if may {
+            self.asleep = true;
+            pre.asleep = true;
+        }
+        may
+    }
+
     #[inline(always)]
     fn words(&self) -> &[u64] {
         if self.len <= FEW {
@@ -133,6 +204,12 @@ pub(crate) struct Seeded {
     settled: Vec<Settled>,
     /// The others, whose digests have to be worked out to compare them.
     loose: Vec<usize>,
+    /// How many of the settled ones aren't watched, and aren't asleep.
+    unwatched: usize,
+    awake: usize,
+    /// Those that were asleep and went out to C again since the last call
+    /// into C returned.
+    woken: Vec<usize>,
 }
 
 impl Seeded {
@@ -157,7 +234,14 @@ impl Seeded {
             },
         );
         self.loose.push(p);
+        self.publish();
         true
+    }
+
+    /// Have the two questions above answered for the lists as they are.
+    fn publish(&self) {
+        UNWATCHED.store(self.loose.len() + self.unwatched, Relaxed);
+        AWAKE.store(self.loose.len() + self.awake, Relaxed);
     }
 
     /// Forget the list `p`: whether it was here.
@@ -189,6 +273,7 @@ impl Seeded {
             st.settled = false;
             st.place = self.loose.len();
             self.loose.push(p);
+            self.publish();
         }
         self.lists.get_mut(&p)
     }
@@ -196,7 +281,13 @@ impl Seeded {
     /// Take the list at `place` out of its row; the last one takes its place.
     fn leave(&mut self, place: usize, settled: bool) {
         let moved = if settled {
-            self.settled.swap_remove(place);
+            let gone = self.settled.swap_remove(place);
+            self.unwatched -= usize::from(!gone.watched);
+            self.awake -= usize::from(!gone.asleep);
+            if gone.asleep {
+                // SAFETY: a list is forgotten before its struct goes.
+                unsafe { (*prefix_of(gone.p as *mut PyObject)).asleep = false };
+            }
             self.settled.get(place).map(|s| s.p)
         } else {
             self.loose.swap_remove(place);
@@ -205,6 +296,7 @@ impl Seeded {
         if let Some(st) = moved.and_then(|p| self.lists.get_mut(&p)) {
             st.place = place;
         }
+        self.publish();
     }
 
     /// Keep both sides of the list `p`, `items` and its buffer, which agree
@@ -241,34 +333,135 @@ impl Seeded {
         } else {
             words.collect()
         };
-        let kept = Settled {
+        let mut kept = Settled {
             p: p as usize,
             base: base as usize,
             len,
             few,
             more,
+            watched: false,
+            asleep: false,
         };
+        unsafe { kept.watch() };
         let (place, settled) = (st.place, st.settled);
         if settled {
-            self.settled[place] = kept;
+            let had = &mut self.settled[place];
+            kept.asleep = had.asleep;
+            self.unwatched += usize::from(!kept.watched);
+            self.unwatched -= usize::from(!had.watched);
+            *had = kept;
+            self.publish();
             return;
         }
         self.leave(place, false);
+        self.unwatched += usize::from(!kept.watched);
+        self.awake += 1;
         if let Some(st) = self.lists.get_mut(&(p as usize)) {
             st.settled = true;
             st.place = self.settled.len();
             self.settled.push(kept);
         }
+        self.publish();
     }
 
     /// Whether the VM's side of every list is known to be as it was: what C
-    /// may have written was looked at when it returned.
+    /// may have written was looked at when it returned. The flag that a write
+    /// sets is clear if so.
     ///
     /// # Safety
     /// Every list must be live, with its prefix intact.
-    #[inline]
-    pub(crate) unsafe fn items_agree(&self) -> bool {
-        self.loose.is_empty() && self.settled.iter().all(|s| unsafe { s.items_agree() })
+    pub(crate) unsafe fn items_agree(&mut self) -> bool {
+        let written = take_watched_written();
+        let mut agree = self.loose.is_empty();
+        for s in &mut self.settled {
+            if !agree {
+                break;
+            }
+            if unsafe { s.still_watched() } {
+                continue;
+            }
+            agree = unsafe { s.items_agree() };
+            if agree {
+                let had = s.watched;
+                unsafe { s.watch() };
+                self.unwatched += usize::from(!s.watched);
+                self.unwatched -= usize::from(!had);
+            }
+        }
+        self.publish();
+        if !agree && written {
+            note_watched_written();
+        }
+        agree
+    }
+
+    /// Let the lists that C has no reference to be: until its struct goes out
+    /// again, nothing of C's can write in one. (Only at the return of the
+    /// outermost call into C, with every list looked at.)
+    ///
+    /// # Safety
+    /// As [`Self::items_agree`]'s.
+    pub(crate) unsafe fn doze(&mut self) {
+        for s in &mut self.settled {
+            if unsafe { s.may_sleep() } {
+                self.awake -= 1;
+            }
+        }
+        self.publish();
+    }
+
+    /// The struct `p` of a list goes out to C.
+    ///
+    /// # Safety
+    /// `p` must be live, with its prefix intact.
+    pub(crate) unsafe fn wake(&mut self, p: *mut PyObject) {
+        unsafe { (*prefix_of(p)).asleep = false };
+        let Some(st) = self.lists.get(&(p as usize)).filter(|st| st.settled) else {
+            return;
+        };
+        let s = &mut self.settled[st.place];
+        if s.asleep {
+            s.asleep = false;
+            self.awake += 1;
+            self.woken.push(p as usize);
+            self.publish();
+        }
+    }
+
+    /// [`Self::doze`] for the lists that were woken since: most went out for
+    /// one call, which has returned.
+    ///
+    /// # Safety
+    /// As [`Self::doze`]'s.
+    pub(crate) unsafe fn back_to_sleep(&mut self) {
+        if self.woken.is_empty() {
+            return;
+        }
+        let mut woken = std::mem::take(&mut self.woken);
+        for p in woken.drain(..) {
+            let Some(st) = self.lists.get(&p).filter(|st| st.settled) else {
+                continue;
+            };
+            let s = &mut self.settled[st.place];
+            // (One that C has kept is left for `doze`.)
+            if unsafe { s.may_sleep() } {
+                self.awake -= 1;
+            }
+        }
+        self.woken = woken;
+        self.publish();
+    }
+
+    /// Whether the VM's side of the list `p` is known to be as it was when
+    /// the two last agreed: what C finds in the buffer is the list, or
+    /// what C itself wrote.
+    ///
+    /// # Safety
+    /// `p` must be live, with its prefix intact.
+    pub(crate) unsafe fn vm_is_as_it_was(&self, p: *mut PyObject) -> bool {
+        self.lists
+            .get(&(p as usize))
+            .is_some_and(|st| st.settled && unsafe { self.settled[st.place].still_watched() })
     }
 
     /// Whether every settled list of the VM's is as long as it was.
@@ -277,7 +470,9 @@ impl Seeded {
     /// As [`Self::items_agree`]'s.
     #[inline]
     pub(crate) unsafe fn lengths_agree(&self) -> bool {
-        self.settled.iter().all(|s| unsafe { s.length_agrees() })
+        self.settled
+            .iter()
+            .all(|s| unsafe { s.still_watched() || s.length_agrees() })
     }
 
     /// The lists that aren't.
@@ -298,7 +493,11 @@ impl Seeded {
     /// Every list must be live.
     #[inline]
     pub(crate) unsafe fn buffers_agree(&self) -> bool {
-        self.loose.is_empty() && self.settled.iter().all(|s| unsafe { s.buffer_agrees() })
+        self.loose.is_empty()
+            && self
+                .settled
+                .iter()
+                .all(|s| s.asleep || unsafe { s.buffer_agrees() })
     }
 
     /// The lists that [`Self::items_agree`] can't answer for, or with
@@ -309,9 +508,9 @@ impl Seeded {
     pub(crate) unsafe fn to_compare(&self, buffers: bool) -> Vec<usize> {
         let changed = self.settled.iter().filter(|s| {
             !if buffers {
-                unsafe { s.buffer_agrees() }
+                s.asleep || unsafe { s.buffer_agrees() }
             } else {
-                unsafe { s.items_agree() }
+                unsafe { s.still_watched() || s.items_agree() }
             }
         });
         self.loose
@@ -351,12 +550,15 @@ mod tests {
             t.leave(place, false);
             let st = t.lists.get_mut(&p).unwrap();
             (st.settled, st.place) = (true, t.settled.len());
+            (t.unwatched, t.awake) = (t.unwatched + 1, t.awake + 1);
             t.settled.push(Settled {
                 p,
                 base: 0,
                 len: 0,
                 few: [0; FEW * EACH],
                 more: Box::default(),
+                watched: false,
+                asleep: false,
             });
             check(&t);
         }
@@ -368,5 +570,6 @@ mod tests {
         }
         assert!(t.get(5).is_none() && t.get(6).is_some());
         assert_eq!((t.settled.len(), t.loose.len()), (1, 3));
+        assert_eq!((t.unwatched, t.awake), (1, 1));
     }
 }

@@ -642,6 +642,12 @@ fn foreign_getattr_dispatch(o: *mut PyObject, obj: &Object, key: &str) -> *mut P
         unsafe { crate::object::Py_DecRef(name_obj) };
         return r;
     }
+    foreign_generic_getattr(o, obj, key)
+}
+
+/// `PyObject_GenericGetAttr` of `o`, which is `obj`, whose memory an
+/// extension allocated.
+pub(crate) fn foreign_generic_getattr(o: *mut PyObject, obj: &Object, key: &str) -> *mut PyObject {
     match crate::interp::ensure_active(|| {
         crate::interp::with_interp_mut(|interp| interp.resolve_foreign_via_type(obj, key))
     }) {
@@ -651,6 +657,17 @@ fn foreign_getattr_dispatch(o: *mut PyObject, obj: &Object, key: &str) -> *mut P
             ptr::null_mut()
         }
         _ => {
+            // The object's own dictionary, if its type has room for one.
+            let dict = unsafe { crate::foreign::dict_place(o) }.map(|place| unsafe { *place });
+            if let Some(dict) = dict.filter(|d| !d.is_null()) {
+                let name = crate::texts::make(key);
+                let found = unsafe { crate::wave4::PyDict_GetItemWithError(dict, name) };
+                unsafe { crate::object::Py_DecRef(name) };
+                if !found.is_null() {
+                    unsafe { crate::object::Py_IncRef(found) };
+                    return found;
+                }
+            }
             crate::errors::set_pending(
                 Some(
                     weavepy_vm::builtin_types::builtin_types()
@@ -1838,6 +1855,14 @@ pub unsafe extern "C" fn PyObject_RichCompare(
         unsafe { crate::errors::PyErr_BadInternalCall() };
         return ptr::null_mut();
     }
+    if let Some(r) = unsafe { crate::scalars::compare(a, b, op) } {
+        // (Immortal.)
+        return if r {
+            crate::singletons::true_ptr()
+        } else {
+            crate::singletons::false_ptr()
+        };
+    }
     if env_flag!("WEAVEPY_CMP_BT") {
         let oa = unsafe { crate::object::clone_object(a) };
         let ob = unsafe { crate::object::clone_object(b) };
@@ -2170,6 +2195,9 @@ pub unsafe extern "C" fn PyObject_RichCompareBool(
         if op == 3 {
             return 0;
         }
+    }
+    if let Some(r) = unsafe { crate::scalars::compare(a, b, op) } {
+        return c_int::from(r);
     }
     let _wpg = WpDepthGuard::enter("PyObject_RichCompareBool", a, b);
     let oa = unsafe { crate::object::clone_object(a) };
@@ -3010,15 +3038,8 @@ pub unsafe extern "C" fn PyIter_Next(it: *mut PyObject) -> *mut PyObject {
     if it.is_null() {
         return ptr::null_mut();
     }
-    if let Some(step) = unsafe { crate::object::own_iterator_step(it) } {
-        return match step {
-            Ok(Some(v)) => crate::object::into_owned(v),
-            Ok(None) => ptr::null_mut(),
-            Err(err) => {
-                install_runtime_error(err);
-                ptr::null_mut()
-            }
-        };
+    if let Some(item) = unsafe { crate::object::own_iterator_next(it) } {
+        return item;
     }
     if let Some(item) = unsafe { crate::dunder_shim::static_next(it) } {
         return item;
@@ -3173,10 +3194,18 @@ fn tsdbg() -> bool {
     *ON.get_or_init(|| std::env::var_os("WEAVEPY_TSDBG").is_some())
 }
 
+#[inline]
 pub(crate) fn binop(a: *mut PyObject, b: *mut PyObject, op: BinOp) -> *mut PyObject {
     if a.is_null() || b.is_null() {
         return ptr::null_mut();
     }
+    if let Some(r) = unsafe { crate::scalars::binop(a, b, op) } {
+        return r;
+    }
+    binop_general(a, b, op)
+}
+
+fn binop_general(a: *mut PyObject, b: *mut PyObject, op: BinOp) -> *mut PyObject {
     // An extension's own object: the slots decide, and the operands needn't
     // be values of the VM's unless they decline.
     let own = |p: *mut PyObject| {
@@ -4709,7 +4738,7 @@ pub unsafe extern "C" fn _PyObject_GenericSetAttrWithDict(
     value: *mut PyObject,
     _dict: *mut PyObject,
 ) -> c_int {
-    unsafe { PyObject_SetAttr(o, attr, value) }
+    unsafe { crate::genericalloc::PyObject_GenericSetAttr(o, attr, value) }
 }
 
 #[no_mangle]
@@ -4839,7 +4868,7 @@ fn c_stack_headroom_ok() -> bool {
 /// is the boundary's own guard. Returns `true` (with a pending
 /// `RecursionError`) when the caller must fail the call.
 #[inline]
-fn c_stack_exhausted(where_: &str) -> bool {
+pub(crate) fn c_stack_exhausted(where_: &str) -> bool {
     if c_stack_headroom_ok() {
         return false;
     }
@@ -4901,10 +4930,20 @@ pub unsafe extern "C" fn PyNumber_Index(o: *mut PyObject) -> *mut PyObject {
             crate::object::Py_IncRef(o);
             o
         },
-        Object::Float(_) | Object::Complex(_) => {
-            crate::errors::set_type_error(
-                "__index__ returned non-int (the object cannot be interpreted as an integer)",
-            );
+        // (These have no `__index__`: NumPy asks of a list whether it's one.)
+        other @ (Object::Float(_)
+        | Object::Complex(_)
+        | Object::None
+        | Object::Str(_)
+        | Object::Bytes(_)
+        | Object::Tuple(_)
+        | Object::List(_)
+        | Object::Dict(_)
+        | Object::Slice(_)) => {
+            crate::errors::set_type_error(format!(
+                "'{}' object cannot be interpreted as an integer",
+                other.type_name()
+            ));
             ptr::null_mut()
         }
         other => {

@@ -501,8 +501,8 @@ impl Writer {
     }
 
     fn body(&mut self, c: &CodeObject) -> Option<()> {
-        self.uint(c.instructions.len() as u64);
-        for ins in &c.instructions {
+        self.uint(c.instructions.plain().len() as u64);
+        for ins in c.instructions.plain() {
             self.byte(ins.op as u8);
             self.uint(u64::from(ins.arg));
         }
@@ -844,7 +844,7 @@ impl Reader<'_> {
         });
         Some(crate::CodeBody {
             caches: CacheTable::with_len(instructions.len()),
-            instructions,
+            instructions: instructions.into(),
             constants,
             names,
             varnames,
@@ -914,7 +914,8 @@ mod tests {
                     Instruction::new(OpCode::Resume, 0),
                     Instruction::new(OpCode::LoadConst, 300),
                     Instruction::new(OpCode::ReturnValue, 0),
-                ],
+                ]
+                .into(),
                 constants: vec![Constant::Int(-5)],
                 varnames: vec!["x".into()],
                 linetable: vec![1, 2, 2].into(),
@@ -930,7 +931,7 @@ mod tests {
             filename: "m.py".into(),
             future_flags: 0x100,
             body: crate::CodeBody {
-                instructions: vec![Instruction::new(OpCode::Nop, 0)],
+                instructions: vec![Instruction::new(OpCode::Nop, 0)].into(),
                 constants: vec![
                     Constant::None,
                     Constant::Bool(true),
@@ -984,7 +985,7 @@ mod tests {
     fn encoded_tables_clone_and_mutate_independently() {
         let code = CodeObject {
             body: crate::CodeBody {
-                instructions: vec![Instruction::new(OpCode::Nop, 0); 3],
+                instructions: vec![Instruction::new(OpCode::Nop, 0); 3].into(),
                 linetable: vec![1, 2, 2].into(),
                 coltable: vec![ColSpan::default(); 3].into(),
                 wire_marks: vec![0, 3, 0].into(),
@@ -1037,7 +1038,7 @@ mod tests {
         let marks = vec![0, 3, 8, 0, 0, 1, 15, 0, 2];
         let code = CodeObject {
             body: crate::CodeBody {
-                instructions: vec![Instruction::new(OpCode::Nop, 0); lines.len()],
+                instructions: vec![Instruction::new(OpCode::Nop, 0); lines.len()].into(),
                 linetable: lines.clone().into(),
                 coltable: cols.clone().into(),
                 wire_marks: marks.clone().into(),
@@ -1069,7 +1070,7 @@ mod tests {
             qualname: "f".into(),
             arg_count: 2,
             body: crate::CodeBody {
-                instructions: vec![Instruction::new(OpCode::Nop, 0)],
+                instructions: vec![Instruction::new(OpCode::Nop, 0)].into(),
                 varnames: vec!["a".into(), "b".into()],
                 ..Default::default()
             }
@@ -1113,7 +1114,7 @@ mod tests {
         let code = CodeObject {
             name: "<module>".into(),
             body: crate::CodeBody {
-                instructions: vec![Instruction::new(OpCode::Nop, 0)],
+                instructions: vec![Instruction::new(OpCode::Nop, 0)].into(),
                 constants: vec![Constant::Str("x".repeat(40))],
                 ..Default::default()
             }

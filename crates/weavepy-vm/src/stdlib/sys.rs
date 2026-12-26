@@ -2939,7 +2939,7 @@ fn borrowed_argument_discount(obj: &Object) -> usize {
         return 0;
     };
     let code = &shell.code;
-    let Some(ins) = code.instructions.get(load_pc) else {
+    let Some(ins) = code.instructions.plain().get(load_pc) else {
         return 0;
     };
     let is_borrow = code

@@ -1815,9 +1815,9 @@ pub(crate) fn construct(
     new: &Rc<BuiltinFn>,
     init: Option<&Rc<BuiltinFn>>,
     args: &[Object],
-    kwargs: &[(String, Object)],
+    kwargs: weavepy_vm::types::ExtKw<'_>,
 ) -> Option<Result<weavepy_vm::types::ExtBuilt, RuntimeError>> {
-    use weavepy_vm::types::ExtBuilt;
+    use weavepy_vm::types::{ExtBuilt, ExtKw};
     let captured = slot_of(new, "__new__")?;
     if captured.0.is_null() {
         return None;
@@ -1829,7 +1829,14 @@ pub(crate) fn construct(
     let ty = class_ptr(cls);
     let func: NewFunc = unsafe { effective_new_slot(ty, captured).cast() };
     let arg_tuple = args_out(args);
-    let kw = kwds_ptr(kwargs);
+    let named = match kwargs {
+        ExtKw::Named(names, values) => crate::kwds::Kwds::of(names, values),
+        ExtKw::Pairs(_) => crate::kwds::Kwds::none(),
+    };
+    let kw = match kwargs {
+        ExtKw::Pairs(pairs) => kwds_ptr(pairs),
+        ExtKw::Named(..) => named.ptr(),
+    };
     let (raw, ran) = crate::interp::ensure_active_released(|| unsafe {
         let raw = func(ty, arg_tuple, kw);
         // (An instance of another class has its own `tp_init`.)
@@ -1843,10 +1850,11 @@ pub(crate) fn construct(
     });
     unsafe {
         crate::object::Py_DecRef(arg_tuple);
-        if !kw.is_null() {
+        if matches!(kwargs, ExtKw::Pairs(_)) {
             crate::object::Py_DecRef(kw);
         }
     }
+    drop(named);
     Some(match ran {
         Some(r) if r < 0 => {
             let err = take_pending_or_default();
@@ -2298,13 +2306,21 @@ fn run_store(slot: usize, args: &[Object], own: bool) -> Result<Object, RuntimeE
 }
 
 /// `args[0](*args[1..])`.
-fn run_call(slot: usize, args: &[Object], _own: bool) -> Result<Object, RuntimeError> {
+fn run_call(slot: usize, args: &[Object], own: bool) -> Result<Object, RuntimeError> {
     let Some((callee, args)) = args.split_first() else {
         return Err(wrong_operands(args, 0));
     };
     let callee = Lent::of(callee);
     let p = callee.ptr();
     if let Some(f) = crate::vectorcall::vector_of(p) {
+        if args.len() <= crate::module::FewArgs::MOST {
+            let argv = <crate::module::FewArgs>::of(args, own);
+            let raw = crate::interp::call_released(|| unsafe {
+                f(p, argv.as_ptr(), args.len(), std::ptr::null_mut())
+            });
+            drop(argv);
+            return made(raw);
+        }
         return call_vector(f, p, args, &[]);
     }
     let func: TernaryFunc = unsafe { slot_fn(slot) };
@@ -2340,12 +2356,10 @@ pub(crate) fn call_object_with_names(
     }
     let func: TernaryFunc = unsafe { slot_fn(slot) };
     let tuple = crate::mirror::args_tuple_out(&args[..positional]);
-    let kwds = crate::module::names_dict(names, &args[positional..]);
-    let raw = crate::interp::ensure_active_released(|| unsafe { func(p, tuple, kwds) });
-    unsafe {
-        crate::object::Py_DecRef(tuple);
-        crate::object::Py_DecRef(kwds);
-    }
+    let kwds = crate::kwds::Kwds::of(names, &args[positional..]);
+    let raw = crate::interp::ensure_active_released(|| unsafe { func(p, tuple, kwds.ptr()) });
+    unsafe { crate::object::Py_DecRef(tuple) };
+    drop(kwds);
     made(raw)
 }
 

@@ -1363,6 +1363,9 @@ impl Slot {
             return false;
         }
         self.reheat.store(0, Ordering::Relaxed);
+        if crate::monitor::decide_again(code, ext) {
+            return false;
+        }
         // (Nothing it left out is known to have run: the same code again.)
         if !self.current().is_some_and(Native::any_cold_seen) {
             return false;
@@ -1692,6 +1695,9 @@ impl Slot {
             let _ = self.native.set(None);
             return;
         }
+        if crate::monitor::decide_again(code, ext) {
+            return;
+        }
         // Code that start-up or an import runs is mostly run once (a
         // regular expression compiler's loops, a module's set-up), and a
         // compile costs as much as thousands of interpreted iterations:
@@ -1989,7 +1995,7 @@ fn never_ran_blocks(code: &CodeObject, starts: &[bool]) -> Vec<bool> {
     if !on || n == 0 || !(0..n).any(resolved) {
         return vec![false; n];
     }
-    let ins = &code.instructions;
+    let ins = code.instructions.plain();
     // Each instruction's block start.
     let mut block_of = vec![0; n];
     let mut start = 0;
@@ -2051,7 +2057,13 @@ fn never_ran_blocks(code: &CodeObject, starts: &[bool]) -> Vec<bool> {
             let end = (start + 1..n).find(|&k| starts[k]).unwrap_or(n);
             let unresolved_global =
                 (start..end).any(|k| ins[k].op == OpCode::LoadGlobal && !resolved(k));
-            out[start] = !reached[start] || (unresolved_global && !(start..end).any(resolved));
+            // (Nor did one whose line a monitoring tool waits for: see
+            // `crate::monitor`.)
+            out[start] = !reached[start]
+                || (unresolved_global && !(start..end).any(resolved))
+                || code.instructions[start..end]
+                    .iter()
+                    .any(|i| i.op == OpCode::Instrumented);
         }
     }
     out
@@ -5686,6 +5698,11 @@ unsafe fn for_iter_map_call(
         let Object::LazyIter(l) = &*it else {
             return None;
         };
+        if out == it.add(1) {
+            if let Some(r) = map_ext_call(st, l, pc, slot) {
+                return Some(map_call_done(st, it, pc, slot, r));
+            }
+        }
         // (A callback that runs no code first, as `h_for_iter_lazy` takes
         // it.)
         if let Some(state) = l.state.peek_mut() {
@@ -5749,10 +5766,32 @@ unsafe fn for_iter_map_call(
         let op = Some(records::MethodOp::ForIter);
         let r = direct_call_out(st, pc, slot + 1, slot + 4, site, op);
         match r {
-            Some(0) => Some(1),
+            Some(r) => Some(map_call_done(st, it, pc, slot, r)),
+            None => {
+                // Untouched: the item goes back to the cursor.
+                crate::seqiter::seq_cursor_unskip(&c);
+                crate::release_run(at.add(1), 3);
+                None
+            }
+        }
+    }
+}
+
+/// What the call that a `map` made at the `FOR_ITER` at `pc` comes to for
+/// the loop, `r` its status (see [`for_iter_map_call`]): `it`, the adapter,
+/// in the slot `slot`.
+///
+/// # Safety
+///
+/// As [`for_iter_map_call`]'s, the call done.
+unsafe fn map_call_done(st: &mut State, it: *mut Object, pc: usize, slot: usize, r: u32) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        match r {
+            0 => 1,
             // A `StopIteration` the callback raised: the loop's end, as the
             // adapter's step ends it.
-            Some(RAISED)
+            RAISED
                 if st
                     .err
                     .as_ref()
@@ -5760,10 +5799,10 @@ unsafe fn for_iter_map_call(
             {
                 st.err = None;
                 drop(it.read());
-                Some(2)
+                2
             }
-            Some(RAISED) => Some(FOR_RAISED),
-            Some(RELOAD) => {
+            RAISED => FOR_RAISED,
+            RELOAD => {
                 // (Likewise when the raise waits for the core loop at this
                 // frame, a finalizer being due.)
                 let sw = &mut *st.sw;
@@ -5785,16 +5824,88 @@ unsafe fn for_iter_map_call(
                         sw.pending = Some(crate::CoreExit::Stop(crate::LeafStop::Marked));
                     }
                 }
-                Some(FOR_SWITCHED)
+                FOR_SWITCHED
             }
-            Some(r) => unreachable!("a direct call's status {r}"),
-            None => {
-                // Untouched: the item goes back to the cursor.
-                crate::seqiter::seq_cursor_unskip(&c);
-                crate::release_run(at.add(1), 3);
-                None
-            }
+            r => unreachable!("a direct call's status {r}"),
         }
+    }
+}
+
+/// The step of `l`, a `map` in the slot `slot`, whose function is an
+/// extension's (`map(np.sqrt, xs)`, `map(rng.step, xs)`): the C function
+/// called on the source's next item above the adapter, with [`ext_run`]'s
+/// status and the result there. `None`, with nothing done, for any other
+/// adapter, function, or source.
+///
+/// # Safety
+///
+/// As [`for_iter_map_call`]'s.
+#[inline(always)]
+unsafe fn map_ext_call(
+    st: &mut State,
+    l: &crate::object::PyLazyIter,
+    pc: usize,
+    slot: usize,
+) -> Option<u32> {
+    use crate::types::vm_key::EXT_CALL;
+    // SAFETY: the caller's contract; the adapter's state is read before the
+    // call, which may step the same adapter.
+    unsafe {
+        let Some(crate::object::LazyIterKind::Map { func, iters, .. }) = l.state.peek() else {
+            return None;
+        };
+        if matches!(func, Object::Function(_) | Object::Type(_)) {
+            return None;
+        }
+        // What goes above the adapter ahead of the item, and how much of it
+        // is no operand of the C function's.
+        let none = Object::None;
+        let (d, below, first, recv) = match func {
+            Object::Instance(_) | Object::Foreign(_) => {
+                let d = Interpreter::ext_direct(func, EXT_CALL, "__call__")?;
+                (d, false, func, None)
+            }
+            Object::Builtin(b) if !b.binds_instance => {
+                (crate::extension_fn_direct(b)?, true, &none, None)
+            }
+            Object::BoundMethod(bm) if !bm.redispatch_descriptor => match &bm.function {
+                Object::Builtin(b) => {
+                    let d = crate::extension_fn_direct(b)?;
+                    if !crate::lane_recv_ok(b, &bm.receiver, false) {
+                        return None;
+                    }
+                    (d, false, &bm.receiver, None)
+                }
+                f @ (Object::Instance(_) | Object::Foreign(_)) if crate::is_ext_method(f) => {
+                    let d = Interpreter::ext_direct(f, EXT_CALL, "__call__")?;
+                    (d, false, f, Some(&bm.receiver))
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let [Object::Iter(c)] = iters.as_slice() else {
+            return None;
+        };
+        if st.sw.is_null() || slot + 4 > st.cap || crate::trace::any_observers_active() {
+            return None;
+        }
+        // (A list's, tuple's, or range's next item; the end is the adapter's.)
+        let v = c.peek_mut()?.pure_next()?;
+        let at = st.stack.add(slot + 1);
+        at.write(crate::clone_hot(first));
+        let mut n = 1;
+        if let Some(recv) = recv {
+            at.add(n).write(crate::clone_hot(recv));
+            n += 1;
+        }
+        at.add(n).write(v);
+        let after = ExtAfter::Plain;
+        Some(if below {
+            ext_run::<1>(st, pc, slot + 2, n, d, after)
+        } else {
+            ext_run::<0>(st, pc, slot + 1, n + 1, d, after)
+        })
     }
 }
 
@@ -18747,7 +18858,7 @@ unsafe fn class_descr_leaf_read(
     cls: &Rc<crate::types::TypeObject>,
 ) -> Option<Object> {
     let name = site_name(site)?;
-    if name.starts_with("__")
+    if !Interpreter::reads_as_any_name(cls, name)
         || !cls.metaclass_is_type()
         || crate::object::exotic_str_keys_possible()
     {
@@ -19741,7 +19852,7 @@ fn enum_field_read(
     field: u8,
     inst: &crate::types::PyInstance,
 ) -> Option<Object> {
-    if crate::trace::any_observers_active()
+    if crate::trace::any_watchers_active()
         || dver != descr.cls_raw().attr_version.peek()
         || !Interpreter::enum_fget_is(descr, fget)
     {
@@ -21918,6 +22029,8 @@ fn type_attr_resolve(
         }
         site.meta_ok.set(meta_ver);
     }
+    // (One that `type` has a part in, or may have.)
+    let odd = !Interpreter::reads_as_any_name(cls, name);
     let v = if name == "__doc__" {
         cls.dict
             .try_borrow()
@@ -21940,7 +22053,7 @@ fn type_attr_resolve(
             *memo = Some(TypeMemo::owned(p, ver, b.clone()).under(meta_ver));
         }
         return Some(b);
-    } else if name.starts_with("__") && !dunder_memo_ok(name) {
+    } else if odd && !dunder_memo_ok(name) {
         // (`type`'s own attributes, its data descriptors among them, take
         // these names; but a native method of `type`'s is none, see
         // `type_method_entry`.)
@@ -21954,7 +22067,7 @@ fn type_attr_resolve(
     // string or `None` (`contextmanager`'s `type(self).__doc__` at every
     // construction). Assigning it moves the class's version.
     let doc = name == "__doc__" && matches!(v, Object::Str(_) | Object::None);
-    if name.starts_with("__") && !doc && !matches!(v, Object::Function(_) | Object::Builtin(_)) {
+    if odd && !doc && !matches!(v, Object::Function(_) | Object::Builtin(_)) {
         return None;
     }
     // A native method or function (`dict.__setitem__`, `object.__setattr__`,
@@ -22041,7 +22154,7 @@ fn type_attr_resolve(
         | Object::FrozenSet(_)) => c,
         Object::Instance(i)
             if std::ptr::eq(i.cls_raw(), Rc::as_ptr(cls))
-                && !name.starts_with("__")
+                && !odd
                 && cls.lookup("__get__").is_none() =>
         {
             Object::Instance(i)
@@ -22053,7 +22166,7 @@ fn type_attr_resolve(
         // whole miss chain (some 600 instructions, 1,100 through a
         // global's class).
         Object::Instance(i)
-            if !name.starts_with("__")
+            if !odd
                 && i.cls_raw().attr_version.peek() != 0
                 && i.cls_raw().lookup("__get__").is_none() =>
         {
@@ -22066,7 +22179,7 @@ fn type_attr_resolve(
         m @ Object::Module(_) if !crate::object::module_classes_possible() => m,
         // (Or a value of a type seldom kept on a class: an iterator, a
         // range, a bound method.)
-        v if !name.starts_with("__") && crate::rarer_class_value(&v) => v,
+        v if !odd && crate::rarer_class_value(&v) => v,
         _ => return None,
     };
     if let Ok(mut memo) = site.type_attr.try_borrow_mut() {
@@ -27212,7 +27325,7 @@ unsafe extern "C" fn h_call_ctor(
                     let t = t.clone();
                     let at = (start, start + 1);
                     return operator_here(s, pc as usize, at, len as usize, |interp, a| {
-                        interp.ext_construct_here(&t, &plan, &a[1..])
+                        interp.ext_construct_here(&t, &plan, &a[1..], None)
                     });
                 }
             }
@@ -32635,8 +32748,23 @@ unsafe fn ext_call_kw_here(st: &mut State, pc: usize, start: usize, len: usize) 
         if st.sw.is_null() || crate::trace::any_observers_active() {
             return None;
         }
-        let call = crate::types::ext_call_kw()?;
         let at = st.stack.add(start);
+        // (A type: `np.nditer(a, flags=...)`.)
+        if let (Object::Type(t), Object::Unbound) = (&*at, &*at.add(1)) {
+            let plan = Interpreter::ext_ctor_plan(t)?;
+            let t = t.clone();
+            return Some(operator_here(
+                st,
+                pc,
+                (start, start + 1),
+                len,
+                |interp, a| match a.split_last() {
+                    Some((names, a)) => interp.ext_construct_here(&t, &plan, &a[1..], Some(names)),
+                    None => unreachable!("the names are an operand"),
+                },
+            ));
+        }
+        let call = crate::types::ext_call_kw()?;
         unwrap_ext_method(at);
         // (`add_reduce = np.add.reduce`, likewise.)
         if let (Object::BoundMethod(bm), Object::Unbound) = (&*at, &*at.add(1)) {
@@ -34224,6 +34352,13 @@ unsafe extern "C" fn h_call_ex(
                 return r;
             }
         }
+        // An extension's: straight to its C function.
+        if ext_callee(&*st.stack.add(start)) {
+            let kw = st.stack.add(start + 3);
+            if let Some(r) = spread_ext(st, pc, start, kw, true) {
+                return r;
+            }
+        }
         // A builtin's, ahead of the lanes for Python callees, none of
         // which is its: as a `CALL` of the items runs it.
         if native_callee(&*st.stack.add(start)) {
@@ -34668,6 +34803,185 @@ fn native_callee(callee: &Object) -> bool {
     }
 }
 
+/// Whether a star call's callee may be one that an extension's C code runs:
+/// its function, a method of its own bound, a callable object, or a type.
+#[inline(always)]
+fn ext_callee(callee: &Object) -> bool {
+    let own = |f: &Object| match f {
+        Object::Foreign(_) => true,
+        Object::Instance(i) => i.c_body.is_struct(),
+        Object::Builtin(b) => crate::is_extension_fn(b.name),
+        _ => false,
+    };
+    match callee {
+        Object::BoundMethod(bm) => own(&bm.function),
+        Object::Type(t) => t.c_ext_ptr.get() != 0,
+        f => own(f),
+    }
+}
+
+/// The names of `map`, all of them strings, as a tuple: the one that an
+/// earlier call with the same string objects got, if it's still kept, for
+/// which the C side keeps its own (see `CallNames` there).
+fn spread_names(map: &crate::object::DictMap) -> Object {
+    const SLOTS: usize = 32;
+    thread_local! {
+        static KEPT: crate::gil::ReleaseUnderGil<std::cell::RefCell<[Object; SLOTS]>> =
+            const { crate::gil::ReleaseUnderGil::new(std::cell::RefCell::new([const { Object::Unbound }; SLOTS])) };
+    }
+    let make = || Object::new_tuple(map.keys().map(|k| k.0.clone()).collect());
+    let Some(Object::Str(first)) = map.keys().next().map(|k| &k.0) else {
+        return make();
+    };
+    let at = (crate::shared_value::SharedStr::hash_cached(first) as usize ^ map.len()) % SLOTS;
+    KEPT.try_with(|kept| {
+        if let Object::Tuple(names) = &kept.borrow()[at] {
+            if names.len() == map.len() && map.keys().zip(names.iter()).all(|(k, n)| k.0.is_same(n))
+            {
+                return Object::Tuple(names.clone());
+            }
+        }
+        let names = make();
+        let old = std::mem::replace(&mut kept.borrow_mut()[at], names.clone());
+        drop(old);
+        names
+    })
+    .unwrap_or_else(|_| make())
+}
+
+/// The `CALL_FUNCTION_EX` at `pc` of an extension's function, method, or
+/// callable object ([`ext_callee`]) over the exact tuple or list at
+/// `start + 2`, with the keywords of the plain dictionary at `kw`, if any
+/// (`np.concatenate(*args)`, `ufunc.reduce(a, axis, dtype, out, **kwargs)`,
+/// `bound(*args, **kwds)` in NumPy's `_wrapfunc`): called on the arguments
+/// spread out beside the stack, as [`ext_call_here`] and [`ext_call_kw_here`]
+/// call it on theirs. `on_stack` says `kw` is the call's own fourth operand;
+/// otherwise it's a local the call only reads. [`h_call_native`]'s results;
+/// `None` left the operands as they were.
+///
+/// # Safety
+///
+/// As [`h_call_ex`]'s, the operands from `start` initialized (three of them,
+/// or four with `on_stack`) and `kw` a live object.
+#[inline(never)]
+unsafe fn spread_ext(
+    st: &mut State,
+    pc: usize,
+    start: usize,
+    kw: *const Object,
+    on_stack: bool,
+) -> Option<u32> {
+    use std::mem::MaybeUninit;
+    const MOST: usize = 24;
+    // SAFETY: the caller's contract. Nothing runs between the checks and the
+    // call, and `args[..n]` is written before it's read.
+    unsafe {
+        if st.sw.is_null() || crate::trace::any_observers_active() {
+            return None;
+        }
+        let at = st.stack.add(start);
+        if !matches!(&*at.add(1), Object::Unbound) {
+            return None;
+        }
+        let (f, recv) = match &*at {
+            Object::BoundMethod(bm) if bm.redispatch_descriptor => return None,
+            Object::BoundMethod(bm) => (&bm.function, Some(&bm.receiver)),
+            f => (f, None),
+        };
+        let items: &[Object] = match &*at.add(2) {
+            Object::Tuple(t) => t,
+            Object::List(l) => l.peek()?,
+            _ => return None,
+        };
+        let map = match &*kw {
+            Object::Unbound if on_stack => None,
+            Object::Dict(d) => Some(d.peek()?).filter(|d| !d.is_empty()),
+            _ => return None,
+        };
+        let kwc = map.map_or(0, |m| m.len());
+        if 2 + items.len() + kwc > MOST
+            || map.is_some_and(|m| !m.keys().all(|k| matches!(k.0, Object::Str(_))))
+        {
+            return None;
+        }
+        // (A type: `np.nditer(*args, **kwds)`.)
+        let plan = match f {
+            Object::Type(t) if recv.is_none() => Some(Interpreter::ext_ctor_plan(t)?),
+            _ => None,
+        };
+        let (d, object) = match f {
+            Object::Type(_) if recv.is_none() => (None, true),
+            Object::Builtin(b) => {
+                let takes = match recv {
+                    None => !b.binds_instance,
+                    Some(r) => crate::lane_recv_ok(b, r, false),
+                };
+                if !takes || (kwc != 0 && b.call_kw.is_none()) {
+                    return None;
+                }
+                (Some(crate::extension_fn_direct(b)?), false)
+            }
+            f if recv.is_none() || crate::is_ext_method(f) => {
+                let key = crate::types::vm_key::EXT_CALL;
+                (Some(Interpreter::ext_direct(f, key, "__call__")?), true)
+            }
+            _ => return None,
+        };
+        let call = match kwc {
+            0 => None,
+            _ => Some(crate::types::ext_call_kw()?),
+        };
+        // The callee, the receiver, the items, and the keywords' values: held
+        // here too, as a callback may change a list or a local dictionary.
+        let mut args = [const { MaybeUninit::<Object>::uninit() }; MOST];
+        let mut n = 0;
+        let mut put = |v: &Object| {
+            args[n].write(crate::clone_hot(v));
+            n += 1;
+        };
+        put(f);
+        if let Some(r) = recv {
+            put(r);
+        }
+        for v in items {
+            put(v);
+        }
+        let names = map.map(|m| {
+            for v in m.values() {
+                put(v);
+            }
+            spread_names(m)
+        });
+        let args = args.as_ptr().cast::<Object>();
+        let interp = st.interp.cast_mut();
+        let run = |_: &[Object]| {
+            let all = std::slice::from_raw_parts(args, n);
+            let r = match (&all[0], &plan, d) {
+                (Object::Type(t), Some(plan), _) => {
+                    (*interp).ext_construct_here(t, plan, &all[1..], names.as_ref())
+                }
+                (f, _, Some(d)) => match (&names, call) {
+                    (Some(names), Some(call)) => call(f, d.slot, &all[1..], names),
+                    _ => d.call_own(if object { all } else { &all[1..] }),
+                },
+                _ => unreachable!("a type has a plan, and the others a slot"),
+            };
+            // (The operands go next, which the runner sees to.)
+            crate::release_run(args, n);
+            r
+        };
+        let operands = if on_stack { 4 } else { 3 };
+        Some(ext_run_by::<0>(
+            st,
+            pc,
+            start,
+            operands,
+            run,
+            ExtAfter::Plain,
+        ))
+    }
+}
+
 /// The value the `functools.lru_cache` wrapper `callee` holds for a call
 /// with the tuple `items` and the keywords of the dictionary `kw`, looked
 /// up as a `CALL_KW` of them is (`functools_mod::lru_hit_kw`). `None`,
@@ -34869,6 +35183,13 @@ unsafe extern "C" fn h_call_forward(
         // call (see `spread_direct`), the call's own `CALL_FUNCTION_EX`
         // three on.
         let kw = (&*code).instructions.get(pc + 1).map(|i| i.arg as usize);
+        // An extension's: straight to its C function.
+        if let (Some(k), true) = (kw, ext_callee(&*st.stack.add(start))) {
+            let at = st.locals.add(k);
+            if let Some(r) = spread_ext(st, pc + 3, start, at, false) {
+                return r;
+            }
+        }
         if len < st.cap
             && kw.is_some_and(|k| {
                 matches!(&*st.locals.add(k), Object::Dict(d) if d.try_borrow().is_ok_and(|d| d.is_empty()))
@@ -38524,7 +38845,7 @@ fn block_starts(code: &CodeObject, depths: &[i64]) -> Vec<bool> {
     let n = code.instructions.len();
     let mut starts = vec![false; n];
     starts[0] = true;
-    for (pc, ins) in code.instructions.iter().enumerate() {
+    for (pc, ins) in code.instructions.plain().iter().enumerate() {
         let next = pc + 1;
         let target = match ins.op {
             OpCode::JumpForward

@@ -3086,7 +3086,7 @@ impl Cfg {
                 push_lasti: info.lasti,
             });
         }
-        co.instructions = instructions;
+        co.instructions = instructions.into();
         co.linetable = linetable.into();
         co.coltable = coltable.into();
         co.exception_table = table;

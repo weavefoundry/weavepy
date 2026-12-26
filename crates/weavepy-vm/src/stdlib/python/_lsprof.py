@@ -1,12 +1,13 @@
 """WeavePy `_lsprof` — the deterministic-profiler core behind `cProfile`.
 
-CPython implements this in C (`Modules/_lsprof.c`) as a
-`sys.setprofile`-level callback that aggregates per-code-object call
-counts and timings. WeavePy's VM fires the same profile events
-(`call` / `return` / `c_call` / `c_return` / `c_exception` — RFC 0031
-+ RFC 0053 WS5), so the aggregation layer can live in Python: the
-dispatcher below reproduces `_lsprof`'s entry/subentry accounting,
-recursion tracking, and user-object normalization.
+CPython implements this in C (`Modules/_lsprof.c`) as a `sys.monitoring`
+tool whose callbacks aggregate per-code-object call counts and timings.
+WeavePy's profiler registers as the same tool. While it keeps time by
+itself, the VM hands the events to the native accounting in
+`_weave_lsprof`; with a timer of the caller's, they come to the callbacks
+below, which reproduce `_lsprof`'s entry/subentry accounting, recursion
+tracking, and user-object normalization. (As C code would, this file's
+functions fire no events of their own.)
 
 The observable surface matches `_lsprof`:
 
@@ -17,7 +18,7 @@ The observable surface matches `_lsprof`:
 """
 
 import sys as _sys
-import time as _time
+import _weave_lsprof
 import types as _types
 import operator as _operator
 from collections import namedtuple as _namedtuple
@@ -54,28 +55,7 @@ def _report_unraisable(exc, obj):
         pass
 
 
-def _normalize(func):
-    """`normalizeUserObj` — replace a C callable with a descriptive
-    string so entries don't pin ``__self__`` references."""
-    self_obj = getattr(func, "__self__", None)
-    name = getattr(func, "__name__", None) or "?"
-    if self_obj is not None and not isinstance(self_obj, type(_sys)):
-        # Bound native callable. CPython's `normalizeUserObj` keys the
-        # display string off `m_self`:
-        #   * `self` is a *type* (unbound `dict.fromkeys`, or a
-        #     classmethod)      -> "<built-in method T.name>"
-        #   * `self` is an instance (`[].append`) -> the owning type's
-        #     method-descriptor repr, "<method 'name' of 'T' objects>".
-        # We synthesize the latter directly from `type(self).__name__`
-        # rather than `repr(type(self).name)`, so it is correct
-        # regardless of how the descriptor object itself reprs.
-        if isinstance(self_obj, type):
-            return "<built-in method %s.%s>" % (self_obj.__name__, name)
-        return "<method '%s' of '%s' objects>" % (name, type(self_obj).__name__)
-    module = getattr(func, "__module__", None)
-    if module:
-        return "<built-in method %s.%s>" % (module, name)
-    return "<built-in method %s>" % (name,)
+_describe = _weave_lsprof.describe
 
 
 class _CallEntry:
@@ -143,6 +123,7 @@ class Profiler:
         self._entries = {}
         self._current = None
         self._enabled = False
+        self._core = _weave_lsprof.new() if timer is None else None
 
     # -- timing ------------------------------------------------------
 
@@ -152,10 +133,7 @@ class Profiler:
         # (PyFloat_AsDouble); a conversion failure (bpo-3895: a timer
         # returning a type) is swallowed into the unraisable hook and
         # timed as 0.0 rather than crashing during dealloc/disable.
-        timer = self._timer
-        if timer is None:
-            return _time.perf_counter()
-        result = timer()
+        result = self._timer()
         try:
             if self._timeunit > 0.0:
                 return _operator.index(result)
@@ -165,8 +143,6 @@ class Profiler:
             return 0.0
 
     def _scale(self, delta):
-        if self._timer is None:
-            return delta
         if self._timeunit:
             return delta * self._timeunit
         # External timers returning float seconds scale by 1; integer
@@ -176,38 +152,44 @@ class Profiler:
     # -- lifecycle ---------------------------------------------------
 
     def enable(self, subcalls=True, builtins=True):
-        # CPython 3.13's `_lsprof` drives `sys.monitoring` and claims
-        # the PROFILER_ID tool slot; a second concurrent profiler is a
-        # ValueError. Mirror the registration (the actual event stream
-        # still arrives through the `sys.setprofile` dispatcher below).
-        mon = getattr(_sys, "monitoring", None)
-        if mon is not None and not self._enabled:
-            mon.use_tool_id(mon.PROFILER_ID, "cProfile")
+        mon = _sys.monitoring
+        tool = mon.PROFILER_ID
+        mon.use_tool_id(tool, "cProfile")
         self._subcalls = bool(subcalls)
         self._builtins = bool(builtins)
+        E = mon.events
+        events = 0
+        for event, name in (
+            (E.PY_START, "_pystart_callback"),
+            (E.PY_RESUME, "_pystart_callback"),
+            (E.PY_THROW, "_pythrow_callback"),
+            (E.PY_RETURN, "_pyreturn_callback"),
+            (E.PY_YIELD, "_pyreturn_callback"),
+            (E.PY_UNWIND, "_pyreturn_callback"),
+            (E.CALL, "_ccall_callback"),
+            (E.C_RETURN, "_creturn_callback"),
+            (E.C_RAISE, "_creturn_callback"),
+        ):
+            mon.register_callback(tool, event, getattr(self, name))
+            events |= event
         self._enabled = True
-        _sys.setprofile(self._dispatch)
+        if self._core is not None:
+            self._core(0, self._subcalls, self._builtins)
+        mon.set_events(tool, events)
 
     def disable(self):
-        was_enabled = self._enabled
-        _sys.setprofile(None)
-        mon = getattr(_sys, "monitoring", None)
-        if mon is not None and was_enabled:
-            try:
-                mon.free_tool_id(mon.PROFILER_ID)
-            except Exception:
-                pass
+        if not self._enabled:
+            return
+        if self._core is not None:
+            self._core(1)
+        _sys.monitoring.free_tool_id(_sys.monitoring.PROFILER_ID)
         self._enabled = False
-        # CPython's C profiler observes its own `disable` call as one
-        # `{method 'disable' of '_lsprof.Profiler' objects}` row (the
-        # c_call fires before the hook is torn down); the Python
-        # machinery frames themselves are filtered in `_dispatch`, so
-        # synthesize the row here — only when profiling was live.
-        if was_enabled:
-            entry = self._get_entry(
-                "<method 'disable' of '_lsprof.Profiler' objects>"
-            )
-            entry.callcount += 1
+        if self._core is not None:
+            return
+        # (CPython's profiler sees its own `disable` called.)
+        if self._builtins:
+            self._push("<method 'disable' of '_lsprof.Profiler' objects>",
+                       self._now())
         # Close every context still on the stack so partially-profiled
         # frames report their time-so-far (CPython flushes on disable
         # via `flush_unmatched`).
@@ -216,26 +198,12 @@ class Profiler:
             self._pop_context(now)
 
     def clear(self):
+        if self._core is not None:
+            self._core(3)
         self._entries = {}
         self._current = None
 
     # -- event plumbing ----------------------------------------------
-
-    def _dispatch(self, frame, event, arg):
-        # The profiler's own machinery is invisible in CPython (it runs
-        # in C); filter events originating from this file's frames.
-        if frame.f_code.co_filename == __file__:
-            return
-        if event == "call":
-            self._push(frame.f_code)
-        elif event == "return":
-            self._pop(frame.f_code)
-        elif event == "c_call":
-            if self._builtins:
-                self._push(_normalize(arg))
-        elif event in ("c_return", "c_exception"):
-            if self._builtins:
-                self._pop(_normalize(arg))
 
     def _get_entry(self, code):
         entry = self._entries.get(code)
@@ -244,9 +212,9 @@ class Profiler:
             self._entries[code] = entry
         return entry
 
-    def _push(self, code):
+    def _enter(self, code):
         now = self._now()
-        if self._timer is not None and not self._enabled:
+        if not self._enabled:
             # gh-120289 (`initContext` in _lsprof.c): the external timer
             # disabled the profiler mid-call — report and bail instead
             # of pushing a context onto a dead profiler.
@@ -255,6 +223,9 @@ class Profiler:
                 self,
             )
             return
+        self._push(code, now)
+
+    def _push(self, code, now):
         entry = self._get_entry(code)
         entry.callcount += 1
         if entry.recursionLevel:
@@ -282,7 +253,7 @@ class Profiler:
         if ctx.entry.code != code:
             return
         now = self._now()
-        if self._timer is not None and not self._enabled:
+        if not self._enabled:
             # gh-120289 (`Stop` in _lsprof.c): the external timer
             # disabled the profiler mid-return; `disable()` already
             # flushed the context stack.
@@ -315,32 +286,41 @@ class Profiler:
             parent.subt += now - ctx.t0
         self._current = parent
 
-    # CPython 3.13 exposes the raw `sys.monitoring` callbacks as
-    # methods (`test_cprofile.test_crash_with_not_enough_args` probes
-    # their arity). WeavePy's event stream arrives via the profile
-    # hook instead, so these translate to the same accounting.
+    # The `sys.monitoring` callbacks (CPython's are methods too:
+    # `test_cprofile.test_crash_with_not_enough_args` probes their arity).
     def _pystart_callback(self, code, instruction_offset):
-        self._push(code)
+        self._enter(code)
+
+    def _pythrow_callback(self, code, instruction_offset, exception):
+        self._enter(code)
 
     def _pyreturn_callback(self, code, instruction_offset, retval):
         self._pop(code)
 
     def _ccall_callback(self, code, instruction_offset, callable, self_arg):
         if self._builtins:
-            self._push(_normalize(callable))
+            name = _describe(callable, self_arg)
+            if name is not None:
+                self._enter(name)
 
     def _creturn_callback(self, code, instruction_offset, callable, self_arg):
         if self._builtins:
-            self._pop(_normalize(callable))
+            name = _describe(callable, self_arg)
+            if name is not None:
+                self._pop(name)
 
     # -- reporting ----------------------------------------------------
 
     def getstats(self):
         """getstats() -> list of profiler_entry objects"""
-        if self._enabled:
-            # CPython requires disable() before getstats(); mirror the
-            # lenient behavior of flushing without stopping.
-            pass
+        if self._core is not None:
+            return [
+                profiler_entry(
+                    code, count, rec, tt, it,
+                    calls and [profiler_subentry(*sub) for sub in calls],
+                )
+                for code, count, rec, tt, it, calls in self._core(2)
+            ]
         out = []
         for entry in self._entries.values():
             calls = []

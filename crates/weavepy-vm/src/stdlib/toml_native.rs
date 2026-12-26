@@ -135,7 +135,7 @@ pub(crate) fn toml_loads(args: &[Object]) -> Result<Object, RuntimeError> {
     let [Object::Str(src), date] = args else {
         return Ok(Object::None);
     };
-    if crate::trace::any_observers_active() {
+    if crate::trace::any_watchers_active() {
         return Ok(Object::None);
     }
     let text = if memchr::memchr(b'\r', src.as_bytes()).is_some() {

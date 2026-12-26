@@ -316,8 +316,11 @@ pub(crate) fn reset_thread() {
     let _ = BUILT_FROM.try_with(|b| b.set((0, 0)));
 }
 
-/// `contextvars.copy_context()`, for native callers (asyncio).
-pub(crate) fn copy_current() -> Result<Object, RuntimeError> {
+/// `contextvars.copy_context()`, for native callers (asyncio, C).
+///
+/// # Errors
+/// `contextvars` has not been imported yet.
+pub fn copy_current() -> Result<Object, RuntimeError> {
     context_over(current_data()?)
 }
 
@@ -1046,42 +1049,46 @@ fn copy_context(args: &[Object]) -> Result<Object, RuntimeError> {
 /// `_enter_context(ctx)` (`PyContext_Enter`): the previous context is
 /// kept in the context's `_prev` slot, as CPython keeps `ctx_prev`.
 fn enter_context(args: &[Object]) -> Result<Object, RuntimeError> {
-    let ctx_obj = args.first().cloned().unwrap_or(Object::None);
-    let Object::Instance(ctx) = &ctx_obj else {
-        return Err(type_error(format!(
-            "a Context was expected, got {}",
-            repr(&ctx_obj)
-        )));
-    };
-    if !is_context(&ctx_obj) {
-        return Err(type_error(format!(
-            "a Context was expected, got {}",
-            repr(&ctx_obj)
-        )));
-    }
-    let prev = enter(&ctx_obj, ctx)?;
+    enter_for_c(args.first().unwrap_or(&Object::None))?;
+    Ok(Object::None)
+}
+
+/// `PyContext_Enter(ctx)`.
+///
+/// # Errors
+/// `ctx_obj` is no context, or one that is entered already.
+pub fn enter_for_c(ctx_obj: &Object) -> Result<(), RuntimeError> {
+    let ctx = c_context(ctx_obj)?;
+    let prev = enter(ctx_obj, ctx)?;
     if let Some(slot) = ctx.slots.borrow_mut().get_hinted_mut(CTX_PREV, "_prev") {
         *slot = prev;
     }
-    fire_switch_hook(&ctx_obj)?;
-    Ok(Object::None)
+    fire_switch_hook(ctx_obj)
+}
+
+/// The context that C names.
+fn c_context(ctx_obj: &Object) -> Result<&Rc<PyInstance>, RuntimeError> {
+    match ctx_obj {
+        Object::Instance(ctx) if is_context(ctx_obj) => Ok(ctx),
+        _ => Err(type_error(format!(
+            "a Context was expected, got {}",
+            repr(ctx_obj)
+        ))),
+    }
 }
 
 /// `_exit_context(ctx)` (`PyContext_Exit`).
 fn exit_context(args: &[Object]) -> Result<Object, RuntimeError> {
-    let ctx_obj = args.first().cloned().unwrap_or(Object::None);
-    let Object::Instance(ctx) = &ctx_obj else {
-        return Err(type_error(format!(
-            "a Context was expected, got {}",
-            repr(&ctx_obj)
-        )));
-    };
-    if !is_context(&ctx_obj) {
-        return Err(type_error(format!(
-            "a Context was expected, got {}",
-            repr(&ctx_obj)
-        )));
-    }
+    exit_for_c(args.first().unwrap_or(&Object::None))?;
+    Ok(Object::None)
+}
+
+/// `PyContext_Exit(ctx)`.
+///
+/// # Errors
+/// `ctx_obj` is no context, or one that isn't entered.
+pub fn exit_for_c(ctx_obj: &Object) -> Result<(), RuntimeError> {
+    let ctx = c_context(ctx_obj)?;
     let entered = ctx
         .slots
         .borrow()
@@ -1090,7 +1097,7 @@ fn exit_context(args: &[Object]) -> Result<Object, RuntimeError> {
     if !entered {
         return Err(runtime_error(format!(
             "cannot exit context: {} has not been entered",
-            repr(&ctx_obj)
+            repr(ctx_obj)
         )));
     }
     let prev = match ctx.slots.borrow_mut().get_hinted_mut(CTX_PREV, "_prev") {
@@ -1099,8 +1106,7 @@ fn exit_context(args: &[Object]) -> Result<Object, RuntimeError> {
     };
     let hook_prev = prev.clone();
     exit(ctx, prev);
-    fire_switch_hook(&hook_prev)?;
-    Ok(Object::None)
+    fire_switch_hook(&hook_prev)
 }
 
 fn set_switch_hook(args: &[Object]) -> Result<Object, RuntimeError> {

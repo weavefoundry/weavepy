@@ -442,6 +442,85 @@ pub unsafe extern "C" fn _WeavePy_Kwargs_Pop(
     result.map_or(ptr::null_mut(), crate::object::into_owned)
 }
 
+/// The items of `args`, which stay as long as `args` does, or NULL when they
+/// aren't there to be read (`_WeavePy_Arg_Item` finds them then).
+#[no_mangle]
+pub unsafe extern "C" fn _WeavePy_Arg_Slots(args: *mut PyObject) -> *const *mut PyObject {
+    if args.is_null() {
+        return ptr::null();
+    }
+    unsafe { tuple_slots(args) }.map_or(ptr::null(), <[*mut PyObject]>::as_ptr)
+}
+
+/// Look every keyword of `kwargs` up in the `n` names of `kwlist`: `found`
+/// gets, for each name, what `kwargs` has under it, or NULL. The references
+/// are `kwargs`' own, as those tethered to it are. Answers 0, with `found`
+/// as it was, if `kwargs` isn't a dictionary of ours.
+///
+/// # Safety
+/// `kwlist` must have `n` names, and `found` room for as many.
+#[no_mangle]
+pub unsafe extern "C" fn _WeavePy_Kwargs_Match(
+    kwargs: *mut PyObject,
+    kwlist: *const *const c_char,
+    n: c_int,
+    found: *mut *mut PyObject,
+) -> c_int {
+    let kw = unsafe { crate::peek::Arg::new(kwargs) };
+    let Object::Dict(d) = &*kw else {
+        return 0;
+    };
+    let n = n as usize;
+    // SAFETY: the caller's arrays.
+    let names = unsafe { std::slice::from_raw_parts(kwlist, n) };
+    let found = unsafe { std::slice::from_raw_parts_mut(found, n) };
+    found.fill(ptr::null_mut());
+    // (Calls mostly give their keywords in the order that the names have.)
+    let mut next = 0;
+    for (key, value) in d.borrow().iter() {
+        let Object::Str(key) = &key.0 else {
+            continue;
+        };
+        let key = key.as_bytes();
+        let at = (next..n).chain(0..next).find(|&i| {
+            // SAFETY: a name, which ends in a NUL.
+            unsafe { is_text(names[i], key) }
+        });
+        // (An empty name is that of an argument with no keyword.)
+        let Some(at) = at.filter(|_| !key.is_empty()) else {
+            continue;
+        };
+        found[at] = match crate::mirror::immortal_box(value) {
+            Some(p) => p,
+            None => {
+                let p = crate::object::into_owned(value.clone());
+                unsafe { _WeavePy_Arg_Tether(kwargs, p) };
+                p
+            }
+        };
+        next = at + 1;
+    }
+    1
+}
+
+/// Whether the C string `text` is `key`.
+///
+/// # Safety
+/// `text` must be a string that ends in a NUL.
+#[inline]
+unsafe fn is_text(text: *const c_char, key: &[u8]) -> bool {
+    let text = text.cast::<u8>();
+    for (i, &c) in key.iter().enumerate() {
+        // SAFETY: what is before it is no NUL, being equal to `key`'s: a NUL
+        // in `key` itself ends the walk, as `text`'s own is no more read past.
+        let t = unsafe { *text.add(i) };
+        if t != c || t == 0 {
+            return false;
+        }
+    }
+    unsafe { *text.add(key.len()) == 0 }
+}
+
 /// Count how many kwargs are still present (used for error
 /// reporting when extra keywords arrive).
 #[no_mangle]
@@ -455,10 +534,15 @@ pub unsafe extern "C" fn _WeavePy_Kwargs_Len(kwargs: *mut PyObject) -> c_int {
     }
 }
 
+thread_local! {
+    /// The key that `_WeavePy_Kwargs_KeyAt` gave last.
+    static LAST_KEY: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Iterate `kwargs` and return the i'th key as a borrowed C string.
 /// Returns NULL when the index is out of range or when the key isn't
 /// a string. Used by the C shim to detect "unexpected keyword
-/// argument".
+/// argument"; the text lasts until the thread's next call.
 #[no_mangle]
 pub unsafe extern "C" fn _WeavePy_Kwargs_KeyAt(kwargs: *mut PyObject, i: c_int) -> *const c_char {
     if kwargs.is_null() {
@@ -470,11 +554,13 @@ pub unsafe extern "C" fn _WeavePy_Kwargs_KeyAt(kwargs: *mut PyObject, i: c_int) 
             let entry = borrowed.iter().nth(i as usize);
             match entry {
                 Some((k, _)) => match &k.0 {
-                    Object::Str(s) => {
-                        let mut bytes = s.as_bytes().to_vec();
-                        bytes.push(0);
-                        Box::leak(bytes.into_boxed_slice()).as_ptr() as *const c_char
-                    }
+                    Object::Str(s) => LAST_KEY.with(|last| {
+                        let mut last = last.borrow_mut();
+                        last.clear();
+                        last.extend_from_slice(s.as_bytes());
+                        last.push(0);
+                        last.as_ptr().cast::<c_char>()
+                    }),
                     _ => ptr::null(),
                 },
                 None => ptr::null(),

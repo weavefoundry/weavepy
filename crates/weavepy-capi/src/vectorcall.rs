@@ -225,6 +225,9 @@ pub unsafe extern "C" fn PyObject_Vectorcall(
             return r;
         }
         let nargs = nargsf & !PY_VECTORCALL_ARGUMENTS_OFFSET;
+        if let Some(r) = unsafe { crate::module::call_from_c(callable, args, nargs, kwnames) } {
+            return r;
+        }
         let target = unsafe { crate::object::clone_object(callable) };
         let names = unsafe { names_of(kwnames) };
         let names: &[Object] = match &names {
@@ -519,6 +522,11 @@ pub(crate) unsafe fn call_unpacked(
     }
     let item = |k: usize| unsafe { crate::object::clone_object(items[k]) };
     if kwargs.is_null() {
+        let none = ptr::null_mut();
+        let r = unsafe { crate::module::call_from_c(callable, items.as_ptr(), items.len(), none) };
+        if r.is_some() {
+            return r;
+        }
         let target = unsafe { crate::object::clone_object(callable) };
         return Some(call_vm(&target, None, items.len(), &[], item));
     }
@@ -673,10 +681,10 @@ unsafe fn call_method(
     result
 }
 
-/// [`call_method`] of an extension's function object (one of Cython's) that
-/// the type of `receiver`, an extension's own, holds: called on the
-/// arguments as they are, the receiver first. `None`, with nothing done, for
-/// anything else.
+/// [`call_method`] of a method that the type of `receiver`, an extension's
+/// own, holds, one from its method table or a function object (Cython's):
+/// called on the arguments as they are, the receiver first. `None`, with
+/// nothing done, for anything else.
 ///
 /// # Safety
 /// As [`call_method`]'s.
@@ -687,9 +695,6 @@ unsafe fn call_ext_method(
     nargs: usize,
     kwnames: *mut PyObject,
 ) -> Option<*mut PyObject> {
-    if !weavepy_vm::types::ext_methods_exist() {
-        return None;
-    }
     let Object::Str(name) = name else {
         return None;
     };
@@ -702,7 +707,20 @@ unsafe fn call_ext_method(
     if found.is_null() {
         return None;
     }
-    let of = unsafe { crate::types::bridge_ref((*found).ob_type) }?;
+    let ty = unsafe { (*found).ob_type };
+    if ptr::eq(ty, crate::types::PyCFunction_Type.as_ptr()) && vm_calls(found) {
+        // (One that binds: a function that the class merely holds isn't
+        // called on the receiver.)
+        let binds = matches!(
+            unsafe { &(*crate::mirror::prefix_of(found)).obj },
+            Object::Builtin(f) if f.binds_instance
+        );
+        if !binds {
+            return None;
+        }
+        return unsafe { crate::module::call_from_c(found, args, nargs, kwnames) };
+    }
+    let of = unsafe { crate::types::bridge_ref(ty) }?;
     if of.c_method_descr.get() == 0 {
         return None;
     }

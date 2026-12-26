@@ -525,7 +525,7 @@ fn pformat(args: &[Object]) -> Option<String> {
         Object::Bool(b) => *b,
         _ => return None,
     };
-    if crate::trace::any_observers_active()
+    if crate::trace::any_watchers_active()
         || !(0..=1000).contains(per_level)
         || !(-100_000..=1_000_000_000).contains(width)
     {

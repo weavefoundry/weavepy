@@ -480,6 +480,14 @@ pub fn load_extension_module(
 /// maturin/PyO3 default), which the loader resolves eagerly regardless.
 #[cfg(not(windows))]
 fn open_extension_library(path: &Path, _leaf: &str) -> Result<Library, LoadError> {
+    // (The system's own directories are searched for a name with no slash.)
+    let here;
+    let path = if path.components().count() == 1 {
+        here = Path::new(".").join(path);
+        &here
+    } else {
+        path
+    };
     unsafe { Library::new(path) }.map_err(|e| LoadError::Dlopen(format!("{path:?}: {e}")))
 }
 

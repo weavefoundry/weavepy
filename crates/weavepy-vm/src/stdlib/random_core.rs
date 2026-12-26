@@ -550,7 +550,7 @@ fn plain_random(recv: &Object) -> Option<&Rc<PyInstance>> {
     let cls = inst.cls_raw();
     // (A trace or profile hook sees the Python methods' frames, as a
     // debugger stepping into `randint` expects.)
-    if crate::trace::any_observers_active()
+    if crate::trace::any_watchers_active()
         || std::ptr::from_ref(cls) as usize
             != PY_RANDOM_CLASS.load(std::sync::atomic::Ordering::Relaxed)
         || cls.attr_version.peek() != PY_RANDOM_VERSION.load(std::sync::atomic::Ordering::Relaxed)

@@ -576,6 +576,7 @@ pub fn clear_thread_python_tls() {
         }
     }
     let _ = CURRENT_THREAD_HANDLES.try_with(|cell| cell.borrow_mut().clear());
+    let _ = TOP_FRAME_STACK.try_with(|top| top.set(std::ptr::null()));
     let dropped_cext =
         PENDING_CEXT_DROPS.try_with(|cell| std::mem::take(&mut *cell.borrow_mut()).len());
     if let Ok(n) = dropped_cext {
@@ -686,6 +687,10 @@ thread_local! {
     /// frame/exception state on unwind.
     static CURRENT_THREAD_HANDLES: RefCell<Vec<ThreadHandles>> =
         const { RefCell::new(Vec::new()) };
+    /// Where the frame stack of the handles on top is, or null: what every
+    /// callback from C asks (see [`thread_handles_are`]).
+    static TOP_FRAME_STACK: std::cell::Cell<*const ()> =
+        const { std::cell::Cell::new(std::ptr::null()) };
 
     /// RFC 0057 WS6: one-shot registration of this OS thread's frame
     /// stack with `faulthandler`'s cross-thread registry (the analogue of
@@ -731,7 +736,11 @@ pub fn activate_thread_handles(handles: ThreadHandles) -> ThreadHandlesGuard {
             *slot.borrow_mut() = Some(FaulthandlerThreadGuard { ident });
         }
     });
-    CURRENT_THREAD_HANDLES.with(|cell| cell.borrow_mut().push(handles));
+    CURRENT_THREAD_HANDLES.with(|cell| {
+        let mut all = cell.borrow_mut();
+        all.push(handles);
+        note_top(&all);
+    });
     ThreadHandlesGuard { pushed: true }
 }
 
@@ -761,15 +770,19 @@ pub(crate) fn thread_handles_top_is(
 /// Whether the handles on top of this thread's stack are the ones whose
 /// frame stack is `frame_stack`: its interpreter activated them already
 /// (an embedder entry's re-activation would only push the same again).
+#[inline]
 pub(crate) fn thread_handles_are(frame_stack: &crate::object::FrameStack) -> bool {
-    CURRENT_THREAD_HANDLES
-        .try_with(|cell| {
-            cell.try_borrow()
-                .ok()
-                .and_then(|v| v.last().map(|h| Rc::ptr_eq(&h.frame_stack, frame_stack)))
-                .unwrap_or(false)
-        })
+    TOP_FRAME_STACK
+        .try_with(|top| std::ptr::eq(top.get(), Rc::as_ptr(frame_stack).cast()))
         .unwrap_or(false)
+}
+
+/// Keep [`TOP_FRAME_STACK`] at the top of `all`, this thread's handles.
+fn note_top(all: &[ThreadHandles]) {
+    let top = all
+        .last()
+        .map_or(std::ptr::null(), |h| Rc::as_ptr(&h.frame_stack).cast());
+    let _ = TOP_FRAME_STACK.try_with(|cell| cell.set(top));
 }
 
 /// Read-only view of the current thread's handles. Returns `None`
@@ -795,7 +808,10 @@ pub fn current_frame_stack() -> Option<crate::object::FrameStack> {
 /// entries. Swapping the vector at every switch keeps each greenlet's
 /// pushes/pops perfectly nested on its own stack.
 pub fn swap_thread_handles_stack(new: Vec<ThreadHandles>) -> Vec<ThreadHandles> {
-    CURRENT_THREAD_HANDLES.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), new))
+    CURRENT_THREAD_HANDLES.with(|cell| {
+        note_top(&new);
+        std::mem::replace(&mut *cell.borrow_mut(), new)
+    })
 }
 
 /// Scope guard returned by [`activate_thread_handles`]. Pops the
@@ -820,7 +836,11 @@ impl Drop for ThreadHandlesGuard {
             return;
         }
         CURRENT_THREAD_HANDLES.with(|cell| {
-            let _ = cell.borrow_mut().pop();
+            let mut all = cell.borrow_mut();
+            let gone = all.pop();
+            note_top(&all);
+            drop(all);
+            drop(gone);
         });
     }
 }
@@ -1121,7 +1141,7 @@ pub fn queue_cext_dropped(obj: &Object) {
 /// Whether the container `obj` can go at once: whatever is in it is a
 /// number, a string or the like, with no finalizer and no weak reference,
 /// or is held elsewhere too and stays.
-fn drop_shows_nothing(obj: &Object) -> bool {
+pub fn drop_shows_nothing(obj: &Object) -> bool {
     if crate::gil::free_threading_enabled() {
         return false;
     }
@@ -1158,7 +1178,12 @@ fn drop_shows_nothing(obj: &Object) -> bool {
             .is_ok_and(|l| l.iter().all(|o| stays(o, l.len()))),
         Object::Dict(d) => d.try_borrow().is_ok_and(|d| {
             let n = 2 * d.len();
-            d.iter().all(|(k, v)| stays(&k.0, n) && stays(v, n))
+            // (In a short one, such as a call's keywords, as in a tuple.)
+            let same = |o: &Object| d.values().filter(|other| other.is_same(o)).count();
+            d.iter().all(|(k, v)| {
+                let text = matches!(k.0, Object::Str(_));
+                (text || stays(&k.0, n)) && (stays(v, n) || (text && n <= 16 && stays(v, same(v))))
+            })
         }),
         _ => false,
     }

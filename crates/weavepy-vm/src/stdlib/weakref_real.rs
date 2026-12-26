@@ -401,7 +401,7 @@ fn keyedref_pure_new(cls: &Rc<TypeObject>, args: &[Object]) -> Option<Object> {
         ),
         _ => false,
     };
-    if crate::trace::any_observers_active()
+    if crate::trace::any_watchers_active()
         || !cls.memo_verdict(crate::types::Verdict::KeyedRefPlainNew, "", || {
             own("__new__") && own("__init__")
         })
@@ -470,7 +470,7 @@ impl crate::dictmap::Probe for ReferentProbe<'_> {
 /// The probe for `key` and the weak table's `data` attribute of `recv`,
 /// when the lookup is one the fast halves settle.
 fn weak_table_parts(recv: &Object, key: &Object) -> Option<(Object, i64)> {
-    if !identity_keyed(key) || crate::trace::any_observers_active() {
+    if !identity_keyed(key) || crate::trace::any_watchers_active() {
         return None;
     }
     let Object::Instance(inst) = recv else {
@@ -665,7 +665,7 @@ pub(crate) fn removal_twin(cb: &Object, wr: &Object) -> bool {
     let Some(which) = TWIN_CODE.iter().position(|t| t.load(Relaxed) == code) else {
         return false;
     };
-    if code == 0 || crate::trace::any_observers_active() {
+    if code == 0 || crate::trace::any_watchers_active() {
         return false;
     }
     // `self = selfref()`: the table, or gone.

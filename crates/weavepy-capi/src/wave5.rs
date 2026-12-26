@@ -265,113 +265,12 @@ pub unsafe extern "C" fn PyLong_AsInt(obj: *mut PyObject) -> c_int {
 // Import tail
 // ---------------------------------------------------------------------------
 
-/// Read a `str`-valued entry out of a globals **dict** (a module's
-/// `__dict__`, which is what Cython's `__Pyx_Import` passes). Returns
-/// `None` when the dict lacks the key or its value is not a string.
-fn globals_str(globals: *mut PyObject, key: &'static str) -> Option<String> {
-    if globals.is_null() {
-        return None;
-    }
-    match unsafe { crate::object::clone_object(globals) } {
-        Object::Dict(d) => match d
-            .borrow()
-            .get(&weavepy_vm::object::DictKey(Object::from_static(key)))
-        {
-            Some(Object::Str(s)) => Some(s.to_string()),
-            _ => None,
-        },
-        // A module object can also be handed in (CPython accepts either);
-        // resolve through its dict.
-        Object::Module(m) => match m
-            .dict
-            .borrow()
-            .get(&weavepy_vm::object::DictKey(Object::from_static(key)))
-        {
-            Some(Object::Str(s)) => Some(s.to_string()),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// True iff a globals dict (or module) defines `key` (any value). Used to
-/// detect `__path__` (a module that is itself a package).
-fn globals_has_key(globals: *mut PyObject, key: &'static str) -> bool {
-    if globals.is_null() {
-        return false;
-    }
-    match unsafe { crate::object::clone_object(globals) } {
-        Object::Dict(d) => d
-            .borrow()
-            .get(&weavepy_vm::object::DictKey(Object::from_static(key)))
-            .is_some(),
-        Object::Module(m) => m
-            .dict
-            .borrow()
-            .get(&weavepy_vm::object::DictKey(Object::from_static(key)))
-            .is_some(),
-        _ => false,
-    }
-}
-
-/// Determine the importing module's package, mirroring CPython's
-/// `importlib._bootstrap._calc___package__`: prefer an explicit, non-empty
-/// `__package__`; otherwise derive it from `__name__` (the name itself if
-/// the module is a package — it has `__path__` — else the name with its
-/// last dotted component stripped).
-fn calc_package(globals: *mut PyObject) -> Option<String> {
-    if let Some(pkg) = globals_str(globals, "__package__") {
-        if !pkg.is_empty() {
-            return Some(pkg);
-        }
-    }
-    let name = globals_str(globals, "__name__")?;
-    if globals_has_key(globals, "__path__") {
-        Some(name)
-    } else {
-        Some(match name.rsplit_once('.') {
-            Some((head, _)) => head.to_string(),
-            None => String::new(),
-        })
-    }
-}
-
-/// Resolve a relative import to its absolute dotted name, mirroring
-/// CPython's `importlib._bootstrap._resolve_name`: strip `level - 1`
-/// trailing components off `package`, then append `name` (which may be
-/// empty for `from . import x`).
-fn resolve_relative_name(name: &str, package: &str, level: c_int) -> Result<String, String> {
-    if package.is_empty() {
-        return Err("attempted relative import with no known parent package".to_owned());
-    }
-    let level = level as usize;
-    // `package.rsplitn(level, '.')` yields at most `level` pieces, the last
-    // of which is the surviving left-hand base. Fewer pieces than `level`
-    // means the relative import reaches above the top-level package.
-    let pieces: Vec<&str> = package.rsplitn(level, '.').collect();
-    if pieces.len() < level {
-        return Err("attempted relative import beyond top-level package".to_owned());
-    }
-    let base = *pieces.last().unwrap();
-    if name.is_empty() {
-        Ok(base.to_owned())
-    } else {
-        Ok(format!("{base}.{name}"))
-    }
-}
-
 /// `PyImport_ImportModuleLevelObject(name, globals, locals, fromlist, level)`
 /// — the entry point behind Cython's `__Pyx_Import` and CPython's `import`
 /// statement.
 ///
-/// `level == 0` is a plain absolute import of `name`. `level > 0` is a
-/// relative import resolved against the importing module's package
-/// (`globals['__package__']`, else derived from `__name__`), exactly as
-/// `importlib._bootstrap._gcd_import` does — numpy's `numpy/random/*.pyx`
-/// and pandas both `from ._sibling cimport …`, so this must work. When a
-/// non-empty `fromlist` names submodules that are not already attributes
-/// of the imported package (`from . import _pcg64`), each is imported as
-/// `package.sub`, matching CPython's `_handle_fromlist`.
+/// It's the VM's own, so what is imported, which errors are passed on, and
+/// what comes back are the statement's.
 #[no_mangle]
 pub unsafe extern "C" fn PyImport_ImportModuleLevelObject(
     name: *mut PyObject,
@@ -380,171 +279,56 @@ pub unsafe extern "C" fn PyImport_ImportModuleLevelObject(
     fromlist: *mut PyObject,
     level: c_int,
 ) -> *mut PyObject {
-    // `name` may be NULL/empty for `from . import x`; treat as "".
-    let name_str = if name.is_null() {
-        String::new()
-    } else {
-        match unsafe { crate::object::clone_object(name) } {
-            Object::Str(s) => s.to_string(),
-            _ => {
-                let utf8 = unsafe { crate::strings::PyUnicode_AsUTF8(name) };
-                if utf8.is_null() {
-                    return ptr::null_mut();
-                }
-                unsafe { core::ffi::CStr::from_ptr(utf8) }
-                    .to_string_lossy()
-                    .into_owned()
-            }
-        }
-    };
-
-    let abs_name = if level > 0 {
-        let package = match calc_package(globals) {
-            Some(p) => p,
-            None => {
-                crate::errors::set_import_error(
-                    "attempted relative import with no known parent package",
-                );
-                return ptr::null_mut();
-            }
-        };
-        match resolve_relative_name(&name_str, &package, level) {
-            Ok(a) => a,
-            Err(e) => {
-                crate::errors::set_import_error(e);
-                return ptr::null_mut();
-            }
-        }
-    } else {
-        name_str.clone()
-    };
-
-    let cname = match std::ffi::CString::new(abs_name.clone()) {
-        Ok(c) => c,
-        Err(_) => {
-            crate::errors::set_value_error(
-                "PyImport_ImportModuleLevelObject: embedded NUL in name",
-            );
+    crate::interp::ensure_initialised();
+    if name.is_null() {
+        crate::errors::set_value_error("Empty module name");
+        return ptr::null_mut();
+    }
+    let name = match unsafe { crate::object::clone_object(name) } {
+        Object::Str(s) => s,
+        _ => {
+            crate::errors::set_type_error("module name must be a string");
             return ptr::null_mut();
         }
     };
-    let trace_imp = env_flag!("WEAVEPY_TRACE_IMPORT");
-    if trace_imp {
-        let fl = if fromlist.is_null() {
-            "<none>".to_string()
-        } else {
-            format!("{:?}", unsafe { crate::object::clone_object(fromlist) })
-        };
-        eprintln!("[IMP] name={abs_name:?} level={level} fromlist={fl}");
-    }
-    let module = unsafe { crate::module::PyImport_ImportModule(cname.as_ptr()) };
-    if module.is_null() {
-        if trace_imp {
-            eprintln!("[IMP] name={abs_name:?} -> MODULE NULL");
-        }
+    let Ok(level) = u32::try_from(level) else {
+        crate::errors::set_value_error("level must be >= 0");
         return ptr::null_mut();
-    }
-
-    // Empty `fromlist` — a plain `import a.b` statement. CPython returns
-    // the *root* package here (the statement binds `a`, not `a.b`);
-    // Cython's `__Pyx_ImportDottedModule` relies on it (uvloop's
-    // `import asyncio.transports` must leave the name `asyncio` bound to
-    // the top package, not the leaf).
-    let fromlist_items = if fromlist.is_null() {
-        Vec::new()
+    };
+    let globals = if globals.is_null() {
+        None
     } else {
-        match unsafe { crate::object::clone_object(fromlist) } {
-            Object::Tuple(t) => t.iter().cloned().collect::<Vec<_>>(),
-            Object::List(l) => l.borrow().iter().cloned().collect::<Vec<_>>(),
-            _ => Vec::new(),
+        match unsafe { crate::object::clone_object(globals) } {
+            Object::Dict(d) => Some(d),
+            Object::Module(m) => Some(m.dict.clone()),
+            _ if level == 0 => None,
+            _ => {
+                crate::errors::set_type_error("globals must be a dict");
+                return ptr::null_mut();
+            }
         }
     };
-    if fromlist_items.is_empty() {
-        // Per CPython: cut the trailing components the *written* name
-        // contributed beyond its first dot, keeping any level-derived
-        // package prefix intact (`import .b.c` inside `pkg` returns
-        // `pkg`... for `name = "b.c"` the cut leaves `pkg.b` — CPython
-        // keeps the first written component).
-        let root_name = match name_str.split_once('.') {
-            Some((first, _)) => {
-                let cut = name_str.len() - first.len();
-                &abs_name[..abs_name.len() - cut]
-            }
-            None => abs_name.as_str(),
-        };
-        if root_name != abs_name {
-            if let Ok(rootc) = std::ffi::CString::new(root_name) {
-                let root = unsafe { crate::module::PyImport_ImportModule(rootc.as_ptr()) };
-                if !root.is_null() {
-                    unsafe { crate::object::Py_DecRef(module) };
-                    return root;
-                }
-                crate::errors::clear_thread_local();
-            }
-        }
-        return module;
+    if globals.is_none() && level > 0 {
+        crate::errors::set_key_error(Object::from_static("'__name__' not in globals"));
+        return ptr::null_mut();
     }
-
-    // `_handle_fromlist`: ensure any submodule named in `fromlist` that is
-    // not already an attribute of the imported package is imported as
-    // `abs_name.sub`. A failure here is non-fatal (the name may be a plain
-    // attribute the module defines itself, which Cython resolves with its
-    // own `GetAttr`), so swallow the error and let the caller decide.
-    {
-        let items = fromlist_items;
-        for item in items {
-            let Object::Str(sub) = item else { continue };
-            let sub = sub.to_string();
-            if sub == "*" {
-                continue;
-            }
-            let has_attr = match unsafe { crate::object::clone_object(module) } {
-                Object::Module(m) => m
-                    .dict
-                    .borrow()
-                    .get(&weavepy_vm::object::DictKey(Object::from_str(sub.clone())))
-                    .is_some(),
-                _ => true,
-            };
-            if trace_imp {
-                eprintln!("[IMP]   fromlist item {sub:?} has_attr={has_attr}");
-                if !has_attr {
-                    if let Object::Module(m) = unsafe { crate::object::clone_object(module) } {
-                        let d = m.dict.borrow();
-                        let n = d.len();
-                        let has_via_iter = d.iter().any(
-                            |(k, _)| matches!(&k.0, Object::Str(s) if s.as_ref() == sub.as_str()),
-                        );
-                        let sample: Vec<String> = d
-                            .keys()
-                            .filter_map(|k| match &k.0 {
-                                Object::Str(s) => Some(s.to_string()),
-                                _ => None,
-                            })
-                            .take(8)
-                            .collect();
-                        eprintln!(
-                            "[IMP]     module={:?} nkeys={n} has_via_iter={has_via_iter} sample={sample:?}",
-                            m.name
-                        );
-                    }
-                }
-            }
-            if has_attr {
-                continue;
-            }
-            if let Ok(subc) = std::ffi::CString::new(format!("{abs_name}.{sub}")) {
-                let subm = unsafe { crate::module::PyImport_ImportModule(subc.as_ptr()) };
-                if subm.is_null() {
-                    crate::errors::clear_thread_local();
-                } else {
-                    unsafe { crate::object::Py_DecRef(subm) };
-                }
-            }
+    let globals = globals.unwrap_or_default();
+    let fromlist = if fromlist.is_null() {
+        Object::None
+    } else {
+        unsafe { crate::object::clone_object(fromlist) }
+    };
+    match crate::interp::with_interp_mut(|i| i.import_level(&name, &fromlist, level, &globals)) {
+        Some(Ok(module)) => crate::object::into_owned(module),
+        Some(Err(err)) => {
+            crate::module::install_runtime_error(err);
+            ptr::null_mut()
+        }
+        None => {
+            crate::errors::set_runtime_error("import: no active interpreter");
+            ptr::null_mut()
         }
     }
-
-    module
 }
 
 /// `PyImport_ImportModuleLevel(name, globals, locals, fromlist, level)` —

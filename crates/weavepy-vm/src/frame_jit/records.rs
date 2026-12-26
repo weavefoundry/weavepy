@@ -3431,6 +3431,7 @@ unsafe fn raise_unseen(st: &mut State, rec: &mut DirectRec, op: Op<'_>) -> Optio
             || st.sw.is_null()
             || !st.inl_call.is_null()
             || crate::trace::any_observers_active()
+            || crate::monitor::unwinds()
         {
             return None;
         }

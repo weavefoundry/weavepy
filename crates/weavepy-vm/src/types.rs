@@ -4056,6 +4056,14 @@ pub enum ExtBuilt {
     Made(Object),
 }
 
+/// The keywords of a call: names with their values, or the tuple of the
+/// names and the values.
+#[derive(Clone, Copy, Debug)]
+pub enum ExtKw<'a> {
+    Pairs(&'a [(String, Object)]),
+    Named(&'a Object, &'a [Object]),
+}
+
 /// Calls `cls` through the C slots behind its `__new__` and (unless it's
 /// `object`'s) its `__init__`, with one argument tuple for both, as
 /// CPython's `type_call` does. `None` if either isn't a C slot.
@@ -4064,7 +4072,7 @@ type ExtConstruct = fn(
     &Rc<crate::object::BuiltinFn>,
     Option<&Rc<crate::object::BuiltinFn>>,
     &[Object],
-    &[(String, Object)],
+    ExtKw<'_>,
 ) -> Option<Result<ExtBuilt, crate::error::RuntimeError>>;
 static EXT_CONSTRUCT: std::sync::OnceLock<ExtConstruct> = std::sync::OnceLock::new();
 

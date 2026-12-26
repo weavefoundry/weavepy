@@ -11,9 +11,12 @@
 //! have a table of their own here, keyed by the value, so that the same
 //! number crosses as the same pointer.
 
+use std::ffi::c_int;
+
 use weavepy_vm::object::Object;
 use weavepy_vm::sync::RefCell;
 
+use crate::abstract_::BinOp;
 use crate::layout;
 use crate::mirror::{self, prefix_of};
 use crate::object::PyObject;
@@ -283,4 +286,128 @@ pub(crate) unsafe fn release(p: *mut PyObject) -> bool {
         unsafe { mirror::free_mirror(p) };
     }
     true
+}
+
+/// An exact `int` of one digit or an exact `float`, as its C struct has it.
+#[derive(Clone, Copy)]
+pub(crate) enum Number {
+    Int(i64),
+    Float(f64),
+}
+
+/// The value of `p` when its type is `int` or `float` itself, whoever made
+/// it: what CPython's own arithmetic reads. `None` for an integer of more
+/// than one digit, a NaN (which has an identity for the VM), and anything
+/// else.
+///
+/// # Safety
+/// `p` must be a live object.
+#[inline(always)]
+pub(crate) unsafe fn number_of(p: *mut PyObject) -> Option<Number> {
+    let ty = unsafe { (*p).ob_type };
+    if std::ptr::eq(ty, types::PyLong_Type.as_ptr()) {
+        let long = p.cast::<layout::PyLongObject>();
+        let tag = unsafe { (*long).long_value.lv_tag };
+        if tag >= 2 << layout::PYLONG_NON_SIZE_BITS {
+            return None;
+        }
+        let digit = unsafe { *(&raw const (*long).long_value.ob_digit).cast::<layout::digit>() };
+        // (The sign is 0, 1, or 2 for a value above, at, or below zero.)
+        return Some(Number::Int((1 - (tag & 3) as i64) * i64::from(digit)));
+    }
+    if std::ptr::eq(ty, types::PyFloat_Type.as_ptr()) {
+        let x = unsafe { (*p.cast::<layout::PyFloatObject>()).ob_fval };
+        return (!x.is_nan()).then_some(Number::Float(x));
+    }
+    None
+}
+
+/// `a op b` of two small integers or floats, with a reference for the
+/// caller. `None`, with nothing done, for other operands, and where the
+/// general way has an error to raise or a NaN to make.
+///
+/// # Safety
+/// `a` and `b` must be live objects.
+#[inline]
+pub(crate) unsafe fn binop(a: *mut PyObject, b: *mut PyObject, op: BinOp) -> Option<*mut PyObject> {
+    let (x, y) = match unsafe { (number_of(a)?, number_of(b)?) } {
+        (Number::Int(x), Number::Int(y)) => {
+            // (Of 30 bits each: nothing here overflows.)
+            return Some(mirror::int_out(match op {
+                BinOp::Add => x + y,
+                BinOp::Sub => x - y,
+                BinOp::Mul => x * y,
+                BinOp::And => x & y,
+                BinOp::Or => x | y,
+                BinOp::Xor => x ^ y,
+                BinOp::FloorDiv if y != 0 => x.div_euclid(y) - i64::from(y < 0 && x % y != 0),
+                BinOp::Rem if y != 0 => {
+                    let r = x % y;
+                    if r != 0 && (r ^ y) < 0 {
+                        r + y
+                    } else {
+                        r
+                    }
+                }
+                BinOp::Rshift if y >= 0 => x >> y.min(63),
+                BinOp::Lshift if (0..=32).contains(&y) => x << y,
+                BinOp::TrueDiv if y != 0 => return Some(float_out(x as f64 / y as f64)),
+                _ => return None,
+            }));
+        }
+        (Number::Float(x), Number::Float(y)) => (x, y),
+        (Number::Int(x), Number::Float(y)) => (x as f64, y),
+        (Number::Float(x), Number::Int(y)) => (x, y as f64),
+    };
+    let r = match op {
+        BinOp::Add => x + y,
+        BinOp::Sub => x - y,
+        BinOp::Mul => x * y,
+        BinOp::TrueDiv if y != 0.0 => x / y,
+        _ => return None,
+    };
+    (!r.is_nan()).then(|| float_out(r))
+}
+
+/// The answer of the comparison `op` (`Py_LT` and so on) of two small
+/// integers or floats, or of two strings. `None` for anything else.
+///
+/// # Safety
+/// `a` and `b` must be live objects.
+#[inline]
+pub(crate) unsafe fn compare(a: *mut PyObject, b: *mut PyObject, op: c_int) -> Option<bool> {
+    use std::cmp::Ordering;
+    let string =
+        |p: *mut PyObject| unsafe { std::ptr::eq((*p).ob_type, types::PyUnicode_Type.as_ptr()) };
+    let order = if string(a) && string(b) {
+        let (Object::Str(x), Object::Str(y)) =
+            (unsafe { (crate::peek::value_of(a)?, crate::peek::value_of(b)?) })
+        else {
+            return None;
+        };
+        let (x, y): (&str, &str) = (x, y);
+        match op {
+            2 => return Some(x == y),
+            3 => return Some(x != y),
+            // (UTF-8 sorts as its characters do.)
+            _ => x.cmp(y),
+        }
+    } else {
+        match unsafe { (number_of(a)?, number_of(b)?) } {
+            (Number::Int(x), Number::Int(y)) => x.cmp(&y),
+            // (No NaN is among them, and a digit is a float exactly.)
+            (Number::Float(x), Number::Float(y)) => x.partial_cmp(&y)?,
+            (Number::Int(x), Number::Float(y)) => (x as f64).partial_cmp(&y)?,
+            (Number::Float(x), Number::Int(y)) => x.partial_cmp(&(y as f64))?,
+        }
+    };
+    Some(match op {
+        0 => order == Ordering::Less,
+        1 => order != Ordering::Greater,
+        2 => order == Ordering::Equal,
+        3 => order != Ordering::Equal,
+        4 => order == Ordering::Greater,
+        5 => order != Ordering::Less,
+        _ => return None,
+    })
 }

@@ -401,10 +401,7 @@ pub unsafe extern "C" fn PyUnicode_AsUTF8String(o: *mut PyObject) -> *mut PyObje
         return ptr::null_mut();
     }
     match unsafe { crate::object::clone_object_value(o) } {
-        Object::Str(s) => {
-            let bytes: SharedSlice<u8> = s.as_bytes().into();
-            crate::object::into_owned(Object::Bytes(bytes))
-        }
+        Object::Str(s) => crate::mirror::new_bytes(s.as_bytes().into()),
         Object::WStr(cps) => {
             set_wstr_surrogate_error(&cps);
             ptr::null_mut()
@@ -426,8 +423,7 @@ pub unsafe extern "C" fn PyBytes_FromString(s: *const c_char) -> *mut PyObject {
         return ptr::null_mut();
     }
     let bytes = unsafe { CStr::from_ptr(s) }.to_bytes();
-    let rc: SharedSlice<u8> = bytes.into();
-    crate::object::into_owned(Object::Bytes(rc))
+    crate::mirror::new_bytes(bytes.into())
 }
 
 #[no_mangle]
@@ -447,9 +443,8 @@ pub unsafe extern "C" fn PyBytes_FromStringAndSize(s: *const c_char, n: PySsizeT
         }
         return p;
     }
-    let slice = unsafe { std::slice::from_raw_parts(s as *const u8, len).to_vec() };
-    let rc: SharedSlice<u8> = slice.into();
-    crate::object::into_owned(Object::Bytes(rc))
+    let slice = unsafe { std::slice::from_raw_parts(s as *const u8, len) };
+    crate::mirror::new_bytes(slice.into())
 }
 
 #[no_mangle]
@@ -1821,6 +1816,9 @@ pub unsafe extern "C" fn PyUnicode_AsASCIIString(o: *mut PyObject) -> *mut PyObj
     // Non-ASCII input is a UnicodeEncodeError, not silent UTF-8
     // (test_buffer's `get_contiguous(nd, PyBUF_READ, '\u2007')`).
     if let Object::Str(s) = unsafe { crate::object::clone_object_value(o) } {
+        if s.as_bytes().is_ascii() {
+            return crate::mirror::new_bytes(s.as_bytes().into());
+        }
         if let Some(pos) = s.chars().position(|c| !c.is_ascii()) {
             crate::errors::set_pending(
                 Some(

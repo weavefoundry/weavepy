@@ -545,6 +545,69 @@ static PyTypeObject Link_Type = {
     .tp_methods = link_methods,
 };
 
+/* ---- Opts ---- */
+
+/* Opts(first, second=None, *, scale=1.0, keep=0): `keep` is 1 to keep the
+ * dictionary of the keywords, and 2 to write in it. */
+typedef struct {
+    PyObject_HEAD
+    PyObject *first, *second, *kept;
+    double scale;
+} Opts;
+
+static int
+opts_init(Opts *o, PyObject *args, PyObject *kwargs)
+{
+    static char *names[] = {"first", "second", "scale", "keep", NULL};
+    PyObject *first, *second = Py_None;
+    double scale = 1.0;
+    int keep = 0;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O|O$di:Opts", names,
+                                     &first, &second, &scale, &keep)) {
+        return -1;
+    }
+    if (keep == 2 && PyDict_SetItemString(kwargs, "more", first) < 0) {
+        return -1;
+    }
+    Py_XSETREF(o->first, Py_NewRef(first));
+    Py_XSETREF(o->second, Py_NewRef(second));
+    Py_XSETREF(o->kept, keep == 1 ? Py_NewRef(kwargs) : NULL);
+    o->scale = scale;
+    return 0;
+}
+
+static void
+opts_dealloc(Opts *o)
+{
+    Py_XDECREF(o->first);
+    Py_XDECREF(o->second);
+    Py_XDECREF(o->kept);
+    Py_TYPE(o)->tp_free((PyObject *)o);
+}
+
+static PyObject *
+opts_parts(Opts *o, PyObject *unused)
+{
+    return Py_BuildValue("(OOdO)", o->first, o->second, o->scale,
+                         o->kept == NULL ? Py_None : o->kept);
+}
+
+static PyMethodDef opts_methods[] = {
+    {"parts", (PyCFunction)opts_parts, METH_NOARGS, NULL},
+    {NULL},
+};
+
+static PyTypeObject Opts_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "_values.Opts",
+    .tp_basicsize = sizeof(Opts),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_new = PyType_GenericNew,
+    .tp_init = (initproc)opts_init,
+    .tp_dealloc = (destructor)opts_dealloc,
+    .tp_methods = opts_methods,
+};
+
 /* ---- Types that Python subclasses ---- */
 
 typedef struct {
@@ -563,8 +626,28 @@ base_double(PyObject *self, PyObject *unused)
     return PyLong_FromLong(2L * ((Base *)self)->n);
 }
 
+/* Base.of(n) and Base.half(n): of the class, and of nothing. */
+static PyObject *
+base_of(PyObject *cls, PyObject *n)
+{
+    PyObject *o = PyObject_CallNoArgs(cls);
+    if (o != NULL) {
+        ((Base *)o)->n = (int)PyLong_AsLong(n);
+    }
+    return o;
+}
+
+static PyObject *
+base_half(PyObject *unused, PyObject *n)
+{
+    return PyLong_FromLong(PyLong_AsLong(n) / 2);
+}
+
 static PyMethodDef base_methods[] = {
     {"double", base_double, METH_NOARGS, NULL},
+    {"__twice__", base_double, METH_NOARGS, "__twice__($self, /)\n--\n\nTwice the number."},
+    {"of", base_of, METH_O | METH_CLASS, "of(n)\n\nOne with a number."},
+    {"half", base_half, METH_O | METH_STATIC, "Half of a number."},
     {NULL},
 };
 
@@ -576,6 +659,45 @@ static PyTypeObject Base_Type = {
     .tp_new = PyType_GenericNew,
     .tp_members = base_members,
     .tp_methods = base_methods,
+};
+
+/* A class with a metaclass of the extension's own, as NumPy's DTypes are:
+ * Made(cls) is an instance of `cls`, and Made() one of MadeSub. */
+static PyTypeObject Meta_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "_values.Meta",
+    .tp_basicsize = sizeof(PyHeapTypeObject),
+    .tp_flags = Py_TPFLAGS_DEFAULT,
+};
+
+static PyTypeObject MadeSub_Type;
+
+static PyObject *
+made_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
+{
+    PyObject *as = NULL;
+    if (!PyArg_ParseTuple(args, "|O", &as)) {
+        return NULL;
+    }
+    PyTypeObject *t = as != NULL ? (PyTypeObject *)as : &MadeSub_Type;
+    return t->tp_alloc(t, 0);
+}
+
+static PyTypeObject Made_Type = {
+    PyVarObject_HEAD_INIT(&Meta_Type, 0)
+    .tp_name = "_values.Made",
+    .tp_basicsize = sizeof(PyObject),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_new = made_new,
+};
+
+static PyTypeObject MadeSub_Type = {
+    PyVarObject_HEAD_INIT(&Meta_Type, 0)
+    .tp_name = "_values.MadeSub",
+    .tp_basicsize = sizeof(PyObject),
+    .tp_flags = Py_TPFLAGS_DEFAULT,
+    .tp_base = &Made_Type,
+    .tp_new = made_new,
 };
 
 /* One made from a spec, with nothing in its instances. */
@@ -1331,6 +1453,76 @@ static PyTypeObject Echo_Type = {
     .tp_getset = echo_getset,
 };
 
+/* ---- Open ---- */
+
+/* Memory of the type's own, with a dictionary in it and an attribute that is
+ * set by a function, as protobuf's messages and cffi's structs have. */
+typedef struct {
+    PyObject_HEAD
+    PyObject *dict;
+    long width;
+} Open;
+
+static PyObject *
+open_alloc(PyTypeObject *type, Py_ssize_t n)
+{
+    PyObject *o = (PyObject *)calloc(1, type->tp_basicsize);
+    return o == NULL ? PyErr_NoMemory() : PyObject_Init(o, type);
+}
+
+static void
+open_dealloc(PyObject *o)
+{
+    PyTypeObject *t = Py_TYPE(o);
+    Py_XDECREF(((Open *)o)->dict);
+    free(o);
+    if (t->tp_flags & Py_TPFLAGS_HEAPTYPE) {
+        Py_DECREF(t);
+    }
+}
+
+static PyObject *
+open_width(PyObject *o, void *unused)
+{
+    return PyLong_FromLong(((Open *)o)->width);
+}
+
+static int
+open_set_width(PyObject *o, PyObject *v, void *unused)
+{
+    if (v == NULL) {
+        PyErr_SetString(PyExc_AttributeError, "a width stays");
+        return -1;
+    }
+    long w = PyLong_AsLong(v);
+    if (w == -1 && PyErr_Occurred()) {
+        return -1;
+    }
+    ((Open *)o)->width = w;
+    return 0;
+}
+
+static PyGetSetDef open_getset[] = {
+    {"width", open_width, open_set_width, NULL, NULL},
+    {"fixed", open_width, NULL, NULL, NULL},
+    {"__dict__", PyObject_GenericGetDict, PyObject_GenericSetDict, NULL, NULL},
+    {NULL},
+};
+
+static PyTypeObject Open_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "_values.Open",
+    .tp_basicsize = sizeof(Open),
+    .tp_dictoffset = offsetof(Open, dict),
+    .tp_flags = Py_TPFLAGS_DEFAULT,
+    .tp_new = PyType_GenericNew,
+    .tp_alloc = open_alloc,
+    .tp_dealloc = open_dealloc,
+    .tp_getattro = PyObject_GenericGetAttr,
+    .tp_setattro = PyObject_GenericSetAttr,
+    .tp_getset = open_getset,
+};
+
 /* `f(*args)`; a tuple that C has the only reference to gets 'mine' for its
  * first item. */
 static PyObject *
@@ -1469,6 +1661,40 @@ api_struct(PyObject *o)
                               : PyAnySet_CheckExact(o) ? PySet_GET_SIZE(o) : -1);
 }
 
+/* `a op b`, then `(a op b) op b`, whose first operand C made. */
+static PyObject *
+api_arith(const char *op, PyObject *a, PyObject *b)
+{
+    binaryfunc f;
+    if (strcmp(op, "+") == 0) f = PyNumber_Add;
+    else if (strcmp(op, "-") == 0) f = PyNumber_Subtract;
+    else if (strcmp(op, "*") == 0) f = PyNumber_Multiply;
+    else if (strcmp(op, "/") == 0) f = PyNumber_TrueDivide;
+    else if (strcmp(op, "//") == 0) f = PyNumber_FloorDivide;
+    else if (strcmp(op, "%") == 0) f = PyNumber_Remainder;
+    else if (strcmp(op, "&") == 0) f = PyNumber_And;
+    else if (strcmp(op, "|") == 0) f = PyNumber_Or;
+    else if (strcmp(op, "^") == 0) f = PyNumber_Xor;
+    else if (strcmp(op, "<<") == 0) f = PyNumber_Lshift;
+    else f = PyNumber_Rshift;
+    PyObject *once = f(a, b);
+    if (once == NULL) return NULL;
+    PyObject *twice = f(once, b);
+    if (twice == NULL) PyErr_Clear();
+    return Py_BuildValue("(NN)", once, twice != NULL ? twice : Py_NewRef(Py_None));
+}
+
+static long capsules_ended = 0;
+
+static void
+capsule_end(PyObject *capsule)
+{
+    if (PyCapsule_IsValid(capsule, "values.kept")) {
+        Py_DECREF((PyObject *)PyCapsule_GetPointer(capsule, "values.kept"));
+        capsules_ended += 1;
+    }
+}
+
 static PyObject *
 values_api(PyObject *self, PyObject *const *args, Py_ssize_t n)
 {
@@ -1502,6 +1728,89 @@ values_api(PyObject *self, PyObject *const *args, Py_ssize_t n)
         r = PyDict_GetItemWithError(a, b);
         return PyBool_FromLong(r != NULL && r == PyDict_GetItemWithError(a, b));
     }
+    if (IS("dict_poke")) {
+        /* A list in a dictionary, written as the macros do through the
+         * borrowed reference. */
+        r = PyDict_GetItemWithError(a, b);
+        if (r == NULL || !PyList_CheckExact(r) || PyList_GET_SIZE(r) == 0) {
+            return PyErr_Occurred() ? NULL : Py_NewRef(Py_False);
+        }
+        PyObject *old = PyList_GET_ITEM(r, 0);
+        PyList_SET_ITEM(r, 0, Py_NewRef(c));
+        Py_DECREF(old);
+        return Py_NewRef(Py_True);
+    }
+    if (IS("index")) return PyNumber_Index(a);
+    if (IS("import")) {
+        /* `a` is (name, globals, fromlist), `b` the level. */
+        PyObject *globals = PyTuple_GET_ITEM(a, 1), *from = PyTuple_GET_ITEM(a, 2);
+        return PyImport_ImportModuleLevelObject(
+            PyTuple_GET_ITEM(a, 0), globals == Py_None ? NULL : globals, NULL,
+            from == Py_None ? NULL : from, (int)PyLong_AsLong(b));
+    }
+    if (IS("generic_set")) DONE(PyObject_GenericSetAttr(a, b, c == Py_None ? NULL : c));
+    if (IS("slot")) {
+        /* Whether the type `a` has the slot `b`, and whether it is `c`'s. */
+        void *f = PyType_GetSlot((PyTypeObject *)a, (int)PyLong_AsLong(b));
+        if (f == NULL && PyErr_Occurred()) {
+            return NULL;
+        }
+        void *g = PyType_GetSlot((PyTypeObject *)c, (int)PyLong_AsLong(b));
+        return Py_BuildValue("(ii)", f != NULL, f == g);
+    }
+    if (IS("spec_type")) {
+        /* A type with no slots of its own over the class `a`, as protobuf
+         * makes to read `type`'s; with `b`, what its attribute slot reads
+         * for that name on `a`. */
+        static PyType_Slot none[] = {{0, NULL}};
+        static PyType_Spec spec = {
+            .name = "_values.Plain",
+            .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+            .slots = none,
+        };
+        PyObject *t = PyType_FromSpecWithBases(&spec, a);
+        if (t == NULL || b == NULL || b == Py_None) {
+            return t;
+        }
+        getattrofunc get = PyType_GetSlot((PyTypeObject *)t, Py_tp_getattro);
+        Py_DECREF(t);
+        if (get == NULL) {
+            Py_RETURN_NONE;
+        }
+        return get(a, b);
+    }
+    if (IS("indexes")) {
+        /* What `a` is as an integer, or `b` after the error is cleared, as
+         * NumPy asks of an index. */
+        r = PyNumber_Index(a);
+        if (r == NULL && PyErr_ExceptionMatches(PyExc_TypeError)) {
+            PyErr_Clear();
+            return Py_NewRef(b);
+        }
+        return r;
+    }
+    if (IS("capsule")) {
+        /* A capsule that holds `a`; with no arguments, how many ended. */
+        if (a == NULL) return PyLong_FromLong(capsules_ended);
+        r = PyCapsule_New(a, "values.kept", capsule_end);
+        if (r != NULL) Py_INCREF(a);
+        return r;
+    }
+    if (IS("in_capsule")) {
+        r = PyCapsule_GetPointer(a, "values.kept");
+        return Py_XNewRef(r);
+    }
+    if (IS("lent")) {
+        /* The list that a dictionary has, borrowed from here on (None: the
+         * dictionary that `keep` was given first, which must stay kept);
+         * with no arguments, what the macros have of it now. */
+        static PyObject *lent = NULL;
+        if (a == NULL) {
+            return lent == NULL ? Py_NewRef(Py_None) : api_struct(lent);
+        }
+        lent = PyDict_GetItemWithError(a == Py_None ? PyTuple_GET_ITEM(kept, 0) : a, b);
+        return lent == NULL ? Py_NewRef(Py_None) : api_struct(lent);
+    }
     if (IS("dict_parts")) {
         return Py_BuildValue("(NNN)", PyDict_Keys(a), PyDict_Values(a), PyDict_Items(a));
     }
@@ -1517,6 +1826,22 @@ values_api(PyObject *self, PyObject *const *args, Py_ssize_t n)
             }
         }
         return PyDict_GET_SIZE(r) == PyDict_Size(r) ? r : NULL;
+    }
+    if (IS("arith")) return api_arith(PyUnicode_AsUTF8(a), b, c);
+    if (IS("subtype")) return PyBool_FromLong(PyType_IsSubtype((PyTypeObject *)a, (PyTypeObject *)b));
+    if (IS("compare")) return PyObject_RichCompare(b, c, (int)PyLong_AsLong(a));
+    if (IS("compare_bool")) DONE(PyObject_RichCompareBool(b, c, (int)PyLong_AsLong(a)));
+    if (IS("sum")) {
+        /* The items of an iterator, added up in C. */
+        PyObject *it = PyObject_GetIter(a), *x, *t = PyLong_FromLong(0);
+        while (it != NULL && t != NULL && (x = PyIter_Next(it)) != NULL) {
+            PyObject *u = PyNumber_Add(t, x);
+            Py_DECREF(x);
+            Py_SETREF(t, u);
+        }
+        Py_XDECREF(it);
+        if (PyErr_Occurred()) Py_CLEAR(t);
+        return t;
     }
     if (IS("set_has")) DONE(PySet_Contains(a, b));
     if (IS("set_add")) DONE(PySet_Add(a, b));
@@ -1742,7 +2067,11 @@ PyMODINIT_FUNC
 PyInit__values(void)
 {
     if (PyType_Ready(&Num_Type) < 0 || PyType_Ready(&Row_Type) < 0 || PyType_Ready(&Echo_Type) < 0 ||
+        PyType_Ready(&Open_Type) < 0 ||
         PyType_Ready(&Link_Type) < 0 || PyType_Ready(&Kind_Type) < 0 ||
+        PyType_Ready(&Opts_Type) < 0 ||
+        (Meta_Type.tp_base = &PyType_Type, PyType_Ready(&Meta_Type) < 0) ||
+        PyType_Ready(&Made_Type) < 0 || PyType_Ready(&MadeSub_Type) < 0 ||
         PyType_Ready(&Hook_Type) < 0 || PyType_Ready(&Caller_Type) < 0 ||
         PyType_Ready(&Base_Type) < 0 || PyType_Ready(&Host_Type) < 0) {
         return NULL;
@@ -1755,8 +2084,12 @@ PyInit__values(void)
     if (m != NULL && (PyModule_AddObjectRef(m, "Num", (PyObject *)&Num_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Row", (PyObject *)&Row_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Echo", (PyObject *)&Echo_Type) < 0 ||
+                      PyModule_AddObjectRef(m, "Open", (PyObject *)&Open_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Link", (PyObject *)&Link_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Kind", (PyObject *)&Kind_Type) < 0 ||
+                      PyModule_AddObjectRef(m, "Opts", (PyObject *)&Opts_Type) < 0 ||
+                      PyModule_AddObjectRef(m, "Made", (PyObject *)&Made_Type) < 0 ||
+                      PyModule_AddObjectRef(m, "MadeSub", (PyObject *)&MadeSub_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Hook", (PyObject *)&Hook_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Caller", (PyObject *)&Caller_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Base", (PyObject *)&Base_Type) < 0 ||

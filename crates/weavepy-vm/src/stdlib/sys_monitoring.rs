@@ -6,14 +6,13 @@
 //! interpreter dispatch loop (`Interpreter::fire_monitoring_event`
 //! and the CALL-family instrumentation in `dispatch_call`).
 //!
-//! The persistent state lives in [`crate::trace::MonitoringTools`]
-//! so it's thread-local and shared with `sys.gettrace` /
-//! `sys.getprofile`.
+//! The persistent state is the process's one
+//! [`crate::trace::MonitoringTools`].
 
 use crate::error::{type_error, value_error, RuntimeError};
 use crate::object::{BuiltinFn, DictData, DictKey, Object, PyModule};
 use crate::sync::{Rc, RefCell};
-use crate::trace::with_monitoring;
+use crate::trace::{change_events, edit_monitoring, read_monitoring};
 
 /// `(name, bit)` for every PEP 669 event, in bit order. Shared by the
 /// `events` namespace and `_all_events()`.
@@ -158,9 +157,13 @@ fn pop_tool_id(args: &[Object], func: &str) -> Result<usize, RuntimeError> {
     }
 }
 
-fn code_id_arg(args: &[Object], pos: usize, func: &str) -> Result<u64, RuntimeError> {
+fn code_arg<'a>(
+    args: &'a [Object],
+    pos: usize,
+    func: &str,
+) -> Result<&'a Rc<weavepy_compiler::CodeObject>, RuntimeError> {
     match args.get(pos) {
-        Some(Object::Code(c)) => Ok(Rc::as_ptr(c) as u64),
+        Some(Object::Code(c)) => Ok(c),
         Some(other) => Err(type_error(format!(
             "{func}: code must be a code object, not '{}'",
             other.type_name()
@@ -198,7 +201,7 @@ fn mon_use_tool_id(args: &[Object]) -> Result<Object, RuntimeError> {
         }
         None => return Err(type_error("use_tool_id: name required")),
     };
-    with_monitoring(|m| {
+    edit_monitoring(|m| {
         if m.tools[id].is_some() {
             return Err(value_error(format!("tool {id} is already in use")));
         }
@@ -209,54 +212,62 @@ fn mon_use_tool_id(args: &[Object]) -> Result<Object, RuntimeError> {
 
 fn mon_free_tool_id(args: &[Object]) -> Result<Object, RuntimeError> {
     let id = pop_tool_id(args, "free_tool_id")?;
-    with_monitoring(|m| {
+    let _callbacks = change_events(None, |m| {
         m.tools[id] = None;
         m.events[id] = 0;
-        m.callbacks[id] = std::array::from_fn(|_| None);
+        let callbacks = std::mem::replace(&mut m.callbacks[id], std::array::from_fn(|_| None));
         for per_tool in m.local_events.values_mut() {
             per_tool[id] = 0;
         }
         m.local_events
             .retain(|_, per_tool| per_tool.iter().any(|v| *v != 0));
         m.disabled.retain(|(_, _, tool, _)| *tool as usize != id);
-        Ok(Object::None)
-    })
+        callbacks
+    });
+    Ok(Object::None)
 }
 
 fn mon_clear_tool_id(args: &[Object]) -> Result<Object, RuntimeError> {
     let id = pop_tool_id(args, "clear_tool_id")?;
-    with_monitoring(|m| {
+    let _callbacks = change_events(None, |m| {
         m.events[id] = 0;
-        m.callbacks[id] = std::array::from_fn(|_| None);
+        let callbacks = std::mem::replace(&mut m.callbacks[id], std::array::from_fn(|_| None));
         for per_tool in m.local_events.values_mut() {
             per_tool[id] = 0;
         }
         m.disabled.retain(|(_, _, tool, _)| *tool as usize != id);
-        Ok(Object::None)
-    })
+        callbacks
+    });
+    Ok(Object::None)
 }
 
 fn mon_get_tool(args: &[Object]) -> Result<Object, RuntimeError> {
     let id = pop_tool_id(args, "get_tool")?;
-    with_monitoring(|m| match &m.tools[id] {
+    read_monitoring(|m| match &m.tools[id] {
         Some(name) => Ok(Object::from_str(name.clone())),
         None => Ok(Object::None),
     })
 }
 
-fn mon_set_events(args: &[Object]) -> Result<Object, RuntimeError> {
-    let id = pop_tool_id(args, "set_events")?;
-    let mask = mask_arg(args, 1, "set_events")?;
-    // C_RETURN / C_RAISE may only be set together with CALL (they
-    // fire as CALL's completion events).
-    let c_bits = crate::trace::event_mask(crate::trace::EVENT_C_RETURN)
+/// `mask` without `C_RETURN` and `C_RAISE`, which come with `CALL`: they may
+/// be asked for only all together.
+fn without_c_events(mask: u32) -> Result<u32, RuntimeError> {
+    let ends = crate::trace::event_mask(crate::trace::EVENT_C_RETURN)
         | crate::trace::event_mask(crate::trace::EVENT_C_RAISE);
-    if mask & c_bits != 0 && mask & crate::trace::event_mask(crate::trace::EVENT_CALL) == 0 {
+    let all = ends | crate::trace::event_mask(crate::trace::EVENT_CALL);
+    if mask & ends != 0 && mask & all != all {
         return Err(value_error(
             "cannot set C_RETURN or C_RAISE events independently",
         ));
     }
-    with_monitoring(|m| {
+    Ok(mask & !ends)
+}
+
+fn mon_set_events(args: &[Object]) -> Result<Object, RuntimeError> {
+    let id = pop_tool_id(args, "set_events")?;
+    let mask = mask_arg(args, 1, "set_events")?;
+    let mask = without_c_events(mask)?;
+    change_events(None, |m| {
         if m.tools[id].is_none() {
             return Err(value_error(format!("tool {id} is not in use")));
         }
@@ -267,31 +278,20 @@ fn mon_set_events(args: &[Object]) -> Result<Object, RuntimeError> {
 
 fn mon_get_events(args: &[Object]) -> Result<Object, RuntimeError> {
     let id = pop_tool_id(args, "get_events")?;
-    with_monitoring(|m| Ok(Object::Int(i64::from(m.events[id]))))
+    read_monitoring(|m| Ok(Object::Int(i64::from(m.events[id]))))
 }
 
 fn mon_set_local_events(args: &[Object]) -> Result<Object, RuntimeError> {
     let id = pop_tool_id(args, "set_local_events")?;
-    let code_id = code_id_arg(args, 1, "set_local_events")?;
+    let code = code_arg(args, 1, "set_local_events")?;
+    let code_id = Rc::as_ptr(code) as u64;
     let mut mask = mask_arg(args, 2, "set_local_events")?;
-    // C_RETURN/C_RAISE ride along with CALL: accepted when CALL is in
-    // the set, then stripped before range validation (CPython
-    // monitoring_set_local_events_impl).
-    let c_ret = crate::trace::event_mask(crate::trace::EVENT_C_RETURN)
-        | crate::trace::event_mask(crate::trace::EVENT_C_RAISE);
-    if mask & c_ret != 0 {
-        if mask & crate::trace::event_mask(crate::trace::EVENT_CALL) == 0 {
-            return Err(value_error(
-                "cannot set C_RETURN or C_RAISE events independently",
-            ));
-        }
-        mask &= !c_ret;
-    }
+    mask = without_c_events(mask)?;
     if mask & !crate::trace::LOCAL_EVENTS_MASK != 0 {
         return Err(value_error(format!("invalid local event set 0x{mask:x}")));
     }
     let mask = crate::trace::expand_branch_mask(mask);
-    with_monitoring(|m| {
+    change_events(Some(code), |m| {
         if m.tools[id].is_none() {
             return Err(value_error(format!("tool {id} is not in use")));
         }
@@ -312,8 +312,8 @@ fn mon_set_local_events(args: &[Object]) -> Result<Object, RuntimeError> {
 
 fn mon_get_local_events(args: &[Object]) -> Result<Object, RuntimeError> {
     let id = pop_tool_id(args, "get_local_events")?;
-    let code_id = code_id_arg(args, 1, "get_local_events")?;
-    with_monitoring(|m| {
+    let code_id = Rc::as_ptr(code_arg(args, 1, "get_local_events")?) as u64;
+    read_monitoring(|m| {
         let mask = m.local_events.get(&code_id).map_or(0, |p| p[id]);
         Ok(Object::Int(i64::from(mask)))
     })
@@ -345,18 +345,17 @@ fn mon_register_callback(args: &[Object]) -> Result<Object, RuntimeError> {
         Object::None => None,
         other => Some(other),
     };
-    with_monitoring(|m| {
+    let (prior, _right) = edit_monitoring(|m| {
         if event_index == crate::trace::EVENT_BRANCH {
             // Deprecated composite: install the callback for both
             // halves (`_PyMonitoring_RegisterCallback`); the prior
             // value reported is the LEFT slot's.
-            let prior = m.callbacks[id][crate::trace::EVENT_BRANCH_LEFT]
-                .clone()
-                .unwrap_or(Object::None);
-            m.callbacks[id][crate::trace::EVENT_BRANCH_LEFT] = new_cb.clone();
-            m.callbacks[id][crate::trace::EVENT_BRANCH_RIGHT] = new_cb;
+            let slots = &mut m.callbacks[id];
+            let left =
+                std::mem::replace(&mut slots[crate::trace::EVENT_BRANCH_LEFT], new_cb.clone());
+            let right = std::mem::replace(&mut slots[crate::trace::EVENT_BRANCH_RIGHT], new_cb);
             m.legacy_branch[id] = true;
-            return Ok(prior);
+            return (left, right);
         }
         if matches!(
             event_index,
@@ -364,16 +363,18 @@ fn mon_register_callback(args: &[Object]) -> Result<Object, RuntimeError> {
         ) {
             m.legacy_branch[id] = false;
         }
-        let prior = m.callbacks[id][event_index].clone().unwrap_or(Object::None);
-        m.callbacks[id][event_index] = new_cb;
-        Ok(prior)
-    })
+        (
+            std::mem::replace(&mut m.callbacks[id][event_index], new_cb),
+            None,
+        )
+    });
+    Ok(prior.unwrap_or(Object::None))
 }
 
 fn mon_restart_events(_args: &[Object]) -> Result<Object, RuntimeError> {
     // Re-arm every location a callback disabled by returning
     // `sys.monitoring.DISABLE`.
-    with_monitoring(|m| {
+    change_events(None, |m| {
         m.disabled.clear();
         Ok(Object::None)
     })
@@ -384,7 +385,7 @@ fn mon_restart_events(_args: &[Object]) -> Result<Object, RuntimeError> {
 /// only, matching CPython's instrumentation summary).
 fn mon_all_events(_args: &[Object]) -> Result<Object, RuntimeError> {
     let mut out = DictData::default();
-    with_monitoring(|m| {
+    read_monitoring(|m| {
         for &(name, idx) in EVENT_NAMES {
             let bit = crate::trace::event_mask(idx);
             let mut tools_mask: i64 = 0;

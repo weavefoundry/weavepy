@@ -363,6 +363,9 @@ pub fn into_owned(obj: Object) -> *mut PyObject {
     if matches!(obj, Object::None) {
         return crate::singletons::none_ptr();
     }
+    if crate::boxes::takes(&obj) {
+        return crate::boxes::out(obj);
+    }
     // An instance that has crossed before keeps its pointer.
     if let Object::Instance(inst) = &obj {
         if inst.c_body.is_set() {
@@ -1251,14 +1254,15 @@ pub(crate) unsafe fn inline_prefix<'a>(
     (pre.magic == crate::mirror::MIRROR_MAGIC && pre.inst.is_some()).then_some(pre)
 }
 
-/// The next step of one of the VM's own iterators over a built-in container,
-/// a string, or a range, where that runs no code.
+/// The next item of one of the VM's own iterators over a built-in container,
+/// a string, or a range, where the step runs no code: with a reference for
+/// the caller, or null at the end and for an error, which is set. `None`,
+/// with nothing done, for anything else.
 ///
 /// # Safety
 /// `p` must be a valid `PyObject*`.
-pub(crate) unsafe fn own_iterator_step(
-    p: *mut PyObject,
-) -> Option<Result<Option<Object>, weavepy_vm::error::RuntimeError>> {
+#[inline]
+pub(crate) unsafe fn own_iterator_next(p: *mut PyObject) -> Option<*mut PyObject> {
     let ty = unsafe { (*p).ob_type };
     if !std::ptr::eq(ty, crate::types::PySeqIter_Type.as_ptr()) || !is_weavepy_owned(p) {
         return None;
@@ -1269,16 +1273,31 @@ pub(crate) unsafe fn own_iterator_step(
     };
     // SAFETY: the view ends with a step that runs no code.
     let it = unsafe { c.peek_mut() }?;
+    let item = |v: Object| match v {
+        Object::Int(i) => crate::mirror::int_out(i),
+        Object::Float(x) => crate::scalars::float_out(x),
+        v => into_owned(v),
+    };
     if let Some(v) = it.pure_next() {
-        return Some(Ok(Some(v)));
+        return Some(item(v));
     }
     // (Any other cursor past its first step, with an item left.)
     if let Some(v) = it.pure_peek() {
         if it.pure_skip() {
-            return Some(Ok(Some(v)));
+            return Some(item(v));
         }
     }
-    it.steps_quietly().then(|| it.next_value_checked())
+    if !it.steps_quietly() {
+        return None;
+    }
+    Some(match it.next_value_checked() {
+        Ok(Some(v)) => item(v),
+        Ok(None) => std::ptr::null_mut(),
+        Err(err) => {
+            crate::errors::set_pending_from_runtime(err);
+            std::ptr::null_mut()
+        }
+    })
 }
 
 /// The value of `p`, whose reference the caller gives up: what C returned.
@@ -1760,11 +1779,7 @@ pub(crate) unsafe fn free_box(p: *mut PyObject) {
     if !owned && !weavepy_vm::foreign::debugging() {
         let ty = unsafe { (*p).ob_type };
         if unsafe { is_plain_instance(ty) } {
-            crate::containers::invalidate_borrowed_cache(p);
-            crate::argparse::drop_tethered(p);
-            if let Some(dealloc) = unsafe { (*ty).tp_dealloc } {
-                unsafe { crate::memory::dealloc_own(p, dealloc) };
-            }
+            unsafe { end_own(p, ty) };
             return;
         }
     }
@@ -1783,8 +1798,10 @@ pub(crate) unsafe fn free_box(p: *mut PyObject) {
             let kept = if crate::scalars::is_number_type(ty) {
                 unsafe { crate::scalars::keep(p) }
             } else {
-                std::ptr::eq(ty, crate::types::PyUnicode_Type.as_ptr())
-                    && unsafe { crate::texts::keep(p) }
+                (std::ptr::eq(ty, crate::types::PyUnicode_Type.as_ptr())
+                    && unsafe { crate::texts::keep(p) })
+                    || (std::ptr::eq(ty, crate::types::PyBytes_Type.as_ptr())
+                        && unsafe { crate::mirror::pin_shared_bytes(p) })
             };
             if !kept {
                 unsafe { crate::mirror::free_mirror(p) };
@@ -1795,6 +1812,13 @@ pub(crate) unsafe fn free_box(p: *mut PyObject) {
             crate::containers::invalidate_borrowed_cache(p);
             crate::argparse::drop_tethered(p);
             if unsafe { crate::bare::release(p) } {
+                return;
+            }
+        }
+        if crate::boxes::is_type(ty) {
+            crate::containers::invalidate_borrowed_cache(p);
+            crate::argparse::drop_tethered(p);
+            if unsafe { crate::boxes::release(p) } {
                 return;
             }
         }
@@ -1845,6 +1869,46 @@ pub(crate) unsafe fn free_box(p: *mut PyObject) {
             }
         }
     }
+    unsafe { free_box_rest(p) }
+}
+
+/// The end of `p`, an extension's own object of the type `ty`, whose count
+/// has reached zero: its type's `tp_dealloc`.
+#[inline]
+unsafe fn end_own(p: *mut PyObject, ty: *mut crate::types::PyTypeObject) {
+    crate::containers::invalidate_borrowed_cache(p);
+    crate::argparse::drop_tethered(p);
+    if let Some(dealloc) = unsafe { (*ty).tp_dealloc } {
+        unsafe { crate::memory::dealloc_own(p, dealloc) };
+    }
+}
+
+/// [`Py_DecRef`] of the reference that the VM holds to an extension's own
+/// object.
+///
+/// # Safety
+/// `p` must be live, and the reference the caller's.
+pub(crate) unsafe fn release_foreign(p: *mut PyObject) {
+    let head = unsafe { &mut *p };
+    if is_immortal_refcnt(head.ob_refcnt) {
+        return;
+    }
+    head.ob_refcnt -= 1;
+    if head.ob_refcnt != 0 {
+        return;
+    }
+    let ty = head.ob_type;
+    if unsafe { is_plain_instance(ty) } && !is_weavepy_owned(p) {
+        unsafe { end_own(p, ty) };
+    } else {
+        unsafe { free_box(p) };
+    }
+}
+
+/// [`free_box`] of what its quick ways don't take. (Apart, so that they
+/// don't pay for its frame.)
+#[inline(never)]
+unsafe fn free_box_rest(p: *mut PyObject) {
     if crate::mirror::is_watched(p as usize) {
         eprintln!("[WATCH] FREE-BOX 0x{:x} type={}", p as usize, unsafe {
             debug_type_name(p)
@@ -2019,9 +2083,12 @@ pub(crate) unsafe fn free_box(p: *mut PyObject) {
     if let Some(d) = bx.payload.destructor {
         let raw = Box::into_raw(bx);
         unsafe { d(raw as *mut PyObject) };
+        unsafe { crate::capsule::drop_state(raw.cast()) };
         let _ = unsafe { Box::from_raw(raw) };
     } else {
-        drop(bx);
+        let raw = Box::into_raw(bx);
+        unsafe { crate::capsule::drop_state(raw.cast()) };
+        let _ = unsafe { Box::from_raw(raw) };
     }
 }
 

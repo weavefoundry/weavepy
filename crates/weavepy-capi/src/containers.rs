@@ -1035,7 +1035,12 @@ fn dict_borrowed_box(dict: *mut PyObject, at: usize, key: &Object, value: Object
 /// duplicate positions). Re-publish from the shared `Rc` before handing the
 /// box back; the fingerprint gate makes the unmutated case cheap.
 fn reuse_box(p: *mut PyObject) -> *mut PyObject {
-    unsafe { crate::mirror::sync_list_ob_item(p) };
+    unsafe {
+        crate::mirror::wake_list(p);
+        if !crate::mirror::list_is_current(p) {
+            crate::mirror::sync_list_ob_item(p);
+        }
+    }
     p
 }
 

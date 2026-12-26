@@ -1309,7 +1309,9 @@ fn start_new_thread(args: &[Object]) -> Result<Object, RuntimeError> {
         }
     };
 
-    let synth_id = spawn_python_worker(func, positional, kwargs_pairs, false, None)?;
+    // (A daemon, as in CPython: the exit doesn't wait for it, whether or not
+    // `threading` was imported.)
+    let synth_id = spawn_python_worker(func, positional, kwargs_pairs, true, None)?;
     Ok(Object::Int(synth_id as i64))
 }
 

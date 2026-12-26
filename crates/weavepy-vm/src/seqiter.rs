@@ -623,7 +623,7 @@ impl Interpreter {
         l: &Rc<PyLazyIter>,
         out: &mut Vec<Object>,
     ) -> Option<bool> {
-        if crate::trace::any_observers_active() {
+        if crate::trace::any_watchers_active() {
             return None;
         }
         // SAFETY: a read that runs no code, ending with the match.
@@ -1283,7 +1283,7 @@ impl Interpreter {
                     }
                     None => loop {
                         let sink = crate::FoldSink::Collect(std::ptr::from_mut(&mut items));
-                        match self.gen_drain_next(&g, Some(sink), false) {
+                        match self.gen_drain_next(&g, Some(sink)) {
                             Ok(Some(x)) => items.push(x),
                             Ok(None) => break Ok(()),
                             Err(e) => break Err(e),
@@ -1544,7 +1544,7 @@ impl Interpreter {
                         Some(v) => drop(v),
                         None => loop {
                             let sink = crate::FoldSink::Collect(std::ptr::from_mut(out));
-                            match self.gen_drain_next(&g, Some(sink), false)? {
+                            match self.gen_drain_next(&g, Some(sink))? {
                                 Some(x) => out.push(x),
                                 None => break,
                             }
@@ -6460,7 +6460,7 @@ fn islice_drain(l: &PyLazyIter, out: &mut Vec<Object>) -> bool {
 /// equal is `None`). `None` for an item whose lookup could run code, or a
 /// `__getitem__` miss (its `KeyError` is the full call's).
 fn dict_value_keys(d: &Rc<RefCell<DictData>>, items: &[Object], get: bool) -> Option<Vec<Object>> {
-    if crate::trace::any_observers_active() {
+    if crate::trace::any_watchers_active() {
         return None;
     }
     // SAFETY: nothing below runs code (the probes compare natively, and a

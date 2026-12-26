@@ -1456,7 +1456,15 @@ unsafe fn build(ty: *mut PyObject, args: *mut PyObject, kwds: *mut PyObject) -> 
             unsafe { init(made, args, kwds) < 0 }
         }
     } else if unsafe { PyType_IsSubtype(of, cls) } != 0 {
-        // (Its `__init__` may be a Python function.)
+        // (Its `__init__` may be a Python function, unless it's a static type
+        // of the extension's, whose slot then tells.)
+        const HEAPTYPE: u64 = 1 << 9;
+        if known_flags(of) & tyflag::READIED != 0
+            && unsafe { (*of).tp_flags } as u64 & HEAPTYPE == 0
+            && is_no_init(unsafe { (*of).tp_init })
+        {
+            return made;
+        }
         let init = unsafe { crate::abstract_::PyObject_GetAttrString(made, c"__init__".as_ptr()) };
         let done = if init.is_null() {
             init
@@ -3140,6 +3148,12 @@ fn register_methods(ty: &Rc<TypeObject>, methods: &[crate::module::MethodEntry])
             .borrow()
             .get(&weavepy_vm::object::StrKey(&entry.name))
             .cloned();
+        let method = match method {
+            // (A `METH_CLASS` entry: what its `classmethod_descriptor` binds,
+            // to a `builtin_function_or_method`.)
+            Some(Object::ClassMethod(w)) => Some(w.func()),
+            m => m,
+        };
         if let Some(method @ Object::Builtin(_)) = method {
             register(&method, DescrKind::Method, ty.clone(), &entry.name, None);
         }
@@ -4058,6 +4072,26 @@ unsafe fn publish_spec_struct_slots(ty: *mut PyTypeObject, t: &SlotTable) {
     }
 }
 
+/// The slots that the class `type` has here for a metaclass of C's to call,
+/// and for nothing else: the VM's own collector finds what a class refers to.
+fn slot_of_type_alone(slot: c_int) -> *mut c_void {
+    unsafe extern "C" fn traverse(
+        _class: *mut PyObject,
+        _visit: *mut c_void,
+        _arg: *mut c_void,
+    ) -> c_int {
+        0
+    }
+    unsafe extern "C" fn clear(_class: *mut PyObject) -> c_int {
+        0
+    }
+    match slot {
+        crate::slottable::Py_tp_traverse => traverse as *mut c_void,
+        crate::slottable::Py_tp_clear => clear as *mut c_void,
+        _ => ptr::null_mut(),
+    }
+}
+
 /// `PyType_GetSlot(ty, slot)` — fetch a slot pointer from `ty`'s
 /// SlotTable.
 #[no_mangle]
@@ -4085,7 +4119,22 @@ pub unsafe extern "C" fn PyType_GetSlot(ty: *mut PyTypeObject, slot: c_int) -> *
                 Some(f) => f as *mut c_void,
                 None => ptr::null_mut(),
             },
-            _ => ptr::null_mut(),
+            // What the type has from its bases (`type` say) is theirs still,
+            // when a spec made it.
+            _ => {
+                let mut at = ty;
+                while !at.is_null() {
+                    let p = slots_of_struct(at).get(slot).as_void();
+                    if !p.is_null() {
+                        return p;
+                    }
+                    if std::ptr::eq(at, PyType_Type.as_ptr()) {
+                        return slot_of_type_alone(slot);
+                    }
+                    at = (*at).tp_base;
+                }
+                ptr::null_mut()
+            }
         }
     }
 }
@@ -4175,6 +4224,59 @@ struct Harvested {
 /// `ty` must point at a readable, faithfully-laid-out `PyTypeObject`
 /// (at least the 416-byte CPython prefix).
 unsafe fn harvest_faithful(ty: *mut PyTypeObject) -> Harvested {
+    let t = unsafe { slots_of_struct(ty) };
+    let tref = unsafe { &*ty };
+
+    // Descriptor tables + doc + base for the dict / linearisation.
+    let methods = if tref.tp_methods.is_null() {
+        Vec::new()
+    } else {
+        unsafe {
+            crate::module::collect_methods(tref.tp_methods as *mut crate::module::PyMethodDef)
+        }
+    };
+    let getset_pairs = if tref.tp_getset.is_null() {
+        Vec::new()
+    } else {
+        unsafe { crate::getset::collect_getsets(tref.tp_getset as *mut crate::getset::PyGetSetDef) }
+    };
+    let member_pairs = if tref.tp_members.is_null() {
+        Vec::new()
+    } else {
+        unsafe {
+            crate::getset::collect_members(tref.tp_members as *mut crate::getset::PyMemberDef)
+        }
+    };
+    let doc = if tref.tp_doc.is_null() {
+        None
+    } else {
+        Some(
+            unsafe { CStr::from_ptr(tref.tp_doc) }
+                .to_string_lossy()
+                .into_owned(),
+        )
+    };
+    let base = if tref.tp_base.is_null() {
+        None
+    } else {
+        unsafe { bridge_or_ready(tref.tp_base) }
+    };
+
+    Harvested {
+        slot_table: t,
+        methods,
+        getset_pairs,
+        member_pairs,
+        doc,
+        base,
+    }
+}
+
+/// The slots of [`harvest_faithful`].
+///
+/// # Safety
+/// As there.
+unsafe fn slots_of_struct(ty: *mut PyTypeObject) -> SlotTable {
     use crate::slottable as ids;
     let mut t = SlotTable::empty();
 
@@ -4307,50 +4409,7 @@ unsafe fn harvest_faithful(ty: *mut PyTypeObject) -> Harvested {
             put(&mut t, ids::Py_bf_releasebuffer, b.bf_releasebuffer);
         }
     }
-
-    // Descriptor tables + doc + base for the dict / linearisation.
-    let methods = if tref.tp_methods.is_null() {
-        Vec::new()
-    } else {
-        unsafe {
-            crate::module::collect_methods(tref.tp_methods as *mut crate::module::PyMethodDef)
-        }
-    };
-    let getset_pairs = if tref.tp_getset.is_null() {
-        Vec::new()
-    } else {
-        unsafe { crate::getset::collect_getsets(tref.tp_getset as *mut crate::getset::PyGetSetDef) }
-    };
-    let member_pairs = if tref.tp_members.is_null() {
-        Vec::new()
-    } else {
-        unsafe {
-            crate::getset::collect_members(tref.tp_members as *mut crate::getset::PyMemberDef)
-        }
-    };
-    let doc = if tref.tp_doc.is_null() {
-        None
-    } else {
-        Some(
-            unsafe { CStr::from_ptr(tref.tp_doc) }
-                .to_string_lossy()
-                .into_owned(),
-        )
-    };
-    let base = if tref.tp_base.is_null() {
-        None
-    } else {
-        unsafe { bridge_or_ready(tref.tp_base) }
-    };
-
-    Harvested {
-        slot_table: t,
-        methods,
-        getset_pairs,
-        member_pairs,
-        doc,
-        base,
-    }
+    t
 }
 
 /// Resolve a stock type's full `tp_bases` tuple into bridged VM types.
@@ -4844,6 +4903,60 @@ pub unsafe extern "C" fn PyType_IsSubtype(a: *mut PyTypeObject, b: *mut PyTypeOb
     {
         return c_int::from(std::ptr::eq(b, PyBaseObject_Type.as_ptr()));
     }
+    if let Some(answer) = subtype_answer(a, b) {
+        return c_int::from(answer);
+    }
+    let answer = unsafe { is_subtype(a, b) };
+    keep_subtype_answer(a, b, answer != 0);
+    answer
+}
+
+/// The last answers of [`PyType_IsSubtype`] for the types of extensions: the
+/// two, by address, and the answer in the second's lowest bit.
+static SUBTYPES: [[std::sync::atomic::AtomicUsize; 2]; 256] =
+    [const { [const { std::sync::atomic::AtomicUsize::new(0) }; 2] }; 256];
+
+#[inline]
+fn subtype_place(
+    a: *mut PyTypeObject,
+    b: *mut PyTypeObject,
+) -> &'static [std::sync::atomic::AtomicUsize; 2] {
+    let h = (a as u64 ^ (b as u64).rotate_left(21)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    &SUBTYPES[(h >> 56) as usize]
+}
+
+/// The answer kept for `a` and `b`. The first word is of both, so that no two
+/// halves of different answers are taken for one.
+#[inline]
+fn subtype_answer(a: *mut PyTypeObject, b: *mut PyTypeObject) -> Option<bool> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [both, second] = subtype_place(a, b);
+    let (w, v) = (both.load(Relaxed), second.load(Relaxed));
+    (v & !1 == b as usize && w == a as usize ^ v.rotate_left(17)).then_some(v & 1 != 0)
+}
+
+/// Keep `answer`, if it can't change: types that are never freed, with the
+/// bases that C gave them.
+fn keep_subtype_answer(a: *mut PyTypeObject, b: *mut PyTypeObject, answer: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const HEAPTYPE: u64 = 1 << 9;
+    let fixed = |t: *mut PyTypeObject| {
+        known_flags(t) & (tyflag::READIED | tyflag::STATIC) != 0
+            && unsafe { (*t).tp_flags } as u64 & HEAPTYPE == 0
+    };
+    if known_flags(a) & tyflag::READIED != 0
+        && unsafe { (*a).tp_flags } as u64 & PY_TPFLAGS_READY != 0
+        && fixed(a)
+        && fixed(b)
+    {
+        let v = b as usize | usize::from(answer);
+        let [both, second] = subtype_place(a, b);
+        both.store(a as usize ^ v.rotate_left(17), Relaxed);
+        second.store(v, Relaxed);
+    }
+}
+
+unsafe fn is_subtype(a: *mut PyTypeObject, b: *mut PyTypeObject) -> c_int {
     // CPython walks `a->tp_mro` FIRST — the only walk that sees *multiple*
     // inheritance. numpy's `complex128` reaches `complex` solely through its
     // MRO (`tp_bases == (complexfloating, complex)`, but `tp_base` points at

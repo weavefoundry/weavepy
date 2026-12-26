@@ -5018,10 +5018,14 @@ pub fn type_hash_is_identity(t: &crate::types::TypeObject) -> bool {
     let meta = unsafe { t.metaclass.peek() };
     if t.c_ext_ptr.get() != 0 {
         // (An extension's class: a metaclass of the extension's own may hash
-        // in C.)
+        // in C, unless both slots are `type`'s, as those of NumPy's are.)
         return meta.is_some_and(|m| {
-            m.as_ref()
-                .is_none_or(|m| crate::Rc::ptr_eq(m, &crate::builtin_types::builtin_types().type_))
+            m.as_ref().is_none_or(|m| {
+                let own = |d: crate::types::DunderInfo| !(d.object_owner() || d.type_owner());
+                crate::Rc::ptr_eq(m, &crate::builtin_types::builtin_types().type_)
+                    || !(own(m.dunder(crate::types::Dunder::Hash))
+                        || own(m.dunder(crate::types::Dunder::Eq)))
+            })
         });
     }
     let Some(meta) = meta else {

@@ -217,8 +217,8 @@ pub struct ForeignHooks {
     /// Whether an attribute read of an instance of the type at this address
     /// is the generic one, on a type whose instances have no dictionary.
     pub plain_getattr: fn(usize) -> bool,
-    /// `PyObject_SetAttrString(ptr, name, value)` (value `None` ⇒ delete).
-    pub setattr: fn(usize, &str, Option<&Object>) -> Result<(), RuntimeError>,
+    /// See [`set_in_dict`].
+    pub set_in_dict: fn(usize, &str, Option<&Object>) -> Result<bool, RuntimeError>,
     /// `PyObject_GetItem(ptr, key)`.
     pub getitem: fn(usize, &Object) -> Result<Object, RuntimeError>,
     /// `PyObject_SetItem` / `PyObject_DelItem` (value `None` ⇒ delete).
@@ -520,8 +520,14 @@ fn reads_plainly(cls: &TypeObject) -> bool {
         && !cls.dunder(crate::types::Dunder::GetAttr).present()
 }
 
-pub fn setattr(s: &PyForeignSoul, name: &str, value: Option<&Object>) -> Result<(), RuntimeError> {
-    (hooks()?.setattr)(s.ptr, name, value)
+/// `name = value`, or a deletion for none, in the dictionary that the type of
+/// `s` gives it room for (`tp_dictoffset`): `false` if there's no such room.
+pub fn set_in_dict(
+    s: &PyForeignSoul,
+    name: &str,
+    value: Option<&Object>,
+) -> Result<bool, RuntimeError> {
+    (hooks()?.set_in_dict)(s.ptr, name, value)
 }
 
 pub fn getitem(s: &PyForeignSoul, key: &Object) -> Result<Object, RuntimeError> {

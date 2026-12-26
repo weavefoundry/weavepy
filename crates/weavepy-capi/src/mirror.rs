@@ -282,6 +282,11 @@ pub struct MirrorPrefix {
     pub(crate) shared: bool,
     /// Every one of those elements' boxes is immortal or pinned.
     pub(crate) plain_pinned: bool,
+    /// For a **list** mirror: how many of its references are those of
+    /// [`crate::dictbox`]'s tables (the largest number for any more).
+    pub(crate) kept_by_dicts: u8,
+    /// Nothing of C's has it: see [`crate::seeded::Seeded::doze`].
+    pub(crate) asleep: bool,
     /// The owning native object. Holding it here pins the value (its
     /// `Rc`s) for as long as C holds a reference; dropped when the
     /// mirror's refcount reaches zero. For a wave-3 **instance body**
@@ -515,6 +520,15 @@ pub(crate) fn int_out(v: i64) -> *mut PyObject {
     number_out(Object::Int(v))
 }
 
+/// The mirror of an `Int` that is an argument of a C call.
+#[inline]
+pub(crate) fn int_lent(v: i64) -> *mut PyObject {
+    if (SMALL_INT_MIN..SMALL_INT_END).contains(&v) {
+        return small_int_mirror(v);
+    }
+    crate::scalars::lend(Object::Int(v))
+}
+
 /// The mirror of an `Int` or a `Float`: a pinned one for an argument.
 #[inline]
 fn number_out(obj: Object) -> *mut PyObject {
@@ -744,6 +758,103 @@ pub fn mirror_out_unpinned(obj: Object) -> *mut PyObject {
     mirror_out_fresh(obj, ty)
 }
 
+/// A `bytes` that C makes, which nothing else has: a mirror in no cache until
+/// C lets go of it (see [`pin_shared_bytes`]).
+pub(crate) fn new_bytes(bytes: SharedSlice<u8>) -> *mut PyObject {
+    mirror_out_fresh(Object::Bytes(bytes), types::PyBytes_Type.as_ptr())
+}
+
+/// C has no reference to `p` any more, a `bytes` that it made: if the program
+/// has the value, the struct stays for it, as one that the value crossed to C
+/// in does (see [`mirror_out_with_type`]).
+///
+/// # Safety
+/// `p` must be an unpinned mirror of the type `bytes`, with no references.
+pub(crate) unsafe fn pin_shared_bytes(p: *mut PyObject) -> bool {
+    let pre = unsafe { &*prefix_of(p) };
+    let Object::Bytes(bytes) = &pre.obj else {
+        return false;
+    };
+    if pre.bytes_buffer || ThinArc::strong_count(bytes) == 1 {
+        return false;
+    }
+    let Some(key) = scalar_pin_key(&pre.obj) else {
+        return false;
+    };
+    // (Another struct may have it by now.)
+    let free = SCALAR_PIN_CACHE
+        .lock()
+        .is_ok_and(|g| g.as_ref().is_none_or(|map| !map.contains_key(&key)));
+    if free {
+        register_scalar_pin(key, p);
+        let _ = RECENT_BYTES
+            .lock()
+            .map(|mut recent| recent.replace(key))
+            .map(drop_dead_bytes);
+    }
+    free
+}
+
+/// The last few `bytes` that [`pin_shared_bytes`] kept, by key: a parser's
+/// are soon dead, and their memory is the next ones' then, long before a
+/// sweep would find them.
+struct RecentBytes {
+    keys: [Option<ScalarPinKey>; Self::MOST],
+    at: usize,
+}
+
+impl RecentBytes {
+    const MOST: usize = 32;
+
+    /// Note `key`; the one noted `MOST` before it.
+    fn replace(&mut self, key: ScalarPinKey) -> Option<ScalarPinKey> {
+        let old = self.keys[self.at].replace(key);
+        self.at = (self.at + 1) % Self::MOST;
+        old
+    }
+}
+
+static RECENT_BYTES: GilMutex<RecentBytes> = GilMutex::new(RecentBytes {
+    keys: [None; RecentBytes::MOST],
+    at: 0,
+});
+
+/// Let go of the struct pinned under `key` if neither C nor the program has
+/// its `bytes` any more.
+fn drop_dead_bytes(key: Option<ScalarPinKey>) {
+    use std::sync::atomic::Ordering;
+    let Some(key) = key else {
+        return;
+    };
+    let dead = {
+        let Ok(mut g) = SCALAR_PIN_CACHE.lock() else {
+            return;
+        };
+        let Some(map) = g.as_mut() else {
+            return;
+        };
+        // (A later value at the same address is another entry, asked the
+        // same.)
+        let Some(p) = map.get(&key).map(|&p| p as *mut PyObject) else {
+            return;
+        };
+        // SAFETY: the cache's structs are live.
+        let gone = unsafe { (*p).ob_refcnt } <= 0
+            && matches!(
+                unsafe { &(*prefix_of(p)).obj },
+                Object::Bytes(bytes) if ThinArc::strong_count(bytes) == 1
+            );
+        if !gone {
+            return;
+        }
+        map.remove(&key);
+        p
+    };
+    let nbytes = pin_payload_bytes(unsafe { &(*prefix_of(dead)).obj });
+    SCALAR_PIN_BYTES.fetch_sub(nbytes, Ordering::Relaxed);
+    unsafe { unpin_scalar_box(dead) };
+}
+
 /// A registered block with a zeroed body of `body_size` bytes and no value of
 /// the VM's in its prefix. The caller fills in the rest of the body.
 pub(crate) fn alloc_bare(body_size: usize, ty: *mut PyTypeObject) -> *mut PyObject {
@@ -775,6 +886,8 @@ pub(crate) fn alloc_bare(body_size: usize, ty: *mut PyTypeObject) -> *mut PyObje
                 shared: false,
                 plain: None,
                 plain_pinned: false,
+                kept_by_dicts: 0,
+                asleep: false,
                 magic: MIRROR_MAGIC,
             },
         );
@@ -875,6 +988,8 @@ fn mirror_out_fresh_inner(
                 shared,
                 plain: None,
                 plain_pinned: false,
+                kept_by_dicts: 0,
+                asleep: false,
                 magic: MIRROR_MAGIC,
             },
         );
@@ -951,6 +1066,8 @@ pub fn alloc_instance_body(
                 shared: false,
                 plain: None,
                 plain_pinned: false,
+                kept_by_dicts: 0,
+                asleep: false,
                 magic: MIRROR_MAGIC,
             },
         );
@@ -2149,8 +2266,58 @@ fn cached_list_box(key: usize) -> Option<*mut PyObject> {
     let map = g.as_ref()?;
     let bp = *map.get(&key)?;
     let p = bp as *mut PyObject;
-    unsafe { crate::object::Py_IncRef(p) };
+    drop(g);
+    unsafe {
+        crate::object::Py_IncRef(p);
+        wake_list(p);
+    }
     Some(p)
+}
+
+/// The mirror `p` of a list goes out to C, which may write in it from now on.
+///
+/// # Safety
+/// `p` must be a list's mirror, with its prefix intact.
+#[inline]
+pub(crate) unsafe fn wake_list(p: *mut PyObject) {
+    if unsafe { (*prefix_of(p)).asleep } {
+        if let Ok(mut g) = SEEDED_LISTS.lock() {
+            if let Some(lists) = g.as_mut() {
+                unsafe { lists.wake(p) };
+            }
+        }
+    }
+}
+
+/// Whether the VM's side of the list whose mirror is `p` is known to be as it
+/// was when the mirror was last brought up to date.
+///
+/// # Safety
+/// As [`wake_list`]'s.
+pub(crate) unsafe fn list_is_current(p: *mut PyObject) -> bool {
+    SEEDED_LISTS.lock().is_ok_and(|g| {
+        g.as_ref()
+            .is_some_and(|lists| unsafe { lists.vm_is_as_it_was(p) })
+    })
+}
+
+/// One of [`crate::dictbox`]'s tables takes a reference to `p`, or gives one
+/// back, the box of the list `of`.
+///
+/// # Safety
+/// `p` must be live, with its prefix intact if it's a mirror.
+#[inline]
+pub(crate) unsafe fn count_dict_reference(p: *mut PyObject, of: &Object, takes: bool) {
+    if !matches!(of, Object::List(_))
+        || !std::ptr::eq(unsafe { (*p).ob_type }, types::PyList_Type.as_ptr())
+    {
+        return;
+    }
+    let n = unsafe { &mut (*prefix_of(p)).kept_by_dicts };
+    // (One that got to the top stays there.)
+    if *n != u8::MAX {
+        *n = if takes { *n + 1 } else { n.saturating_sub(1) };
+    }
 }
 
 /// Record `p` as the canonical box for native-list identity `key`.
@@ -3201,19 +3368,31 @@ fn add_seeded_list(p: *mut PyObject, vm: Option<(u64, usize)>, c_ptrs: (u64, usi
 #[inline]
 pub unsafe fn reconcile_seeded_lists() {
     crate::kept::call_returned();
-    if SEEDED_LIST_COUNT.load(Ordering::Relaxed) != 0 {
+    if crate::seeded::c_may_have_written() {
         unsafe { reconcile_lists() };
     }
 }
 
+/// Every so many calls, the lists that C let go of meanwhile are let be.
+const CALLS_BETWEEN_NAPS: u8 = 64;
+
 unsafe fn reconcile_lists() {
+    thread_local! {
+        static CALLS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    }
     {
-        let Ok(g) = SEEDED_LISTS.lock() else {
+        let Ok(mut g) = SEEDED_LISTS.lock() else {
             return;
         };
-        if g.as_ref()
-            .is_none_or(|lists| unsafe { lists.buffers_agree() })
-        {
+        let Some(lists) = g.as_mut() else {
+            return;
+        };
+        if unsafe { lists.buffers_agree() } {
+            let calls = CALLS.try_with(|c| c.replace((c.get() + 1) % CALLS_BETWEEN_NAPS));
+            if calls == Ok(0) {
+                unsafe { lists.doze() };
+            }
+            unsafe { lists.back_to_sleep() };
             return;
         }
     }
@@ -3526,6 +3705,9 @@ pub(crate) unsafe fn list_grew(p: *mut PyObject) -> bool {
 /// # Safety
 /// As [`flush_seeded_lists`]'s, but for lists of the same length.
 pub(crate) unsafe fn flush_other_lengths() {
+    if !crate::seeded::vm_may_have_written() {
+        return;
+    }
     let grown: Vec<usize> = match SEEDED_LISTS.lock() {
         Ok(g) => match g.as_ref() {
             Some(lists) if !unsafe { lists.lengths_agree() } => unsafe { lists.other_lengths() },
@@ -3552,17 +3734,17 @@ pub(crate) unsafe fn flush_other_lengths() {
 pub unsafe fn flush_seeded_lists() {
     unsafe { crate::kept::before_call() };
     let c = SEEDED_LIST_COUNT.load(Ordering::Relaxed);
-    if c != 0 {
+    if c != 0 && crate::seeded::vm_may_have_written() {
         unsafe { flush_lists(c) };
     }
 }
 
 unsafe fn flush_lists(c: usize) {
     {
-        let Ok(g) = SEEDED_LISTS.lock() else {
+        let Ok(mut g) = SEEDED_LISTS.lock() else {
             return;
         };
-        if g.as_ref()
+        if g.as_mut()
             .is_none_or(|lists| unsafe { lists.items_agree() })
         {
             return;
@@ -4291,6 +4473,8 @@ pub fn new_unicode_mirror(len: usize, maxchar: u32) -> *mut PyObject {
                 shared: false,
                 plain: None,
                 plain_pinned: false,
+                kept_by_dicts: 0,
+                asleep: false,
                 magic: MIRROR_MAGIC,
             },
         );

@@ -256,7 +256,10 @@ pub(crate) fn keep(
         };
         // SAFETY: the caller's reference keeps the box.
         if slot.as_ref().is_none_or(|(had, _)| *had != p as usize) {
-            unsafe { (*p).ob_refcnt += 1 };
+            unsafe {
+                (*p).ob_refcnt += 1;
+                crate::mirror::count_dict_reference(p, &of, true);
+            }
             slot.replace((p as usize, of))
         } else {
             // (The same box again: it has its reference.)
@@ -266,9 +269,22 @@ pub(crate) fn keep(
     // (Released past the lock: it may run code.)
     if let Some(Some((old, had))) = old {
         if old != 0 {
-            unsafe { crate::object::Py_DecRef(old as *mut PyObject) };
+            unsafe { let_go(old, &had) };
         }
         drop(had);
+    }
+}
+
+/// Give back a table's reference to `p`, the box of `of`.
+///
+/// # Safety
+/// `p` came out of a table.
+#[inline]
+unsafe fn let_go(p: usize, of: &Object) {
+    let p = p as *mut PyObject;
+    unsafe {
+        crate::mirror::count_dict_reference(p, of, false);
+        crate::object::Py_DecRef(p);
     }
 }
 
@@ -289,7 +305,7 @@ pub(crate) fn forget_value(dict: *mut PyObject, at: usize, key: &Object) {
     })
     .flatten();
     if let Some(((p, had), entry)) = old {
-        unsafe { crate::object::Py_DecRef(p as *mut PyObject) };
+        unsafe { let_go(p, &had) };
         drop((had, entry));
     }
 }
@@ -316,8 +332,8 @@ pub(crate) fn forget_all(dict: *mut PyObject) {
         }
     };
     for e in boxes.entries {
-        for (p, _held) in e.value.into_iter().chain(e.key) {
-            unsafe { crate::object::Py_DecRef(p as *mut PyObject) };
+        for (p, held) in e.value.into_iter().chain(e.key) {
+            unsafe { let_go(p, &held) };
         }
     }
 }

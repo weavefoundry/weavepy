@@ -3165,6 +3165,15 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
                     .insert(DictKey(Object::from_str(name)), args[2].clone());
                 Ok(Object::None)
             }
+            Object::Foreign(_) => {
+                let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() else {
+                    return Err(dictless_setattr_error(&args[0], &name));
+                };
+                // SAFETY: as above.
+                let interp = unsafe { &mut *ptr };
+                interp.generic_set_attr_foreign(&args[0], &name, Some(args[2].clone()))?;
+                Ok(Object::None)
+            }
             // CPython's "Carlo Verre hack" guard (`hackcheck`): applying the
             // base `object.__setattr__` to a *type* would bypass the type's
             // own `type_setattro`. Metaclass overrides reach the default via
@@ -3179,7 +3188,6 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
             // Kinds that keep a `__dict__` of their own, which this
             // default doesn't write.
             other @ (Object::Function(_)
-            | Object::Foreign(_)
             | Object::SimpleNamespace(_)
             | Object::StaticMethod(_)
             | Object::ClassMethod(_)
@@ -3227,6 +3235,15 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
                 }
                 Ok(Object::None)
             }
+            Object::Foreign(_) => {
+                let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() else {
+                    return Err(dictless_setattr_error(&args[0], &name));
+                };
+                // SAFETY: as above.
+                let interp = unsafe { &mut *ptr };
+                interp.generic_set_attr_foreign(&args[0], &name, None)?;
+                Ok(Object::None)
+            }
             // Carlo Verre hack guard (see `object_setattr`): the base
             // `object.__delattr__` can't be applied to a type — that bypasses
             // `type.__delattr__`. Metaclass overrides chain through
@@ -3236,7 +3253,6 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
                 crate::builtins::class_of(&args[0]).name
             ))),
             other @ (Object::Function(_)
-            | Object::Foreign(_)
             | Object::SimpleNamespace(_)
             | Object::StaticMethod(_)
             | Object::ClassMethod(_)

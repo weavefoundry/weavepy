@@ -1207,9 +1207,10 @@ pub unsafe extern "C" fn PyContextVar_New(
     var
 }
 
-/// A variable that has no value in the thread's current context, as an
-/// array library's settings are asked for at every operation: what
-/// `PyContextVar_Get` answers while the context stays as it is.
+/// What `PyContextVar_Get` answers for a variable while the thread's current
+/// context stays as it is, as an array library's settings are asked for at
+/// every operation: that it has no value there, or that the value is `value`
+/// (a capsule, whose release a program doesn't see).
 #[derive(Clone, Copy)]
 struct UnsetVar {
     /// The `contextvars_native::generation` it holds for.
@@ -1219,6 +1220,8 @@ struct UnsetVar {
     var: *mut PyObject,
     /// The variable's own default, a reference too, or null for none.
     default: *mut PyObject,
+    /// Its value, a reference too, or null for none.
+    value: *mut PyObject,
 }
 
 const UNSET_VARS: usize = 8;
@@ -1230,6 +1233,7 @@ thread_local! {
                 generation: 0,
                 var: ptr::null_mut(),
                 default: ptr::null_mut(),
+                value: ptr::null_mut(),
             })
         }; UNSET_VARS]
     };
@@ -1257,8 +1261,9 @@ fn kept_unset(var: *mut PyObject) -> Option<UnsetVar> {
         .flatten()
 }
 
-/// Remember that `var` has no value now, and `default`, its own or null.
-unsafe fn keep_unset(var: *mut PyObject, default: *mut PyObject) {
+/// Remember that `var` has no value now, and `default`, its own or null; or,
+/// if it isn't null, that its value is `value`.
+unsafe fn keep_unset(var: *mut PyObject, default: *mut PyObject, value: *mut PyObject) {
     let generation = weavepy_vm::stdlib::contextvars_native::generation();
     let old = UNSET.try_with(|vars| {
         let places = unset_places(var);
@@ -1275,16 +1280,19 @@ unsafe fn keep_unset(var: *mut PyObject, default: *mut PyObject) {
         unsafe {
             crate::object::Py_IncRef(var);
             crate::object::Py_IncRef(default);
+            crate::object::Py_IncRef(value);
         }
         vars[at].replace(UnsetVar {
             generation,
             var,
             default,
+            value,
         })
     });
     if let Ok(old) = old {
         unsafe {
             crate::object::Py_DecRef(old.default);
+            crate::object::Py_DecRef(old.value);
             crate::object::Py_DecRef(old.var);
         }
     }
@@ -1301,7 +1309,9 @@ pub unsafe extern "C" fn PyContextVar_Get(
         return -1;
     }
     if let Some(unset) = kept_unset(var) {
-        let answer = if default_value.is_null() {
+        let answer = if !unset.value.is_null() {
+            unset.value
+        } else if default_value.is_null() {
             unset.default
         } else {
             default_value
@@ -1320,9 +1330,23 @@ pub unsafe extern "C" fn PyContextVar_Get(
     let found = weavepy_vm::stdlib::contextvars_native::value_of(&asked, default.as_ref());
     if let Some(found) = found {
         let own = default.is_none();
+        let capsule = matches!(found, Some(weavepy_vm::object::Object::Capsule(_)));
         let found = found.map_or(ptr::null_mut(), crate::object::into_owned);
-        if own && weavepy_vm::stdlib::contextvars_native::unset(&asked) {
-            unsafe { keep_unset(var, found) };
+        if weavepy_vm::stdlib::contextvars_native::unset(&asked) {
+            // (Its own default is another question than the one asked, if
+            // that came with a default.)
+            let named = if own {
+                None
+            } else {
+                weavepy_vm::stdlib::contextvars_native::value_of(&asked, None).flatten()
+            };
+            let theirs = named.map_or(ptr::null_mut(), crate::object::into_owned);
+            unsafe {
+                keep_unset(var, if own { found } else { theirs }, ptr::null_mut());
+                crate::object::Py_DecRef(theirs);
+            }
+        } else if capsule {
+            unsafe { keep_unset(var, ptr::null_mut(), found) };
         }
         if value.is_null() {
             unsafe { crate::object::Py_DecRef(found) };
@@ -1398,24 +1422,18 @@ pub unsafe extern "C" fn PyContextVar_Set(
 
 #[no_mangle]
 pub unsafe extern "C" fn PyContext_CopyCurrent() -> *mut PyObject {
+    use weavepy_vm::stdlib::contextvars_native::copy_current;
+    if let Ok(ctx) = copy_current() {
+        return crate::object::into_owned(ctx);
+    }
+    // (Nothing has imported the module yet.)
     let module =
         unsafe { crate::module::PyImport_ImportModule(b"contextvars\0".as_ptr() as *const c_char) };
     if module.is_null() {
         return ptr::null_mut();
     }
-    let f = unsafe {
-        crate::abstract_::PyObject_GetAttrString(
-            module,
-            b"copy_context\0".as_ptr() as *const c_char,
-        )
-    };
     unsafe { crate::object::Py_DecRef(module) };
-    if f.is_null() {
-        return ptr::null_mut();
-    }
-    let ctx = unsafe { crate::abstract_::PyObject_CallObject(f, ptr::null_mut()) };
-    unsafe { crate::object::Py_DecRef(f) };
-    ctx
+    crate::abstract_::hand_result(copy_current())
 }
 
 #[no_mangle]
@@ -1437,43 +1455,35 @@ pub unsafe extern "C" fn PyContext_New() -> *mut PyObject {
     ctx
 }
 
-/// Call `contextvars.<helper>(ctx)` — the Python-side halves of
-/// `Context.run` that `_enter_context` / `_exit_context` expose for
-/// this bridge. Returns 0, or -1 with the helper's exception set.
-unsafe fn call_context_helper(helper: &'static [u8], ctx: *mut PyObject) -> c_int {
-    let module =
-        unsafe { crate::module::PyImport_ImportModule(b"contextvars\0".as_ptr() as *const c_char) };
-    if module.is_null() {
-        return -1;
+/// `0`, or `-1` with the error set.
+fn context_switched(done: Option<Result<(), weavepy_vm::RuntimeError>>) -> c_int {
+    match done {
+        Some(Ok(())) => 0,
+        Some(Err(e)) => {
+            crate::module::install_runtime_error(e);
+            -1
+        }
+        None => {
+            crate::errors::set_runtime_error("no active interpreter");
+            -1
+        }
     }
-    let f = unsafe {
-        crate::abstract_::PyObject_GetAttrString(module, helper.as_ptr() as *const c_char)
-    };
-    unsafe { crate::object::Py_DecRef(module) };
-    if f.is_null() {
-        return -1;
-    }
-    let args = unsafe { pack_tuple(&[ctx]) };
-    let res = unsafe { crate::abstract_::PyObject_CallObject(f, args) };
-    unsafe {
-        crate::object::Py_DecRef(f);
-        crate::object::Py_DecRef(args);
-    }
-    if res.is_null() {
-        return -1;
-    }
-    unsafe { crate::object::Py_DecRef(res) };
-    0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn PyContext_Enter(ctx: *mut PyObject) -> c_int {
-    unsafe { call_context_helper(b"_enter_context\0", ctx) }
+    let ctx = unsafe { crate::peek::Arg::new(ctx) };
+    context_switched(crate::interp::with_interp_mut(|_| {
+        weavepy_vm::stdlib::contextvars_native::enter_for_c(&ctx)
+    }))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn PyContext_Exit(ctx: *mut PyObject) -> c_int {
-    unsafe { call_context_helper(b"_exit_context\0", ctx) }
+    let ctx = unsafe { crate::peek::Arg::new(ctx) };
+    context_switched(crate::interp::with_interp_mut(|_| {
+        weavepy_vm::stdlib::contextvars_native::exit_for_c(&ctx)
+    }))
 }
 
 // ---------------------------------------------------------------------------

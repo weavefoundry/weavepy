@@ -1341,6 +1341,13 @@ pub(crate) fn jit_off_for_process() -> bool {
     }
 }
 
+/// Keep tier 2 off (`on`) while monitoring tools have places armed, or let
+/// it run again as configured (see `crate::monitor`).
+pub(crate) fn set_aside(on: bool) {
+    let gate = if on { 2 } else { 0 };
+    JIT_PROCESS_GATE.store(gate, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[cold]
 fn jit_process_gate_init() -> bool {
     let on = jit_enabled_by_config();
@@ -4683,7 +4690,7 @@ fn obj_layout(obj: &Object, inst: &Rc<crate::types::PyInstance>) -> Option<weave
         method_upd_code_at: i32_of(update + std::mem::offset_of!(InlineUpdate, code_at))?,
         method_upd_code: i32_of(update + std::mem::offset_of!(InlineUpdate, code))?,
         method_upd_layout: i32_of(update + std::mem::offset_of!(InlineUpdate, layout))?,
-        observers: crate::trace::observer_count_flag() as usize,
+        observers: crate::trace::watcher_count_flag() as usize,
         dict_watchers: crate::capi_watchers::dicts_active_flag() as usize,
         exotic_keys: crate::object::exotic_str_keys_flag() as usize,
         hot_gates: crate::hot_gates::hot_ptr() as usize,
@@ -6396,7 +6403,7 @@ fn guards_hold(
     // (A call that installed a trace function or monitoring events, as
     // `pdb.set_trace` does, leaves the rest of the loop to the
     // interpreter, which reports them.)
-    if guard_snapshot.introspected.get() != 0 || crate::trace::any_observers_active() {
+    if guard_snapshot.introspected.get() != 0 || crate::trace::any_watchers_active() {
         return false;
     }
     // SAFETY (stamp reads): GIL-serialized raw reads of the dicts'
@@ -6793,7 +6800,7 @@ unsafe extern "C" fn wpjit_poll(frame: *mut JitFrame) -> i64 {
         }
     }
     crate::gil::yield_checkpoint();
-    if crate::hot_gates::load() != 0 || crate::trace::any_observers_active() {
+    if crate::hot_gates::load() != 0 || crate::trace::any_watchers_active() {
         return 1;
     }
     // SAFETY: see wpjit_call_py — same live-buffer contract; `ctx` is
@@ -7148,7 +7155,7 @@ unsafe fn native_scalar_field_update(
     #[cfg(test)]
     crate::SCALAR_FIELD_UPDATE_ATTEMPTS.with(|hits| hits.set(hits.get() + 1));
     if crate::gil::free_threading_enabled()
-        || crate::trace::any_observers_active()
+        || crate::trace::any_watchers_active()
         || crate::capi_watchers::dicts_active()
         || crate::object::exotic_str_keys_possible()
     {
@@ -7435,7 +7442,7 @@ unsafe fn try_native_call(
         interp.gil_countdown = crate::gil::GIL_CHECK_INTERVAL;
         crate::gil::yield_checkpoint();
     }
-    if crate::hot_gates::load() != 0 || crate::trace::any_observers_active() {
+    if crate::hot_gates::load() != 0 || crate::trace::any_watchers_active() {
         return None;
     }
     // A callee retired since this activation resolved its callee table
@@ -7967,7 +7974,7 @@ unsafe fn quick_native_call(
     // (The poll is the general path's.)
     if interp.gil_countdown <= 1
         || crate::hot_gates::load() != 0
-        || crate::trace::any_observers_active()
+        || crate::trace::any_watchers_active()
         || nc.code.jit_hint.is_not_jitable()
     {
         return None;
@@ -9513,7 +9520,7 @@ unsafe fn pure_leaf_call(
             .pure_leaf()
             .unwrap_or_else(|| crate::code_is_pure_leaf_pub(code))
         || crate::hot_gates::load() != 0
-        || crate::trace::any_observers_active()
+        || crate::trace::any_watchers_active()
     {
         return None;
     }
@@ -9574,7 +9581,7 @@ unsafe extern "C" fn wpjit_self_enter(frame: *mut JitFrame) -> i64 {
         interp.gil_countdown = crate::gil::GIL_CHECK_INTERVAL;
         crate::gil::yield_checkpoint();
     }
-    if crate::hot_gates::load() != 0 || crate::trace::any_observers_active() {
+    if crate::hot_gates::load() != 0 || crate::trace::any_watchers_active() {
         return 1;
     }
     // SAFETY: this thread's own depth cell (see `CallCtx::depth_cell`).
@@ -9617,7 +9624,7 @@ unsafe extern "C" fn wpjit_method_enter(frame: *mut JitFrame, pin: i64, token: i
         interp.gil_countdown = crate::gil::GIL_CHECK_INTERVAL;
         crate::gil::yield_checkpoint();
     }
-    if crate::hot_gates::load() != 0 || crate::trace::any_observers_active() {
+    if crate::hot_gates::load() != 0 || crate::trace::any_watchers_active() {
         return 1;
     }
     let Some(entry) = usize::try_from(token).ok().and_then(|t| ctx.methods.get(t)) else {
@@ -10437,7 +10444,7 @@ unsafe fn call_native_method(
     let MethodCallee::Native { op, .. } = &entry.callee else {
         return CallStatus::Reject as i64;
     };
-    if *op != 0 && !crate::trace::any_observers_active() {
+    if *op != 0 && !crate::trace::any_watchers_active() {
         // SAFETY: per the function contract.
         if let Some(v) = unsafe { direct_native_op(jf, ctx, *op, recv_pin, argc) } {
             return deliver_native_result(jf, ctx, v, expect_tag);
@@ -10467,7 +10474,7 @@ unsafe fn call_native_body(
     let MethodCallee::Native { builtin, fast, .. } = &entry.callee else {
         return CallStatus::Reject as i64;
     };
-    if !crate::trace::any_observers_active() {
+    if !crate::trace::any_watchers_active() {
         // SAFETY: per the function contract.
         match unsafe { direct_native_call(jf, ctx, builtin, *fast, recv_pin, argc) } {
             Some(Ok(v)) => return deliver_native_result(jf, ctx, v, expect_tag),
@@ -10560,7 +10567,7 @@ unsafe fn wpjit_call_native_method_inner(
         if let Some(Pin::Obj(recv)) = ctx.pins.get(recv_pin as usize) {
             let bound = !guard_at_call
                 || matches!(recv, Object::Instance(inst) if method_guard_ok(entry, inst));
-            if bound && *op != 0 && argc <= 1 && !crate::trace::any_observers_active() {
+            if bound && *op != 0 && argc <= 1 && !crate::trace::any_watchers_active() {
                 let arg = if argc == 1 {
                     // SAFETY: native code wrote one entry.
                     let (bits, tag) = unsafe { (*jf.call_args, *jf.call_tags) };
@@ -10693,7 +10700,7 @@ unsafe extern "C" fn wpjit_obj_getitem(
     let jf = unsafe { &mut *frame };
     #[allow(clippy::cast_ptr_alignment)]
     let ctx = unsafe { &mut *jf.ctx.cast::<CallCtx>() };
-    if argc != 1 || crate::trace::any_observers_active() {
+    if argc != 1 || crate::trace::any_watchers_active() {
         return CallStatus::Reject as i64;
     }
     let Some(MethodEntry {
@@ -12656,7 +12663,7 @@ unsafe fn iter_next_general(frame: *mut JitFrame, pin: i64, elem_tag: i64) -> i6
     if let Some(Pin::Obj(it @ Object::Instance(inst))) = ctx.pins.get(pin as usize) {
         if !crate::gil::free_threading_enabled()
             && crate::hot_gates::load() == 0
-            && !crate::trace::any_observers_active()
+            && !crate::trace::any_watchers_active()
             && super::Interpreter::default_getattribute(inst.cls_raw())
             && !crate::object::exotic_str_keys_possible()
         {
@@ -12700,7 +12707,7 @@ unsafe fn iter_next_general(frame: *mut JitFrame, pin: i64, elem_tag: i64) -> i6
             // pending interpreter work and active observers route the loop
             // through the interpreter.
             crate::gil::yield_checkpoint();
-            if crate::hot_gates::load() != 0 || crate::trace::any_observers_active() {
+            if crate::hot_gates::load() != 0 || crate::trace::any_watchers_active() {
                 return 2;
             }
             let it = match ctx.pins.get(pin as usize) {
@@ -14917,7 +14924,7 @@ unsafe fn try_borrowed_dyn_scalar(
             crate::gil::yield_checkpoint();
         }
         if crate::hot_gates::load() != 0
-            || crate::trace::any_observers_active()
+            || crate::trace::any_watchers_active()
             || code.jit_hint.is_not_jitable()
             || !Rc::ptr_eq(&func.code.borrow(), code)
         {
@@ -17776,7 +17783,7 @@ unsafe fn iter_next_pair_slow(frame: *mut JitFrame, pin: i64, tag1: i64, tag2: i
     }
     // The loop's poll point — see `wpjit_iter_next`.
     crate::gil::yield_checkpoint();
-    if crate::hot_gates::load() != 0 || crate::trace::any_observers_active() {
+    if crate::hot_gates::load() != 0 || crate::trace::any_watchers_active() {
         return 2;
     }
     let it = match ctx.pins.get(pin as usize) {
@@ -18072,7 +18079,7 @@ pub(crate) fn try_call_native_direct(
     }
     // Pending interpreter work and active observers (which need the
     // callee's trace events fired) route through the framed path.
-    if crate::hot_gates::load() != 0 || crate::trace::any_observers_active() {
+    if crate::hot_gates::load() != 0 || crate::trace::any_watchers_active() {
         return None;
     }
     // (The positional parameters, or every parameter: the keyword-only
@@ -20054,7 +20061,7 @@ fn park_plan(frame: &super::Frame, entry: &CompiledEntry, jf: &JitFrame) -> Opti
     {
         return None;
     }
-    if crate::trace::any_observers_active() {
+    if crate::trace::any_watchers_active() {
         return None;
     }
     let pc = jf.deopt_pc;

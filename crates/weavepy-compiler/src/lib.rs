@@ -46,7 +46,7 @@ pub mod native_code;
 mod validate;
 
 pub use bytecode::{
-    BinOpKind, CacheTable, CompareKind, InlineCache, Instruction, OpCode, UnaryKind,
+    BinOpKind, CacheTable, CompareKind, InlineCache, Instruction, Instructions, OpCode, UnaryKind,
     BINARY_OP_INPLACE_FLAG, COMMON_CONSTANT_ALL, COMMON_CONSTANT_ANY,
     COMMON_CONSTANT_ASSERTION_ERROR, COMMON_CONSTANT_NOT_IMPLEMENTED_ERROR, COMMON_CONSTANT_TUPLE,
     COMPARE_OP_TO_BOOL_FLAG, COOLDOWN, KW_PERM_MASK, SPECIAL_AENTER, SPECIAL_AEXIT, SPECIAL_ENTER,
@@ -180,6 +180,8 @@ pub struct VmExt {
 #[repr(C)]
 struct Payload<T> {
     drop: fn(*mut ()),
+    /// The payload this one took the place of (see [`VmExt::replace`]).
+    old: *mut (),
     value: T,
 }
 
@@ -187,7 +189,12 @@ struct Payload<T> {
 fn drop_payload<T>(payload: *mut ()) {
     // SAFETY: `payload` is the `Box<Payload<T>>` `VmExt::get_or_init`
     // leaked.
-    drop(unsafe { Box::from_raw(payload.cast::<Payload<T>>()) });
+    let payload = unsafe { Box::from_raw(payload.cast::<Payload<T>>()) };
+    let old = payload.old;
+    drop(payload);
+    if !old.is_null() {
+        drop_payload::<T>(old);
+    }
 }
 
 impl VmExt {
@@ -218,6 +225,7 @@ impl VmExt {
         }
         let fresh = Box::into_raw(Box::new(Payload {
             drop: drop_payload::<T>,
+            old: std::ptr::null_mut(),
             value: init(),
         }))
         .cast::<()>();
@@ -235,6 +243,46 @@ impl VmExt {
                 unsafe { &(*won.cast::<Payload<T>>()).value }
             }
         }
+    }
+
+    /// Put `make`'s payload, given the present one, in that one's place, if
+    /// there is one. The old payload lives on as long as the slot, for the
+    /// activations and the compiled code that hold it.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::get`]. The caller holds the GIL.
+    pub unsafe fn replace<T: Send + Sync + 'static>(&self, make: impl FnOnce(&T) -> T) {
+        use std::sync::atomic::Ordering;
+        let old = self.payload.load(Ordering::Acquire);
+        if old.is_null() {
+            return;
+        }
+        // SAFETY: the caller's contract.
+        let value = make(unsafe { &(*old.cast::<Payload<T>>()).value });
+        let fresh = Box::new(Payload {
+            drop: drop_payload::<T>,
+            old,
+            value,
+        });
+        self.payload
+            .store(Box::into_raw(fresh).cast::<()>(), Ordering::Release);
+    }
+
+    /// How many payloads [`Self::replace`] has kept.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::get`].
+    pub unsafe fn replaced<T>(&self) -> usize {
+        let mut p = self.payload.load(std::sync::atomic::Ordering::Acquire);
+        let mut n = 0;
+        while !p.is_null() {
+            // SAFETY: the caller's contract; the chain lives with the slot.
+            p = unsafe { (*p.cast::<Payload<T>>()).old };
+            n += 1;
+        }
+        n.max(1) - 1
     }
 
     /// Whether a payload was set.
@@ -335,6 +383,16 @@ pub struct JitHint {
 }
 
 impl JitHint {
+    /// Forget what was decided from the instructions' work, after some of
+    /// them were instrumented or no longer are. (What only the loops' shape
+    /// decides stands: it's read from the plain stream.)
+    pub fn instructions_changed(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.pure_leaf.store(0, Relaxed);
+        self.leaf_misses.store(0, Relaxed);
+        self.direct_entry.store(0, Relaxed);
+    }
+
     #[must_use]
     pub fn is_not_jitable(&self) -> bool {
         self.not_jitable.load(std::sync::atomic::Ordering::Relaxed)
@@ -624,6 +682,7 @@ impl JitHint {
             _ => {
                 let has_loop = code
                     .instructions
+                    .plain()
                     .iter()
                     .any(|i| i.op == OpCode::JumpBackward);
                 self.loops.fetch_or(
@@ -650,6 +709,7 @@ impl JitHint {
             _ => {
                 let named = code
                     .instructions
+                    .plain()
                     .iter()
                     .any(|i| matches!(i.op, OpCode::LoadName | OpCode::StoreName));
                 self.loops.fetch_or(
@@ -674,7 +734,7 @@ impl JitHint {
             1 => false,
             2 => true,
             _ => {
-                let ins = &code.instructions;
+                let ins = code.instructions.plain();
                 // A loop is everything from its head to the furthest back
                 // edge targeting it: a conditional yield's loop has a
                 // second back edge (the not-taken branch's) whose own span
@@ -870,7 +930,7 @@ impl PartialEq for CodeObject {
 /// The part of a [`CodeObject`] that only running or inspecting it reads.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CodeBody {
-    pub instructions: Vec<Instruction>,
+    pub instructions: Instructions,
     /// Per-instruction inline caches for adaptive specialization. The logical
     /// count matches [`Self::instructions`], with storage allocated on the first
     /// cache write. Marshal doesn't serialize cache state; loaded code starts
@@ -1733,12 +1793,7 @@ impl CodeObject {
             && self.is_method == other.is_method
             && self.is_nested == other.is_nested
             && self.future_flags == other.future_flags
-            && self.instructions.len() == other.instructions.len()
-            && self
-                .instructions
-                .iter()
-                .zip(&other.instructions)
-                .all(|(a, b)| a.op == b.op && a.arg == b.arg)
+            && self.instructions == other.instructions
             && self.wire_marks == other.wire_marks
             && self.constants == other.constants
             && self.names == other.names

@@ -5348,7 +5348,7 @@ fn install_wire_code(nc: &mut weavepy_compiler::CodeObject, bytes: Vec<u8>) {
             nc.linetable = vec![first; instructions.len()].into();
             nc.coltable = Vec::new().into();
             nc.caches = weavepy_compiler::CacheTable::with_len(instructions.len());
-            nc.instructions = instructions;
+            nc.instructions = instructions.into();
             nc.exception_table = Vec::new();
             let w = nc.wire.get_or_insert_with(Default::default);
             w.co_code = Some(bytes);
@@ -5536,7 +5536,7 @@ pub(crate) fn code_type_call(
     ) {
         Some(decoded) => {
             nc.caches = weavepy_compiler::CacheTable::with_len(decoded.instructions.len());
-            nc.instructions = decoded.instructions;
+            nc.instructions = decoded.instructions.into();
             nc.linetable = decoded.linetable.into();
             nc.coltable = decoded.coltable.into();
             nc.exception_table = decoded.exception_table;
@@ -10354,29 +10354,63 @@ fn generic_alias_origin(info: &Object) -> Option<Object> {
     }
 }
 
-/// Map any runtime value to the [`crate::types::TypeObject`] that
-/// Dunder-named C methods that are *plain methods*, not slot wrappers,
-/// in CPython — bound they type as `builtin_function_or_method`, not
-/// `method-wrapper`. Two flavors: `__class_getitem__` (a classmethod on
-/// every type carrying it) and the `METH_COEXIST` table entries
-/// (`set.__contains__` &co. — test_pydoc
-/// test_bound_builtin_method_coexist_o).
-fn coexist_builtin_dunder(bm: &crate::object::BoundMethod, name: &str) -> bool {
-    if name == "__class_getitem__" {
-        return true;
+/// Whether the built-in method `name`, a name with two underscores at each
+/// end, is the wrapper of a type's slot on `recv` in CPython (typed
+/// `method-wrapper` once bound), and not a method like any other: one that
+/// no slot has a name for (`__format__`, `__enter__`), or an entry of the
+/// type's method table beside the slot's (`METH_COEXIST`:
+/// `set.__contains__` &co. — test_pydoc test_bound_builtin_method_coexist_o).
+pub(crate) fn is_slot_method(recv: &Object, name: &str) -> bool {
+    let Some(bare) = name.strip_prefix("__").and_then(|n| n.strip_suffix("__")) else {
+        return false;
+    };
+    if matches!(
+        bare,
+        "class_getitem"
+            | "format"
+            | "enter"
+            | "exit"
+            | "reduce"
+            | "reduce_ex"
+            | "getnewargs"
+            | "getnewargs_ex"
+            | "getstate"
+            | "setstate"
+            | "dir"
+            | "reversed"
+            | "round"
+            | "trunc"
+            | "floor"
+            | "ceil"
+            | "length_hint"
+            | "copy"
+            | "deepcopy"
+            | "missing"
+            | "complex"
+            | "bytes"
+            | "sizeof"
+            | "init_subclass"
+            | "subclasshook"
+            | "instancecheck"
+            | "subclasscheck"
+            | "subclasses"
+            | "prepare"
+            | "alloc"
+            | "getformat"
+    ) {
+        return false;
     }
-    let recv_class = match &bm.receiver {
+    let of = match recv {
         Object::Type(t) => t.name.clone(),
         other => class_of(other).name.clone(),
     };
-    matches!(
-        (recv_class.as_str(), name),
-        ("set" | "frozenset", "__contains__")
-            | ("dict", "__contains__" | "__getitem__" | "__sizeof__")
-            | ("list", "__getitem__")
+    !matches!(
+        (of.as_str(), bare),
+        ("set" | "frozenset", "contains") | ("dict", "contains" | "getitem") | ("list", "getitem")
     )
 }
 
+/// Map any runtime value to the [`crate::types::TypeObject`] that
 /// `type(x)` would return. Used by `isinstance`/`type()` and a few
 /// other reflective code paths. The mapping is the canonical
 /// equivalent of CPython's `Py_TYPE(o)`.
@@ -10490,7 +10524,7 @@ pub fn class_of(obj: &Object) -> crate::sync::Rc<crate::types::TypeObject> {
             Object::Builtin(_) if bm.is_pymethod_type() => bt.method_.clone(),
             Object::Builtin(b) => {
                 let n = b.name.trim_start_matches('.');
-                if n.starts_with("__") && n.ends_with("__") && !coexist_builtin_dunder(bm, n) {
+                if is_slot_method(&bm.receiver, n) {
                     bt.method_wrapper_.clone()
                 } else {
                     bt.builtin_function_.clone()

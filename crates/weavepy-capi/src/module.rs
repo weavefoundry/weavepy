@@ -353,34 +353,47 @@ impl Drop for ArgVector<'_> {
     }
 }
 
-/// [`ArgVector`] of a few positional arguments, in place.
-struct FewArgs<'a> {
+/// [`ArgVector`] of at most `MOST` positional arguments, in place.
+pub(crate) struct FewArgs<'a, const MOST: usize = 8> {
     args: &'a [Object],
     /// Which of the pointers have a reference of the call's own to release,
-    held: u8,
+    held: u32,
     /// and which are instances [`Lent`] unpinned. (The others are immortal.)
-    lent: u8,
-    at: [std::mem::MaybeUninit<*mut PyObject>; FewArgs::MOST],
+    lent: u32,
+    at: [std::mem::MaybeUninit<*mut PyObject>; MOST],
 }
 
-impl<'a> FewArgs<'a> {
-    const MOST: usize = 8;
+impl FewArgs<'_> {
+    pub(crate) const MOST: usize = 8;
+    /// How many a call with keywords may have.
+    const MORE: usize = 24;
+}
 
-    /// `args`, at most [`Self::MOST`], as C reads them (`own` as in
+impl<'a, const MOST: usize> FewArgs<'a, MOST> {
+    /// `args`, at most `MOST`, as C reads them (`own` as in
     /// [`weavepy_vm::types::ExtRun`]).
     #[inline(always)]
-    fn of(args: &'a [Object], own: bool) -> Self {
+    pub(crate) fn of(args: &'a [Object], own: bool) -> Self {
         let mut v = FewArgs {
             args: &[],
             held: 0,
             lent: 0,
-            at: [std::mem::MaybeUninit::uninit(); FewArgs::MOST],
+            at: [std::mem::MaybeUninit::uninit(); MOST],
         };
         for (i, (at, value)) in v.at.iter_mut().zip(args).enumerate() {
             at.write(match value {
                 Object::None => crate::singletons::none_ptr(),
                 Object::Bool(true) => crate::singletons::true_ptr(),
                 Object::Bool(false) => crate::singletons::false_ptr(),
+                // (Pinned, see `ArgVector::new`.)
+                Object::Int(n) => {
+                    v.held |= 1 << i;
+                    crate::mirror::int_lent(*n)
+                }
+                Object::Float(x) => {
+                    v.held |= 1 << i;
+                    crate::scalars::lend(Object::Float(*x))
+                }
                 Object::Instance(_) => {
                     let (p, unpinned) = Lent::of(value).into_raw();
                     if unpinned {
@@ -408,7 +421,7 @@ impl<'a> FewArgs<'a> {
         v
     }
 
-    fn as_ptr(&self) -> *const *mut PyObject {
+    pub(crate) fn as_ptr(&self) -> *const *mut PyObject {
         self.at.as_ptr().cast()
     }
 
@@ -419,7 +432,7 @@ impl<'a> FewArgs<'a> {
     }
 }
 
-impl Drop for FewArgs<'_> {
+impl<const MOST: usize> Drop for FewArgs<'_, MOST> {
     #[inline(always)]
     fn drop(&mut self) {
         let mut left = self.held | self.lent;
@@ -505,11 +518,9 @@ pub(crate) struct CallNames(*mut PyObject);
 impl CallNames {
     pub(crate) fn of(names: &Object) -> Self {
         const SLOTS: usize = 64;
-        type Kept = Option<(Object, *mut PyObject)>;
-        thread_local! {
-            static KEPT: std::cell::UnsafeCell<[Kept; SLOTS]> =
-                const { std::cell::UnsafeCell::new([const { None }; SLOTS]) };
-        }
+        type Kept = Option<(Object, usize)>;
+        static KEPT: crate::lock::GilMutex<[Kept; SLOTS]> =
+            crate::lock::GilMutex::new([const { None }; SLOTS]);
         let Object::Tuple(items) = names else {
             return Self(ptr::null_mut());
         };
@@ -519,30 +530,24 @@ impl CallNames {
             let _intern = crate::mirror::enter_intern_scope();
             crate::object::into_owned(Object::new_tuple(items.to_vec()))
         };
-        let p = KEPT.try_with(|kept| {
-            // SAFETY: the thread's own table, which nothing reads or writes
-            // while a reference to an entry is held.
-            let hit = unsafe { &(*kept.get())[at] };
-            if let Some((kept, p)) = hit {
-                if kept.is_same(names) {
-                    return *p;
+        if let Ok(kept) = KEPT.lock() {
+            if let Some((of, p)) = &kept[at] {
+                if of.is_same(names) {
+                    let p = *p as *mut PyObject;
+                    unsafe { crate::object::Py_IncRef(p) };
+                    return Self(p);
                 }
             }
-            let p = made();
-            // SAFETY: as above. What was there goes after it's replaced.
-            let old = unsafe { (*kept.get())[at].replace((names.clone(), p)) };
-            if let Some((_, old)) = old {
-                unsafe { crate::object::Py_DecRef(old) };
-            }
-            p
-        });
-        match p {
-            Ok(p) => {
-                unsafe { crate::object::Py_IncRef(p) };
-                Self(p)
-            }
-            Err(_) => Self(made()),
         }
+        let p = made();
+        let old = KEPT.lock().ok().and_then(|mut kept| {
+            unsafe { crate::object::Py_IncRef(p) };
+            kept[at].replace((names.clone(), p as usize))
+        });
+        if let Some((_, old)) = old {
+            unsafe { crate::object::Py_DecRef(old as *mut PyObject) };
+        }
+        Self(p)
     }
 
     #[inline]
@@ -558,18 +563,6 @@ impl Drop for CallNames {
             unsafe { crate::object::Py_DecRef(self.0) };
         }
     }
-}
-
-/// The dictionary of the keywords `names` with `values`, with a reference
-/// for the caller.
-pub(crate) fn names_dict(names: &Object, values: &[Object]) -> *mut PyObject {
-    let mut d = DictData::default();
-    if let Object::Tuple(names) = names {
-        for (k, v) in names.iter().zip(values) {
-            d.insert(DictKey(k.clone()), v.clone());
-        }
-    }
-    crate::object::into_owned(Object::Dict(Rc::new(RefCell::new(d))))
 }
 
 /// See [`weavepy_vm::types::ExtCallKw`].
@@ -807,11 +800,11 @@ impl ExtensionFn {
                 crate::interp::call_released(|| unsafe { func(slf, ptr::null_mut()) })
             }
             METH_O if rest.len() == 1 => {
-                let arg = FewArgs::of(rest, own);
+                let arg = <FewArgs>::of(rest, own);
                 crate::interp::call_released(|| unsafe { func(slf, arg.first()) })
             }
             METH_FASTCALL if rest.len() <= FewArgs::MOST => {
-                let argv = FewArgs::of(rest, own);
+                let argv = <FewArgs>::of(rest, own);
                 let n = rest.len() as crate::object::PySsizeT;
                 // (A function that takes no keywords doesn't look at its
                 // fourth argument.)
@@ -882,26 +875,19 @@ impl ExtensionFn {
             self.prepare();
             let (positional, values) = rest.split_at(rest.len() - kwc);
             let tuple = crate::mirror::args_tuple_out(positional);
-            let kwds = names_dict(names, values);
+            let kwds = crate::kwds::Kwds::of(names, values);
             let f: unsafe extern "C" fn(
                 *mut PyObject,
                 *mut PyObject,
                 *mut PyObject,
             ) -> *mut PyObject = unsafe { std::mem::transmute(func) };
-            let result = crate::interp::call_released(|| unsafe { f(slf, tuple, kwds) });
-            unsafe {
-                crate::object::Py_DecRef(tuple);
-                crate::object::Py_DecRef(kwds);
-            }
+            let result = crate::interp::call_released(|| unsafe { f(slf, tuple, kwds.ptr()) });
+            unsafe { crate::object::Py_DecRef(tuple) };
+            drop(kwds);
             drop(lent);
             return self.finish(result);
         }
-        if rest.len() > FewArgs::MOST {
-            drop(lent);
-            return general();
-        }
         self.prepare();
-        let argv = FewArgs::of(rest, true);
         let names = CallNames::of(names);
         let n = (rest.len() - kwc) as crate::object::PySsizeT;
         let f: unsafe extern "C" fn(
@@ -910,10 +896,13 @@ impl ExtensionFn {
             crate::object::PySsizeT,
             *mut PyObject,
         ) -> *mut PyObject = unsafe { std::mem::transmute(func) };
-        let result =
-            crate::interp::call_released(|| unsafe { f(slf, argv.as_ptr(), n, names.ptr()) });
+        let run = |argv| crate::interp::call_released(|| unsafe { f(slf, argv, n, names.ptr()) });
+        let result = match rest.len() {
+            n if n <= FewArgs::MOST => run(<FewArgs>::of(rest, true).as_ptr()),
+            n if n <= FewArgs::MORE => run(FewArgs::<{ FewArgs::MORE }>::of(rest, true).as_ptr()),
+            _ => run(ArgVector::new(rest, &[]).as_slice().as_ptr()),
+        };
         drop(names);
-        drop(argv);
         drop(lent);
         self.finish(result)
     }
@@ -1008,6 +997,110 @@ impl ExtensionFn {
         Ok(r)
     }
 
+    /// The call that C itself makes of the function, with the arguments that
+    /// it has, and `slf` if the callable is a method bound to that: what
+    /// CPython's `cfunction_vectorcall_FASTCALL` and its kin do. Nothing
+    /// crosses to the VM and back. `None`, with nothing done, for a call that
+    /// [`Self::call`] is to turn down, or one of a rarer convention.
+    ///
+    /// # Safety
+    /// `args` must hold `nargs` live pointers and then one for each of the
+    /// names in the tuple `kwnames`, if that isn't null.
+    unsafe fn call_from_c(
+        &self,
+        slf: Option<*mut PyObject>,
+        args: *const *mut PyObject,
+        nargs: usize,
+        kwnames: *mut PyObject,
+    ) -> Option<*mut PyObject> {
+        const KINDS: c_int = METH_NOARGS | METH_O | METH_FASTCALL | METH_VARARGS | METH_METHOD;
+        let func = self.func?;
+        let kwc = if kwnames.is_null() {
+            0
+        } else {
+            unsafe { (*kwnames.cast::<crate::layout::PyVarObject>()).ob_size }
+        };
+        let keywords = self.flags & METH_KEYWORDS != 0;
+        if (kwc != 0 && !keywords) || env_flag!("WEAVEPY_TRACE_CALL") {
+            return None;
+        }
+        let (slf, args, nargs) = match (&self.receiver, slf) {
+            (Receiver::Fixed { slf: None, .. }, None) => (ptr::null_mut(), args, nargs),
+            (Receiver::Fixed { ptr, .. }, None) if *ptr != 0 => {
+                (*ptr as *mut PyObject, args, nargs)
+            }
+            (Receiver::Instance(cls), slf) => {
+                let (slf, args, nargs) = match slf {
+                    Some(slf) => (slf, args, nargs),
+                    None if nargs != 0 => unsafe { (*args, args.add(1), nargs - 1) },
+                    None => return None,
+                };
+                let cls = cls.load(Ordering::Relaxed) as *mut crate::types::PyTypeObject;
+                let ty = unsafe { (*slf).ob_type };
+                if ty != cls
+                    && (cls.is_null() || unsafe { crate::types::PyType_IsSubtype(ty, cls) } == 0)
+                {
+                    return None;
+                }
+                (slf, args, nargs)
+            }
+            (Receiver::Class(_), Some(slf)) => (slf, args, nargs),
+            _ => return None,
+        };
+        let kind = self.flags & KINDS;
+        let fits = match kind {
+            METH_NOARGS => nargs == 0,
+            METH_O => nargs == 1,
+            METH_FASTCALL => true,
+            METH_VARARGS => kwc == 0,
+            _ => false,
+        };
+        if !fits {
+            return None;
+        }
+        if crate::abstract_::c_stack_exhausted(" while calling a Python object") {
+            return Some(ptr::null_mut());
+        }
+        // SAFETY: the function takes what its flags say.
+        unsafe {
+            match kind {
+                METH_NOARGS => Some(func(slf, ptr::null_mut())),
+                METH_O => Some(func(slf, *args)),
+                METH_FASTCALL => {
+                    // (A function that takes no keywords doesn't look at its
+                    // fourth argument.)
+                    let f: unsafe extern "C" fn(
+                        *mut PyObject,
+                        *const *mut PyObject,
+                        crate::object::PySsizeT,
+                        *mut PyObject,
+                    ) -> *mut PyObject = std::mem::transmute(func);
+                    let names = if kwc == 0 { ptr::null_mut() } else { kwnames };
+                    Some(f(slf, args, nargs as crate::object::PySsizeT, names))
+                }
+                _ => {
+                    let n = nargs as crate::object::PySsizeT;
+                    let tuple = crate::containers::_WeavePy_TuplePackFromArray(n, args);
+                    if tuple.is_null() {
+                        return Some(tuple);
+                    }
+                    let r = if keywords {
+                        let f: unsafe extern "C" fn(
+                            *mut PyObject,
+                            *mut PyObject,
+                            *mut PyObject,
+                        ) -> *mut PyObject = std::mem::transmute(func);
+                        f(slf, tuple, ptr::null_mut())
+                    } else {
+                        func(slf, tuple)
+                    };
+                    crate::object::Py_DecRef(tuple);
+                    Some(r)
+                }
+            }
+        }
+    }
+
     /// The function object for this. Its internal name starts with
     /// [`weavepy_vm::EXTENSION_FN`], so the VM's own handling of a builtin
     /// by its name (`len`, `sorted`, `__init__`) never takes it for one.
@@ -1040,6 +1133,46 @@ impl ExtensionFn {
     }
 }
 
+/// C's own call of `callable`, one of the VM's objects, when that is an
+/// extension's function or a method bound to one: see
+/// [`ExtensionFn::call_from_c`].
+///
+/// # Safety
+/// `callable` must be a live object of ours; the rest as
+/// [`ExtensionFn::call_from_c`]'s.
+pub(crate) unsafe fn call_from_c(
+    callable: *mut PyObject,
+    args: *const *mut PyObject,
+    nargs: usize,
+    kwnames: *mut PyObject,
+) -> Option<*mut PyObject> {
+    let ty = unsafe { (*callable).ob_type };
+    let method = ptr::eq(ty, crate::types::PyMethod_Type.as_ptr());
+    if !method && !ptr::eq(ty, crate::types::PyCFunction_Type.as_ptr()) {
+        return None;
+    }
+    // SAFETY: the caller's `callable`, which it keeps while it's called; one
+    // of these types has a prefix.
+    let (f, slf) = match unsafe { &(*crate::mirror::prefix_of(callable)).obj } {
+        Object::Builtin(f) if !method => (f, None),
+        Object::BoundMethod(bm) if method && !bm.redispatch_descriptor => {
+            let Object::Builtin(f) = &bm.function else {
+                return None;
+            };
+            let slf = unsafe { (*callable.cast::<crate::layout::PyMethodObject>()).im_self };
+            if slf.is_null() {
+                return None;
+            }
+            (f, Some(slf))
+        }
+        _ => return None,
+    };
+    let slot = weavepy_vm::extension_fn_direct(f)?.slot;
+    // SAFETY: an extension's function's slot is its [`ExtensionFn`] (see
+    // `ExtensionFn::direct`), which the callable holds.
+    unsafe { (*(slot as *const ExtensionFn)).call_from_c(slf, args, nargs, kwnames) }
+}
+
 /// Whether `slf` (whose pointer is `p`) is an instance of the type at `cls`,
 /// whose method or slot is to be called on it. (That reads the instance's
 /// fields without asking.) Any will do while the type isn't known.
@@ -1051,8 +1184,8 @@ pub(crate) fn receiver_ok(cls: usize, p: *mut PyObject, slf: &Object) -> bool {
     }
     // (The C types of a class made in Python may not say what the class
     // itself does.)
-    matches!(slf, Object::Foreign(_))
-        || unsafe { crate::types::bridge_type(cls) }
+    !matches!(slf, Object::Foreign(_))
+        && unsafe { crate::types::bridge_type(cls) }
             .is_none_or(|cls| weavepy_vm::builtins::class_of(slf).is_subclass_of(&cls))
 }
 
@@ -2238,7 +2371,7 @@ pub unsafe extern "C" fn PyCFunction_NewEx(
     crate::object::into_owned(callable)
 }
 
-fn install_runtime_error(err: RuntimeError) {
+pub(crate) fn install_runtime_error(err: RuntimeError) {
     match err {
         RuntimeError::PyException(pe) => {
             let cls = match &pe.instance {

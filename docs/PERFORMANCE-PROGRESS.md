@@ -12055,6 +12055,69 @@ branch and pull request.
     272 KB of distinct machine code, against 79 KB of CPython's, which is
     more than this Mac's second-level cache holds.
 
+  - Batch 157 (2026-12-26) goes on with calls into C extensions, by way of
+    NumPy, whose small operations now take 2.7 times as long as on CPython
+    3.14 on the Mac, down from 3.7. Counts below are instructions in the
+    container, with CPython's in parentheses.
+  - NumPy's C code calls other C functions through the C API. Such a call
+    now passes its arguments on as they stand, with no Python object made
+    for each: a C function that calls another one with a keyword goes from
+    11,951 to 6,387 (1,676), and one that does so many times from 38,259 to
+    18,961 (4,399).
+  - Star calls, such as `f(*args)`, go straight to a C function, 5,191 to
+    3,127 (1,084) for a ufunc, and to an extension's type, 5,631 to 2,607
+    (829). An extension's type called with a keyword goes from 5,775 to
+    3,406 (1,392).
+  - `PyArg_ParseTupleAndKeywords` reads its arguments in place, and the
+    tuple of a call's keyword names is used again. A function that takes
+    four arguments, three of them by keyword, goes from 10,617 to 9,033
+    (4,450). `a.max()` goes from 1,389 to 1,151 (568), a call of a ufunc's
+    `reduce` from 2,640 to 2,193 (808), and an array of a list of a
+    thousand numbers costs a sixth less.
+  - Python functions that take `*args` or `**kwargs` run on activations
+    kept ready between C's calls, as others did already.
+  - A class's own names with two underscores at each end, such as NumPy's
+    `__array_priority__`, were looked up as if they were Python's. They
+    take the ordinary paths now: a read of a property goes from 6,313 to
+    124 (428), of a class attribute from 379 to 132 (255), a call of a
+    class method from 3,863 to 393 (647), and `getattr` with a default from
+    6,001 to 1,649 (766).
+  - A list that a C module keeps, as NumPy keeps four, is compared with
+    Python's copy around each call. One that neither side has touched since
+    is left out of that until C is given it again.
+  - Code that a `sys.monitoring` tool watches, as coverage.py 7 does, runs
+    at full speed. Any tool used to send all code to the slowest of the
+    interpreter's loops for good. Now only the instructions where an event
+    can still fire are replaced, as in CPython, and the original comes back
+    once the tool has turned the event off there. A test program under line
+    coverage takes 9.3 ms, from 357 (CPython: 12); under branch coverage it
+    takes 9.3, from 418.
+  - `cProfile` is native, and hears of calls as such a tool does: a loop
+    that calls a small function goes from 758,784 to 7,985 (3,884) under it.
+    It used to miss the other threads' calls, too. Under `sys.setprofile`,
+    a call of a method goes from 124,782 to 26,447 (9,714), and a line under
+    `sys.settrace` from 67,158 to 22,642 (5,605). With neither, a call costs
+    the same as before.
+  - C code that calls back into Python, as an HTTP parser does for each part
+    of a request, keeps four activations ready, where it kept two, and the
+    blocks of `bytes` that only the call had are used again soon.
+  - Other compiled packages were run for the first time. Fields of cffi's
+    structures couldn't be stored, and uvloop and psycopg couldn't be
+    imported; all three work. protobuf no longer crashes when it's imported,
+    but its message classes don't work yet, and charset-normalizer, whose
+    C code looks the same lists up over and over, still takes 42 times
+    CPython's instructions.
+  - Faults are fixed. A C function called with keywords only never let go of
+    its arguments. A capsule's record was never freed, and neither was the
+    text of an unexpected-keyword error. A C method could be called with an
+    object of another type. NumPy's import gave warnings, and its methods
+    had no documentation. `PyType_GetSlot` found no inherited slot in a
+    metaclass made from a spec. `sys.monitoring` didn't see the threads a
+    program started, never sent `STOP_ITERATION`, and gave some calls the
+    wrong function. A program that had imported `threading` waited at its
+    end for threads made with `_thread.start_new_thread`.
+  - Still behind: calls with keywords, 7,193 (2,687) for one, and reading a
+    method of `object`'s own from an instance, 9,224 (745).
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over
   CPython's.

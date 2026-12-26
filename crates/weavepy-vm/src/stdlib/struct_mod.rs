@@ -1745,7 +1745,7 @@ fn array_pure_new(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Option
     };
     let size = array_item_size(typecode)?;
     if Rc::as_ptr(cls) as usize != ARRAY_CLASS.load(std::sync::atomic::Ordering::Relaxed)
-        || crate::trace::any_observers_active()
+        || crate::trace::any_watchers_active()
     {
         return None;
     }
