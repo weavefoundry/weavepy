@@ -5066,10 +5066,15 @@ pub unsafe extern "C" fn PyType_IsSubtype(a: *mut PyTypeObject, b: *mut PyTypeOb
     answer
 }
 
-/// The last answers of [`PyType_IsSubtype`] for the types of extensions: the
-/// two, by address, and the answer in the second's lowest bit.
+/// The last answers of [`PyType_IsSubtype`]: the two types, by address (a
+/// type that C has seen is never freed), and the answer in the second's lowest
+/// bit.
 static SUBTYPES: [[std::sync::atomic::AtomicUsize; 2]; 256] =
     [const { [const { std::sync::atomic::AtomicUsize::new(0) }; 2] }; 256];
+
+/// The count of changed lineages (see
+/// [`weavepy_vm::rare_events::lineage_changes`]) that the answers hold for.
+static SUBTYPES_FOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[inline]
 fn subtype_place(
@@ -5085,25 +5090,38 @@ fn subtype_place(
 #[inline]
 fn subtype_answer(a: *mut PyTypeObject, b: *mut PyTypeObject) -> Option<bool> {
     use std::sync::atomic::Ordering::Relaxed;
+    if SUBTYPES_FOR.load(Relaxed) != weavepy_vm::rare_events::lineage_changes() {
+        forget_subtype_answers();
+        return None;
+    }
     let [both, second] = subtype_place(a, b);
     let (w, v) = (both.load(Relaxed), second.load(Relaxed));
     (v & !1 == b as usize && w == a as usize ^ v.rotate_left(17)).then_some(v & 1 != 0)
 }
 
-/// Keep `answer`, if it can't change: types that are never freed, with the
-/// bases that C gave them.
+#[cold]
+fn forget_subtype_answers() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = weavepy_vm::rare_events::lineage_changes();
+    for [both, second] in &SUBTYPES {
+        both.store(0, Relaxed);
+        second.store(0, Relaxed);
+    }
+    SUBTYPES_FOR.store(now, Relaxed);
+}
+
+/// Keep `answer`, if nothing but a change of a class's lineage changes it:
+/// `a` is a built-in type, one that `PyType_Ready` is done with, or a class
+/// made in Python.
 fn keep_subtype_answer(a: *mut PyTypeObject, b: *mut PyTypeObject, answer: bool) {
     use std::sync::atomic::Ordering::Relaxed;
-    const HEAPTYPE: u64 = 1 << 9;
-    let fixed = |t: *mut PyTypeObject| {
-        known_flags(t) & (tyflag::READIED | tyflag::STATIC) != 0
-            && unsafe { (*t).tp_flags } as u64 & HEAPTYPE == 0
+    let (of_a, of_b) = (known_flags(a), known_flags(b));
+    let done = if of_a & tyflag::READIED != 0 {
+        (unsafe { (*a).tp_flags }) as u64 & PY_TPFLAGS_READY != 0
+    } else {
+        of_a & (tyflag::STATIC | tyflag::HEAP) != 0
     };
-    if known_flags(a) & tyflag::READIED != 0
-        && unsafe { (*a).tp_flags } as u64 & PY_TPFLAGS_READY != 0
-        && fixed(a)
-        && fixed(b)
-    {
+    if done && of_b & (tyflag::READIED | tyflag::STATIC | tyflag::HEAP) != 0 {
         let v = b as usize | usize::from(answer);
         let [both, second] = subtype_place(a, b);
         both.store(a as usize ^ v.rotate_left(17), Relaxed);
@@ -5112,6 +5130,15 @@ fn keep_subtype_answer(a: *mut PyTypeObject, b: *mut PyTypeObject, answer: bool)
 }
 
 unsafe fn is_subtype(a: *mut PyTypeObject, b: *mut PyTypeObject) -> c_int {
+    // (A class of Python's whose `__bases__` was assigned to: its struct has
+    // the lineage that it was made with.)
+    if weavepy_vm::rare_events::lineage_changes() != 0
+        && known_flags(a) & (tyflag::HEAP | tyflag::READIED) == tyflag::HEAP
+    {
+        if let (Some(a), Some(b)) = unsafe { (bridge_ref(a), bridge_ref(b)) } {
+            return c_int::from(a.is_subclass_of(b));
+        }
+    }
     // CPython walks `a->tp_mro` FIRST — the only walk that sees *multiple*
     // inheritance. numpy's `complex128` reaches `complex` solely through its
     // MRO (`tp_bases == (complexfloating, complex)`, but `tp_base` points at

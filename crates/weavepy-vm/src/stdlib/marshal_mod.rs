@@ -241,6 +241,27 @@ fn load_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runti
         .ok_or_else(|| type_error("load() requires a file"))?;
     crate::stdlib::sys::audit_event("marshal.load", &[])?;
     let allow_code = allow_code_kw(kwargs, "load")?;
+    if let Object::File(file) = f {
+        // (A read of the descriptor for each of the value's items was most
+        // of what loading a module's code from a file took.)
+        let is_code = |b: &[u8]| b.first().is_some_and(|b| b & !FLAG_REF == TYPE_CODE);
+        let loaded = file.parse_ahead(is_code, |bytes, ended| {
+            let mut reader = MarshalReader::from_bytes(bytes, allow_code);
+            let value = reader.read_value();
+            if reader.ran_out {
+                // (A value cut short has taken the stream to its end.)
+                return ended.then_some((bytes.len(), value));
+            }
+            let used = match &reader.src {
+                MarshalSrc::Bytes { pos, .. } => *pos,
+                _ => 0,
+            };
+            Some((used, value))
+        });
+        if let Some(value) = loaded {
+            return value?;
+        }
+    }
     let mut reader = MarshalReader::from_file(f.clone(), allow_code)?;
     reader.read_value()
 }
@@ -1391,6 +1412,8 @@ struct MarshalReader<'a> {
     /// reserved slot whose object is still being built (a `TYPE_REF`
     /// into one is bad data).
     refs: Vec<Option<Object>>,
+    /// Whether an in-memory source ended before the value did.
+    ran_out: bool,
 }
 
 impl<'a> MarshalReader<'a> {
@@ -1400,6 +1423,7 @@ impl<'a> MarshalReader<'a> {
             depth: 0,
             allow_code,
             refs: Vec::new(),
+            ran_out: false,
         }
     }
 
@@ -1424,6 +1448,7 @@ impl<'a> MarshalReader<'a> {
             depth: 0,
             allow_code,
             refs: Vec::new(),
+            ran_out: false,
         })
     }
 
@@ -1450,6 +1475,7 @@ impl<'a> MarshalReader<'a> {
             let bytes: &'a [u8] = bytes;
             let end = pos.checked_add(n);
             let Some(out) = end.and_then(|end| bytes.get(*pos..end)) else {
+                self.ran_out = true;
                 return Err(Self::truncated_error());
             };
             *pos += n;
@@ -1510,7 +1536,11 @@ impl<'a> MarshalReader<'a> {
         match self.take(1) {
             Ok(b) => Ok(b[0]),
             // EOF at an object boundary is EOFError with CPython's
-            // boundary message (test_exceptions.testRaising).
+            // boundary message (test_exceptions.testRaising). A read that
+            // failed (a closed file's) says why.
+            Err(RuntimeError::PyException(e)) if e.type_name() != "EOFError" => {
+                Err(RuntimeError::PyException(e))
+            }
             Err(_) => Err(RuntimeError::PyException(
                 crate::error::PyException::from_builtin(
                     "EOFError",

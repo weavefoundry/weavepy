@@ -290,6 +290,11 @@ pub struct MirrorPrefix {
     /// For a **list** mirror: the VM's list it had is by, empty, for the
     /// next time that the VM asks (see [`crate::bare::shed`]).
     pub(crate) husk: bool,
+    /// For a **list** mirror that isn't seeded: the VM's list was watched
+    /// (see [`weavepy_vm::sync::GilCell::watch`]) when the two last agreed.
+    pub(crate) armed: bool,
+    /// For a **list** mirror: see [`crate::kept::worth_a_look`].
+    pub(crate) looks: u8,
     /// How many times that was so.
     pub(crate) sheds: u8,
     /// The owning native object. Holding it here pins the value (its
@@ -898,6 +903,8 @@ pub(crate) fn alloc_bare(body_size: usize, ty: *mut PyTypeObject) -> *mut PyObje
                 kept_by_dicts: 0,
                 asleep: false,
                 husk: false,
+                armed: false,
+                looks: 0,
                 sheds: 0,
                 magic: MIRROR_MAGIC,
             },
@@ -1002,6 +1009,8 @@ fn mirror_out_fresh_inner(
                 kept_by_dicts: 0,
                 asleep: false,
                 husk: false,
+                armed: false,
+                looks: 0,
                 sheds: 0,
                 magic: MIRROR_MAGIC,
             },
@@ -1082,6 +1091,8 @@ pub fn alloc_instance_body(
                 kept_by_dicts: 0,
                 asleep: false,
                 husk: false,
+                armed: false,
+                looks: 0,
                 sheds: 0,
                 magic: MIRROR_MAGIC,
             },
@@ -3131,13 +3142,19 @@ unsafe fn list_rc_of(
 /// refill the `Rc` in place (identity preserved). A VM-only mutation leaves
 /// `ob_item` untouched (snapshot matches) and so is never clobbered.
 ///
+/// Returns whether C had written.
+///
 /// # Safety
 /// `p` must satisfy [`is_faithful_list`].
-unsafe fn reconcile_list_from_c(p: *mut PyObject) {
+unsafe fn reconcile_list_from_c(p: *mut PyObject) -> bool {
     if SEEDED_LIST_COUNT.load(Ordering::Relaxed) == 0
         && unsafe { (*prefix_of(p)).list_mint.is_none() }
     {
-        return;
+        return false;
+    }
+    if unsafe { list_size(p) } > crate::kept::FEW as PySsizeT && unsafe { adopt_appended(p, true) }
+    {
+        return true;
     }
     let cur = unsafe { list_ptr_snapshot(p) };
     // Cheap gate: an unchanged buffer means C wrote nothing; the `Rc`
@@ -3148,7 +3165,7 @@ unsafe fn reconcile_list_from_c(p: *mut PyObject) {
             Some(st) => (true, st.c_ptrs != cur),
             None => (false, false),
         },
-        Err(_) => return,
+        Err(_) => return false,
     };
     if !present {
         // Never-registered mirror (minted VM→C, no C→VM read-back, no
@@ -3173,7 +3190,7 @@ unsafe fn reconcile_list_from_c(p: *mut PyObject) {
                         if listsync_trace_enabled() {
                             eprintln!("[LISTSYNC] adopt-unseeded {p:p} ob_size={n}");
                         }
-                        return;
+                        return true;
                     }
                 }
             }
@@ -3184,7 +3201,7 @@ unsafe fn reconcile_list_from_c(p: *mut PyObject) {
                 cur.0, cur.1
             );
         }
-        return;
+        return false;
     }
     if !changed {
         if listsync_trace_enabled() {
@@ -3193,11 +3210,11 @@ unsafe fn reconcile_list_from_c(p: *mut PyObject) {
                 cur.0, cur.1
             );
         }
-        return;
+        return false;
     }
     let rc = match unsafe { list_rc_of(p) } {
         Some(rc) => rc,
-        None => return,
+        None => return false,
     };
     let adopted = unsafe { read_list_vec(p) };
     let fp = digest_objects(adopted.iter());
@@ -3211,6 +3228,84 @@ unsafe fn reconcile_list_from_c(p: *mut PyObject) {
     if listsync_trace_enabled() {
         eprintln!("[LISTSYNC] adopt {p:p} ob_size={n}");
     }
+    true
+}
+
+/// Adopt what C appended to the list `p` since both sides agreed, if the VM's
+/// side is as long as it was: whether so. (Cython appends by macros, and may
+/// call Python after each: reading the whole list every time would take time
+/// by the square of its length.) With `alone`, only if C did nothing else;
+/// if it did, the digests noted go on to tell.
+///
+/// # Safety
+/// `p` must satisfy [`is_faithful_list`].
+pub(crate) unsafe fn adopt_appended(p: *mut PyObject, alone: bool) -> bool {
+    let now = unsafe { list_size(p) }.max(0) as usize;
+    let noted = match SEEDED_LISTS.lock() {
+        Ok(g) => g
+            .as_ref()
+            .and_then(|m| m.get(p as usize))
+            .map(|st| st.rc_fp.map(|vm| (st.c_ptrs, vm))),
+        Err(()) => return false,
+    };
+    let seeded = noted.is_some();
+    let Some((c, vm)) = noted.unwrap_or(unsafe { (*prefix_of(p)).list_mint }) else {
+        return false;
+    };
+    let had = c.1;
+    let base = unsafe { (*(p as *const layout::PyListObject)).ob_item };
+    if now <= had || vm.1 != had || base.is_null() {
+        return false;
+    }
+    let Some(rc) = (unsafe { list_rc_of(p) }) else {
+        return false;
+    };
+    let pointer = |i: usize| unsafe { *base.add(i) } as usize as u64;
+    let first = |h: u64, i| h.wrapping_add(digest_term(i, pointer(i)));
+    if alone && (0..had).fold(0, first) != c.0 {
+        return false;
+    }
+    let (mut h, mut fp) = (c.0, vm.0);
+    let mut more = Vec::with_capacity(now - had);
+    for i in had..now {
+        let slot = unsafe { *base.add(i) };
+        h = h.wrapping_add(digest_term(i, slot as usize as u64));
+        let item = if slot.is_null() {
+            Object::None
+        } else {
+            unsafe { crate::object::clone_object(slot) }
+        };
+        fp = fp.wrapping_add(digest_term(i, fingerprint(&item)));
+        more.push(item);
+    }
+    // (A list that both sides agreed on goes on being one: what follows is
+    // no write that anything has to look for.)
+    let watched = rc.unwatch();
+    let done = match rc.try_borrow_mut() {
+        Ok(mut items) if items.len() == had => {
+            items.append(&mut more);
+            true
+        }
+        _ => false,
+    };
+    let (c, vm) = ((h, now), (fp, now));
+    let mut known = false;
+    if done && !seeded {
+        unsafe { (*prefix_of(p)).list_mint = Some((c, vm)) };
+    } else if done {
+        if let (Ok(mut g), Ok(items)) = (SEEDED_LISTS.lock(), rc.try_borrow()) {
+            if let Some(map) = g.as_mut() {
+                known = watched && unsafe { map.appended(p, had, &items, vm, c) };
+                if !known {
+                    map.agree(p as usize, Some(vm), c);
+                }
+            }
+        }
+    }
+    if watched && !known {
+        weavepy_vm::sync::note_watched_written();
+    }
+    done
 }
 
 /// Public wrapper over [`reconcile_list_from_c`] for C-API mutators that
@@ -3323,6 +3418,8 @@ thread_local! {
     /// thus `ensure_active` → `flush_seeded_lists`); the guard makes that
     /// nested call a no-op so the outer flush keeps a consistent snapshot.
     static FLUSHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`adopt_seeded_written`] is under way.
+    static ADOPTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Boxes currently mid-[`sync_list_ob_item`] on this thread — the
     /// re-entrancy fence for self-referential lists (RFC 0069 WS5).
     static LIST_SYNCING: std::cell::RefCell<Vec<usize>> =
@@ -3598,8 +3695,13 @@ unsafe fn sync_held_list(p: *mut PyObject) {
     }
     for (i, it) in items.iter().enumerate() {
         let slot = unsafe { base.add(i) };
-        let old = unsafe { *slot };
-        if i < old_n && unsafe { box_holds(old, it) } {
+        // (Past the list's end is what was there before: no reference.)
+        let old = if i < old_n {
+            unsafe { *slot }
+        } else {
+            ptr::null_mut()
+        };
+        if unsafe { box_holds(old, it) } {
             continue;
         }
         let new = crate::object::into_owned(it.clone());
@@ -3744,21 +3846,141 @@ pub(crate) fn seeded_lists() -> usize {
 /// # Safety
 /// `p` must be a mirror.
 pub(crate) unsafe fn list_grew(p: *mut PyObject) -> bool {
-    let pre = unsafe { &*prefix_of(p) };
-    let Object::List(rc) = &pre.obj else {
-        return false;
-    };
-    pre.list_mint.is_some()
-        && unsafe { is_faithful_list(p) }
-        // SAFETY: a read that runs no code.
-        && unsafe { rc.peek() }.is_some_and(|l| l.len() as PySsizeT != unsafe { list_size(p) })
+    let made = unsafe { (*prefix_of(p)).list_mint.is_some() && is_faithful_list(p) };
+    made && unsafe { vm_len(p) }.is_some_and(|n| n as PySsizeT != unsafe { list_size(p) })
 }
 
-/// Publish the seeded lists that have another length by now than C was told.
+/// How long the VM's side of the list `p` is, if it's one of the VM's.
 ///
 /// # Safety
-/// As [`flush_seeded_lists`]'s, but for lists of the same length.
-pub(crate) unsafe fn flush_other_lengths() {
+/// `p` must be a mirror.
+unsafe fn vm_len(p: *mut PyObject) -> Option<usize> {
+    match unsafe { &(*prefix_of(p)).obj } {
+        // SAFETY: a read that runs no code.
+        Object::List(rc) => unsafe { rc.peek() }.map(Vec::len),
+        _ => None,
+    }
+}
+
+/// Whether the list of `p`, as it was made and of up to `most` items, has
+/// other items by now than its struct.
+///
+/// # Safety
+/// As [`list_grew`]'s.
+pub(crate) unsafe fn short_list_changed(p: *mut PyObject, most: usize) -> bool {
+    let pre = unsafe { &*prefix_of(p) };
+    let (Object::List(rc), Some((_, agreed))) = (&pre.obj, pre.list_mint) else {
+        return false;
+    };
+    if agreed.1 > most || pre.armed && rc.is_watched() || !unsafe { is_faithful_list(p) } {
+        return false;
+    }
+    // SAFETY: a read that runs no code.
+    let Some(items) = (unsafe { rc.peek() }) else {
+        return false;
+    };
+    if digest_objects(items.iter()) != agreed {
+        return true;
+    }
+    // (The next time, that it's still watched is enough: whoever watches it
+    // after a write has published that first.)
+    let watched = rc.is_watched() || rc.watch();
+    unsafe { (*prefix_of(p)).armed = watched };
+    false
+}
+
+/// How many items the list `p` has for C, if it is one of ours.
+///
+/// # Safety
+/// `p` must be a mirror.
+pub(crate) unsafe fn list_len(p: *mut PyObject) -> usize {
+    if unsafe { is_faithful_list(p) } {
+        unsafe { list_size(p) }.max(0) as usize
+    } else {
+        0
+    }
+}
+
+/// Adopt what C wrote in the list `p`, all of which is looked at.
+///
+/// # Safety
+/// `p` must be a mirror.
+pub(crate) unsafe fn adopt_if_written(p: *mut PyObject) {
+    if !unsafe { is_faithful_list(p) } {
+        return;
+    }
+    // (One that C only appends to needn't be looked at for more of that.)
+    let items = unsafe { list_len(p) };
+    if items > crate::kept::FEW && unsafe { adopt_appended(p, true) } {
+        return;
+    }
+    if unsafe { reconcile_list_from_c(p) } {
+        unsafe { crate::kept::found_written(p, items) };
+    }
+}
+
+/// Whether C has made the list `p`, which was never seeded, longer since both
+/// sides agreed.
+///
+/// # Safety
+/// `p` must be a mirror.
+pub(crate) unsafe fn made_longer(p: *mut PyObject) -> bool {
+    unsafe { (*prefix_of(p)).list_mint }.is_some_and(|(c, _)| unsafe { list_len(p) } > c.1)
+}
+
+/// Adopt what C wrote in the seeded lists, of which those with more than
+/// `few` items are looked at when it's [worth
+/// it](crate::kept::worth_a_look).
+///
+/// # Safety
+/// The lists must be live.
+#[inline]
+pub(crate) unsafe fn adopt_seeded_written(few: usize) {
+    let Ok(g) = SEEDED_LISTS.lock() else {
+        return;
+    };
+    if let Some(lists) = g.as_ref() {
+        if unsafe { lists.few_agree(few) } != Some(true) {
+            let some = unsafe { lists.maybe_written() };
+            drop(g);
+            if !(some.0.is_empty() && some.1.is_empty()) {
+                unsafe { adopt_those_written(some) };
+            }
+        }
+    }
+}
+
+#[inline(never)]
+unsafe fn adopt_those_written((some, longer): (Vec<usize>, Vec<usize>)) {
+    // (Reading an item can run code, which would come here again.)
+    if ADOPTING.with(|a| a.replace(true)) {
+        return;
+    }
+    // (Reading one list can have ended another.)
+    let here = |p| {
+        SEEDED_LISTS
+            .lock()
+            .is_ok_and(|g| g.as_ref().is_some_and(|lists| lists.get(p).is_some()))
+    };
+    for p in longer {
+        if here(p) {
+            unsafe { adopt_appended(p as *mut PyObject, false) };
+        }
+    }
+    for p in some {
+        if here(p) {
+            unsafe { adopt_if_written(p as *mut PyObject) };
+        }
+    }
+    ADOPTING.with(|a| a.set(false));
+}
+
+/// Publish the seeded lists that have another length by now than C was told,
+/// or, of those of up to `few` items, others.
+///
+/// # Safety
+/// As [`flush_seeded_lists`]'s, but for longer lists of the same length.
+pub(crate) unsafe fn flush_changed_in_call(few: usize) {
     if !crate::seeded::vm_may_have_written() {
         return;
     }
@@ -3766,10 +3988,24 @@ pub(crate) unsafe fn flush_other_lengths() {
         Ok(mut g) => match g.as_mut() {
             None => return,
             Some(lists) => {
-                if unsafe { lists.lengths_agree() } {
+                // (Two that agree are settled, and not digested again.)
+                let mut loose = lists.some_loose();
+                loose.retain(|&p| unsafe {
+                    let list = p as *mut PyObject;
+                    if list_len(list) <= few {
+                        list_changed(lists, list)
+                    } else {
+                        // (Than the VM's side was: C's may be longer by
+                        // what it wrote and the VM hasn't seen.)
+                        let had = lists.get(p).and_then(|st| st.rc_fp).map(|fp| fp.1);
+                        vm_len(list).is_some_and(|n| had.is_some_and(|had| had != n))
+                    }
+                });
+                if loose.is_empty() && unsafe { lists.short_ones_agree(few) } {
                     return;
                 }
-                unsafe { lists.other_lengths() }
+                loose.extend(unsafe { lists.others(few) });
+                loose
             }
         },
         Err(()) => return,
@@ -3917,16 +4153,28 @@ struct WatchedList {
     /// replaced by another at the same address: its copy in `ob_item` keeps
     /// it.)
     last: Option<Vec<std::mem::MaybeUninit<Object>>>,
+    /// The VM's list was watched (see [`weavepy_vm::sync::GilCell::watch`])
+    /// when that was so: as long as it still is, the two agree. Whoever else
+    /// watches it again after a write has published it first.
+    armed: std::cell::Cell<bool>,
 }
 
 impl WatchedList {
     /// Whether the VM's list has the items that it had.
+    ///
+    /// C asks after everything it calls that may run Python code: once or
+    /// more for each item, when it converts them.
     fn unchanged(&self) -> bool {
         let Some(last) = &self.last else {
             return false;
         };
         // SAFETY: a watched list is a live mirror (see `unwatch_list`).
-        let Some(rc) = (unsafe { list_rc_of(self.mirror as *mut PyObject) }) else {
+        let p = self.mirror as *mut PyObject;
+        let list = unsafe { &(*prefix_of(p)).obj };
+        if self.armed.get() && matches!(list, Object::List(rc) if rc.is_watched()) {
+            return true;
+        }
+        let Some(rc) = (unsafe { list_rc_of(p) }) else {
             return false;
         };
         let Ok(items) = rc.try_borrow() else {
@@ -3935,14 +4183,31 @@ impl WatchedList {
         let n = items.len();
         // SAFETY: both are `n` values long. (What an item leaves unset can
         // only make two equal ones look different.)
-        n == last.len()
+        let same = n == last.len()
             && unsafe {
                 libc::memcmp(
                     items.as_ptr().cast(),
                     last.as_ptr().cast(),
                     n * std::mem::size_of::<Object>(),
                 ) == 0
-            }
+            };
+        drop(items);
+        if same {
+            self.arm(&rc);
+        }
+        same
+    }
+
+    /// Watch the VM's list, with which `ob_item` agrees, unless
+    /// [`SEEDED_LISTS`] goes by the same flag and hasn't seen a write yet.
+    fn arm(&self, rc: &weavepy_vm::sync::Rc<weavepy_vm::sync::RefCell<Vec<Object>>>) {
+        let ours = || {
+            SEEDED_LISTS.lock().is_ok_and(|g| {
+                g.as_ref()
+                    .is_none_or(|lists| !lists.goes_by_watch(self.mirror))
+            })
+        };
+        self.armed.set(rc.is_watched() || ours() && rc.watch());
     }
 
     fn note(&mut self) {
@@ -3959,6 +4224,8 @@ impl WatchedList {
                     last.set_len(n);
                 }
                 self.last = Some(last);
+                drop(items);
+                self.arm(&rc);
             }
         }
     }
@@ -3995,7 +4262,11 @@ pub fn watch_list_for_macro_reads(p: *mut PyObject) {
         } else {
             WATCHES.fetch_add(1, Ordering::Relaxed);
         }
-        v.push(WatchedList { mirror, last: None });
+        v.push(WatchedList {
+            mirror,
+            last: None,
+            armed: std::cell::Cell::new(false),
+        });
     });
 }
 
@@ -4535,6 +4806,8 @@ pub fn new_unicode_mirror(len: usize, maxchar: u32) -> *mut PyObject {
                 kept_by_dicts: 0,
                 asleep: false,
                 husk: false,
+                armed: false,
+                looks: 0,
                 sheds: 0,
                 magic: MIRROR_MAGIC,
             },

@@ -197,6 +197,9 @@ fn child(value: &Object, ast: &TypeObject, work: &mut Vec<Work>, depth: usize) -
         Object::Instance(inst) if inst.cls().is_subclass_of(ast) => {
             work.push(Work::Enter(inst.clone(), depth));
         }
+        // (The constant `...`: one in a module's annotations or overloads
+        // would otherwise send the whole tree to the Python validator.)
+        Object::Instance(inst) if Rc::ptr_eq(&inst.cls(), &builtin_types().ellipsis_) => {}
         // In particular, decline subclasses with customized __class__ or
         // list iteration, rather than bypassing isinstance/iteration hooks.
         Object::None

@@ -1787,6 +1787,36 @@ capsule_end(PyObject *capsule)
     }
 }
 
+/* An item of a list in the list that a dictionary has as `key`, by the
+ * macros: read, written (with `v`), or the inner list kept (`how` 2), to be
+ * written in later without the outer one (`how` 3), or let go of (4). */
+static PyObject *
+api_page(int how, PyObject *d, PyObject *where, PyObject *v)
+{
+    static PyObject *page_kept = NULL;
+    PyObject *key;
+    Py_ssize_t i, j;
+    if (!PyArg_ParseTuple(where, "Onn", &key, &i, &j)) return NULL;
+    PyObject *page = page_kept;
+    if (how < 3) {
+        PyObject *pages = PyDict_GetItemWithError(d, key);
+        if (pages == NULL) return NULL;
+        page = PyList_GET_ITEM(pages, i);
+    }
+    if (how == 2) {
+        Py_XSETREF(page_kept, Py_NewRef(page));
+        return Py_NewRef(Py_None);
+    }
+    if (how == 4) {
+        Py_CLEAR(page_kept);
+        return Py_NewRef(Py_None);
+    }
+    if (how == 0) return Py_NewRef(PyList_GET_ITEM(page, j));
+    PyObject *old = PyList_GET_ITEM(page, j);
+    PyList_SET_ITEM(page, j, Py_NewRef(v));
+    return old;
+}
+
 static PyObject *
 values_api(PyObject *self, PyObject *const *args, Py_ssize_t n)
 {
@@ -1832,6 +1862,39 @@ values_api(PyObject *self, PyObject *const *args, Py_ssize_t n)
         Py_DECREF(old);
         return Py_NewRef(Py_True);
     }
+    if (IS("put_call")) {
+        /* The first item of the list written as a macro writes it. */
+        PyObject *old = PyList_GET_ITEM(a, 0);
+        PyList_SET_ITEM(a, 0, Py_NewRef(b));
+        Py_DECREF(old);
+        return c == Py_None ? Py_NewRef(c) : PyObject_CallNoArgs(c);
+    }
+    if (IS("append_call")) {
+        /* The items of the tuple `b` appended to the list as Cython's macro
+           does it where there's room, with a call after each. */
+        for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(b); i++) {
+            PyObject *x = PyTuple_GET_ITEM(b, i), *r;
+            PyListObject *l = (PyListObject *)a;
+            Py_ssize_t n = Py_SIZE(l);
+            if (l->allocated > n) {
+                PyList_SET_ITEM(a, n, Py_NewRef(x));
+                Py_SET_SIZE(l, n + 1);
+            }
+            else if (PyList_Append(a, x) < 0) {
+                return NULL;
+            }
+            if ((r = PyObject_CallNoArgs(c)) == NULL) {
+                return NULL;
+            }
+            Py_DECREF(r);
+        }
+        Py_RETURN_NONE;
+    }
+    if (IS("page_get")) return api_page(0, a, b, NULL);
+    if (IS("page_set")) return api_page(1, a, b, c);
+    if (IS("page_keep")) return api_page(2, a, b, NULL);
+    if (IS("page_write")) return api_page(3, a, b, c);
+    if (IS("page_drop")) return api_page(4, a, b, NULL);
     if (IS("index")) return PyNumber_Index(a);
     if (IS("import")) {
         /* `a` is (name, globals, fromlist), `b` the level. */

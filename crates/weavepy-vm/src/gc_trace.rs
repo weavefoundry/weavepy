@@ -3655,7 +3655,12 @@ fn traverse_impl<const PEEK: bool, V: Visit + ?Sized>(obj: &Object, visit: &mut 
                     }
                 }
             }
-            // (An unplanted seed holds only the shared name strings.)
+            // (Of an unplanted seed, only its `__annotate__` is no string.)
+            if let Ok(seed) = f.slot_seed.try_borrow() {
+                if let Some(annotate) = seed.as_ref().and_then(|s| s.annotate()) {
+                    visit.visit(annotate);
+                }
+            }
             if let Some(Ok(slots)) = f.slots_raw.get().map(RefCell::try_borrow) {
                 for (k, v) in slots.iter() {
                     visit.visit(&k.0);

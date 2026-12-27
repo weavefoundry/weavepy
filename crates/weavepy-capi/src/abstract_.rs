@@ -140,6 +140,13 @@ pub unsafe extern "C" fn PyObject_Str(o: *mut PyObject) -> *mut PyObject {
     if o.is_null() {
         return ptr::null_mut();
     }
+    if std::ptr::eq(
+        unsafe { (*o).ob_type },
+        crate::types::PyUnicode_Type.as_ptr(),
+    ) {
+        unsafe { crate::object::Py_IncRef(o) };
+        return o;
+    }
     if let Some(text) = unsafe { crate::own_slots::text(o, weavepy_vm::types::CSlot::Str) } {
         return text;
     }

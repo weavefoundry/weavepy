@@ -127,6 +127,7 @@ pub fn with_interp_mut<R>(f: impl FnOnce(&mut Interpreter) -> R) -> Option<R> {
     if p.is_null() {
         return None;
     }
+    unsafe { crate::kept::before_python() };
     let r = f(unsafe { &mut *p });
     // The code that ran may have changed a list that C is reading through
     // macros (`PySequence_Fast`'s result).
@@ -238,6 +239,7 @@ fn run_active<R>(
         crate::types::publish_static_type_hierarchy();
         unsafe { crate::kept::after_python() };
         let r = body();
+        unsafe { crate::kept::before_python() };
         // A `PySequence_Fast` result is read through raw macros between the
         // extension's nested VM callbacks; republish just those watched
         // lists so a callback's mutation is visible immediately (RFC 0076

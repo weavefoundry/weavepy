@@ -659,7 +659,10 @@ fn getset_descr_box(
 /// The VM object behind a faithful getset-descriptor box, or `None` for
 /// every other pointer.
 pub(crate) fn getset_descr_payload(p: *mut PyObject) -> Option<Object> {
-    if !GETSET_DESCR_ANY.load(std::sync::atomic::Ordering::Acquire) {
+    if !GETSET_DESCR_ANY.load(std::sync::atomic::Ordering::Acquire)
+        // SAFETY: a live object.
+        || unsafe { (*p).ob_type } != crate::types::PyGetSetDescr_Type.as_ptr()
+    {
         return None;
     }
     let g = GETSET_DESCR_PAYLOAD.lock().ok()?;

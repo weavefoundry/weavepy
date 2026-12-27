@@ -1221,6 +1221,18 @@ impl<T: ?Sized> GilCell<T> {
         borrow > 0 && borrow & WATCHED != 0
     }
 
+    /// End the watch, with nothing noted: whether the cell was watched. For
+    /// whoever keeps the copy, and is about to write in both.
+    #[inline]
+    pub fn unwatch(&self) -> bool {
+        let borrow = self.borrow.load(Ordering::Relaxed);
+        if borrow != WATCHED {
+            return false;
+        }
+        self.borrow.store(0, Ordering::Relaxed);
+        true
+    }
+
     /// Whether the counter, `borrow`, isn't zero only because the cell is
     /// watched. If so it no longer is.
     #[cold]

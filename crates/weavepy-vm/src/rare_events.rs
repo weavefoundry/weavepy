@@ -74,6 +74,22 @@ pub fn func_edits() -> u64 {
     FUNC_EDITS.load(Ordering::Relaxed)
 }
 
+/// How often a class that was already made got other bases or another MRO,
+/// never reset either: which class is under which holds until then.
+static LINEAGES: AtomicU64 = AtomicU64::new(0);
+
+/// Count a class's lineage changing (see [`LINEAGES`]).
+#[inline]
+pub fn note_lineage_change() {
+    LINEAGES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// How many times any class's bases or MRO changed.
+#[inline]
+pub fn lineage_changes() -> u64 {
+    LINEAGES.load(Ordering::Relaxed)
+}
+
 #[inline]
 pub fn bump(event: usize) {
     COUNTERS[event].fetch_add(1, Ordering::Relaxed);

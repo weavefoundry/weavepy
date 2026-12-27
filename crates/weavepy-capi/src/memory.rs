@@ -86,8 +86,9 @@ pub unsafe extern "C" fn PyMem_RawFree(p: *mut std::ffi::c_void) {
 
 /// The largest block [`Spares`] keeps, in words.
 const SPARE_WORDS: usize = 32;
-/// How many blocks of a size it keeps.
-const SPARES_EACH: u8 = 16;
+/// How many words the blocks of a size that it keeps have in all: enough for
+/// the numbers of a list of some hundred, which die together.
+const SPARES_EACH: usize = 4096;
 
 /// Blocks that dead objects of extensions leave for the next ones, as the
 /// interpreter's own allocator does for CPython: a program that computes
@@ -99,13 +100,13 @@ struct Spares {
     dying: Cell<(usize, usize)>,
     /// By size in words: the first block, which holds the next one's
     /// address, and how many there are.
-    lists: [Cell<(usize, u8)>; SPARE_WORDS + 1],
+    lists: [Cell<(usize, u16)>; SPARE_WORDS + 1],
 }
 
 impl Drop for Spares {
     fn drop(&mut self) {
         for list in &self.lists {
-            let (mut at, _) = list.replace((0, SPARES_EACH));
+            let (mut at, _) = list.replace((0, u16::MAX));
             while at != 0 {
                 // SAFETY: a block kept by `keep_spare`, its first word the
                 // next one's address.
@@ -167,7 +168,7 @@ unsafe fn keep_spare(p: *mut std::ffi::c_void) -> bool {
             s.dying.set((0, 0));
             if let Some(list) = s.lists.get(words).filter(|_| words >= 2) {
                 let (first, n) = list.get();
-                if n < SPARES_EACH {
+                if usize::from(n) * words < SPARES_EACH {
                     // SAFETY: the block is the caller's to free, and two
                     // words long at least.
                     unsafe { p.cast::<usize>().write(first) };

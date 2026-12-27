@@ -21,10 +21,13 @@
 //! the order they were made in, which is mostly the order of the dict's own,
 //! so the place of the dict's entry is where the search starts.
 
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
 use crate::lock::GilMutex;
 
 use weavepy_vm::fasthash::FxHashMap;
-use weavepy_vm::object::Object;
+use weavepy_vm::object::{DictData, Object};
+use weavepy_vm::sync::RefCell;
 
 use crate::containers::{KeyId, LentKeyId};
 use crate::object::PyObject;
@@ -45,6 +48,99 @@ struct DictBoxes {
     /// One of them stands for something other than a plain value (see
     /// [`is_plain`]), or did.
     live: bool,
+    /// [`BY_TYPE`] has some of it, or had.
+    by_type: bool,
+}
+
+/// What a `dict` was last found to hold under a type: the struct of the dict,
+/// the dict, the type, and the box, a borrowed reference, or null for
+/// nothing. An array library asks for the type of each item it converts, in
+/// a table that no one writes in any more.
+///
+/// It holds while the dict is watched (see
+/// [`GilCell::watch`](weavepy_vm::sync::GilCell::watch)), which this alone
+/// does to a dict: every write to it ends that.
+static BY_TYPE: [[AtomicUsize; 4]; 64] = [const { [const { AtomicUsize::new(0) }; 4] }; 64];
+
+#[inline]
+fn of_type(dict: *mut PyObject, ty: *mut PyObject) -> &'static [AtomicUsize; 4] {
+    let both = (dict as usize).rotate_left(23) ^ ty as usize;
+    let h = (both as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    &BY_TYPE[(h >> 58) as usize]
+}
+
+/// The dictionary of `dict`, if that is a `dict`'s own mirror.
+///
+/// # Safety
+/// `dict` must be live.
+#[inline]
+unsafe fn cell_of<'a>(dict: *mut PyObject) -> Option<&'a RefCell<DictData>> {
+    if !unsafe { has_own(dict) } {
+        return None;
+    }
+    match unsafe { &(*crate::mirror::prefix_of(dict)).obj } {
+        Object::Dict(d) => Some(&**d),
+        _ => None,
+    }
+}
+
+/// What `dict` is known to hold under `key`, if that is a type: a borrowed
+/// reference, or null for nothing.
+///
+/// # Safety
+/// Both must be live.
+#[inline]
+pub(crate) unsafe fn known_by_type(
+    dict: *mut PyObject,
+    key: *mut PyObject,
+) -> Option<*mut PyObject> {
+    let [d, cell, ty, found] = of_type(dict, key);
+    if ty.load(Relaxed) != key as usize || d.load(Relaxed) != dict as usize {
+        return None;
+    }
+    let now = unsafe { cell_of(dict) }?;
+    (std::ptr::from_ref(now) as usize == cell.load(Relaxed) && now.is_watched())
+        .then(|| found.load(Relaxed) as *mut PyObject)
+}
+
+/// Remember that `dict` holds `found`, a box that is kept with it or lasts,
+/// under the type `key`, or nothing if it's null.
+///
+/// # Safety
+/// As [`known_by_type`]'s.
+pub(crate) unsafe fn note_by_type(dict: *mut PyObject, key: *mut PyObject, found: *mut PyObject) {
+    let Some(now) = (unsafe { cell_of(dict) }) else {
+        return;
+    };
+    let at = std::ptr::from_ref(now) as usize;
+    if !now.is_watched() {
+        // (What is known of it is of before a write.)
+        for [d, cell, _, _] in &BY_TYPE {
+            if cell.load(Relaxed) == at {
+                d.store(0, Relaxed);
+            }
+        }
+        if !now.watch() {
+            return;
+        }
+    }
+    if with_new_table(dict, |t| t.by_type = true).is_some() {
+        let [d, cell, ty, to] = of_type(dict, key);
+        d.store(dict as usize, Relaxed);
+        cell.store(at, Relaxed);
+        ty.store(key as usize, Relaxed);
+        to.store(found as usize, Relaxed);
+    }
+}
+
+/// Forget what [`BY_TYPE`] has of `dict`.
+#[cold]
+fn forget_by_type(dict: *mut PyObject) {
+    for [d, ..] in &BY_TYPE {
+        if d.load(Relaxed) == dict as usize {
+            d.store(0, Relaxed);
+        }
+    }
 }
 
 /// The boxes kept for a dict's entry, that of its value and (for
@@ -248,6 +344,9 @@ pub(crate) fn keep(
 ) {
     let plain = is_plain(&of);
     let old = with_new_table(dict, |t| {
+        if std::mem::take(&mut t.by_type) {
+            forget_by_type(dict);
+        }
         t.live |= !plain;
         let e = t.entry(at, id);
         let slot = match side {
@@ -298,6 +397,9 @@ pub(crate) fn forget_value(dict: *mut PyObject, at: usize, key: &Object) {
     }
     let id = LentKeyId::of(key);
     let old = with_table(dict, |t| {
+        if std::mem::take(&mut t.by_type) {
+            forget_by_type(dict);
+        }
         let i = t.place(at, id.id())?;
         let value = t.entries[i].value.take()?;
         let entry = t.entries[i].key.is_none().then(|| t.remove(i));
@@ -331,6 +433,9 @@ pub(crate) fn forget_all(dict: *mut PyObject) {
             None => return,
         }
     };
+    if boxes.by_type {
+        forget_by_type(dict);
+    }
     for e in boxes.entries {
         for (p, held) in e.value.into_iter().chain(e.key) {
             unsafe { let_go(p, &held) };

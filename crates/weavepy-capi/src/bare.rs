@@ -70,6 +70,11 @@ pub(crate) fn unfilled(n: usize) -> (*mut PyObject, *mut *mut PyObject) {
 /// when it's too long (or empty) to be one of these.
 #[inline]
 pub(crate) fn of_args(args: &[Object]) -> *mut PyObject {
+    tuple_of(args, |arg| crate::object::into_owned(arg.clone()))
+}
+
+#[inline]
+fn tuple_of(args: &[Object], out: impl Fn(&Object) -> *mut PyObject) -> *mut PyObject {
     if args.is_empty() || args.len() > FEW {
         return std::ptr::null_mut();
     }
@@ -77,7 +82,7 @@ pub(crate) fn of_args(args: &[Object]) -> *mut PyObject {
     // pointers come first.)
     let mut few = [std::ptr::null_mut(); FEW];
     for (slot, arg) in few.iter_mut().zip(args) {
-        *slot = crate::object::into_owned(arg.clone());
+        *slot = out(arg);
     }
     let (p, slots) = unfilled(args.len());
     unsafe { std::ptr::copy_nonoverlapping(few.as_ptr(), slots, args.len()) };
@@ -87,10 +92,46 @@ pub(crate) fn of_args(args: &[Object]) -> *mut PyObject {
 /// C's copy of `value`, a list or a tuple, if it has no other reference
 /// than `value`, which ends with the call: whatever C does to the copy,
 /// nothing can compare the two, so it is its pointers alone.
+///
+/// The same goes for what is in `value` and nowhere else: `array([[1, 2],
+/// [3, 4]])` has three such lists.
 pub(crate) fn of_alone(value: &Object) -> Option<*mut PyObject> {
+    of_alone_within(value, DEEPEST)
+}
+
+/// How deep in one another they may be.
+const DEEPEST: u32 = 16;
+
+/// C's reference to `value`, an item of a list or a tuple that [`of_alone`]
+/// copies.
+#[inline]
+fn item_out(value: &Object, deeper: u32) -> *mut PyObject {
+    match value {
+        // (A number that isn't an argument itself needs no pin: the copy that
+        // it's in has a reference to it. One that isn't equal to itself is
+        // known by its address: the same one twice stays the same.)
+        Object::Float(f) if !f.is_nan() => return crate::scalars::mint(Object::Float(*f)),
+        Object::None | Object::Bool(_) | Object::Int(_) => {
+            return match (mirror::immortal_box(value), value) {
+                (Some(p), _) => p,
+                (None, Object::Int(i)) => crate::scalars::mint(Object::Int(*i)),
+                _ => crate::object::into_owned(value.clone()),
+            };
+        }
+        Object::List(_) | Object::Tuple(_) if deeper != 0 => {
+            if let Some(p) = of_alone_within(value, deeper - 1) {
+                return p;
+            }
+        }
+        _ => {}
+    }
+    crate::object::into_owned(value.clone())
+}
+
+fn of_alone_within(value: &Object, deeper: u32) -> Option<*mut PyObject> {
     match value {
         Object::Tuple(t) if weavepy_vm::object::SharedTuple::strong_count(t) == 1 => {
-            let p = of_args(t);
+            let p = tuple_of(t, |item| item_out(item, deeper));
             (!p.is_null()).then_some(p)
         }
         Object::List(l) if weavepy_vm::sync::Rc::strong_count(l) == 1 => {
@@ -98,7 +139,7 @@ pub(crate) fn of_alone(value: &Object) -> Option<*mut PyObject> {
             let n = items.len();
             let p = new_list(n);
             for (i, item) in items.iter().enumerate() {
-                let item = crate::object::into_owned(item.clone());
+                let item = item_out(item, deeper);
                 // (Its slots have `None` until then, which needs no release.)
                 unsafe { *(*(p as *mut layout::PyListObject)).ob_item.add(i) = item };
             }

@@ -55,7 +55,10 @@ impl Pins {
     #[inline]
     fn slot(&mut self, bits: u64) -> &mut (u64, usize) {
         let mask = self.slots.len() - 1;
-        let mut i = (bits.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & mask;
+        // (The product's top bits, which every bit of the number has a part
+        // in: the low ones of 1/7 and 2/7, or of 0.1 and 0.2, are alike.)
+        let h = bits.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut i = (h >> (self.slots.len().leading_zeros() + 1)) as usize & mask;
         loop {
             let (key, p) = self.slots[i];
             if p == 0 || key == bits {

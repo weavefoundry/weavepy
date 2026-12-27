@@ -962,12 +962,28 @@ pub(crate) unsafe fn dict_item_as<const OWNED: bool>(
         unsafe { crate::errors::PyErr_BadInternalCall() };
         return None;
     }
+    if let Some(p) = unsafe { crate::dictbox::known_by_type(d, k) } {
+        if OWNED && !p.is_null() {
+            unsafe { crate::object::Py_IncRef(p) };
+        }
+        return Some(p);
+    }
     let Some(dict) = (unsafe { DictArg::new(d) }) else {
         unsafe { crate::errors::PyErr_BadInternalCall() };
         return None;
     };
     let key = unsafe { Arg::new(k) };
-    let p = match in_dict(d, &dict, &key).ok()? {
+    let found = in_dict(d, &dict, &key).ok()?;
+    if let Object::Type(t) = &*key {
+        if weavepy_vm::object::type_hash_is_identity(t) {
+            match &found {
+                InDict::Missing => unsafe { crate::dictbox::note_by_type(d, k, ptr::null_mut()) },
+                InDict::Boxed(p) => unsafe { crate::dictbox::note_by_type(d, k, *p) },
+                InDict::Value(..) => {}
+            }
+        }
+    }
+    let p = match found {
         InDict::Missing => ptr::null_mut(),
         InDict::Boxed(p) if OWNED => {
             unsafe { crate::object::Py_IncRef(p) };

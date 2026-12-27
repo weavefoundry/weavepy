@@ -7135,7 +7135,52 @@ const _: () = assert!(std::mem::size_of::<PyFunction>() <= 176);
 /// A function's getset slots before their first read (see
 /// [`PyFunction::slot_seed`]): the defining globals' `__name__`, if set.
 #[derive(Debug, Clone)]
-pub struct LazySlots(pub Option<Object>);
+pub enum LazySlots {
+    /// `__module__` alone.
+    Plain(Option<Object>),
+    Annotated(Box<AnnotatedSeed>),
+}
+
+/// The seed of a function with annotations, or of the `__annotate__`
+/// function that computes them: a program that imports typed packages makes
+/// thousands of both, and reads few.
+#[derive(Debug, Clone)]
+pub struct AnnotatedSeed {
+    pub module: Option<Object>,
+    /// The function's `__annotate__`.
+    pub annotate: Option<Object>,
+    /// For an `__annotate__` function, its owner's qualified name, which
+    /// its own starts with (its code keeps the one its scope gives).
+    pub owner: Option<weavepy_compiler::Name>,
+}
+
+impl LazySlots {
+    fn into_parts(self) -> AnnotatedSeed {
+        match self {
+            LazySlots::Plain(module) => AnnotatedSeed {
+                module,
+                annotate: None,
+                owner: None,
+            },
+            LazySlots::Annotated(seed) => *seed,
+        }
+    }
+
+    /// Have `change` note something for a function to start with.
+    pub fn note(&mut self, change: impl FnOnce(&mut AnnotatedSeed)) {
+        let mut seed = std::mem::replace(self, LazySlots::Plain(None)).into_parts();
+        change(&mut seed);
+        *self = LazySlots::Annotated(Box::new(seed));
+    }
+
+    /// The function's `__annotate__`, if it waits here.
+    pub fn annotate(&self) -> Option<&Object> {
+        match self {
+            LazySlots::Plain(_) => None,
+            LazySlots::Annotated(seed) => seed.annotate.as_ref(),
+        }
+    }
+}
 
 /// A function's closure: the tuple of cells it was made with, as CPython's
 /// `func_closure` is, or `None`.
@@ -7371,9 +7416,14 @@ impl PyFunction {
     #[cold]
     #[inline(never)]
     fn plant_slot_seed(&self) {
-        let Some(LazySlots(module)) = self.slot_seed.borrow_mut().take() else {
+        let Some(seed) = self.slot_seed.borrow_mut().take() else {
             return;
         };
+        let AnnotatedSeed {
+            module,
+            annotate,
+            owner,
+        } = seed.into_parts();
         let code = self.code();
         let [module_key, name_key, qualname_key, _] = crate::fn_slot_keys();
         // (Room for the three more a decorator's `update_wrapper` stores:
@@ -7388,8 +7438,15 @@ impl PyFunction {
         );
         map.insert(
             DictKey(qualname_key.clone()),
-            crate::stdlib::sys::intern_code_name(&code.qualname),
+            match owner {
+                Some(owner) => Object::from_str(format!("{}.__annotate__", &*owner)),
+                None => crate::stdlib::sys::intern_code_name(&code.qualname),
+            },
         );
+        if let Some(annotate) = annotate {
+            let key = crate::fn_slot_key("__annotate__").expect("a function slot");
+            map.insert(DictKey(key.clone()), annotate);
+        }
         let mut slots = self.slots_cell().borrow_mut();
         // Every store goes through `slots()`, which plants the seed
         // first: nothing is there yet to keep.
@@ -7407,6 +7464,10 @@ impl PyFunction {
                 Some(crate::stdlib::sys::intern_code_name(&code.name)),
                 Some(crate::stdlib::sys::intern_code_name(&code.qualname)),
             );
+        }
+        // SAFETY: a read of the seed's presence with nothing running.
+        if unsafe { (*self.slot_seed.as_ptr()).is_some() } {
+            self.plant_slot_seed();
         }
         let Some(slots) = self.slots_raw.get() else {
             return (None, None);
@@ -7458,8 +7519,12 @@ impl PyFunction {
     /// Whether the function's slots are still its definition-time seed
     /// (so `__name__` and `__qualname__` are its code's).
     pub fn names_seeded(&self) -> bool {
-        // SAFETY: a read of the seed's presence with nothing running.
-        unsafe { (*self.slot_seed.as_ptr()).is_some() }
+        // SAFETY: a read of the seed with nothing running.
+        match unsafe { &*self.slot_seed.as_ptr() } {
+            Some(LazySlots::Plain(_)) => true,
+            Some(LazySlots::Annotated(seed)) => seed.owner.is_none(),
+            None => false,
+        }
     }
 
     /// Read a slot value if one has been stored (explicitly assigned or
@@ -11392,6 +11457,99 @@ impl PyFile {
             }
         }
         Some(Ok(done))
+    }
+
+    /// Have `parse` take a value from the front of this buffered binary disk
+    /// stream, through its read-ahead: it is handed the bytes waiting and
+    /// says how many it used, or `None` when the value goes on past them,
+    /// and is then called again with more. What it leaves stays in the
+    /// read-ahead. `whole` tells from the first bytes whether the value is
+    /// likely the rest of the file. `None` for another kind of stream, with
+    /// nothing read.
+    pub(crate) fn parse_ahead<T>(
+        &self,
+        whole: impl Fn(&[u8]) -> bool,
+        mut parse: impl FnMut(&[u8], bool) -> Option<(usize, T)>,
+    ) -> Option<Result<T, RuntimeError>> {
+        if !self.binary || self.io_kind.get() == IoKind::Raw {
+            return None;
+        }
+        #[cfg(unix)]
+        let fd = {
+            use std::os::unix::io::AsRawFd;
+            match &*self.backend.borrow() {
+                FileBackend::Disk(f) => f.as_raw_fd(),
+                _ => return None,
+            }
+        };
+        #[cfg(unix)]
+        if fd_is_nonblocking(fd) {
+            return None;
+        }
+        if !matches!(&*self.backend.borrow(), FileBackend::Disk(_)) {
+            return None;
+        }
+        if let Err(e) = self.check_open().and_then(|()| self.flush_write_buf()) {
+            return Some(Err(e));
+        }
+        let least = self.buf_size.get().clamp(8192, 8192 * 1024);
+        // (The storage leaves the cell meanwhile, as in `fill_read_ahead`.)
+        let mut ahead = std::mem::take(&mut *self.read_ahead.borrow_mut());
+        let mut sized = false;
+        let mut ended = false;
+        let out = loop {
+            let mut room = least.max(ahead.pending());
+            let mut more = ahead.pending() == 0;
+            if !more && !sized && whole(ahead.rest()) {
+                sized = true;
+                let len = match &*self.backend.borrow() {
+                    FileBackend::Disk(f) => f.metadata().map_or(0, |m| m.len()),
+                    _ => 0,
+                };
+                // (Only what is certain to be in the file's length: a value
+                // short of it is parsed again, and one past it goes on.)
+                if len > ahead.pending() as u64 && len <= 1 << 24 {
+                    room = room.max(len as usize);
+                    more = true;
+                }
+            }
+            if !more || ended {
+                match parse(ahead.rest(), ended) {
+                    Some((used, value)) => {
+                        ahead.consume(used);
+                        break Ok(value);
+                    }
+                    None if ended => break Err(value_error("marshal data too short")),
+                    None => {}
+                }
+            }
+            if ahead.pos > 0 {
+                ahead.buf.drain(..ahead.pos);
+                ahead.pos = 0;
+                ahead.plain = 0;
+            }
+            #[cfg(unix)]
+            let got = {
+                ahead.buf.reserve(room);
+                read_fd_into(fd, &mut ahead.buf, room, &self.fd_syscall_lock)
+            };
+            #[cfg(not(unix))]
+            let got = self.read_backend(Some(room)).map(|b| {
+                ahead.buf.extend_from_slice(&b);
+                b.len()
+            });
+            match got {
+                Ok(n) => ended = n == 0,
+                Err(e) => break Err(e),
+            }
+        };
+        let mut cell = self.read_ahead.borrow_mut();
+        if cell.pending() == 0 {
+            *cell = ahead;
+        } else {
+            cell.put_back(ahead.take_all());
+        }
+        Some(out)
     }
 
     /// A sized binary read of a disk file with nothing parked, read straight

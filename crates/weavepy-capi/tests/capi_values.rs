@@ -2214,6 +2214,432 @@ for _ in range(300):
     del A, B
 ";
 
+/// A sequence of C's, read by index: all of it at once, by an iterator that
+/// something else has, and up to an item that fails.
+const ALL_OF_A_SEQUENCE: &str = "
+import _values as m
+Row, Num = m.Row, m.Num
+
+def value(x):
+    return [float(repr(i).strip('Num()')) for i in x]
+
+def raised(f, *args):
+    try:
+        return f(*args)
+    except ValueError as e:
+        return str(e)
+
+def all_of_it():
+    for n in range(14):
+        want = [float(i) for i in range(n)]
+        r = Row(n)
+        assert value(list(r)) == value(tuple(r)) == value([*r]) == want
+        assert value(sorted(r, key=repr)) == value(sorted(list(r), key=repr))
+        assert len(set(map(repr, list(r)))) == n
+        assert value(list(iter(r))) == want
+        it = iter(r)
+        if n:
+            assert value([next(it)]) == [0.0]
+        assert value(list(it)) == want[1:]
+        assert list(it) == [] and next(it, 'end') == 'end'
+        first, *rest = r if n else [Num(0.0)]
+        assert value(rest) == want[1:]
+        grown = [None]
+        grown.extend(r)
+        assert value(grown[1:]) == want
+    for f in list, tuple, sorted, set:
+        assert raised(f, Row(15)) == 'unlucky'
+    it = iter(Row(15))
+    assert raised(list, it) == 'unlucky'
+    assert raised(next, it) == 'unlucky'
+
+for _ in range(300):
+    all_of_it()
+";
+
+/// Lists and tuples in an argument that nothing else refers to, which C may
+/// keep, change, or give back.
+const FRESH_ONES_IN_FRESH_ONES: &str = "
+import gc
+api = m.api
+box = []
+for i in range(300):
+    n = i % 5 + 1
+    # Kept by C, and read again after the call.
+    kept = m.keep([[i, 2.5], (i, [i + 1]), [[[i]] * 2] * n, {'a': [i]}, []])
+    want = [[i, 2.5], (i, [i + 1]), [[[i]] * 2] * n, {'a': [i]}, []]
+    got = m.follow([[i, 2.5], (i, [i + 1]), [[[i]] * 2] * n, {'a': [i]}, []], lambda x: x)
+    assert got == want, got
+    # Python has them from here on, as lists like any other.
+    a, b, c, d, e = got
+    a.append(1)
+    b[1].append(2)
+    c[0][0].append(3)
+    e.append(a)
+    assert got == [[i, 2.5, 1], (i, [i + 1, 2]), [[[i, 3], [i, 3]]] * n, {'a': [i]}, [[i, 2.5, 1]]], got
+    assert e[0] is a and c[0] is c[-1] and c[0][0] is c[0][1]
+    # One that has another reference is that one.
+    x = [i]
+    assert m.follow([x, (x,), [x]], lambda y: y if y is x else y[0]) == [x] * 3
+    assert all(y is x for y in m.follow([x, (x,), [x]], lambda y: y if y is x else y[0]))
+    # Python code changes one that C goes on reading.
+    box.clear()
+    def f(y):
+        box.append(y)
+        box[0].append(len(box))
+        return list(y) if isinstance(y, list) else y
+    assert m.follow([[i], [i, i], 7], f) == [[i, 1], [i, i], 7] and box == [[i, 1, 2, 3], [i, i], 7]
+nan, big = float('nan'), 10 ** 12
+same = lambda: [x is y for x, y in zip(*[iter(m.follow([nan, nan, None, None, 5, 5, True, True], lambda x: x))] * 2)]
+assert same() == [True] * 4
+assert m.follow([[2.5, big, 10 ** 30, -0.0, 7, None, False, 'a', b'b', 1j]], repr) == [
+    repr([2.5, big, 10 ** 30, -0.0, 7, None, False, 'a', b'b', 1j])]
+gc.collect()
+m.keep(None)
+deep = [1]
+for _ in range(100):
+    deep = [deep]
+def depth(x):
+    n = 0
+    while isinstance(x, list):
+        x, n = x[0], n + 1
+    return n
+assert m.follow([deep], depth) == [101] == m.follow([eval('[' * 80 + '1' + ']' * 80)], lambda x: depth(x) + 21)
+";
+
+/// What a dictionary holds under a class, asked again after each kind of
+/// change.
+const CLASSES_AS_KEYS: &str = "
+api = m.api
+class Alike(type):
+    def __hash__(self): return 1
+    def __eq__(self, other): return True
+class A: pass
+class B: pass
+class Any(metaclass=Alike): pass
+d = {A: [1], int: 2}
+get = lambda k: api('dict_get', d, k)
+for r in range(3):
+    assert get(B) == 'nothing'
+    assert get(A) is d[A] and get(int) == 2
+    d[B] = B
+    assert get(B) is B
+    d[A] = x = object()
+    assert get(A) is x and get(A) is x
+    del d[B]
+    assert get(B) == 'nothing' == get(B)
+    api('dict_set', d, B, 5)
+    assert get(B) == 5 == get(B)
+    api('dict_del', d, B)
+    assert get(B) == 'nothing'
+    d.update({B: 7})
+    assert get(B) == 7
+    d.clear()
+    assert get(A) == 'nothing'
+    d.update({A: [1], int: 2})
+for i in range(1000):
+    e = {A: i, B: [i]}
+    at = lambda k: api('dict_get', e, k)
+    assert at(A) == i and at(B) == [i] and at(A) == i
+    if i % 2:
+        e[A] = -i
+    else:
+        e.pop(A)
+    assert at(A) == (-i if i % 2 else 'nothing')
+e = {Any: 1}
+assert api('dict_get', e, A) == 'nothing' and api('dict_get', e, Any) == 1
+";
+
+/// A list that changes while C reads it, and types whose bases change.
+const WHAT_CHANGES_WHILE_C_ASKS: &str = "
+import random
+api = m.api
+class Noted:
+    pass
+
+def model(l, f):
+    out, i = [], 0
+    while i < len(l):
+        out.append(f(l[i]))
+        i += 1
+    return out
+
+def changer(l, seed, held):
+    r = random.Random(seed)
+    def f(x):
+        k = r.randrange(14)
+        if k == 0 and len(l) < 60: l.append(seed)
+        elif k == 1: l[r.randrange(len(l))] = r.random()
+        elif k == 2 and len(l) > 1: l.pop()
+        elif k == 3: l[0] = l[0]
+        elif k == 4: l.reverse()
+        elif k == 5 and len(l) < 60: l[1:2] = ['a', None]
+        elif k == 6: list(l)
+        elif k == 7: held(l, r)
+        elif k == 8: l.sort(key=str)
+        return repr(x)
+    return f
+
+def changing():
+    def by_c(l, r):
+        m.poke(r.randrange(len(l)), r.randrange(1000))
+    def by_hand(l, r):
+        i = r.randrange(len(l)); l[i] = r.randrange(1000)
+    def neither(l, r):
+        r.randrange(len(l)); r.randrange(1000)
+    for seed in range(600):
+        n = seed % 23 + 1
+        a, b = [seed * i for i in range(n)], [seed * i for i in range(n)]
+        if seed % 3 == 0:
+            m.hold(a)
+            got = m.follow(a, changer(a, seed, by_c))
+            want = model(b, changer(b, seed, by_hand))
+        else:
+            got = m.follow(a, changer(a, seed, neither))
+            want = model(b, changer(b, seed, neither))
+        assert got == want, (seed, got, want)
+        assert a == b, seed
+        if seed % 5 == 0:
+            a.append(1)
+            assert api('astuple', a) == tuple(a)
+    m.start()
+
+def in_step():
+    # Two lists at once, one of which C keeps.
+    l, k = [1, 2, 3], [4, 5, 6]
+    m.hold(k)
+    def f(x):
+        k.append(x)
+        l[-1] = len(k)
+        return m.follow(k, str)
+    assert m.follow(l, f) == [['4', '5', '6', '1'], ['4', '5', '6', '1', '2'], ['4', '5', '6', '1', '2', '5']]
+    assert m.peek() == (4, 5, 6, 1, 2, 5)
+    m.start()
+
+def written_by_c_first():
+    for n in 1, 3, 64, 65, 500:
+        l, seen = [0] * n, []
+        put = lambda x, f: api('put_call', l, x, f)
+        see = lambda: seen.append(l[0])
+        def then_by_both():
+            put(7, None)
+            see()
+            l[0] += 1
+            see()
+        def again():
+            see()
+            l[0] = 9
+            put(10, see)
+            l.append(11)
+        put(5, see)
+        put(6, then_by_both)
+        see()
+        put(8, again)
+        see()
+        held = [l]
+        put(1, lambda: seen.append(held[0][0]))
+        assert seen == [5, 7, 8, 8, 8, 10, 10, 1], (n, seen)
+        assert l == [1] + [0] * (n - 1) + [11]
+    # One that C reads by macros after Python wrote in it.
+    l = [1, 2]
+    m.hold(l)
+    def f(x):
+        l[0] += 1
+        return m.peek()
+    assert m.follow([0, 0, 0], f) == [(2, 2), (3, 2), (4, 2)]
+    m.start()
+
+def appended_by_c():
+    r = random.Random(7)
+    for n in 0, 1, 5, 60, 70, 400:
+        for keep in False, True:
+            l = [f'{i}' for i in range(n)]
+            want = list(l)
+            new = tuple([i, f'x{i}', [i], 0.5, None][i % 5] for i in range(150))
+            if keep:
+                m.hold(l)
+            at = iter(new)
+            def f():
+                want.append(next(at))
+                assert l[-1:] == want[-1:] and len(l) == len(want), (n, keep, l, want)
+                k = r.randrange(9)
+                if k == 0:
+                    l[0] = want[0] = r.random()
+                elif k == 1:
+                    l.append(k), want.append(k)
+                elif k == 2 and len(l) > 1:
+                    del l[-1], want[-1]
+                elif k == 3:
+                    l.reverse(), want.reverse()
+                elif k == 4:
+                    assert l == want
+                elif k == 5:
+                    m.follow([l], len)
+            api('append_call', l, new, f)
+            assert l == want and api('astuple', l) == tuple(want)
+    m.start()
+
+def lineage():
+    class A: pass
+    class B(A): pass
+    class C: pass
+    class D(B, C): pass
+    class L(list): pass
+    sub = lambda a, b: api('subtype', a, b)
+    kinds = [A, B, C, D, L, list, dict, str, object, int, bool, m.Row, m.Num, type]
+    for _ in range(3):
+        for a in kinds:
+            for b in kinds:
+                assert sub(a, b) == issubclass(a, b), (a, b)
+    B.__bases__ = (C,)
+    for _ in range(3):
+        for a in kinds:
+            for b in kinds:
+                assert sub(a, b) == issubclass(a, b), (a, b)
+    B.__bases__ = (A,)
+    assert sub(D, A) and sub(B, A) and not sub(B, C)
+    for i in range(400):
+        T = type('T%d' % i, (A if i % 2 else C,), {})
+        assert (sub(T, A), sub(T, C), sub(T, object)) == (i % 2, 1 - i % 2, 1)
+
+changing()
+in_step()
+written_by_c_first()
+appended_by_c()
+lineage()
+";
+
+/// Lists that only a list has that only a dictionary has: C finds them there.
+const LISTS_IN_A_LIST_THAT_A_DICTIONARY_KEEPS: &str = "
+api = m.api
+def idle(n=150):
+    for _ in range(n):
+        api('hash', 1)
+
+def pages(count=40, size=64):
+    return [[None] * size if i % 3 else None for i in range(count)]
+def made(**k):
+    d = api('dict_new', 'pages', pages(**k), 'other', [[1, 2]])
+    m.keep(d)
+    api('lent', d, 'pages')
+    idle()
+    return d
+
+def written_through_the_outer():
+    d, w = made(), pages()
+    for turn in range(400):
+        i, j = turn * 7 % 40, turn * 5 % 64
+        i += i % 3 == 0
+        i -= 2 * (i >= 40)
+        old = api('page_set', d, ('pages', i, j), turn)
+        assert old == w[i][j], (turn, old, w[i][j])
+        w[i][j] = turn
+        assert d['pages'][i][j] == turn
+        if turn % 50 == 0:
+            idle()
+            assert d['pages'] == w
+        if turn % 60 == 1:
+            # Nothing of C's ran since: the VM's own writes.
+            d['pages'][i][0] = w[i][0] = 'vm'
+            assert api('page_get', d, ('pages', i, 0)) == 'vm'
+    assert d['pages'] == w
+    m.take()
+
+def kept_by_c():
+    d = made()
+    page = d['pages'][4]
+    api('page_keep', d, ('pages', 4, 0))
+    idle()
+    for turn in range(200):
+        api('page_write', None, ('pages', 0, turn % 64), turn)
+        assert page[turn % 64] == turn == d['pages'][4][turn % 64], turn
+        if turn % 40 == 0:
+            idle(70)
+    # The outer list has another one, and C the old one still.
+    d['pages'][4] = [0] * 64
+    idle()
+    api('page_write', None, ('pages', 0, 1), 'late')
+    assert page[1] == 'late' and d['pages'][4][1] == 0
+    assert api('page_get', d, ('pages', 4, 1)) == 0
+    api('page_drop', None, ('pages', 0, 0))
+    idle()
+    page.append(1)
+    assert len(page) == 65 and page[1] == 'late'
+    m.take()
+
+def changed_by_the_vm():
+    d = made()
+    p = d['pages']
+    one = p[1]
+    idle()
+    one[5] = 'five'
+    assert api('page_get', d, ('pages', 1, 5)) == 'five'
+    one.extend('ab')
+    assert api('page_get', d, ('pages', 1, 65)) == 'b'
+    idle()
+    p[0] = one
+    p.append(one)
+    idle()
+    api('page_set', d, ('pages', 0, 5), 'x')
+    assert one[5] == 'x' == api('page_get', d, ('pages', 40, 5)) == p[1][5]
+    del p[1]
+    idle()
+    assert api('page_get', d, ('pages', 0, 65)) == 'b'
+    p.clear()
+    idle()
+    one[0] = 'alone'
+    assert one[0] == 'alone' and one[5] == 'x' and len(one) == 66
+    m.keep(one)
+    assert api('kept')[0][0] == 'alone'
+    d['pages'] = [one, one]
+    m.keep(d)
+    idle()
+    api('page_set', d, ('pages', 1, 1), 'twice')
+    assert one[1] == 'twice'
+    del d['pages'], one
+    idle()
+    m.take()
+
+def handed_over():
+    # The inner list goes out by itself, and C writes in it then.
+    d = made()
+    one = d['pages'][7]
+    for turn in range(100):
+        m.hold(one)
+        m.poke(turn % 64, turn)
+        assert one[turn % 64] == turn == api('page_get', d, ('pages', 7, turn % 64))
+        if turn % 30 == 0:
+            idle(70)
+    m.start()
+    idle()
+    api('page_set', d, ('pages', 7, 3), 'end')
+    assert one[3] == 'end'
+    m.take()
+
+def nested():
+    inner = [[0] * 40 for _ in range(10)]
+    d = api('dict_new', 'pages', [inner, [inner, inner]] + [[0] * 300])
+    m.keep(d)
+    api('lent', d, 'pages')
+    idle()
+    api('page_set', d, ('pages', 1, 1), [5])
+    assert d['pages'][1] == [inner, [5]]
+    d['pages'][0][3][2] = 9
+    assert api('page_get', d, ('pages', 0, 3))[2] == 9
+    d['pages'].append(d['pages'])
+    idle()
+    d['pages'].pop()
+    idle()
+    m.take()
+
+import gc
+for f in written_through_the_outer, kept_by_c, changed_by_the_vm, handed_over, nested:
+    f()
+    gc.collect()
+    idle()
+    f()
+";
+
 const LISTS_THAT_A_DICTIONARY_KEEPS: &str = "
 api = m.api
 def idle():
@@ -3668,6 +4094,14 @@ fn values_that_an_extension_builds_and_keeps() {
             "lists_that_a_dictionary_keeps",
             LISTS_THAT_A_DICTIONARY_KEEPS,
         ),
+        (
+            "lists_in_a_list_that_a_dictionary_keeps",
+            LISTS_IN_A_LIST_THAT_A_DICTIONARY_KEEPS,
+        ),
+        ("what_changes_while_c_asks", WHAT_CHANGES_WHILE_C_ASKS),
+        ("classes_as_keys", CLASSES_AS_KEYS),
+        ("all_of_a_sequence", ALL_OF_A_SEQUENCE),
+        ("fresh_ones_in_fresh_ones", FRESH_ONES_IN_FRESH_ONES),
         ("checks_and_conversions", CHECKS_AND_CONVERSIONS),
         (
             "functions_of_the_extensions_own",

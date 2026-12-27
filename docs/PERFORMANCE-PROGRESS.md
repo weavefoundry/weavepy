@@ -12345,6 +12345,31 @@ branch and pull request.
     `WindowsError` was missing, and so were `closesocket`, `send`, and
     `recv` for multiprocessing. A test compared a C `long` with a 64-bit
     number and didn't compile.
+  - Batch 164 (2026-12-27): lists that go to C, and pytest. Turning a list
+    into C's form compared all of it again after each item that C read, so
+    `np.array` of a thousand strings took 27 times CPython's time; it now
+    takes 2.5 times. NumPy times in microseconds on the Mac, CPython
+    3.14's in parentheses: a list of strings 6,288 to 584 (231), of
+    booleans 323 to 121 (93), a fresh list 413 to 163 (155), a fresh list
+    of lists 496 to 307 (114), and the rows of an array iterated 142 to 96
+    (38). Over 78 small NumPy operations the mean is 1.73 times CPython's
+    instructions, from 1.77. charset-normalizer went from 4.16 times to
+    3.83.
+  - A test run by pytest takes 7 percent fewer instructions, but still
+    about 2.2 times CPython's time, for what the processor waits on the
+    larger code. `marshal.load` made a system call for each item, a syntax
+    tree with `...` in it took 3.8 times CPython's instructions to compile
+    (now 1.2), and a function with annotations 2.4 times to make (now
+    0.93).
+  - Faults fixed. What C wrote to a list with a macro wasn't seen by Python
+    code that it then called, and a later write by Python could be lost.
+    A slot past a list's end was taken for a held reference, which made
+    the count of its object wrong. `issubclass` from C went by the old
+    bases after `__bases__` was assigned. `marshal.load` from a closed
+    file raised `EOFError`.
+  - The checks for what C wrote cost something where C calls Python often:
+    YAML takes 6 to 9 percent more instructions (loading 2.03 times
+    CPython's, dumping 2.52).
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over
   CPython's.

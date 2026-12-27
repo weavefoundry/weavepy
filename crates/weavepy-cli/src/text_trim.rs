@@ -47,7 +47,11 @@
 //!   that grows by itself releases nothing, and neither does a program
 //!   that has settled;
 //! - and the last release was a while ago, twice as long as the one before
-//!   it was from its own, from [`FIRST_WAIT`] up.
+//!   it was from its own, from [`FIRST_WAIT`] up, and long enough that all
+//!   of them so far, and one more, are a small part of the process's time
+//!   (see [`SHARE`]). A program that spends its first second running ever
+//!   new code (a test runner that collects) gets most of what each release
+//!   frees back at once.
 //!
 //! Most programs that live that long so release once: a millisecond or two
 //! after their last import, or when they turn [`FIRST_AFTER`] old.
@@ -85,6 +89,12 @@ const FIRST_AFTER: u64 = 100_000;
 /// [`LONGEST_WAIT`].
 const FIRST_WAIT: u64 = 16_000;
 const LONGEST_WAIT: u64 = 30_000_000;
+
+/// What a release costs, in microseconds a mebibyte given back (a soft fault
+/// for each page of it that comes back), and how many times that the
+/// process's age is at the next one.
+const COST_PER_MIB: u64 = 400;
+const SHARE: u64 = 50;
 
 /// How long after an import last started or finished a release waits, in
 /// microseconds, when no module body is running: long enough to tell the
@@ -144,6 +154,8 @@ static IMPORTS: AtomicUsize = AtomicUsize::new(0);
 /// wait after it.
 static NEXT_TIME: AtomicU64 = AtomicU64::new(FIRST_AFTER);
 static NEXT_WAIT: AtomicU64 = AtomicU64::new(FIRST_WAIT);
+/// What the releases so far have cost, in microseconds.
+static SPENT: AtomicU64 = AtomicU64::new(0);
 /// See [`QUIET`] and [`WORTH`] (tuning aids set them).
 static QUIET_FOR: AtomicU64 = AtomicU64::new(QUIET);
 static WORTH_OF: AtomicUsize = AtomicUsize::new(WORTH);
@@ -408,7 +420,9 @@ pub(crate) fn grown(resident: Resident, at: u64, imports: weavepy_vm::ImportActi
     FILES_LEFT.store(now.files, Ordering::Relaxed);
     IMPORTS.store(imports.events, Ordering::Relaxed);
     SETTLED.store(false, Ordering::Relaxed);
-    NEXT_TIME.store(at + wait, Ordering::Relaxed);
+    let cost = ((files.saturating_sub(now.files) as u64 >> 10) * COST_PER_MIB) >> 10;
+    let spent = SPENT.fetch_add(cost, Ordering::Relaxed) + cost;
+    NEXT_TIME.store((at + wait).max((spent + cost) * SHARE), Ordering::Relaxed);
     NEXT_WAIT.store(wait.saturating_mul(2).min(LONGEST_WAIT), Ordering::Relaxed);
     BUSY.store(false, Ordering::Release);
 }

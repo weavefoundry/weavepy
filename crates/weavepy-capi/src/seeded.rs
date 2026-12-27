@@ -15,7 +15,9 @@
 //! list that C has no reference to any more is asleep: only a dictionary
 //! that C put it in still holds its struct (the `__all__` that each of
 //! Cython's modules makes), so nothing writes in it until the struct
-//! goes out again, which wakes it.
+//! goes out again, which wakes it. The lists in a list that sleeps so sleep
+//! with it (a module's table of pages of some hundred items): C finds those
+//! only through that list, and while it is awake they are compared with it.
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -59,19 +61,30 @@ const _: () = assert!(std::mem::size_of::<Object>().is_multiple_of(std::mem::siz
 /// The words of one element: C's pointer, and the VM's value.
 const EACH: usize = 1 + VALUE_WORDS;
 
+/// How many awake lists are looked at one by one in the middle of a call.
+const MANY: usize = 64;
+
 /// A list whose sides agree with its digests, word for word.
 struct Settled {
     p: usize,
     base: usize,
     len: usize,
     /// The pointers in `ob_item`, and then the words of the VM's elements,
-    /// for a list of up to [`FEW`]; the others' are in `more`.
+    /// for a list of up to [`FEW`]; the others' are in `pointers` and
+    /// `values`.
     few: [u64; FEW * EACH],
-    more: Box<[u64]>,
+    pointers: Vec<u64>,
+    values: Vec<u64>,
     /// The VM's list was watched when it was last looked at.
     watched: bool,
     /// See [`Seeded::doze`].
     asleep: bool,
+    /// The lists in this one that sleep for as long as it does (some may
+    /// have left since: see [`Seeded::kin`]), and for one of those, which
+    /// list has it, and how many times. Only one level of them.
+    kids: Vec<usize>,
+    parent: usize,
+    times: u32,
 }
 
 /// How many lists the VM may have changed without [`watched_written`] saying
@@ -129,31 +142,36 @@ impl Settled {
             Object::List(rc) if rc.watch());
     }
 
-    /// Put the list to sleep if only dictionaries have its struct: whether
-    /// it was awake, and is no more.
+    /// Whether only dictionaries have its struct, and the list that it
+    /// sleeps with.
     ///
     /// # Safety
     /// As [`Self::still_watched`]'s.
-    unsafe fn may_sleep(&mut self) -> bool {
+    #[inline]
+    unsafe fn out_of_reach(&self) -> bool {
         let p = self.p as *mut PyObject;
-        let pre = unsafe { &mut *prefix_of(p) };
-        let may = !self.asleep
-            && pre.kept_by_dicts != 0
-            && pre.kept_by_dicts != u8::MAX
-            && unsafe { (*p).ob_refcnt } == PySsizeT::from(pre.kept_by_dicts);
-        if may {
-            self.asleep = true;
-            pre.asleep = true;
-        }
-        may
+        let dicts = unsafe { (*prefix_of(p)).kept_by_dicts };
+        let kept = PySsizeT::from(dicts) + self.times as PySsizeT;
+        kept != 0 && dicts != u8::MAX && unsafe { (*p).ob_refcnt } == kept
     }
 
+    /// The pointers that the buffer had.
     #[inline(always)]
-    fn words(&self) -> &[u64] {
+    fn pointers(&self) -> &[u64] {
         if self.len <= FEW {
-            &self.few[..self.len * EACH]
+            &self.few[..self.len]
         } else {
-            &self.more
+            &self.pointers
+        }
+    }
+
+    /// The words of the VM's elements.
+    #[inline(always)]
+    fn values(&self) -> &[u64] {
+        if self.len <= FEW {
+            &self.few[self.len..self.len * EACH]
+        } else {
+            &self.values
         }
     }
 
@@ -175,7 +193,7 @@ impl Settled {
     /// The buffer must be live, and as long.
     #[inline(always)]
     unsafe fn same_pointers(&self) -> bool {
-        let (at, words) = (self.base as *const u64, &self.words()[..self.len]);
+        let (at, words) = (self.base as *const u64, self.pointers());
         if self.len <= FEW {
             return unsafe { same_words(at, words) };
         }
@@ -196,6 +214,16 @@ impl Settled {
         }
     }
 
+    /// Whether the VM's list is as long as it was, and one of up to `few`
+    /// items as it was.
+    ///
+    /// # Safety
+    /// As [`Self::items_agree`]'s.
+    #[inline(always)]
+    unsafe fn agrees_if_short(&self, few: usize) -> bool {
+        unsafe { self.length_agrees() && (self.len > few || self.items_agree()) }
+    }
+
     /// Whether the VM's side is as it was.
     ///
     /// # Safety
@@ -209,8 +237,7 @@ impl Settled {
         let Some(items) = (unsafe { rc.peek() }) else {
             return false;
         };
-        items.len() == self.len
-            && unsafe { same_words(items.as_ptr().cast(), &self.words()[self.len..]) }
+        items.len() == self.len && unsafe { same_words(items.as_ptr().cast(), self.values()) }
     }
 }
 
@@ -234,7 +261,15 @@ pub(crate) struct Seeded {
     woken: Vec<usize>,
     /// How many times [`Self::of_c_alone`] was asked.
     naps: u32,
+    /// How many more times [`Self::doze`] leaves [`Self::adopt`] out, and
+    /// how many it does when that finds nothing.
+    adopt_in: u32,
+    adopt_wait: u32,
 }
+
+/// How many items the lists that are awake have, all told, before
+/// [`Seeded::adopt`] looks for some that needn't be.
+const ADOPT_FROM: usize = 256;
 
 impl Seeded {
     #[inline]
@@ -305,18 +340,21 @@ impl Seeded {
     /// Take the list at `place` out of its row; the last one takes its place.
     fn leave(&mut self, place: usize, settled: bool) {
         let mut place = place;
+        let (mut orphans, mut left) = (Vec::new(), 0);
         let moved = if settled {
             if !self.settled[place].asleep {
                 self.awake -= 1;
                 self.trade(place, self.awake);
                 place = self.awake;
             }
-            let gone = self.settled.swap_remove(place);
+            let mut gone = self.settled.swap_remove(place);
             self.unwatched -= usize::from(!gone.watched);
             if gone.asleep {
                 // SAFETY: a list is forgotten before its struct goes.
                 unsafe { (*prefix_of(gone.p as *mut PyObject)).asleep = false };
             }
+            orphans = std::mem::take(&mut gone.kids);
+            left = gone.p;
             self.settled.get(place).map(|s| s.p)
         } else {
             self.loose.swap_remove(place);
@@ -325,7 +363,30 @@ impl Seeded {
         if let Some(st) = moved.and_then(|p| self.lists.get_mut(&p)) {
             st.place = place;
         }
+        if !orphans.is_empty() {
+            self.let_go(left, orphans);
+        }
         self.publish();
+    }
+
+    /// The place of the list `kid`, if it still sleeps with the list `p`.
+    #[inline]
+    fn kin(&self, p: usize, kid: usize) -> Option<usize> {
+        let st = self.lists.get(&kid).filter(|st| st.settled)?;
+        let s = &self.settled[st.place];
+        (s.asleep && s.parent == p).then_some(st.place)
+    }
+
+    /// The lists `kids` of the list `p` stand for themselves from here on.
+    fn let_go(&mut self, p: usize, kids: Vec<usize>) {
+        for kid in kids {
+            if let Some(place) = self.kin(p, kid) {
+                let s = &mut self.settled[place];
+                (s.parent, s.times) = (0, 0);
+                // SAFETY: a list is forgotten before its struct goes.
+                unsafe { self.wake(kid as *mut PyObject) };
+            }
+        }
     }
 
     /// Have two settled lists change places.
@@ -346,10 +407,101 @@ impl Seeded {
     /// # Safety
     /// As [`Self::items_agree`]'s.
     unsafe fn may_sleep(&mut self, place: usize) {
-        if unsafe { self.settled[place].may_sleep() } {
-            self.awake -= 1;
-            self.trade(place, self.awake);
+        let s = &self.settled[place];
+        let (p, parent) = (s.p, s.parent);
+        if s.asleep || !unsafe { s.out_of_reach() } {
+            return;
         }
+        if parent != 0 {
+            let up = self.lists.get(&parent).filter(|st| st.settled);
+            if !up.is_some_and(|st| self.settled[st.place].asleep) {
+                return;
+            }
+        }
+        // (C may have taken one of those in it, and kept it.)
+        if !s.kids.is_empty() {
+            let mut kids = std::mem::take(&mut self.settled[place].kids);
+            let mut taken = Vec::new();
+            kids.retain(|&kid| {
+                let Some(at) = self.kin(p, kid) else {
+                    return false;
+                };
+                let stays = unsafe { self.settled[at].out_of_reach() };
+                if !stays {
+                    taken.push(kid);
+                }
+                stays
+            });
+            self.settled[place].kids = kids;
+            // (Waking them moves no list that is awake.)
+            self.let_go(p, taken);
+        }
+        let s = &mut self.settled[place];
+        s.asleep = true;
+        unsafe { (*prefix_of(p as *mut PyObject)).asleep = true };
+        self.awake -= 1;
+        self.trade(place, self.awake);
+    }
+
+    /// Have the lists that only a sleeping list has sleep with it. One that
+    /// was found so waits for [`Self::doze`] to look at it again.
+    ///
+    /// # Safety
+    /// As [`Self::doze`]'s.
+    #[inline(never)]
+    unsafe fn adopt(&mut self) {
+        if self.adopt_in != 0 {
+            self.adopt_in -= 1;
+            return;
+        }
+        let awake = self.settled[..self.awake].iter().map(|s| s.len);
+        if awake.sum::<usize>() < ADOPT_FROM {
+            return;
+        }
+        // Which list has each, and how often (0: more than one does).
+        let mut found: FxHashMap<usize, (usize, u32)> = FxHashMap::default();
+        let none = crate::singletons::none_ptr() as usize as u64;
+        for s in self.settled[self.awake..].iter().filter(|s| s.parent == 0) {
+            for &w in s.pointers().iter().filter(|&&w| w != none) {
+                let kid = w as usize;
+                let Some(st) = self.lists.get(&kid).filter(|st| st.settled) else {
+                    continue;
+                };
+                let k = &self.settled[st.place];
+                if k.asleep || k.parent != 0 || !k.kids.is_empty() {
+                    continue;
+                }
+                let had = found.entry(kid).or_insert((s.p, 0));
+                if had.0 == s.p {
+                    had.1 += 1;
+                } else {
+                    *had = (0, 0);
+                }
+            }
+        }
+        let mut some = false;
+        for (kid, (parent, times)) in found {
+            if times == 0 {
+                continue;
+            }
+            let place = self.lists[&kid].place;
+            let s = &mut self.settled[place];
+            (s.parent, s.times) = (parent, times);
+            if unsafe { s.out_of_reach() } {
+                some = true;
+                let up = self.lists[&parent].place;
+                self.settled[up].kids.push(kid);
+                unsafe { self.may_sleep(place) };
+            } else {
+                (s.parent, s.times) = (0, 0);
+            }
+        }
+        self.adopt_wait = if some {
+            0
+        } else {
+            (self.adopt_wait * 2 + 1).min(1023)
+        };
+        self.adopt_in = self.adopt_wait;
     }
 
     /// Keep both sides of the list `p`, `items` and its buffer, which agree
@@ -374,35 +526,40 @@ impl Seeded {
             return;
         }
         let vm = items.as_ptr().cast::<u64>();
-        let words = (0..len)
-            .map(|i| unsafe { *base.add(i) } as usize as u64)
-            .chain((0..len * VALUE_WORDS).map(|i| unsafe { std::ptr::read_volatile(vm.add(i)) }));
+        let pointers = (0..len).map(|i| unsafe { *base.add(i) } as usize as u64);
+        let values = (0..len * VALUE_WORDS).map(|i| unsafe { std::ptr::read_volatile(vm.add(i)) });
         let mut few = [0; FEW * EACH];
-        let more = if len <= FEW {
-            for (to, w) in few.iter_mut().zip(words) {
+        let (pointers, values) = if len <= FEW {
+            for (to, w) in few.iter_mut().zip(pointers.chain(values)) {
                 *to = w;
             }
-            Box::default()
+            (Vec::new(), Vec::new())
         } else {
-            words.collect()
+            (pointers.collect(), values.collect())
         };
         let mut kept = Settled {
             p: p as usize,
             base: base as usize,
             len,
             few,
-            more,
+            pointers,
+            values,
             watched: false,
             asleep: false,
+            kids: Vec::new(),
+            parent: 0,
+            times: 0,
         };
         unsafe { kept.watch() };
         let (place, settled) = (st.place, st.settled);
         if settled {
             let had = &mut self.settled[place];
             kept.asleep = had.asleep;
+            (kept.parent, kept.times) = (had.parent, had.times);
             self.unwatched += usize::from(!kept.watched);
             self.unwatched -= usize::from(!had.watched);
-            *had = kept;
+            let had = std::mem::replace(had, kept);
+            self.let_go(had.p, had.kids);
             self.publish();
             return;
         }
@@ -416,6 +573,44 @@ impl Seeded {
             self.awake += 1;
         }
         self.publish();
+    }
+
+    /// The list `p` had `had` items, both sides of which agreed, and has got
+    /// the rest of `items` on both, whose digests are `vm` and `c`: whether
+    /// that is noted, and the VM's list watched. (It wasn't written to
+    /// otherwise.)
+    ///
+    /// # Safety
+    /// As [`Self::settle`]'s.
+    pub(crate) unsafe fn appended(
+        &mut self,
+        p: *mut PyObject,
+        had: usize,
+        items: &[Object],
+        vm: Digest,
+        c: Digest,
+    ) -> bool {
+        let Some(st) = self.lists.get_mut(&(p as usize)).filter(|st| st.settled) else {
+            return false;
+        };
+        let s = &mut self.settled[st.place];
+        let base = unsafe { (*(p as *const PyListObject)).ob_item };
+        if had <= FEW || s.len != had || s.base != base as usize || items.len() > LONGEST {
+            return false;
+        }
+        (st.rc_fp, st.c_ptrs) = (Some(vm), c);
+        let first = items[had..].as_ptr().cast::<u64>();
+        let words = (items.len() - had) * VALUE_WORDS;
+        s.pointers
+            .extend((had..items.len()).map(|i| unsafe { *base.add(i) } as usize as u64));
+        s.values
+            .extend((0..words).map(|i| unsafe { std::ptr::read_volatile(first.add(i)) }));
+        s.len = items.len();
+        self.unwatched -= usize::from(!s.watched);
+        unsafe { s.watch() };
+        self.unwatched += usize::from(!s.watched);
+        self.publish();
+        true
     }
 
     /// Whether the VM's side of every list is known to be as it was: what C
@@ -461,6 +656,7 @@ impl Seeded {
         for place in (0..self.awake).rev() {
             unsafe { self.may_sleep(place) };
         }
+        unsafe { self.adopt() };
         self.publish();
     }
 
@@ -517,6 +713,8 @@ impl Seeded {
         let s = &mut self.settled[place];
         if s.asleep {
             s.asleep = false;
+            // (Out by itself, not with the list that has it.)
+            (s.parent, s.times) = (0, 0);
             self.trade(place, self.awake);
             self.awake += 1;
             self.woken.push(p as usize);
@@ -558,12 +756,21 @@ impl Seeded {
             .is_some_and(|st| st.settled && unsafe { self.settled[st.place].still_watched() })
     }
 
-    /// Whether every settled list of the VM's is as long as it was.
+    /// Whether a write to the VM's list of `p` is only known here by its
+    /// being watched no more.
+    pub(crate) fn goes_by_watch(&self, p: usize) -> bool {
+        self.lists
+            .get(&p)
+            .is_some_and(|st| st.settled && self.settled[st.place].watched)
+    }
+
+    /// Whether every settled list of the VM's is as long as it was, and one
+    /// of up to `few` items as it was altogether.
     ///
     /// # Safety
     /// As [`Self::items_agree`]'s.
     #[inline]
-    pub(crate) unsafe fn lengths_agree(&mut self) -> bool {
+    pub(crate) unsafe fn short_ones_agree(&mut self, few: usize) -> bool {
         if take_watched_written_since() || self.unwatched != 0 {
             let written = self
                 .settled
@@ -576,7 +783,7 @@ impl Seeded {
             self.lists
                 .get(p)
                 .filter(|st| st.settled)
-                .is_none_or(|st| unsafe { self.settled[st.place].length_agrees() })
+                .is_none_or(|st| unsafe { self.settled[st.place].agrees_if_short(few) })
         })
     }
 
@@ -584,12 +791,88 @@ impl Seeded {
     ///
     /// # Safety
     /// As [`Self::items_agree`]'s.
-    pub(crate) unsafe fn other_lengths(&self) -> Vec<usize> {
+    pub(crate) unsafe fn others(&self, few: usize) -> Vec<usize> {
         self.settled
             .iter()
-            .filter(|s| !unsafe { s.length_agrees() })
+            .filter(|s| !unsafe { s.agrees_if_short(few) })
             .map(|s| s.p)
             .collect()
+    }
+
+    /// The first few of the lists whose digests have to be worked out.
+    pub(crate) fn some_loose(&self) -> Vec<usize> {
+        self.loose.iter().copied().take(8).collect()
+    }
+
+    /// Whether C's side is as it was of the lists that C may have written in,
+    /// if they are few and short, with up to `few` items in all.
+    ///
+    /// # Safety
+    /// Every list must be live.
+    #[inline(always)]
+    pub(crate) unsafe fn few_agree(&self, few: usize) -> Option<bool> {
+        if !self.loose.is_empty() || self.awake > 8 {
+            return None;
+        }
+        let (mut n, mut same) = (0, true);
+        for s in &self.settled[..self.awake] {
+            n += s.len;
+            if n > few || !s.kids.is_empty() {
+                return None;
+            }
+            let list = unsafe { &*(s.p as *const PyListObject) };
+            same &= list.ob_base.ob_size == s.len as PySsizeT
+                && list.ob_item as usize == s.base
+                && unsafe { same_words(s.base as *const u64, s.pointers()) };
+        }
+        Some(same)
+    }
+
+    /// The lists that C has written in, or may have, of those that it can
+    /// have written in and that are [worth a
+    /// look](crate::kept::worth_a_look); and those of the others that are
+    /// longer than they were.
+    ///
+    /// # Safety
+    /// Every list must be live.
+    #[inline(never)]
+    pub(crate) unsafe fn maybe_written(&self) -> (Vec<usize>, Vec<usize>) {
+        let (mut out, mut longer) = (Vec::new(), Vec::new());
+        // (Many are looked at together, if at all.)
+        let many = self.awake > MANY;
+        if many {
+            let items = self.settled[..self.awake].iter().map(|s| s.len).sum();
+            if !crate::kept::due(items) {
+                return (out, longer);
+            }
+        }
+        for s in &self.settled[..self.awake] {
+            let items = s.len + s.kids.len() * FEW;
+            if many || unsafe { crate::kept::worth_a_look(s.p as *mut PyObject, items) } {
+                if !unsafe { s.buffer_agrees() } {
+                    out.push(s.p);
+                }
+                for &kid in &s.kids {
+                    if let Some(at) = self.kin(s.p, kid) {
+                        if !unsafe { self.settled[at].buffer_agrees() } {
+                            out.push(kid);
+                        }
+                    }
+                }
+            } else if unsafe { crate::mirror::list_len(s.p as *mut PyObject) } > s.len {
+                longer.push(s.p);
+            }
+        }
+        for &p in self.loose.iter().take(MANY) {
+            let list = p as *mut PyObject;
+            let items = unsafe { crate::mirror::list_len(list) };
+            if unsafe { crate::kept::worth_a_look(list, items) } {
+                out.push(p);
+            } else if self.lists.get(&p).is_some_and(|st| items > st.c_ptrs.1) {
+                longer.push(p);
+            }
+        }
+        (out, longer)
     }
 
     /// Whether C's side of every list is known to be as it was.
@@ -601,7 +884,20 @@ impl Seeded {
         self.loose.is_empty()
             && self.settled[..self.awake]
                 .iter()
-                .all(|s| unsafe { s.buffer_agrees() })
+                .all(|s| unsafe { s.buffer_agrees() && self.kids_agree(s) })
+    }
+
+    /// Whether C's side is as it was of each list that is asleep but for `s`,
+    /// which has it and is awake.
+    ///
+    /// # Safety
+    /// As [`Self::buffers_agree`]'s.
+    #[inline]
+    unsafe fn kids_agree(&self, s: &Settled) -> bool {
+        s.kids.iter().all(|&kid| {
+            self.kin(s.p, kid)
+                .is_none_or(|at| unsafe { self.settled[at].buffer_agrees() })
+        })
     }
 
     /// What there is, for `WEAVEPY_TRACE_LISTSYNC`.
@@ -631,6 +927,15 @@ impl Seeded {
         }
     }
 
+    /// Whether the list that has `s` is awake.
+    fn parent_awake(&self, s: &Settled) -> bool {
+        s.parent != 0
+            && self
+                .lists
+                .get(&s.parent)
+                .is_some_and(|st| !st.settled || !self.settled[st.place].asleep)
+    }
+
     /// The lists that [`Self::items_agree`] can't answer for, or with
     /// `buffers` [`Self::buffers_agree`].
     ///
@@ -639,7 +944,7 @@ impl Seeded {
     pub(crate) unsafe fn to_compare(&self, buffers: bool) -> Vec<usize> {
         let changed = self.settled.iter().filter(|s| {
             !if buffers {
-                s.asleep || unsafe { s.buffer_agrees() }
+                s.asleep && !self.parent_awake(s) || unsafe { s.buffer_agrees() }
             } else {
                 unsafe { s.still_watched() || s.items_agree() }
             }
@@ -688,9 +993,13 @@ mod tests {
                 base: 0,
                 len: 0,
                 few: [0; FEW * EACH],
-                more: Box::default(),
+                pointers: Vec::new(),
+                values: Vec::new(),
                 watched: false,
                 asleep: false,
+                kids: Vec::new(),
+                parent: 0,
+                times: 0,
             });
             t.trade(t.settled.len() - 1, t.awake);
             t.awake += 1;

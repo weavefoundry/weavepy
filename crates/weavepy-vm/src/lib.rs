@@ -36909,7 +36909,7 @@ impl Interpreter {
                         let v = stack.pop().expect("checked above");
                         self.release(v);
                     }
-                    let obj = new_function(
+                    let mut obj = new_function(
                         code,
                         globals,
                         builtins,
@@ -36918,6 +36918,23 @@ impl Interpreter {
                         closure.unwrap_or_default(),
                         None,
                     );
+                    // Keyword-only defaults and `__annotate__`.
+                    while let Some(next) = instrs.get(pc + 1 + k) {
+                        let fits = next.op == OpCode::SetFunctionAttribute
+                            && matches!(
+                                (next.arg, stack.last()),
+                                (0x02, Some(Object::Dict(_))) | (0x10, Some(Object::Function(_)))
+                            );
+                        if !fits {
+                            break;
+                        }
+                        let value = stack.pop().expect("checked above");
+                        obj = match set_function_attribute(obj, value, next.arg) {
+                            Ok(f) => f,
+                            Err(_) => unreachable!("a function just made is its maker's alone"),
+                        };
+                        k += 1;
+                    }
                     stack.push(obj);
                     last = pc + k;
                     pc += 1 + k;
@@ -41340,6 +41357,44 @@ impl Interpreter {
         Some(r.map(|v| (!matches!(v, Object::Unbound)).then_some(v)))
     }
 
+    /// The items of the fresh iterator by index `it` over an extension type's
+    /// instance, which only the caller has, each read as [`Self::ext_item`]
+    /// reads it, with no step of the iterator's. `None` touches nothing.
+    fn drain_ext_seqiter(it: &Object, out: &mut Vec<Object>) -> Option<Result<(), RuntimeError>> {
+        let Object::Instance(inst) = it else {
+            return None;
+        };
+        if Rc::strong_count(inst) != 1 || crate::trace::any_watchers_active() {
+            return None;
+        }
+        let (seq, mut index) = ext_seqiter_at(inst)?;
+        if index < 0 {
+            return None;
+        }
+        let mut d = Self::ext_item_direct(&seq)?;
+        let mut args = [seq, Object::Int(index)];
+        loop {
+            match d.call(&args) {
+                Ok(Object::Unbound) => return Some(Ok(())),
+                Ok(v) => out.push(v),
+                Err(e) if ends_sequence(&e) => return Some(Ok(())),
+                Err(e) => return Some(Err(e)),
+            }
+            index += 1;
+            args[1] = Object::Int(index);
+            // (What the item ran may have changed the class.)
+            if let Some(now) = Self::ext_item_direct(&args[0]) {
+                d = now;
+            } else {
+                // SAFETY: a store that runs no code.
+                if let Some([_, at]) = unsafe { seqiter_fields(inst, false) } {
+                    *at = Object::Int(index);
+                }
+                return None;
+            }
+        }
+    }
+
     /// The C slot for that, which takes the sequence and the index:
     /// `Unbound` past the last item.
     #[inline(always)]
@@ -44937,6 +44992,22 @@ impl Interpreter {
         let name: &str = name_obj;
         if crate::object::exotic_str_keys_possible() {
             return None;
+        }
+        // A dunder that the class is known to have no part in (see
+        // `default_lookup_misses`, which finds that out), nor the instance:
+        // NumPy asks for three of each object that it converts.
+        if let (Object::Instance(inst), Some(d)) = (recv, default) {
+            let cls = inst.cls_raw();
+            if name.starts_with("__")
+                && inst.native.get().is_none()
+                && !inst.c_body.is_struct()
+                && cls.native_kind.get() == 0
+                && cls.verdict_cached(crate::types::Verdict::AttrMissing, name) == Some(true)
+                && !cls.dunder(crate::types::Dunder::GetAttr).present()
+                && inst_dict_misses(inst, name)
+            {
+                return Some(d.clone());
+            }
         }
         // `getattr(x, "__class__")`: the class of a value that isn't an
         // instance or a class (as the full read answers first), and of an
@@ -61878,6 +61949,12 @@ impl Interpreter {
                         out.extend(items);
                         return Ok(out);
                     }
+                }
+                // An extension type's sequence by index (NumPy's arrays), by
+                // an iterator that nothing else has: its items by the C slot.
+                if let Some(ended) = Self::drain_ext_seqiter(&it, &mut out) {
+                    ended?;
+                    return Ok(out);
                 }
                 // A native `__next__` with a fast half (`struct.iter_unpack`'s
                 // iterator, an array's): its steps in a row, the half found
@@ -83003,6 +83080,7 @@ impl Interpreter {
         match result {
             Ok(mro) => {
                 *ty.mro.borrow_mut() = mro;
+                crate::rare_events::note_lineage_change();
                 ty.invalidate_getattribute_cache();
                 ty.invalidate_finalizer_cache();
                 ty.bump_attr_version();
@@ -83144,6 +83222,7 @@ impl Interpreter {
             for t in &affected {
                 let new_mro = self.compute_mro_for(t)?;
                 *t.mro.borrow_mut() = new_mro;
+                crate::rare_events::note_lineage_change();
             }
             Ok(())
         };
@@ -83169,6 +83248,7 @@ impl Interpreter {
                 for (t, m) in saved {
                     *t.mro.borrow_mut() = m;
                 }
+                crate::rare_events::note_lineage_change();
                 // Partially recomputed MROs may have been observed (and
                 // cached) before the rollback.
                 ty.bump_attr_version();
@@ -83190,6 +83270,7 @@ impl Interpreter {
         ty.invalidate_finalizer_cache();
         ty.bump_attr_version();
         crate::rare_events::bump(crate::rare_events::SET_BASES);
+        crate::rare_events::note_lineage_change();
         Ok(())
     }
 
@@ -118887,6 +118968,7 @@ fn set_function_attribute(func: Object, value: Object, flag: u32) -> Result<Obje
             // function. gh-137814: its `__qualname__` becomes
             // `<owner qualname>.__annotate__` (the code object
             // keeps the scope-derived `co_qualname`).
+            0x10 if note_annotate(f, &value) => {}
             0x10 => {
                 if let Object::Function(annotate) = &value {
                     let owner_qualname = f
@@ -118914,6 +118996,26 @@ fn set_function_attribute(func: Object, value: Object, flag: u32) -> Result<Obje
         gc_trace::track(&obj);
     }
     Ok(obj)
+}
+
+/// Note that `value` is to be `f`'s `__annotate__`, in the seeds of the two
+/// functions' slots: neither has been read yet, and few ever are. `false`,
+/// with nothing changed, when a table must hold it.
+fn note_annotate(f: &mut PyFunction, value: &Object) -> bool {
+    let Object::Function(annotate) = value else {
+        return false;
+    };
+    if !f.names_seeded() {
+        return false;
+    }
+    let mut seed = annotate.slot_seed.borrow_mut();
+    let (Some(seed), Some(own)) = (seed.as_mut(), f.slot_seed.get_mut()) else {
+        return false;
+    };
+    let owner = f.code.get_mut().qualname.clone();
+    seed.note(|seed| seed.owner = Some(owner));
+    own.note(|own| own.annotate = Some(value.clone()));
+    true
 }
 
 /// `MAKE_FUNCTION` with `flags`: the code object and the operands its
@@ -119014,7 +119116,7 @@ fn new_function(
         closure,
         attrs: RefCell::new(None),
         slots_raw: crate::sync::OnceBox::new(),
-        slot_seed: RefCell::new(Some(crate::object::LazySlots(module))),
+        slot_seed: RefCell::new(Some(crate::object::LazySlots::Plain(module))),
         gc_slot: crate::gc_trace::GcSlot::new(),
         defaults_override: crate::object::OverrideFlag::new(false),
         names_kept: crate::sync::Cell::new(0),
@@ -130052,6 +130154,25 @@ print(sliced('é😀z', 2))
         // Its loops exercise the generic helpers, however much of them
         // they are.
         weavepy_jit::admit_generic_loops();
+        // (The counts are of what this program does, whatever other tests
+        // have the process do meanwhile.)
+        const CHILD: &str = "WEAVEPY_NATIVE_CALL_SCRATCH_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::jit_native_call_scratch_survives_nested_calls_and_exits",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .expect("spawn native-call scratch test");
+            assert!(
+                status.success(),
+                "native-call scratch test failed: {status}"
+            );
+            return;
+        }
         let source = include_str!("../../../tests/regrtest/test_native_call_scratch.py");
         let (output, calls, _, deopts) = run_jit_native(source);
         assert_eq!(output, "native call scratch: ok\n");
