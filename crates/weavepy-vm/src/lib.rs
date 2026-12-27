@@ -12139,6 +12139,31 @@ impl Interpreter {
         Some((f, how))
     }
 
+    /// The builtin that a store to `inst`'s attribute calls: a property's
+    /// setter, or the `__set__` of another data descriptor, which comes
+    /// with it.
+    pub(crate) fn native_store_function(
+        code: &CodeObject,
+        inst: &PyInstance,
+        name_idx: u32,
+    ) -> Option<(Rc<crate::object::BuiltinFn>, Option<Object>)> {
+        let cls = inst.cls_raw();
+        if !Self::default_setattr(cls) || crate::object::exotic_str_keys_possible() {
+            return None;
+        }
+        match cls.lookup(code.names.get(name_idx as usize)?)? {
+            Object::Property(p) => match &*p.fset.try_borrow().ok()? {
+                Object::Builtin(b) => Some((b.clone(), None)),
+                _ => None,
+            },
+            Object::Instance(d) => match d.cls_raw().lookup("__set__") {
+                Some(Object::Builtin(b)) => Some((b, Some(Object::Instance(d)))),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// [`Self::store_attr_function`]'s lookups.
     fn store_attr_function_found(
         code: &CodeObject,
@@ -13638,6 +13663,29 @@ impl Interpreter {
         fill_unbound(locals, code.varnames.len());
         frame.pc = pc as u32 + 1;
         Some(self.inline_bind(frame, shell, pc, act, code, Object::Function(f), guard))
+    }
+
+    /// The builtin that `v`'s class has for the subscript method `name`, `v`
+    /// an instance with no built-in container behind it (a `ctypes` array's).
+    pub(crate) fn native_item_method(
+        v: &Object,
+        name: &str,
+    ) -> Option<Rc<crate::object::BuiltinFn>> {
+        let Object::Instance(i) = v else { return None };
+        if i.native.get().is_some()
+            || crate::gil::free_threading_enabled()
+            || crate::object::exotic_str_keys_possible()
+        {
+            return None;
+        }
+        let cls = i.cls_raw();
+        if cls.c_ext_ptr.get() != 0 {
+            return None;
+        }
+        match cls.lookup(name) {
+            Some(Object::Builtin(b)) if b.binds_instance => Some(b),
+            _ => None,
+        }
     }
 
     /// `container[key] = value` (the `STORE_SUBSCR` at `pc` of `frame`)
@@ -44267,7 +44315,15 @@ impl Interpreter {
             }
             Some(Ok(Some(v))) => Ok(v),
             Some(Err(e)) => Err(e),
-            None => self.subscr_get_public(&seq, &Object::Int(index)),
+            None => match Self::native_item_method(&seq, "__getitem__") {
+                Some(b) => {
+                    let _guard = crate::vm_singletons::publish_interpreter_ptr(
+                        std::ptr::from_mut::<Self>(self),
+                    );
+                    (b.call)(&[seq.clone(), Object::Int(index)])
+                }
+                None => self.subscr_get_public(&seq, &Object::Int(index)),
+            },
         };
         match item {
             Ok(v) => {
@@ -48036,8 +48092,18 @@ impl Interpreter {
         })
     }
 
-    /// Whether `cls`'s metaclass is `type` itself.
+    /// What makes an instance of `cls` whole (see
+    /// [`TypeObject::native_ctor`]), while the class and its metaclass are
+    /// as they were.
     #[inline]
+    pub(crate) fn native_ctor(cls: &TypeObject) -> Option<&Rc<crate::object::BuiltinFn>> {
+        let ver = cls.native_ctor_ver.get();
+        if ver == 0 || cls.attr_version.peek() != ver || !Self::metaclass_calls_like_type(cls) {
+            return None;
+        }
+        cls.native_ctor.get()
+    }
+
     /// Whether calling `cls` is `type.__call__`: its metaclass is `type`,
     /// or a Python subclass of it that doesn't replace `__call__`
     /// (`ABCMeta` doesn't; `EnumType` does).
@@ -61505,6 +61571,10 @@ impl Interpreter {
             }
             // An `xml.etree` element's children (`list(elem)`), likewise.
             if let Some(items) = crate::stdlib::elementtree_native::element_items(v) {
+                return Ok(items);
+            }
+            // A `ctypes` array's items.
+            if let Some(items) = crate::stdlib::ctypes_native::fast::items(v) {
                 return Ok(items);
             }
         }
@@ -78775,9 +78845,9 @@ impl Interpreter {
                 let itemsize = mv.itemsize.get();
                 let n = shape[0] as i64;
                 let (start_i, _stop, step, slicelen) = adjust_slice(n, slc)?;
-                let src: Vec<u8> = match &value {
-                    Object::Bytes(b) => b.to_vec(),
-                    Object::ByteArray(b) => b.borrow().clone(),
+                let src: std::borrow::Cow<'_, [u8]> = match &value {
+                    Object::Bytes(b) => b[..].into(),
+                    Object::ByteArray(b) => b.borrow().clone().into(),
                     Object::MemoryView(src) => {
                         if src.released.get() {
                             return Err(value_error(
@@ -78794,27 +78864,29 @@ impl Interpreter {
                                 "memoryview assignment: lvalue and rvalue have different structures",
                             ));
                         }
-                        src.to_bytes()
+                        src.to_bytes().into()
                     }
                     // Any other buffer-protocol exporter (`array.array`, a
                     // PEP 688 `__buffer__` class) supplies its bytes
                     // (test_memoryview.test_array_assign: `m[:] = new_a`).
-                    other => crate::builtins::bytes_argview(other).map_err(|_| {
-                        type_error(format!(
-                            "a bytes-like object is required, not '{}'",
-                            other.type_name()
-                        ))
-                    })?,
+                    other => crate::builtins::bytes_argview(other)
+                        .map_err(|_| {
+                            type_error(format!(
+                                "a bytes-like object is required, not '{}'",
+                                other.type_name()
+                            ))
+                        })?
+                        .into(),
                 };
                 if src.len() != slicelen as usize * itemsize {
                     return Err(value_error(
                         "memoryview assignment: lvalue and rvalue have different structures",
                     ));
                 }
-                // (A run of a plain view of bytes is written at once.)
+                // (A run of a contiguous view is written at once.)
                 if step == 1 && slicelen > 0 {
-                    if let Some((start, _)) = mv_plain_bytes(mv) {
-                        let at = start + start_i.max(0) as usize;
+                    if mv.is_c_contiguous() {
+                        let at = mv.start.get() + start_i.max(0) as usize * itemsize;
                         let stored = mv.buffer.with_write(|all| {
                             all.get_mut(at..at + src.len())
                                 .map(|run| run.copy_from_slice(&src))
@@ -80861,6 +80933,13 @@ impl Interpreter {
                 self.call(&bm.function, &combined, kwargs, outer_globals)
             }
             Object::Type(ty) => {
+                if let Some(make) = Self::native_ctor(ty) {
+                    let mut all = Vec::with_capacity(args.len() + 1);
+                    all.push(callable.clone());
+                    all.extend_from_slice(args);
+                    let make = Object::Builtin(make.clone());
+                    return self.call(&make, &all, kwargs, outer_globals);
+                }
                 // If the class's *metaclass* overrides `__call__`,
                 // dispatch through it so EnumMeta etc. can hook
                 // calls like `Color(3)`.
@@ -97476,8 +97555,8 @@ fn mv_slice_subview(
     Ok(mv_tracked_subview(sub))
 }
 
-/// A one-dimensional view of unsigned bytes in its derived layout (no
-/// stored shape, strides or suboffsets): where its first byte is in the
+/// A one-dimensional view of unsigned bytes that lie one after another (the
+/// derived layout, or one stored that says the same, a cast's): where its first byte is in the
 /// buffer, and how many it spans. (Whether the view is live is the
 /// caller's to check.)
 pub(crate) fn mv_plain_bytes(mv: &crate::object::PyMemoryView) -> Option<(usize, usize)> {
@@ -97486,8 +97565,9 @@ pub(crate) fn mv_plain_bytes(mv: &crate::object::PyMemoryView) -> Option<(usize,
     let plain = unsafe {
         mv.itemsize.get() == 1
             && !mv.zero_dim.get()
-            && mv.shape.peek()?.is_empty()
-            && mv.strides.peek()?.is_empty()
+            && matches!(mv.shape.peek()?[..], [] | [_])
+            && mv.shape.peek()?.iter().all(|n| *n == mv.len.get())
+            && matches!(mv.strides.peek()?[..], [] | [1])
             && mv.suboffsets.peek()?.is_empty()
             && mv.format.peek()?.as_str() == "B"
     };

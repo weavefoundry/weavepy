@@ -387,9 +387,23 @@ fn prod_from(seq: &Object, start: &Object) -> FastResult {
     plain_numbers(seq, |xs| {
         let mut int_acc: i64 = int_start;
         let mut flt: Option<f64> = flt_start;
-        for x in xs {
+        for (k, x) in xs.iter().enumerate() {
             match (flt, x) {
-                (None, Object::Int(i)) => int_acc = int_acc.checked_mul(*i)?,
+                (None, Object::Int(i)) => match int_acc.checked_mul(*i) {
+                    Some(v) => int_acc = v,
+                    // The ints that are left, by the factor.
+                    None => {
+                        let mut big = num_bigint::BigInt::from(int_acc);
+                        for x in &xs[k..] {
+                            match x {
+                                Object::Int(i) => big *= *i,
+                                Object::Long(b) => big *= &**b,
+                                _ => return None,
+                            }
+                        }
+                        return Some(Ok(Object::int_from_bigint(big)));
+                    }
+                },
                 (None, Object::Float(f)) => flt = Some(int_acc as f64 * f),
                 (Some(a), Object::Float(f)) => flt = Some(a * f),
                 (Some(a), Object::Int(i)) => flt = Some(a * *i as f64),

@@ -685,19 +685,12 @@ fn pointer_payload(
     }
     match payload {
         Object::None => Ok(0),
-        Object::Bytes(_) if code == 'z' => {
-            // CPython passes a pointer into the bytes object's *own* buffer
-            // (`ob_sval`, NUL-terminated), valid for the object's lifetime —
-            // and callees exploit that by stashing the pointer past the call
-            // (lxml's `adopt_external_document` `strcmp`s the capsule context
-            // set by an earlier `PyCapsule_SetContext(cap, b"destructor:…")`).
-            // A per-call temporary dangles for that pattern, so hand out a
-            // process-lifetime interned copy instead: one small allocation
-            // per distinct string, matching the usual "module-level constant"
-            // lifetime on the CPython side.
-            let mut buf = payload.as_bytes_view().unwrap_or_default();
-            buf.push(0); // C-string NUL terminator
-            Ok(interned_cstr(buf))
+        // The bytes themselves, which a zero follows: valid as long as the
+        // object, as CPython's `ob_sval` is (lxml's
+        // `adopt_external_document` `strcmp`s the capsule context an
+        // earlier `PyCapsule_SetContext(cap, b"destructor:…")` stashed).
+        Object::Bytes(b) if code == 'z' => {
+            Ok(crate::shared_value::SharedSlice::as_c_bytes(b) as usize)
         }
         Object::ByteArray(_) if code == 'z' => {
             // Mutable buffer: contents may differ per call, keep per-call.
@@ -715,9 +708,10 @@ fn pointer_payload(
                 buf.extend_from_slice(&cp.to_ne_bytes()[..wsize]);
             }
             buf.extend_from_slice(&0u32.to_ne_bytes()[..wsize]);
-            // Same lifetime hazard as the `'z'` arm (CPython's wchar
-            // conversion is cached on the str object for its lifetime).
-            Ok(interned_cstr(buf))
+            // (CPython too converts it for the call alone.)
+            let ptr = buf.as_ptr() as usize;
+            keep.push(buf);
+            Ok(ptr)
         }
         _ => payload
             .as_usize()
@@ -903,6 +897,130 @@ fn swap_ctypes_last_error() {
 // call_function
 // ----------------------------------------------------------------
 
+const FUNCFLAG_PYTHONAPI: i64 = 0x4;
+const FUNCFLAG_USE_ERRNO: i64 = 0x8;
+/// Meaningful on Windows only (GetLastError is a Win32 concept); elsewhere
+/// the bit is accepted and ignored, exactly like CPython's non-MS_WIN32
+/// build of `_call_function_pointer`.
+#[cfg(windows)]
+const FUNCFLAG_USE_LASTERROR: i64 = 0x10;
+
+/// Call the function at `addr` with the registers and stack given, under
+/// the function pointer's `flags`. Only a function of the Python API's
+/// (`PyDLL`'s) runs with the GIL held; other threads run during any other,
+/// and a callback takes it back ([`closure_dispatch`]).
+fn invoke(
+    addr: usize,
+    gpr: &[u64; 8],
+    fpr: &[u64; 8],
+    stack: &[u64],
+    nfpr: u64,
+    indirect: u64,
+    flags: i64,
+) -> native::RawRet {
+    let call = || {
+        let use_errno = flags & FUNCFLAG_USE_ERRNO != 0;
+        if use_errno {
+            swap_ctypes_errno();
+        }
+        // The LastError swap nests *inside* the errno swap, immediately
+        // around the call (callproc.c `_call_function_pointer`): no
+        // intervening code may run between the callee returning and the
+        // swap-out, or a stray Win32 call would clobber what it set.
+        #[cfg(windows)]
+        let use_last_error = flags & FUNCFLAG_USE_LASTERROR != 0;
+        #[cfg(windows)]
+        if use_last_error {
+            swap_ctypes_last_error();
+        }
+        // SAFETY: the caller's placement of the function's arguments, whose
+        // storage it keeps alive.
+        let r = unsafe { native::raw_call(addr, gpr, fpr, stack, nfpr, indirect) };
+        #[cfg(windows)]
+        if use_last_error {
+            swap_ctypes_last_error();
+        }
+        if use_errno {
+            swap_ctypes_errno();
+        }
+        r
+    };
+    if flags & FUNCFLAG_PYTHONAPI != 0 {
+        call()
+    } else {
+        crate::gil::allow_threads_then(call)
+    }
+}
+
+/// The places of a call's arguments, all of them scalars, worked out ahead
+/// of it.
+pub(super) struct ScalarCall {
+    args: Vec<(Cls, Slot)>,
+    stack_words: usize,
+    nfpr: u64,
+}
+
+impl ScalarCall {
+    /// `None` when a code has no register class here.
+    pub(super) fn new(codes: &[char]) -> Option<Self> {
+        if !native::SUPPORTED {
+            return None;
+        }
+        let classes: Vec<Cls> = codes.iter().map(|&c| classify(c)).collect::<Option<_>>()?;
+        let tys: Vec<ArgTy> = classes.iter().map(|&c| ArgTy::Scalar(c)).collect();
+        let mut call = Self {
+            args: Vec::with_capacity(codes.len()),
+            stack_words: 0,
+            nfpr: 0,
+        };
+        for (cls, place) in classes
+            .into_iter()
+            .zip(assign_places(&tys, tys.len(), false))
+        {
+            let Place::Scalar(slot) = place else {
+                return None;
+            };
+            match slot {
+                Slot::Stack(w) => call.stack_words = call.stack_words.max(w + 1),
+                Slot::Fpr(r) => call.nfpr = call.nfpr.max(r as u64 + 1),
+                Slot::Gpr(_) => {}
+            }
+            call.args.push((cls, slot));
+        }
+        Some(call)
+    }
+
+    /// Call the function at `addr` with arguments whose low-order bits are
+    /// `bits`; the bits of its result, one of type `ret`.
+    pub(super) fn run(&self, addr: usize, bits: &[u64], ret: char, flags: i64) -> u64 {
+        let mut gpr = [0u64; 8];
+        let mut fpr = [0u64; 8];
+        let mut stack = vec![0u64; self.stack_words];
+        for (&(cls, slot), &v) in self.args.iter().zip(bits) {
+            let v = match cls {
+                Cls::Int { size, signed } => widen_int(v, size, signed),
+                _ => v,
+            };
+            match slot {
+                Slot::Gpr(r) => gpr[r] = v,
+                Slot::Fpr(r) => {
+                    fpr[r] = v;
+                    // (Win64's varargs rule: see `b_call_function`.)
+                    if WIN64 {
+                        gpr[r] = v;
+                    }
+                }
+                Slot::Stack(w) => stack[w] = v,
+            }
+        }
+        let got = invoke(addr, &gpr, &fpr, &stack, self.nfpr, 0, flags);
+        match classify(ret) {
+            Some(Cls::F32 | Cls::F64) => got.fpr[0],
+            _ => got.gpr[0],
+        }
+    }
+}
+
 pub(super) fn b_call_function(args: &[Object]) -> Result<Object, RuntimeError> {
     let addr = super::arg_usize(args, 0)?;
     if addr == 0 {
@@ -930,17 +1048,6 @@ pub(super) fn b_call_function(args: &[Object]) -> Result<Object, RuntimeError> {
         )));
     }
     let flags = args.get(4).and_then(Object::as_i64).unwrap_or(0);
-    const FUNCFLAG_USE_ERRNO: i64 = 0x8;
-    let use_errno = (flags & FUNCFLAG_USE_ERRNO) != 0;
-    // FUNCFLAG_USE_LASTERROR is meaningful on Windows only (GetLastError is
-    // a Win32 concept); elsewhere the bit is accepted and ignored, exactly
-    // like CPython's non-MS_WIN32 build of `_call_function_pointer`.
-    #[cfg(windows)]
-    let use_last_error = {
-        const FUNCFLAG_USE_LASTERROR: i64 = 0x10;
-        (flags & FUNCFLAG_USE_LASTERROR) != 0
-    };
-
     let n = code_objs.len();
     // Index of the first *variadic* argument (args past the declared
     // argtypes). Defaults to "all fixed" when the caller doesn't say —
@@ -1056,28 +1163,7 @@ pub(super) fn b_call_function(args: &[Object]) -> Result<Object, RuntimeError> {
         }
     }
 
-    let ret = unsafe {
-        if use_errno {
-            swap_ctypes_errno();
-        }
-        // The LastError swap nests *inside* the errno swap, immediately
-        // around the call (callproc.c `_call_function_pointer`): no
-        // intervening code may run between the callee returning and the
-        // swap-out, or a stray Win32 call would clobber what it set.
-        #[cfg(windows)]
-        if use_last_error {
-            swap_ctypes_last_error();
-        }
-        let r = native::raw_call(addr, &gpr, &fpr, &stack, nfpr, indirect);
-        #[cfg(windows)]
-        if use_last_error {
-            swap_ctypes_last_error();
-        }
-        if use_errno {
-            swap_ctypes_errno();
-        }
-        r
-    };
+    let ret = invoke(addr, &gpr, &fpr, &stack, nfpr, indirect, flags);
     // Keep the argument backing storage alive until the call has returned.
     drop(keep);
     drop(agg_copies);
@@ -1088,7 +1174,6 @@ pub(super) fn b_call_function(args: &[Object]) -> Result<Object, RuntimeError> {
     // raises whatever exception the callee left pending, whatever it
     // returned. `py_object` results still go through `steal_object` so a
     // NULL with nothing pending keeps its ValueError.
-    const FUNCFLAG_PYTHONAPI: i64 = 0x4;
     if (flags & FUNCFLAG_PYTHONAPI) != 0 && !(ret_is_object && ret.gpr[0] == 0) {
         if let Some(err) = crate::foreign::take_pending_error() {
             return Err(err);
@@ -1152,6 +1237,7 @@ struct ClosureData {
     callable: Object,
     arg_codes: Vec<char>,
     arg_tys: Vec<ArgTy>,
+    places: Vec<Place>,
     ret: Cls,
     /// `py_object` result: the Python return value is handed to the C
     /// caller as a new owned `PyObject*` (cfield.c `O_set`).
@@ -1257,12 +1343,15 @@ fn closure_dispatch(userdata: *mut c_void, regs: &native::ClosureRegs) {
         // result cells as-is.
         return;
     }
+    // The call that got here let the GIL go, or C made this one from a
+    // thread of its own.
+    let _gil = crate::gil::hold_gil();
     let data: &ClosureData = unsafe { &*(userdata as *const ClosureData) };
 
     // Closures (CFUNCTYPE) are never variadic: every arg is fixed, and a
     // callback result is always a scalar (CPython rejects aggregate
     // restypes for callbacks), so no hidden result pointer.
-    let places = assign_places(&data.arg_tys, data.arg_tys.len(), false);
+    let places = &data.places;
     let mut py_args: Vec<Object> = Vec::with_capacity(places.len());
     let read = |slot: Slot| unsafe {
         match slot {
@@ -1327,14 +1416,12 @@ fn closure_dispatch(userdata: *mut c_void, regs: &native::ClosureRegs) {
         py_args.push(unsafe { bits_to_object(cls, code, bits) });
     }
 
+    let call = |vm: &mut crate::Interpreter| vm.call_object(data.callable.clone(), &py_args, &[]);
     let outcome = match crate::vm_singletons::current_interpreter_ptr() {
-        Some(ptr) if !ptr.is_null() => {
-            let vm = unsafe { &mut *ptr };
-            vm.call_object(data.callable.clone(), &py_args, &[])
-        }
-        _ => Err(value_error(
-            "ctypes callback invoked with no active interpreter on this thread",
-        )),
+        // SAFETY: published by a frame live on this thread.
+        Some(ptr) => call(unsafe { &mut *ptr }),
+        // A thread that C started.
+        None => crate::stdlib::thread_real::on_foreign_thread(call),
     };
 
     let value = match outcome {
@@ -1389,6 +1476,7 @@ pub(super) fn b_create_closure(args: &[Object]) -> Result<Object, RuntimeError> 
     let data = Box::into_raw(Box::new(ClosureData {
         callable,
         arg_codes: codes,
+        places: assign_places(&tys, tys.len(), false),
         arg_tys: tys,
         ret,
         ret_is_object,

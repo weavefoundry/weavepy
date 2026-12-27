@@ -1819,6 +1819,37 @@ fn run_worker_job(job: Box<WorkerJob>) -> (Arc<RealLock>, bool) {
     )
 }
 
+std::thread_local! {
+    /// `_thread.get_ident()` on this OS thread, which C made.
+    static FOREIGN_IDENT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Run `f` with an interpreter for the calling OS thread, one that C made
+/// and that no Python code runs on, and settle everything it leaves here:
+/// what CPython's `PyGILState_Ensure` and `PyGILState_Release` do around a
+/// callback from such a thread. The caller holds the GIL.
+pub(crate) fn on_foreign_thread<R>(f: impl FnOnce(&mut crate::Interpreter) -> R) -> R {
+    let ident = FOREIGN_IDENT.with(|c| {
+        if c.get() == 0 {
+            c.set(NEXT_IDENT.fetch_add(1, Ordering::AcqRel));
+        }
+        c.get()
+    });
+    crate::builtin_types::clear_thread_type_registry();
+    crate::vm_singletons::install_worker_thread_id(ident);
+    let mut interp = crate::vm_singletons::snapshot_interpreter().unwrap_or_default();
+    let result = f(&mut interp);
+    interp.run_thread_local_death_cleanup(ident as i64);
+    reset_python_thread_state();
+    interp.run_pending_finalizers();
+    super::greenlet_native::on_thread_teardown();
+    super::greenlet_native::reset_thread();
+    drop(interp);
+    crate::vm_singletons::clear_thread_python_tls();
+    crate::vm_singletons::clear_worker_thread_id();
+    result
+}
+
 /// `True` if `err` is a `SystemExit`-shaped Python exception.
 /// CPython silences `SystemExit` in worker threads (the main
 /// thread is the only one that exits the process on the

@@ -717,10 +717,12 @@ const SHORTCUT_NAMES: &[(u8, &str)] = &[
     (KIND_DATETIME, "tzinfo"),
     (KIND_DATETIME, "fold"),
     (KIND_DATETIME, "fromisoformat"),
+    (KIND_DATETIME, "strptime"),
     (KIND_DATETIME, "fromtimestamp"),
     (KIND_DATETIME, "now"),
     (KIND_DATE, "today"),
     (KIND_DATE, "fromisoformat"),
+    (KIND_DATE, "strptime"),
     (KIND_DATE, "fromordinal"),
     (KIND_DATETIME, "combine"),
     (KIND_TIMEDELTA, "__hash__"),
@@ -3225,6 +3227,65 @@ fn dt_fromisoformat(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     Some(Ok(new_dt(st, f)?))
 }
 
+/// `datetime.strptime` for the usual formats (see `strptime_native`).
+fn dt_strptime(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Type(cls), Object::Str(s), Object::Str(format)] = a else {
+        return None;
+    };
+    let st = state_of_cls(cls)?;
+    if !std::ptr::eq(Rc::as_ptr(cls), st.datetime.as_ptr()) {
+        return None;
+    }
+    let p = super::strptime_native::parse(s, format)?;
+    if !valid_date(p.year, p.month, p.day) || p.second > 59 {
+        return None;
+    }
+    let tz = match p.offset {
+        None => Object::None,
+        Some(0) => Object::Instance(st.utc.upgrade()?),
+        Some(s) if s.abs() < 86400 => new_timezone(st, i128::from(s) * 1_000_000)?,
+        Some(_) => return None,
+    };
+    Some(Ok(new_dt(
+        st,
+        Dt {
+            y: p.year,
+            m: p.month,
+            d: p.day,
+            hh: p.hour,
+            mm: p.minute,
+            ss: p.second,
+            us: p.micro,
+            tz,
+            fold: 0,
+        },
+    )?))
+}
+
+/// `date.strptime`, likewise.
+fn date_strptime(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Type(cls), Object::Str(s), Object::Str(format)] = a else {
+        return None;
+    };
+    let st = state_of_cls(cls)?;
+    if !std::ptr::eq(Rc::as_ptr(cls), st.date.as_ptr()) {
+        return None;
+    }
+    let p = super::strptime_native::parse(s, format)?;
+    if !valid_date(p.year, p.month, p.day) {
+        return None;
+    }
+    Some(Ok(new_date(st, p.year, p.month, p.day)?))
+}
+
+/// The day of the week (Monday is 0) and of the year of a valid date.
+pub(crate) fn week_and_year_day(y: i64, m: i64, d: i64) -> Option<(i64, i64)> {
+    valid_date(y, m, d).then(|| {
+        let n = ymd2ord(y, m, d);
+        ((n + 6) % 7, n - ymd2ord(y, 1, 1) + 1)
+    })
+}
+
 /// `HH[:MM[:SS[.f{1,6}]]]` (colon-separated only).
 fn parse_hms(t: &[u8]) -> Option<(i64, i64, i64, i64)> {
     let hh = digits(t.get(0..2)?)?;
@@ -4644,6 +4705,18 @@ const SPECS: &[Spec] = &[
         kind: KIND_DATETIME,
         name: "fromisoformat",
         fast: dt_fromisoformat,
+        classmethod: true,
+    },
+    Spec {
+        kind: KIND_DATETIME,
+        name: "strptime",
+        fast: dt_strptime,
+        classmethod: true,
+    },
+    Spec {
+        kind: KIND_DATE,
+        name: "strptime",
+        fast: date_strptime,
         classmethod: true,
     },
     Spec {

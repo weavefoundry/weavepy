@@ -375,6 +375,35 @@ fn zone_str(bytes: &[u8]) -> Object {
     })
 }
 
+/// `time.strptime` for the usual formats (see `strptime_native`).
+fn strptime_plain(args: &[Object]) -> Option<Object> {
+    let (s, format) = match args {
+        [Object::Str(s)] => (s, "%a %b %d %H:%M:%S %Y"),
+        [Object::Str(s), Object::Str(f)] => (s, &**f),
+        _ => return None,
+    };
+    let p = super::strptime_native::parse(s, format)?;
+    if p.offset.is_some() {
+        return None;
+    }
+    let (weekday, yday) = super::datetime_native::week_and_year_day(p.year, p.month, p.day)?;
+    Some(make_struct_time(
+        [
+            p.year,
+            p.month,
+            p.day,
+            p.hour,
+            p.minute,
+            p.second,
+            p.weekday.unwrap_or(weekday),
+            yday,
+            -1,
+        ]
+        .map(Object::Int)
+        .to_vec(),
+    ))
+}
+
 /// `time.strptime(string[, format])` — parse a time string to a
 /// `struct_time`. CPython's `timemodule.c` delegates to the pure-Python
 /// `_strptime._strptime_time`; we do the same so the full locale-aware
@@ -385,6 +414,9 @@ fn time_strptime(args: &[Object]) -> Result<Object, RuntimeError> {
             "strptime() takes 1 or 2 arguments ({} given)",
             args.len()
         )));
+    }
+    if let Some(t) = strptime_plain(args) {
+        return Ok(t);
     }
     let ptr = crate::vm_singletons::current_interpreter_ptr().ok_or_else(|| {
         crate::error::runtime_error("time.strptime requires a running interpreter")

@@ -134,6 +134,7 @@ pub mod sqlite3_native;
 pub mod sre_mod;
 pub(crate) mod sre_objects;
 pub mod statistics_accel;
+pub(crate) mod strptime_native;
 pub mod struct_mod;
 pub mod subprocess_mod;
 pub mod symtable_mod;

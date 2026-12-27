@@ -402,9 +402,32 @@ struct KeyMap {
     len: AtomicUsize,
     /// Four bits per name: the field index plus one (0 = not a field).
     map: [AtomicU64; 2],
+    /// How many names there are before the first that is not a field, if
+    /// the first few are the fields in their order (else 0).
+    whole: AtomicUsize,
 }
 
 impl KeyMap {
+    /// The values of `i`, all of them fields and the first few in the
+    /// fields' order, read where they are. `None` for any other instance
+    /// (and before the map is made).
+    ///
+    /// # Safety
+    ///
+    /// Nothing may store an attribute while they are in use.
+    #[inline]
+    unsafe fn in_order<'a>(&self, i: &'a PyInstance) -> Option<&'a [Object]> {
+        let kp: *const crate::inst_dict::SharedKeys = class_of(i).shared_keys.get()?;
+        if self.keys.load(Ordering::Relaxed) != kp as usize {
+            return None;
+        }
+        // SAFETY: the caller's contract.
+        let split = unsafe { i.dict.split_peek() }?;
+        split.get_over(kp, 0)?;
+        let values = split.values();
+        (values.len() <= self.whole.load(Ordering::Relaxed)).then_some(values)
+    }
+
     #[inline]
     fn field_at(&self, pos: usize) -> usize {
         let w = self.map[pos / 16].load(Ordering::Relaxed);
@@ -427,6 +450,10 @@ impl KeyMap {
         self.map[0].store(m[0], Ordering::Relaxed);
         self.map[1].store(m[1], Ordering::Relaxed);
         self.len.store(n, Ordering::Relaxed);
+        let whole = (0..n).take_while(|pos| self.field_at(*pos) != 0).count();
+        let ordered = (0..3).all(|pos| self.field_at(pos) == pos + 1);
+        self.whole
+            .store(if ordered { whole } else { 0 }, Ordering::Relaxed);
         self.keys
             .store(std::ptr::from_ref(keys) as usize, Ordering::Relaxed);
     }
@@ -1049,7 +1076,10 @@ impl Frames<'_> {
     #[inline]
     fn set_marker(&mut self, marker: i64) {
         let n = self.0.len();
-        self.0[n - 1] = Object::Int(marker);
+        match &mut self.0[n - 1] {
+            Object::Int(m) => *m = marker,
+            other => *other = Object::Int(marker),
+        }
     }
 
     #[inline]
@@ -1330,7 +1360,8 @@ fn visit(st: &State, e: &PyInstance, tag: &Object) -> Visit {
                 v.etag = val.clone();
             }
         }
-        E_CHILDREN => v.children = Some(val.clone()),
+        // (A step that yields the element reads them at the next step.)
+        E_CHILDREN if v.hit != Some(true) => v.children = Some(val.clone()),
         _ => {}
     });
     v
@@ -1340,6 +1371,70 @@ fn visit(st: &State, e: &PyInstance, tag: &Object) -> Visit {
 /// already running, so no instance attribute can redirect it.
 const F_VISIT_ROOT: i64 = -5;
 
+/// [`step_iter`] over elements as the natives make them, which is all that
+/// most trees have: the next element, or `None` where the walk (as far as
+/// it got) needs [`step_iter`].
+fn quick_iter(st: &State, frames: &mut Frames<'_>, tag: &Object) -> Option<Object> {
+    let km = &st.keymaps[ELEMENT];
+    // The children of `e`, if it has any.
+    let parent = |e: &PyInstance| {
+        // SAFETY: read at once.
+        match unsafe { km.in_order(e) }?.get(E_CHILDREN)? {
+            Object::List(l) => Some((!read(l, Vec::is_empty)?).then(|| l.clone())),
+            _ => None,
+        }
+    };
+    loop {
+        let (obj, marker) = frames.top()?;
+        if marker == F_VISITED {
+            let Object::Instance(e) = obj else {
+                return None;
+            };
+            match parent(e)? {
+                Some(l) => frames.set_top(Object::List(l), 0),
+                None => frames.pop(),
+            }
+            continue;
+        }
+        if marker < 0 {
+            return None;
+        }
+        let Object::List(l) = obj else { return None };
+        // (`None`: the end. The outer one: anything else.)
+        let next = read(l, |v| {
+            let Some(c) = v.get(marker as usize) else {
+                return Some(None);
+            };
+            let e = st.exact(ELEMENT, c)?;
+            // SAFETY: read at once.
+            let own = unsafe { km.in_order(e) }?.get(E_TAG)?;
+            let hit = match (tag, own) {
+                (Object::None, _) => true,
+                (Object::Str(a), Object::Str(b)) => SharedStr::ptr_eq(a, b) || **a == **b,
+                _ => return None,
+            };
+            Some(Some(if hit {
+                (Some(c.clone()), None)
+            } else {
+                (None, parent(e)?)
+            }))
+        })??;
+        match next {
+            None => frames.pop(),
+            Some((hit, children)) => {
+                frames.set_marker(marker + 1);
+                if let Some(c) = hit {
+                    frames.push(c.clone(), F_VISITED);
+                    return Some(c);
+                }
+                if let Some(l) = children {
+                    frames.push(Object::List(l), 0);
+                }
+            }
+        }
+    }
+}
+
 fn step_iter(
     st: &State,
     frames: &mut Frames<'_>,
@@ -1347,6 +1442,9 @@ fn step_iter(
     it: &PyInstance,
     leaf: bool,
 ) -> Result<Step, RuntimeError> {
+    if let Some(e) = quick_iter(st, frames, tag) {
+        return Ok(Step::Yield(e));
+    }
     loop {
         let Some((obj, marker)) = frames.top() else {
             return Ok(Step::Done);
@@ -1388,12 +1486,21 @@ fn step_iter(
                 }
             }
             F_VISITED => {
-                let obj = frames.top_obj();
-                let Object::Instance(e) = &obj else {
+                let Object::Instance(e) = obj else {
                     frames.pop();
                     continue;
                 };
-                match field(st, e, E_CHILDREN) {
+                let children = field(st, e, E_CHILDREN);
+                let obj = match &children {
+                    // (A leaf of the tree, most often.)
+                    Some(Object::List(l)) if read(l, Vec::is_empty) == Some(true) => {
+                        frames.pop();
+                        continue;
+                    }
+                    Some(Object::List(_)) => Object::None,
+                    _ => frames.top_obj(),
+                };
+                match children {
                     Some(l @ Object::List(_)) => frames.set_top(l, 0),
                     _ if leaf => return Ok(Step::Decline),
                     other => {
@@ -3009,6 +3116,81 @@ pub(crate) struct Session {
     tail: Object,
     root: Object,
     cls: Rc<TypeObject>,
+    /// What an element's start and end add to a queue of events, if they
+    /// do (see [`event_handler`]).
+    events: [Option<Event>; 2],
+}
+
+/// The name of an event, and the `deque` it goes to.
+type Event = (Object, Object);
+
+/// `_event_handler(event, append, handler)`: a handler for an element's
+/// start or end that calls `handler` and appends `(event, result)`, as
+/// `XMLParser._setevents` makes one. A [`Session`] takes it apart.
+fn event_handler(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [_, _, _] = args else {
+        return Err(type_error("_event_handler() takes 3 arguments"));
+    };
+    Ok(Object::BoundMethod(Rc::new(
+        crate::object::BoundMethod::new(
+            Object::new_tuple(args.to_vec()),
+            Object::Builtin(report().clone()),
+        ),
+    )))
+}
+
+/// The function that [`event_handler`] binds to its arguments.
+fn report() -> &'static Rc<BuiltinFn> {
+    static F: std::sync::OnceLock<Rc<BuiltinFn>> = std::sync::OnceLock::new();
+    F.get_or_init(|| {
+        Rc::new(BuiltinFn {
+            name: "handler",
+            binds_instance: true,
+            call: Box::new(|a| {
+                let Some((Object::Tuple(t), rest)) = a.split_first() else {
+                    return Err(type_error("handler() needs an argument"));
+                };
+                let value = with_interp(|i| i.call_object(t[2].clone(), rest, &[]))?;
+                let event = Object::new_tuple(vec![t[0].clone(), value]);
+                with_interp(|i| i.call_object(t[1].clone(), &[event], &[]))?;
+                Ok(Object::None)
+            }),
+            call_kw: None,
+        })
+    })
+}
+
+/// The handler that `handler` calls, and the event it reports if it is one
+/// of [`event_handler`]'s over a `deque`. `None` for any other reporter.
+fn reported(handler: &Object) -> Option<(Object, Option<Event>)> {
+    let Object::BoundMethod(bm) = handler else {
+        return Some((handler.clone(), None));
+    };
+    let (Object::Builtin(b), Object::Tuple(t)) = (&bm.function, &bm.receiver) else {
+        return Some((handler.clone(), None));
+    };
+    if !Rc::ptr_eq(b, report()) {
+        return Some((handler.clone(), None));
+    }
+    let Object::BoundMethod(append) = &t[1] else {
+        return None;
+    };
+    let queue = &append.receiver;
+    if !matches!(&append.function, Object::Builtin(b) if b.name == "append")
+        || crate::stdlib::collections_native::deque_with_items(queue, |_| ()).is_none()
+    {
+        return None;
+    }
+    Some((t[2].clone(), Some((t[0].clone(), queue.clone()))))
+}
+
+/// Queue `event` of `elem`.
+fn queue(event: Option<&Event>, elem: &Object) {
+    if let Some((name, queue)) = event {
+        let pair = Object::new_tuple(vec![name.clone(), elem.clone()]);
+        // (It fails for no `deque`.)
+        let _ = crate::stdlib::collections_native::deque_append(&[queue.clone(), pair]);
+    }
 }
 
 type Ext = Rc<dyn std::any::Any + Send + Sync>;
@@ -3041,8 +3223,10 @@ impl Session {
         if crate::gil::free_threading_enabled() {
             return None;
         }
-        let (parser, ext) = native_handler(start, 0)?;
-        let (end_parser, _) = native_handler(end, 1)?;
+        let (start, started) = reported(start)?;
+        let (end, ended) = reported(end)?;
+        let (parser, ext) = native_handler(&start, 0)?;
+        let (end_parser, _) = native_handler(&end, 1)?;
         if !Rc::ptr_eq(&parser, &end_parser) {
             return None;
         }
@@ -3091,6 +3275,7 @@ impl Session {
             tail: f.tail,
             root: f.root,
             cls,
+            events: [started, ended],
         }))
     }
 
@@ -3234,6 +3419,7 @@ impl Session {
         }
         append(&self.elems, elem.clone());
         self.stack.push((children, tag));
+        queue(self.events[0].as_ref(), &elem);
         self.last = elem;
         self.tail = Object::Int(0);
         Some(())
@@ -3250,6 +3436,7 @@ impl Session {
         self.flush();
         let elem = write(&self.elems, Vec::pop)??;
         self.stack.pop();
+        queue(self.events[1].as_ref(), &elem);
         self.last = elem;
         self.tail = Object::Int(1);
         Some(())
@@ -3640,6 +3827,15 @@ fn install(args: &[Object]) -> Result<Object, RuntimeError> {
             .insert(DictKey(Object::Str(interned(name))), f);
     }
     let _ = state.handlers.set(handlers);
+    ns.borrow_mut().insert(
+        DictKey(Object::Str(interned("_event_handler"))),
+        Object::Builtin(Rc::new(BuiltinFn {
+            name: "_event_handler",
+            binds_instance: false,
+            call: Box::new(event_handler),
+            call_kw: None,
+        })),
+    );
     for cls in &classes {
         cls.bump_attr_version();
     }

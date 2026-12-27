@@ -8749,6 +8749,10 @@ fn bytes_from_source_obj(src: &Object, type_name: &str) -> Result<Vec<u8>, Runti
             // buffer protocol over iteration, so `bytes(array('I', ...))` yields
             // the raw machine bytes rather than the (out-of-range) int items.
             if let Some(method) = crate::instance_method(src, "__buffer__") {
+                // (A structure's or an array's of `ctypes`: a plain copy.)
+                if let Some(b) = crate::stdlib::ctypes_native::fast::raw_bytes(src, &method) {
+                    return Ok(b);
+                }
                 if let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() {
                     // SAFETY: published by an enclosing VM frame still live on
                     // this thread; the GIL keeps the access exclusive.

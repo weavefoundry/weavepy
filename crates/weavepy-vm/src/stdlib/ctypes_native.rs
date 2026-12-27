@@ -37,6 +37,7 @@ use crate::object::{BuiltinFn, DictData, DictKey, Object, PyModule};
 use crate::sync::Rc;
 use crate::sync::RefCell;
 
+pub(crate) mod fast;
 mod ffi;
 
 // ----------------------------------------------------------------
@@ -498,7 +499,7 @@ fn b_dlsym(args: &[Object]) -> Result<Object, RuntimeError> {
         // text (callers map it: CDLL attribute -> AttributeError, in_dll ->
         // ValueError). A NULL result with no pending dlerror (GNU IFUNC
         // resolving to NULL) is still an error since gh-126554.
-        let msg = last_dlerror().unwrap_or_else(|| format!("symbol {name:?} not found"));
+        let msg = last_dlerror().unwrap_or_else(|| format!("symbol '{name}' not found"));
         return Err(os_error(msg));
     }
     Ok(addr_obj(sym as usize))
@@ -809,6 +810,13 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         );
         // FFI bridge (libffi) — defined in the `ffi` submodule. All three
         // are positional (the frozen `_ctypes.py` calls them positionally).
+        register(&mut d, "accelerate", fast::b_accelerate);
+        for (name, at) in [
+            ("memmove_address", libc::memmove as *const () as usize),
+            ("memset_address", libc::memset as *const () as usize),
+        ] {
+            d.insert(DictKey(Object::from_static(name)), addr_obj(at));
+        }
         register(&mut d, "call_function", ffi::b_call_function);
         register(&mut d, "create_closure", ffi::b_create_closure);
         register(&mut d, "free_closure", ffi::b_free_closure);

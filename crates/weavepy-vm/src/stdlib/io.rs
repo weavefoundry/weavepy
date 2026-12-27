@@ -2652,6 +2652,19 @@ fn py_call(obj: &Object, name: &str, args: &[Object]) -> Result<Object, RuntimeE
         .ok_or_else(|| value_error("no running interpreter for stream delegation"))?;
     // SAFETY: published by the enclosing VM frame on this thread.
     let interp = unsafe { &mut *ptr };
+    // A method written in Python that nothing hides: its function, called
+    // with the object first, as the bound method would call it.
+    if let (Object::Instance(i), [] | [_]) = (obj, args) {
+        let cls = i.cls_raw();
+        if crate::Interpreter::default_getattribute(cls) && i.attr_get_str(name).is_none() {
+            if let Some(f @ Object::Function(_)) = cls.lookup(name) {
+                return match args {
+                    [a] => interp.call_object(f, &[obj.clone(), a.clone()], &[]),
+                    _ => interp.call_object(f, std::slice::from_ref(obj), &[]),
+                };
+            }
+        }
+    }
     let method = interp.load_attr_public(obj, name)?;
     interp.call_object(method, args, &[])
 }

@@ -499,8 +499,10 @@ class array:
         if size == 1:
             return
         buf = self._buf
-        for off in range(0, len(buf), size):
-            buf[off:off + size] = buf[off:off + size][::-1]
+        # Each pair of places, for all of the items together.
+        for i in range(size // 2):
+            j = size - 1 - i
+            buf[i::size], buf[j::size] = buf[j::size], buf[i::size]
 
     # -- non-mutating queries -------------------------------------------
 

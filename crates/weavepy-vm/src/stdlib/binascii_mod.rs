@@ -465,13 +465,41 @@ fn a2b_hex(args: &[Object]) -> Result<Object, RuntimeError> {
     if !data.len().is_multiple_of(2) {
         return Err(value_error("Odd-length string"));
     }
-    let mut out = Vec::with_capacity(data.len() / 2);
-    for pair in data.chunks(2) {
-        let hi = hex_value(pair[0])?;
-        let lo = hex_value(pair[1])?;
-        out.push((hi << 4) | lo);
+    let mut out = vec![0u8; data.len() / 2];
+    let (wide, rest) = data.as_chunks::<32>();
+    let (blocks, tail) = out.as_chunks_mut::<16>();
+    for (dst, src) in blocks.iter_mut().zip(wide) {
+        *dst = hex_values_16(src).ok_or_else(bad_digit)?;
+    }
+    for (dst, pair) in tail.iter_mut().zip(rest.as_chunks::<2>().0) {
+        *dst = (hex_value(pair[0])? << 4) | hex_value(pair[1])?;
     }
     Ok(Object::new_bytes(out))
+}
+
+fn bad_digit() -> RuntimeError {
+    value_error("Non-hexadecimal digit found")
+}
+
+/// The sixteen bytes that thirty-two hex digits spell, `None` if one isn't
+/// a digit: worked out for all of them together, as [`hex_digits_16`] does.
+#[inline(always)]
+fn hex_values_16(src: &[u8; 32]) -> Option<[u8; 16]> {
+    let mut value = [0u8; 32];
+    let mut bad = 0u8;
+    for (v, &c) in value.iter_mut().zip(src) {
+        let digit = c.wrapping_sub(b'0');
+        let letter = (c | 0x20).wrapping_sub(b'a');
+        let is_digit = 0u8.wrapping_sub(u8::from(digit < 10));
+        let is_letter = 0u8.wrapping_sub(u8::from(letter < 6));
+        *v = digit & is_digit | letter.wrapping_add(10) & is_letter;
+        bad |= !(is_digit | is_letter);
+    }
+    let mut out = [0u8; 16];
+    for (k, b) in out.iter_mut().enumerate() {
+        *b = value[2 * k] << 4 | value[2 * k + 1];
+    }
+    (bad == 0).then_some(out)
 }
 
 fn hex_value(c: u8) -> Result<u8, RuntimeError> {
@@ -479,7 +507,7 @@ fn hex_value(c: u8) -> Result<u8, RuntimeError> {
         b'0'..=b'9' => Ok(c - b'0'),
         b'a'..=b'f' => Ok(c - b'a' + 10),
         b'A'..=b'F' => Ok(c - b'A' + 10),
-        _ => Err(value_error("Non-hexadecimal digit found")),
+        _ => Err(bad_digit()),
     }
 }
 

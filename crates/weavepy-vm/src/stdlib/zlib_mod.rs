@@ -1025,7 +1025,19 @@ fn zlib_adler32(args: &[Object]) -> Result<Object, RuntimeError> {
         let mut a = init & 0xFFFF;
         let mut b = (init >> 16) & 0xFFFF;
         for block in data.chunks(NMAX) {
-            for &byte in block {
+            // Sixteen bytes at a time, as two sums a vector unit takes:
+            // the bytes, and the bytes by how often `b` counts them.
+            let (wide, rest) = block.as_chunks::<16>();
+            for x in wide {
+                let (mut plain, mut weighted) = (0u32, 0u32);
+                for (i, &byte) in x.iter().enumerate() {
+                    plain += u32::from(byte);
+                    weighted += (16 - i as u32) * u32::from(byte);
+                }
+                b += 16 * a + weighted;
+                a += plain;
+            }
+            for &byte in rest {
                 a += u32::from(byte);
                 b += a;
             }

@@ -340,9 +340,61 @@ unsafe extern "C" fn h_dunder_or_step<const OP: u8>(
             _ => (h_unpack_here(st, code, pc, slot, site), 1),
         };
         if r == CALL_DECLINED {
+            if OP == STEP_SUBSCR || OP == STEP_SETITEM {
+                if let Some(r) = native_item_here(&mut *st, code, pc as usize, slot as usize, OP) {
+                    return r;
+                }
+            }
             return h_step_here(st, pc, slot + nops, site);
         }
         r
+    }
+}
+
+/// [`h_dunder_or_step`]'s read or store of an item whose container's class
+/// has a builtin for it (a `ctypes` array's): that builtin, called here.
+/// `None` with nothing changed.
+///
+/// # Safety
+///
+/// As [`h_dunder_or_step`]'s.
+#[inline(never)]
+unsafe fn native_item_here(
+    st: &mut State,
+    code: *const CodeObject,
+    pc: usize,
+    slot: usize,
+    op: u8,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if !foreign_getter_runs(st, code) {
+            return None;
+        }
+        let at = st.stack.add(slot);
+        if op == STEP_SUBSCR {
+            // `[cont, key]` becomes the call `[f, cont, key]`.
+            let f = Interpreter::native_item_method(&*at, "__getitem__")?;
+            at.add(2).write(at.add(1).read());
+            at.add(1).write(at.read());
+            let by = Rc::as_ptr(&f);
+            at.write(Object::Builtin(f));
+            return Some(native_body_here(st, pc, slot, slot + 3, by, false));
+        }
+        // `[value, cont, key]` becomes the call `[f, cont, key, value]`.
+        let f = Interpreter::native_item_method(&*at.add(1), "__setitem__")?;
+        at.add(3).write(at.read());
+        let by = Rc::as_ptr(&f);
+        at.write(Object::Builtin(f));
+        let r = native_body_here(st, pc, slot, slot + 4, by, false);
+        // (The call's `None` isn't the store's.)
+        if r == 0 {
+            crate::drop_hot_at(st.stack.add(slot));
+            st.len = slot;
+        } else if r == RELOAD {
+            (*st.frame).stack.truncate(slot);
+        }
+        Some(r)
     }
 }
 
@@ -14780,6 +14832,15 @@ unsafe extern "C" fn h_setter_store(
                 return r;
             }
         }
+        // (An instance of a type of `ctypes`: a field, or a value.)
+        if matches!(r, Object::Instance(i) if i.cls_raw().native_ctor_ver.get() != 0)
+            && !site.is_null()
+            && foreign_getter_runs(st, code)
+        {
+            if let Some(r) = native_store_here(&mut *st, pc, recv, value, release_recv != 0) {
+                return r;
+            }
+        }
         if !matches!(r, Object::Instance(_)) || !droppable(v) || !droppable(r) {
             return store_step(st, pc, recv, value, release_recv != 0, site);
         }
@@ -14847,6 +14908,62 @@ unsafe fn ext_store_here(
     }
 }
 
+/// [`h_setter_store`]'s store that a builtin takes, a property's native
+/// setter or another data descriptor's native `__set__` (a field of a
+/// `ctypes` structure's): called here. The results are
+/// [`h_setter_store`]'s, or `None` with nothing changed.
+///
+/// # Safety
+///
+/// As [`h_setter_store`]'s, in the site's own frame.
+#[inline(never)]
+unsafe fn native_store_here(
+    st: &mut State,
+    pc: usize,
+    recv: *mut Object,
+    value: *mut Object,
+    stack_recv: bool,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if crate::trace::any_observers_active() || crate::gil::free_threading_enabled() {
+            return None;
+        }
+        let Object::Instance(inst) = &*recv else {
+            return None;
+        };
+        let code = &(*st.frame).code;
+        let (f, descr) = Interpreter::native_store_function(code, inst, code.instructions[pc].arg)?;
+        // `[value, recv]` becomes the call `[f, recv, value]`, or
+        // `[f, descriptor, recv, value]`.
+        let slot = value.offset_from(st.stack) as usize;
+        let v = value.read();
+        let r = if stack_recv {
+            value.add(1).read()
+        } else {
+            crate::clone_hot(&*recv)
+        };
+        let mut n = 1;
+        if let Some(d) = descr {
+            value.add(1).write(d);
+            n = 2;
+        }
+        value.add(n).write(r);
+        value.add(n + 1).write(v);
+        let at = Rc::as_ptr(&f);
+        value.write(Object::Builtin(f));
+        let r = native_body_here(st, pc, slot, slot + n + 2, at, false);
+        // (The call's `None` isn't the store's.)
+        if r == 0 {
+            crate::drop_hot_at(st.stack.add(slot));
+            st.len = slot;
+        } else if r == RELOAD {
+            (*st.frame).stack.truncate(slot);
+        }
+        Some(r)
+    }
+}
+
 /// [`h_setter_store`]'s store that nothing else took (`x.__dict__ = d`, a
 /// class's attribute, one that runs a finalizer), run by [`h_step_here`]:
 /// `0` stored, the operands gone, `1` declined untouched, `RAISED` or
@@ -14869,6 +14986,9 @@ unsafe fn store_step(
     unsafe {
         if site.is_null() || (*st).sw.is_null() {
             return 1;
+        }
+        if let Some(r) = native_store_here(&mut *st, pc, recv, value, stack_recv) {
+            return r;
         }
         let slot = value.offset_from((*st).stack) as u64;
         let at = value.add(1);
@@ -18231,6 +18351,10 @@ pub(crate) struct AttrSite {
     /// The native getter of the property a receiver's class answers the
     /// site's name with, for the class's version (see [`native_getter`]).
     getter: std::cell::RefCell<Option<(u64, Rc<crate::object::BuiltinFn>)>>,
+    /// The descriptor it is the `__get__` of, and the descriptor's class's
+    /// version, when it is no property's. (The receiver's class holds it
+    /// for as long as `getter`'s version stands.)
+    getter_descr: Cell<(*const crate::types::PyInstance, u64)>,
     /// The C getter behind it, by the class version it was found under.
     ext_getter: Cell<(u64, Option<crate::types::ExtDirect>)>,
     /// A class receiver's attribute the site read last (see
@@ -19183,8 +19307,8 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
             // A property whose getter is native (`raw.closed`): called
             // here, and from the slow paths' first lanes from now on.
             if let Some(g) = native_getter(site, inst.cls_raw(), true) {
-                if inst.c_body.is_struct() {
-                    if let Some((d, _)) = crate::types::ext_direct().and_then(|of| of(&g, &*at)) {
+                if inst.c_body.is_struct() && g.1.is_none() {
+                    if let Some((d, _)) = crate::types::ext_direct().and_then(|of| of(&g.0, &*at)) {
                         site.ext_getter
                             .set((inst.cls_raw().attr_version.stamp(), Some(d)));
                         site.descr_live.set(true);
@@ -19489,19 +19613,34 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
 /// answers; a buffered stream's `name`), under the default lookup with no
 /// `__getattr__` behind it: from the site's memo for the class's version,
 /// else, with `learn`, looked up and remembered. (A property is a data
-/// descriptor: nothing of the instance's own shadows it.)
+/// descriptor: nothing of the instance's own shadows it.) Likewise the
+/// native `__get__` of another data descriptor, a field of a `ctypes`
+/// structure being one: the descriptor comes with it.
 fn native_getter(
     site: &AttrSite,
     cls: &crate::types::TypeObject,
     learn: bool,
-) -> Option<Rc<crate::object::BuiltinFn>> {
+) -> Option<NativeGetter> {
     let ver = cls.attr_version.peek();
     if ver == 0 {
         return None;
     }
     if let Ok(memo) = site.getter.try_borrow() {
         match memo.as_ref() {
-            Some((v, b)) if ver == *v => return Some(b.clone()),
+            Some((v, b)) if ver == *v => {
+                let (descr, dver) = site.getter_descr.get();
+                if descr.is_null() {
+                    return Some((b.clone(), None));
+                }
+                // SAFETY: the class, unchanged, holds the descriptor.
+                let descr = unsafe {
+                    Rc::increment_strong_count(descr);
+                    Rc::from_raw(descr)
+                };
+                if descr.cls_raw().attr_version.peek() == dver {
+                    return Some((b.clone(), Some(descr)));
+                }
+            }
             Some(_) => {}
             None if !learn => return None,
             None => {}
@@ -19514,18 +19653,36 @@ fn native_getter(
     {
         return None;
     }
-    let Some(Object::Property(p)) = cls.lookup(site_name(site)?) else {
-        return None;
-    };
-    let b = match &*p.fget.try_borrow().ok()? {
-        Object::Builtin(b) => b.clone(),
+    let (b, descr) = match cls.lookup(site_name(site)?)? {
+        Object::Property(p) => match &*p.fget.try_borrow().ok()? {
+            Object::Builtin(b) => (b.clone(), None),
+            _ => return None,
+        },
+        Object::Instance(d) => {
+            let of = d.cls_raw();
+            let Some(Object::Builtin(b)) = of.lookup("__get__") else {
+                return None;
+            };
+            of.lookup("__set__")?;
+            (b, Some(d))
+        }
         _ => return None,
     };
     if let Ok(mut memo) = site.getter.try_borrow_mut() {
         *memo = Some((ver.quiet(), b.clone()));
+        site.getter_descr.set(match &descr {
+            Some(d) => (Rc::as_ptr(d), d.cls_raw().attr_version.stamp()),
+            None => (std::ptr::null(), 0),
+        });
     }
-    Some(b)
+    Some((b, descr))
 }
+
+/// What [`native_getter`] finds.
+type NativeGetter = (
+    Rc<crate::object::BuiltinFn>,
+    Option<Rc<crate::types::PyInstance>>,
+);
 
 /// The read at `site` of an extension type's attribute by the C getter it
 /// found there ([`AttrSite::ext_getter`]): [`native_getter_call`]'s results,
@@ -19587,7 +19744,7 @@ unsafe fn native_getter_call(
     site: &AttrSite,
     at: *mut Object,
     local: bool,
-    getter: Rc<crate::object::BuiltinFn>,
+    (getter, descr): NativeGetter,
 ) -> u32 {
     // SAFETY: the caller's contract.
     unsafe {
@@ -19604,15 +19761,27 @@ unsafe fn native_getter_call(
         let base = st.stack.add(slot);
         // The call's operands from the site's slot: the getter and the
         // receiver in its self slot (a local's copied, the stack's moved
-        // up).
+        // up). A descriptor's `__get__` has the descriptor there, then the
+        // receiver and its class ([`stack_need`] leaves room for four).
+        let recv = 1 + usize::from(descr.is_some());
         if local {
-            base.add(1).write(crate::clone_hot(&*at));
+            base.add(recv).write(crate::clone_hot(&*at));
         } else {
-            base.add(1).write(base.read());
+            base.add(recv).write(base.read());
+        }
+        let mut end = slot + 2;
+        if let Some(descr) = descr {
+            let owner = match &*base.add(recv) {
+                Object::Instance(i) => Object::Type(i.cls_shared()),
+                _ => Object::None,
+            };
+            base.add(1).write(Object::Instance(descr));
+            base.add(3).write(owner);
+            end += 2;
         }
         let f = Rc::as_ptr(&getter);
         base.write(Object::Builtin(getter));
-        native_body_here(st, pc, slot, slot + 2, f, false)
+        native_body_here(st, pc, slot, end, f, false)
     }
 }
 
@@ -27440,6 +27609,22 @@ unsafe extern "C" fn h_call_ctor(
         let argc = (pc_argc >> 32) as usize;
         if argc == 1 && type_of_call(s, len as usize - 3) {
             return 0;
+        }
+        // A class whose instances a builtin makes whole (a type of
+        // `ctypes`'s): that builtin's call, the class its first argument.
+        {
+            let start = len as usize - argc - 2;
+            let at = s.stack.add(start);
+            if let (Object::Type(t), Object::Unbound) = (&*at, &*at.add(1)) {
+                if t.native_ctor_ver.get() != 0 && foreign_getter_runs(s, code) {
+                    if let Some(make) = Interpreter::native_ctor(t).cloned() {
+                        let f = Rc::as_ptr(&make);
+                        let cls = std::mem::replace(&mut *at, Object::Builtin(make));
+                        at.add(1).write(cls);
+                        return native_body_here(s, pc as usize, start, len as usize, f, false);
+                    }
+                }
+            }
         }
         // An extension's type: its C slots.
         {
@@ -46270,6 +46455,7 @@ impl<'a> Lower<'a> {
             py_hook_call: Cell::new(0),
             hook: std::cell::RefCell::new(None),
             getter: std::cell::RefCell::new(None),
+            getter_descr: Cell::new((std::ptr::null(), 0)),
             ext_getter: Cell::new((0, None)),
             type_attr: std::cell::RefCell::new(None),
             meta_ok: Cell::new(0),

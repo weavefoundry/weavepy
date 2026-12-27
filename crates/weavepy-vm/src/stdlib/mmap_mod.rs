@@ -1127,20 +1127,12 @@ fn locate(hay: &[u8], needle: &[u8], base: i64, reverse: bool) -> i64 {
     if n == 0 {
         return base + if reverse { h as i64 } else { 0 };
     }
-    if reverse {
-        for i in (0..=h - n).rev() {
-            if &hay[i..i + n] == needle {
-                return base + i as i64;
-            }
-        }
+    let at = if reverse {
+        memchr::memmem::rfind(hay, needle)
     } else {
-        for i in 0..=h - n {
-            if &hay[i..i + n] == needle {
-                return base + i as i64;
-            }
-        }
-    }
-    -1
+        memchr::memmem::find(hay, needle)
+    };
+    at.map_or(-1, |i| base + i as i64)
 }
 
 fn mm_gfind(args: &[Object], reverse: bool) -> Result<Object, RuntimeError> {
@@ -1440,9 +1432,7 @@ fn mm_getitem(args: &[Object]) -> Result<Object, RuntimeError> {
         }
         if adj.step == 1 {
             let s = adj.start as usize;
-            return Ok(Object::Bytes(SharedSlice::from(
-                buf[s..s + adj.len as usize].to_vec().into_boxed_slice(),
-            )));
+            return Ok(Object::new_bytes(&buf[s..s + adj.len as usize]));
         }
         let mut out = Vec::with_capacity(adj.len as usize);
         let mut cur = adj.start;

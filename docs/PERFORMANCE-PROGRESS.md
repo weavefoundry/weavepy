@@ -12303,6 +12303,29 @@ branch and pull request.
     wide strings were read as 32 bits a character, a socket with a timeout
     couldn't connect, `errno` had Linux's numbers, `import ctypes` and
     `os.add_dll_directory` failed, and pytest couldn't start.
+  - Batch 162 (2026-12-27): `ctypes`, and slow functions of the library.
+    Times in the container, CPython 3.14's in parentheses. `ctypes` was
+    Python code over a small native core. Its calls, structures, arrays,
+    and pointers are native now: `libc.abs(-5)` takes 375 ns, from 24,775
+    (359), a call with `argtypes` 313, from 51,991 (398), and a call that
+    passes `bytes` 320, from 36,008 (330). Making a structure takes 617
+    ns, from 19,423 (324), reading one of its fields 164, from 1,345 (49),
+    a list of an array of ten 817, from 36,444 (1,285), and a callback 649,
+    from 53,072 (549). `pointer()` is still 4.6 times as slow as CPython's,
+    and field stores 3 to 4 times.
+  - `datetime.strptime` takes 419 ns, from 9,694 (5,534).
+  - Reading the lines of a gzip file takes 41 percent of the instructions
+    that it did, `ElementTree.iterparse` 68, and iterating an element 76.
+  - A slice stored to a memoryview (`view[a:b] = data`), which every
+    `readinto` written in Python does, copies its bytes at once. It copied
+    one element at a time, at about 300 instructions a byte, where the view
+    came from `cast`.
+  - Faults fixed. A foreign function's call never released the GIL, so a
+    blocking call stopped every other thread. Each distinct `bytes` passed
+    to a C function kept a copy of itself for good. Callbacks from threads
+    that C starts failed. `POINTER(T)(array)` and `p[0] = c_int(2)` were
+    refused, a structure of the wrong type was accepted through a pointer,
+    and a bit field took an instance of another type.
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over
   CPython's.

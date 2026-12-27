@@ -335,15 +335,28 @@ pub struct SliceStorage<T> {
     items: [T],
 }
 impl<T> sealed::Sealed for SliceStorage<T> {}
-// SAFETY: repr(C) places the immutable usize first; the last slice carries len.
-// The constructors initialize exactly that many elements in the original Arc.
+impl<T> SliceStorage<T> {
+    /// Elements in the allocation past the slice's own: a zero after plain
+    /// one-byte ones (`bytes`), so that C can be handed them where they are
+    /// ([`SharedSlice::as_c_bytes`]), as it can a `str`'s text.
+    const TAIL: usize = if size_of::<T>() == 1 && !std::mem::needs_drop::<T>() {
+        1
+    } else {
+        0
+    };
+}
+// SAFETY: repr(C) places the immutable usize first; the last slice carries len
+// (and the tail). The constructors initialize exactly that many elements in the
+// original Arc.
 unsafe impl<T> ThinPayload for SliceStorage<T> {
     type View = [T];
     fn pointer(data: *const usize, len: usize) -> *const Self {
-        ptr::slice_from_raw_parts(data.cast::<T>(), len) as *const Self
+        ptr::slice_from_raw_parts(data.cast::<T>(), len + Self::TAIL) as *const Self
     }
+    #[inline(always)]
     fn view(&self) -> &[T] {
-        &self.items
+        // SAFETY: the items are the slice's `len` and the tail.
+        unsafe { self.items.get_unchecked(..self.len) }
     }
 }
 
@@ -361,10 +374,27 @@ impl<T> SharedSlice<T> {
             .extend(Layout::new::<AtomicI64>())
             .expect("slice header exceeds layout limit")
             .0
-            .extend(Layout::array::<T>(len).expect("slice elements exceed layout limit"))
+            .extend(
+                Layout::array::<T>(len + SliceStorage::<T>::TAIL)
+                    .expect("slice elements exceed layout limit"),
+            )
             .expect("slice header exceeds layout limit")
             .0
             .pad_to_align()
+    }
+
+    /// Write the zero after the `len` items at `dst` (see
+    /// [`SliceStorage::TAIL`]).
+    ///
+    /// # Safety
+    ///
+    /// `dst` must be the items' place in an allocation of [`Self::layout`].
+    #[inline(always)]
+    unsafe fn end(dst: *mut T, len: usize) {
+        if SliceStorage::<T>::TAIL == 1 {
+            // SAFETY: (the caller's contract; one byte wide)
+            unsafe { dst.add(len).cast::<u8>().write(0) };
+        }
     }
 
     /// The memoised Python hash of the contents, computing and recording
@@ -377,7 +407,7 @@ impl<T> SharedSlice<T> {
         if h != -1 {
             return h;
         }
-        let h = compute(&storage.items);
+        let h = compute(ThinPayload::view(storage));
         storage.hash.store(h, Ordering::Relaxed);
         h
     }
@@ -398,7 +428,8 @@ impl<T> SharedSlice<T> {
         let len = items.len();
         let storage = Arc::<[Word]>::new_uninit_slice(layout.size() / size_of::<Word>());
         let data = Arc::into_raw(storage).cast::<T>().cast_mut();
-        let raw = ptr::slice_from_raw_parts_mut(data, len) as *mut SliceStorage<T>;
+        let raw = ptr::slice_from_raw_parts_mut(data, len + SliceStorage::<T>::TAIL)
+            as *mut SliceStorage<T>;
         // SAFETY: the original word slice and target have identical padded
         // payload size/alignment. All fields are initialized before any Arc
         // can read them. Vec's iterator moves exactly len elements without
@@ -419,6 +450,7 @@ impl<T> SharedSlice<T> {
                 items.set_len(0);
                 std::mem::ManuallyDrop::drop(&mut items);
             }
+            Self::end(dst, len);
             Self::from_arc(Arc::from_raw(raw))
         }
     }
@@ -444,7 +476,8 @@ impl<T> SharedSlice<T> {
         let len = items.len();
         let storage = Arc::<[Word]>::new_uninit_slice(layout.size() / size_of::<Word>());
         let data = Arc::into_raw(storage).cast::<T>().cast_mut();
-        let raw = ptr::slice_from_raw_parts_mut(data, len) as *mut SliceStorage<T>;
+        let raw = ptr::slice_from_raw_parts_mut(data, len + SliceStorage::<T>::TAIL)
+            as *mut SliceStorage<T>;
         // SAFETY: equal size/alignment conversion as in from_vec_aligned. The
         // initialized Copy elements are copied once, with no temporary Vec.
         unsafe {
@@ -452,8 +485,18 @@ impl<T> SharedSlice<T> {
             ptr::addr_of_mut!((*raw).hash).write(AtomicI64::new(-1));
             let dst = ptr::addr_of_mut!((*raw).items).cast::<T>();
             ptr::copy_nonoverlapping(items.as_ptr(), dst, len);
+            Self::end(dst, len);
             Self::from_arc(Arc::from_raw(raw))
         }
+    }
+}
+impl SharedSlice<u8> {
+    /// The address of the bytes, which a zero follows: a C string where
+    /// they lie, for as long as `this` (or another owner of them) lives.
+    #[inline]
+    pub fn as_c_bytes(this: &Self) -> *const u8 {
+        // SAFETY: (the pointer covers the zero, which the slice doesn't)
+        unsafe { ptr::addr_of!((*this.raw()).items) }.cast()
     }
 }
 impl<T: Copy> SharedSlice<T> {
@@ -481,13 +524,16 @@ impl<T: Copy> SharedSlice<T> {
     unsafe fn fill_aligned<Word>(len: usize, layout: Layout, fill: impl FnOnce(*mut T)) -> Self {
         let storage = Arc::<[Word]>::new_uninit_slice(layout.size() / size_of::<Word>());
         let data = Arc::into_raw(storage).cast::<T>().cast_mut();
-        let raw = ptr::slice_from_raw_parts_mut(data, len) as *mut SliceStorage<T>;
+        let raw = ptr::slice_from_raw_parts_mut(data, len + SliceStorage::<T>::TAIL)
+            as *mut SliceStorage<T>;
         // SAFETY: as in `from_copy_aligned`; `fill` initializes the
         // elements (the caller's word) before any Arc can read them.
         unsafe {
             ptr::addr_of_mut!((*raw).len).write(len);
             ptr::addr_of_mut!((*raw).hash).write(AtomicI64::new(-1));
-            fill(ptr::addr_of_mut!((*raw).items).cast::<T>());
+            let dst = ptr::addr_of_mut!((*raw).items).cast::<T>();
+            fill(dst);
+            Self::end(dst, len);
             Self::from_arc(Arc::from_raw(raw))
         }
     }

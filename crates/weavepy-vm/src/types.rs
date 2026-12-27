@@ -1942,6 +1942,11 @@ pub struct TypeObject {
     /// Native-implementation state for such a class (see
     /// `stdlib::datetime_native`), set once.
     pub native_ext: std::sync::OnceLock<Rc<dyn std::any::Any + Send + Sync>>,
+    /// A builtin that makes a whole instance, `f(cls, *args, **kwargs)`
+    /// for the class's `__new__` and `__init__` at once, and the version
+    /// of the class that it stands for (`0`, none).
+    pub native_ctor: std::sync::OnceLock<Rc<crate::object::BuiltinFn>>,
+    pub native_ctor_ver: Cell<u64>,
     /// An `abc.ABCMeta` class's registry and caches (see
     /// [`crate::stdlib::abc_mod`]).
     pub abc_state: std::sync::OnceLock<Box<crate::stdlib::abc_mod::AbcState>>,
@@ -2486,6 +2491,8 @@ impl TypeObject {
             pure_new_kw: Cell::new(None),
             collections_kind: Cell::new(0),
             native_ext: std::sync::OnceLock::new(),
+            native_ctor: std::sync::OnceLock::new(),
+            native_ctor_ver: Cell::new(0),
             abc_state: std::sync::OnceLock::new(),
             slot_layout: std::sync::OnceLock::new(),
             slot_layout_word: std::sync::atomic::AtomicUsize::new(0),
