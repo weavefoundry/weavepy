@@ -171,8 +171,9 @@ pub(crate) fn finalize_on_last_release<T: ?Sized + 'static>(arc: std::sync::Arc<
         if owes {
             try_push_pending_finalizer(Object::Instance(Rc::from_arc(inst)));
         } else if Arc::weak_count(&inst) == 0
-            // (One with a native payload, a named tuple's, never pools.)
-            && inst.native.get().is_none()
+            // (One whose native payload holds values, a named tuple's, never
+            // pools.)
+            && inst.native.get().is_none_or(Object::is_gc_atomic)
             && (inst.dies_by_plain_drop() || inst.dies_young_and_plainly())
         {
             // Back to the pool, as `Interpreter::release` sends one (see

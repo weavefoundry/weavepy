@@ -126,21 +126,43 @@ pub(in crate::stdlib) fn plain_layout(class: &Rc<TypeObject>, hooks: &[&str]) ->
     if !Rc::ptr_eq(object, &types.object_) || !heap.first().is_some_and(|c| Rc::ptr_eq(c, class)) {
         return None;
     }
+    plain_entries(heap, hooks).then_some(!class.forbids_dict)
+}
+
+/// [`plain_layout`] of a class built on a built-in one: that one.
+pub(in crate::stdlib) fn plain_layout_over(
+    class: &Rc<TypeObject>,
+    hooks: &[&str],
+) -> Option<Rc<TypeObject>> {
+    let mro = class.mro.borrow();
+    let [heap @ .., base, object] = &mro[..] else {
+        return None;
+    };
+    let ok = Rc::ptr_eq(object, &builtin_types().object_)
+        && base.flags.is_builtin
+        && heap.first().is_some_and(|c| Rc::ptr_eq(c, class))
+        && plain_entries(heap, hooks);
+    ok.then(|| base.clone())
+}
+
+/// Whether the classes of `heap` are ordinary ones, none of which defines
+/// one of `hooks` or replaces the `__dict__` getset.
+fn plain_entries(heap: &[Rc<TypeObject>], hooks: &[&str]) -> bool {
     for entry in heap {
         if !is_heap_class(entry) {
-            return None;
+            return false;
         }
         let dict = entry.dict.borrow();
         if hooks.iter().any(|name| dict.contains_key(&StrKey(name))) {
-            return None;
+            return false;
         }
         match dict.get(&StrKey("__dict__")) {
             None => {}
             Some(Object::SlotDescriptor(slot)) if slot.name == "__dict__" => {}
-            Some(_) => return None,
+            Some(_) => return false,
         }
     }
-    Some(!class.forbids_dict)
+    true
 }
 
 /// Accept `type` itself, or a heap metaclass that cannot intercept attribute

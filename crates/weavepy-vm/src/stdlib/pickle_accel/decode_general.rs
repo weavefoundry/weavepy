@@ -666,6 +666,13 @@ impl Machine<'_> {
                 return Ok(Object::Instance(instance));
             }
         }
+        if let (Object::Type(class), None) = (class, kwargs) {
+            if !class.flags.is_builtin {
+                if let Some(made) = self.interp.new_around(class, &items) {
+                    return Ok(made);
+                }
+            }
+        }
         if !matches!(class, Object::Type(_)) {
             return bad(
                 self,

@@ -5457,6 +5457,17 @@ pub(crate) fn key_needs_interp_eq(obj: &Object) -> bool {
         // `_UnionGenericAlias` — structural namespace equality can't
         // express either (RFC 0076 WS5).
         Object::SimpleNamespace(_) => crate::is_pep604_union(obj).is_some(),
+        // (A tuple's subclass, a named tuple's class too, compares as the
+        // tuple it holds.)
+        Object::Instance(inst)
+            if matches!(
+                inst.native.get(),
+                Some(Object::Tuple(_) | Object::FrozenSet(_))
+            ) =>
+        {
+            instance_has_custom_dunder(obj, crate::types::Dunder::Eq)
+                || inst.native.get().is_some_and(key_needs_interp_eq)
+        }
         _ => instance_has_custom_dunder(obj, crate::types::Dunder::Eq),
     }
 }
@@ -5499,11 +5510,28 @@ pub(crate) fn member_eq(a: &Object, b: &Object) -> Result<bool, RuntimeError> {
     // .index((1, Timestamp))` in pandas' `test_factorize`), so a
     // container-vs-container pair dispatches too — `deep_equal_collection`
     // recurses per element through the interpreter.
+    // (A subclass's instance, a named tuple included, as the container it
+    // holds.)
     fn deep_dispatch(o: &Object) -> bool {
-        matches!(
-            o,
-            Object::Tuple(_) | Object::List(_) | Object::Dict(_) | Object::Slice(_)
-        )
+        match o {
+            Object::Tuple(_)
+            | Object::List(_)
+            | Object::Dict(_)
+            | Object::Set(_)
+            | Object::FrozenSet(_)
+            | Object::Slice(_) => true,
+            Object::Instance(inst) => matches!(
+                inst.native.get(),
+                Some(
+                    Object::Tuple(_)
+                        | Object::List(_)
+                        | Object::Dict(_)
+                        | Object::Set(_)
+                        | Object::FrozenSet(_)
+                )
+            ),
+            _ => false,
+        }
     }
     if instance_has_custom_eq(a)
         || instance_has_custom_eq(b)
@@ -5838,6 +5866,10 @@ pub(crate) fn dict_key_is_reentrant(key: &Object) -> bool {
                 || inst.class_dunder(crate::types::Dunder::Hash).user_defined()
                 || (inst.cls_raw().c_ext_ptr.get() != 0
                     && instance_has_custom_dunder(key, crate::types::Dunder::Eq))
+                || match inst.native.get() {
+                    Some(Object::Tuple(items)) => items.iter().any(dict_key_is_reentrant),
+                    _ => false,
+                }
         }
         // (C code compares it.)
         Object::Foreign(_) => true,

@@ -549,10 +549,44 @@ pub unsafe extern "C" fn PyByteArray_FromStringAndSize(
     crate::object::into_owned(Object::ByteArray(inner))
 }
 
+/// The storage of `o`, if that is a `bytearray` itself.
+///
+/// # Safety
+/// `o` must be live, and stay so for `'a`.
+#[inline]
+unsafe fn exact_bytearray<'a>(
+    o: *mut PyObject,
+) -> Option<&'a Rc<weavepy_vm::sync::RefCell<Vec<u8>>>> {
+    if !ptr::eq(
+        unsafe { (*o).ob_type },
+        crate::types::PyByteArray_Type.as_ptr(),
+    ) || !crate::object::is_weavepy_owned(o)
+    {
+        return None;
+    }
+    match unsafe { &(*crate::mirror::prefix_of(o)).obj } {
+        Object::ByteArray(b) => Some(b),
+        _ => None,
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn PyByteArray_AsString(o: *mut PyObject) -> *mut c_char {
     if o.is_null() {
         return ptr::null_mut();
+    }
+    if let Some(b) = unsafe { exact_bytearray(o) } {
+        let mut v = b.borrow_mut();
+        // (As below; the struct's fields follow a buffer that moves.)
+        if v.len() < v.capacity() {
+            let len = v.len();
+            let p = v.as_mut_ptr();
+            unsafe { *p.add(len) = 0 };
+            let bo = o as *mut crate::layout::PyByteArrayObject;
+            if len != 0 && unsafe { (*bo).ob_start } == p.cast() {
+                return p.cast();
+            }
+        }
     }
     match unsafe { crate::object::clone_object_value(o) } {
         Object::ByteArray(b) => {
@@ -582,6 +616,9 @@ pub unsafe extern "C" fn PyByteArray_AsString(o: *mut PyObject) -> *mut c_char {
 pub unsafe extern "C" fn PyByteArray_Size(o: *mut PyObject) -> PySsizeT {
     if o.is_null() {
         return -1;
+    }
+    if let Some(b) = unsafe { exact_bytearray(o) } {
+        return b.borrow().len() as PySsizeT;
     }
     match unsafe { crate::object::clone_object_value(o) } {
         Object::ByteArray(b) => b.borrow().len() as PySsizeT,
@@ -643,6 +680,12 @@ pub unsafe extern "C" fn PyUnicode_Decode(
         unsafe { std::slice::from_raw_parts(s as *const u8, len) }
     };
     let enc = unsafe { cstr_or(encoding, "utf-8") };
+    if matches!(&*enc, "utf-8" | "utf8" | "UTF-8") {
+        // (Well-formed text: no handler to ask.)
+        if let Some(text) = crate::texts::utf8(slice) {
+            return crate::texts::make(text);
+        }
+    }
     let err = unsafe { cstr_or(errors, "strict") };
     decode_capi(slice, &enc, &err)
 }
@@ -654,6 +697,13 @@ pub unsafe extern "C" fn PyUnicode_DecodeUTF8(
     size: PySsizeT,
     errors: *const c_char,
 ) -> *mut PyObject {
+    if !s.is_null() {
+        // SAFETY: `size` readable bytes, per the caller.
+        let slice = unsafe { std::slice::from_raw_parts(s as *const u8, size.max(0) as usize) };
+        if let Some(text) = crate::texts::utf8(slice) {
+            return crate::texts::make(text);
+        }
+    }
     unsafe { PyUnicode_Decode(s, size, ptr::null(), errors) }
 }
 
@@ -673,6 +723,11 @@ pub unsafe extern "C" fn PyUnicode_DecodeASCII(
     } else {
         unsafe { std::slice::from_raw_parts(s as *const u8, len) }
     };
+    if slice.is_ascii() {
+        if let Some(text) = crate::texts::utf8(slice) {
+            return crate::texts::make(text);
+        }
+    }
     let err = unsafe { cstr_or(errors, "strict") };
     decode_capi(slice, "ascii", &err)
 }
@@ -1981,6 +2036,11 @@ pub unsafe extern "C" fn PyBytes_ConcatAndDel(p: *mut *mut PyObject, w: *mut PyO
 pub unsafe extern "C" fn PyByteArray_Resize(o: *mut PyObject, size: PySsizeT) -> c_int {
     if o.is_null() || size < 0 {
         return -1;
+    }
+    if let Some(b) = unsafe { exact_bytearray(o) } {
+        b.borrow_mut().resize(size as usize, 0);
+        unsafe { crate::mirror::sync_bytearray_fields(o) };
+        return 0;
     }
     match unsafe { crate::object::clone_object_value(o) } {
         Object::ByteArray(b) => {

@@ -1246,8 +1246,62 @@ pub(super) unsafe extern "C" fn ctor_enter(
                     NOT_ENTERED
                 }
             }
+            Object::Type(ty) if ty.plain_ctor.get() == ty.attr_version.peek() => {
+                if ctor_plain(&mut *st, slot, call) {
+                    CTOR_DONE
+                } else {
+                    NOT_ENTERED
+                }
+            }
             _ => NOT_ENTERED,
         }
+    }
+}
+
+/// [`ctor_enter`] for a class whose calls run no Python code (see
+/// `TypeObject::plain_ctor`): `true` built the instance into the class's
+/// slot (`st.len` past it); `false` touched nothing.
+///
+/// # Safety
+///
+/// As `h_direct_enter`'s, with a class at `slot`.
+#[inline(never)]
+unsafe fn ctor_plain(st: &mut State, slot: *mut Object, call: CallAt) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let (Object::Type(ty), Object::Unbound) = (&*slot, &*slot.add(1)) else {
+            return false;
+        };
+        let interp = &mut *st.interp.cast_mut();
+        // (The checks `ctor_direct` makes.)
+        if st.sw.is_null()
+            || st.no_direct
+            || crate::hot_gates::loop_gen() != st.snap_gen
+            || (*st.maybe_dead).get()
+            || crate::stdlib::tracemalloc_real::is_tracking()
+            || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
+            || crate::stdlib::testinternalcapi_mod::nomem_alloc_fails()
+            || !Interpreter::metaclass_calls_like_type(ty)
+        {
+            return false;
+        }
+        // SAFETY: a guard-free read of the memoized plan.
+        let Some((ver, plan)) = ty.instance_plan.peek().and_then(Option::as_ref) else {
+            return false;
+        };
+        if *ver != ty.attr_version.peek() {
+            return false;
+        }
+        let (ty, plan) = (ty.clone(), plan.clone());
+        let (start, argc) = (call.start(), call.argc());
+        let frame = &mut *st.frame;
+        frame.stack.set_len(start + 2 + argc);
+        frame.pc = call.pc();
+        let done = interp.core_init_on_frame(frame, &ty, &plan, argc, start, st.depth_cell);
+        if done {
+            st.len = start + 1;
+        }
+        done
     }
 }
 
@@ -1782,6 +1836,17 @@ pub(super) unsafe fn ctor_direct_kw(
         if plan.user_new.is_some() {
             return new_direct_kw(st, pc, start, len, argc, kwc);
         }
+        if plan.payload != crate::types::PayloadKind::No {
+            let ty = ty.clone();
+            let frame = &mut *st.frame;
+            frame.stack.set_len(len);
+            frame.pc = pc as u32;
+            if !interp.payload_kw_on_frame(frame, &ty, argc, start) {
+                return None;
+            }
+            st.len = start + 1;
+            return Some(0);
+        }
         let (init, code) = plan.lean_init.as_ref()?;
         // SAFETY: GIL-serialized raw read of the function's code cell; only
         // the pointer is compared.
@@ -1933,6 +1998,23 @@ pub(super) unsafe fn ctor_ex_direct(
         let (ver, plan) = ty.instance_plan.peek().and_then(Option::as_ref)?;
         if *ver != ty.attr_version.peek() || plan.user_new.is_some() {
             return None;
+        }
+        if plan.payload != crate::types::PayloadKind::No {
+            let value = Interpreter::payload_of_mapping(ty, items, d)?;
+            let ty = ty.clone();
+            let frame = &mut *st.frame;
+            frame.stack.set_len(len);
+            frame.pc = sync_pc as u32;
+            let inst = interp.payload_instance(&ty, value);
+            let spread = st.stack.add(items_at).read();
+            let mapping = kw_owned.then(|| kw.read());
+            (*st.frame).stack.set_len(start + 1);
+            let cls = slot.replace(inst);
+            st.len = start + 1;
+            for operand in [mapping, Some(spread), Some(cls)].into_iter().flatten() {
+                interp.release_hot(operand);
+            }
+            return Some(0);
         }
         let (init, code) = plan.lean_init.as_ref()?;
         // SAFETY: GIL-serialized raw read of the function's code cell; only

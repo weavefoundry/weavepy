@@ -64,7 +64,7 @@ pub unsafe fn wrap_foreign(p: *mut PyObject) -> Object {
 /// `p` must be a live object of an extension's own.
 pub(crate) unsafe fn known_to_lack(p: *mut PyObject, name: &Object) -> bool {
     let ty = unsafe { (*p).ob_type };
-    let slot = (ty as usize >> 4) % CLASSES_KEPT;
+    let slot = class_slot(ty as usize);
     let kept = LASTING[slot].load(std::sync::atomic::Ordering::Acquire);
     // SAFETY: a published entry is never freed.
     unsafe { kept.as_ref() }
@@ -86,6 +86,14 @@ pub(crate) unsafe fn adopt_foreign(p: *mut PyObject) -> Object {
 /// How many types [`class_of`] remembers.
 const CLASSES_KEPT: usize = 256;
 
+/// The place of the type at `ty` among those. (The types of a module are
+/// blocks of one size, whose addresses differ in few bits.)
+#[inline]
+fn class_slot(ty: usize) -> usize {
+    ((ty >> 4) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize >> (usize::BITS - 8)
+}
+const _: () = assert!(CLASSES_KEPT == 1 << 8);
+
 /// The types compiled into extensions whose instances were wrapped first at
 /// their place, by their address: read without a lock.
 static LASTING: [std::sync::atomic::AtomicPtr<(usize, Rc<ForeignClass>)>; CLASSES_KEPT] =
@@ -100,7 +108,7 @@ static CLASSES: crate::lock::GilMutex<[Option<(usize, Rc<ForeignClass>)>; CLASSE
 #[inline]
 unsafe fn class_of(p: *mut PyObject) -> Rc<ForeignClass> {
     let ty = unsafe { (*p).ob_type };
-    let slot = (ty as usize >> 4) % CLASSES_KEPT;
+    let slot = class_slot(ty as usize);
     // (A type compiled into an extension: its memory is its own for good.)
     let lasts = !ty.is_null() && unsafe { (*ty).tp_flags } & crate::layout::tpflags::HEAPTYPE == 0;
     if lasts {

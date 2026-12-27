@@ -3375,7 +3375,7 @@ pub fn os_fspath(args: &[Object]) -> Result<Object, RuntimeError> {
     match obj {
         // A surrogate-bearing `WStr` is a `str` for path purposes (PEP 383).
         Object::Str(_) | Object::WStr(_) | Object::Bytes(_) => Ok(obj.clone()),
-        Object::Instance(_) => {
+        Object::Instance(_) | Object::Foreign(_) => {
             // A `str`/`bytes` subclass reduces to its native value (CPython
             // `os.fspath` returns those directly).
             if let Some(n @ (Object::Str(_) | Object::WStr(_) | Object::Bytes(_))) =

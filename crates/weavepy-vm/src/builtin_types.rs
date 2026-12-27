@@ -6564,11 +6564,12 @@ fn install_mutable_container_init(bt: &BuiltinTypes) {
         for (i, pair) in items.into_iter().enumerate() {
             let kv = interp.collect_iterable(&pair, globals)?;
             if kv.len() != 2 {
-                return Err(crate::error::type_error(format!(
+                return Err(crate::error::value_error(format!(
                     "dictionary update sequence element #{i} has length {}; 2 is required",
                     kv.len()
                 )));
             }
+            crate::builtins::ensure_dict_key(&kv[0])?;
             out.push((DictKey(kv[0].clone()), kv[1].clone()));
         }
         Ok(out)
@@ -6616,9 +6617,11 @@ fn install_mutable_container_init(bt: &BuiltinTypes) {
                     dict_pairs_from_iterable(interp, src, &globals)?
                 };
             let mut t = target.borrow_mut();
-            for (k, v) in merged {
-                t.insert(k, v);
-            }
+            crate::object::key_cmp_scope(|| {
+                for (k, v) in merged {
+                    t.insert(k, v);
+                }
+            })?;
         }
         let mut t = target.borrow_mut();
         for (k, v) in kwargs {

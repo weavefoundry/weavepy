@@ -1421,6 +1421,10 @@ fn construct_with<'a>(
         }
         slots[ix] = Some(v);
     }
+    // (As `pickle` calls them, with what `__reduce__` gave.)
+    if let (Some(Object::Bytes(packed)), 0) = (slots[0], nkw) {
+        return from_pickled(st, kind, packed, &args[1..]).map(Ok);
+    }
     let int = |ix: usize, default: Option<i64>| -> Option<i64> {
         match slots[ix] {
             Some(Object::Int(v)) => Some(*v),
@@ -1488,6 +1492,60 @@ fn construct_with<'a>(
             tz_ok(&f.tz, st)?;
             new_dt(st, f).map(Ok)
         }
+    }
+}
+
+/// `date(packed)`, `time(packed[, tzinfo])`, or `datetime(packed[, tzinfo])`
+/// of the bytes that `__reduce__` gives.
+fn from_pickled(st: &State, kind: u8, packed: &[u8], zone: &[Object]) -> Option<Object> {
+    let tz = match zone {
+        [] => Object::None,
+        [tz] => tz.clone(),
+        _ => return None,
+    };
+    let of = |b: &[u8]| b.iter().fold(0i64, |n, b| n << 8 | i64::from(*b));
+    // (The top bit of the month, or of a `time`'s hour, is the `fold`.)
+    let folded = |b: u8| (i64::from(b & 0x7F), i64::from(b >> 7));
+    match (kind, packed) {
+        (KIND_DATE, [yh, yl, m, d]) if zone.is_empty() => {
+            let (y, m, d) = (of(&[*yh, *yl]), i64::from(*m), i64::from(*d));
+            valid_date(y, m, d).then(|| new_date(st, y, m, d)).flatten()
+        }
+        (KIND_TIME, [hh, mm, ss, us @ ..]) if us.len() == 3 => {
+            tz_ok(&tz, st)?;
+            let (hh, fold) = folded(*hh);
+            let f = Tm {
+                hh,
+                mm: i64::from(*mm),
+                ss: i64::from(*ss),
+                us: of(us),
+                tz,
+                fold,
+            };
+            new_time(st, f)
+        }
+        (KIND_DATETIME, [yh, yl, m, d, hh, mm, ss, us @ ..]) if us.len() == 3 => {
+            tz_ok(&tz, st)?;
+            let (m, fold) = folded(*m);
+            let f = Dt {
+                y: of(&[*yh, *yl]),
+                m,
+                d: i64::from(*d),
+                hh: i64::from(*hh),
+                mm: i64::from(*mm),
+                ss: i64::from(*ss),
+                us: of(us),
+                tz,
+                fold,
+            };
+            let ok = valid_date(f.y, f.m, f.d)
+                && (0..24).contains(&f.hh)
+                && (0..60).contains(&f.mm)
+                && (0..60).contains(&f.ss)
+                && f.us < 1_000_000;
+            ok.then(|| new_dt(st, f)).flatten()
+        }
+        _ => None,
     }
 }
 
@@ -3707,6 +3765,71 @@ fn new_timezone(st: &State, us: i128) -> Option<Object> {
         cls,
         vec![entry(&n.offset, off), entry(&n.name, Object::None)],
     ))
+}
+
+/// Whether [`copied`] knows the instances of `cls`.
+pub(crate) fn has_kind(cls: &TypeObject) -> bool {
+    matches!(
+        cls.native_kind.get(),
+        KIND_TIMEDELTA | KIND_DATE | KIND_TIME | KIND_DATETIME | KIND_TIMEZONE
+    )
+}
+
+/// The value `i` made again as `copy` makes it, from what its `__reduce__`
+/// gives, the zone of a time as `zone` copies it. `None` for a value of an
+/// unusual shape.
+pub(crate) fn copied(
+    i: &Rc<PyInstance>,
+    zone: impl FnOnce(&Object) -> Option<Object>,
+) -> Option<Object> {
+    let cls = i.cls_raw();
+    let st = state_of_cls(cls)?;
+    let kind = cls.native_kind.get();
+    if !verified(st, cls, kind) {
+        return None;
+    }
+    match kind {
+        KIND_TIMEDELTA => {
+            let (d, s, us) = td_fields(i, st)?;
+            new_td(st, d.into(), s.into(), us.into())?.ok()
+        }
+        KIND_DATE => {
+            let (y, m, d) = date_fields(i, st)?;
+            valid_date(y, m, d).then(|| new_date(st, y, m, d)).flatten()
+        }
+        KIND_DATETIME => {
+            let mut f = dt_fields(i, st)?;
+            f.tz = zone(&f.tz)?;
+            tz_ok(&f.tz, st)?;
+            valid_date(f.y, f.m, f.d).then(|| new_dt(st, f)).flatten()
+        }
+        KIND_TIME => {
+            let mut f = time_fields(i, st)?;
+            f.tz = zone(&f.tz)?;
+            tz_ok(&f.tz, st)?;
+            new_time(st, f)
+        }
+        KIND_TIMEZONE => {
+            // (`timezone(timedelta(0))` is `timezone.utc`.)
+            if std::ptr::eq(Rc::as_ptr(i), st.utc.as_ptr()) {
+                return Some(Object::Instance(i.clone()));
+            }
+            let n = &st.names;
+            let (off, name) = with_slots(i, |s| {
+                Some((
+                    s.get_hinted(TZ_OFFSET, &n.offset)?.clone(),
+                    s.get_hinted(TZ_OFFSET + 1, &n.name)?.clone(),
+                ))
+            })?;
+            let us = off_us(&off, st)?;
+            match name {
+                Object::None if us != 0 => new_timezone(st, us),
+                Object::Str(_) => new_named_timezone(st, us, name),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Whether a dying natively served instance may simply be dropped: it is

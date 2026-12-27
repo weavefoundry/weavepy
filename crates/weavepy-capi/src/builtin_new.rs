@@ -270,9 +270,13 @@ unsafe fn write_codepoint(data: *mut u8, kind: u32, i: usize, cp: u32) {
 /// `PyUnicode_DATA`'s non-compact branch, so the result is byte-identical
 /// to what `numpy.str_.__new__` expects back from `PyUnicode_Type.tp_new`.
 unsafe fn unicode_subtype_new(ty: *mut PyTypeObject, value: &str) -> *mut PyObject {
-    let chars: Vec<u32> = value.chars().map(|c| c as u32).collect();
-    let length = chars.len();
-    let maxchar = chars.iter().copied().max().unwrap_or(0);
+    let (length, maxchar) = if value.is_ascii() {
+        (value.len(), 0)
+    } else {
+        value
+            .chars()
+            .fold((0, 0), |(n, max), c| (n + 1, max.max(c as u32)))
+    };
     let (kind, ascii, char_size): (u32, bool, usize) = if maxchar < 0x80 {
         (crate::layout::ustate::KIND_1BYTE, true, 1)
     } else if maxchar < 0x100 {
@@ -296,10 +300,14 @@ unsafe fn unicode_subtype_new(ty: *mut PyTypeObject, value: &str) -> *mut PyObje
         return std::ptr::null_mut();
     }
     unsafe {
-        std::ptr::write_bytes(data, 0, nbytes);
-        for (i, &cp) in chars.iter().enumerate() {
-            write_codepoint(data, kind, i, cp);
+        if ascii {
+            std::ptr::copy_nonoverlapping(value.as_ptr(), data, length);
+        } else {
+            for (i, c) in value.chars().enumerate() {
+                write_codepoint(data, kind, i, c as u32);
+            }
         }
+        write_codepoint(data, kind, length, 0);
         // PyASCIIObject head: length / hash(-1, unhashed) / state.
         let ao = obj as *mut crate::layout::PyASCIIObject;
         (*ao).length = length as PySsizeT;
@@ -330,6 +338,24 @@ pub unsafe extern "C" fn str_new(
     args: *mut PyObject,
     kwds: *mut PyObject,
 ) -> *mut PyObject {
+    // `str(s)` and `Sub(s)` of a string itself.
+    if kwds.is_null()
+        && !args.is_null()
+        && unsafe { is_exact((*args).ob_type, &crate::types::PyTuple_Type) }
+        && unsafe { (*args.cast::<crate::layout::PyVarObject>()).ob_size } == 1
+    {
+        let s = unsafe { crate::containers::PyTuple_GetItem(args, 0) };
+        if !s.is_null() && unsafe { is_exact((*s).ob_type, &crate::types::PyUnicode_Type) } {
+            if unsafe { is_exact(ty, &crate::types::PyUnicode_Type) } {
+                unsafe { crate::object::Py_IncRef(s) };
+                return s;
+            }
+            if let Some(Object::Str(text)) = unsafe { crate::peek::value_of(s) } {
+                let text = text.clone();
+                return unsafe { unicode_subtype_new(ty, &text) };
+            }
+        }
+    }
     let value = match unsafe { str_value(args, kwds) } {
         Ok(v) => v,
         Err(()) => return std::ptr::null_mut(),

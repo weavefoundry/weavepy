@@ -1572,12 +1572,17 @@ PyObject *PyTuple_Pack(Py_ssize_t n, ...) {
     va_list ap;
     va_start(ap, n);
     if (n < 0) n = 0;
-    PyObject **items = (PyObject **)malloc((size_t)(n > 0 ? n : 1) * sizeof(PyObject *));
+    PyObject *few[8];
+    PyObject **items = few;
+    if (n > 8) {
+        items = (PyObject **)malloc((size_t)n * sizeof(PyObject *));
+        if (!items) { va_end(ap); return PyErr_NoMemory(); }
+    }
     for (Py_ssize_t i = 0; i < n; i++) {
         items[i] = va_arg(ap, PyObject *);
     }
     PyObject *t = _WeavePy_TuplePackFromArray(n, items);
-    free(items);
+    if (items != few) free(items);
     va_end(ap);
     return t;
 }

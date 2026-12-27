@@ -2637,8 +2637,188 @@ add_owners(PyObject *m)
     return 0;
 }
 
+/* Objects of a type made from a spec that keeps the last few to use again,
+ * as multidict's do, and one that lives in memory of the extension's own. */
+typedef struct {
+    PyObject_HEAD
+    long n;
+    PyObject *weak;
+} spare;
+
+static PyTypeObject *Spare, *Alone;
+static PyObject *spares[4];
+static int n_spares;
+
+static PyObject *
+spare_make(PyTypeObject *type, long n)
+{
+    spare *o;
+    if (type == Alone) {
+        o = PyMem_Calloc(1, sizeof(spare));
+        if (o != NULL) {
+            (void)PyObject_Init((PyObject *)o, type);
+        }
+    }
+    else if (n_spares > 0) {
+        o = (spare *)PyObject_Init(spares[--n_spares], type);
+    }
+    else {
+        o = PyObject_GC_New(spare, type);
+    }
+    if (o == NULL) {
+        return PyErr_NoMemory();
+    }
+    o->n = n;
+    o->weak = NULL;
+    if (type == Spare) {
+        PyObject_GC_Track(o);
+    }
+    return (PyObject *)o;
+}
+
+static void
+spare_dealloc(PyObject *o)
+{
+    PyTypeObject *type = Py_TYPE(o);
+    if (type == Alone) {
+        PyMem_Free(o);
+    }
+    else {
+        PyObject_GC_UnTrack(o);
+        PyObject_ClearWeakRefs(o);
+        if (n_spares < 4) {
+            spares[n_spares++] = o;
+        }
+        else {
+            PyObject_GC_Del(o);
+        }
+    }
+    Py_DECREF(type);
+}
+
+static int
+spare_traverse(PyObject *o, visitproc visit, void *arg)
+{
+    Py_VISIT(Py_TYPE(o));
+    return 0;
+}
+
+static int
+spare_contains(PyObject *o, PyObject *key)
+{
+    long n = PyLong_AsLong(key);
+    if (n == -1 && PyErr_Occurred()) {
+        PyErr_Clear();
+        return 0;
+    }
+    return n == ((spare *)o)->n;
+}
+
+static PyObject *
+spare_call(PyObject *o, PyObject *args, PyObject *kwargs)
+{
+    return Py_BuildValue("(lO)", ((spare *)o)->n, args);
+}
+
+static PyObject *
+spare_reversed(PyObject *o, PyObject *Py_UNUSED(none))
+{
+    PyObject *list = Py_BuildValue("[lii]", ((spare *)o)->n, 2, 1);
+    PyObject *it = list ? PyObject_GetIter(list) : NULL;
+    Py_XDECREF(list);
+    return it;
+}
+
+static PyObject *
+spare_fspath(PyObject *o, PyObject *Py_UNUSED(none))
+{
+    return PyUnicode_FromFormat("spare/%ld", ((spare *)o)->n);
+}
+
+static PyObject *
+spare_enter(PyObject *o, PyObject *Py_UNUSED(none))
+{
+    return Py_NewRef(o);
+}
+
+static PyObject *
+spare_exit(PyObject *o, PyObject *args)
+{
+    Py_RETURN_TRUE;
+}
+
+static PyMethodDef spare_methods[] = {
+    {"__reversed__", spare_reversed, METH_NOARGS, NULL},
+    {"__fspath__", spare_fspath, METH_NOARGS, NULL},
+    {"__enter__", spare_enter, METH_NOARGS, NULL},
+    {"__exit__", spare_exit, METH_VARARGS, NULL},
+    {NULL, NULL, 0, NULL},
+};
+
+static PyMemberDef spare_members[] = {
+    {"__weaklistoffset__", Py_T_PYSSIZET, offsetof(spare, weak), Py_READONLY, NULL},
+    {"n", Py_T_LONG, offsetof(spare, n), 0, NULL},
+    {NULL, 0, 0, 0, NULL},
+};
+
+static PyType_Slot spare_slots[] = {
+    {Py_tp_dealloc, spare_dealloc},
+    {Py_tp_traverse, spare_traverse},
+    {Py_tp_methods, spare_methods},
+    {Py_tp_members, spare_members},
+    {Py_tp_call, spare_call},
+    {Py_sq_contains, spare_contains},
+    {0, NULL},
+};
+
+static PyType_Spec spare_spec = {
+    "_values.Spare", sizeof(spare), 0, Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC, spare_slots,
+};
+
+static PyType_Slot alone_slots[] = {
+    {Py_tp_dealloc, spare_dealloc},
+    {Py_tp_methods, spare_methods},
+    {Py_tp_members, spare_members + 1},
+    {Py_tp_call, spare_call},
+    {Py_sq_contains, spare_contains},
+    {0, NULL},
+};
+
+static PyType_Spec alone_spec = {
+    "_values.Alone", sizeof(spare), 0, Py_TPFLAGS_DEFAULT, alone_slots,
+};
+
+/* spare(kind, n): one of either, and whether C finds `n` in it. */
+static PyObject *
+values_spare(PyObject *Py_UNUSED(m), PyObject *args)
+{
+    int alone;
+    long n;
+    if (!PyArg_ParseTuple(args, "pl", &alone, &n)) {
+        return NULL;
+    }
+    PyObject *key = PyLong_FromLong(n);
+    PyObject *o = key ? spare_make(alone ? Alone : Spare, n) : NULL;
+    int found = o ? PySequence_Contains(o, key) : -1;
+    Py_XDECREF(key);
+    if (found < 0) {
+        Py_XDECREF(o);
+        return NULL;
+    }
+    return Py_BuildValue("(Ni)", o, found);
+}
+
+static int
+add_spares(PyObject *m)
+{
+    Spare = (PyTypeObject *)PyType_FromSpec(&spare_spec);
+    Alone = (PyTypeObject *)PyType_FromSpec(&alone_spec);
+    return Spare == NULL || Alone == NULL ? -1 : 0;
+}
+
 static PyMethodDef values_methods[] = {
     {"vectored", values_vectored, METH_O, NULL},
+    {"spare", values_spare, METH_VARARGS, NULL},
     {"gone", values_gone, METH_NOARGS, NULL},
     {"risen", values_risen, METH_NOARGS, NULL},
     {"named", FAST(values_named), METH_VARARGS | METH_KEYWORDS, NULL},
@@ -2841,6 +3021,7 @@ PyInit__values(void)
                       PyModule_AddObjectRef(m, "Base", (PyObject *)&Base_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Host", (PyObject *)&Host_Type) < 0 ||
                       add_tagged(m) < 0 || add_owners(m) < 0 || add_forts(m) < 0 ||
+                      add_spares(m) < 0 ||
                       PyModule_Add(m, "Func", PyType_FromSpec(&func_spec)) < 0 ||
                       PyModule_Add(m, "Bare", PyType_FromSpec(&bare_spec)) < 0)) {
         Py_CLEAR(m);

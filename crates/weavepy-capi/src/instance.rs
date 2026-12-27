@@ -281,6 +281,44 @@ pub fn make_inline_instance(ty: *mut PyTypeObject, nitems: PySsizeT) -> *mut PyO
     body
 }
 
+/// An instance for the struct at `p`, whose own is gone: C kept the struct in
+/// a list of free ones, and has made another object of it, or it has a
+/// reference that the instance's end didn't know of. The object is an
+/// instance as any other from here on. `None` for a type whose instances
+/// have a value of the VM's, which went with the first instance.
+///
+/// # Safety
+/// `p` must be an instance's body whose instance is gone, and whose
+/// `tp_dealloc` isn't running.
+pub(crate) unsafe fn adopt(p: *mut PyObject) -> Option<Object> {
+    let (ty, live) = unsafe { ((*p).ob_type, (*p).ob_refcnt) };
+    let cls = unsafe { crate::types::bridge_ref(ty) }?;
+    if live <= 0
+        || crate::object::is_immortal_refcnt(live)
+        || crate::types::is_container_body_type(ty)
+        || crate::types::has_container_base(ty, cls)
+        || crate::types::has_native_value_base(ty)
+        || cls.is_subclass_of(&weavepy_vm::builtin_types::builtin_types().base_exception)
+    {
+        return None;
+    }
+    let inst = Rc::new(PyInstance::new(cls.clone()));
+    if defers_tracking(ty) {
+        inst.defer_tracking();
+    }
+    inst.c_body.set(p as usize);
+    let object = Object::Instance(inst.clone());
+    unsafe {
+        let pre = crate::mirror::prefix_of(p);
+        (*pre).inst = Some(Rc::downgrade(&inst));
+        (*pre).renew(object.clone());
+        if !(*ty).tp_traverse.is_null() {
+            weavepy_vm::gc_trace::track(&object);
+        }
+    }
+    Some(object)
+}
+
 /// Allocate the faithful body, record it on `inst`, and pin C's borrow.
 /// Shared by [`instance_body_out`] (first crossing) and
 /// [`make_inline_instance`] (C-side alloc). The body's refcount is 1.

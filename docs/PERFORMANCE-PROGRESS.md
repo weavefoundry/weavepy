@@ -12225,6 +12225,47 @@ branch and pull request.
     reason, where it cut that part off. A unit test that shared the state of
     the process with others, and failed when they ran first, has a process
     of its own.
+  - Batch 160 (2026-12-26): copies, pickles, and subclasses of the built-in
+    types. Instructions in the container, CPython 3.14's in parentheses.
+    `copy.copy` and `copy.deepcopy` copy dates, times, namespaces, named
+    tuples, classes with `__slots__`, slotted dataclasses, and subclasses of
+    the built-in types natively, as they did plain instances: a named tuple
+    from 22,712 to 2,930 (13,431), a deep copy of an object with slots from
+    44,419 to 4,993 (42,410), a list of ten named tuples from 302,427 to
+    22,714 (231,944).
+  - `pickle` writes and reads the same values without calling Python: ten
+    named tuples written, from 406,224 to 115,522 (76,378), and read, from
+    77,352 to 40,593 (34,272); a `datetime` read, from 16,691 to 9,651
+    (8,649); a named tuple written, from 50,823 to 21,769 (16,099).
+  - A subclass of `dict`, `list`, `set`, `int`, `str`, and so on that keeps
+    its base's constructor is built directly by compiled code, with
+    keywords, `**mapping`, or one argument: `DD(**d)` from 6,519 to 2,734
+    (1,858), `II(5)` from 1,404 to 1,011 (1,017), `SS("a")` from 1,496 to
+    1,103.
+  - Calls into the C API. A tokenizer of the kind that `mdlike` stands for,
+    whose C code makes objects, tuples, and strings and calls methods by
+    name, takes 310,000 instructions a turn from 440,000 (64,000). Calling
+    a type made from a spec costs 370 instead of 3,590 beyond the type's own
+    code; `PyObject_VectorcallMethod` of a method that a type inherits from
+    a built-in one 2,239 instead of 4,862; `PyUnicode_DecodeUTF8` 232
+    instead of 792; `PyErr_Clear` 765 instead of 2,379; `PyTuple_Pack` 198
+    instead of 403; `PyObject_GC_Track` of a body that the extension keeps
+    for reuse 156 instead of 939.
+  - Faults fixed, all of them in every version so far. Freeing a chain of
+    about four million linked objects overflowed the stack. `dict`'s
+    subclasses, `defaultdict`, and `|=` took unhashable keys from pairs.
+    `d[True]` and `d[Color.RED]`, of an `IntEnum`, could store a plain `int`
+    as the key. A named tuple that holds dates or plain objects wasn't found
+    as a key of a dictionary, a member of a set, or by `list.index` when
+    another equal one was asked for. `tuple(a, b)` was accepted, and a
+    `datetime` with both a fold and a zone wrote the two in the wrong order
+    in its `repr`.
+  - aiohttp failed its check since batch 159. An object that an extension
+    allocates in memory of its own, or takes from a list of dead ones to
+    use again, had only some of its type's special methods: `in`,
+    `reversed`, `with`, `+=`, `del o[k]`, `pow` with three arguments,
+    `bytes`, `os.fspath`, `callable`, and weak references didn't find
+    theirs. It has all of them now.
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over
   CPython's.

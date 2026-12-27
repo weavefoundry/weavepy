@@ -1521,11 +1521,22 @@ unsafe fn builds_itself(ty: *mut PyTypeObject) -> bool {
     if flags & tyflag::BUILDS_KNOWN != 0 {
         return flags & tyflag::BUILDS != 0;
     }
+    const NO_INSTANCES: u64 = 1 << 7 | 1 << 20;
+    if flags & (tyflag::HEAP | tyflag::INLINE) == (tyflag::HEAP | tyflag::INLINE) {
+        // A type made from a spec, whose class a program can still change.
+        return unsafe { bridge_ref(ty) }.is_some_and(|class| {
+            class.from_c_spec.get()
+                && unsafe { (*ty).tp_flags } as u64 & NO_INSTANCES == 0
+                && class.built_by_c(|| {
+                    !unsafe { (*ty).tp_new }.is_null()
+                        && unsafe { crate::dunder_shim::builds_itself(ty) }
+                })
+        });
+    }
     if flags & tyflag::READIED == 0 {
         return false;
     }
     const HEAPTYPE: u64 = 1 << 9;
-    const NO_INSTANCES: u64 = 1 << 7 | 1 << 20;
     let tp_flags = unsafe { (*ty).tp_flags } as u64;
     let yes = tp_flags & (HEAPTYPE | NO_INSTANCES) == 0
         && !unsafe { (*ty).tp_new }.is_null()

@@ -4629,6 +4629,12 @@ pub(crate) fn object_is_callable(v: &Object) -> bool {
     if let Object::Instance(inst) = v {
         return inst.cls_raw().dunder(crate::types::Dunder::Call).present();
     }
+    if let Object::Foreign(soul) = v {
+        return match crate::foreign::class(soul) {
+            Some(cls) => cls.dunder(crate::types::Dunder::Call).present(),
+            None => class_of(v).lookup("__call__").is_some(),
+        };
+    }
     false
 }
 
@@ -8131,6 +8137,12 @@ fn b_tuple(args: &[Object]) -> Result<Object, RuntimeError> {
     if args.is_empty() {
         return Ok(Object::new_tuple(Vec::new()));
     }
+    if args.len() > 1 {
+        return Err(type_error(format!(
+            "tuple expected at most 1 argument, got {}",
+            args.len()
+        )));
+    }
     // `tuple(t)` on an exact tuple returns `t` itself (CPython reuses the
     // immutable object; `copy.copy(partial).args is partial.args` relies
     // on the identity).
@@ -8343,6 +8355,40 @@ fn b_type(args: &[Object]) -> Result<Object, RuntimeError> {
     // (see `Vm::dynamic_type_call`); only the 1-arg form reaches us.
     let arg = one(args, "type")?;
     Ok(Object::Type(class_of(arg)))
+}
+
+/// The table of a list or tuple of plain pairs with keys that settle
+/// natively, for `Interpreter::plain_payload`; `None` for any other.
+pub(crate) fn dict_of_plain_pairs(pairs: &Object) -> Option<DictData> {
+    let mut d = DictData::default();
+    let (walked, all) = match pairs {
+        Object::Tuple(t) => (table_store_pairs(&mut d, t).0, t.len()),
+        Object::List(l) => {
+            let l = l.try_borrow().ok()?;
+            (table_store_pairs(&mut d, &l).0, l.len())
+        }
+        _ => return None,
+    };
+    (walked == all).then_some(d)
+}
+
+/// The set, or frozen set, of `items`, whose values are atomic, for
+/// `Interpreter::plain_payload`: `b_set`'s and `b_frozenset`'s, which the
+/// collector isn't told of (it finds the payload through its instance).
+pub(crate) fn plain_set(items: &Object, mutable: bool) -> Result<Object, RuntimeError> {
+    if let Some(out) = simple_key_set(items) {
+        return Ok(if mutable {
+            Object::Set(Rc::new(RefCell::new(out)))
+        } else {
+            Object::FrozenSet(Rc::new(crate::object::FrozenSetObj::new(out)))
+        });
+    }
+    let args = std::slice::from_ref(items);
+    if mutable {
+        b_set(args)
+    } else {
+        b_frozenset(args)
+    }
 }
 
 pub(crate) fn b_set(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -8921,7 +8967,7 @@ fn b_bytes_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
         }
     }
     if !has_encoding && !has_errors {
-        if let Some(src @ Object::Instance(_)) = &source_obj {
+        if let Some(src @ (Object::Instance(_) | Object::Foreign(_))) = &source_obj {
             if let Some(method) = crate::instance_method(src, "__bytes__") {
                 if let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() {
                     // SAFETY: published by an enclosing VM frame still live
@@ -17689,8 +17735,21 @@ fn dict_fromkeys(args: &[Object]) -> Result<Object, RuntimeError> {
     let globals = interp.builtins_dict();
     let target = interp.call_object_with_globals(&Object::Type(cls), &[], &[], &globals)?;
     let iter = interp.make_iter(it, &globals)?;
+    // (With `dict`'s own `__setitem__`, the stores are the table's.)
+    let table = dict_payload(&target).filter(|_| match &target {
+        Object::Instance(inst) => {
+            let own = bt.dict_.lookup("__setitem__");
+            matches!((inst.cls().lookup("__setitem__"), own), (Some(a), Some(b)) if a.is_same(&b))
+        }
+        _ => true,
+    });
     while let Some(k) = interp.iter_next(&iter, &globals)? {
-        interp.subscr_set_public(&target, &k, value.clone())?;
+        if let Some(d) = &table {
+            ensure_dict_key(&k)?;
+            dict_insert(d, k, value.clone())?;
+        } else {
+            interp.subscr_set_public(&target, &k, value.clone())?;
+        }
     }
     Ok(target)
 }

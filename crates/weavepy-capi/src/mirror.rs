@@ -2182,9 +2182,8 @@ unsafe fn write_bytearray_fields(body: *mut PyObject, obj: &Object) {
 /// # Safety
 /// `p` must be a live bytearray mirror.
 pub unsafe fn sync_bytearray_fields(p: *mut PyObject) {
-    let pre = unsafe { prefix_of(p) };
-    let obj = unsafe { (*pre).obj.clone() };
-    unsafe { write_bytearray_fields(p, &obj) };
+    // SAFETY: `p` is live, and the write runs no code.
+    unsafe { write_bytearray_fields(p, &(*prefix_of(p)).obj) };
 }
 
 fn cached_bytearray_box(key: usize) -> Option<*mut PyObject> {
@@ -2248,15 +2247,11 @@ pub fn sync_bytearray_boxes() {
     if BYTEARRAY_BOX_COUNT.load(Ordering::Relaxed) == 0 {
         return;
     }
-    let ptrs: Vec<usize> = match BYTEARRAY_BOX_CACHE.lock() {
-        Ok(g) => g
-            .as_ref()
-            .map(|m| m.values().copied().collect())
-            .unwrap_or_default(),
-        Err(_) => return,
-    };
-    for bp in ptrs {
-        unsafe { sync_bytearray_fields(bp as *mut PyObject) };
+    if let Ok(g) = BYTEARRAY_BOX_CACHE.lock() {
+        for p in g.iter().flat_map(|m| m.values()) {
+            // (Reads one buffer's place and size: nothing that locks.)
+            unsafe { sync_bytearray_fields(*p as *mut PyObject) };
+        }
     }
 }
 

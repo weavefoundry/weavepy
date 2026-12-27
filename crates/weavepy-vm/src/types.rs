@@ -334,6 +334,18 @@ pub(crate) enum Verdict {
     /// comes from is an extension's (see [`TypeObject::shaped_by_c`]);
     /// `name` unused.
     ShapedByC = 41,
+    /// `copyreg._reduce_newobj` of the class's instances is a call of the
+    /// class's own `__getnewargs__` and `__getstate__`, those it has, and
+    /// nothing else (see `Interpreter::reduce_newobj_hooked`); `name`
+    /// unused.
+    HookedNewobj = 42,
+    /// `copy` copies the class's instances around the value of the built-in
+    /// class it's built on, with nothing of the program's called (see
+    /// `stdlib::copy_native`); `name` unused.
+    ValueCopy = 43,
+    /// C makes the instances of the class, one made from a spec, with its own
+    /// `tp_new` and `tp_init` (see [`TypeObject::built_by_c`]); `name` unused.
+    BuiltByC = 44,
 }
 
 pub struct AttrVersion(std::sync::atomic::AtomicU64);
@@ -1827,6 +1839,11 @@ pub struct TypeObject {
     /// directly (see `frame_jit::records::ctor_enter`); `0` (no version)
     /// until then.
     pub framed_ctor: Cell<u64>,
+    /// The class version at which its calls last ran no Python code: an
+    /// exception's, or a built-in's subclass's around a payload (see
+    /// `Interpreter::core_init_on_frame` and `ctor_enter`); `0` (no
+    /// version) until then.
+    pub plain_ctor: Cell<u64>,
     /// The class version at which the frame JIT's constructor path built
     /// an instance store-only (see `frame_jit::records::ctor_enter`); `0`
     /// (no version) until then.
@@ -2022,11 +2039,10 @@ pub struct InstancePlan {
     /// and not a module or generic-alias subclass (whose allocators
     /// differ).
     pub bare_alloc: bool,
-    /// `C()` with no arguments of a `dict`, `list` or `set` subclass that
-    /// keeps its base's allocator and `__init__`, not abstract: the
-    /// allocation with an empty payload (the base's `__init__` without
-    /// arguments leaves the container empty).
-    pub empty_container: bool,
+    /// The built-in whose own allocator and `__init__` make this subclass's
+    /// instances, its payload then a plain function of the arguments (see
+    /// `Interpreter::plain_payload`).
+    pub payload: PayloadKind,
     /// `object.__new__(cls)` (just the class) is a plain allocation: no
     /// native payload or abstract methods, not an exception, built-in,
     /// `type`, module or generic-alias class (see
@@ -2086,6 +2102,23 @@ pub struct TrivialNew {
     /// were last looked up (`0`s: never), then where `object` and `X`
     /// were found (see `Interpreter::trivial_new_locate`).
     pub memo: [std::sync::atomic::AtomicU64; 4],
+}
+
+/// See [`InstancePlan::payload`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PayloadKind {
+    /// Another base, or a constructor of the class's own.
+    No,
+    List,
+    Tuple,
+    Dict,
+    Set,
+    FrozenSet,
+    Str,
+    Int,
+    Float,
+    Bytes,
+    ByteArray,
 }
 
 /// How a fresh instance's `native` payload is provisioned (see
@@ -2382,6 +2415,7 @@ impl TypeObject {
             weak_proxy: Cell::new(false),
             lazy_ctor: Cell::new(0),
             framed_ctor: Cell::new(0),
+            plain_ctor: Cell::new(0),
             store_ctor: Cell::new(0),
             park: crate::park::ClassPark::default(),
             plain_name: Cell::new(0),
@@ -3574,6 +3608,12 @@ impl TypeObject {
             }
         }
         None
+    }
+
+    /// `compute()`, whether C makes the class's instances with the type's own
+    /// slots alone: asked again only once the class or a base has changed.
+    pub fn built_by_c(&self, compute: impl FnOnce() -> bool) -> bool {
+        self.memo_verdict(Verdict::BuiltByC, "", compute)
     }
 
     /// A per-class yes/no verdict about `name`, memoized in the type
@@ -6463,6 +6503,15 @@ impl PyInstance {
         inst
     }
 
+    /// [`Self::new_deferred`] of a built-in's subclass, around the payload
+    /// `native`, an atomic value.
+    pub(crate) fn new_deferred_native(class: Rc<TypeObject>, native: Object) -> Rc<Self> {
+        let inst = Self::new_deferred(class);
+        let set = inst.native.set(native);
+        debug_assert!(set.is_ok(), "a pooled instance has no payload");
+        inst
+    }
+
     /// The instance `__dict__`, created on demand.
     ///
     /// A dictionary born while tracking is still deferred carries the
@@ -6536,7 +6585,12 @@ impl PyInstance {
             return Err(inst);
         };
         let owner = std::ptr::from_ref(&*m) as usize;
-        if m.native.get().is_some() || m.finalize_ran.get() || m.c_body.get() != 0 {
+        // (A payload goes with the instance's other values, below, unless it
+        // may hold more: that one dies as usual.)
+        if m.native.get().is_some_and(|n| !n.is_gc_atomic())
+            || m.finalize_ran.get()
+            || m.c_body.get() != 0
+        {
             return Err(inst);
         }
         if !m.deferred.get() {
@@ -6560,6 +6614,7 @@ impl PyInstance {
         // Clearing the split values (atomic ones, for a deferred instance)
         // runs no code. The allocation stays for the next tenant.
         m.dict.split_mut().reset();
+        drop(m.native.take());
         // An instance that never grew a `__dict__` is the common case
         // now and needs no reset; one that did keeps it for the next
         // tenant, cleared and carrying a fresh owner record.

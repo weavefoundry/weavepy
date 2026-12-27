@@ -3917,15 +3917,12 @@ class Decimal(object):
     def __reduce__(self, /):
         return (self.__class__, (str(self),))
 
+    # (A subclass's instance too, as the C class has it.)
     def __copy__(self, /):
-        if type(self) is Decimal:
-            return self     # I'm immutable; therefore I am my own clone
-        return self.__class__(str(self))
+        return self     # I'm immutable; therefore I am my own clone
 
-    def __deepcopy__(self, /, memo):
-        if type(self) is Decimal:
-            return self     # My components are also immutable
-        return self.__class__(str(self))
+    def __deepcopy__(self, memo, /):
+        return self     # My components are also immutable
 
     # PEP 3101 support.  the _localeconv keyword argument should be
     # considered private: it's provided for ease of testing only.

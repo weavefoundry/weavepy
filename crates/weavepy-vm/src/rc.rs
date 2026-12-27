@@ -644,8 +644,12 @@ impl<T: ?Sized + 'static> Rc<T> {
             // its address, until its `__del__` (or generator close) has
             // run, as CPython's `tp_finalize` before `tp_dealloc`.
             if finalizable_kind::<T>() && Arc::strong_count(&self.0) == 1 {
-                let arc = ManuallyDrop::take(&mut self.0);
-                crate::vm_singletons::finalize_on_last_release(arc);
+                // (Too deep a one waits as it is, a whole reference: what
+                // it owes is asked when its turn comes.)
+                if let Some(arc) = nest(ManuallyDrop::take(&mut self.0)) {
+                    crate::vm_singletons::finalize_on_last_release(arc);
+                    unnest();
+                }
                 return;
             }
             if nesting_kind::<T>() {
@@ -732,44 +736,111 @@ const TRASHCAN_DEPTH: u32 = 50;
 /// a time.
 struct Trashcan {
     depth: std::cell::Cell<u32>,
-    parked: std::cell::RefCell<Vec<Box<dyn std::any::Any>>>,
+    /// Whether [`PARKED`] may hold something.
+    parked: std::cell::Cell<bool>,
 }
 
 thread_local! {
+    // (Without a destructor, and apart from what is parked: every release
+    // of an instance reads it.)
     static TRASHCAN: Trashcan = const {
         Trashcan {
             depth: std::cell::Cell::new(0),
-            parked: std::cell::RefCell::new(Vec::new()),
+            parked: std::cell::Cell::new(false),
         }
     };
+    static PARKED: std::cell::RefCell<Vec<Box<dyn std::any::Any>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Release the last reference to a container (see [`Trashcan`]).
 pub(crate) fn release_nested<R: 'static>(last: R) {
-    let mut last = Some(last);
-    let _ = TRASHCAN.try_with(|t| {
+    if let Some(last) = enter_release(last) {
+        drop(last);
+        unnest();
+    }
+}
+
+/// Count a release in, handing `last` back for it (the caller then calls
+/// [`unnest`]), or park `last` where releases are nested too deep.
+#[inline(always)]
+fn enter_release<R: 'static>(last: R) -> Option<R> {
+    let deep = TRASHCAN.with(|t| {
         let depth = t.depth.get();
         if depth >= TRASHCAN_DEPTH {
-            if let Ok(mut parked) = t.parked.try_borrow_mut() {
-                parked.push(Box::new(last.take()));
-            }
-            return;
+            return true;
         }
         t.depth.set(depth + 1);
-        drop(last.take());
-        if depth == 0 {
-            loop {
-                let next = t.parked.try_borrow_mut().ok().and_then(|mut p| p.pop());
-                match next {
-                    Some(next) => drop(next),
-                    None => break,
-                }
-            }
+        false
+    });
+    if deep {
+        return park_release(last);
+    }
+    Some(last)
+}
+
+/// [`enter_release`] of an instance's or a generator's last reference,
+/// parked as a whole [`Rc`].
+#[inline(always)]
+fn nest<T: ?Sized + 'static>(arc: Arc<T>) -> Option<Arc<T>> {
+    enter_release(Rc(ManuallyDrop::new(arc))).map(Rc::into_arc)
+}
+
+/// Leave `last` for the outermost release to drop. At a thread's end, with
+/// nowhere to leave it, it's handed back, counted in.
+#[cold]
+#[inline(never)]
+fn park_release<R: 'static>(last: R) -> Option<R> {
+    let mut last = Some(last);
+    let _ = PARKED.try_with(|p| {
+        if let Ok(mut parked) = p.try_borrow_mut() {
+            parked.push(Box::new(last.take()));
+        }
+    });
+    TRASHCAN.with(|t| {
+        if last.is_none() {
+            t.parked.set(true);
+        } else {
+            t.depth.set(t.depth.get() + 1);
+        }
+    });
+    last
+}
+
+/// End a release that [`enter_release`] counted in.
+#[inline(always)]
+fn unnest() {
+    let drain = TRASHCAN.with(|t| {
+        let depth = t.depth.get() - 1;
+        if depth == 0 && t.parked.get() {
+            return true;
         }
         t.depth.set(depth);
+        false
     });
-    // Thread teardown, with the trashcan gone: release in place.
-    drop(last);
+    if drain {
+        release_parked();
+    }
+}
+
+/// Drop what nested releases parked, as the outermost one.
+#[cold]
+#[inline(never)]
+fn release_parked() {
+    loop {
+        let next = PARKED
+            .try_with(|p| p.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+            .ok()
+            .flatten();
+        match next {
+            Some(next) => drop(next),
+            None => break,
+        }
+    }
+    TRASHCAN.with(|t| {
+        t.parked.set(false);
+        t.depth.set(0);
+    });
 }
 
 /// Whether `T` is a payload whose last release may owe a finalizer (see

@@ -1075,6 +1075,21 @@ pub unsafe extern "C" fn PyErr_SetString(ty: *mut PyObject, msg: *const c_char) 
 #[no_mangle]
 pub unsafe extern "C" fn PyErr_SetObject(ty: *mut PyObject, value: *mut PyObject) {
     crate::interp::ensure_initialised();
+    // (A look-up that misses the same key again: `PyErr_SetObject(PyExc_KeyError,
+    // key)`.)
+    if !value.is_null()
+        && !ty.is_null()
+        && ptr::eq(
+            unsafe { (*value).ob_type },
+            crate::types::PyUnicode_Type.as_ptr(),
+        )
+    {
+        if let Some(Object::Str(text)) = unsafe { crate::peek::value_of(value) } {
+            if unsafe { raise_kept(ty, Some(text.as_bytes())) } {
+                return;
+            }
+        }
+    }
     let Some(cls) = class_to_raise(ty) else {
         return;
     };

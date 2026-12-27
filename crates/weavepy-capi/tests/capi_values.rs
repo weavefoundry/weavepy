@@ -3293,6 +3293,37 @@ def groups():
 groups()
 "#;
 
+const OBJECTS_THAT_C_USES_AGAIN: &str = "
+import operator, os, weakref
+
+def look(o, n):
+    with o as same:
+        assert same is o
+        assert n in o and n + 1 not in o and 'x' not in o
+    assert operator.contains(o, n)
+    assert callable(o) and o(1, 2) == (n, (1, 2))
+    assert list(reversed(o)) == [n, 2, 1]
+    assert os.fspath(o) == f'spare/{n}'
+    o.n = 7
+    assert o.n == 7 and 7 in o
+    return [o]
+
+for turn in range(400):
+    for alone in (False, True):
+        a, found = m.spare(alone, turn)
+        assert found == 1, found
+        b, found = m.spare(alone, turn + 1)
+        assert found == 1, found
+        kept = look(a, turn) + look(b, turn + 1)
+        assert kept[0] is a and kept[1] is b and a is not b
+        if not alone:
+            r = weakref.ref(a)
+            assert r() is a
+            del a, kept
+            assert r() is None
+            assert 7 in b
+";
+
 #[test]
 fn values_that_an_extension_builds_and_keeps() {
     let Some(ext) = option_env!("WEAVEPY_CAPI_VALUES_EXTENSION").map(PathBuf::from) else {
@@ -3372,6 +3403,7 @@ fn values_that_an_extension_builds_and_keeps() {
         ),
         ("numbers_that_c_works_out", NUMBERS_THAT_C_WORKS_OUT),
         ("maps_over_c_functions", MAPS_OVER_C_FUNCTIONS),
+        ("objects_that_c_uses_again", OBJECTS_THAT_C_USES_AGAIN),
         (
             "formats_numbers_and_metaclasses",
             FORMATS_NUMBERS_AND_METACLASSES,

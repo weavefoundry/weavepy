@@ -1,13 +1,15 @@
 //! `copy.deepcopy(x)` and `copy.copy(x)` where every value along the way is
 //! one `copy`'s Python code copies without calling anything a program
 //! defined: numbers, strings, functions and classes, the exact built-in
-//! containers over them, members of an enumeration that keeps `Enum`'s
+//! containers over them, dates, times, `Decimal`s and `Fraction`s,
+//! namespaces, members of an enumeration that keeps `Enum`'s
 //! `__deepcopy__`, and instances of plain classes, which `object`'s
-//! `__reduce_ex__` takes apart into a class and a `__dict__`. What the
-//! original shares, the copy shares (by identity, cycles included). Any
-//! other value, a class with a hook of its own (or one registered with
-//! `copyreg.pickle`), a tree deeper than the walk goes, or a call a trace or
-//! profile hook watches is `None`, and Python's to copy.
+//! `__reduce_ex__` takes apart into a class and a `__dict__` and, where the
+//! class builds on a built-in one or is a named tuple's, that one's value.
+//! What the original shares, the copy shares (by identity, cycles
+//! included). Any other value, a class with a hook of its own (or one
+//! registered with `copyreg.pickle`), a tree deeper than the walk goes, or a
+//! call a trace or profile hook watches is `None`, and Python's to copy.
 //!
 //! No code runs here: compiled callers call both in place.
 
@@ -39,7 +41,27 @@ const HOOKS: &[&str] = &[
     "__getattr__",
     "__del__",
     "__class__",
-    "__slots__",
+];
+
+/// What copying the instances of a class built on a built-in one asks for
+/// beside [`HOOKS`] (a set is made again by calling its class).
+const VALUE_HOOKS: &[&str] = &[
+    "__copy__",
+    "__deepcopy__",
+    "__reduce_ex__",
+    "__reduce__",
+    "__getstate__",
+    "__setstate__",
+    "__getnewargs_ex__",
+    "__getattribute__",
+    "__getattr__",
+    "__del__",
+    "__class__",
+    "__iter__",
+    "__setitem__",
+    "items",
+    "append",
+    "extend",
 ];
 
 /// How instances of a class are copied.
@@ -47,6 +69,8 @@ const HOOKS: &[&str] = &[
 enum Shape {
     /// A new instance, with a copy of the `__dict__`.
     Plain,
+    /// The same, around a copy of the built-in value it holds.
+    Value,
     /// Each is its own copy (an enumeration's members).
     Itself,
     /// As Python finds.
@@ -55,13 +79,21 @@ enum Shape {
 
 /// [`Shape`] of `cls`, but for the tables a program registers classes in.
 fn shape(cls: &Rc<TypeObject>) -> Shape {
-    if !classes::ambient_state_is_plain() || cls.native_kind.get() != 0 {
+    if !classes::ambient_state_is_plain() {
         return Shape::Other;
+    }
+    if cls.native_kind.get() != 0 {
+        return if cls.native_kind.get() == super::decimal_native::KIND_DECIMAL {
+            Shape::Itself
+        } else {
+            Shape::Other
+        };
     }
     // (Pure functions of the class's attributes: memoized. A metaclass's
     // own can change without the class's version moving.)
     if cls.memo_verdict(Verdict::PlainCopy, "", || {
-        classes::plain_layout(cls, HOOKS) == Some(true)
+        (classes::plain_layout(cls, HOOKS).is_some() && (no_slots(cls) || slots_copy(cls)))
+            || dataclass_slots(cls)
             // `object.__new__` refuses a class with abstract methods.
             && match cls.lookup("__abstractmethods__") {
                 None => true,
@@ -69,13 +101,7 @@ fn shape(cls: &Rc<TypeObject>) -> Shape {
                 Some(_) => false,
             }
     }) {
-        let meta_copies = || {
-            cls.metaclass
-                .borrow()
-                .as_ref()
-                .is_some_and(|meta| meta.lookup("__copy__").is_some())
-        };
-        return if classes::benign_metaclass(cls) && !meta_copies() {
+        return if meta_ok(cls) {
             Shape::Plain
         } else {
             Shape::Other
@@ -88,15 +114,195 @@ fn shape(cls: &Rc<TypeObject>) -> Shape {
                 Some(Object::Function(f)) if Interpreter::stdlib_fn_is(&f, "enum", qualname)
             )
         };
-        stock("__deepcopy__", "Enum.__deepcopy__")
+        (stock("__deepcopy__", "Enum.__deepcopy__")
             && stock("__copy__", "Enum.__copy__")
             && cls
                 .dunder(crate::types::Dunder::GetAttribute)
-                .object_owner()
+                .object_owner())
+            || is_fraction(cls)
     }) {
         return Shape::Itself;
     }
+    if cls.memo_verdict(Verdict::ValueCopy, "", || copies_by_value(cls)) && meta_ok(cls) {
+        return Shape::Value;
+    }
     Shape::Other
+}
+
+/// Whether calling `cls`, or asking it for `__copy__`, runs nothing of a
+/// metaclass's.
+fn meta_ok(cls: &Rc<TypeObject>) -> bool {
+    classes::benign_metaclass(cls)
+        && !cls.metaclass.borrow().as_ref().is_some_and(|meta| {
+            !Rc::ptr_eq(meta, &crate::builtin_types::builtin_types().type_)
+                && (meta.lookup("__copy__").is_some()
+                    || meta
+                        .lookup("__call__")
+                        .is_some_and(|f| matches!(f, Object::Function(_))))
+        })
+}
+
+/// Whether no class `cls` comes from has a slot (`__slots__ = ()` has none).
+fn no_slots(cls: &TypeObject) -> bool {
+    cls.mro.borrow().iter().all(|c| {
+        match c.dict.borrow().get(&crate::object::StrKey("__slots__")) {
+            None => true,
+            Some(Object::Tuple(names)) => names.is_empty(),
+            Some(_) => c.flags.is_builtin,
+        }
+    })
+}
+
+/// Whether every slot of `cls` is one that `copyreg._slotnames` names and
+/// `setattr` stores with nothing of the program's called.
+fn slots_copy(cls: &TypeObject) -> bool {
+    let mro = cls.mro.borrow();
+    let stores = |f: Option<Object>| matches!(f, None | Some(Object::Builtin(_)));
+    stores(cls.lookup("__setattr__"))
+        && mro.iter().filter(|c| !c.flags.is_builtin).all(|c| {
+            let names = c
+                .dict
+                .borrow()
+                .get(&crate::object::StrKey("__slots__"))
+                .cloned();
+            let slot = |name: &Object| {
+                let Object::Str(name) = name else {
+                    return false;
+                };
+                if matches!(name.as_ref(), "__dict__" | "__weakref__") {
+                    return true;
+                }
+                let mangled = crate::mangle_class_private(&c.name, name);
+                let name = mangled.as_deref().unwrap_or(name);
+                matches!(cls.lookup(name), Some(Object::SlotDescriptor(sd)) if sd.name == name)
+            };
+            match names {
+                None => true,
+                Some(Object::Tuple(names)) => names.iter().all(slot),
+                Some(Object::List(names)) => names.borrow().iter().all(slot),
+                Some(name) => slot(&name),
+            }
+        })
+}
+
+/// Whether `cls` is a frozen dataclass with slots, whose `__getstate__` and
+/// `__setstate__`, the ones `dataclasses` gives it, name all its slots.
+fn dataclass_slots(cls: &Rc<TypeObject>) -> bool {
+    let stock = |name: &str, qualname: &str| {
+        matches!(
+            cls.lookup(name),
+            Some(Object::Function(f)) if Interpreter::stdlib_fn_is(&f, "dataclasses", qualname)
+        )
+    };
+    if !stock("__getstate__", "_dataclass_getstate")
+        || !stock("__setstate__", "_dataclass_setstate")
+    {
+        return false;
+    }
+    let hooks: Vec<&str> = HOOKS
+        .iter()
+        .copied()
+        .filter(|name| !matches!(*name, "__getstate__" | "__setstate__"))
+        .collect();
+    // (No `__dict__`, whose values the state leaves out.)
+    if classes::plain_layout(cls, &hooks) != Some(false) {
+        return false;
+    }
+    let Some(Object::Dict(fields)) = cls.lookup("__dataclass_fields__") else {
+        return false;
+    };
+    let mro = cls.mro.borrow();
+    mro.iter().filter(|c| !c.flags.is_builtin).all(|c| {
+        let names = c
+            .dict
+            .borrow()
+            .get(&crate::object::StrKey("__slots__"))
+            .cloned();
+        match names {
+            None => true,
+            Some(Object::Tuple(names)) => names.iter().all(|name| {
+                let Object::Str(name) = name else {
+                    return false;
+                };
+                &**name == "__weakref__"
+                    || (!name.starts_with("__")
+                        && fields.borrow().get(&crate::object::StrKey(name)).is_some()
+                        && matches!(
+                            cls.lookup(name),
+                            Some(Object::SlotDescriptor(sd)) if sd.name == **name
+                        ))
+            }),
+            Some(_) => false,
+        }
+    })
+}
+
+/// Whether `cls` is `fractions.Fraction` itself, whose values are their own
+/// copies.
+fn is_fraction(cls: &TypeObject) -> bool {
+    let own = |name: &str, qualname: &str| {
+        matches!(
+            cls.dict.borrow().get(&crate::object::StrKey(name)),
+            Some(Object::Function(f)) if Interpreter::stdlib_fn_is(f, "fractions", qualname)
+        )
+    };
+    cls.name == "Fraction"
+        && own("__deepcopy__", "Fraction.__deepcopy__")
+        && own("__copy__", "Fraction.__copy__")
+}
+
+/// Whether instances of `cls`, a class built on one of the built-in ones
+/// that hold a value, are copied as `object.__reduce_ex__` (`set`'s
+/// `__reduce__`) takes them apart, with nothing of the program's called. A
+/// named tuple's generated `__new__` and `__getnewargs__` count as
+/// `tuple`'s.
+fn copies_by_value(cls: &Rc<TypeObject>) -> bool {
+    let bt = crate::builtin_types::builtin_types();
+    let Some(base) = classes::plain_layout_over(cls, VALUE_HOOKS) else {
+        return false;
+    };
+    let is = |t: &Rc<TypeObject>| Rc::ptr_eq(&base, t);
+    if !no_slots(cls) {
+        return false;
+    }
+    let mro = cls.mro.borrow();
+    let heap = &mro[..mro.len() - 2];
+    let defined = |name: &str| {
+        heap.iter()
+            .find_map(|c| c.dict.borrow().get(&crate::object::StrKey(name)).cloned())
+            .map(|f| match f {
+                // (`type` makes `__new__` one.)
+                Object::StaticMethod(m) => m.func(),
+                f => f,
+            })
+    };
+    if is(&bt.set_) || is(&bt.frozenset_) {
+        return defined("__init__").is_none()
+            && defined("__new__").is_none()
+            && defined("__getnewargs__").is_none();
+    }
+    match (defined("__new__"), defined("__getnewargs__")) {
+        (None, None) => {
+            is(&bt.dict_)
+                || is(&bt.list_)
+                || is(&bt.tuple_)
+                || is(&bt.int_)
+                || is(&bt.float_)
+                || is(&bt.str_)
+                || is(&bt.bytes_)
+        }
+        (Some(Object::Function(new)), Some(Object::Function(args))) => {
+            is(&bt.tuple_)
+                && super::collections_native::namedtuple_new_shape(&new)
+                    .is_some_and(|(code, _)| code == Rc::as_ptr(&new.code()) as usize)
+                && Interpreter::stdlib_fn_is(
+                    &args,
+                    "collections",
+                    "namedtuple.<locals>.__getnewargs__",
+                )
+        }
+        _ => false,
+    }
 }
 
 /// Whether one of `copy`'s tables, a few classes each, holds `cls`: `None`
@@ -117,7 +323,7 @@ fn registered(tables: &[Object], cls: &Rc<TypeObject>) -> Option<bool> {
 /// An instance whose attributes are all in a `__dict__` that is its alone
 /// and whose names no hook is looked up by: whether it's one.
 fn own_attributes_only(inst: &PyInstance) -> bool {
-    if inst.native.get().is_some() || inst.c_body.is_struct() || inst.dict.strong_count() > 1 {
+    if inst.c_body.is_struct() || inst.dict.strong_count() > 1 {
         return false;
     }
     let plain = |key: &DictKey| matches!(&key.0, Object::Str(name) if !name.starts_with("__"));
@@ -141,6 +347,84 @@ fn fresh(cls: Rc<TypeObject>) -> Rc<PyInstance> {
         return inst;
     }
     PyInstance::new_deferred(cls)
+}
+
+/// An instance of `cls`, a class built on a built-in one, around `value`.
+fn around(cls: Rc<TypeObject>, value: Object) -> Rc<PyInstance> {
+    if value.is_gc_atomic() && !cls.instances_need_finalize() {
+        return PyInstance::new_deferred_native(cls, value);
+    }
+    let inst = Rc::new(PyInstance::with_native(cls, value));
+    crate::gc_trace::track(&Object::Instance(inst.clone()));
+    inst
+}
+
+/// The value a copy of an instance holding `value` holds.
+fn shallow_value(value: &Object) -> Option<Object> {
+    Some(match value {
+        Object::Dict(d) => Object::Dict(Rc::new(RefCell::new(d.try_borrow().ok()?.clone()))),
+        Object::List(l) => Object::new_list(l.try_borrow().ok()?.clone()),
+        Object::Set(s) => Object::Set(Rc::new(RefCell::new(s.try_borrow().ok()?.clone()))),
+        Object::FrozenSet(_)
+        | Object::Tuple(_)
+        | Object::Int(_)
+        | Object::Long(_)
+        | Object::Float(_)
+        | Object::Str(_)
+        | Object::Bytes(_) => value.clone(),
+        _ => return None,
+    })
+}
+
+/// A new instance of the plain class `inst` is of, its slots holding what
+/// `inst`'s hold.
+fn fresh_like(inst: &PyInstance, cls: Rc<TypeObject>) -> Option<Rc<PyInstance>> {
+    let slots = inst.slots.try_borrow().ok()?;
+    if slots.iter().next().is_none() {
+        return Some(fresh(cls));
+    }
+    let atomic = slots.iter().all(|(_, v)| v.is_gc_atomic()) && !cls.instances_need_finalize();
+    let copy = Rc::new(PyInstance::with_slots(cls, slots.clone()));
+    if atomic {
+        copy.deferred.set(true);
+    } else {
+        crate::gc_trace::track(&Object::Instance(copy.clone()));
+    }
+    Some(copy)
+}
+
+/// Whether `x` is a `types.SimpleNamespace`, and no other value kept as one.
+fn is_namespace(x: &Object) -> bool {
+    Rc::ptr_eq(
+        &crate::builtins::class_of(x),
+        &crate::builtin_types::builtin_types().simple_namespace_,
+    )
+}
+
+/// Whether the hash and the comparisons of `x` are those of the value it
+/// holds: an atom, a date or time, or a tuple, a named one included, of
+/// such.
+fn hashes_by_value(x: &Object) -> bool {
+    match x {
+        Object::Tuple(t) => t.iter().all(hashes_by_value),
+        Object::Instance(inst) => {
+            let cls = inst.cls();
+            if super::datetime_native::has_kind(&cls) {
+                return true;
+            }
+            let own = |name: &str| {
+                let found = cls.lookup(name);
+                !matches!(found, Some(Object::Builtin(_)))
+            };
+            match inst.native.get() {
+                Some(Object::Tuple(t)) => {
+                    !own("__hash__") && !own("__eq__") && t.iter().all(hashes_by_value)
+                }
+                _ => false,
+            }
+        }
+        _ => x.is_gc_atomic(),
+    }
 }
 
 /// `inst.__dict__[key] = value`, for a key the dictionary doesn't hold.
@@ -213,6 +497,7 @@ impl Deep<'_> {
             | Object::Tuple(_)
             | Object::Set(_)
             | Object::FrozenSet(_)
+            | Object::SimpleNamespace(_)
             | Object::Instance(_) => {}
             _ => return None,
         }
@@ -255,7 +540,7 @@ impl Deep<'_> {
                 crate::gc_trace::track(&y);
                 self.memo.insert(id, y.clone());
                 for (hash, k, v) in entries {
-                    self.same(&k, depth + 1)?;
+                    let k = self.key(&k, depth + 1)?;
                     let v = self.copy(&v, depth + 1)?;
                     // (The keys are the original's own: distinct, and
                     // their hashes known.)
@@ -311,12 +596,44 @@ impl Deep<'_> {
                 self.memo.insert(id, y.clone());
                 Some(y)
             }
+            Object::SimpleNamespace(d) if is_namespace(x) => {
+                let ns = &crate::builtin_types::builtin_types().simple_namespace_;
+                if registered(self.tables, ns)? {
+                    return None;
+                }
+                let entries: Vec<(DictKey, Object)> = {
+                    let d = d.try_borrow().ok()?;
+                    d.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                };
+                let out = Rc::new(RefCell::new(DictData::default()));
+                let y = Object::SimpleNamespace(out.clone());
+                crate::gc_trace::track(&y);
+                self.memo.insert(id, y.clone());
+                for (k, v) in entries {
+                    if !matches!(&k.0, Object::Str(_)) {
+                        return None;
+                    }
+                    let v = self.copy(&v, depth + 1)?;
+                    out.try_borrow_mut().ok()?.insert(k, v);
+                }
+                Some(y)
+            }
             Object::Instance(inst) => self.instance(x, id, inst, depth),
             _ => None,
         }
     }
 
-    /// Whether `x`, a dictionary's key or a set's item, is its own copy
+    /// The copy of `x`, a dictionary's key: `x` itself, or a value that
+    /// hashes as `x` does and equals what `x` equals.
+    fn key(&mut self, x: &Object, depth: u32) -> Option<Object> {
+        if matches!(x, Object::Str(_) | Object::Int(_)) {
+            return Some(x.clone());
+        }
+        let y = self.copy(x, depth)?;
+        (y.is_same(x) || hashes_by_value(x)).then_some(y)
+    }
+
+    /// Whether `x`, a set's item, is its own copy
     /// (`None` where it isn't: hashing and comparing a copy may run code).
     fn same(&mut self, x: &Object, depth: u32) -> Option<()> {
         if matches!(x, Object::Str(_) | Object::Int(_)) {
@@ -333,19 +650,104 @@ impl Deep<'_> {
         depth: u32,
     ) -> Option<Object> {
         let cls = inst.cls();
-        match self.shape(&cls)? {
-            Shape::Itself => return Some(x.clone()),
-            Shape::Plain if own_attributes_only(inst) => {}
-            _ => return None,
+        let shape = self.shape(&cls)?;
+        if shape == Shape::Itself {
+            return Some(x.clone());
         }
-        let copy = fresh(cls);
+        if super::datetime_native::has_kind(&cls) {
+            if registered(self.tables, &cls)? {
+                return None;
+            }
+            let y = super::datetime_native::copied(inst, |zone| self.copy(zone, depth + 1))?;
+            self.memo.insert(id, y.clone());
+            return Some(y);
+        }
+        if shape == Shape::Other || !own_attributes_only(inst) {
+            return None;
+        }
+        let copy = match (shape, inst.native.get()) {
+            (Shape::Plain, None) => fresh_like(inst, cls)?,
+            // (Filled below, as a cycle through it needs.)
+            (Shape::Value, Some(Object::Dict(_))) => around(cls, Object::new_dict()),
+            (Shape::Value, Some(Object::List(_))) => around(cls, Object::new_list(Vec::new())),
+            // `cls(items)` and `cls.__new__(cls, *args)`: the value first.
+            (Shape::Value, Some(value)) => {
+                let value = match value {
+                    Object::Tuple(t) => {
+                        let mut ys = Vec::with_capacity(t.len());
+                        for item in t.iter() {
+                            ys.push(self.copy(item, depth + 1)?);
+                        }
+                        Object::new_tuple(ys)
+                    }
+                    Object::Set(s) => {
+                        let data = s.try_borrow().ok()?.clone();
+                        for item in data.iter() {
+                            self.same(&item.0, depth + 1)?;
+                        }
+                        Object::Set(Rc::new(RefCell::new(data)))
+                    }
+                    Object::FrozenSet(s) => {
+                        for item in s.iter() {
+                            self.same(&item.0, depth + 1)?;
+                        }
+                        value.clone()
+                    }
+                    _ => shallow_value(value)?,
+                };
+                around(cls, value)
+            }
+            _ => return None,
+        };
         let y = Object::Instance(copy.clone());
         self.memo.insert(id, y.clone());
+        let slots: Vec<(DictKey, Object)> = {
+            let slots = inst.slots.try_borrow().ok()?;
+            slots.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        for (key, value) in slots {
+            let Object::Str(name) = &key.0 else {
+                return None;
+            };
+            let value = self.copy(&value, depth + 1)?;
+            let old = {
+                let mut to = copy.slots.try_borrow_mut().ok()?;
+                let i = to.index_of(name)? as usize;
+                std::mem::replace(to.get_index_mut(i)?.1, value)
+            };
+            drop(old);
+        }
         let mut i = 0;
         while let Some((key, value)) = attribute(inst, i) {
             let value = self.copy(&value, depth + 1)?;
             set_attribute(&copy, &key, value)?;
             i += 1;
+        }
+        match (inst.native.get(), copy.native.get()) {
+            (Some(Object::Dict(from)), Some(Object::Dict(to))) => {
+                let entries: Vec<(i64, Object, Object)> = {
+                    let from = from.try_borrow().ok()?;
+                    from.hashed_keys()
+                        .zip(from.values())
+                        .map(|((hash, k), v)| (hash, k.0.clone(), v.clone()))
+                        .collect()
+                };
+                for (hash, k, v) in entries {
+                    let k = self.key(&k, depth + 1)?;
+                    let v = self.copy(&v, depth + 1)?;
+                    to.try_borrow_mut()
+                        .ok()?
+                        .insert_unique_hashed(hash, DictKey(k), v);
+                }
+            }
+            (Some(Object::List(from)), Some(Object::List(to))) => {
+                let items = from.try_borrow().ok()?.clone();
+                for item in &items {
+                    let item = self.copy(item, depth + 1)?;
+                    to.try_borrow_mut().ok()?.push(item);
+                }
+            }
+            _ => {}
         }
         Some(y)
     }
@@ -382,20 +784,35 @@ pub(super) fn copy_plain(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn shallow(x: &Object, tables: &[Object]) -> Option<Object> {
-    let Object::Instance(inst) = x else {
-        return None;
+    let inst = match x {
+        Object::Instance(inst) => inst,
+        Object::SimpleNamespace(d) if is_namespace(x) => {
+            let ns = &crate::builtin_types::builtin_types().simple_namespace_;
+            if registered(tables, ns)? {
+                return None;
+            }
+            let copy = d.try_borrow().ok()?.clone();
+            let y = Object::SimpleNamespace(Rc::new(RefCell::new(copy)));
+            crate::gc_trace::track(&y);
+            return Some(y);
+        }
+        _ => return None,
     };
     let cls = inst.cls();
-    match shape(&cls) {
-        Shape::Other => return None,
-        _ if registered(tables, &cls)? => return None,
-        Shape::Itself => return Some(x.clone()),
-        Shape::Plain => {}
-    }
-    if !own_attributes_only(inst) {
+    let shape = shape(&cls);
+    if registered(tables, &cls)? {
         return None;
     }
-    let copy = fresh(cls);
+    if super::datetime_native::has_kind(&cls) {
+        return super::datetime_native::copied(inst, |zone| Some(zone.clone()));
+    }
+    let copy = match (shape, inst.native.get()) {
+        (Shape::Itself, _) => return Some(x.clone()),
+        _ if !own_attributes_only(inst) => return None,
+        (Shape::Plain, None) => fresh_like(inst, cls)?,
+        (Shape::Value, Some(value)) => around(cls, shallow_value(value)?),
+        _ => return None,
+    };
     let mut i = 0;
     while let Some((key, value)) = attribute(inst, i) {
         set_attribute(&copy, &key, value)?;

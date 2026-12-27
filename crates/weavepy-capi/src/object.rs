@@ -1254,6 +1254,26 @@ pub(crate) unsafe fn inline_prefix<'a>(
     (pre.magic == crate::mirror::MIRROR_MAGIC && pre.inst.is_some()).then_some(pre)
 }
 
+/// The value of a struct whose instance is gone: see [`crate::instance::adopt`].
+///
+/// # Safety
+/// As [`crate::instance::adopt`]'s.
+#[inline(never)]
+unsafe fn adopt_or_wrap(p: *mut PyObject) -> Object {
+    unsafe { crate::instance::adopt(p).unwrap_or_else(|| crate::foreign::wrap_foreign(p)) }
+}
+
+/// Whether `p` is the body of an extension type's instance that is gone: C's
+/// own object now, which the collector doesn't know.
+///
+/// # Safety
+/// As [`inline_prefix`]'s.
+#[inline]
+pub(crate) unsafe fn is_orphan(p: *mut PyObject) -> bool {
+    unsafe { inline_prefix(p) }
+        .is_some_and(|pre| pre.inst.as_ref().is_some_and(|w| w.strong_count() == 0))
+}
+
 /// The next item of one of the VM's own iterators over a built-in container,
 /// a string, or a range, where the step runs no code: with a reference for
 /// the caller, or null at the end and for an error, which is set. `None`,
@@ -1453,10 +1473,19 @@ pub unsafe fn clone_object(p: *mut PyObject) -> Object {
                 return unsafe { crate::mirror::native_of(p) };
             }
             // (Lent for a call, see `instance::Lent`.)
-            if pre.magic == crate::mirror::MIRROR_MAGIC
-                && pre.inst.as_ref().is_some_and(|w| w.strong_count() > 0)
-            {
-                return unsafe { crate::mirror::native_of(p) };
+            if pre.magic == crate::mirror::MIRROR_MAGIC {
+                if let Some(of) = &pre.inst {
+                    if of.strong_count() > 0 {
+                        return unsafe { crate::mirror::native_of(p) };
+                    }
+                    // A body that outlived its instance, as one that the
+                    // extension keeps to use again does (see below).
+                    if !crate::instance::body_free_in_flight(p as usize)
+                        && !crate::mirror::body_trace_enabled()
+                    {
+                        return unsafe { adopt_or_wrap(p) };
+                    }
+                }
             }
         }
         // An instance of a class with no C layout of its own, or another
@@ -1554,9 +1583,9 @@ pub unsafe fn clone_object(p: *mut PyObject) -> Object {
         // `PyInstance` died while C still held inline-acquired references
         // (see `instance::free_instance_body_hook`) — is now a C-owned
         // object. Its dead `Weak` makes `native_of` collapse to `None`;
-        // proxy it opaquely instead, like any foreign pointer, so a read
-        // through it (lxml's `iterparse.root` after iteration) reaches
-        // the live extension object.
+        // it gets an instance again, so a read through it (lxml's
+        // `iterparse.root` after iteration) reaches the live extension
+        // object.
         // A dead `Weak` alone is *not* proof of orphanhood: the body may be
         // **mid-dealloc** right now — `dealloc_and_free_body` is running the
         // extension's `tp_dealloc` above us on this very stack (a Cython
@@ -1579,7 +1608,7 @@ pub unsafe fn clone_object(p: *mut PyObject) -> Object {
                     std::backtrace::Backtrace::force_capture()
                 );
             }
-            return unsafe { crate::foreign::wrap_foreign(p) };
+            return unsafe { adopt_or_wrap(p) };
         }
         unsafe { crate::mirror::native_of(p) }
     } else {

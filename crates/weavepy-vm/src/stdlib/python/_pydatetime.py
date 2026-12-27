@@ -2297,12 +2297,13 @@ class datetime(date):
         s = "%s%s(%s)" % (_get_class_module(self),
                           self.__class__.__qualname__,
                           ", ".join(map(str, L)))
-        if self._tzinfo is not None:
-            assert s[-1:] == ")"
-            s = s[:-1] + ", tzinfo=%r" % self._tzinfo + ")"
+        # WeavePy: `fold` first, as CPython's C module writes them.
         if self._fold:
             assert s[-1:] == ")"
             s = s[:-1] + ", fold=1)"
+        if self._tzinfo is not None:
+            assert s[-1:] == ")"
+            s = s[:-1] + ", tzinfo=%r" % self._tzinfo + ")"
         return s
 
     def __str__(self):

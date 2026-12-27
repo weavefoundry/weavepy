@@ -217,6 +217,9 @@ pub unsafe extern "C" fn PyObject_GC_Track(op: *mut c_void) {
             weavepy_vm::gc_trace::track(&pre.obj);
             return;
         }
+        if unsafe { crate::object::is_orphan(op as *mut PyObject) } {
+            return;
+        }
     }
     let obj = unsafe { crate::object::clone_object(op as *mut PyObject) };
     if matches!(obj, Object::Instance(_)) {

@@ -24997,6 +24997,16 @@ impl Interpreter {
         else {
             return false;
         };
+        if let Object::Type(ty) = &frame.stack[callee_slot] {
+            if let Some(value) = Self::payload_of_mapping(ty, items, d) {
+                let ty = ty.clone();
+                let inst = self.payload_instance(&ty, value);
+                self.release_call_operands(&mut frame.stack, callee_slot);
+                frame.stack.push(inst);
+                frame.pc = pc as u32 + 1;
+                return true;
+            }
+        }
         // SAFETY: a read that runs no code (the binding only clones).
         let Some(kw) = (unsafe { d.peek() }) else {
             return false;
@@ -25070,6 +25080,16 @@ impl Interpreter {
                 }
             }
         }
+        if let Object::Type(ty) = &frame.stack[callee_slot] {
+            let ty = ty.clone();
+            if self.payload_kw_on_frame(frame, &ty, argc, callee_slot) {
+                frame.pc = pc as u32 + 1;
+                return true;
+            }
+        }
+        let Some(Object::Tuple(names)) = frame.stack.last() else {
+            return false;
+        };
         let values = &frame.stack[len - 1 - kwc..len - 1];
         self.core_new_bind(
             sw,
@@ -25399,44 +25419,21 @@ impl Interpreter {
             return self.core_new_user(sw, pc, argc, &ty, &plan, &new_f);
         }
         let Some((init, code)) = plan.lean_init.as_ref() else {
-            // `C(x)` for a subclass of an immutable built-in that keeps the
-            // base's `__new__` and `object.__init__`, of an argument of the
-            // base's own type: the base's constructor returns the argument
-            // itself, so it is the payload (`configparser._Line`'s `str`).
-            if argc == 1
-                && plan.user_new.is_none()
-                && plan.init_from_object
-                && ty.native_kind.get() == 0
-            {
-                if let crate::types::NativeKind::Value {
-                    base,
-                    mutable: false,
-                } = &plan.native
-                {
-                    let fits = base.flags.is_builtin
-                        && matches!(
-                            (base.name.as_str(), &frame.stack[self_slot + 1]),
-                            ("str", Object::Str(_))
-                                | ("int", Object::Int(_))
-                                | ("float", Object::Float(_))
-                                | ("tuple", Object::Tuple(_))
-                                | ("bytes", Object::Bytes(_))
-                                | ("frozenset", Object::FrozenSet(_))
-                        );
-                    if fits {
-                        let payload = frame.stack.pop().expect("the argument");
-                        let inst =
-                            Object::Instance(Rc::new(PyInstance::with_native(ty.clone(), payload)));
-                        gc_trace::track(&inst);
-                        frame.stack.truncate(callee_slot);
-                        frame.stack.push(inst);
-                        frame.pc = pc as u32 + 1;
-                        if gc_trace::maybe_auto_collect() {
-                            self.run_pending_finalizers();
-                        }
-                        return true;
-                    }
-                }
+            // A built-in's subclass that keeps its base's constructor, of
+            // plain arguments (`configparser._Line`'s `str`).
+            if plan.payload != crate::types::PayloadKind::No {
+                let args = &frame.stack[self_slot + 1..];
+                let Some(value) = Self::plain_payload(plan.payload, args, &[], &[]) else {
+                    return false;
+                };
+                let inst = self.payload_instance(&ty, value);
+                // SAFETY: as above (the finalizers that ran left this
+                // activation's frame where it was).
+                let frame = unsafe { &mut *sw.cur };
+                frame.stack.truncate(callee_slot);
+                frame.stack.push(inst);
+                frame.pc = pc as u32 + 1;
+                return true;
             }
             // `E(*args)` for an exception class that keeps
             // `BaseException`'s allocator and `__init__`: the allocation,
@@ -25465,17 +25462,6 @@ impl Interpreter {
                 // Done: the core loop reloads and resumes after the `CALL`
                 // in the same activation.
                 return true;
-            }
-            if argc == 0 {
-                if let Some((inst, _)) = self.alloc_empty_container(&ty, &plan) {
-                    // SAFETY: as above (the finalizers that ran left this
-                    // activation's frame where it was).
-                    let frame = unsafe { &mut *sw.cur };
-                    frame.stack.truncate(callee_slot);
-                    frame.stack.push(inst);
-                    frame.pc = pc as u32 + 1;
-                    return true;
-                }
             }
             return false;
         };
@@ -25598,6 +25584,200 @@ impl Interpreter {
         true
     }
 
+    /// The payload of `C(*items, **mapping)` for a `dict` subclass `ty` that
+    /// keeps `dict`'s constructor, as [`Self::plain_payload`] makes it.
+    pub(crate) fn payload_of_mapping(
+        ty: &Rc<TypeObject>,
+        items: &[Object],
+        mapping: &Rc<RefCell<DictData>>,
+    ) -> Option<Object> {
+        // SAFETY: a guard-free read of the memoized plan; nothing runs
+        // before its last use.
+        let kind = unsafe { ty.instance_plan.peek() }
+            .and_then(Option::as_ref)
+            .filter(|(v, _)| *v == ty.attr_version.peek())
+            .map(|(_, plan)| plan.payload)?;
+        if kind != crate::types::PayloadKind::Dict || !Self::metaclass_calls_like_type(ty) {
+            return None;
+        }
+        let kw = mapping.try_borrow().ok()?;
+        if !kw.keys().all(|k| matches!(k.0, Object::Str(_))) {
+            return None;
+        }
+        if items.is_empty() {
+            return Some(Object::Dict(Rc::new(RefCell::new(kw.clone()))));
+        }
+        let payload = Self::plain_payload(kind, items, &[], &[])?;
+        if let Object::Dict(d) = &payload {
+            let mut d = d.borrow_mut();
+            for (k, v) in kw.iter() {
+                d.insert(k.clone(), v.clone());
+            }
+        }
+        Some(payload)
+    }
+
+    /// [`Self::core_init_on_frame`]'s construction of a built-in's subclass
+    /// (`DD(a=1)`) for a keyword call: `argc` positionals, the keywords'
+    /// values and their names from `start` to the end of `frame`'s stack.
+    /// `false` touched nothing.
+    pub(crate) fn payload_kw_on_frame(
+        &mut self,
+        frame: &mut Frame,
+        ty: &Rc<TypeObject>,
+        argc: usize,
+        start: usize,
+    ) -> bool {
+        // SAFETY: a guard-free read of the memoized plan; nothing runs
+        // before its last use.
+        let kind = unsafe { ty.instance_plan.peek() }
+            .and_then(Option::as_ref)
+            .filter(|(v, _)| *v == ty.attr_version.peek())
+            .map_or(crate::types::PayloadKind::No, |(_, plan)| plan.payload);
+        if kind != crate::types::PayloadKind::Dict
+            || !matches!(frame.stack[start + 1], Object::Unbound)
+            || !Self::metaclass_calls_like_type(ty)
+        {
+            return false;
+        }
+        let at = start + 2;
+        let Some((Object::Tuple(names), rest)) = frame.stack[at..].split_last() else {
+            return false;
+        };
+        let Some((args, values)) = rest.split_at_checked(argc) else {
+            return false;
+        };
+        let Some(value) = Self::plain_payload(kind, args, names, values) else {
+            return false;
+        };
+        let inst = self.payload_instance(ty, value);
+        self.release_call_operands(&mut frame.stack, start);
+        frame.stack.push(inst);
+        true
+    }
+
+    /// The payload that a built-in's subclass which keeps its base's
+    /// constructor (`kind`, see [`crate::types::InstancePlan::payload`])
+    /// makes of the arguments `args` and the keywords `names` with `values`:
+    /// `None`, with nothing done, for any call that could run Python code
+    /// or raise, which the general construction takes.
+    pub(crate) fn plain_payload(
+        kind: crate::types::PayloadKind,
+        args: &[Object],
+        names: &[Object],
+        values: &[Object],
+    ) -> Option<Object> {
+        use crate::types::PayloadKind as P;
+        if args.len() > 1 || (kind != P::Dict && !names.is_empty()) {
+            return None;
+        }
+        let arg = args.first();
+        // (A set's or a mapping's keys are hashed: atomic ones natively.)
+        let atomic = |items: &[Object]| items.iter().all(Object::is_gc_atomic);
+        match (kind, arg) {
+            (P::No, _) => None,
+            (P::List, None) => Some(Object::new_list(Vec::new())),
+            (P::List, Some(Object::List(l))) => Some(Object::new_list(crate::object::cloned_vec(
+                &l.try_borrow().ok()?,
+            ))),
+            (P::List, Some(Object::Tuple(t))) => {
+                Some(Object::new_list(crate::object::cloned_vec(t)))
+            }
+            (P::Tuple, None) => Some(Object::new_tuple(Vec::new())),
+            (P::Tuple, Some(t @ Object::Tuple(_))) => Some(t.clone()),
+            (P::Tuple, Some(Object::List(l))) => Some(Object::new_tuple(
+                crate::object::cloned_vec(&l.try_borrow().ok()?),
+            )),
+            (P::Dict, _) => {
+                let mut data = match arg {
+                    None => DictData::default(),
+                    Some(Object::Dict(d)) => d.try_borrow().ok()?.clone(),
+                    Some(Object::List(_) | Object::Tuple(_)) => {
+                        crate::builtins::dict_of_plain_pairs(arg?)?
+                    }
+                    _ => return None,
+                };
+                if !names.iter().all(|n| matches!(n, Object::Str(_))) {
+                    return None;
+                }
+                for (name, value) in names.iter().zip(values) {
+                    data.insert(DictKey(name.clone()), value.clone());
+                }
+                Some(Object::Dict(Rc::new(RefCell::new(data))))
+            }
+            (P::Set, None) => Some(Object::new_set_from(Vec::<Object>::new())),
+            (P::Set | P::FrozenSet, Some(items)) => {
+                let plain = match items {
+                    Object::List(l) => atomic(&l.try_borrow().ok()?),
+                    Object::Tuple(t) => atomic(t),
+                    Object::Str(_) => true,
+                    Object::Set(s) if kind == P::Set => {
+                        let copy = s.try_borrow().ok()?.clone();
+                        return Some(Object::Set(Rc::new(RefCell::new(copy))));
+                    }
+                    Object::FrozenSet(_) if kind == P::FrozenSet => return Some(items.clone()),
+                    _ => false,
+                };
+                // (A mutable `bytearray` isn't hashable: an error.)
+                plain
+                    .then(|| crate::builtins::plain_set(items, kind == P::Set).ok())
+                    .flatten()
+            }
+            (P::Str, None) => Some(Object::from_static("")),
+            (P::Str, Some(s @ Object::Str(_))) => Some(s.clone()),
+            (
+                P::Str,
+                Some(v @ (Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::None)),
+            ) => Some(Object::from_str(v.to_str())),
+            (P::Int, None) => Some(Object::Int(0)),
+            (P::Int, Some(v @ (Object::Int(_) | Object::Long(_)))) => Some(v.clone()),
+            (P::Int, Some(Object::Bool(_) | Object::Float(_) | Object::Str(_))) => {
+                crate::builtins::b_int_compat(args).ok()
+            }
+            (P::Float, None) => Some(Object::Float(0.0)),
+            (P::Float, Some(v @ Object::Float(_))) => Some(v.clone()),
+            (P::Float, Some(Object::Int(_) | Object::Bool(_) | Object::Str(_))) => {
+                crate::builtins::b_float_compat(args).ok()
+            }
+            (P::Bytes, Some(v @ Object::Bytes(_))) => Some(v.clone()),
+            (P::ByteArray, None) => Some(Object::ByteArray(Rc::new(RefCell::new(Vec::new())))),
+            (P::ByteArray, Some(Object::Bytes(b))) => {
+                Some(Object::ByteArray(Rc::new(RefCell::new(b.to_vec()))))
+            }
+            _ => None,
+        }
+    }
+
+    /// `cls.__new__(cls, *args)`, as `pickle` calls it, for a named tuple's
+    /// class or a built-in type's subclass with neither `__new__` nor
+    /// `__init__`. `None`, with nothing done, for any other class or call.
+    pub(crate) fn new_around(&mut self, cls: &Rc<TypeObject>, args: &[Object]) -> Option<Object> {
+        use crate::types::PayloadKind as P;
+        let kind = self.instance_plan(cls).payload;
+        let payload = match kind {
+            P::No => return self.instantiate_named_tuple(cls, args, &[]),
+            // (These take their items from `__init__`.)
+            P::List | P::Dict | P::Set | P::ByteArray if !args.is_empty() => return None,
+            _ => Self::plain_payload(kind, args, &[], &[])?,
+        };
+        Some(self.payload_instance(cls, payload))
+    }
+
+    /// The instance of the built-in's subclass `cls` around `payload` (see
+    /// [`Self::plain_payload`]).
+    pub(crate) fn payload_instance(&mut self, cls: &Rc<TypeObject>, payload: Object) -> Object {
+        // (As a named tuple's: tracked once it holds more than atoms.)
+        if payload.is_gc_atomic() && !cls.instances_need_finalize() {
+            return Object::Instance(PyInstance::new_deferred_native(cls.clone(), payload));
+        }
+        let inst = Object::Instance(Rc::new(PyInstance::with_native(cls.clone(), payload)));
+        gc_trace::track(&inst);
+        if gc_trace::maybe_auto_collect() {
+            self.run_pending_finalizers();
+        }
+        inst
+    }
+
     /// What [`Self::core_new_n`] runs on `frame` alone for a call of `ty`
     /// with the plan `plan` (no Python `__new__`), its operands from `start`
     /// on `frame`'s synced stack: the bare allocation, or a store-only or
@@ -25614,6 +25794,9 @@ impl Interpreter {
     ) -> bool {
         let Some((init, code)) = plan.lean_init.as_ref() else {
             if plan.exc_native_init {
+                if ty.plain_ctor.get() == 0 {
+                    ty.plain_ctor.set(ty.attr_version.stamp());
+                }
                 let (inst, tracked) = self.alloc_exc_native(ty, frame, start + 2);
                 frame.stack.truncate(start);
                 frame.stack.push(inst);
@@ -25631,12 +25814,18 @@ impl Interpreter {
                 }
                 return true;
             }
-            if argc == 0 {
-                if let Some((inst, _)) = self.alloc_empty_container(ty, plan) {
-                    frame.stack.truncate(start);
-                    frame.stack.push(inst);
-                    return true;
+            if plan.payload != crate::types::PayloadKind::No {
+                let args = &frame.stack[start + 2..];
+                let Some(value) = Self::plain_payload(plan.payload, args, &[], &[]) else {
+                    return false;
+                };
+                if ty.plain_ctor.get() == 0 {
+                    ty.plain_ctor.set(ty.attr_version.stamp());
                 }
+                let inst = self.payload_instance(ty, value);
+                frame.stack.truncate(start);
+                frame.stack.push(inst);
+                return true;
             }
             return false;
         };
@@ -49546,7 +49735,7 @@ impl Interpreter {
             OpCode::DeleteSubscr => {
                 let i = frame.pop()?;
                 let target = frame.pop()?;
-                if let Object::Instance(_) = &target {
+                if matches!(target, Object::Instance(_) | Object::Foreign(_)) {
                     if let Some(method) = instance_method(&target, "__delitem__") {
                         self.call(
                             &method,
@@ -59986,7 +60175,7 @@ impl Interpreter {
             // test_binary_operator_override).
             let user_dunder = |o: &Object, name: &str| -> Option<Object> {
                 let Object::Instance(inst) = o else {
-                    return None;
+                    return matches!(o, Object::Foreign(_)).then(|| instance_method(o, name))?;
                 };
                 let (_, owner) = inst.cls().lookup_with_owner(name)?;
                 if owner.flags.is_builtin {
@@ -64787,10 +64976,10 @@ impl Interpreter {
         if let Some(method) = metaclass_method(obj, "__reversed__") {
             return self.call(&method, &[], &[], globals);
         }
+        if let Some(method) = instance_method(obj, "__reversed__") {
+            return self.call(&method, &[], &[], globals);
+        }
         if let Object::Instance(inst) = obj {
-            if let Some(method) = instance_method(obj, "__reversed__") {
-                return self.call(&method, &[], &[], globals);
-            }
             if let (Some(len_m), Some(getitem)) = (
                 instance_method(obj, "__len__"),
                 instance_method(obj, "__getitem__"),
@@ -70895,6 +71084,15 @@ impl Interpreter {
                 }
             }
         }
+        // (An object that C allocated.)
+        if matches!(a, Object::Foreign(_)) {
+            if let Some(method) = instance_method(a, op.inplace_dunder()) {
+                let r = self.call(&method, std::slice::from_ref(b), &[], globals)?;
+                if !r.is_same(&crate::vm_singletons::not_implemented()) {
+                    return Ok(r);
+                }
+            }
+        }
         // Built-in mutable containers mutate in place and return `self`.
         match (a, op) {
             // `list += iterable` extends in place and accepts *any* iterable
@@ -71003,45 +71201,14 @@ impl Interpreter {
                             return Ok(a.clone());
                         }
                         _ => {
-                            let pairs = self.collect_iterable(b, globals)?;
-                            let mut out = Vec::with_capacity(pairs.len());
-                            for p in pairs {
-                                let kv = self.collect_iterable(&p, globals)?;
-                                match <[Object; 2]>::try_from(kv) {
-                                    Ok([k, v]) => out.push((DictKey(k), v)),
-                                    Err(_) => {
-                                        return Err(type_error(
-                                            "cannot convert dictionary update sequence \
-                                             element to a key/value pair",
-                                        ))
-                                    }
-                                }
-                            }
-                            out
+                            self.dict_merge_from(a, b, globals)?;
+                            return Ok(a.clone());
                         }
                     },
-                    Object::List(_) | Object::Tuple(_) => {
-                        let pairs = self.collect_iterable(b, globals)?;
-                        let mut out = Vec::with_capacity(pairs.len());
-                        for p in pairs {
-                            let kv = self.collect_iterable(&p, globals)?;
-                            match <[Object; 2]>::try_from(kv) {
-                                Ok([k, v]) => out.push((DictKey(k), v)),
-                                Err(_) => {
-                                    return Err(type_error(
-                                        "cannot convert dictionary update sequence \
-                                         element to a key/value pair",
-                                    ))
-                                }
-                            }
-                        }
-                        out
-                    }
+                    // Pairs, as `dict.update` takes them.
                     _ => {
-                        return Err(type_error(format!(
-                            "unsupported operand type(s) for |=: 'dict' and '{}'",
-                            b.type_name_owned()
-                        )))
+                        self.dict_merge_from(a, b, globals)?;
+                        return Ok(a.clone());
                     }
                 };
                 let mut d = dst.borrow_mut();
@@ -78291,7 +78458,14 @@ impl Interpreter {
         // `bool` indexes as `int` (`seq[True] = …` ≡ `seq[1] = …`), and an
         // `int` subclass instance acts as its int value — same normalisation
         // as the read path in `binary_subscr_basic`.
+        // (A dictionary keeps the key it's given.)
+        let keyed = match container {
+            Object::Dict(_) => true,
+            Object::Instance(inst) => matches!(inst.native.get(), Some(Object::Dict(_))),
+            _ => false,
+        };
         let unwrapped = match index {
+            _ if keyed => None,
             Object::Bool(b) => Some(Object::Int(i64::from(*b))),
             Object::Instance(_) => index
                 .native_value()
@@ -80014,7 +80188,11 @@ impl Interpreter {
                     {
                         return self.do_min_max_call(b.name, args, kwargs, outer_globals);
                     }
-                    if b.name == "reversed" && args.first().is_some_and(needs_vm_iter) {
+                    if b.name == "reversed"
+                        && args
+                            .first()
+                            .is_some_and(|x| needs_vm_iter(x) || matches!(x, Object::Foreign(_)))
+                    {
                         return self.do_reversed_call(args, outer_globals);
                     }
                     // `dict.update` accepts another dict, an arbitrary mapping
@@ -83476,32 +83654,6 @@ impl Interpreter {
         }
     }
 
-    /// `C()` for a class whose plan is [`InstancePlan::empty_container`]:
-    /// a fresh instance carrying its empty payload, tracked at once, as
-    /// the full constructor makes it. The flag reports whether pending
-    /// finalizers ran. `None` for any other plan, or under the
-    /// `_testcapi.set_nomemory` injection window.
-    ///
-    /// [`InstancePlan::empty_container`]: crate::types::InstancePlan::empty_container
-    fn alloc_empty_container(
-        &mut self,
-        cls: &Rc<TypeObject>,
-        plan: &crate::types::InstancePlan,
-    ) -> Option<(Object, bool)> {
-        if !plan.empty_container || crate::stdlib::testinternalcapi_mod::nomem_alloc_fails() {
-            return None;
-        }
-        let payload = Self::lean_payload(&plan.native)?;
-        let inst = Object::Instance(Rc::new(PyInstance::with_native(cls.clone(), payload)));
-        gc_trace::track(&inst);
-        let mut ran = false;
-        if gc_trace::maybe_auto_collect() {
-            self.run_pending_finalizers();
-            ran = true;
-        }
-        Some((inst, ran))
-    }
-
     /// The empty native payload a fresh instance of a `dict`, `list` or
     /// `set` subclass with its own `__init__` starts with (that `__init__`
     /// owns the filling, as in [`Self::native_value_payload`]); `None` for
@@ -84274,27 +84426,49 @@ impl Interpreter {
             && matches!(native, NativeKind::Plain)
             && !cls.is_subclass_of(&bt.module_)
             && !cls.is_subclass_of(&bt.generic_alias_);
-        let empty_container = user_new.is_none()
-            && abstract_error.is_none()
-            && !seeds_exception_args
-            && !cls.is_type_subclass()
-            && match &native {
-                NativeKind::Value {
-                    base,
-                    mutable: true,
-                } if Rc::ptr_eq(base, &bt.dict_)
-                    || Rc::ptr_eq(base, &bt.list_)
-                    || Rc::ptr_eq(base, &bt.set_) =>
-                {
-                    let own = base
-                        .dict
-                        .borrow()
-                        .get(&DictKey(Object::from_static("__init__")))
-                        .cloned();
-                    matches!((&init_fn, own), (Some(a), Some(b)) if a.is_same(&b))
+        let payload = match &native {
+            NativeKind::Value { base, .. }
+                if user_new.is_none()
+                    && abstract_error.is_none()
+                    && !seeds_exception_args
+                    && !cls.flags.is_builtin
+                    && cls.native_kind.get() == 0
+                    && !cls.is_type_subclass() =>
+            {
+                use crate::types::PayloadKind as P;
+                let kind = [
+                    (&bt.list_, P::List),
+                    (&bt.tuple_, P::Tuple),
+                    (&bt.dict_, P::Dict),
+                    (&bt.set_, P::Set),
+                    (&bt.frozenset_, P::FrozenSet),
+                    (&bt.str_, P::Str),
+                    (&bt.int_, P::Int),
+                    (&bt.float_, P::Float),
+                    (&bt.bytes_, P::Bytes),
+                    (&bt.bytearray_, P::ByteArray),
+                ]
+                .into_iter()
+                .find(|(t, _)| Rc::ptr_eq(t, base))
+                .map_or(P::No, |(_, kind)| kind);
+                let own = base
+                    .dict
+                    .borrow()
+                    .get(&DictKey(Object::from_static("__init__")))
+                    .cloned();
+                let keeps_init = match (&init_fn, &own) {
+                    (Some(a), Some(b)) => a.is_same(b),
+                    (_, None) => init_from_object,
+                    _ => false,
+                };
+                if keeps_init {
+                    kind
+                } else {
+                    P::No
                 }
-                _ => false,
-            };
+            }
+            _ => crate::types::PayloadKind::No,
+        };
         let object_new_plain = !seeds_exception_args
             && abstract_error.is_none()
             && matches!(native, NativeKind::Plain)
@@ -84343,7 +84517,7 @@ impl Interpreter {
             lean_init,
             tuple_new,
             bare_alloc,
-            empty_container,
+            payload,
             object_new_plain,
             store_init: std::sync::atomic::AtomicU8::new(0),
             slot_members: std::sync::OnceLock::new(),
@@ -84794,7 +84968,9 @@ impl Interpreter {
             // / `__getitem__`+`__len__` through the interpreter.
             if cls.name == "reversed"
                 && kwargs.is_empty()
-                && args.first().is_some_and(object_needs_vm_iter)
+                && args
+                    .first()
+                    .is_some_and(|x| object_needs_vm_iter(x) || matches!(x, Object::Foreign(_)))
             {
                 let global_dummy = Rc::new(RefCell::new(DictData::default()));
                 return self.do_reversed_call(args, &global_dummy);
@@ -84947,9 +85123,16 @@ impl Interpreter {
         // resolution, native payload classification — comes from the
         // memoised per-class plan (invalidated by `attr_version`).
         let plan = self.instance_plan(&cls);
-        if args.is_empty() && kwargs.is_empty() {
-            if let Some((inst, _)) = self.alloc_empty_container(&cls, &plan) {
-                return Ok(inst);
+        if plan.payload != crate::types::PayloadKind::No
+            && !crate::stdlib::testinternalcapi_mod::nomem_alloc_fails()
+        {
+            let names: Vec<Object> = kwargs
+                .iter()
+                .map(|(k, _)| Object::from_str(k.clone()))
+                .collect();
+            let values: Vec<Object> = kwargs.iter().map(|(_, v)| v.clone()).collect();
+            if let Some(value) = Self::plain_payload(plan.payload, args, &names, &values) {
+                return Ok(self.payload_instance(&cls, value));
             }
         }
         // A `list` subclass that keeps `list`'s own `__new__` and
@@ -91264,6 +91447,9 @@ impl Interpreter {
             if let Some(name) = unreducible(recv) {
                 return Err(type_error(format!("cannot pickle '{name}' object")));
             }
+            if let Some(reduced) = self.reduce_newobj_hooked(recv, globals)? {
+                return Ok(reduced);
+            }
         }
         let helper_name = if proto >= 2 {
             "_reduce_newobj"
@@ -91422,6 +91608,145 @@ impl Interpreter {
             Object::None,
             Object::None,
         ]))
+    }
+
+    /// `copyreg._reduce_newobj(obj, protocol)`, natively, for an instance of
+    /// a class that brings a `__getstate__` or a `__getnewargs__` (as every
+    /// named tuple does) or that subclasses `list` or `dict`. `None`, with
+    /// nothing run, for every other shape (the Python helper decides).
+    fn reduce_newobj_hooked(
+        &mut self,
+        recv: &Object,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Result<Option<Object>, RuntimeError> {
+        let Object::Instance(inst) = recv else {
+            return Ok(None);
+        };
+        // A base whose value travels in the arguments has to say so.
+        let by_args = match inst.native.get() {
+            None | Some(Object::Dict(_) | Object::List(_)) => false,
+            Some(
+                Object::Tuple(_)
+                | Object::Str(_)
+                | Object::Int(_)
+                | Object::Float(_)
+                | Object::Bytes(_),
+            ) => true,
+            _ => return Ok(None),
+        };
+        if crate::object::exotic_str_keys_possible() {
+            return Ok(None);
+        }
+        let cls = inst.cls();
+        // (The class lookup skips `object`'s own entry: none found is the
+        // default too.)
+        let is_default = |f: &Option<Object>| match f {
+            None => true,
+            Some(Object::Builtin(a)) => matches!(
+                builtin_types()
+                    .object_
+                    .dict
+                    .borrow()
+                    .get(&crate::object::StrKey("__getstate__")),
+                Some(Object::Builtin(b)) if Rc::ptr_eq(a, b)
+            ),
+            _ => false,
+        };
+        // (A pure function of the class's attributes: memoized.)
+        let hooked = cls.memo_verdict(crate::types::Verdict::HookedNewobj, "", || {
+            if unreducible_base(&cls).is_some() || cls.lookup("__getnewargs_ex__").is_some() {
+                return false;
+            }
+            if !matches!(
+                cls.lookup("__getnewargs__"),
+                None | Some(Object::Function(_) | Object::Builtin(_))
+            ) {
+                return false;
+            }
+            let getstate = cls.lookup("__getstate__");
+            if !is_default(&getstate) {
+                return matches!(getstate, Some(Object::Function(_)));
+            }
+            // The default state holds what slots hold: there must be none
+            // (`__slots__ = ()`, a named tuple's), and none that a
+            // `__slotnames__` names.
+            let (slots, names) = (
+                crate::object::StrKey("__slots__"),
+                crate::object::StrKey("__slotnames__"),
+            );
+            let no_names = |v: Option<&Object>| match v {
+                None => true,
+                Some(Object::Tuple(names)) => names.is_empty(),
+                Some(Object::List(names)) => names.borrow().is_empty(),
+                _ => false,
+            };
+            let mro = cls.mro.borrow();
+            let mut slotted = false;
+            for c in mro.iter() {
+                let d = c.dict.borrow();
+                slotted |= d.get(&slots).is_some();
+                if !no_names(d.get(&slots)) {
+                    return false;
+                }
+            }
+            no_names(cls.dict.borrow().get(&names))
+                && (!slotted || cls.lookup("__dict__").is_none())
+        });
+        if !hooked {
+            return Ok(None);
+        }
+        let newargs = cls.lookup("__getnewargs__");
+        if by_args && newargs.is_none() {
+            return Ok(None);
+        }
+        let Some(newobj) = self.module_attr("copyreg", "__newobj__") else {
+            return Ok(None);
+        };
+        let mut args = vec![Object::Type(cls.clone())];
+        if let Some(f) = newargs {
+            let got = self.call(&f, std::slice::from_ref(recv), &[], globals)?;
+            match &got {
+                Object::Tuple(items) => args.extend(items.iter().cloned()),
+                Object::Instance(i) if matches!(i.native.get(), Some(Object::Tuple(_))) => {
+                    if let Some(Object::Tuple(items)) = i.native.get() {
+                        args.extend(items.iter().cloned());
+                    }
+                }
+                _ => {
+                    return Err(type_error(format!(
+                        "__getnewargs__ should return a tuple, not '{}'",
+                        got.type_name_owned()
+                    )))
+                }
+            }
+        }
+        let getstate = cls.lookup("__getstate__");
+        let state = if is_default(&getstate) {
+            match inst.dict.get() {
+                Some(dict) if !dict.borrow().is_empty() => Object::Dict(inst.dict_shared()),
+                _ => Object::None,
+            }
+        } else {
+            let f = getstate.expect("not the default");
+            self.call(&f, std::slice::from_ref(recv), &[], globals)?
+        };
+        let (mut listitems, mut dictitems) = (Object::None, Object::None);
+        match inst.native.get() {
+            Some(Object::List(_)) => listitems = self.make_iter(recv, globals)?,
+            Some(Object::Dict(_)) => {
+                let items = self.load_attr(recv, "items")?;
+                let items = self.call(&items, &[], &[], globals)?;
+                dictitems = self.make_iter(&items, globals)?;
+            }
+            _ => {}
+        }
+        Ok(Some(Object::new_tuple(vec![
+            newobj,
+            Object::new_tuple(args),
+            state,
+            listitems,
+            dictitems,
+        ])))
     }
 
     /// The builtin `name` an iterator's `__reduce__` names (`iter`,
@@ -102148,16 +102473,20 @@ fn instance_native_dunder(
 }
 
 pub(crate) fn instance_method(obj: &Object, name: &str) -> Option<Object> {
-    let inst = match obj {
-        Object::Instance(i) => i.clone(),
+    let m = match obj {
+        Object::Instance(i) => i.cls().lookup(name)?,
+        // (An object that C allocated has its type's methods too.)
+        Object::Foreign(soul) => match crate::foreign::class(soul) {
+            Some(cls) => cls.lookup(name)?,
+            None => crate::builtins::class_of(obj).lookup(name)?,
+        },
         _ => return None,
     };
-    let m = inst.cls().lookup(name)?;
     // Deferred special-method dispatch: `m` is a *raw* class attribute,
     // so a descriptor instance (`class X: __iter__ = SomeDescriptor()`)
     // must have its `__get__` honoured at call time.
     Some(Object::BoundMethod(Rc::new(BoundMethod::dispatch(
-        Object::Instance(inst),
+        obj.clone(),
         m,
     ))))
 }

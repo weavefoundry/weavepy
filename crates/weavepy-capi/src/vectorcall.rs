@@ -696,7 +696,9 @@ unsafe fn call_ext_method(
     };
     let tp = unsafe { (*receiver).ob_type };
     let class = unsafe { crate::types::bridge_ref(tp) }?;
-    if class.c_ext_ptr.get() != tp as usize || !crate::foreign::plain_getattr(tp as usize) {
+    if (class.c_ext_ptr.get() != tp as usize && !class.from_c_spec.get())
+        || !crate::foreign::plain_getattr(tp as usize)
+    {
         return None;
     }
     let found = unsafe { crate::wave5::type_lookup(tp, class, name) };
@@ -714,7 +716,25 @@ unsafe fn call_ext_method(
         if !binds {
             return None;
         }
-        return unsafe { crate::module::call_from_c(found, args, nargs, kwnames) };
+        if let Some(r) = unsafe { crate::module::call_from_c(found, args, nargs, kwnames) } {
+            return Some(r);
+        }
+        // A method of the built-in type that it derives from.
+        // SAFETY: as above; the class keeps `found`.
+        let f = unsafe { (*crate::mirror::prefix_of(found)).obj.clone() };
+        if kwnames.is_null() {
+            let recv = unsafe { crate::object::clone_object(receiver) };
+            let arg = |k| unsafe { crate::object::clone_object(*args.add(k + 1)) };
+            let ran = crate::interp::with_interp_mut(|interp| {
+                interp.call_native_body(&f, Some(&recv), nargs - 1, arg)
+            });
+            if let Some(Some(result)) = ran {
+                let result = crate::abstract_::hand_result(result);
+                unsafe { sync_sizes(args, nargs) };
+                return Some(result);
+            }
+        }
+        return None;
     }
     let of = unsafe { crate::types::bridge_ref(ty) }?;
     if of.c_method_descr.get() == 0 {
