@@ -200,7 +200,7 @@ assert time.mktime(t) == 1700000000.0
 # --- hasattr / getattr on modules -------------------------------------
 
 assert hasattr(os, "getpid") and not hasattr(os, "no_such_name")
-assert getattr(os, "sep") == "/" and getattr(os, "no_such_name", 5) == 5
+assert getattr(os, "sep") in "/\\" and getattr(os, "no_such_name", 5) == 5
 assert hasattr(os, "__dict__") and getattr(os, "__name__") == "os"
 
 

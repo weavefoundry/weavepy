@@ -567,7 +567,7 @@ class Stores(unittest.TestCase):
         self.assertEqual([(i.a, i.s) for i in items],
                          [(6, b"too"), (5, b"kept")])
         for wrong, message in (
-                (C.c_int(1), "incompatible types, c_int instance"),
+                (C.c_int(1), "incompatible types, %s instance" % C.c_int.__name__),
                 (1.5, "expected P instance, got float"),
                 (None, "expected P instance, got NoneType")):
             with self.assertRaisesRegex(TypeError, message):

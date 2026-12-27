@@ -140,6 +140,7 @@ class StockLoop(unittest.TestCase):
             loop._run_once()
 
 
+@unittest.skipIf(sys.platform == "win32", "the default loop there takes no descriptors")
 class Descriptors(unittest.TestCase):
     def test_reader_and_writer(self):
         async def main():

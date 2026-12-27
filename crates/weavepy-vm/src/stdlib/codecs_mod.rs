@@ -1988,7 +1988,17 @@ fn encode_raw_unicode_escape(s: &str) -> Vec<u8> {
 
 fn encode_unicode_escape(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
-    for c in s.chars() {
+    let mut rest = s;
+    loop {
+        // (Text that stands for itself is copied a run at a time.)
+        let plain = rest
+            .bytes()
+            .position(|b| !(0x20..0x7f).contains(&b) || b == b'\\')
+            .unwrap_or(rest.len());
+        out.extend_from_slice(&rest.as_bytes()[..plain]);
+        rest = &rest[plain..];
+        let Some(c) = rest.chars().next() else { break };
+        rest = &rest[c.len_utf8()..];
         match c {
             '\\' => out.extend_from_slice(b"\\\\"),
             '\n' => out.extend_from_slice(b"\\n"),
@@ -1996,12 +2006,6 @@ fn encode_unicode_escape(s: &str) -> Vec<u8> {
             '\t' => out.extend_from_slice(b"\\t"),
             // Quotes stay literal — escaping them is `repr`'s job, not the
             // codec's (CPython `PyUnicode_AsUnicodeEscapeString`).
-            ch if (ch as u32) < 0x20 || ch == '\x7f' => {
-                push_escape(&mut out, b'x', 2, ch as u32);
-            }
-            ch if (ch as u32) < 0x80 => {
-                out.push(ch as u8);
-            }
             ch if (ch as u32) <= 0xFF => {
                 push_escape(&mut out, b'x', 2, ch as u32);
             }

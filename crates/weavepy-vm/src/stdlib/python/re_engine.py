@@ -64,8 +64,11 @@ def _subject_len(string):
         n = len(string)
         _len_cache = (string, n)
         return n
-    try:
+    if isinstance(string, (str, bytes, bytearray)):
         return len(string)
+    try:
+        # (Any other buffer by its bytes, not its items.)
+        return memoryview(string).nbytes
     except TypeError:
         # CPython `_sre` wording (test_re test_bug_40736).
         raise TypeError(
@@ -80,6 +83,11 @@ def _plain_slice(string, s, e):
     subclass) yields plain `bytes` — h11 parses headers out of a
     `bytearray` receive buffer and asserts the groups are `bytes`.
     """
+    if not isinstance(string, (str, bytes, bytearray)):
+        view = memoryview(string)
+        if view.format != "B" or view.ndim != 1:
+            view = view.cast("B")
+        return bytes(view[s:e])
     piece = string[s:e]
     t = type(piece)
     if t is str or t is bytes:

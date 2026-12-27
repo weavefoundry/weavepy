@@ -322,6 +322,11 @@ struct MarshalWriter {
     /// a later allocation could reuse its address and produce a bogus
     /// `TYPE_REF`.
     keepalive: Vec<Object>,
+    /// The machine ints and floats written of late and the slots they have:
+    /// a place each, by a hash of the value, that the next one there takes.
+    /// (A value whose place was taken is written out again, which reads
+    /// back the same.)
+    scalars: Vec<(u64, u32)>,
     /// Set while a code object is the root of the dump: the CPython
     /// reference-flag model (see [`CodePlan`]) replaces identity-based
     /// sharing so the bytes match `marshal.dumps(compile(...))`.
@@ -345,6 +350,22 @@ struct MarshalWriter {
     force_unshared_next: bool,
 }
 
+/// Whether `value` is of a kind that `marshal` writes often, and has one
+/// owner.
+#[inline]
+fn held_once(value: &Object) -> bool {
+    use crate::shared_value::{SharedStr, ThinArc};
+    1 == match value {
+        Object::Str(s) => SharedStr::strong_count(s),
+        Object::Tuple(t) => ThinArc::strong_count(t),
+        Object::Bytes(b) => ThinArc::strong_count(b),
+        Object::List(l) => Rc::strong_count(l),
+        Object::Dict(d) => Rc::strong_count(d),
+        Object::Long(n) => Rc::strong_count(n),
+        _ => return false,
+    }
+}
+
 impl MarshalWriter {
     fn new(version: i64, allow_code: bool) -> Self {
         Self {
@@ -355,6 +376,7 @@ impl MarshalWriter {
             refs: IdMap::default(),
             in_progress: IdSet::default(),
             keepalive: Vec::new(),
+            scalars: Vec::new(),
             plan: None,
             next_ref: 0,
             force_interned: false,
@@ -405,8 +427,17 @@ impl MarshalWriter {
     /// Make room for the identities of a container's `n` items, which
     /// are about to be written: growing the map a doubling at a time
     /// re-placed every identity in it at each.
-    fn expect_refs(&mut self, n: usize) {
+    fn expect_refs(&mut self, items: &[Object]) {
         if self.version >= 3 && self.plan.is_none() {
+            let heap = |x: &&Object| {
+                !matches!(
+                    x,
+                    Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::None
+                ) && !held_once(x)
+            };
+            // (Judged by the first few, not to read all of them twice.)
+            let few = items.len().min(32);
+            let n = items[..few].iter().filter(heap).count() * items.len() / few.max(1);
             let n = n.min(1 << 16);
             self.refs.reserve(n);
             self.keepalive.reserve(n);
@@ -450,6 +481,17 @@ impl MarshalWriter {
         if self.plan.is_some() {
             return self.write_planned(value);
         }
+        if self.version >= 3 {
+            if let Object::Int(_) | Object::Float(_) = value {
+                return self.write_scalar(value);
+            }
+            // A value that its container alone holds is met once: no slot
+            // for it (as CPython, whose `w_ref` leaves out an object with
+            // one reference).
+            if held_once(value) {
+                return self.write_body(value, 0);
+            }
+        }
         let mut flag = 0u8;
         let deferred = matches!(value, Object::Code(_) | Object::Slice(_));
         let mut id = 0u64;
@@ -483,6 +525,27 @@ impl MarshalWriter {
             self.in_progress.remove(&id);
         }
         r
+    }
+
+    /// An int of a machine word or a float, with a slot: a reference to it
+    /// if it was written a short time ago.
+    fn write_scalar(&mut self, value: &Object) -> Result<(), RuntimeError> {
+        const PLACES: usize = 256;
+        const NONE: u32 = u32::MAX;
+        let id = crate::weakref_registry::id_of(value);
+        if self.scalars.is_empty() {
+            self.scalars.resize(PLACES, (0, NONE));
+        }
+        let place = (id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize;
+        let (have, slot) = self.scalars[place];
+        if have == id && slot != NONE {
+            self.write_byte(TYPE_REF);
+            self.write_int(slot as i32);
+            return Ok(());
+        }
+        self.scalars[place] = (id, self.next_ref);
+        self.next_ref += 1;
+        self.write_body(value, FLAG_REF)
     }
 
     /// `w_ref` under the CPython reference-count model of a freshly
@@ -732,7 +795,7 @@ impl MarshalWriter {
                     self.write_byte(TYPE_TUPLE | flag);
                     self.write_int(items.len() as i32);
                 }
-                self.expect_refs(items.len());
+                self.expect_refs(items);
                 for item in items.iter() {
                     self.write_value(item)?;
                 }
@@ -741,7 +804,7 @@ impl MarshalWriter {
                 let items = items.borrow();
                 self.write_byte(TYPE_LIST | flag);
                 self.write_int(items.len() as i32);
-                self.expect_refs(items.len());
+                self.expect_refs(&items);
                 for item in items.iter() {
                     self.write_value(item)?;
                 }
@@ -749,7 +812,6 @@ impl MarshalWriter {
             Object::Dict(d) => {
                 self.write_byte(TYPE_DICT | flag);
                 let d = d.borrow();
-                self.expect_refs(2 * d.len());
                 for (k, v) in d.iter() {
                     self.write_value(&k.0)?;
                     self.write_value(v)?;

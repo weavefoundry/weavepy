@@ -116,7 +116,7 @@ class PathConverters(unittest.TestCase):
         return rc, rep
 
     def test_converters(self):
-        self.assertEqual(self.convert("FSConverter", pathlib.Path("/tmp/\xe9")),
+        self.assertEqual(self.convert("FSConverter", pathlib.PurePosixPath("/tmp/\xe9")),
                          (0x20000, repr(b"/tmp/\xc3\xa9")))
         self.assertEqual(self.convert("FSConverter", b"/b"), (0x20000, repr(b"/b")))
         self.assertEqual(self.convert("FSDecoder", b"/tmp/x"), (0x20000, repr("/tmp/x")))

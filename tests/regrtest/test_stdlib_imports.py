@@ -57,7 +57,7 @@ od["b"] = 2
 assert list(od) == ["a", "b"]
 
 import pathlib
-p = pathlib.Path("/tmp")
+p = pathlib.PurePosixPath("/tmp")
 assert p.name == "tmp"
 assert str(p) == "/tmp"
 

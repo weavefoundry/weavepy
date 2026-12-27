@@ -602,9 +602,6 @@ pub fn build(cache: &ModuleCache) -> Rc<PyModule> {
             DictKey(Object::from_static("chmod")),
             builtin_kw("chmod", os_chmod),
         );
-        // `os.fchmod` is Unix-only in CPython (`HAVE_FCHMOD`); on Windows even
-        // `os.chmod(fd, …)` is a TypeError (the path converter rejects fds).
-        #[cfg(unix)]
         d.insert(
             DictKey(Object::from_static("fchmod")),
             builtin("fchmod", os_fchmod),
@@ -994,6 +991,17 @@ pub fn build(cache: &ModuleCache) -> Rc<PyModule> {
             // gunicorn's worker heartbeat); test_os asserts the fd form
             // raises TypeError exactly when utime is *absent* here.
             let fd_objs: Vec<Object> = ["scandir", "listdir", "utime"]
+                .iter()
+                .filter_map(|n| d.get(&DictKey(Object::from_static(n))).cloned())
+                .collect();
+            d.insert(
+                DictKey(Object::from_static("supports_fd")),
+                Object::new_set_from(fd_objs),
+            );
+        }
+        #[cfg(windows)]
+        {
+            let fd_objs: Vec<Object> = ["chmod", "stat", "truncate"]
                 .iter()
                 .filter_map(|n| d.get(&DictKey(Object::from_static(n))).cloned())
                 .collect();
@@ -1686,6 +1694,15 @@ fn path_io_err2(
 
 fn os_remove(args: &[Object]) -> Result<Object, RuntimeError> {
     let p = first_path(args, "remove")?;
+    // (A link to a directory goes as one on Windows.)
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink_dir()) {
+            std::fs::remove_dir(&p).map_err(|e| path_io_err(&e, args.first(), &p))?;
+            return Ok(Object::None);
+        }
+    }
     std::fs::remove_file(&p).map_err(|e| path_io_err(&e, args.first(), &p))?;
     Ok(Object::None)
 }
@@ -4378,7 +4395,7 @@ fn entry_inode(args: &[Object]) -> Result<Object, RuntimeError> {
         return Ok(ino);
     }
     Ok(Object::Int(match EntryPlace::of(inst)? {
-        EntryPlace::Path(path) => dir_entry_inode(&path),
+        EntryPlace::Path(path) => dir_entry_inode(&path)?,
         #[cfg(unix)]
         EntryPlace::Under(fd, name) => fstatat_raw(fd, &name, false)
             .map(|st| st.st_ino as i64)
@@ -4638,33 +4655,15 @@ fn dir_entry_stat(fs_path: &str, follow: bool) -> Result<Object, RuntimeError> {
     stat_path(fs_path, follow).map_err(|e| crate::error::io_error_to_py_named(&e, Some(fs_path)))
 }
 
-/// `DirEntry.inode()` — the entry's inode (lstat; `0` off Unix / on error).
-fn dir_entry_inode(fs_path: &str) -> i64 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::symlink_metadata(fs_path)
-            .map(|m| m.ino() as i64)
-            .unwrap_or(0)
-    }
-    #[cfg(windows)]
-    {
-        match stat_path(fs_path, false) {
-            Ok(Object::Instance(st)) => match st
-                .dict_cell()
-                .borrow()
-                .get(&DictKey(Object::from_static("st_ino")))
-            {
-                Some(Object::Int(ino)) => *ino,
-                _ => 0,
-            },
-            _ => 0,
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = fs_path;
-        0
+/// `DirEntry.inode()` where the directory read reported none, as on Windows:
+/// the entry's own, looked up now (so an entry gone since raises).
+fn dir_entry_inode(fs_path: &str) -> Result<i64, RuntimeError> {
+    match dir_entry_stat(fs_path, false)? {
+        Object::Instance(st) => match st.attr_get_str("st_ino") {
+            Some(Object::Int(ino)) => Ok(ino),
+            _ => Ok(0),
+        },
+        _ => Ok(0),
     }
 }
 
@@ -5721,6 +5720,9 @@ fn os_readinto(args: &[Object]) -> Result<Object, RuntimeError> {
             )))
         }
     };
+    if let Some(done) = crate::stdlib::io::over_shared(args, os_readinto) {
+        return done;
+    }
     let (dst, start, cap) = crate::stdlib::io::writable_buffer_dst(args.get(1), "readinto")?;
     #[cfg(unix)]
     {
@@ -6450,6 +6452,13 @@ fn os_symlink(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
             Some(Object::Int(n)) => *n != 0,
             Some(_) => return Err(type_error("symlink() target_is_directory must be bool")),
         };
+        // (A target that is a directory needn't be called one: it's looked
+        // for from where the link is.)
+        let target_is_directory = target_is_directory
+            || std::path::Path::new(&dst)
+                .parent()
+                .map_or_else(|| std::path::PathBuf::from(&src), |dir| dir.join(&src))
+                .is_dir();
         let res = if target_is_directory {
             std::os::windows::fs::symlink_dir(&src, &dst)
         } else {
@@ -6532,8 +6541,7 @@ fn os_link(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runti
 /// best-effort `lchmod` behaviour on Linux).
 /// `os.fchmod(fd, mode)` — change the permission bits of an open file
 /// descriptor (`posix.fchmod`; `test_posix.test_fchmod_file`). A thin
-/// wrapper over `fchmod(2)`. Unix-only, like CPython (`HAVE_FCHMOD`).
-#[cfg(unix)]
+/// wrapper over `fchmod(2)`; on Windows, the read-only attribute's.
 fn os_fchmod(args: &[Object]) -> Result<Object, RuntimeError> {
     let fd = match args.first() {
         Some(Object::Int(n)) => *n,
@@ -6543,13 +6551,29 @@ fn os_fchmod(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(Object::Int(m)) => *m,
         _ => return Err(type_error("fchmod() mode must be int")),
     };
-    // SAFETY: plain syscall on a caller-supplied descriptor.
-    let rc = unsafe { libc::fchmod(fd as libc::c_int, mode as libc::mode_t) };
-    if rc != 0 {
-        return Err(crate::error::io_error_to_py(
-            &std::io::Error::last_os_error(),
-        ));
+    #[cfg(unix)]
+    {
+        // SAFETY: plain syscall on a caller-supplied descriptor.
+        let rc = unsafe { libc::fchmod(fd as libc::c_int, mode as libc::mode_t) };
+        if rc != 0 {
+            return Err(crate::error::io_error_to_py(
+                &std::io::Error::last_os_error(),
+            ));
+        }
     }
+    #[cfg(windows)]
+    {
+        crate::stdlib::nt_support::file_view_from_fd(fd as i32)
+            .and_then(|file| {
+                let mut perms = file.metadata()?.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(mode & 0o200 == 0);
+                file.set_permissions(perms)
+            })
+            .map_err(|e| crate::error::io_error_to_py(&e))?;
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = (fd, mode);
     Ok(Object::None)
 }
 
@@ -6557,10 +6581,7 @@ fn os_chmod(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runt
     reject_dir_fd(kwargs, "chmod")?;
     // CPython's `os.chmod` accepts an open file descriptor in place of a path
     // and dispatches to `fchmod(2)` (`test_posix.test_fchmod_file` calls
-    // `posix.chmod(fd, mode)`) — but only where `HAVE_FCHMOD`; on Windows the
-    // path converter rejects the fd form, so an int falls through to the path
-    // conversion below and raises `TypeError` there, matching CPython.
-    #[cfg(unix)]
+    // `posix.chmod(fd, mode)`).
     if let Some(Object::Int(_)) = args.first() {
         return os_fchmod(args);
     }

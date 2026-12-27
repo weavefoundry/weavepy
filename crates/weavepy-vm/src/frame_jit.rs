@@ -11540,7 +11540,13 @@ unsafe extern "C" fn k_str_join(
                 if items.try_borrow().is_ok_and(|xs| {
                     xs.iter()
                         .all(|x| crate::builtins::join_item_str(x).is_some())
-                }))
+                })) || matches!(
+                    &*c,
+                    crate::object::PyIterator::Early {
+                        src: Object::Str(_),
+                        ..
+                    }
+                )
             }),
             _ => false,
         };
@@ -17441,6 +17447,7 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
             | Object::FrozenSet(_)
             | Object::Range(_)
             | Object::MemoryView(_)
+            | Object::DictView(_)
             | Object::Iter(_) => crate::builtins::method_memo_tag(&*top),
             _ => None,
         };

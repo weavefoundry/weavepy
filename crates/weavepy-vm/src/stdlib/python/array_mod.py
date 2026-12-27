@@ -496,13 +496,7 @@ class array:
         size = self._itemsize
         if size not in (1, 2, 4, 8):
             raise RuntimeError("don't know how to byteswap this array type")
-        if size == 1:
-            return
-        buf = self._buf
-        # Each pair of places, for all of the items together.
-        for i in range(size // 2):
-            j = size - 1 - i
-            buf[i::size], buf[j::size] = buf[j::size], buf[i::size]
+        _struct_core._byteswap(self._buf, size)
 
     # -- non-mutating queries -------------------------------------------
 
@@ -603,8 +597,9 @@ class array:
                 'fromunicode() argument must be str, not %s'
                 % type(s).__name__
             )
-        for ch in s:
-            self.append(ch)
+        # (A character above U+FFFF takes two items where they have two
+        # bytes, as on Windows.)
+        self._buf += s.encode(_UNIT_CODECS[self._itemsize], "surrogatepass")
 
     def tounicode(self):
         if self._typecode not in _UNICODE_TYPECODES:

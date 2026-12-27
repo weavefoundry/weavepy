@@ -114,7 +114,7 @@ def work(rng, i):
     raw = rng.pick(NAMES)
     name = os.fsdecode(raw)
     back = os.fsencode(name)
-    joined = os.path.join("/tmp", name)
+    joined = "/".join(("/tmp", name)) if os.sep == "\\" else os.path.join("/tmp", name)
     return (name, repr(name), back == raw, joined, os.path.basename(joined),
             name.encode("utf-8", "surrogateescape") == raw, "%s" % name, f"{name}")
 

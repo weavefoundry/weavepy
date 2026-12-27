@@ -145,7 +145,8 @@ class InPlaceNatives(unittest.TestCase):
         self.assertEqual(got[0], os.path.join("a", "c", "d"))
         self.assertEqual(got[1], "y")
         self.assertEqual(got[2], ("/", "usr", "lib", "..", "x.py"))
-        self.assertEqual(Fussy.seen, "test_path_helpers")
+        if os.name != "nt":  # normpath() is Python code there
+            self.assertEqual(Fussy.seen, "test_path_helpers")
         for _ in range(5):
             with self.assertRaises(TypeError):
                 os.path.normpath(5)

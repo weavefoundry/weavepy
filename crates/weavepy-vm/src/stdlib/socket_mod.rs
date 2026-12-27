@@ -1618,6 +1618,9 @@ fn sock_recv(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn sock_recv_into(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let Some(done) = super::io::over_shared(args, sock_recv_into) {
+        return done;
+    }
     let state = state_of(args)?;
     // Any writable bytes-like destination works (bytearray, writable
     // memoryview, PEP 688 exporter) — asyncio's `BufferedProtocol` path
@@ -1672,6 +1675,9 @@ fn sock_recvfrom(args: &[Object]) -> Result<Object, RuntimeError> {
 /// also returns the sender's address (the datagram counterpart). Returns
 /// `(nbytes_received, address)`.
 fn sock_recvfrom_into(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let Some(done) = super::io::over_shared(args, sock_recvfrom_into) {
+        return done;
+    }
     let state = state_of(args)?;
     let (dst, start, buflen) = super::io::writable_buffer_dst(args.get(1), "recvfrom_into")?;
     let nbytes = match args.get(2) {
@@ -2166,8 +2172,7 @@ fn buffer_protocol_bytes(obj: &Object) -> Option<Vec<u8>> {
     // A PEP 688 exporter (`__buffer__`), which sendmsg's "y*" converter
     // accepts (test_socket.ReentrantMutationTests: the export may even
     // mutate the caller's sequence — the items were snapshotted above).
-    let view = crate::builtins::buffer_exported_view(obj, 0)?;
-    Some(view.to_bytes())
+    obj.as_bytes_view()
 }
 
 /// Extract `sendmsg` ancillary data: an iterable of `(cmsg_level, cmsg_type,
@@ -3770,6 +3775,12 @@ mod winsock {
     }
 }
 
+/// Start Winsock, for modules that call it without a socket of ours.
+#[cfg(windows)]
+pub(crate) fn start_winsock() {
+    winsock::ensure_started();
+}
+
 /// `gethostbyname_ex(name)` → `(hostname, aliaslist, ipaddrlist)`.
 /// CPython returns only the IPv4 addresses; the alias list is empty for
 /// the loopback/getaddrinfo-backed resolution we do here.
@@ -4624,7 +4635,13 @@ fn mod_inet_ntop(args: &[Object]) -> Result<Object, RuntimeError> {
     let bytes = match args.get(1) {
         Some(Object::Bytes(b)) => b.to_vec(),
         Some(Object::ByteArray(b)) => b.borrow().clone(),
-        _ => return Err(type_error("inet_ntop: addr must be bytes")),
+        Some(other) => other.as_bytes_view().ok_or_else(|| {
+            type_error(format!(
+                "a bytes-like object is required, not '{}'",
+                other.type_name_owned()
+            ))
+        })?,
+        None => return Err(type_error("inet_ntop: addr must be bytes")),
     };
     if family == libc_af_inet() as i32 && bytes.len() == 4 {
         Ok(Object::from_str(

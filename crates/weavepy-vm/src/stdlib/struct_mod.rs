@@ -452,6 +452,12 @@ impl CompiledFormat {
 
 /// Element size in bytes for a single repeat unit of `code`.
 /// Returns an error for unknown codes.
+/// Whether `l` and `L` take eight bytes: C's `long` in native mode where it
+/// has them, which it hasn't on Windows.
+fn long_is_64(endian: Endian) -> bool {
+    matches!(endian, Endian::Native) && std::mem::size_of::<libc::c_long>() == 8
+}
+
 fn element_size(code: char, endian: Endian) -> Result<usize, RuntimeError> {
     Ok(match code {
         'x' | 'b' | 'B' | 'c' | 's' | 'p' | '?' => 1,
@@ -576,16 +582,16 @@ fn encode_one(
         'i' => write_int!(i32, write_i32, true),
         'I' => write_int!(u32, write_u32, false),
         // Native `long`/`unsigned long` are 8-byte on LP64; standard modes
-        // keep them 4-byte (see `element_size`).
+        // keep them 4-byte (see `element_size`), as Windows does.
         'l' => {
-            if matches!(endian, Endian::Native) {
+            if long_is_64(endian) {
                 write_int!(i64, write_i64, true)
             } else {
                 write_int!(i32, write_i32, true)
             }
         }
         'L' => {
-            if matches!(endian, Endian::Native) {
+            if long_is_64(endian) {
                 write_int!(u64, write_u64, false)
             } else {
                 write_int!(u32, write_u32, false)
@@ -844,14 +850,14 @@ fn decode_one(code: char, endian: Endian, buf: &[u8]) -> Result<(Object, usize),
         'I' => Object::Int(i64::from(read_u32(endian, &buf[..4]))),
         // Native `long` is 8-byte on LP64; standard modes keep it 4-byte.
         'l' => {
-            if matches!(endian, Endian::Native) {
+            if long_is_64(endian) {
                 Object::Int(read_i64(endian, &buf[..8]))
             } else {
                 Object::Int(i64::from(read_i32(endian, &buf[..4])))
             }
         }
         'L' => {
-            if matches!(endian, Endian::Native) {
+            if long_is_64(endian) {
                 let v = read_u64(endian, &buf[..8]);
                 if i64::try_from(v).is_ok() {
                     Object::Int(v as i64)
@@ -1186,12 +1192,34 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         register(&mut d, "_unpack_iterator_methods", unpack_iterator_methods);
         register(&mut d, "_native_iter_unpack", b_native_iter_unpack);
         register(&mut d, "_all_exact", all_exact);
+        register(&mut d, "_byteswap", byteswap);
     }
     Rc::new(PyModule {
         name: "_struct".to_owned(),
         filename: None,
         dict,
     })
+}
+
+/// `_byteswap(buf, size)`: the bytes of each item of `size` bytes in the
+/// `bytearray` `buf` in reverse, in place (`array.byteswap`).
+fn byteswap(args: &[Object]) -> Result<Object, RuntimeError> {
+    fn swap<const N: usize>(buf: &mut [u8]) {
+        for item in buf.as_chunks_mut::<N>().0 {
+            item.reverse();
+        }
+    }
+    let [Object::ByteArray(buf), Object::Int(size)] = args else {
+        return Err(type_error("_byteswap() takes a bytearray and a size"));
+    };
+    let mut buf = buf.borrow_mut();
+    match size {
+        2 => swap::<2>(&mut buf),
+        4 => swap::<4>(&mut buf),
+        8 => swap::<8>(&mut buf),
+        _ => {}
+    }
+    Ok(Object::None)
 }
 
 fn register(
@@ -1614,6 +1642,26 @@ fn low_bytes(bytes: &[u8; 8], size: usize) -> &[u8] {
 /// The class `_array_methods` served last (its address): slices of its own
 /// instances are built natively.
 static ARRAY_CLASS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `memoryview(a)` of an exact numeric `array.array`: its own bytes, in its
+/// items' format.
+pub(crate) fn array_view(recv: &Object) -> Option<crate::object::PyMemoryView> {
+    let Object::Instance(inst) = recv else {
+        return None;
+    };
+    let class = Rc::as_ptr(&inst.cls()) as usize;
+    if class != ARRAY_CLASS.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    with_array(recv, |code, buf| {
+        let size = array_item_size(code)?;
+        let view = crate::object::PyMemoryView::from_bytearray(buf.clone());
+        view.itemsize.set(size);
+        *view.format.borrow_mut() = crate::shared_value::SharedStr::ascii_char(code);
+        view.exporter.replace(Some(recv.clone()));
+        Some(view)
+    })
+}
 
 /// The byte range `sl` names in an array of `size`-byte items holding
 /// `len` bytes, for a slice with plain bounds and a step of one.
@@ -3928,6 +3976,8 @@ fn unpack_from_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
         Object::MemoryView(mv) if !mv.released.get() && mv.is_c_contiguous() => {
             mv.with_bytes(read)?
         }
+        // (An `array`'s own bytes.)
+        Object::Instance(_) => with_array(buffer, |_, b| read(&b.try_borrow().ok()?))?,
         _ => return None,
     };
     Some(Ok(vals))

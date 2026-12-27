@@ -1017,36 +1017,11 @@ fn zlib_adler32(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(Object::Int(n)) => *n as u32,
         _ => 1,
     };
-    // Adler-32 from RFC 1950, reduced once per block of 5,552 bytes (zlib's
-    // NMAX: the most a block can add before `b` overflows 32 bits).
+    // (zlib reduces the starting value even for no data.)
     const MOD_ADLER: u32 = 65521;
-    const NMAX: usize = 5552;
-    let sum = with_data(args.first(), |data| {
-        let mut a = init & 0xFFFF;
-        let mut b = (init >> 16) & 0xFFFF;
-        for block in data.chunks(NMAX) {
-            // Sixteen bytes at a time, as two sums a vector unit takes:
-            // the bytes, and the bytes by how often `b` counts them.
-            let (wide, rest) = block.as_chunks::<16>();
-            for x in wide {
-                let (mut plain, mut weighted) = (0u32, 0u32);
-                for (i, &byte) in x.iter().enumerate() {
-                    plain += u32::from(byte);
-                    weighted += (16 - i as u32) * u32::from(byte);
-                }
-                b += 16 * a + weighted;
-                a += plain;
-            }
-            for &byte in rest {
-                a += u32::from(byte);
-                b += a;
-            }
-            a %= MOD_ADLER;
-            b %= MOD_ADLER;
-        }
-        // (zlib reduces the starting value even for no data.)
-        (b % MOD_ADLER) << 16 | (a % MOD_ADLER)
-    })?;
+    let init = (((init >> 16) % MOD_ADLER) << 16) | ((init & 0xFFFF) % MOD_ADLER);
+    // (`zlib-rs`'s, which takes the CPU's vector extensions.)
+    let sum = with_data(args.first(), |data| zlib_rs::adler32::adler32(init, data))?;
     Ok(Object::Int(i64::from(sum)))
 }
 

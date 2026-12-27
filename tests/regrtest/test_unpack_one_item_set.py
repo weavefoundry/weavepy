@@ -79,7 +79,7 @@ class UnpackOneItemSetTests(unittest.TestCase):
                 )
             return out
 
-        self.assertEqual(run(), ("/a/b", "a"))
+        self.assertEqual(run(), (os.path.normpath("/a/b"), "a"))
         with self.assertRaises(ValueError):
             os.path.commonpath(["/a", "b"])
 

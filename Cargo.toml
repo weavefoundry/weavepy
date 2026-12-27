@@ -105,6 +105,9 @@ crc32fast   = "1.4"
 # `zlib` conformance: preset dictionaries (`set_dictionary`), configurable
 # `window_bits` (`new_with_window_bits`), and gzip framing (`new_gzip`).
 flate2      = { version = "1.0", default-features = false, features = ["zlib-rs"] }
+# (Its checksum alone, which `flate2` doesn't export.)
+zlib-rs     = { version = "0.6", default-features = false }
+scrypt      = { version = "0.11", default-features = false }
 
 # RFC 0019 — numerics and serialization.
 num-bigint  = "0.4"

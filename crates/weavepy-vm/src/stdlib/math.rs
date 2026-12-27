@@ -792,7 +792,7 @@ fn to_f64(args: &[Object], func: &str, idx: usize) -> Result<f64, RuntimeError> 
 /// raise the CPython "object cannot be interpreted as an integer" TypeError
 /// (note: `__int__`/`__trunc__` are deliberately *not* honoured, matching
 /// `comb`/`perm`/`gcd`/`factorial`).
-fn index_bigint(o: &Object) -> Result<num_bigint::BigInt, RuntimeError> {
+pub(crate) fn index_bigint(o: &Object) -> Result<num_bigint::BigInt, RuntimeError> {
     if let Some(bi) = o.as_bigint() {
         return Ok(bi);
     }
@@ -1249,7 +1249,6 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
 /// (a single remainder reduces the other to a word).
 pub(crate) fn gcd_bigint(a: &num_bigint::BigInt, b: &num_bigint::BigInt) -> num_bigint::BigInt {
     use num_bigint::{BigInt, BigUint};
-    use num_integer::Integer;
     use num_traits::{ToPrimitive, Zero};
     let (a, b) = (a.magnitude(), b.magnitude());
     if a.is_zero() {
@@ -1275,13 +1274,225 @@ pub(crate) fn gcd_bigint(a: &num_bigint::BigInt, b: &num_bigint::BigInt) -> num_
         let r = (&b % x).to_u64().expect("a remainder below a word");
         BigUint::from(gcd_u128(u128::from(r), u128::from(x)))
     } else {
-        a.gcd(&b)
+        gcd_lehmer(&a, &b)
     };
     BigInt::from(odd << shift)
 }
 
+/// The greatest common divisor of two nonzero magnitudes by Lehmer's
+/// algorithm, as CPython's `_PyLong_GCD` has it: the leading 62 bits of the
+/// two decide a run of Euclid's quotients, and one pass over the digits
+/// takes all of its steps, about 30 bits off each of the numbers.
+fn gcd_lehmer(a: &num_bigint::BigUint, b: &num_bigint::BigUint) -> num_bigint::BigUint {
+    use num_bigint::BigUint;
+    fn trim(v: &mut Vec<u64>) {
+        while v.last() == Some(&0) {
+            v.pop();
+        }
+    }
+    fn number(v: &[u64]) -> BigUint {
+        let halves = v.iter().flat_map(|&w| [w as u32, (w >> 32) as u32]);
+        BigUint::new(halves.collect())
+    }
+    let (a, b) = if a < b { (b, a) } else { (a, b) };
+    let (mut a, mut b) = (a.to_u64_digits(), b.to_u64_digits());
+    // (`a >= b` throughout.)
+    while a.len() > 2 {
+        let n = a.len();
+        if b.is_empty() {
+            return number(&a);
+        }
+        // The top 62 bits of `a`, and the bits of `b` at the same places.
+        let up = a[n - 1].leading_zeros();
+        let top = |v: &[u64]| {
+            let digit = |i: usize| u128::from(v.get(i).copied().unwrap_or(0));
+            let two = digit(n - 1) << 64 | digit(n - 2);
+            ((two << up) >> 66) as i64
+        };
+        let (mut x, mut y) = (top(&a), top(&b));
+        let (mut ca, mut cb, mut cc, mut cd) = (1i64, 0i64, 0i64, 1i64);
+        let mut steps = 0u32;
+        // (Collins's condition: the quotient is the numbers' own while it
+        // doesn't depend on the digits left out.)
+        while y != cc {
+            let q = (x + (ca - 1)) / (y - cc);
+            let s = cb + q * cd;
+            let t = x - q * y;
+            if s > t {
+                break;
+            }
+            (x, y) = (y, t);
+            (ca, cb, cc, cd) = (cd, cc, s, ca + q * cc);
+            steps += 1;
+        }
+        if steps == 0 {
+            let mut r = (number(&a) % number(&b)).to_u64_digits();
+            std::mem::swap(&mut a, &mut b);
+            std::mem::swap(&mut b, &mut r);
+            continue;
+        }
+        if steps & 1 == 1 {
+            (ca, cb, cc, cd) = (-cb, -ca, -cd, -cc);
+        }
+        b.resize(n, 0);
+        let (ca, cb) = (i128::from(ca), i128::from(cb));
+        let (cc, cd) = (i128::from(cc), i128::from(cd));
+        let (mut over_a, mut over_b) = (0i128, 0i128);
+        for (p, q) in a.iter_mut().zip(&mut b) {
+            let (u, v) = (i128::from(*p), i128::from(*q));
+            over_a += ca * u - cb * v;
+            over_b += cd * v - cc * u;
+            *p = over_a as u64;
+            *q = over_b as u64;
+            over_a >>= 64;
+            over_b >>= 64;
+        }
+        trim(&mut a);
+        trim(&mut b);
+    }
+    let small = |v: &[u64]| v.iter().rev().fold(0u128, |w, &d| w << 64 | u128::from(d));
+    BigUint::from(gcd_u128(small(&a), small(&b)))
+}
+
+/// The product of the numbers from `lo` to `hi`, both included (1 for none):
+/// halves of about the same size, so that a multiplication that is quicker
+/// than digit by digit has something to work on.
+fn product_of_range(lo: u64, hi: u64) -> num_bigint::BigUint {
+    if lo > hi {
+        return num_bigint::BigUint::from(1u8);
+    }
+    if hi - lo < 24 {
+        // (Factors gathered a machine word at a time.)
+        let mut acc = num_bigint::BigUint::from(1u8);
+        let mut word = 1u64;
+        for i in lo..=hi {
+            match word.checked_mul(i) {
+                Some(w) => word = w,
+                None => {
+                    acc *= word;
+                    word = i;
+                }
+            }
+        }
+        return acc * word;
+    }
+    let mid = lo + (hi - lo) / 2;
+    product_of_range(lo, mid) * product_of_range(mid + 1, hi)
+}
+
+/// The product of `words`, by halves.
+fn product_of_words(words: &[u64]) -> num_bigint::BigUint {
+    if words.len() <= 16 {
+        return words
+            .iter()
+            .fold(num_bigint::BigUint::from(1u8), |acc, &w| acc * w);
+    }
+    let (a, b) = words.split_at(words.len() / 2);
+    product_of_words(a) * product_of_words(b)
+}
+
+/// `C(n, k)` for `0 < k <= n / 2`.
+fn binomial(n: u64, k: u64) -> num_bigint::BigUint {
+    // A count of factors near the size of `n`: the answer from its prime
+    // factors, each to the power of the carries that adding `k` and `n - k`
+    // in its base makes (Kummer's theorem). No division, and every
+    // multiplication is one of the answer's own.
+    if n <= 1 << 26 && k >= 64 && n / k <= 64 {
+        let n = n as usize;
+        let mut composite = vec![false; n / 2 + 1];
+        let mut words = Vec::new();
+        let mut word = 1u64;
+        let mut take = |p: u64| {
+            let (mut a, mut b, mut carry) = (k, n as u64 - k, 0);
+            while a > 0 || b > 0 {
+                carry = u64::from(a % p + b % p + carry >= p);
+                if carry == 1 {
+                    match word.checked_mul(p) {
+                        Some(w) => word = w,
+                        None => words.push(std::mem::replace(&mut word, p)),
+                    }
+                }
+                a /= p;
+                b /= p;
+            }
+        };
+        take(2);
+        // (`composite[i]` is about the odd number `2 * i + 1`.)
+        for i in 1..n.div_ceil(2) {
+            if composite[i] {
+                continue;
+            }
+            let p = 2 * i + 1;
+            let mut j = p.saturating_mul(p) / 2;
+            while j < composite.len() {
+                composite[j] = true;
+                j += p;
+            }
+            take(p as u64);
+        }
+        words.push(word);
+        return product_of_words(&words);
+    }
+    if k <= 32 {
+        return product_of_range(n - k + 1, n) / product_of_range(1, k);
+    }
+    // C(n, k) = C(n, j) * C(n - j, k - j) / C(k, j), as CPython halves it.
+    let j = k / 2;
+    let rest = |n: u64, k: u64| if k == 0 { 1u8.into() } else { binomial(n, k) };
+    binomial(n, j) * rest(n - j, k - j) / rest(k, j)
+}
+
+/// `floor(sqrt(n))`.
+pub(crate) fn isqrt_magnitude(n: &num_bigint::BigUint) -> num_bigint::BigUint {
+    match u64::try_from(n) {
+        Ok(word) => isqrt_u64(word).into(),
+        Err(_) => isqrt_big(n),
+    }
+}
+
+/// `floor(sqrt(n))` for `n` past a machine word. Each step doubles the
+/// digits of the root that are right, so all of them together cost little
+/// more than the last one's division (`_approximate_isqrt` and `math_isqrt`
+/// in CPython's mathmodule.c, whose comments prove it).
+fn isqrt_big(n: &num_bigint::BigUint) -> num_bigint::BigUint {
+    use num_bigint::BigUint;
+    use num_traits::ToPrimitive;
+    let c = (n.bits() - 1) / 2;
+    let mut s = 64 - c.leading_zeros();
+    // (A start of up to 32 bits, exact, from the leading 64.)
+    while s > 0 && c >> (s - 1) <= 31 {
+        s -= 1;
+    }
+    let mut d = c >> s;
+    let head = (n >> (2 * (c - d))).to_u64().unwrap_or(u64::MAX);
+    let mut a = BigUint::from(isqrt_u64(head));
+    while s > 0 {
+        s -= 1;
+        let e = d;
+        d = c >> s;
+        a = (&a << (d - e - 1)) + (n >> (2 * c - e - d + 1)) / &a;
+    }
+    if &a * &a > *n {
+        a -= 1u8;
+    }
+    a
+}
+
+/// `floor(sqrt(n))`: the float root's estimate, which is within one of it,
+/// put right.
+fn isqrt_u64(n: u64) -> u64 {
+    let n = u128::from(n);
+    let mut r = (n as f64).sqrt() as u128;
+    while r * r > n {
+        r -= 1;
+    }
+    while (r + 1) * (r + 1) <= n {
+        r += 1;
+    }
+    r as u64
+}
+
 fn math_lcm(args: &[Object]) -> Result<Object, RuntimeError> {
-    use num_integer::Integer;
     use num_traits::{Signed, Zero};
     if args.is_empty() {
         return Ok(Object::Int(1));
@@ -1317,7 +1528,7 @@ fn math_lcm(args: &[Object]) -> Result<Object, RuntimeError> {
             acc = num_bigint::BigInt::from(0);
             continue;
         }
-        acc = acc.lcm(&v);
+        acc = &acc / gcd_bigint(&acc, &v) * v.abs();
     }
     Ok(Object::int_from_bigint(acc))
 }
@@ -1345,21 +1556,9 @@ fn factorial_impl(o: &Object) -> Result<Object, RuntimeError> {
             return Err(value_error("factorial() not defined for negative values"));
         }
     };
-    // (Factors gathered a machine word at a time: one wide multiply for
-    // every few of them.)
-    let mut acc = num_bigint::BigInt::from(1);
-    let mut word = 1u64;
-    for i in 2..=n64 as u64 {
-        match word.checked_mul(i) {
-            Some(w) => word = w,
-            None => {
-                acc *= word;
-                word = i;
-            }
-        }
-    }
-    acc *= word;
-    Ok(Object::int_from_bigint(acc))
+    Ok(Object::int_from_bigint(
+        product_of_range(2, n64 as u64).into(),
+    ))
 }
 
 fn math_factorial(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -2329,6 +2528,9 @@ fn math_comb(args: &[Object]) -> Result<Object, RuntimeError> {
             ))
         }
     };
+    if let Some(n) = n.to_u64().filter(|_| kk64 > 0) {
+        return Ok(Object::int_from_bigint(binomial(n, kk64 as u64).into()));
+    }
     // Incremental, exact: result_i = C(n, i+1) = C(n, i) * (n - i) / (i + 1).
     let mut result = num_bigint::BigInt::from(1);
     for i in 0..kk64 {
@@ -2370,6 +2572,12 @@ fn math_perm(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(v) => v,
         None => return Err(overflow_error("k must not exceed 9223372036854775807")),
     };
+    if let Some(n) = n.to_u64().filter(|_| k64 > 0) {
+        let k = k64 as u64;
+        return Ok(Object::int_from_bigint(
+            product_of_range(n - k + 1, n).into(),
+        ));
+    }
     // n * (n-1) * ... * (n-k+1): a falling factorial of k terms.
     let mut result = num_bigint::BigInt::from(1);
     for i in 0..k64 {
@@ -2899,15 +3107,7 @@ fn math_isqrt(args: &[Object]) -> Result<Object, RuntimeError> {
     // the exact floor (the estimate is within one of it).
     if let Object::Int(n) = &args[0] {
         if let Ok(n) = u64::try_from(*n) {
-            let n = u128::from(n);
-            let mut r = (n as f64).sqrt() as u128;
-            while r * r > n {
-                r -= 1;
-            }
-            while (r + 1) * (r + 1) <= n {
-                r += 1;
-            }
-            return Ok(Object::Int(r as i64));
+            return Ok(Object::Int(isqrt_u64(n) as i64));
         }
     }
     // Accept any integer, including big and `__index__`-able values
@@ -2917,7 +3117,9 @@ fn math_isqrt(args: &[Object]) -> Result<Object, RuntimeError> {
     if n.is_negative() {
         return Err(value_error("isqrt() argument must be nonnegative"));
     }
-    Ok(Object::int_from_bigint(n.sqrt()))
+    Ok(Object::int_from_bigint(
+        isqrt_magnitude(n.magnitude()).into(),
+    ))
 }
 
 fn math_cbrt(args: &[Object]) -> Result<Object, RuntimeError> {

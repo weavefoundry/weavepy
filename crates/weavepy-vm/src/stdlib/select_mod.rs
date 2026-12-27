@@ -39,6 +39,9 @@ use crate::object::{BuiltinFn, DictData, DictKey, Object, PyModule};
 use std::time::{Duration, Instant};
 
 pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
+    // (`select()` can be a program's first call of Winsock.)
+    #[cfg(windows)]
+    crate::stdlib::socket_mod::start_winsock();
     let dict = Rc::new(RefCell::new(DictData::default()));
     {
         let mut d = dict.borrow_mut();

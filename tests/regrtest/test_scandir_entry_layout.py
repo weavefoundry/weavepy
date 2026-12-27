@@ -98,7 +98,12 @@ class ScandirEntryLayoutTests(unittest.TestCase):
         ino = os.lstat(os.path.join(self.top, "b")).st_ino
         os.remove(os.path.join(self.top, "b"))
         e = entries["b"]
-        self.assertEqual(e.inode(), ino)
+        if os.name == "nt":
+            # A directory read has no inodes there.
+            with self.assertRaises(FileNotFoundError):
+                e.inode()
+        else:
+            self.assertEqual(e.inode(), ino)
         self.assertTrue(e.is_file())
         self.assertEqual(e.name, "b")
 

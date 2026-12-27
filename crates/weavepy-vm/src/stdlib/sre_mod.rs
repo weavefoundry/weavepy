@@ -4776,20 +4776,8 @@ fn subject_to_vec(obj: &Object) -> Result<Vec<u32>, RuntimeError> {
             // Any other buffer-protocol exporter (`array.array` —
             // test_re test_empty_array): CPython's `_sre` takes the
             // C-contiguous byte view.
-            if matches!(other, Object::Instance(_)) {
-                if let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() {
-                    // SAFETY: published by an enclosing VM frame on
-                    // this thread; GIL-serialised.
-                    let vm = unsafe { &mut *ptr };
-                    let globals = vm.builtins_dict();
-                    if let Ok(Some(mv)) =
-                        vm.memoryview_from_object_and_flags(other, 0x011C, &globals)
-                    {
-                        if let Some(bytes) = mv.as_bytes_view() {
-                            return Ok(bytes.into_iter().map(u32::from).collect());
-                        }
-                    }
-                }
+            if let Some(bytes) = other.as_bytes_view() {
+                return Ok(bytes.into_iter().map(u32::from).collect());
             }
             Err(type_error("expected string or bytes-like object"))
         }

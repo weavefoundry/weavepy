@@ -8712,7 +8712,11 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
             let shared = Rc::strong_count(c) > 1;
             // SAFETY: reads and steps that run no code; the view ends
             // before the list is let go of.
-            let taken = match unsafe { c.peek_mut() } {
+            let mut cursor = unsafe { c.peek_mut() };
+            if let Some(cursor) = &mut cursor {
+                cursor.settle();
+            }
+            let taken = match cursor {
                 Some(PyIterator::Reversed {
                     items,
                     index,

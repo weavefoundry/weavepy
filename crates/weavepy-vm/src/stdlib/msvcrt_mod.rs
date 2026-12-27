@@ -52,8 +52,6 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             ("ungetwch", msvcrt_ungetwch),
             ("SetErrorMode", msvcrt_set_error_mode),
             ("GetErrorMode", msvcrt_get_error_mode),
-            ("CrtSetReportMode", msvcrt_crt_set_report_mode),
-            ("CrtSetReportFile", msvcrt_crt_set_report_file),
         ] {
             d.insert(DictKey(Object::from_static(name)), builtin(name, body));
         }
@@ -83,12 +81,8 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             d.insert(DictKey(Object::from_static(name)), Object::Int(val));
         }
 
-        // CRT debug-report streams (crtdbg.h). CPython publishes the
-        // values unconditionally even though the report *functions* only
-        // exist in debug CRTs.
-        d.insert(DictKey(Object::from_static("_CRT_WARN")), Object::Int(0));
-        d.insert(DictKey(Object::from_static("_CRT_ERROR")), Object::Int(1));
-        d.insert(DictKey(Object::from_static("_CRT_ASSERT")), Object::Int(2));
+        // (`CrtSetReportMode` and its constants are a debug build's: callers
+        // take the function's presence for one.)
 
         // CPython bakes in the _VC_CRT_*_VERSION macros of the compiling
         // toolchain; WeavePy links the UCRT whose stable binding version
@@ -287,20 +281,4 @@ fn msvcrt_set_error_mode(args: &[Object]) -> Result<Object, RuntimeError> {
 fn msvcrt_get_error_mode(_args: &[Object]) -> Result<Object, RuntimeError> {
     let mode = unsafe { windows_sys::Win32::System::Diagnostics::Debug::GetErrorMode() };
     Ok(Object::Int(i64::from(mode)))
-}
-
-/// `_CrtSetReportMode` exists only in the *debug* CRT (CPython compiles
-/// the binding under `#ifdef _DEBUG`); WeavePy links the release UCRT,
-/// so the call is accepted and reports "was 0" — enough for the
-/// test-support code that toggles assertion popups around subprocesses.
-fn msvcrt_crt_set_report_mode(args: &[Object]) -> Result<Object, RuntimeError> {
-    let _type = int_arg(args, 0, "CrtSetReportMode")?;
-    let _mode = int_arg(args, 1, "CrtSetReportMode")?;
-    Ok(Object::Int(0))
-}
-
-/// Debug-CRT-only twin of [`msvcrt_crt_set_report_mode`].
-fn msvcrt_crt_set_report_file(args: &[Object]) -> Result<Object, RuntimeError> {
-    let _type = int_arg(args, 0, "CrtSetReportFile")?;
-    Ok(Object::Int(0))
 }

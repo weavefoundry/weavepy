@@ -1564,11 +1564,7 @@ fn list_reversed_builtin(args: &[Object]) -> Result<Object, RuntimeError> {
             owner: Some(Box::new(self_obj.clone())),
         }))));
     }
-    let reversed: Vec<Object> = items.borrow().iter().rev().cloned().collect();
-    Ok(Object::Iter(Rc::new(RefCell::new(PyIterator::Tuple {
-        items: crate::object::TupleStorage::from_vec(reversed),
-        index: 0,
-    }))))
+    crate::builtins::b_reversed(std::slice::from_ref(&recv))
 }
 
 fn dict_reversed_builtin(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -1581,11 +1577,15 @@ fn dict_reversed_builtin(args: &[Object]) -> Result<Object, RuntimeError> {
             "descriptor '__reversed__' requires a 'dict' object",
         ));
     };
-    let keys: Vec<Object> = d.borrow().keys().rev().map(|k| k.0.clone()).collect();
-    Ok(Object::Iter(Rc::new(RefCell::new(PyIterator::Tuple {
-        items: crate::object::TupleStorage::from_vec(keys),
-        index: 0,
-    }))))
+    let owner = args
+        .first()
+        .filter(|o| matches!(o, Object::Instance(_)))
+        .cloned();
+    Ok(crate::builtins::reversed_dict(
+        crate::object::DictViewKind::Keys,
+        d,
+        owner,
+    ))
 }
 
 /// `dict_keys.__reversed__` / `dict_values` / `dict_items` — CPython's
@@ -1600,20 +1600,11 @@ fn dict_view_reversed_builtin(args: &[Object]) -> Result<Object, RuntimeError> {
             "descriptor '__reversed__' requires a dict view object",
         ));
     };
-    let d = v.dict.borrow();
-    let items: Vec<Object> = match v.kind {
-        crate::object::DictViewKind::Keys => d.keys().rev().map(|k| k.0.clone()).collect(),
-        crate::object::DictViewKind::Values => d.values().rev().cloned().collect(),
-        crate::object::DictViewKind::Items => d
-            .iter()
-            .rev()
-            .map(|(k, val)| Object::new_tuple_array([k.0.clone(), val.clone()]))
-            .collect(),
-    };
-    Ok(Object::Iter(Rc::new(RefCell::new(PyIterator::Tuple {
-        items: crate::object::TupleStorage::from_vec(items),
-        index: 0,
-    }))))
+    Ok(crate::builtins::reversed_dict(
+        v.kind,
+        &v.dict,
+        v.owner.clone(),
+    ))
 }
 
 fn iter_next_builtin(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -1718,188 +1709,71 @@ fn two_sets(args: &[Object]) -> Option<(Object, Object)> {
     }
 }
 
-fn set_items(o: &Object) -> Vec<DictKey> {
+/// The set in `o`: `o` itself, or the one a subclass's instance holds.
+pub(crate) fn native_set(o: &Object) -> Option<Object> {
     match o {
-        Object::Set(s) => s.borrow().iter().cloned().collect(),
-        Object::FrozenSet(s) => s.iter().cloned().collect(),
-        _ => Vec::new(),
+        Object::Set(_) | Object::FrozenSet(_) => Some(o.clone()),
+        Object::Instance(inst) => inst
+            .native
+            .get()
+            .filter(|n| matches!(n, Object::Set(_) | Object::FrozenSet(_)))
+            .cloned(),
+        _ => None,
     }
 }
 
-/// Build the result with the *left* operand's storage kind (CPython:
-/// `set | frozenset` → `set`, `frozenset | set` → `frozenset`).
-fn set_like(model: &Object, items: Vec<DictKey>) -> Object {
-    match model {
-        Object::FrozenSet(_) => Object::new_frozenset_from(items.into_iter().map(|k| k.0)),
-        _ => {
-            let mut out = crate::object::SetData::default();
-            for k in items {
-                out.insert(k);
-            }
-            Object::Set(Rc::new(RefCell::new(out)))
-        }
-    }
+/// `a op= b` for a set and another.
+pub(crate) fn set_in_place(
+    a: &Object,
+    b: &Object,
+    op: weavepy_compiler::BinOpKind,
+) -> Result<(), RuntimeError> {
+    use weavepy_compiler::BinOpKind;
+    let args = [a.clone(), b.clone()];
+    match op {
+        BinOpKind::BitOr => crate::builtins::set_update(&args),
+        BinOpKind::BitAnd => crate::builtins::set_intersection_update(&args),
+        BinOpKind::Sub => crate::builtins::set_difference_update(&args),
+        _ => crate::builtins::set_symmetric_difference_update(&args),
+    }?;
+    Ok(())
 }
 
-/// Owned membership snapshot of a set operand.
-///
-/// Set operators must run element `__hash__`/`__eq__` (which, per the
-/// bpo-46615 regression tests, can re-enter and `clear()` the operands)
-/// *without* holding a borrow on any live `Object::Set` cell. We snapshot
-/// the elements out under a short-lived borrow (`set_items`) and rebuild a
-/// detached set table, so a re-entrant mutation touches a cell we are no
-/// longer borrowing instead of panicking with `BorrowMutError`.
-fn snapshot_set(o: &Object) -> crate::object::SetData {
-    let mut out = crate::object::SetData::default();
-    for k in set_items(o) {
-        out.insert(k);
+/// A set operator over both operands' tables, by the method that does its
+/// work; a decline for any operand that isn't a set.
+fn set_by(
+    args: &[Object],
+    flip: bool,
+    method: fn(&[Object]) -> Result<Object, RuntimeError>,
+) -> Result<Object, RuntimeError> {
+    match two_sets(args) {
+        Some((a, b)) if flip => method(&[b, a]),
+        Some((a, b)) => method(&[a, b]),
+        None => Ok(crate::vm_singletons::not_implemented()),
     }
-    out
 }
 
 macro_rules! set_binop {
-    ($fname:ident, $f:expr) => {
+    ($($fname:ident, $flip:expr, $method:ident;)*) => {$(
         fn $fname(args: &[Object]) -> Result<Object, RuntimeError> {
-            match two_sets(args) {
-                Some((a, b)) => {
-                    let op: fn(&Object, &Object) -> Vec<DictKey> = $f;
-                    Ok(set_like(&a, op(&a, &b)))
-                }
-                None => Ok(crate::vm_singletons::not_implemented()),
-            }
+            set_by(args, $flip, crate::builtins::$method)
         }
-    };
+    )*};
 }
 
-set_binop!(set_sub_builtin, |a, b| {
-    let bs = snapshot_set(b);
-    set_items(a)
-        .into_iter()
-        .filter(|k| !bs.contains(k))
-        .collect()
-});
-set_binop!(set_and_builtin, |a, b| {
-    let bs = snapshot_set(b);
-    set_items(a)
-        .into_iter()
-        .filter(|k| bs.contains(k))
-        .collect()
-});
-set_binop!(set_or_builtin, |a, b| {
-    let as_ = snapshot_set(a);
-    let mut items: Vec<DictKey> = as_.iter().cloned().collect();
-    for k in set_items(b) {
-        if !as_.contains(&k) {
-            items.push(k);
-        }
-    }
-    items
-});
-set_binop!(set_xor_builtin, |a, b| {
-    let as_ = snapshot_set(a);
-    let bs = snapshot_set(b);
-    let mut items: Vec<DictKey> = as_.iter().filter(|k| !bs.contains(*k)).cloned().collect();
-    for k in bs.iter() {
-        if !as_.contains(k) {
-            items.push(k.clone());
-        }
-    }
-    items
-});
-
-// Reflected forms: `__rsub__(self, other)` computes `other - self` with
-// the result kind following `other` (the left operand of the original
-// expression).
-set_binop!(set_rsub_builtin, |a, b| {
-    let as_ = snapshot_set(a);
-    set_items(b)
-        .into_iter()
-        .filter(|k| !as_.contains(k))
-        .collect()
-});
-
-fn set_rsub_outer(args: &[Object]) -> Result<Object, RuntimeError> {
-    match two_sets(args) {
-        Some((_, b)) => {
-            let r = set_rsub_builtin(args)?;
-            // Re-key the result on the *other* operand's storage kind.
-            match r {
-                Object::Set(_) | Object::FrozenSet(_) => {
-                    let items = set_items(&r);
-                    Ok(set_like(&b, items))
-                }
-                other => Ok(other),
-            }
-        }
-        None => Ok(crate::vm_singletons::not_implemented()),
-    }
-}
-
-fn set_rand_outer(args: &[Object]) -> Result<Object, RuntimeError> {
-    match two_sets(args) {
-        Some((a, b)) => {
-            let as_ = snapshot_set(&a);
-            let items = set_items(&b)
-                .into_iter()
-                .filter(|k| as_.contains(k))
-                .collect();
-            Ok(set_like(&b, items))
-        }
-        None => Ok(crate::vm_singletons::not_implemented()),
-    }
-}
-
-fn set_ror_outer(args: &[Object]) -> Result<Object, RuntimeError> {
-    match two_sets(args) {
-        Some((a, b)) => {
-            let bs = snapshot_set(&b);
-            let mut items: Vec<DictKey> = bs.iter().cloned().collect();
-            for k in set_items(&a) {
-                if !bs.contains(&k) {
-                    items.push(k);
-                }
-            }
-            Ok(set_like(&b, items))
-        }
-        None => Ok(crate::vm_singletons::not_implemented()),
-    }
-}
-
-fn set_rxor_outer(args: &[Object]) -> Result<Object, RuntimeError> {
-    match two_sets(args) {
-        Some((a, b)) => {
-            let as_ = snapshot_set(&a);
-            let bs = snapshot_set(&b);
-            let mut items: Vec<DictKey> =
-                bs.iter().filter(|k| !as_.contains(*k)).cloned().collect();
-            for k in as_.iter() {
-                if !bs.contains(k) {
-                    items.push(k.clone());
-                }
-            }
-            Ok(set_like(&b, items))
-        }
-        None => Ok(crate::vm_singletons::not_implemented()),
-    }
-}
-
-fn set_subset(a: &Object, b: &Object) -> bool {
-    let bs = snapshot_set(b);
-    set_items(a).iter().all(|k| bs.contains(k))
-}
-
-macro_rules! set_cmp {
-    ($fname:ident, $f:expr) => {
-        fn $fname(args: &[Object]) -> Result<Object, RuntimeError> {
-            match two_sets(args) {
-                Some((a, b)) => {
-                    let op: fn(&Object, &Object) -> bool = $f;
-                    Ok(Object::Bool(op(&a, &b)))
-                }
-                None => Ok(crate::vm_singletons::not_implemented()),
-            }
-        }
-    };
+// (The reflected forms: `__rsub__(self, other)` computes `other - self`, the
+// result's kind following `other`, the left operand of the expression.)
+set_binop! {
+    set_sub_builtin, false, set_difference;
+    set_rsub_outer, true, set_difference;
+    set_and_builtin, false, set_intersection;
+    set_rand_outer, true, set_intersection;
+    set_or_builtin, false, set_union;
+    set_ror_outer, true, set_union;
+    set_xor_builtin, false, set_symmetric_difference;
+    set_rxor_outer, true, set_symmetric_difference;
+    set_le_builtin, false, set_issubset;
+    set_ge_builtin, true, set_issubset;
 }
 
 fn set_len_of(o: &Object) -> usize {
@@ -1910,89 +1784,83 @@ fn set_len_of(o: &Object) -> usize {
     }
 }
 
-set_cmp!(set_le_builtin, |a, b| set_subset(a, b));
-set_cmp!(set_lt_builtin, |a, b| {
-    set_len_of(a) < set_len_of(b) && set_subset(a, b)
-});
-set_cmp!(set_ge_builtin, |a, b| set_subset(b, a));
-set_cmp!(set_gt_builtin, |a, b| {
-    set_len_of(a) > set_len_of(b) && set_subset(b, a)
-});
-set_cmp!(set_eq_builtin, |a, b| {
-    set_len_of(a) == set_len_of(b) && set_subset(a, b)
-});
-set_cmp!(set_ne_builtin, |a, b| {
-    !(set_len_of(a) == set_len_of(b) && set_subset(a, b))
-});
-
-/// In-place ops (`__isub__`, …) — mutate a real `set` receiver in place
-/// and return it; decline for frozenset/non-set operands so the VM
-/// falls back to the binary form (CPython only defines these on `set`).
-macro_rules! set_iop {
-    ($fname:ident, $compute:expr) => {
-        fn $fname(args: &[Object]) -> Result<Object, RuntimeError> {
-            let recv = as_native(
-                args.first()
-                    .ok_or_else(|| type_error("set operation missing self"))?,
-            );
-            let other = as_native(
-                args.get(1)
-                    .ok_or_else(|| type_error("set operation missing operand"))?,
-            );
-            let Object::Set(target) = &recv else {
-                return Ok(crate::vm_singletons::not_implemented());
-            };
-            if !matches!(other, Object::Set(_) | Object::FrozenSet(_)) {
-                return Ok(crate::vm_singletons::not_implemented());
-            }
-            // Compute the new contents from a *detached* snapshot of the
-            // receiver, then publish in a borrow that runs no Python. The
-            // element `__hash__`/`__eq__` invoked while computing may
-            // re-enter and `clear()` the receiver (bpo-46615); because we
-            // hold no borrow on `target` during that window, the re-entrant
-            // mutation hits an un-borrowed cell instead of panicking.
-            let compute: fn(crate::object::SetData, &Object) -> crate::object::SetData = $compute;
-            let snapshot = target.borrow().clone();
-            let result = compute(snapshot, &other);
-            *target.borrow_mut() = result;
-            // Return the original receiver (subclass instance included)
-            // so `s -= t` preserves identity.
-            Ok(args[0].clone())
-        }
-    };
+/// Whether `a` is a subset of `b`, of fewer items or (`same`) as many.
+fn set_within(a: &Object, b: &Object, same: bool) -> Result<bool, RuntimeError> {
+    let (m, n) = (set_len_of(a), set_len_of(b));
+    if if same { m != n } else { m >= n } {
+        return Ok(false);
+    }
+    let within = crate::builtins::set_issubset(&[a.clone(), b.clone()])?;
+    Ok(matches!(within, Object::Bool(true)))
 }
 
-set_iop!(set_isub_builtin, |mut t, o| {
-    let os = snapshot_set(o);
-    t.retain(|k| !os.contains(k));
-    t
-});
-set_iop!(set_iand_builtin, |t, o| {
-    let os = snapshot_set(o);
-    let mut out = crate::object::SetData::default();
-    for k in t {
-        if os.contains(&k) {
-            out.insert(k);
+/// `a op b` for two sets.
+pub(crate) fn compare_sets(
+    a: &Object,
+    b: &Object,
+    op: weavepy_compiler::CompareKind,
+) -> Result<bool, RuntimeError> {
+    use weavepy_compiler::CompareKind;
+    let subset = |a: &Object, b: &Object| {
+        let within = crate::builtins::set_issubset(&[a.clone(), b.clone()])?;
+        Ok(matches!(within, Object::Bool(true)))
+    };
+    match op {
+        CompareKind::Eq => set_within(a, b, true),
+        CompareKind::NotEq => set_within(a, b, true).map(|eq| !eq),
+        CompareKind::Lt => set_within(a, b, false),
+        CompareKind::Gt => set_within(b, a, false),
+        CompareKind::LtE => subset(a, b),
+        CompareKind::GtE => subset(b, a),
+    }
+}
+
+fn set_lt_builtin(args: &[Object]) -> Result<Object, RuntimeError> {
+    set_by(args, false, |p| {
+        set_within(&p[0], &p[1], false).map(Object::Bool)
+    })
+}
+
+fn set_gt_builtin(args: &[Object]) -> Result<Object, RuntimeError> {
+    set_by(args, true, |p| {
+        set_within(&p[0], &p[1], false).map(Object::Bool)
+    })
+}
+
+fn set_eq_builtin(args: &[Object]) -> Result<Object, RuntimeError> {
+    set_by(args, false, |p| {
+        set_within(&p[0], &p[1], true).map(Object::Bool)
+    })
+}
+
+fn set_ne_builtin(args: &[Object]) -> Result<Object, RuntimeError> {
+    set_by(args, false, |p| {
+        set_within(&p[0], &p[1], true).map(|eq| Object::Bool(!eq))
+    })
+}
+
+/// In-place ops (`__isub__`, ...): the receiver changed by the method that
+/// does its work, and returned (a subclass's instance as itself). A decline
+/// for a frozenset or an operand that isn't a set, so the VM falls back to
+/// the binary form (CPython only defines these on `set`).
+macro_rules! set_iop {
+    ($($fname:ident, $method:ident;)*) => {$(
+        fn $fname(args: &[Object]) -> Result<Object, RuntimeError> {
+            match two_sets(args) {
+                Some((a @ Object::Set(_), b)) => crate::builtins::$method(&[a, b])?,
+                _ => return Ok(crate::vm_singletons::not_implemented()),
+            };
+            Ok(args[0].clone())
         }
-    }
-    out
-});
-set_iop!(set_ior_builtin, |mut t, o| {
-    for k in set_items(o) {
-        t.insert(k);
-    }
-    t
-});
-set_iop!(set_ixor_builtin, |mut t, o| {
-    for k in set_items(o) {
-        if t.contains(&k) {
-            t.shift_remove(&k);
-        } else {
-            t.insert(k);
-        }
-    }
-    t
-});
+    )*};
+}
+
+set_iop! {
+    set_isub_builtin, set_difference_update;
+    set_iand_builtin, set_intersection_update;
+    set_ior_builtin, set_update;
+    set_ixor_builtin, set_symmetric_difference_update;
+}
 
 fn install_set_operators(bt: &BuiltinTypes) {
     for ty in [&bt.set_, &bt.frozenset_] {

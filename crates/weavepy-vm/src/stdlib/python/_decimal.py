@@ -698,14 +698,14 @@ class Decimal(object):
                 # finite number
                 fracpart = m.group('frac') or ''
                 exp = int(m.group('exp') or '0')
-                self._int = str(int(intpart+fracpart))
+                self._int = _int_to_str(_str_to_int(intpart+fracpart))
                 self._exp = exp - len(fracpart)
                 self._is_special = False
             else:
                 diag = m.group('diag')
                 if diag is not None:
                     # NaN
-                    self._int = str(int(diag or '0')).lstrip('0')
+                    self._int = _int_to_str(_str_to_int(diag or '0')).lstrip('0')
                     if m.group('signal'):
                         self._exp = 'N'
                     else:
@@ -739,7 +739,7 @@ class Decimal(object):
         # From an internal working value
         if isinstance(value, _WorkRep):
             self._sign = value.sign
-            self._int = str(value.int)
+            self._int = _int_to_str(value.int)
             self._exp = int(value.exp)
             self._is_special = False
             return self
@@ -847,7 +847,7 @@ class Decimal(object):
         if isinstance(f, int):                # handle integer inputs
             sign = 0 if f >= 0 else 1
             k = 0
-            coeff = str(abs(f))
+            coeff = _int_to_str(abs(f))
         elif isinstance(f, float):
             if _math.isinf(f) or _math.isnan(f):
                 return cls(repr(f))
@@ -1467,7 +1467,7 @@ class Decimal(object):
         op1 = _WorkRep(self)
         op2 = _WorkRep(other)
 
-        ans = _dec_from_triple(resultsign, str(op1.int * op2.int), resultexp)
+        ans = _dec_from_triple(resultsign, _int_to_str(op1.int * op2.int), resultexp)
         ans = ans._fix(context)
 
         return ans
@@ -1528,7 +1528,7 @@ class Decimal(object):
                     coeff //= 10
                     exp += 1
 
-        ans = _dec_from_triple(sign, str(coeff), exp)
+        ans = _dec_from_triple(sign, _int_to_str(coeff), exp)
         return ans._fix(context)
 
     def _divide(self, /, other, context):
@@ -1556,8 +1556,8 @@ class Decimal(object):
                 op2.int *= 10**(op2.exp - op1.exp)
             q, r = divmod(op1.int, op2.int)
             if q < 10**context.prec:
-                return (_dec_from_triple(sign, str(q), 0),
-                        _dec_from_triple(self._sign, str(r), ideal_exp))
+                return (_dec_from_triple(sign, _int_to_str(q), 0),
+                        _dec_from_triple(self._sign, _int_to_str(r), ideal_exp))
 
         # Here the quotient is too large to be representable
         ans = context._raise_error(DivisionImpossible,
@@ -1729,7 +1729,7 @@ class Decimal(object):
             sign = 1-sign
             r = -r
 
-        ans = _dec_from_triple(sign, str(r), ideal_exponent)
+        ans = _dec_from_triple(sign, _int_to_str(r), ideal_exponent)
         return ans._fix(context)
 
     def __floordiv__(self, /, other, context=None):
@@ -1879,7 +1879,7 @@ class Decimal(object):
             changed = rounding_method(self, digits)
             coeff = self._int[:digits] or '0'
             if changed > 0:
-                coeff = str(int(coeff)+1)
+                coeff = _int_to_str(_str_to_int(coeff)+1)
                 if len(coeff) > context.prec:
                     coeff = coeff[:-1]
                     exp_min += 1
@@ -2220,7 +2220,7 @@ class Decimal(object):
             base = pow(base, 10, modulo)
         base = pow(base, exponent.int, modulo)
 
-        return _dec_from_triple(sign, str(base), 0)
+        return _dec_from_triple(sign, _int_to_str(base), 0)
 
     def _power_exact(self, /, other, p):
         """Attempt to compute self**other exactly.
@@ -2397,7 +2397,7 @@ class Decimal(object):
             # possible at this point.
             assert xc > 1, self
             assert xc % 10 != 0, self
-            strxc = str(xc)
+            strxc = _int_to_str(xc)
             if len(strxc) > p:
                 return None
             xe = -e-xe
@@ -2407,10 +2407,10 @@ class Decimal(object):
         if ye >= 0:
             m, n = yc*10**ye, 1
         else:
-            if xe != 0 and len(str(abs(yc*xe))) <= -ye:
+            if xe != 0 and len(_int_to_str(abs(yc*xe))) <= -ye:
                 return None
             xc_bits = _nbits(xc)
-            if len(str(abs(yc)*xc_bits)) <= -ye:
+            if len(_int_to_str(abs(yc)*xc_bits)) <= -ye:
                 return None
             m, n = yc, 10**(-ye)
             while m % 2 == n % 2 == 0:
@@ -2628,11 +2628,11 @@ class Decimal(object):
             extra = 3
             while True:
                 coeff, exp = _dpower(xc, xe, yc, ye, p+extra)
-                if coeff % (5*10**(len(str(coeff))-p-1)):
+                if coeff % (5*10**(len(_int_to_str(coeff))-p-1)):
                     break
                 extra += 3
 
-            ans = _dec_from_triple(result_sign, str(coeff), exp)
+            ans = _dec_from_triple(result_sign, _int_to_str(coeff), exp)
 
         # unlike exp, ln and log10, the power function respects the
         # rounding mode; no need to switch to ROUND_HALF_EVEN here
@@ -2834,7 +2834,7 @@ class Decimal(object):
         changed = this_function(self, digits)
         coeff = self._int[:digits] or '0'
         if changed == 1:
-            coeff = str(int(coeff)+1)
+            coeff = _int_to_str(_str_to_int(coeff)+1)
         return _dec_from_triple(self._sign, coeff, exp)
 
     def _round(self, /, places, rounding):
@@ -2996,7 +2996,7 @@ class Decimal(object):
             if n % 5 == 0:
                 n += 1
 
-        ans = _dec_from_triple(0, str(n), e)
+        ans = _dec_from_triple(0, _int_to_str(n), e)
 
         # round, and fit to current context
         context = context._shallow_copy()
@@ -3283,11 +3283,11 @@ class Decimal(object):
             extra = 3
             while True:
                 coeff, exp = _dexp(c, e, p+extra)
-                if coeff % (5*10**(len(str(coeff))-p-1)):
+                if coeff % (5*10**(len(_int_to_str(coeff))-p-1)):
                     break
                 extra += 3
 
-            ans = _dec_from_triple(0, str(coeff), exp)
+            ans = _dec_from_triple(0, _int_to_str(coeff), exp)
 
         # at this stage, ans should round correctly with *any*
         # rounding mode, not just with ROUND_HALF_EVEN
@@ -3370,11 +3370,11 @@ class Decimal(object):
         c, e = op.int, op.exp
         if adj == 0:
             # 1 < self < 10
-            num = str(c-10**-e)
-            den = str(c)
+            num = _int_to_str(c-10**-e)
+            den = _int_to_str(c)
             return len(num) - len(den) - (num < den)
         # adj == -1, 0.1 <= self < 1
-        return e + len(str(10**-e - c)) - 1
+        return e + len(_int_to_str(10**-e - c)) - 1
 
 
     def ln(self, /, context=None):
@@ -3415,10 +3415,10 @@ class Decimal(object):
         while True:
             coeff = _dlog(c, e, places)
             # assert len(str(abs(coeff)))-p >= 1
-            if coeff % (5*10**(len(str(abs(coeff)))-p-1)):
+            if coeff % (5*10**(len(_int_to_str(abs(coeff)))-p-1)):
                 break
             places += 3
-        ans = _dec_from_triple(int(coeff<0), str(abs(coeff)), -places)
+        ans = _dec_from_triple(int(coeff<0), _int_to_str(abs(coeff)), -places)
 
         context = context._shallow_copy()
         rounding = context._set_rounding(ROUND_HALF_EVEN)
@@ -3449,11 +3449,11 @@ class Decimal(object):
         c, e = op.int, op.exp
         if adj == 0:
             # 1 < self < 10
-            num = str(c-10**-e)
-            den = str(231*c)
+            num = _int_to_str(c-10**-e)
+            den = _int_to_str(231*c)
             return len(num) - len(den) - (num < den) + 2
         # adj == -1, 0.1 <= self < 1
-        num = str(10**-e-c)
+        num = _int_to_str(10**-e-c)
         return len(num) + e - (num < "231") - 1
 
     def log10(self, /, context=None):
@@ -3495,10 +3495,10 @@ class Decimal(object):
             while True:
                 coeff = _dlog10(c, e, places)
                 # assert len(str(abs(coeff)))-p >= 1
-                if coeff % (5*10**(len(str(abs(coeff)))-p-1)):
+                if coeff % (5*10**(len(_int_to_str(abs(coeff)))-p-1)):
                     break
                 places += 3
-            ans = _dec_from_triple(int(coeff<0), str(abs(coeff)), -places)
+            ans = _dec_from_triple(int(coeff<0), _int_to_str(abs(coeff)), -places)
 
         context = context._shallow_copy()
         rounding = context._set_rounding(ROUND_HALF_EVEN)
@@ -5935,8 +5935,8 @@ def _normalize(op1, op2, prec = 0):
     # as adding any positive quantity smaller than 10**exp; similarly
     # for subtraction.  So if other is smaller than 10**exp we replace
     # it with 10**exp.  This avoids tmp.exp - other.exp getting too large.
-    tmp_len = len(str(tmp.int))
-    other_len = len(str(other.int))
+    tmp_len = len(_int_to_str(tmp.int))
+    other_len = len(_int_to_str(other.int))
     exp = tmp.exp + min(-1, tmp_len - prec - 2)
     if other_len + other.exp - 1 < exp:
         other.int = 1
@@ -5967,7 +5967,7 @@ def _decimal_lshift_exact(n, e):
         return n * 10**e
     else:
         # val_n = largest power of 10 dividing n.
-        str_n = str(abs(n))
+        str_n = _int_to_str(abs(n))
         val_n = len(str_n) - len(str_n.rstrip('0'))
         return None if val_n < -e else n // 10**-e
 
@@ -6042,7 +6042,7 @@ def _ilog(x, M, L = 8):
         R += 1
 
     # Taylor series with T terms
-    T = -int(-10*len(str(M))//(3*L))
+    T = -int(-10*len(_int_to_str(M))//(3*L))
     yshift = _rshift_nearest(y, R)
     w = _div_nearest(M, T)
     for k in range(T-1, 0, -1):
@@ -6063,7 +6063,7 @@ def _dlog10(c, e, p):
     #   f >= 0 and 1 <= d <= 10, or
     #   f <= 0 and 0.1 <= d <= 1.
     # Thus for c*10**e close to 1, f = 0
-    l = len(str(c))
+    l = len(_int_to_str(c))
     f = e+l - (e+l >= 1)
 
     if p > 0:
@@ -6096,7 +6096,7 @@ def _dlog(c, e, p):
     # rewrite c*10**e as d*10**f with either f >= 0 and 1 <= d <= 10,
     # or f <= 0 and 0.1 <= d <= 1.  Then we can compute 10**p * log(c*10**e)
     # as 10**p * log(d) + 10**p*f * log(10).
-    l = len(str(c))
+    l = len(_int_to_str(c))
     f = e+l - (e+l >= 1)
 
     # compute approximation to 10**p*log(d), with error < 27
@@ -6115,7 +6115,7 @@ def _dlog(c, e, p):
 
     # compute approximation to f*10**p*log(10), with error < 11.
     if f:
-        extra = len(str(abs(f)))-1
+        extra = len(_int_to_str(abs(f)))-1
         if p + extra >= 0:
             # error in f * _log10_digits(p+extra) < |f| * 1 = |f|
             # after division, error < |f|/10**extra + 0.5 < 10 + 0.5 < 11
@@ -6154,14 +6154,14 @@ class _Log10Memoize(object):
             while True:
                 # compute p+extra digits, correct to within 1ulp
                 M = 10**(p+extra+2)
-                digits = str(_div_nearest(_ilog(10*M, M), 100))
+                digits = _int_to_str(_div_nearest(_ilog(10*M, M), 100))
                 if digits[-extra:] != '0'*extra:
                     break
                 extra += 3
             # keep all reliable digits so far; remove trailing zeros
             # and next nonzero digit
             self.digits = digits.rstrip('0')[:-1]
-        return int(self.digits[:p+1])
+        return _str_to_int(self.digits[:p+1])
 
 _log10_digits = _Log10Memoize().getdigits
 
@@ -6189,7 +6189,7 @@ def _iexp(x, M, L=8):
     R = _nbits((x<<L)//M)
 
     # Taylor series.  (2**L)**T > M
-    T = -int(-10*len(str(M))//(3*L))
+    T = -int(-10*len(_int_to_str(M))//(3*L))
     y = _div_nearest(x, T)
     Mshift = M<<R
     for i in range(T-1, 0, -1):
@@ -6220,7 +6220,7 @@ def _dexp(c, e, p):
     p += 2
 
     # compute log(10) with extra precision = adjusted exponent of c*10**e
-    extra = max(0, e + len(str(c)) - 1)
+    extra = max(0, e + len(_int_to_str(c)) - 1)
     q = p + extra
 
     # compute quotient c*10**e/(log(10)) = c*10**(e+q)/(log(10)*10**q),
@@ -6254,7 +6254,7 @@ def _dpower(xc, xe, yc, ye, p):
     """
 
     # Find b such that 10**(b-1) <= |y| <= 10**b
-    b = len(str(abs(yc))) + ye
+    b = len(_int_to_str(abs(yc))) + ye
 
     # log(x) = lxc*10**(-p-b-1), to p+b+1 places after the decimal point
     lxc = _dlog(xc, xe, p+b+1)
@@ -6269,7 +6269,7 @@ def _dpower(xc, xe, yc, ye, p):
     if pc == 0:
         # we prefer a result that isn't exactly 1; this makes it
         # easier to compute a correctly rounded result in __pow__
-        if ((len(str(xc)) + xe >= 1) == (yc > 0)): # if x**y > 1:
+        if ((len(_int_to_str(xc)) + xe >= 1) == (yc > 0)): # if x**y > 1:
             coeff, exp = 10**(p-1)+1, 1-p
         else:
             coeff, exp = 10**p-1, -p
@@ -6286,7 +6286,7 @@ def _log10_lb(c, correction = {
     """Compute a lower bound for 100*log10(c) for a positive integer c."""
     if c <= 0:
         raise ValueError("The argument to _log10_lb should be nonnegative.")
-    str_c = str(c)
+    str_c = _int_to_str(c)
     return 100*len(str_c) - correction[str_c[0]]
 
 ##### Helper Functions ####################################################

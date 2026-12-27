@@ -11,9 +11,8 @@
 //! signature), and `blake2b`/`blake2s` (with `digest_size`/`key`/`salt`/
 //! `person` and the tree parameters). `usedforsecurity=` is accepted and
 //! ignored on every constructor (we don't link OpenSSL, so FIPS mode is
-//! moot). `pbkdf2_hmac` is implemented for HMAC-SHA{1,256,512}.
-//!
-//! Deferred: `scrypt` (needs the memory-hard KDF).
+//! moot). `pbkdf2_hmac` takes any of them, and `scrypt` is the `scrypt`
+//! crate's.
 
 use crate::sync::Rc;
 use crate::sync::RefCell;
@@ -23,7 +22,7 @@ use std::sync::{Mutex, OnceLock};
 use digest::Digest;
 use md5::Md5;
 use sha1::Sha1;
-use sha2::{Sha224, Sha256, Sha512};
+use sha2::Sha224;
 use sha3::digest::{ExtendableOutput, XofReader};
 use sha3::{Sha3_224, Sha3_256, Sha3_384, Sha3_512, Shake128, Shake256};
 
@@ -623,7 +622,11 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         );
         d.insert(
             DictKey(Object::from_static("pbkdf2_hmac")),
-            b("pbkdf2_hmac", hash_pbkdf2),
+            b_kw("pbkdf2_hmac", hash_pbkdf2),
+        );
+        d.insert(
+            DictKey(Object::from_static("scrypt")),
+            b_kw("scrypt", hash_scrypt),
         );
         d.insert(
             DictKey(Object::from_static("file_digest")),
@@ -1538,65 +1541,240 @@ fn file_digest(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, R
     Ok(digestobj)
 }
 
-fn hash_pbkdf2(args: &[Object]) -> Result<Object, RuntimeError> {
-    use ::hmac::{Hmac, Mac};
-    let name = match args.first() {
-        Some(Object::Str(s)) => s.to_string(),
-        _ => return Err(type_error("pbkdf2_hmac: hash name must be str")),
-    };
-    let password = bytes_of(args.get(1).ok_or_else(|| type_error("missing password"))?)?;
-    let salt = bytes_of(args.get(2).ok_or_else(|| type_error("missing salt"))?)?;
-    let iterations = match args.get(3) {
-        Some(Object::Int(n)) => *n as u32,
-        _ => return Err(type_error("pbkdf2_hmac: iterations must be int")),
-    };
-    let dklen = match args.get(4) {
-        Some(Object::Int(n)) => *n as usize,
-        _ => 32,
-    };
+/// The arguments `names` of a key derivation function called `func`, the
+/// first `positional` of which may come by position and `required` of which
+/// must come, matched as CPython's clinic code matches them.
+fn kdf_args<const N: usize>(
+    func: &str,
+    names: [&str; N],
+    positional: usize,
+    required: usize,
+    args: &[Object],
+    kwargs: &[(String, Object)],
+) -> Result<[Option<Object>; N], RuntimeError> {
+    if args.len() > positional {
+        return Err(type_error(if positional == 1 {
+            format!(
+                "{func}() takes exactly 1 positional argument ({} given)",
+                args.len()
+            )
+        } else {
+            format!(
+                "{func}() takes at most {N} arguments ({} given)",
+                args.len() + kwargs.len()
+            )
+        }));
+    }
+    let mut out: [Option<Object>; N] = std::array::from_fn(|i| args.get(i).cloned());
+    for (k, v) in kwargs {
+        let Some(i) = names.iter().position(|n| n == k) else {
+            return Err(type_error(format!(
+                "{func}() got an unexpected keyword argument '{k}'"
+            )));
+        };
+        if i < args.len() {
+            return Err(type_error(format!(
+                "argument for {func}() given by name ('{k}') and position ({})",
+                i + 1
+            )));
+        }
+        out[i] = Some(v.clone());
+    }
+    match out[..required].iter().position(Option::is_none) {
+        Some(i) => Err(type_error(format!(
+            "{func}() missing required argument '{}' (pos {})",
+            names[i],
+            i + 1
+        ))),
+        None => Ok(out),
+    }
+}
 
-    // Per-algorithm specialisation keeps the trait bounds on `Hmac<D>`
-    // satisfied locally — a generic helper trips the same `CoreWrapper`
-    // bounds the upstream `hmac` crate uses internally.
-    macro_rules! pbkdf2_for {
+/// The bytes of a bytes-like argument, or the clinic's error for another.
+fn kdf_bytes(value: &Object) -> Result<Vec<u8>, RuntimeError> {
+    match value {
+        Object::Str(_) | Object::WStr(_) | Object::None | Object::Int(_) => {
+            Err(type_error(format!(
+                "a bytes-like object is required, not '{}'",
+                value.type_name()
+            )))
+        }
+        _ => bytes_of(value).map(std::borrow::Cow::into_owned),
+    }
+}
+
+/// An integer argument as a C `long`.
+fn kdf_long(value: &Object) -> Result<i64, RuntimeError> {
+    let n = crate::stdlib::math::index_bigint(value)?;
+    i64::try_from(n).map_err(|_| overflow_error("Python int too large to convert to C long"))
+}
+
+/// `pbkdf2_hmac(hash_name, password, salt, iterations, dklen=None)`.
+fn hash_pbkdf2(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+    use ::hmac::{Hmac, Mac};
+    let names = ["hash_name", "password", "salt", "iterations", "dklen"];
+    let [name, password, salt, iterations, dklen] =
+        kdf_args("pbkdf2_hmac", names, 5, 4, args, kwargs)?.map(|a| a.unwrap_or(Object::None));
+    let Object::Str(name) = &name else {
+        return Err(type_error(format!(
+            "pbkdf2_hmac() argument 'hash_name' must be str, not {}",
+            name.type_name()
+        )));
+    };
+    let (password, salt) = (kdf_bytes(&password)?, kdf_bytes(&salt)?);
+    let iterations = kdf_long(&iterations)?;
+    let hasher = make_by_name(name)?;
+    if iterations < 1 {
+        return Err(value_error("iteration value must be greater than 0."));
+    }
+    if iterations > i64::from(i32::MAX) {
+        return Err(overflow_error("iteration value is too great."));
+    }
+    let dklen = match &dklen {
+        Object::None => hasher.digest_size(),
+        given => kdf_long(given)?,
+    };
+    if dklen < 1 {
+        return Err(value_error("key length must be greater than 0."));
+    }
+    if dklen > i64::from(i32::MAX) {
+        return Err(overflow_error("key length is too great."));
+    }
+    let mut out = vec![0u8; dklen as usize];
+
+    // The key is hashed once, and each round starts from copies of its two
+    // states: a round is two compressions.
+    macro_rules! rounds {
         ($digest:ty) => {{
-            let hash_len = <$digest as Digest>::output_size();
-            let blocks = dklen.div_ceil(hash_len);
-            let mut out = vec![0u8; dklen];
-            let mut t = vec![0u8; hash_len];
-            let mut u = vec![0u8; hash_len];
-            for i in 0..blocks {
-                let block_index = (i as u32) + 1;
-                let mut mac = <Hmac<$digest> as Mac>::new_from_slice(&password)
-                    .expect("HMAC accepts any key length");
-                mac.update(&salt);
-                mac.update(&block_index.to_be_bytes());
-                let first = mac.finalize().into_bytes();
-                u.copy_from_slice(&first);
-                t.copy_from_slice(&first);
-                for _ in 1..iterations {
-                    let mut mac = <Hmac<$digest> as Mac>::new_from_slice(&password)
-                        .expect("HMAC accepts any key length");
-                    mac.update(&u);
-                    let next = mac.finalize().into_bytes();
-                    u.copy_from_slice(&next);
-                    for (acc, byte) in t.iter_mut().zip(u.iter()) {
-                        *acc ^= *byte;
-                    }
+            let keyed = <Hmac<$digest> as Mac>::new_from_slice(&password)
+                .expect("HMAC accepts any key length");
+            derive_blocks(&mut out, &salt, iterations, |parts| {
+                let mut mac = keyed.clone();
+                for part in parts {
+                    mac.update(part);
                 }
-                let start = i * hash_len;
-                let end = (start + hash_len).min(out.len());
-                out[start..end].copy_from_slice(&t[..end - start]);
-            }
-            out
+                mac.finalize().into_bytes()
+            });
         }};
     }
+    crate::gil::allow_threads_then(|| {
+        use ring::pbkdf2 as kdf;
+        let algorithm = match &hasher {
+            AnyHasher::Sha256(_) => kdf::PBKDF2_HMAC_SHA256,
+            AnyHasher::Sha384(_) => kdf::PBKDF2_HMAC_SHA384,
+            AnyHasher::Sha512(_) => kdf::PBKDF2_HMAC_SHA512,
+            AnyHasher::Sha1(_) => return rounds!(Sha1),
+            AnyHasher::Md5(_) => return rounds!(Md5),
+            AnyHasher::Sha224(_) => return rounds!(Sha224),
+            _ => {
+                let block = hasher.block_size() as usize;
+                let mut key = password.clone();
+                if key.len() > block {
+                    let mut h = hasher.clone_state();
+                    h.update(&key);
+                    key = h.digest(None);
+                }
+                key.resize(block, 0);
+                let padded = |pad: u8| {
+                    let mut h = hasher.clone_state();
+                    h.update(&key.iter().map(|b| b ^ pad).collect::<Vec<u8>>());
+                    h
+                };
+                let (inner, outer) = (padded(0x36), padded(0x5c));
+                return derive_blocks(&mut out, &salt, iterations, |parts| {
+                    let (mut i, mut o) = (inner.clone_state(), outer.clone_state());
+                    for part in parts {
+                        i.update(part);
+                    }
+                    o.update(&i.digest(None));
+                    o.digest(None)
+                });
+            }
+        };
+        let rounds = std::num::NonZeroU32::new(iterations as u32).expect("at least one");
+        kdf::derive(algorithm, rounds, &salt, &password, &mut out);
+    });
+    Ok(Object::new_bytes(out))
+}
 
-    let out = match name.to_ascii_lowercase().as_str() {
-        "sha1" => pbkdf2_for!(Sha1),
-        "sha256" => pbkdf2_for!(Sha256),
-        "sha512" => pbkdf2_for!(Sha512),
-        other => return Err(value_error(format!("unsupported hash: {other}"))),
+/// PBKDF2 (RFC 8018, section 5.2) into `out`, with `prf` the keyed function
+/// of the parts one after another.
+fn derive_blocks<T: AsRef<[u8]> + AsMut<[u8]> + Clone>(
+    out: &mut [u8],
+    salt: &[u8],
+    iterations: i64,
+    prf: impl Fn(&[&[u8]]) -> T,
+) {
+    let size = prf(&[]).as_ref().len();
+    if size == 0 {
+        return;
+    }
+    for (i, chunk) in out.chunks_mut(size).enumerate() {
+        let mut u = prf(&[salt, &(i as u32 + 1).to_be_bytes()]);
+        let mut t = u.clone();
+        for _ in 1..iterations {
+            u = prf(&[u.as_ref()]);
+            for (acc, byte) in t.as_mut().iter_mut().zip(u.as_ref()) {
+                *acc ^= *byte;
+            }
+        }
+        chunk.copy_from_slice(&t.as_ref()[..chunk.len()]);
+    }
+}
+
+/// `scrypt(password, *, salt, n, r, p, maxmem=0, dklen=64)`.
+fn hash_scrypt(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+    let names = ["password", "salt", "n", "r", "p", "maxmem", "dklen"];
+    let [password, salt, n, r, p, maxmem, dklen] = kdf_args("scrypt", names, 1, 5, args, kwargs)?;
+    let word = |o: Option<Object>| -> Result<u64, RuntimeError> {
+        let value = crate::stdlib::math::index_bigint(&o.expect("required"))?;
+        if value.sign() == num_bigint::Sign::Minus {
+            return Err(value_error("Cannot convert negative int"));
+        }
+        u64::try_from(value).map_err(|_| overflow_error("Python int too large for C unsigned long"))
     };
+    let bytes = |o: Option<Object>| kdf_bytes(&o.expect("required"));
+    let (password, salt) = (bytes(password)?, bytes(salt)?);
+    let (n, r, p) = (word(n)?, word(r)?, word(p)?);
+    let maxmem = maxmem.map_or(Ok(0), |v| kdf_long(&v))?;
+    let dklen = dklen.map_or(Ok(64), |v| kdf_long(&v))?;
+    if n < 2 || !n.is_power_of_two() {
+        return Err(value_error("n must be a power of 2."));
+    }
+    if !(0..=i64::from(i32::MAX)).contains(&maxmem) {
+        return Err(value_error(format!(
+            "maxmem must be positive and smaller than {}",
+            i32::MAX
+        )));
+    }
+    if !(1..=i64::from(i32::MAX)).contains(&dklen) {
+        return Err(value_error(format!(
+            "dklen must be greater than 0 and smaller than {}",
+            i32::MAX
+        )));
+    }
+    if r == 0 || p == 0 {
+        return Err(value_error(
+            "Invalid parameter combination for n, r, p, maxmem.",
+        ));
+    }
+    let params = u32::try_from(r)
+        .ok()
+        .zip(u32::try_from(p).ok())
+        .and_then(|(r, p)| scrypt::Params::new(n.trailing_zeros() as u8, r, p, 32).ok());
+    // (OpenSSL's count of the memory used, and its limit of 32 MiB unless
+    // the caller has one.)
+    let limit = if maxmem == 0 { 32 << 20 } else { maxmem } as f64;
+    // (So that no product of two of them overflows.)
+    let (n, r, p) = (n as f64, r as f64, p as f64);
+    let fits = 128.0 * r * p + 128.0 * r * (n + 2.0) <= limit;
+    let Some(params) = params.filter(|_| fits) else {
+        return Err(value_error(
+            "[digital envelope routines] memory limit exceeded",
+        ));
+    };
+    let mut out = vec![0u8; dklen as usize];
+    crate::gil::allow_threads_then(|| scrypt::scrypt(&password, &salt, &params, &mut out))
+        .map_err(|e| value_error(e.to_string()))?;
     Ok(Object::new_bytes(out))
 }

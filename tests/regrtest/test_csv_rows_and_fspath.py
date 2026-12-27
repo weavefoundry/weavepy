@@ -61,7 +61,7 @@ class CsvFspathTests(unittest.TestCase):
             self.assertEqual(run(n, pathlib.PurePosixPath("/x")), "/x")
             self.assertEqual(run(n, Odd("/y")), "odd")
             self.assertEqual(run(n, Shout("/z")), "SHOUT")
-            self.assertEqual(run(n, pathlib.Path("/tmp")), "/tmp")
+            self.assertEqual(run(n, pathlib.Path("/tmp")), os.path.join(os.sep, "tmp"))
 
 
 if __name__ == "__main__":

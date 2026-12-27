@@ -127,6 +127,7 @@ class DirEntryFastMethodTests(unittest.TestCase):
             by_name = {e.name: e for e in entries}
             self.assertTrue(by_name["to_dir"].stat().st_mode & stat.S_IFDIR)
 
+    @unittest.skipIf(os.name == "nt", "links are to files or to directories there")
     def test_followed_kind_is_the_cached_stat(self):
         if not self.links:
             self.skipTest("no symlinks")

@@ -532,7 +532,14 @@ fn stringio_file(args: &[Object], kwargs: &[(String, Object)]) -> Result<Rc<PyFi
     // The initial value takes the same write-path translation as `write()`
     // (CPython routes it through `self.write(initial_value)`).
     let data = stringio_translate(data, newline.as_deref());
-    let f = PyFile::new("<string>", "r+", FileBackend::MemText { data, pos: 0 });
+    let f = PyFile::new(
+        "<string>",
+        "r+",
+        FileBackend::MemText {
+            data: data.into(),
+            pos: 0,
+        },
+    );
     f.set_newline(newline.as_deref());
     f.no_name.set(true);
     f.mem_bridged.set(has_surrogates);
@@ -591,7 +598,7 @@ fn stringio_new(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
             "<string>",
             "r+",
             FileBackend::MemText {
-                data: String::new(),
+                data: crate::text_buf::TextBuf::default(),
                 pos: 0,
             },
         );
@@ -1912,10 +1919,10 @@ fn stream_open(s: &Object) -> bool {
             };
             TwPlaces::with(|at| at.get(&d, TwHot::Raw)).is_some_and(|raw| match raw {
                 Object::File(f) => !f.is_closed(),
-                raw => py_closed_is_plain(raw) && matches!(py_closed(raw), Ok(false)),
+                raw => py_open_here(raw),
             })
         }
-        s => py_closed_is_plain(s) && matches!(py_closed(s), Ok(false)),
+        s => py_open_here(s),
     }
 }
 
@@ -2587,6 +2594,103 @@ fn py_closed_is_plain(obj: &Object) -> bool {
     own != 0
         && crate::Interpreter::default_getattribute(&cls)
         && matches!(cls.lookup("closed"), Some(Object::Property(p)) if Rc::as_ptr(&p) as usize == own)
+}
+
+/// How a stream's class answers `closed`.
+#[derive(Clone)]
+enum ClosedBy {
+    /// `IOBase`'s own property (see [`py_closed_is_plain`]).
+    Flag,
+    /// A property that only says whether a field is `None` (`GzipFile`'s,
+    /// `BZ2File`'s, and `LZMAFile`'s), with the field's name and its hash.
+    NoneIn(SharedStr, i64),
+    /// Anything else.
+    Asking,
+}
+
+/// Whether the stream `obj` is open, where its class answers `closed` in a
+/// way that can be read here ([`ClosedBy`], remembered for the class last
+/// asked about). `false` where it can't.
+fn py_open_here(obj: &Object) -> bool {
+    thread_local! {
+        static LAST: RefCell<Option<(usize, u64, ClosedBy)>> = const { RefCell::new(None) };
+    }
+    let Object::Instance(i) = obj else {
+        return false;
+    };
+    let cls = i.cls_raw();
+    // (A version is never used again, by another class at the same address
+    // least of all.)
+    let (at, ver) = (std::ptr::from_ref(cls) as usize, cls.attr_version.stamp());
+    let open = |by: &ClosedBy| match by {
+        ClosedBy::Flag => matches!(py_closed(obj), Ok(false)),
+        // (A tracer sees the property's call.)
+        ClosedBy::NoneIn(name, hash) => {
+            !crate::trace::any_observers_active()
+                && matches!(i.attr_get_hashed(name, *hash), Some(v) if !matches!(v, Object::None))
+        }
+        ClosedBy::Asking => false,
+    };
+    LAST.with(|last| {
+        if let Ok(last) = last.try_borrow() {
+            if let Some((a, v, by)) = &*last {
+                if *a == at && *v == ver {
+                    return open(by);
+                }
+            }
+        }
+        let by = closed_by(obj, cls);
+        let answer = open(&by);
+        if let Ok(mut last) = last.try_borrow_mut() {
+            *last = Some((at, ver, by));
+        }
+        answer
+    })
+}
+
+/// How the class `cls` of the stream `obj` answers `closed`.
+fn closed_by(obj: &Object, cls: &crate::types::TypeObject) -> ClosedBy {
+    use weavepy_compiler::{Constant, OpCode};
+    if py_closed_is_plain(obj) {
+        return ClosedBy::Flag;
+    }
+    let field = || {
+        let plain =
+            |i: &crate::types::PyInstance| crate::Interpreter::default_getattribute(&i.cls());
+        if !matches!(obj, Object::Instance(i) if plain(i)) {
+            return None;
+        }
+        let Some(Object::Property(p)) = cls.lookup("closed") else {
+            return None;
+        };
+        let Object::Function(f) = p.fget.borrow().clone() else {
+            return None;
+        };
+        let code = f.code();
+        let [resume, this, attr, none, is, ret] = code.instructions.as_slice() else {
+            return None;
+        };
+        let shape = resume.op == OpCode::Resume
+            && matches!(this.op, OpCode::LoadFast | OpCode::LoadFastBorrow)
+            && this.arg == 0
+            && attr.op == OpCode::LoadAttr
+            && none.op == OpCode::LoadConst
+            && matches!(code.constants.get(none.arg as usize), Some(Constant::None))
+            && is.op == OpCode::IsOp
+            && is.arg == 0
+            && ret.op == OpCode::ReturnValue
+            && code.arg_count == 1;
+        let name = code.names.get(attr.arg as usize)?;
+        // (A name the class has too could be a descriptor's.)
+        (shape && cls.lookup(name).is_none()).then(|| SharedStr::from(&**name))
+    };
+    match field() {
+        Some(name) => {
+            let hash = crate::object::py_str_hash(&name);
+            ClosedBy::NoneIn(name, hash)
+        }
+        None => ClosedBy::Asking,
+    }
 }
 
 /// `obj.closed` as the stream delegations test it: an instance whose class
@@ -4483,11 +4587,14 @@ fn tw_write(args: &[Object]) -> Result<Object, RuntimeError> {
     // keeps the write landing at the right place and `tell()` advancing.
     tw_sync_for_write(&inst)?;
     // Newline translation on write: only `\r`/`\r\n` modes rewrite `\n`.
-    // `None` maps `\n`→os.linesep, which is `\n` on WeavePy's Unix targets.
+    // `None` maps `\n`→os.linesep.
     let has_newline = text.contains('\n') || text.contains('\r');
     let translated: std::borrow::Cow<'_, str> = match tw_newline_mode(&inst) {
         NewlineMode::Cr if has_newline => std::borrow::Cow::Owned(text.replace('\n', "\r")),
         NewlineMode::CrLf if has_newline => std::borrow::Cow::Owned(text.replace('\n', "\r\n")),
+        NewlineMode::Universal if cfg!(windows) && has_newline => {
+            std::borrow::Cow::Owned(text.replace('\n', "\r\n"))
+        }
         _ => std::borrow::Cow::Borrowed(&*text),
     };
     let encoding = tw_encoding(&inst);
@@ -6119,6 +6226,51 @@ fn bw_writable_dst(
     }
 }
 
+/// `read` (a `readinto` or `recv_into`, whose target is its second
+/// argument) into memory that no `bytearray` holds (an `mmap`, a view of
+/// one or of shared memory, an extension's array): into a `bytearray` as
+/// long, copied over. `None` for any other target.
+pub(crate) fn over_shared(
+    args: &[Object],
+    read: fn(&[Object]) -> Result<Object, RuntimeError>,
+) -> Option<Result<Object, RuntimeError>> {
+    let target = args.get(1)?;
+    let view = match target {
+        Object::MemoryView(mv) => mv.clone(),
+        Object::Instance(_) if crate::instance_method(target, "__buffer__").is_none() => {
+            match crate::builtins::b_memoryview(std::slice::from_ref(target)) {
+                Ok(Object::MemoryView(mv)) => mv,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    if !matches!(view.buffer, crate::object::MemoryViewBuffer::Shared(_))
+        || view.released.get()
+        || view.readonly.get()
+        || !view.is_c_contiguous()
+    {
+        return None;
+    }
+    let held = Rc::new(RefCell::new(vec![0; view.len.get()]));
+    let mut with: Vec<Object> = args.to_vec();
+    with[1] = Object::ByteArray(held.clone());
+    let r = match read(&with) {
+        Ok(r) => r,
+        Err(e) => return Some(Err(e)),
+    };
+    let n = match &r {
+        Object::Tuple(t) => t.first().and_then(Object::as_i64),
+        r => r.as_i64(),
+    };
+    if let Some(n) = n.and_then(|n| usize::try_from(n).ok()) {
+        let start = view.start.get();
+        view.buffer
+            .with_write(|d| d[start..start + n].copy_from_slice(&held.borrow()[..n]));
+    }
+    Some(Ok(r))
+}
+
 /// Extract a writable byte destination (`bytearray`, writable `memoryview`,
 /// or PEP 688 `__buffer__` exporter) as `(storage, start, capacity)`. Shared
 /// by `readinto`-shaped consumers outside this module (`_socket.recv_into`,
@@ -6207,6 +6359,14 @@ fn bw_readinto_impl(args: &[Object], read1: bool) -> Result<Object, RuntimeError
         return Err(unsupported_op("readinto"));
     }
     let target = bw_open_raw(&inst)?;
+    let read: fn(&[Object]) -> Result<Object, RuntimeError> = if read1 {
+        |args| bw_readinto_impl(args, true)
+    } else {
+        |args| bw_readinto_impl(args, false)
+    };
+    if let Some(done) = over_shared(args, read) {
+        return done;
+    }
     let arg = args.get(1).cloned();
     let (dst, start, cap) = bw_writable_dst(arg.as_ref())?;
     if cap == 0 {

@@ -97,6 +97,7 @@ pub mod specialize;
 pub mod stdlib;
 pub mod stdlib_tree;
 pub mod sync;
+mod text_buf;
 pub mod thread_registry;
 /// RFC 0032 — tier-2 JIT integration. Present only under the
 /// `jit` feature; the dispatch loop calls into it behind `#[cfg]` gates.
@@ -60960,6 +60961,11 @@ impl Interpreter {
         flags: i64,
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<Option<Object>, RuntimeError> {
+        if let Some(view) = crate::stdlib::struct_mod::array_view(other) {
+            let out = Object::MemoryView(Rc::new(view));
+            crate::gc_trace::track_memoryview_exporter(&out, other);
+            return Ok(Some(out));
+        }
         let Some(method) = instance_method(other, "__buffer__") else {
             return Ok(None);
         };
@@ -61763,6 +61769,7 @@ impl Interpreter {
                 // A list's or tuple's iterator: the rest at once (cloning
                 // items runs no code), then the step that finds the end, so
                 // the iterator records its exhaustion as stepping it would.
+                cursor.settle();
                 let rest = match &mut *cursor {
                     crate::object::PyIterator::List { items, index, .. } => items
                         .try_borrow()
@@ -62535,11 +62542,13 @@ impl Interpreter {
     /// (`recv` one of them), not another type's body of the same name
     /// called on it.
     fn is_container_method(b: &Rc<crate::object::BuiltinFn>, recv: &Object) -> bool {
-        matches!(recv, Object::List(_) | Object::Set(_))
-            && matches!(
-                crate::builtins::lookup_method(recv, b.name),
-                Some(Object::Builtin(m)) if Rc::ptr_eq(&m, b)
-            )
+        matches!(
+            recv,
+            Object::List(_) | Object::Set(_) | Object::FrozenSet(_)
+        ) && matches!(
+            crate::builtins::lookup_method(recv, b.name),
+            Some(Object::Builtin(m)) if Rc::ptr_eq(&m, b)
+        )
     }
 
     /// `recv.extend(src)` (a list) or `recv.update(src)` (a set) over an
@@ -62583,6 +62592,63 @@ impl Interpreter {
                 }
             }
         }
+    }
+
+    /// `args[0].isdisjoint(args[1])`, `.issuperset(…)` or `.intersection(…)`
+    /// of a set over an iterable the interpreter steps: each item looked up
+    /// as it comes, and none asked for once the answer is settled, as in
+    /// CPython (`names.isdisjoint(endless())`). `None` for another method.
+    fn set_test_live(
+        &mut self,
+        name: &str,
+        args: &[Object],
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Result<Option<Object>, RuntimeError> {
+        // (What settles the first two: an item found, or one missed.)
+        let settles = match name {
+            "isdisjoint" => Some(true),
+            "issuperset" => Some(false),
+            "intersection" => None,
+            _ => return Ok(None),
+        };
+        // (A subclass's instance as its own table; a dictionary's view, which
+        // has only `isdisjoint`, as itself.)
+        let own = match &args[0] {
+            Object::Set(_) | Object::FrozenSet(_) | Object::DictView(_) => args[0].clone(),
+            Object::Instance(i) => match i.native.get() {
+                Some(own @ (Object::Set(_) | Object::FrozenSet(_))) => own.clone(),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let it = self.make_iter(&args[1], globals)?;
+        let both = RefCell::new(crate::object::SetData::default());
+        while let Some(x) = self.iter_next(&it, globals)? {
+            let held = match &own {
+                Object::DictView(_) => own.contains(&x)?,
+                _ => crate::builtins::set_holds(&own, &x)?,
+            };
+            if let Some(settles) = settles {
+                if held == settles {
+                    return Ok(Some(Object::Bool(false)));
+                }
+            } else if held {
+                crate::keyed::set_store(&both, &x)?;
+                let len = match &own {
+                    Object::Set(s) => s.borrow().len(),
+                    Object::FrozenSet(s) => s.len(),
+                    _ => 0,
+                };
+                if both.borrow().len() >= len {
+                    break;
+                }
+            }
+        }
+        Ok(Some(if settles.is_some() {
+            Object::Bool(true)
+        } else {
+            crate::builtins::set_result_like(args.first(), both.into_inner())
+        }))
     }
 
     /// The items `UNPACK_SEQUENCE n` pushes for `v`, in the order it pushes
@@ -65593,8 +65659,14 @@ impl Interpreter {
             SortKind::Float => {
                 crate::timsort::sort(v, |a, b| Ok(SortKind::float_lt(key(a), key(b))))
             }
+            SortKind::Bytes => {
+                crate::timsort::sort(v, |a, b| Ok(SortKind::bytes_lt(key(a), key(b))))
+            }
             SortKind::Numeric => {
-                crate::timsort::sort(v, |a, b| compare_op(key(a), key(b), CompareKind::Lt))
+                crate::timsort::sort(v, |a, b| match SortKind::whole_lt(key(a), key(b)) {
+                    Some(lt) => Ok(lt),
+                    None => compare_op(key(a), key(b), CompareKind::Lt),
+                })
             }
             SortKind::Tuples(first) => crate::timsort::sort(v, |a, b| {
                 let (Object::Tuple(x), Object::Tuple(y)) = (key(a), key(b)) else {
@@ -71562,16 +71634,19 @@ impl Interpreter {
                 // operation needs (see `setalg::update`), after any
                 // mutation that waits on it.
                 crate::builtins::settle_set_ops(a);
-                if matches!(b, Object::Set(_) | Object::FrozenSet(_)) && setalg::update(a, b, op) {
+                // (`set.__ior__` takes sets alone, a subclass's instance
+                // among them, whatever reflected method it has. A dict's
+                // keys, say, are left to the plain operator, whose result
+                // is a new set.)
+                if let Some(rhs) = crate::type_surface::native_set(b) {
+                    if !setalg::update(a, &rhs, op) {
+                        crate::type_surface::set_in_place(a, &rhs, op)?;
+                    }
                     return Ok(a.clone());
                 }
-                let r = self.dispatch_binary_op(a, b, op, globals)?;
-                if let (Object::Set(dst), Object::Set(src)) = (a, &r) {
-                    let new_items = src.borrow().clone();
-                    *dst.borrow_mut() = new_items;
-                    return Ok(a.clone());
-                }
-                return Ok(r);
+                return self
+                    .dispatch_binary_op(a, b, op, globals)
+                    .map_err(|e| inplace_wording(e, op));
             }
             // `bytearray += bytes-like` extends in place. Like every
             // length-changing bytearray op it is gated on live buffer
@@ -71819,6 +71894,21 @@ impl Interpreter {
             // keeps its base's operator (`S(xs) | ys`): the payloads'.
             if let Some(r) = Self::set_payload_binop(a, b, op) {
                 return r;
+            }
+        }
+        // A set or frozenset over an instance of the other's subclass: the
+        // left operand's own operator takes it, before any reflected method
+        // (which only a subclass of the left operand's type puts first).
+        if matches!(
+            op,
+            BinOpKind::BitOr | BinOpKind::BitAnd | BinOpKind::Sub | BinOpKind::BitXor
+        ) && matches!(a, Object::Set(_) | Object::FrozenSet(_))
+            && matches!(b, Object::Instance(_))
+        {
+            if let Some(rhs) = crate::type_surface::native_set(b) {
+                if std::mem::discriminant(a) != std::mem::discriminant(&rhs) {
+                    return self.dispatch_binary_op(a, &rhs, op, globals);
+                }
             }
         }
         // An `int` or `float` subclass's instance that keeps its base's
@@ -72174,42 +72264,44 @@ impl Interpreter {
             if let Some(v) = keys_view_algebra(a, b, op) {
                 return Ok(v);
             }
+            if op == BinOpKind::BitAnd {
+                let length = |o: &Object| match o {
+                    Object::DictView(v) if v.kind != crate::object::DictViewKind::Values => {
+                        Some(v.dict.borrow().len())
+                    }
+                    _ => None,
+                };
+                // CPython's `_PyDictView_Intersect`: the elements of the
+                // other operand that the view has, or the view's own that a
+                // `set` at least as long has (`set.intersection(view)`). Of
+                // two views, the longer one is asked.
+                let sides = match (length(a), length(b)) {
+                    (Some(n), Some(m)) if m > n => Some((b, m, a)),
+                    (Some(n), _) => Some((a, n, b)),
+                    (None, Some(m)) => Some((b, m, a)),
+                    (None, None) => None,
+                };
+                if let Some((view, n, other)) = sides {
+                    let mut kept = Vec::new();
+                    if matches!(other, Object::Set(s) if n <= s.borrow().len()) {
+                        for x in dict_view_set_elems(view).unwrap_or_default() {
+                            if other.contains(&x)? {
+                                kept.push(x);
+                            }
+                        }
+                    } else {
+                        for x in self.collect_iterable(other, globals)? {
+                            if self.setlike_contains(view, &x, globals)? {
+                                crate::builtins::ensure_set_element(&x)?;
+                                kept.push(x);
+                            }
+                        }
+                    }
+                    return Ok(Object::new_set_from(kept));
+                }
+            }
             let a_elems = dict_view_set_elems(a);
             let b_elems = dict_view_set_elems(b);
-            if op == BinOpKind::BitAnd && (a_elems.is_some() || b_elems.is_some()) {
-                // CPython's `_PyDictView_Intersect` keeps the elements of
-                // the operand it walks: the view's when the other is a
-                // `set` at least as long (`set.intersection(view)`) or a
-                // longer view, else the other's.
-                let (view_elems, other, other_elems) = match a_elems {
-                    Some(e) => (e, b, b_elems),
-                    None => (b_elems.expect("one is a view"), a, None),
-                };
-                let (keep_view, other_elems) = match other_elems {
-                    Some(e) => (e.len() > view_elems.len(), e),
-                    None => {
-                        let set_len = match other {
-                            Object::Set(s) => Some(s.borrow().len()),
-                            _ => None,
-                        };
-                        let e = self.collect_iterable(other, globals)?;
-                        (set_len.is_some_and(|n| view_elems.len() <= n), e)
-                    }
-                };
-                let (walk, probe) = if keep_view {
-                    (view_elems, other_elems)
-                } else {
-                    (other_elems, view_elems)
-                };
-                let probe = Object::new_set_from(probe);
-                let mut kept = Vec::new();
-                for x in walk {
-                    if probe.contains(&x)? {
-                        kept.push(x);
-                    }
-                }
-                return Ok(Object::new_set_from(kept));
-            }
             if a_elems.is_some() || b_elems.is_some() {
                 // (An item with no hash raises, as adding it to a set does.)
                 let hashed = |items: Vec<Object>| {
@@ -73777,6 +73869,31 @@ impl Interpreter {
             matches!(o, Object::Set(_) | Object::FrozenSet(_))
         }
         let (a_view, b_view) = (is_setlike_view(a), is_setlike_view(b));
+        if !(a_view || b_view) {
+            return Ok(None);
+        }
+        // (A set subclass's instance as the set it holds.)
+        let (pa, pb);
+        let (a, b) = match (
+            matches!(a, Object::Instance(_)),
+            matches!(b, Object::Instance(_)),
+        ) {
+            (true, _) => match crate::type_surface::native_set(a) {
+                Some(native) => {
+                    pa = native;
+                    (&pa, b)
+                }
+                None => return Ok(None),
+            },
+            (_, true) => match crate::type_surface::native_set(b) {
+                Some(native) => {
+                    pb = native;
+                    (a, &pb)
+                }
+                None => return Ok(None),
+            },
+            _ => (a, b),
+        };
         if !((a_view && (b_view || is_any_set(b))) || (b_view && is_any_set(a))) {
             return Ok(None);
         }
@@ -78934,6 +79051,10 @@ impl Interpreter {
                     // A view's bytes as they lie, whatever its item format
                     // (`bytearray_ass_subscript` copies the buffer).
                     Object::MemoryView(src) if !src.released.get() => src.to_bytes(),
+                    // (Any other buffer's too: an `array`, an `mmap`.)
+                    Object::Instance(_) if value.exported_view().is_some() => {
+                        value.as_bytes_view().unwrap_or_default()
+                    }
                     _ => {
                         let items = self.collect_iterable(&value, globals)?;
                         let mut out = Vec::with_capacity(items.len());
@@ -80384,6 +80505,33 @@ impl Interpreter {
                     // each item added as it comes, as CPython's
                     // `list_extend_iter` and `set_update_internal` add them
                     // (a generator that reads the receiver sees it grow).
+                    let payload = match args {
+                        [recv, src @ Object::Instance(_)]
+                            if (b.name == "extend" && matches!(recv, Object::List(_)))
+                                || (matches!(recv, Object::Set(_) | Object::FrozenSet(_))
+                                    && Self::is_container_method(b, recv)
+                                    && matches!(
+                                        b.name,
+                                        "update"
+                                            | "union"
+                                            | "intersection"
+                                            | "difference"
+                                            | "symmetric_difference"
+                                            | "intersection_update"
+                                            | "difference_update"
+                                            | "symmetric_difference_update"
+                                            | "issubset"
+                                            | "issuperset"
+                                            | "isdisjoint"
+                                    )) =>
+                        {
+                            plain_payload(src)
+                        }
+                        _ => None,
+                    };
+                    if let Some(payload) = payload {
+                        return (b.call)(&[args[0].clone(), payload]);
+                    }
                     if args.len() == 2
                         && object_needs_vm_iter(&args[1])
                         && ((b.name == "extend" && matches!(args[0], Object::List(_)))
@@ -80407,7 +80555,8 @@ impl Interpreter {
                             // Python class (an `Object::Instance`), so it is
                             // caught here and routed to the buffer copy.
                             object_needs_vm_iter(a)
-                                && crate::instance_method(a, "__buffer__").is_some()
+                                && (crate::instance_method(a, "__buffer__").is_some()
+                                    || a.exported_view().is_some())
                         })
                     {
                         return (b.call)(args);
@@ -80442,6 +80591,11 @@ impl Interpreter {
                         // `fromkeys` may take its iterable in slot 0 (unbound
                         // classmethod form); the others iterate args[1..].
                         let scan_from = usize::from(b.name != "fromkeys");
+                        if args.len() == 2 && object_needs_vm_iter(&args[1]) {
+                            if let Some(r) = self.set_test_live(b.name, args, outer_globals)? {
+                                return Ok(r);
+                            }
+                        }
                         if args.iter().skip(scan_from).any(object_needs_vm_iter) {
                             // CPython's `bytearray.join` holds the separator's
                             // buffer exported while draining the iterable, so
@@ -91617,11 +91771,10 @@ impl Interpreter {
         // `Py_TYPE(self)`, so `MyEnum(...)` unpickles as `MyEnum`).
         if let Object::Instance(inst) = recv {
             if let Some(native @ Object::Iter(it)) = inst.native.get() {
-                let swap = matches!(
-                    &*it.borrow(),
-                    crate::object::PyIterator::Enumerate { .. }
-                        | crate::object::PyIterator::Reversed { .. }
-                );
+                let swap = {
+                    let it = it.borrow();
+                    it.is_reversed() || matches!(&*it, crate::object::PyIterator::Enumerate { .. })
+                };
                 if swap {
                     let native = native.clone();
                     let reduced = self.iter_reduce(&native, globals)?;
@@ -92240,11 +92393,10 @@ impl Interpreter {
         }
         if let Object::Instance(inst) = recv {
             if let Some(native @ Object::Iter(it)) = inst.native.get() {
-                let swap = matches!(
-                    &*it.borrow(),
-                    crate::object::PyIterator::Enumerate { .. }
-                        | crate::object::PyIterator::Reversed { .. }
-                );
+                let swap = {
+                    let it = it.borrow();
+                    it.is_reversed() || matches!(&*it, crate::object::PyIterator::Enumerate { .. })
+                };
                 if swap {
                     let native = native.clone();
                     let reduced = self.iter_reduce(&native, globals)?;
@@ -92269,7 +92421,7 @@ impl Interpreter {
         // Sniff the variant with a borrow that is released immediately —
         // the builtin lookup below may run arbitrary `__eq__` that re-enters
         // and mutates (e.g. exhausts) this very iterator.
-        let is_reversed = matches!(&*it.borrow(), crate::object::PyIterator::Reversed { .. });
+        let is_reversed = it.borrow().is_reversed();
         let is_enumerate = matches!(&*it.borrow(), crate::object::PyIterator::Enumerate { .. });
         let builtin_name = if is_reversed {
             "reversed"
@@ -92362,6 +92514,22 @@ impl Interpreter {
                 builtin,
                 Object::new_tuple_array([Object::List(items.clone())]),
                 Object::Int(*index),
+            ]));
+        }
+        // `reversed` of any other sequence reduces to `(reversed, (seq,),
+        // index)`, or with an empty tuple once it's at the end.
+        if let Some((seq, index)) = it.borrow().early_place() {
+            if index < 0 {
+                let none = Object::new_tuple(Vec::new());
+                return Ok(Object::new_tuple_array([
+                    builtin,
+                    Object::new_tuple_array([none]),
+                ]));
+            }
+            return Ok(Object::new_tuple_array([
+                builtin,
+                Object::new_tuple_array([seq]),
+                Object::Int(index),
             ]));
         }
         // A range iterator reduces to `(iter, (range(current, stop, step),))`
@@ -100588,18 +100756,18 @@ enum SumState {
 
 /// CPython's `CompensatedSum`: Neumaier's improved Kahan–Babuška sum.
 #[derive(Clone, Copy)]
-struct CompensatedSum {
+pub(crate) struct CompensatedSum {
     hi: f64,
     lo: f64,
 }
 
 impl CompensatedSum {
-    fn new(x: f64) -> Self {
+    pub(crate) fn new(x: f64) -> Self {
         CompensatedSum { hi: x, lo: 0.0 }
     }
 
     #[inline(always)]
-    fn add(&mut self, x: f64) {
+    pub(crate) fn add(&mut self, x: f64) {
         let t = self.hi + x;
         self.lo += if self.hi.abs() >= x.abs() {
             (self.hi - t) + x
@@ -100611,7 +100779,7 @@ impl CompensatedSum {
 
     /// The sum, with the correction folded in unless it is zero (keeping
     /// a negative zero) or nonfinite (an infinite or overflowed sum).
-    fn value(self) -> f64 {
+    pub(crate) fn value(self) -> f64 {
         if self.lo != 0.0 && self.lo.is_finite() {
             self.hi + self.lo
         } else {
@@ -105024,7 +105192,8 @@ enum SortKind {
     Str,
     Int,
     Float,
-    /// Mixed `bool`, `int` and `float` keys.
+    Bytes,
+    /// Mixed `bool`, `int` and `float` keys, or big ones.
     Numeric,
     /// Non-empty tuples whose first items have the given scalar kind.
     Tuples(SortKindScalar),
@@ -105059,6 +105228,14 @@ impl SortKind {
             }
             return Self::Tuples(SortKindScalar::of(firsts.into_iter()));
         }
+        if matches!(first, Some(Object::Bytes(_))) {
+            let mut keys = keys;
+            return if keys.all(|k| matches!(k, Object::Bytes(_))) {
+                Self::Bytes
+            } else {
+                Self::General
+            };
+        }
         match SortKindScalar::of(keys) {
             SortKindScalar::Str => Self::Str,
             SortKindScalar::Int => Self::Int,
@@ -105077,6 +105254,27 @@ impl SortKind {
     #[inline]
     fn int_lt(a: &Object, b: &Object) -> bool {
         matches!((a, b), (Object::Int(x), Object::Int(y)) if x < y)
+    }
+
+    #[inline]
+    fn bytes_lt(a: &Object, b: &Object) -> bool {
+        matches!((a, b), (Object::Bytes(x), Object::Bytes(y)) if x[..] < y[..])
+    }
+
+    /// `a < b` of two `int`s, machine-size or big; `None` for anything else.
+    #[inline]
+    fn whole_lt(a: &Object, b: &Object) -> Option<bool> {
+        match (a, b) {
+            (Object::Int(x), Object::Int(y)) => Some(x < y),
+            (Object::Long(x), Object::Long(y)) => Some(**x < **y),
+            (Object::Long(x), Object::Int(y)) => {
+                Some(x.to_i64().map_or(x.is_negative(), |x| x < *y))
+            }
+            (Object::Int(x), Object::Long(y)) => {
+                Some(y.to_i64().map_or(!y.is_negative(), |y| *x < y))
+            }
+            _ => None,
+        }
     }
 
     #[inline]
@@ -105706,8 +105904,14 @@ fn format_via_spec_impl(
     // A surrogate-bearing `WStr` bridges its lone surrogates into the PUA
     // window so the (UTF-8-only) spec engine can pad/slice it; the Object
     // boundary (`FormatValue`/`str.format` via `str_result`) maps them back.
+    // (Of a long text, what a precision keeps: `'%.80s' % page`.)
+    let keep = text_precision(spec).unwrap_or(usize::MAX);
     let plain = match value {
-        Object::WStr(cps) => crate::builtins::bridge_encode_cps(cps),
+        Object::WStr(cps) => crate::builtins::bridge_encode_cps(&cps[..keep.min(cps.len())]),
+        Object::Str(s) if s.len() > keep => match s.char_indices().nth(keep) {
+            Some((end, _)) => s[..end].to_owned(),
+            None => value.to_str(),
+        },
         _ => value.to_str(),
     };
     if spec.is_empty() {
@@ -105717,6 +105921,16 @@ fn format_via_spec_impl(
         return Err(unsupported_format_string(value));
     }
     apply_format_spec_inner(value, spec, &plain, allow_int_precision)
+}
+
+/// The precision that ends a text's spec (`.80`, `>10.3s`), or `None`.
+fn text_precision(spec: &str) -> Option<usize> {
+    let spec = spec.strip_suffix('s').unwrap_or(spec);
+    let (_, digits) = spec.rsplit_once('.')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// The precision of a spec that is exactly `.Nf` (`N` up to two digits),
@@ -109859,6 +110073,51 @@ fn receiver_is_native_set(o: Option<&Object>) -> bool {
     }
 }
 
+/// The built-in container that `o`, an instance of a subclass, iterates and
+/// counts as (`defaultdict`, `Counter`, a `list` subclass that adds
+/// methods): `o`'s class keeps the built-in `__iter__` and `__len__` and has
+/// no `__length_hint__`.
+fn plain_payload(o: &Object) -> Option<Object> {
+    let Object::Instance(inst) = o else {
+        return None;
+    };
+    let bt = builtin_types();
+    let native = inst.native.get()?;
+    let base = match native {
+        Object::Dict(_) => &bt.dict_,
+        Object::List(_) => &bt.list_,
+        Object::Tuple(_) => &bt.tuple_,
+        Object::Set(_) => &bt.set_,
+        Object::FrozenSet(_) => &bt.frozenset_,
+        _ => return None,
+    };
+    let cls = inst.cls();
+    let kept = |name: &str| {
+        cls.lookup_with_owner(name)
+            .is_some_and(|(_, owner)| Rc::ptr_eq(&owner, base))
+    };
+    (kept("__iter__") && kept("__len__") && cls.lookup("__length_hint__").is_none())
+        .then(|| native.clone())
+}
+
+/// The dict that `inst`, a dict subclass's instance, reads as: its class
+/// keeps `dict`'s `keys` and `__getitem__` and has no `__missing__` to miss
+/// through (no key of its own is missing).
+pub(crate) fn plain_mapping(inst: &crate::types::PyInstance) -> Option<Object> {
+    let Some(native @ Object::Dict(_)) = inst.native.get() else {
+        return None;
+    };
+    let cls = inst.cls();
+    let dict = &builtin_types().dict_;
+    ["keys", "__getitem__", "__iter__"]
+        .iter()
+        .all(|name| {
+            cls.lookup_with_owner(name)
+                .is_some_and(|(_, owner)| Rc::ptr_eq(&owner, dict))
+        })
+        .then(|| native.clone())
+}
+
 fn object_needs_vm_iter(o: &Object) -> bool {
     // A class whose *metaclass* defines `__iter__` (e.g. `list(SomeEnum)`
     // → `EnumType.__iter__`) iterates through the interpreter too.
@@ -109899,6 +110158,25 @@ fn operator_shown(op: BinOpKind) -> &'static str {
     match op {
         BinOpKind::Pow => "** or pow()",
         _ => op.as_str(),
+    }
+}
+
+/// `e`, a plain operator's `TypeError` about its operands, as the augmented
+/// one words it (`|=`).
+fn inplace_wording(e: RuntimeError, op: BinOpKind) -> RuntimeError {
+    let RuntimeError::PyException(pe) = &e else {
+        return e;
+    };
+    if pe.type_name() != "TypeError" {
+        return e;
+    }
+    let plain = format!("unsupported operand type(s) for {}: ", operator_shown(op));
+    match pe.message().strip_prefix(&plain) {
+        Some(types) => type_error(format!(
+            "unsupported operand type(s) for {}=: {types}",
+            op.as_str()
+        )),
+        None => e,
     }
 }
 
@@ -120448,6 +120726,16 @@ fn binary_op(a: &Object, b: &Object, op: BinOpKind) -> Result<Object, RuntimeErr
         // `bytes`/`bytearray` concatenation goes through the buffer
         // protocol; CPython's `bytes_concat` raises "can't concat B to A"
         // (right type, then left type) when either side isn't buffer-like.
+        (O::Bytes(x), O::Instance(_), B::Add) if b.exported_view().is_some() => {
+            let mut out = x.to_vec();
+            out.extend(b.as_bytes_view().unwrap_or_default());
+            Ok(Object::new_bytes(out))
+        }
+        (O::ByteArray(x), O::Instance(_), B::Add) if b.exported_view().is_some() => {
+            let mut out = x.borrow().clone();
+            out.extend(b.as_bytes_view().unwrap_or_default());
+            Ok(Object::new_bytearray(out))
+        }
         (O::Bytes(_) | O::ByteArray(_), _, B::Add) => Err(type_error(format!(
             "can't concat {} to {}",
             orig_name(b_was_bool, &b),
@@ -121467,39 +121755,114 @@ fn core_bignum_op(a: &Object, b: &Object, op: BinOpKind) -> Result<Object, Runti
     bignum_op(a, b, op)
 }
 
-/// `x // y` (`floor`) or `x % y` of a big int over a nonzero machine int
-/// of up to 32 bits, with Python's floor semantics. The remainder is the
-/// magnitude reduced a 32-bit digit at a time in machine arithmetic, and
-/// the quotient the magnitude's copy divided by the single digit in
-/// place, where promoting both sides copied the big value twice more and
-/// ran the general signed division.
-fn long_div_small(x: &num_bigint::BigInt, y: i64, floor: bool) -> Object {
+/// The quotient (when asked for) and the remainder of a natural number by a
+/// nonzero word. A division instruction for each digit of the number costs
+/// 25 to 90 cycles; here each takes two products with the divisor's
+/// reciprocal (Moeller and Granlund, "Improved division by invariant
+/// integers"), after one division for the reciprocal.
+fn div_word(
+    x: &num_bigint::BigUint,
+    by: u64,
+    quotient: bool,
+) -> (Option<num_bigint::BigUint>, u64) {
+    let shift = by.leading_zeros();
+    let d = by << shift;
+    let inverse = (u128::MAX / u128::from(d)) as u64;
+    let mut digits = x.iter_u64_digits();
+    let (mut few, mut many) = ([0u32; 64], Vec::new());
+    // (Zero has no digits, and is divided as one of them.)
+    let length = if quotient { digits.len().max(1) * 2 } else { 0 };
+    let out = if let Some(room) = few.get_mut(..length) {
+        room
+    } else {
+        many.resize(length, 0);
+        &mut many[..]
+    };
+    let mut next = digits.next_back().unwrap_or(0);
+    // (The number is shifted as the divisor was.)
+    let high = |digit: u64| digit.checked_shr(64 - shift).unwrap_or(0);
+    let mut rem = high(next);
+    let mut place = out.len();
+    loop {
+        let below = digits.next_back();
+        let low = next << shift | high(below.unwrap_or(0));
+        let wide = (u128::from(inverse) * u128::from(rem))
+            .wrapping_add(u128::from(rem) << 64 | u128::from(low));
+        let mut q = ((wide >> 64) as u64).wrapping_add(1);
+        rem = low.wrapping_sub(q.wrapping_mul(d));
+        if rem > wide as u64 {
+            q = q.wrapping_sub(1);
+            rem = rem.wrapping_add(d);
+        }
+        if rem >= d {
+            q = q.wrapping_add(1);
+            rem -= d;
+        }
+        if quotient {
+            place -= 2;
+            out[place] = q as u32;
+            out[place + 1] = (q >> 32) as u32;
+        }
+        match below {
+            Some(digit) => next = digit,
+            None => break,
+        }
+    }
+    let q = quotient.then(|| num_bigint::BigUint::from_slice(out));
+    (q, rem >> shift)
+}
+
+/// `x // y` (when asked for) and `x % y` of ints for a `y` that isn't zero,
+/// with Python's floor semantics: one division of the magnitudes.
+pub(crate) fn floor_divmod(
+    x: &num_bigint::BigInt,
+    y: &num_bigint::BigInt,
+    quotient: bool,
+) -> (Option<Object>, Object) {
     use num_bigint::{BigInt, Sign};
-    let m = y.unsigned_abs();
-    debug_assert!(m != 0 && u32::try_from(m).is_ok());
+    use num_integer::Integer;
     // The signs differ: the quotient rounds down past zero, and the
     // remainder takes the divisor's sign.
-    let differ = (x.sign() == Sign::Minus) != (y < 0);
-    let rem = || {
-        x.magnitude()
-            .iter_u32_digits()
-            .rev()
-            .fold(0u64, |r, d| ((r << 32) | u64::from(d)) % m)
+    let differ = x.is_negative() != y.is_negative();
+    let (q, r) = match u64::try_from(y.magnitude()) {
+        Ok(word) => {
+            let (q, r) = div_word(x.magnitude(), word, quotient);
+            let r = if differ && r != 0 { word - r } else { r };
+            let r = i128::from(r);
+            let r = Object::int_from_i128(if y.is_negative() { -r } else { r });
+            (q, r)
+        }
+        Err(_) => {
+            let (q, mut r) = x.magnitude().div_rem(y.magnitude());
+            if differ && !r.is_zero() {
+                r = y.magnitude() - r;
+            }
+            let sign = if y.is_negative() {
+                Sign::Minus
+            } else {
+                Sign::Plus
+            };
+            let r = Object::int_from_bigint(BigInt::from_biguint(sign, r));
+            (Some(q), r)
+        }
     };
-    if floor {
-        let mut mag = x.magnitude().clone() / m;
-        if differ && rem() != 0 {
-            mag += 1u32;
+    let q = q.filter(|_| quotient).map(|mut q| {
+        // (The remainder is zero as Python's when it is as the machine's.)
+        if differ && !matches!(r, Object::Int(0)) {
+            q += 1u32;
         }
         let sign = if differ { Sign::Minus } else { Sign::Plus };
-        return Object::int_from_bigint(BigInt::from_biguint(sign, mag));
+        Object::int_from_bigint(BigInt::from_biguint(sign, q))
+    });
+    (q, r)
+}
+
+/// An `int`'s value as a big one, read in place where it is one.
+pub(crate) fn int_ref(o: &Object) -> Option<std::borrow::Cow<'_, num_bigint::BigInt>> {
+    match o {
+        Object::Long(b) => Some(std::borrow::Cow::Borrowed(&**b)),
+        _ => o.as_bigint().map(std::borrow::Cow::Owned),
     }
-    let r = rem();
-    if r == 0 {
-        return Object::Int(0);
-    }
-    let t = (if differ { m - r } else { r }) as i64;
-    Object::Int(if y < 0 { -t } else { t })
 }
 
 fn bignum_op(a: &Object, b: &Object, op: BinOpKind) -> Result<Object, RuntimeError> {
@@ -121549,23 +121912,20 @@ fn bignum_op(a: &Object, b: &Object, op: BinOpKind) -> Result<Object, RuntimeErr
             let low = x.iter_u64_digits().next().unwrap_or(0);
             return Ok(Object::Int((low & *y as u64) as i64));
         }
-        // (A big value over a divisor of up to 32 bits: `n % 1000007`,
-        // `n // 7`.)
-        (Object::Long(x), Object::Int(y), B::Mod | B::FloorDiv)
-            if *y != 0 && u32::try_from(y.unsigned_abs()).is_ok() =>
-        {
-            return Ok(long_div_small(x, *y, matches!(op, B::FloorDiv)));
-        }
         _ => {}
     }
 
     // Slow path: promote both sides to BigInt.
-    let x = a.as_bigint().expect("int-like");
-    let y = b.as_bigint().expect("int-like");
+    let x = int_ref(a).expect("int-like");
+    let y = int_ref(b).expect("int-like");
+    let (x, y) = (&*x, &*y);
     match op {
-        B::Add => Ok(Object::int_from_bigint(&x + &y)),
-        B::Sub => Ok(Object::int_from_bigint(&x - &y)),
-        B::Mult => Ok(Object::int_from_bigint(&x * &y)),
+        B::FloorDiv | B::Mod if y.is_zero() => Err(zero_division_error("division by zero")),
+        B::FloorDiv => Ok(floor_divmod(x, y, true).0.expect("asked for")),
+        B::Mod => Ok(floor_divmod(x, y, false).1),
+        B::Add => Ok(Object::int_from_bigint(x + y)),
+        B::Sub => Ok(Object::int_from_bigint(x - y)),
+        B::Mult => Ok(Object::int_from_bigint(x * y)),
         B::Div => {
             if y.is_zero() {
                 return Err(zero_division_error("division by zero"));
@@ -121578,31 +121938,13 @@ fn bignum_op(a: &Object, b: &Object, op: BinOpKind) -> Result<Object, RuntimeErr
             // A quotient beyond the finite double range is CPython's
             // `long_true_divide` OverflowError, never ±inf
             // (test_long.test_correctly_rounded_true_division).
-            let q = bigint_true_div(&x, &y);
+            let q = bigint_true_div(x, y);
             if q.is_infinite() {
                 return Err(overflow_error(
                     "integer division result too large for a float",
                 ));
             }
             Ok(Object::Float(q))
-        }
-        B::FloorDiv => {
-            if y.is_zero() {
-                return Err(zero_division_error("division by zero"));
-            }
-            // num-bigint's div truncates toward zero; adjust for
-            // floor semantics like CPython.
-            use num_integer::Integer;
-            let (q, _) = x.div_mod_floor(&y);
-            Ok(Object::int_from_bigint(q))
-        }
-        B::Mod => {
-            if y.is_zero() {
-                return Err(zero_division_error("division by zero"));
-            }
-            use num_integer::Integer;
-            let (_, r) = x.div_mod_floor(&y);
-            Ok(Object::int_from_bigint(r))
         }
         B::Pow => {
             if y.is_negative() {
@@ -121613,7 +121955,7 @@ fn bignum_op(a: &Object, b: &Object, op: BinOpKind) -> Result<Object, RuntimeErr
                     Some(f) if f.is_finite() => Ok(f),
                     _ => Err(overflow_error("int too large to convert to float")),
                 };
-                return Ok(Object::Float(conv(&x)?.powf(conv(&y)?)));
+                return Ok(Object::Float(conv(x)?.powf(conv(y)?)));
             }
             let exp = match y.to_u32() {
                 Some(e) => e,
@@ -121625,9 +121967,9 @@ fn bignum_op(a: &Object, b: &Object, op: BinOpKind) -> Result<Object, RuntimeErr
                     // memory; CPython attempts it, our bigint backend
                     // range-checks instead.
                     return match x.to_i64() {
-                        Some(0) | Some(1) => Ok(Object::int_from_bigint(x)),
+                        Some(0) | Some(1) => Ok(Object::int_from_bigint(x.clone())),
                         Some(-1) => {
-                            let even = (&y % 2u8) == num_bigint::BigInt::from(0u8);
+                            let even = (y % 2u8) == num_bigint::BigInt::from(0u8);
                             Ok(Object::Int(if even { 1 } else { -1 }))
                         }
                         _ => Err(value_error("exponent too large for int.__pow__")),
@@ -121644,7 +121986,7 @@ fn bignum_op(a: &Object, b: &Object, op: BinOpKind) -> Result<Object, RuntimeErr
             // *before* the shift count is range-checked (issue #27870), so
             // `0 << (1 << 1000)` succeeds where a nonzero base overflows.
             if x.is_zero() {
-                return Ok(Object::int_from_bigint(x));
+                return Ok(Object::int_from_bigint(x.clone()));
             }
             let n = y
                 .to_usize()
@@ -121666,9 +122008,9 @@ fn bignum_op(a: &Object, b: &Object, op: BinOpKind) -> Result<Object, RuntimeErr
             };
             Ok(Object::int_from_bigint(x >> n))
         }
-        B::BitOr => Ok(Object::int_from_bigint(&x | &y)),
-        B::BitXor => Ok(Object::int_from_bigint(&x ^ &y)),
-        B::BitAnd => Ok(Object::int_from_bigint(&x & &y)),
+        B::BitOr => Ok(Object::int_from_bigint(x | y)),
+        B::BitXor => Ok(Object::int_from_bigint(x ^ y)),
+        B::BitAnd => Ok(Object::int_from_bigint(x & y)),
         B::MatMult => Err(type_error(
             "unsupported operand type(s) for @: 'int' and 'int'".to_owned(),
         )),
@@ -123409,9 +123751,10 @@ pub(crate) fn compare_op(a: &Object, b: &Object, op: CompareKind) -> Result<bool
             return Ok(r);
         }
     }
-    if let (Some(lhs), Some(rhs)) = (set_view(a), set_view(b)) {
-        // (A key's `__eq__` that raises makes the comparison raise.)
-        return crate::object::key_cmp_scope(|| compare_sets(&lhs, &rhs, op));
+    if set_like(a) && set_like(b) {
+        // (The items of one looked up in the other one at a time: a key's
+        // `__eq__` may raise, or change either.)
+        return crate::type_surface::compare_sets(a, b, op);
     }
     match op {
         CompareKind::Eq => Ok(a.eq_value(b)),
@@ -123489,28 +123832,6 @@ fn is_order_numeric(o: &Object) -> bool {
         Object::Int(_) | Object::Long(_) | Object::Float(_) | Object::Bool(_) => true,
         Object::Instance(_) => o.native_value().as_ref().is_some_and(is_order_numeric),
         _ => false,
-    }
-}
-
-/// Snapshot a ``set``/``frozenset`` payload for subset comparison.
-/// Returns ``None`` for any non-set so the caller can fall through
-/// to the generic comparison path.
-fn set_view(o: &Object) -> Option<crate::object::SetData> {
-    match o {
-        Object::Set(s) => Some(s.borrow().clone()),
-        Object::FrozenSet(s) => Some((**s).clone()),
-        _ => None,
-    }
-}
-
-fn compare_sets(a: &crate::object::SetData, b: &crate::object::SetData, op: CompareKind) -> bool {
-    match op {
-        CompareKind::Eq => a == b,
-        CompareKind::NotEq => a != b,
-        CompareKind::LtE => a.iter().all(|k| b.contains(k)),
-        CompareKind::Lt => a.len() < b.len() && a.iter().all(|k| b.contains(k)),
-        CompareKind::GtE => b.iter().all(|k| a.contains(k)),
-        CompareKind::Gt => a.len() > b.len() && b.iter().all(|k| a.contains(k)),
     }
 }
 

@@ -347,7 +347,7 @@ fn b_wstring_at(args: &[Object]) -> Result<Object, RuntimeError> {
         return Err(value_error("wstring_at: NULL pointer access"));
     }
     let (wsize, _) = wchar_info();
-    let mut s = String::new();
+    let mut cps: Vec<u32> = Vec::new();
     let mut p = addr;
     let mut count = 0i64;
     loop {
@@ -362,15 +362,26 @@ fn b_wstring_at(args: &[Object]) -> Result<Object, RuntimeError> {
         if size < 0 && cp == 0 {
             break;
         }
-        if let Some(ch) = char::from_u32(cp) {
-            s.push(ch);
-        } else {
-            s.push('\u{fffd}');
+        match cps.last_mut() {
+            // (Two units make a character above U+FFFF on Windows.)
+            Some(hi)
+                if wsize == 2
+                    && (0xD800..0xDC00).contains(hi)
+                    && (0xDC00..0xE000).contains(&cp) =>
+            {
+                *hi = 0x10000 + ((*hi - 0xD800) << 10) + (cp - 0xDC00);
+            }
+            _ if cp > 0x10_FFFF => {
+                return Err(value_error(format!(
+                    "character U+{cp:x} is not in range [U+0000; U+10ffff]"
+                )))
+            }
+            _ => cps.push(cp),
         }
         p += wsize;
         count += 1;
     }
-    Ok(Object::from_str(s))
+    Ok(Object::str_from_codepoints(cps))
 }
 
 // ----------------------------------------------------------------

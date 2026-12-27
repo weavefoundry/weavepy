@@ -24,7 +24,8 @@
 //! Python method sees the state it would have seen, and every exception
 //! and message stays the Python code's.
 //!
-//! Coefficients are `u128`s while they fit and big integers beyond, and
+//! Coefficients are `u128`s while they fit and limbs of decimal digits
+//! beyond (see `decimal_limbs`), and
 //! a natively built value stores its slots in a layout shared by every
 //! such instance (see `SlotStorage::from_layout`).
 
@@ -41,6 +42,7 @@ use crate::import::ModuleCache;
 use crate::object::{BuiltinFn, DictData, DictKey, Object, PyModule};
 use crate::shared_value::{SharedSlice, SharedStr};
 use crate::stdlib::datetime_native::PackedSlots;
+use crate::stdlib::decimal_limbs::Limbs;
 use crate::sync::{Rc, RefCell, Weak};
 use crate::types::{PyInstance, SlotStorage, TypeObject};
 
@@ -50,7 +52,10 @@ pub(crate) const KIND_DECIMAL: u8 = 16;
 
 /// The most digits a native coefficient (or a zero padding) may reach;
 /// past it the Python code runs.
-const MAX_DIGITS: u64 = 4000;
+const MAX_DIGITS: u64 = 100_000;
+
+/// The same for `as_integer_ratio`, which takes a factor out at a time.
+const RATIO_DIGITS: u64 = 4000;
 
 /// `MAX_EMAX` and `MIN_ETINY` of the 64-bit build: the context-free
 /// constructor's exact range.
@@ -70,12 +75,12 @@ const POW10: [u128; 39] = {
 // ---------------------------------------------------------------------
 // Coefficients.
 
-/// A non-negative coefficient: a `u128` while it fits, else a big
-/// integer (never one that fits in a `u128`).
+/// A non-negative coefficient: a `u128` while it fits, else limbs of
+/// decimal digits (never a number that fits in a `u128`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Coef {
     S(u128),
-    B(BigUint),
+    B(Limbs),
 }
 
 /// Write `v`'s decimal digits at the end of `buf`; the start index.
@@ -134,11 +139,20 @@ fn digits_u128(v: u128) -> u64 {
     }
 }
 
-#[cold]
-#[inline(never)]
+/// The number of decimal digits of `b` (not zero).
 fn digits_big(b: &BigUint) -> u64 {
     let bits = b.bits();
-    let t = (bits * 1233) >> 12;
+    if bits > 1024 {
+        // From the leading 64 bits: right unless the logarithm is so near
+        // to a whole number that its rounding could decide.
+        let top = (b >> (bits - 64)).to_u64().unwrap_or(u64::MAX) as f64;
+        let log = top.log10() + (bits - 64) as f64 * std::f64::consts::LOG10_2;
+        if (log - log.round()).abs() > 1e-6 {
+            return log as u64 + 1;
+        }
+    }
+    // (`log10(2)` in 32 bits.)
+    let t = ((u128::from(bits) * 1_292_913_986) >> 32) as u64;
     if *b >= *pow10_big(t) {
         t + 1
     } else {
@@ -179,8 +193,28 @@ fn pow10_big(k: u64) -> std::borrow::Cow<'static, BigUint> {
     });
     match usize::try_from(k).ok().and_then(|k| table.get(k)) {
         Some(p) => std::borrow::Cow::Borrowed(p),
-        None => std::borrow::Cow::Owned(num_traits::pow(BigUint::from(10u32), k as usize)),
+        None => std::borrow::Cow::Owned(pow10_large(k)),
     }
+}
+
+/// [`pow10_big`] past its table. A context of a high precision asks for the
+/// same few powers in every operation, so the last ones made are kept.
+#[cold]
+fn pow10_large(k: u64) -> BigUint {
+    thread_local! {
+        static LAST: std::cell::RefCell<Vec<(u64, BigUint)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    LAST.with_borrow_mut(|last| {
+        if let Some(i) = last.iter().position(|(have, _)| *have == k) {
+            last[..=i].rotate_right(1);
+        } else {
+            last.truncate(7);
+            let power = num_traits::pow(BigUint::from(5u32), k as usize) << k as usize;
+            last.insert(0, (k, power));
+        }
+        last[0].1.clone()
+    })
 }
 
 impl Coef {
@@ -189,14 +223,28 @@ impl Coef {
     fn from_big(b: BigUint) -> Coef {
         match b.to_u128() {
             Some(v) => Coef::S(v),
-            None => Coef::B(b),
+            None => Coef::B(Limbs::from_big(&b)),
+        }
+    }
+
+    fn from_limbs(limbs: Limbs) -> Coef {
+        match limbs.to_u128() {
+            Some(v) => Coef::S(v),
+            None => Coef::B(limbs),
+        }
+    }
+
+    fn limbs(&self) -> std::borrow::Cow<'_, Limbs> {
+        match self {
+            Coef::S(v) => std::borrow::Cow::Owned(Limbs::from(*v)),
+            Coef::B(b) => std::borrow::Cow::Borrowed(b),
         }
     }
 
     fn to_big(&self) -> BigUint {
         match self {
             Coef::S(v) => BigUint::from(*v),
-            Coef::B(b) => b.clone(),
+            Coef::B(b) => b.to_big(),
         }
     }
 
@@ -215,7 +263,7 @@ impl Coef {
     fn ndigits(&self) -> u64 {
         match self {
             Coef::S(v) => digits_u128(*v),
-            Coef::B(b) => digits_big(b),
+            Coef::B(b) => b.ndigits(),
         }
     }
 
@@ -234,7 +282,7 @@ impl Coef {
         if self.ndigits().saturating_add(k) > MAX_DIGITS {
             return None;
         }
-        Some(Coef::from_big(self.to_big() * &*pow10_big(k)))
+        Some(Coef::from_limbs(self.limbs().mul_pow10(k)))
     }
 
     /// `divmod(self, 10**k)`.
@@ -252,13 +300,25 @@ impl Coef {
                 }
             }
             Coef::B(b) => {
-                if k > self.ndigits() {
-                    return (Coef::ZERO, self.clone());
-                }
-                let (q, r) = b.div_rem(&pow10_big(k));
-                (Coef::from_big(q), Coef::from_big(r))
+                let (q, r) = b.divrem_pow10(k);
+                (Coef::from_limbs(q), Coef::from_limbs(r))
             }
         }
+    }
+
+    /// `self` (not zero) without the zeros it ends in, `most` of them at
+    /// the most, and how many went.
+    fn without_zeros(mut self, most: i128) -> (Coef, i128) {
+        let mut gone = 0;
+        if let Coef::B(b) = &self {
+            gone = i128::from(b.trailing_zeros()).min(most).max(0);
+            self = self.divrem_pow10(gone as u64).0;
+        }
+        while gone < most && self.rem_small(10) == 0 {
+            self = self.divrem_pow10(1).0;
+            gone += 1;
+        }
+        (self, gone)
     }
 
     fn add(&self, o: &Coef) -> Coef {
@@ -267,7 +327,7 @@ impl Coef {
                 return Coef::S(r);
             }
         }
-        Coef::from_big(self.to_big() + o.to_big())
+        Coef::from_limbs(self.limbs().add(&o.limbs()))
     }
 
     /// `self - o` for `self >= o`.
@@ -275,7 +335,7 @@ impl Coef {
         if let (Coef::S(a), Coef::S(b)) = (self, o) {
             return Coef::S(a - b);
         }
-        Coef::from_big(self.to_big() - o.to_big())
+        Coef::from_limbs(self.limbs().sub(&o.limbs()))
     }
 
     fn mul(&self, o: &Coef) -> Option<Coef> {
@@ -290,7 +350,7 @@ impl Coef {
         if self.ndigits() + o.ndigits() > MAX_DIGITS {
             return None;
         }
-        Some(Coef::from_big(self.to_big() * o.to_big()))
+        Some(Coef::from_limbs(self.limbs().mul(&o.limbs())))
     }
 
     /// `divmod(self, o)` for `o != 0`.
@@ -301,8 +361,8 @@ impl Coef {
             }
             return (Coef::S(a / b), Coef::S(a % b));
         }
-        let (q, r) = self.to_big().div_rem(&o.to_big());
-        (Coef::from_big(q), Coef::from_big(r))
+        let (q, r) = self.limbs().divrem(&o.limbs());
+        (Coef::from_limbs(q), Coef::from_limbs(r))
     }
 
     fn cmp(&self, o: &Coef) -> Ordering {
@@ -322,7 +382,7 @@ impl Coef {
                 Ok(w) => w % m,
                 Err(_) => (v % u128::from(m)) as u64,
             },
-            Coef::B(b) => (b % m).to_u64().unwrap_or(0),
+            Coef::B(b) => b.rem_word(m),
         }
     }
 
@@ -340,7 +400,7 @@ impl Coef {
                 // SAFETY: ASCII digits.
                 f(unsafe { std::str::from_utf8_unchecked(&buf[i..]) })
             }
-            Coef::B(b) => f(&b.to_str_radix(10)),
+            Coef::B(b) => f(&b.digits()),
         }
     }
 
@@ -366,7 +426,7 @@ impl Coef {
         if d.len() as u64 > MAX_DIGITS || !d.iter().all(u8::is_ascii_digit) {
             return None;
         }
-        BigUint::parse_bytes(d, 10).map(Coef::from_big)
+        Some(Coef::from_limbs(Limbs::parse(d)))
     }
 
     fn to_object(&self) -> Object {
@@ -375,7 +435,7 @@ impl Coef {
                 Ok(i) => Object::Int(i),
                 Err(_) => Object::int_from_bigint(BigInt::from(*v)),
             },
-            Coef::B(b) => Object::int_from_bigint(BigInt::from_biguint(Sign::Plus, b.clone())),
+            Coef::B(b) => Object::int_from_bigint(BigInt::from_biguint(Sign::Plus, b.to_big())),
         }
     }
 }
@@ -717,7 +777,7 @@ fn sqrt(x: &Fin, c: &CtxP, sig: &mut u16) -> Option<Fin> {
         v = q;
     }
     e -= shift;
-    let mut n = v.sqrt();
+    let mut n = crate::stdlib::math::isqrt_magnitude(&v);
     exact = exact && &n * &n == v;
     if exact {
         // An exact root goes back to the ideal exponent.
@@ -1539,10 +1599,9 @@ fn div(a: &Fin, b: &Fin, c: &CtxP, sig: &mut u16) -> Option<Fin> {
             }
         } else {
             let ideal = i128::from(a.exp) - i128::from(b.exp);
-            while exp < ideal && coeff.rem_small(10) == 0 {
-                coeff = coeff.divrem_pow10(1).0;
-                exp += 1;
-            }
+            let zeros;
+            (coeff, zeros) = coeff.without_zeros(ideal - exp);
+            exp += zeros;
         }
         (coeff, exp)
     };
@@ -1651,7 +1710,7 @@ fn hash(d: &Fin) -> i64 {
     };
     let c = match &d.coef {
         Coef::S(v) => reduce(*v),
-        Coef::B(b) => (b % BigUint::from(M)).to_u64().unwrap_or(0),
+        Coef::B(b) => b.rem_word(M),
     };
     let h = mulmod(c, exp_hash) as i64;
     let ans = if d.sign == 1 && !d.is_zero() { -h } else { h };
@@ -3715,13 +3774,9 @@ fn d_normalize(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
         } else {
             ctx.p.emax
         };
-        let mut coef = dup.coef;
-        let mut exp = i128::from(dup.exp);
-        while exp < exp_max && coef.rem_small(10) == 0 {
-            coef = coef.divrem_pow10(1).0;
-            exp += 1;
-        }
-        Fin::new(dup.sign, coef, exp)?
+        let exp = i128::from(dup.exp);
+        let (coef, zeros) = dup.coef.without_zeros(exp_max - exp);
+        Fin::new(dup.sign, coef, exp + zeros)?
     };
     ok(st.finish(&ctx, sig, &r)?)
 }
@@ -3777,11 +3832,11 @@ fn d_as_integer_ratio(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     }
     let mut n = x.coef.to_big();
     let d = if x.exp >= 0 {
-        n *= &*pow10_big(u64::try_from(x.exp).ok().filter(|e| *e <= MAX_DIGITS)?);
+        n *= &*pow10_big(u64::try_from(x.exp).ok().filter(|e| *e <= RATIO_DIGITS)?);
         BigUint::from(1u32)
     } else {
         let k = x.exp.unsigned_abs();
-        if k > MAX_DIGITS {
+        if k > RATIO_DIGITS {
             return None;
         }
         let mut d5 = k;

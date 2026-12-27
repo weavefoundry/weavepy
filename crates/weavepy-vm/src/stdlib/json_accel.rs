@@ -134,8 +134,24 @@ trait JsonChar: Copy + Into<u32> {
     }
     fn text(s: &[Self]) -> std::borrow::Cow<'_, str>;
     fn position(s: &[Self], offset: usize) -> usize;
-    fn append(s: &[Self], out: &mut Vec<u32>);
-    fn first(s: &[Self]) -> u32;
+    /// The text of a string with escapes in it, as it is put together.
+    type Text: Default;
+    fn append(s: &[Self], out: &mut Self::Text);
+    fn push(c: u32, out: &mut Self::Text);
+    fn finish(out: Self::Text) -> Object;
+}
+
+/// Text put together from UTF-8: code points once it has an escaped lone
+/// surrogate in it.
+enum Utf8Text {
+    Plain(String),
+    Wide(Vec<u32>),
+}
+
+impl Default for Utf8Text {
+    fn default() -> Self {
+        Self::Plain(String::new())
+    }
 }
 
 impl JsonChar for u8 {
@@ -158,12 +174,33 @@ impl JsonChar for u8 {
         s[..end].iter().filter(|&&c| c & 0xc0 != 0x80).count() + (offset - end)
     }
 
-    fn append(s: &[Self], out: &mut Vec<u32>) {
-        out.extend(Self::text(s).chars().map(u32::from));
+    type Text = Utf8Text;
+
+    fn append(s: &[Self], out: &mut Utf8Text) {
+        match out {
+            Utf8Text::Plain(text) => text.push_str(&Self::text(s)),
+            Utf8Text::Wide(cps) => cps.extend(Self::text(s).chars().map(u32::from)),
+        }
     }
 
-    fn first(s: &[Self]) -> u32 {
-        Self::text(s).chars().next().map_or(0, u32::from)
+    fn push(c: u32, out: &mut Utf8Text) {
+        if let Utf8Text::Plain(text) = out {
+            if let Some(c) = char::from_u32(c) {
+                text.push(c);
+                return;
+            }
+            *out = Utf8Text::Wide(text.chars().map(u32::from).collect());
+        }
+        if let Utf8Text::Wide(cps) = out {
+            cps.push(c);
+        }
+    }
+
+    fn finish(out: Utf8Text) -> Object {
+        match out {
+            Utf8Text::Plain(text) => Object::from_str(text),
+            Utf8Text::Wide(cps) => Object::str_from_codepoints(cps),
+        }
     }
 }
 
@@ -180,12 +217,18 @@ impl JsonChar for u32 {
         offset
     }
 
+    type Text = Vec<u32>;
+
     fn append(s: &[Self], out: &mut Vec<u32>) {
         out.extend_from_slice(s);
     }
 
-    fn first(s: &[Self]) -> u32 {
-        s.first().copied().unwrap_or(0)
+    fn push(c: u32, out: &mut Vec<u32>) {
+        out.push(c);
+    }
+
+    fn finish(out: Vec<u32>) -> Object {
+        Object::str_from_codepoints(out)
     }
 }
 
@@ -370,7 +413,7 @@ fn scan_string_with_memo<C: JsonChar>(
     memo: Option<&mut KeyMemo>,
 ) -> Result<(Object, usize), RuntimeError> {
     let begin = end.wrapping_sub(1);
-    let mut out: Vec<u32> = Vec::new();
+    let mut out = C::Text::default();
     loop {
         // Scan for the next terminator: '"', '\\', or a control char (<0x20).
         let chunk_start = end;
@@ -391,7 +434,7 @@ fn scan_string_with_memo<C: JsonChar>(
             }
             i += 1;
         }
-        if cps[i].into() == 0x22 && out.is_empty() && chunk_start == begin.wrapping_add(1) {
+        if cps[i].into() == 0x22 && chunk_start == begin.wrapping_add(1) {
             let span = &cps[chunk_start..i];
             let value = match memo {
                 Some(memo) => C::key(span, memo),
@@ -408,11 +451,15 @@ fn scan_string_with_memo<C: JsonChar>(
         } else if terminator != 0x5c {
             // a literal control character
             if strict {
-                let ch = char::from_u32(terminator).unwrap_or('\u{fffd}');
-                let msg = format!("Invalid control character {:?} at", ch);
-                return Err(decode_error(interp, &msg, doc, cps, end - 1));
+                return Err(decode_error(
+                    interp,
+                    "Invalid control character at",
+                    doc,
+                    cps,
+                    end - 1,
+                ));
             }
-            out.push(terminator);
+            C::push(terminator, &mut out);
             continue;
         }
         // Backslash escape: `end` points at the char after the backslash.
@@ -438,13 +485,13 @@ fn scan_string_with_memo<C: JsonChar>(
                 0x72 => 0x0d, // \r
                 0x74 => 0x09, // \t
                 _ => {
-                    let c = char::from_u32(C::first(&cps[end..])).unwrap_or('\u{fffd}');
-                    let msg = format!("Invalid \\escape: {:?}", c);
-                    return Err(decode_error(interp, &msg, doc, cps, end - 1));
+                    // (The accelerator's wording, which is what `json` raises.)
+                    let msg = "Invalid \\escape";
+                    return Err(decode_error(interp, msg, doc, cps, end - 1));
                 }
             };
             end += 1;
-            out.push(ch);
+            C::push(ch, &mut out);
         } else {
             // '\uXXXX'
             let mut uni = decode_uxxxx(interp, doc, cps, end)?;
@@ -460,10 +507,10 @@ fn scan_string_with_memo<C: JsonChar>(
                     end += 6;
                 }
             }
-            out.push(uni);
+            C::push(uni, &mut out);
         }
     }
-    let value = Object::str_from_codepoints(out);
+    let value = C::finish(out);
     let value = match memo {
         Some(memo) => memo.intern(value),
         None => value,

@@ -12412,6 +12412,7 @@ fn builtin_seq_step(cell: &Rc<GilRefCell<crate::object::PyIterator>>) -> Option<
         | PyIterator::Tuple { .. }
         | PyIterator::Range { .. }
         | PyIterator::Reversed { .. }
+        | PyIterator::Early { .. }
         | PyIterator::Bytes { .. } => Some(it.next_value()),
         // A buffer's next byte while it has one (its end detaches the
         // iterator, which is the general step's).

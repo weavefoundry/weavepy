@@ -12370,6 +12370,47 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 166 (2026-12-27): work that grows with the size of a container,
+    where CPython's doesn't. A sweep of about 3,600 operations over small
+    and large containers of every element type, compared with CPython
+    3.14's times, found calls that copied or scanned the whole container
+    each time, so that a loop over them was quadratic: `set.update`,
+    `difference_update`, `issuperset`, and `intersection` with a tuple, a
+    `range`, a dictionary, or a list of objects; the same tests on
+    dictionary views; operators on subclasses of `set`; `reversed` of a
+    string, a tuple, bytes, or a dictionary's subclass;
+    `next(iter(frozenset))`; `list.index` with an object; and
+    `StringIO.seek(0, 2)`. Each now does the work that its answer needs.
+  - Large numbers. A decimal with a result of more than 4,300 digits
+    raised `ValueError`; it now has its own arithmetic in base 10**19.
+    `math.comb` was 8 times as slow as CPython's, `math.gcd` 7,
+    `math.isqrt` 4, and a modular inverse 2.5; `marshal.dumps` 6,
+    `zlib.adler32` 5, `array.byteswap` 9, `deque.rotate` 15,
+    `OrderedDict.update` 7 to 8, `setdefault` and `pop` with keys above
+    2**63 4 to 7, and the lines of a gzip file read as text 4. Most now
+    take less time than CPython's (time on the Mac in microseconds,
+    CPython 3.14 in parentheses: two decimals of 9,000 digits multiplied
+    240 (369) and divided 1,858 (3,417), `comb(1000, 400)` 6.3 (36),
+    `gcd` of 4,000 bits 55 (57), `isqrt` 5.0 (9.8), 500 big keys set and
+    popped 76 (45)). Two still trail: adding decimals of 9,000 digits
+    takes 20 (1.4), and rotating a deque of 10,000 takes 1.4 (0.28).
+  - Every function that takes bytes takes any object that exports a
+    buffer: `struct.unpack_from`, `re`, `bytes.join`, sockets, digests,
+    and dozens of others refused an `mmap`, an `array`, a ctypes array, or
+    an object with `__buffer__`.
+  - Faults fixed. `s |= d.keys()` changed `s` in place, where CPython
+    makes a new set; a set's subclass couldn't be compared with a
+    dictionary's view; `isdisjoint`, `issuperset`, and `intersection` read
+    a generator to its end before they looked at an item, so an endless one
+    hung; `reversed` of text with surrogates raised `TypeError`;
+    `hashlib.scrypt` was missing, and `pbkdf2_hmac` took no keywords and
+    only three digests.
+  - On Windows (type-checked here, and run by CI): `open()` of a
+    descriptor raised `TypeError`; `multiprocessing.Pipe` and `ThreadPool`
+    waited forever; `multiprocessing.Lock` and `Queue` failed for want of
+    `sem_unlink`; `struct`'s native `l` crashed; text files got `\n` and
+    not `\r\n`; symbolic links to directories were made as links to
+    files; and `select` before the first socket failed.
   - Batch 165 (2026-12-27): short-lived containers, classes without an
     `__init__`, class patterns, and what C asks the interpreter. The
     collector now knows a new list, dict, or set by a mark in its own

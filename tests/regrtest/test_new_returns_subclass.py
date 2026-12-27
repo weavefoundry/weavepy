@@ -51,4 +51,4 @@ for i in range(3000):
     o = Odd(i)
     assert type(o) is Other and log == [("other",)], log
     p = pathlib.Path("/usr/local") / "lib" / "f.txt"
-    assert str(p) == "/usr/local/lib/f.txt" and p.suffix == ".txt"
+    assert p.as_posix() == "/usr/local/lib/f.txt" and p.suffix == ".txt"

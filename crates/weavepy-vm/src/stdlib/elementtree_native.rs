@@ -602,15 +602,11 @@ fn is_element(st: &State, o: &Object) -> bool {
 }
 
 fn new_list(items: Vec<Object>) -> Object {
-    let l = Object::new_list(items);
-    crate::gc_trace::track(&l);
-    l
+    crate::gc_trace::built_list(items)
 }
 
 fn new_dict(d: DictData) -> Object {
-    let o = Object::Dict(Rc::new(RefCell::new(d)));
-    crate::gc_trace::track(&o);
-    o
+    crate::gc_trace::built_dict(d)
 }
 
 /// A copy of `attrib` (`{**attrib}`) for an exact `dict`, `None` for

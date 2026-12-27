@@ -964,6 +964,22 @@ fn od_update_fast(args: &[Object]) -> Result<Object, RuntimeError> {
     if let Object::Generator(g) = other {
         return od_drain_generator(od, g);
     }
+    match other {
+        Object::Iter(it) => return od_drain_iterator(od, it),
+        Object::DictView(v) if v.kind == crate::object::DictViewKind::Items => {
+            return od_drain_iterator(od, &Rc::new(RefCell::new(other.make_iter()?)));
+        }
+        _ => {}
+    }
+    // (A `defaultdict`, a `Counter`: a dict's items when the class reads
+    // them as `dict` does.)
+    let plain = match other {
+        Object::Instance(inst) if inst.cls_raw().collections_kind.get() != KIND_ODICT => {
+            crate::plain_mapping(inst)
+        }
+        _ => None,
+    };
+    let other = plain.as_ref().unwrap_or(other);
     let pairs: Vec<(Object, Object)> = match other {
         Object::Dict(d) if od_dict_into(od, d) => return Ok(Object::Bool(true)),
         Object::Dict(d) => d
@@ -1019,6 +1035,35 @@ fn od_update_fast(args: &[Object]) -> Result<Object, RuntimeError> {
         od_setitem(&[od.clone(), k, v])?;
     }
     Ok(Object::Bool(true))
+}
+
+/// [`od_update_fast`] of a built-in iterator over a list, a tuple or a
+/// dict's entries: each pair stored as it's taken.
+fn od_drain_iterator(
+    od: &Object,
+    it: &Rc<RefCell<crate::object::PyIterator>>,
+) -> Result<Object, RuntimeError> {
+    use crate::object::PyIterator;
+    if !matches!(
+        &*it.borrow(),
+        PyIterator::List { .. } | PyIterator::Tuple { .. } | PyIterator::DictKeys { .. }
+    ) {
+        return Ok(Object::Bool(false));
+    }
+    loop {
+        let step = it.borrow_mut().next_value_checked()?;
+        let Some(item) = step else {
+            return Ok(Object::Bool(true));
+        };
+        let pair = match &item {
+            Object::Tuple(t) if t.len() == 2 => [od.clone(), t[0].clone(), t[1].clone()],
+            _ => return Ok(Object::new_tuple_array([item])),
+        };
+        drop(item);
+        if od_setitem_leaf(&pair).is_none() {
+            od_setitem(&pair)?;
+        }
+    }
 }
 
 /// [`od_update_fast`] of a generator: its yields by the fast step

@@ -703,8 +703,15 @@ fn win_connect_named_pipe(
         match err {
             ERROR_IO_PENDING => ov.set_pending(true),
             // A client that connected between CreateNamedPipe and here
-            // reports PIPE_CONNECTED; CPython treats that as done.
-            535 /* ERROR_PIPE_CONNECTED */ | ERROR_SUCCESS => ov.set_pending(false),
+            // reports PIPE_CONNECTED, and nothing will set the event: a
+            // wait for the result (`multiprocessing.Pipe()` makes one) would
+            // never end.
+            535 /* ERROR_PIPE_CONNECTED */ => {
+                // SAFETY: the event is the operation's own, open with it.
+                unsafe { thr::SetEvent(ov.event as HANDLE) };
+                ov.set_pending(false);
+            }
+            ERROR_SUCCESS => ov.set_pending(false),
             _ => {
                 ov.discard();
                 return Err(nt_support::win32_error_to_py(err as i32, None));

@@ -74,7 +74,7 @@ with tempfile.TemporaryDirectory() as d:
     assert f.parent == sub
     assert f.parent.parent == base
 
-    parts = sorted(str(p.relative_to(base)) for p in base.rglob("*.txt"))
+    parts = sorted(p.relative_to(base).as_posix() for p in base.rglob("*.txt"))
     assert parts == ["sub/x.txt"], parts
 
 

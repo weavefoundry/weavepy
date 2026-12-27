@@ -365,7 +365,11 @@ fn open_flags_for_mode(mode: &str) -> i64 {
 
 /// Adopt an already-open OS file descriptor (e.g. produced by an `opener`
 /// callback or `os.open`) into a `PyFile`.
-fn file_from_fd(fd_obj: &Object, mode: &str, name: String) -> Result<Object, RuntimeError> {
+pub(crate) fn file_from_fd(
+    fd_obj: &Object,
+    mode: &str,
+    name: String,
+) -> Result<Object, RuntimeError> {
     let fd = match fd_obj {
         Object::Int(n) => *n,
         _ => return Err(type_error("opener returned a non-integer file descriptor")),

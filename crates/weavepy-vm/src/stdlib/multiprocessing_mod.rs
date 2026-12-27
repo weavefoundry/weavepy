@@ -76,10 +76,8 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
 }
 
 /// The NT `_multiprocessing` (RFC 0063 WS2). CPython's Windows module
-/// exports exactly `SemLock` + the kind/limit constants — no
-/// `sem_unlink` (that's `#ifndef MS_WINDOWS` in
-/// `Modules/_multiprocessing/semaphore.c`; the frozen callers guard on
-/// platform), no `_posixshmem` surface (shared memory on NT goes
+/// exports exactly `SemLock` + the kind/limit constants, `sem_unlink`,
+/// and the socket calls — no `_posixshmem` surface (shared memory on NT goes
 /// through `_winapi.CreateFileMapping` in the frozen layer), and no
 /// Connection/Pipe (frozen `connection.py`'s win32 branch is built on
 /// `_winapi` named pipes).
@@ -121,6 +119,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             ("closesocket", nt_closesocket as fn(&[Object]) -> _),
             ("recv", nt_recv),
             ("send", nt_send),
+            ("sem_unlink", nt_sem_unlink),
         ] {
             d.insert(DictKey(Object::from_static(name)), nt_builtin(name, body));
         }
@@ -140,6 +139,16 @@ fn nt_builtin(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeE
         call: Box::new(body),
         call_kw: None,
     }))
+}
+
+/// `sem_unlink(name)`: a named semaphore goes with its last handle here, so
+/// there's nothing to do, but `multiprocessing.synchronize` imports it.
+#[cfg(windows)]
+fn nt_sem_unlink(args: &[Object]) -> Result<Object, RuntimeError> {
+    match args {
+        [Object::Str(_)] => Ok(Object::None),
+        _ => Err(type_error("sem_unlink() argument must be str")),
+    }
 }
 
 /// A SOCKET, as `socket.detach()` gives it out.

@@ -749,6 +749,23 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             Object::Int(1),
         );
         d.insert(DictKey(Object::from_static("ITIMER_PROF")), Object::Int(2));
+
+        // What Windows has no call for: programs ask with `hasattr`.
+        if cfg!(windows) {
+            for name in [
+                "alarm",
+                "siginterrupt",
+                "pause",
+                "getitimer",
+                "setitimer",
+                "pthread_kill",
+                "ITIMER_REAL",
+                "ITIMER_VIRTUAL",
+                "ITIMER_PROF",
+            ] {
+                d.shift_remove(&DictKey(Object::from_static(name)));
+            }
+        }
     }
     // CPython installs its C handler for SIGINT at startup so a real
     // Ctrl-C trips the flag and the main thread raises KeyboardInterrupt

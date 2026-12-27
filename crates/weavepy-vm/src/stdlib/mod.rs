@@ -74,6 +74,7 @@ pub mod csv_mod;
 pub mod datetime_accel;
 pub mod datetime_mod;
 pub(crate) mod datetime_native;
+mod decimal_limbs;
 pub(crate) mod decimal_native;
 pub(crate) mod elementtree_native;
 pub mod errno_mod;

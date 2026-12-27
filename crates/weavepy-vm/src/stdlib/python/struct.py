@@ -92,21 +92,18 @@ def _readable(buffer):
     """Return a bytes-like view of `buffer` the Rust core understands.
 
     The `_struct` core reads `bytes`/`bytearray`/`memoryview` directly. Any
-    other object implementing the buffer protocol (notably `array.array`)
-    is surfaced through its `tobytes()` export — CPython accepts any
-    buffer-protocol object here, and this is the slice of that protocol we
-    can reach from the frozen wrapper (test_struct.test_unpack_with_buffer).
+    other object with a buffer (an `array`, a mapped file) is read where it
+    is, through a view.
     """
     if type(buffer) in (bytes, bytearray, memoryview):
         return buffer
-    # (A subclass instance's bytes through a view, which the core reads.)
-    if isinstance(buffer, (bytes, bytearray, memoryview)):
-        return memoryview(buffer)
-    tobytes = getattr(buffer, "tobytes", None)
-    if callable(tobytes):
-        return tobytes()
-    # Let the core raise the canonical "a bytes-like object is required".
-    return buffer
+    try:
+        view = memoryview(buffer)
+        # (As bytes, of which its length is the count.)
+        return view if view.itemsize == 1 else view.cast('B')
+    except TypeError:
+        # Let the core raise the canonical "a bytes-like object is required".
+        return buffer
 
 
 # The public signatures below mirror CPython's `_struct` text signatures
@@ -194,7 +191,7 @@ def _writable(buffer):
     reject read-only / non-buffer arguments with `TypeError`
     (test_struct.test_pack_into).
     """
-    if isinstance(buffer, bytearray):
+    if type(buffer) is bytearray:
         return buffer
     if isinstance(buffer, memoryview):
         if buffer.readonly:

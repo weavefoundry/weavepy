@@ -433,7 +433,7 @@ pub(crate) fn str_cursor_step(s: &SharedStr, index: &mut usize) -> Option<Object
 /// picked out of the word that holds it by clearing the marks of those
 /// before it (a byte at a time decoded each lead, 16 instructions a code
 /// point). The last bytes short of a word go one at a time.
-fn str_walk(bytes: &[u8], mut ci: usize, mut bo: usize, index: usize) -> usize {
+pub(crate) fn str_walk(bytes: &[u8], mut ci: usize, mut bo: usize, index: usize) -> usize {
     const HIGH: u64 = 0x8080_8080_8080_8080;
     // (A mark, its top bit, for each byte of the eight at `at` that starts
     // a code point: any but `10xxxxxx`.)
@@ -3366,30 +3366,6 @@ impl PyMemoryView {
     }
 }
 
-/// Byte offset of character index `ci` in `s`. Positions past the end
-/// extrapolate one byte per character: the StringIO overseek gap is filled
-/// with 1-byte `'\0'`s on the next write, so the mapping stays exact.
-pub(crate) fn memtext_byte_of_char(s: &str, ci: usize) -> usize {
-    let mut count = 0usize;
-    for (b, _) in s.char_indices() {
-        if count == ci {
-            return b;
-        }
-        count += 1;
-    }
-    s.len() + (ci - count)
-}
-
-/// Character index of byte offset `b` in `s` (must sit on a char boundary
-/// when within the string); see [`memtext_byte_of_char`] for the
-/// past-the-end extrapolation.
-fn memtext_char_of_byte(s: &str, b: usize) -> usize {
-    if b >= s.len() {
-        return s.chars().count() + (b - s.len());
-    }
-    s.char_indices().take_while(|(i, _)| *i < b).count()
-}
-
 /// C-contiguous (row-major) byte strides for `shape` at the given itemsize:
 /// the last axis has stride `itemsize`, each earlier axis multiplies up.
 pub fn c_contiguous_strides(shape: &[usize], itemsize: usize) -> Vec<isize> {
@@ -4698,8 +4674,8 @@ impl<'a> LeafProbe<'a> {
     /// `None` unless `key` is a `str`, a machine `int`, a plain instance
     /// hashed by identity (its `__hash__` is `object`'s), a class whose
     /// metaclass keeps `type`'s `__hash__` and `__eq__`, a function,
-    /// generator-family object or module, a `bytes`, a `float` other than a
-    /// NaN, or a tuple of those values.
+    /// generator-family object or module, a `bytes`, a big `int`, a `float`
+    /// other than a NaN, or a tuple of those values.
     #[inline(always)]
     pub fn new(key: &'a Object) -> Option<Self> {
         let hash = match key {
@@ -4818,6 +4794,8 @@ impl<'a> LeafProbe<'a> {
             // `None` and the `bool`s (a key of another kind with an equal
             // hash, `1` against `True`, marks the probe foreign).
             Object::None | Object::Bool(_) => py_hash_value(key)?,
+            // An `int` past the machine's (likewise).
+            Object::Long(_) => py_hash_value(key)?,
             // A float but a NaN, which hashes by identity (an `int` of
             // equal value marks the probe foreign, as above).
             Object::Float(f) if !f.is_nan() => py_hash_double(*f),
@@ -4920,7 +4898,12 @@ pub(crate) fn int_order_value(o: &Object) -> Option<i64> {
 /// [`int_like_value`] instance, or a (shallowly nested) tuple of those.
 fn leaf_tuple_item(o: &Object, depth: u32) -> bool {
     match o {
-        Object::Int(_) | Object::Str(_) | Object::Bytes(_) | Object::None | Object::Bool(_) => true,
+        Object::Int(_)
+        | Object::Long(_)
+        | Object::Str(_)
+        | Object::Bytes(_)
+        | Object::None
+        | Object::Bool(_) => true,
         Object::Float(f) => !f.is_nan(),
         // (A compiled pattern hashes natively, and equals only itself
         // here: `re._compile`'s `(type(p), p, flags)` cache key.)
@@ -4960,6 +4943,7 @@ fn leaf_tuples_eq(a: &[Object], b: &[Object], depth: u32) -> Option<bool> {
                 std::ptr::eq(p.as_ptr(), q.as_ptr()) && p.len() == q.len() || p == q
             }
             (Object::Bytes(p), Object::Bytes(q)) => p[..] == q[..],
+            (Object::Long(p), Object::Long(q)) => p == q,
             (Object::None, Object::None) => true,
             (Object::Bool(p), Object::Bool(q)) => p == q,
             (Object::Float(p), Object::Float(q)) => float_keys_eq(*p, *q),
@@ -5108,6 +5092,7 @@ impl LeafProbe<'_> {
             | (Object::AsyncGenerator(a), Object::AsyncGenerator(b)) => Rc::ptr_eq(a, b),
             (Object::Module(a), Object::Module(b)) => Rc::ptr_eq(a, b),
             (Object::Bytes(a), Object::Bytes(b)) => a[..] == b[..],
+            (Object::Long(a), Object::Long(b)) => a == b,
             (Object::None, Object::None) => true,
             (Object::Bool(a), Object::Bool(b)) => a == b,
             (Object::Float(a), Object::Float(b)) => float_keys_eq(*a, *b),
@@ -9781,6 +9766,7 @@ impl PyFile {
         let memory = self.io_kind.get() == IoKind::StringIO;
         let (end, translate, write_end) = match self.newline.borrow().as_deref() {
             None if memory => (LineEnd::Universal, false, WriteEnd::Other),
+            None if self.writes_crlf() => (LineEnd::Universal, true, WriteEnd::CrLf),
             None => (LineEnd::Universal, true, WriteEnd::AsIs),
             Some("") => (LineEnd::Universal, false, WriteEnd::AsIs),
             Some("\n") => (LineEnd::Lf, false, WriteEnd::AsIs),
@@ -10249,6 +10235,17 @@ impl PyFile {
         done
     }
 
+    /// Whether `\n` goes out as `\r\n` with no `newline` given, which it
+    /// does on Windows. (The standard streams write it as it is.)
+    fn writes_crlf(&self) -> bool {
+        cfg!(windows)
+            && self.io_kind.get() != IoKind::StringIO
+            && self
+                .backend
+                .try_borrow()
+                .map_or(true, |b| matches!(&*b, FileBackend::Disk(_)))
+    }
+
     fn translate_newlines_write(&self, s: &str) -> String {
         match self.newline.borrow().as_deref() {
             Some("\r") => s.replace('\n', "\r"),
@@ -10269,6 +10266,7 @@ impl PyFile {
                     s.to_owned()
                 }
             }
+            None if self.writes_crlf() => s.replace('\n', "\r\n"),
             _ => s.to_owned(),
         }
     }
@@ -12406,17 +12404,10 @@ impl PyFile {
                 let n_chars = s.chars().count();
                 if *pos > buf.len() {
                     let gap = *pos - buf.len();
-                    buf.extend(std::iter::repeat_n('\0', gap));
+                    buf.push_str(&"\0".repeat(gap));
                 }
-                let start = *pos;
-                let tail = &buf[start..];
-                let end_rel = tail
-                    .char_indices()
-                    .nth(n_chars)
-                    .map(|(i, _)| i)
-                    .unwrap_or(tail.len());
-                buf.replace_range(start..start + end_rel, s);
-                *pos = start + s.len();
+                buf.overwrite(*pos, s, n_chars);
+                *pos += s.len();
                 s.len()
             }
             FileBackend::Stdout(sink) => {
@@ -12514,7 +12505,7 @@ impl PyFile {
     /// `StringIO` positions are *character* counts at the Python surface
     /// (CPython addresses the UCS payload directly); the `MemText` backend
     /// stores a byte offset into its UTF-8 buffer, translated at this
-    /// boundary by [`memtext_char_of_byte`]/[`memtext_byte_of_char`].
+    /// boundary by [`crate::text_buf::TextBuf`].
     pub fn position(&self) -> usize {
         // Staged `BufferedWriter` bytes sit logically after the descriptor
         // offset, so `tell()` counts them (CPython's `BufferedWriter.tell`
@@ -12525,7 +12516,7 @@ impl PyFile {
         match &mut *self.backend.borrow_mut() {
             FileBackend::MemBytes { pos, .. } => *pos,
             // Public StringIO positions count characters, not bytes.
-            FileBackend::MemText { data, pos } => memtext_char_of_byte(data, *pos),
+            FileBackend::MemText { data, pos } => data.char_of_byte(*pos),
             FileBackend::Disk(f) => {
                 use std::io::Seek;
                 (f.stream_position().map(|n| n as usize).unwrap_or(0) + pending)
@@ -12547,7 +12538,7 @@ impl PyFile {
         let ahead = self.read_ahead.borrow().pending() + sib_ahead;
         match &mut *self.backend.borrow_mut() {
             FileBackend::MemBytes { pos, .. } => Ok(*pos),
-            FileBackend::MemText { data, pos } => Ok(memtext_char_of_byte(data, *pos)),
+            FileBackend::MemText { data, pos } => Ok(data.char_of_byte(*pos)),
             FileBackend::Disk(f) => {
                 use std::io::Seek;
                 let p = f
@@ -12641,24 +12632,23 @@ impl PyFile {
                 FileBackend::MemText { data, pos } => {
                     // Public positions are in *characters* (CPython
                     // `StringIO`); the stored `pos` stays a byte offset —
-                    // see `memtext_byte_of_char`. Seeking past the end is
+                    // see `TextBuf::byte_of_char`. Seeking past the end is
                     // legal (the next write pads with '\0', one byte per
                     // padded char, so the mapping stays consistent).
-                    let clen = data.chars().count();
                     let new_char = match whence {
                         0 if offset < 0 => {
                             return Err(value_error(format!("Negative seek position {offset}")))
                         }
                         0 => offset as usize,
-                        1 => (memtext_char_of_byte(data, *pos) as isize + offset).max(0) as usize,
-                        2 => (clen as isize + offset).max(0) as usize,
+                        1 => (data.char_of_byte(*pos) as isize + offset).max(0) as usize,
+                        2 => (data.count() as isize + offset).max(0) as usize,
                         _ => {
                             return Err(value_error(format!(
                                 "Invalid whence ({whence}, should be 0, 1 or 2)"
                             )))
                         }
                     };
-                    *pos = memtext_byte_of_char(data, new_char);
+                    *pos = data.byte_of_char(new_char);
                     new_char
                 }
                 // Unix disk descriptors take the lock-serialized `lseek`
@@ -12714,10 +12704,14 @@ impl PyFile {
             FileBackend::MemText { data, pos } => {
                 // `size` counts characters (StringIO); shrink-only and
                 // return the requested size, like the bytes form.
-                let n = size.unwrap_or_else(|| memtext_char_of_byte(data, *pos) as u64) as usize;
-                let cut = memtext_byte_of_char(data, n);
+                let n = size.unwrap_or_else(|| data.char_of_byte(*pos) as u64) as usize;
+                let cut = data.byte_of_char(n);
                 if cut < data.len() {
+                    // (The position, in characters, stays where it is, past
+                    // the new end or not.)
+                    let at = data.char_of_byte(*pos);
                     data.truncate(cut);
+                    *pos = data.byte_of_char(at);
                 }
                 Ok(n as u64)
             }
@@ -12829,7 +12823,7 @@ impl PyFile {
             FileBackend::MemText { data, .. } => Some(if self.mem_bridged.get() {
                 crate::builtins::bridge_to_object(data)
             } else {
-                Object::from_str(data.as_str())
+                Object::from_str(&**data)
             }),
             _ => None,
         }
@@ -12988,7 +12982,10 @@ pub enum FileBackend {
         pos: usize,
     },
     /// In-memory UTF-8 buffer (`io.StringIO`).
-    MemText { data: String, pos: usize },
+    MemText {
+        data: crate::text_buf::TextBuf,
+        pos: usize,
+    },
     /// The interpreter's process stdout sink.
     Stdout(Rc<RefCell<dyn Write + Send + Sync>>),
     /// The interpreter's process stderr sink.
@@ -13608,6 +13605,48 @@ pub enum PyIterator {
     File {
         file: Rc<PyFile>,
     },
+    /// The first steps over a sequence whose lasting cursor needs a copy of
+    /// it: a frozenset's items, or a tuple's, `str`'s, `bytes`', or
+    /// `bytearray`'s read back to front. `next(iter(s))` and a loop left
+    /// early copy nothing; a longer walk turns into the copy's cursor (see
+    /// [`Self::settle`]).
+    Early {
+        /// A `FrozenSet`, walked forward, or the sequence `reversed` got.
+        src: Object,
+        /// The next item's place in a frozenset; for the others, how much of
+        /// `src` is left before the cursor, in items (a `str`'s, in bytes).
+        at: usize,
+        steps: u8,
+    },
+}
+
+/// The steps an [`PyIterator::Early`] takes before it settles.
+const EARLY_STEPS: u8 = 2;
+
+/// The longest sequence that is copied at once: below it a loop's own lanes
+/// from the first step on are worth more than the copy.
+pub(crate) const EARLY_LEN: usize = 256;
+
+/// The item [`PyIterator::Early`]'s next step yields, and where that step
+/// leaves its cursor.
+fn early_step(src: &Object, at: usize) -> Option<(Object, usize)> {
+    if let Object::FrozenSet(s) = src {
+        return s.get_index(at).map(|k| (k.0.clone(), at + 1));
+    }
+    let i = at.checked_sub(1)?;
+    let byte = |b: u8| Object::Int(i64::from(b));
+    Some(match src {
+        Object::Tuple(t) => (t.get(i)?.clone(), i),
+        Object::Bytes(b) => (byte(*b.get(i)?), i),
+        // (Read as it now is, as CPython reads any sequence.)
+        Object::ByteArray(b) => (byte(*b.borrow().get(i)?), i),
+        Object::Str(s) => {
+            let ch = s.get(..at)?.chars().next_back()?;
+            (Object::from_char(ch), at - ch.len_utf8())
+        }
+        Object::WStr(cps) => (Object::str_from_codepoints(vec![*cps.get(i)?]), i),
+        _ => return None,
+    })
 }
 
 /// The empty store an exhausted list or reverse iterator detaches to:
@@ -13641,6 +13680,93 @@ fn enumerate_index(count: &mut i64, count_big: &mut Option<Box<BigInt>>) -> Obje
 }
 
 impl PyIterator {
+    /// An iterator over the sequence `src` from its end (`src` one of the
+    /// kinds [`Self::Early`] names).
+    pub(crate) fn early_reversed(src: Object) -> Self {
+        let at = match &src {
+            Object::Tuple(t) => t.len(),
+            Object::Bytes(b) => b.len(),
+            Object::ByteArray(b) => b.borrow().len(),
+            Object::Str(s) => s.len(),
+            Object::WStr(cps) => cps.len(),
+            _ => 0,
+        };
+        PyIterator::Early { src, at, steps: 0 }
+    }
+
+    /// Whether this is what `reversed(seq)` returned.
+    pub(crate) fn is_reversed(&self) -> bool {
+        match self {
+            PyIterator::Reversed { .. } => true,
+            PyIterator::Early { src, .. } => !matches!(src, Object::FrozenSet(_)),
+            _ => false,
+        }
+    }
+
+    /// Turn an [`Self::Early`] into the cursor over a copy that the loops'
+    /// own lanes step (a `bytearray`, which may change, keeps being read
+    /// where it is). Any other iterator is left as it is.
+    pub(crate) fn settle(&mut self) {
+        let PyIterator::Early { src, at, .. } = &*self else {
+            return;
+        };
+        let at = *at;
+        let settled = match src {
+            Object::ByteArray(_) => return,
+            Object::FrozenSet(s) => PyIterator::List {
+                items: Rc::new(RefCell::new(s.iter().map(|k| k.0.clone()).collect())),
+                index: at,
+                owner: None,
+            },
+            src => {
+                let items: Vec<Object> = match src {
+                    Object::Tuple(t) => t.get(..at).unwrap_or(&[]).to_vec(),
+                    Object::Bytes(b) => b
+                        .get(..at)
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|&b| Object::Int(i64::from(b)))
+                        .collect(),
+                    Object::Str(s) => s
+                        .get(..at)
+                        .unwrap_or("")
+                        .chars()
+                        .map(Object::from_char)
+                        .collect(),
+                    Object::WStr(cps) => cps
+                        .get(..at)
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|&c| Object::str_from_codepoints(vec![c]))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                PyIterator::Reversed {
+                    index: items.len() as i64 - 1,
+                    items: Rc::new(RefCell::new(items)),
+                    owner: None,
+                }
+            }
+        };
+        // (The copy holds every item, so the sequence's release runs
+        // nothing.)
+        *self = settled;
+    }
+
+    /// The sequence of an [`Self::Early`] from `reversed`, and the index of
+    /// its next item (-1 past the last).
+    pub(crate) fn early_place(&self) -> Option<(Object, i64)> {
+        let PyIterator::Early { src, at, .. } = self else {
+            return None;
+        };
+        let left = match src {
+            Object::FrozenSet(_) => return None,
+            Object::Str(s) => s.get(..*at).map_or(0, |s| s.chars().count()),
+            _ => *at,
+        };
+        Some((src.clone(), left as i64 - 1))
+    }
+
     /// Whether the next step runs no code, whatever it finds: one of a
     /// built-in container's own cursors, whose end lets go of no container
     /// that nothing else holds.
@@ -13918,6 +14044,25 @@ impl PyIterator {
                     None => None,
                 }
             }
+            PyIterator::Early { src, at, steps } => {
+                let Some((v, next)) = early_step(src, *at) else {
+                    // (A frozenset's end stays the end; the others' too,
+                    // `bytearray`s that grow included.)
+                    // The sequence is let go, as CPython lets it go: no
+                    // `__setstate__` starts it over.
+                    if !matches!(src, Object::FrozenSet(_)) {
+                        *at = 0;
+                        *src = Object::new_bytes(Vec::new());
+                    }
+                    return None;
+                };
+                *at = next;
+                *steps = steps.saturating_add(1);
+                if *steps == EARLY_STEPS {
+                    self.settle();
+                }
+                Some(v)
+            }
             PyIterator::Reversed {
                 items,
                 index,
@@ -13977,6 +14122,7 @@ impl PyIterator {
                         .try_borrow()
                         .is_ok_and(|v| (*index as usize) < v.len())
             }
+            PyIterator::Early { src, at, .. } => early_step(src, *at).is_some(),
             PyIterator::Enumerate { inner, .. } | PyIterator::Shared(inner) => {
                 inner.try_borrow().is_ok_and(|i| i.pure_ready())
             }
@@ -14510,6 +14656,10 @@ impl PyIterator {
                 | PyIterator::DictKeys { .. }
                 | PyIterator::Set { .. }
                 | PyIterator::Reversed { .. }
+                | PyIterator::Early {
+                    src: Object::Tuple(_) | Object::FrozenSet(_),
+                    ..
+                }
                 | PyIterator::Enumerate { .. }
                 | PyIterator::Shared(_)
                 | PyIterator::KeepAlive { .. }
@@ -14549,6 +14699,7 @@ impl PyIterator {
                     visit(v);
                 }
             }
+            PyIterator::Early { src, .. } => visit(src),
             PyIterator::DictKeys { dict, owner, .. } => {
                 // A live cursor: the iterator holds only the *dict* (a
                 // shared `Rc`), so the cycle edge to subtract is
@@ -14901,6 +15052,14 @@ impl PyIterator {
                 Some(items.borrow().len().saturating_sub(*index))
             }
             PyIterator::Tuple { items, index } => Some(items.len().saturating_sub(*index)),
+            PyIterator::Early { src, at, .. } => Some(match src {
+                Object::FrozenSet(s) => s.len().saturating_sub(*at),
+                Object::Str(s) => s.get(..*at).map_or(0, |s| s.chars().count()),
+                // (None left once it's shorter than that, as `reversed`
+                // counts.)
+                Object::ByteArray(b) if b.borrow().len() < *at => 0,
+                _ => *at,
+            }),
             PyIterator::Str { s, index } => Some(s[(*index).min(s.len())..].chars().count()),
             PyIterator::DictKeys {
                 dict,
@@ -15167,6 +15326,14 @@ impl PyIterator {
                 .skip(*index)
                 .map(|k| k.0.clone())
                 .collect(),
+            PyIterator::Early { src, at, .. } => {
+                let (mut at, mut out) = (*at, Vec::new());
+                while let Some((v, next)) = early_step(src, at) {
+                    out.push(v);
+                    at = next;
+                }
+                out
+            }
             PyIterator::Reversed { items, index, .. } => {
                 // Not-yet-yielded values, in yield order: items[index]..items[0].
                 let items = items.borrow();
@@ -16083,16 +16250,10 @@ impl Object {
                 Ok(false)
             }
             Object::List(items) => {
-                // Snapshot strong refs: a user `__eq__` may mutate this list
-                // mid-scan (CPython re-checks bounds each step), so we must
-                // not hold the borrow across the comparison.
-                let snapshot = items.borrow().clone();
-                for x in &snapshot {
-                    if member_eq(x, item)? {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
+                // (Each item read as the comparison before it left the list,
+                // with no borrow held while an `__eq__` runs.)
+                let found = crate::builtins::list_find_live(items, item, 0, usize::MAX)?;
+                Ok(found.is_some())
             }
             Object::Str(haystack) => match item {
                 // Short-needle search without the two-way searcher's
@@ -16387,6 +16548,13 @@ impl Object {
                 })
             }
             Object::FrozenSet(s) => {
+                if s.len() > EARLY_LEN {
+                    return Ok(PyIterator::Early {
+                        src: self.clone(),
+                        at: 0,
+                        steps: 0,
+                    });
+                }
                 let items: Vec<Object> = s.iter().map(|k| k.0.clone()).collect();
                 Ok(PyIterator::List {
                     items: Rc::new(RefCell::new(items)),
@@ -16583,7 +16751,7 @@ impl Object {
             // iterator name (`try_borrow` in case the cursor is mid-step).
             Object::Iter(it) => match it.try_borrow().as_deref() {
                 Ok(PyIterator::Enumerate { .. }) => "enumerate",
-                Ok(PyIterator::Reversed { .. }) => "reversed",
+                Ok(c) if c.is_reversed() => "reversed",
                 _ => "iterator",
             },
             Object::Slice(_) => "slice",
@@ -19464,9 +19632,13 @@ fn bytes_membership(haystack: &[u8], item: &Object) -> Result<bool, RuntimeError
                 Err(value_error("byte must be in range(0, 256)"))
             }
         }
-        _ => Err(type_error(
-            "a bytes-like object is required, not '".to_owned() + item.type_name() + "'",
-        )),
+        _ => match item.as_bytes_view() {
+            Some(needle) => Ok(bytes_contains(haystack, &needle)),
+            None => Err(type_error(format!(
+                "a bytes-like object is required, not '{}'",
+                item.type_name_owned()
+            ))),
+        },
     }
 }
 
@@ -20092,6 +20264,32 @@ impl Object {
             Object::Bytes(b) => Some(f(b)),
             Object::ByteArray(b) => Some(f(&b.borrow())),
             Object::MemoryView(mv) => Some(mv.with_bytes(f)),
+            _ => self.exported_view().map(|mv| mv.with_bytes(f)),
+        }
+    }
+
+    /// A view of what an instance exports as its buffer (an `mmap`, an
+    /// `array`, a `ctypes` structure, a class with `__buffer__`, or a
+    /// subclass of a bytes type). `None` for any other value, or if the
+    /// export fails.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn exported_view(&self) -> Option<Rc<PyMemoryView>> {
+        if !matches!(self, Object::Instance(_)) {
+            return None;
+        }
+        let ptr = crate::vm_singletons::current_interpreter_ptr()?;
+        // SAFETY: published by an enclosing VM frame still live on this
+        // thread; the GIL keeps the access exclusive.
+        let interp = unsafe { &mut *ptr };
+        let globals = interp.builtins_dict();
+        match interp.memoryview_from_object_and_flags(self, 0, &globals) {
+            Ok(Some(Object::MemoryView(mv))) => Some(mv),
+            // (An `mmap`, or an extension's object: no Python hook.)
+            Ok(None) => match crate::builtins::b_memoryview(std::slice::from_ref(self)) {
+                Ok(Object::MemoryView(mv)) => Some(mv),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -20099,24 +20297,25 @@ impl Object {
     /// This value's bytes for a caller that only reads them: a `bytes`
     /// object's own, borrowed; a copy of a `bytearray`'s or a
     /// `memoryview`'s (which can change, or be borrowed, while the caller
-    /// works). `None` for any other type.
+    /// works), or of what else exports a buffer. `None` for any other type.
     pub fn bytes_cow(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
         match self {
             Object::Bytes(b) => Some(std::borrow::Cow::Borrowed(&b[..])),
             Object::ByteArray(b) => Some(std::borrow::Cow::Owned(b.borrow().clone())),
             Object::MemoryView(mv) => Some(std::borrow::Cow::Owned(mv.to_bytes())),
-            _ => None,
+            _ => self.as_bytes_view().map(std::borrow::Cow::Owned),
         }
     }
 
     /// Try to view this value as bytes (works for `bytes`, `bytearray`,
-    /// and contiguous `memoryview`). Returns `None` for any other type.
+    /// contiguous `memoryview`, and whatever exports a buffer). Returns
+    /// `None` for any other type.
     pub fn as_bytes_view(&self) -> Option<Vec<u8>> {
         match self {
             Object::Bytes(b) => Some(b.to_vec()),
             Object::ByteArray(b) => Some(b.borrow().clone()),
             Object::MemoryView(mv) => Some(mv.to_bytes()),
-            _ => None,
+            _ => self.exported_view().map(|mv| mv.to_bytes()),
         }
     }
 }

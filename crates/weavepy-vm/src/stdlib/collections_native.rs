@@ -712,7 +712,10 @@ fn plain_eq(item: &Object, x: &Object) -> Option<bool> {
     if item.is_same(x) {
         return Some(true);
     }
-    (plain(item) && plain(x)).then(|| item.eq_value(x))
+    if plain(item) && plain(x) {
+        return Some(item.eq_value(x));
+    }
+    crate::plain_compare(item, x, weavepy_compiler::CompareKind::Eq)
 }
 
 /// `_plain_find(items, x, start, stop)`: the first index in
@@ -1287,20 +1290,33 @@ fn rotate_in(d: &mut Vec<Object>, h: usize, n: i64) -> Option<usize> {
             h += slack;
         }
         let end = d.len();
-        // (The last `right` items trade places, as one block, with the
-        // free slots just before the head.)
-        let (front, back) = d.split_at_mut(end - right);
-        front[h - right..h].swap_with_slice(back);
-        d.truncate(end - right);
+        // SAFETY: the last `right` items move, as one block, to the slots
+        // just before the head, which hold `None` (nothing to release), and
+        // the vector then ends before their old places. The two ranges lie
+        // on either side of the middle of the items.
+        unsafe {
+            let base = d.as_mut_ptr();
+            d.set_len(end - right);
+            std::ptr::copy_nonoverlapping(base.add(end - right), base.add(h - right), right);
+        }
         Some(h - right)
     } else {
         let left = len - right;
         // (The first `left` items trade places, as one block, with free
         // slots added at the end.)
         let end = d.len();
-        d.resize(end + left, Object::None);
-        let (front, back) = d.split_at_mut(end);
-        front[h..h + left].swap_with_slice(back);
+        d.reserve(left);
+        // SAFETY: the first `left` items move, as one block, to the room
+        // just reserved past the end, and `None` is written over their old
+        // places before the vector takes the new ones in.
+        unsafe {
+            let base = d.as_mut_ptr();
+            std::ptr::copy_nonoverlapping(base.add(h), base.add(end), left);
+            for i in h..h + left {
+                base.add(i).write(Object::None);
+            }
+            d.set_len(end + left);
+        }
         h += left;
         if h >= 32 && h * 2 >= d.len() {
             d.drain(..h);
