@@ -412,17 +412,3 @@ pub unsafe extern "C" fn Py_FrozenMain(_argc: c_int, _argv: *mut *mut libc::c_ch
 pub unsafe extern "C" fn PyInterpreterState_GetID(_interp: *mut c_void) -> i64 {
     0
 }
-
-/// `PyGC_Enable()` / `PyGC_Disable()` — return the *previous* enabled flag.
-/// WeavePy's collector isn't toggled through this C entry; report "was
-/// enabled" (1) so Cython's save/restore bookkeeping is internally
-/// consistent, and otherwise no-op.
-#[no_mangle]
-pub unsafe extern "C" fn PyGC_Enable() -> c_int {
-    1
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn PyGC_Disable() -> c_int {
-    1
-}

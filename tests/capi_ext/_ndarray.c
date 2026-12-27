@@ -343,7 +343,8 @@ static PyType_Spec NDArrayIter_spec = {
     "_ndarray.NDArrayIter",
     0,
     0,
-    Py_TPFLAGS_DEFAULT,
+    /* (Its objects keep their C state in an attribute.) */
+    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_MANAGED_DICT,
     NDArrayIter_slots,
 };
 
@@ -469,7 +470,7 @@ static PyType_Spec NDArray_spec = {
     "_ndarray.NDArray",
     0,
     0,
-    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE | Py_TPFLAGS_MANAGED_DICT,
     NDArray_slots,
 };
 

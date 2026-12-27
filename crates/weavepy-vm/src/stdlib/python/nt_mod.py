@@ -48,6 +48,13 @@ for _name in (
     "_getfinalpathname",
     "_getvolumepathname",
     "_getdiskusage",
+    "_add_dll_directory",
+    "_remove_dll_directory",
+    "_LOAD_LIBRARY_SEARCH_DEFAULT_DIRS",
+    "_LOAD_LIBRARY_SEARCH_APPLICATION_DIR",
+    "_LOAD_LIBRARY_SEARCH_SYSTEM32",
+    "_LOAD_LIBRARY_SEARCH_USER_DIRS",
+    "_LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR",
 ):
     if hasattr(_os, _name):
         globals()[_name] = getattr(_os, _name)

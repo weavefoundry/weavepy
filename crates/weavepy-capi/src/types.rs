@@ -3779,6 +3779,8 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
     let mut getset_pairs: Vec<(String, Object)> = Vec::new();
     let mut member_pairs: Vec<(String, Object)> = Vec::new();
     let mut vectorcall_offset = 0;
+    // Whether an instance has a `__dict__` (see `PyType_Ready`, below).
+    let mut dict_room = spec_ref.flags & (1 << 4) != 0;
     let mut doc: Option<String> = None;
     if !slot_ptr.is_null() {
         loop {
@@ -3813,8 +3815,11 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
                 }
                 x if x == crate::slottable::Py_tp_members => {
                     if !slot.pfunc.is_null() {
-                        vectorcall_offset =
-                            unsafe { crate::getset::vectorcall_offset(slot.pfunc.cast()) };
+                        let at = |name| unsafe {
+                            crate::getset::special_offset(slot.pfunc.cast(), name)
+                        };
+                        vectorcall_offset = at(c"__vectorcalloffset__");
+                        dict_room |= at(c"__dictoffset__") != 0;
                         member_pairs.extend(unsafe {
                             crate::getset::collect_members(
                                 slot.pfunc as *mut crate::getset::PyMemberDef,
@@ -3879,6 +3884,9 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
         }
     };
     ty.from_c_spec.set(true);
+    if !dict_room {
+        weavepy_vm::types::forbid_dict(&ty);
+    }
     if let Some(meta) = unsafe { bridge_or_ready(metaclass) } {
         ty.set_metaclass(meta);
     }

@@ -232,6 +232,8 @@ pub(crate) struct Seeded {
     /// Those that were asleep and went out to C again since the last call
     /// into C returned.
     woken: Vec<usize>,
+    /// How many times [`Self::of_c_alone`] was asked.
+    naps: u32,
 }
 
 impl Seeded {
@@ -460,6 +462,46 @@ impl Seeded {
             unsafe { self.may_sleep(place) };
         }
         self.publish();
+    }
+
+    /// The lists whose sides agree and to which nothing but their structs
+    /// refers on the VM's side. One that came back from that is left for
+    /// twice as long each time.
+    ///
+    /// # Safety
+    /// As [`Self::items_agree`]'s.
+    pub(crate) unsafe fn of_c_alone(&mut self) -> Vec<usize> {
+        self.naps = self.naps.wrapping_add(1);
+        let naps = self.naps;
+        let alone = |p: usize| {
+            let p = p as *mut PyObject;
+            let pre = unsafe { &*prefix_of(p) };
+            pre.kept_by_dicts == 0
+                && unsafe { (*p).ob_refcnt } > 0
+                && pre.destructor.is_none()
+                && pre.user_data.is_null()
+                && naps.trailing_zeros() >= u32::from(pre.sheds.min(6))
+                && matches!(&pre.obj, Object::List(rc)
+                    if weavepy_vm::sync::Rc::strong_count(rc) == 1)
+        };
+        let settled = self.settled[..self.awake].iter().filter(|s| {
+            alone(s.p) && unsafe { s.buffer_agrees() && (s.still_watched() || s.items_agree()) }
+        });
+        let loose = self.loose.iter().copied().filter(|&p| {
+            let Some(st) = self.lists.get(&p).filter(|_| alone(p)) else {
+                return false;
+            };
+            let p = p as *mut PyObject;
+            let Object::List(rc) = (unsafe { &(*prefix_of(p)).obj }) else {
+                return false;
+            };
+            let Ok(items) = rc.try_borrow() else {
+                return false;
+            };
+            st.rc_fp == Some(crate::mirror::digest_objects(items.iter()))
+                && st.c_ptrs == unsafe { crate::mirror::list_ptr_snapshot(p) }
+        });
+        settled.map(|s| s.p).chain(loose).collect()
     }
 
     /// The struct `p` of a list goes out to C.

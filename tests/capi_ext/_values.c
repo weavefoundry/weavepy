@@ -12,6 +12,7 @@
  */
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
+#include <errno.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2808,18 +2809,357 @@ values_spare(PyObject *Py_UNUSED(m), PyObject *args)
     return Py_BuildValue("(Ni)", o, found);
 }
 
+/* ---- Full: a type from a spec with every slot that C calls for an operation ---- */
+
+static PyTypeObject *Full;
+
+static PyObject *
+full_new(PyTypeObject *type, PyObject *args, PyObject *Py_UNUSED(kwds))
+{
+    long n;
+    if (!PyArg_ParseTuple(args, "l", &n)) {
+        return NULL;
+    }
+    spare *o = (spare *)type->tp_alloc(type, 0);
+    if (o != NULL) {
+        o->n = n;
+    }
+    return (PyObject *)o;
+}
+
+static void
+full_dealloc(PyObject *o)
+{
+    PyTypeObject *type = Py_TYPE(o);
+    type->tp_free(o);
+    Py_DECREF(type);
+}
+
+static PyObject *
+full_get(PyObject *o, PyObject *key)
+{
+    if (key == Py_None) {
+        PyErr_SetString(PyExc_KeyError, "none");
+        return NULL;
+    }
+    return Py_BuildValue("(slO)", "get", ((spare *)o)->n, key);
+}
+
+static int
+full_set(PyObject *o, PyObject *key, PyObject *v)
+{
+    if (v == NULL) {
+        PyErr_SetString(PyExc_TypeError, "not to be deleted");
+        return -1;
+    }
+    long n = PyLong_AsLong(v);
+    if (n == -1 && PyErr_Occurred()) {
+        return -1;
+    }
+    ((spare *)o)->n = n;
+    return 0;
+}
+
+static Py_ssize_t
+full_len(PyObject *o)
+{
+    long n = ((spare *)o)->n;
+    if (n < 0) {
+        PyErr_SetString(PyExc_ValueError, "less than nothing");
+        return -1;
+    }
+    return n;
+}
+
+static int
+full_true(PyObject *o)
+{
+    return ((spare *)o)->n != 3;
+}
+
+static Py_hash_t
+full_hash(PyObject *o)
+{
+    return ((spare *)o)->n + 1000;
+}
+
+static PyObject *
+full_repr(PyObject *o)
+{
+    return PyUnicode_FromFormat("Full(%ld)", ((spare *)o)->n);
+}
+
+static PyObject *
+full_str(PyObject *o)
+{
+    return PyUnicode_FromFormat("full %ld", ((spare *)o)->n);
+}
+
+static PyObject *
+full_iter(PyObject *o)
+{
+    PyObject *t = Py_BuildValue("(ll)", ((spare *)o)->n, 5L), *it = t ? PyObject_GetIter(t) : NULL;
+    Py_XDECREF(t);
+    return it;
+}
+
+/* Says which side it was asked for, and declines a list. */
+static PyObject *
+full_add(PyObject *a, PyObject *b)
+{
+    if (PyList_Check(a) || PyList_Check(b)) {
+        Py_RETURN_NOTIMPLEMENTED;
+    }
+    int left = PyObject_TypeCheck(a, Full);
+    return Py_BuildValue("(sO)", left ? "left" : "right", left ? b : a);
+}
+
+static PyType_Slot full_slots[] = {
+    {Py_tp_new, full_new},
+    {Py_tp_dealloc, full_dealloc},
+    {Py_mp_subscript, full_get},
+    {Py_mp_ass_subscript, full_set},
+    {Py_mp_length, full_len},
+    {Py_sq_contains, spare_contains},
+    {Py_nb_bool, full_true},
+    {Py_nb_add, full_add},
+    {Py_tp_hash, full_hash},
+    {Py_tp_repr, full_repr},
+    {Py_tp_str, full_str},
+    {Py_tp_iter, full_iter},
+    {0, NULL},
+};
+
+static PyType_Spec full_spec = {
+    "_values.Full", sizeof(spare), 0, Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, full_slots,
+};
+
+/* op(name, a, b, c): what the function of the API for it answers. */
+static PyObject *
+values_op(PyObject *Py_UNUSED(m), PyObject *const *args, Py_ssize_t n)
+{
+    const char *name = PyUnicode_AsUTF8(args[0]);
+    PyObject *a = args[1], *b = n > 2 ? args[2] : NULL, *c = n > 3 ? args[3] : NULL;
+    Py_ssize_t i;
+#define IS(s) (strcmp(name, s) == 0)
+#define ANSWER(e) do { i = (e); return i == -1 && PyErr_Occurred() ? NULL : PyLong_FromSsize_t(i); } while (0)
+    if (IS("get")) return PyObject_GetItem(a, b);
+    if (IS("set")) ANSWER(PyObject_SetItem(a, b, c));
+    if (IS("in")) ANSWER(PySequence_Contains(a, b));
+    if (IS("len")) ANSWER(PyObject_Size(a));
+    if (IS("true")) ANSWER(PyObject_IsTrue(a));
+    if (IS("hash")) ANSWER(PyObject_Hash(a));
+    if (IS("str")) return PyObject_Str(a);
+    if (IS("repr")) return PyObject_Repr(a);
+    if (IS("iter")) return PyObject_GetIter(a);
+    if (IS("add")) return PyNumber_Add(a, b);
+    if (IS("long")) return Py_BuildValue("(NN)", PyLong_FromLong(PyLong_AsLong(a)),
+                                         PyLong_FromLong(-7));
+#undef ANSWER
+#undef IS
+    return PyErr_Format(PyExc_ValueError, "no %s", name);
+}
+
+/* ---- Functions that the stable ABI keeps, by the names that wheels compiled
+ * with older headers call them ---- */
+
+extern int _PyArg_ParseTuple_SizeT(PyObject *, const char *, ...);
+extern int _PyArg_ParseTupleAndKeywords_SizeT(PyObject *, PyObject *, const char *,
+                                              char **, ...);
+extern PyObject *_Py_BuildValue_SizeT(const char *, ...);
+extern PyObject *_PyObject_CallFunction_SizeT(PyObject *, const char *, ...);
+extern PyObject *_PyObject_CallMethod_SizeT(PyObject *, const char *, const char *, ...);
+extern int PyObject_AsReadBuffer(PyObject *, const void **, Py_ssize_t *);
+extern int PyObject_AsWriteBuffer(PyObject *, void **, Py_ssize_t *);
+extern int PyObject_CheckReadBuffer(PyObject *);
+
+/* old(name, ...): what the function of that name gives. */
+static PyObject *
+values_old(PyObject *Py_UNUSED(m), PyObject *args)
+{
+    const char *name;
+    PyObject *a = NULL, *b = NULL, *c = NULL, *result = NULL;
+    if (!PyArg_ParseTuple(args, "s|OOO", &name, &a, &b, &c)) {
+        return NULL;
+    }
+#define OLD(text) (strcmp(name, text) == 0)
+    if (OLD("parse")) {
+        const char *data;
+        Py_ssize_t size;
+        int i;
+        if (!_PyArg_ParseTuple_SizeT(a, "is#:parse", &i, &data, &size)) {
+            return NULL;
+        }
+        return _Py_BuildValue_SizeT("(ns#)", (Py_ssize_t)i + size, data, size);
+    }
+    if (OLD("keywords")) {
+        static char *names[] = {"first", "second", NULL};
+        int first, second = 5;
+        if (!_PyArg_ParseTupleAndKeywords_SizeT(a, b, "i|i:keywords", names, &first,
+                                                &second)) {
+            return NULL;
+        }
+        return PyLong_FromLong(first * 100L + second);
+    }
+    if (OLD("call")) {
+        return _PyObject_CallFunction_SizeT(a, "is#", 3, "abc", (Py_ssize_t)2);
+    }
+    if (OLD("method")) {
+        return _PyObject_CallMethod_SizeT(a, "replace", "s#s#", "ab", (Py_ssize_t)1, "xyz",
+                                          (Py_ssize_t)2);
+    }
+    if (OLD("read")) {
+        const void *data;
+        Py_ssize_t size;
+        if (PyObject_AsReadBuffer(a, &data, &size) < 0) {
+            return NULL;
+        }
+        return PyBytes_FromStringAndSize(data, size);
+    }
+    if (OLD("write")) {
+        void *data;
+        Py_ssize_t size;
+        if (PyObject_AsWriteBuffer(a, &data, &size) < 0) {
+            return NULL;
+        }
+        memset(data, 'w', (size_t)size);
+        return Py_NewRef(a);
+    }
+    if (OLD("readable")) {
+        return PyBool_FromLong(PyObject_CheckReadBuffer(a));
+    }
+    if (OLD("errno")) {
+        errno = (int)PyLong_AsLong(b);
+        return c ? PyErr_SetFromErrnoWithFilenameObjects(a, c, c) : PyErr_SetFromErrno(a);
+    }
+    if (OLD("errno_name")) {
+        errno = ENOENT;
+        return PyErr_SetFromErrnoWithFilename(a, "some.txt");
+    }
+    if (OLD("errno_object")) {
+        errno = ENOENT;
+        return PyErr_SetFromErrnoWithFilenameObject(a, b);
+    }
+    if (OLD("file")) {
+        if (PyFile_WriteObject(b, a, 0) < 0 || PyFile_WriteString(" and ", a) < 0 ||
+            PyFile_WriteObject(b, a, Py_PRINT_RAW) < 0) {
+            return NULL;
+        }
+        Py_RETURN_NONE;
+    }
+    if (OLD("line")) {
+        return PyFile_GetLine(a, (int)PyLong_AsLong(b));
+    }
+    if (OLD("cfunction")) {
+        PyCFunction f = PyCFunction_GetFunction(a);
+        if (f == NULL) {
+            return NULL;
+        }
+        PyObject *self = PyCFunction_GetSelf(a);
+        return Py_BuildValue("(NiO)", PyBool_FromLong(f == values_old),
+                             PyCFunction_GetFlags(a), self ? self : Py_None);
+    }
+    if (OLD("interpreter")) {
+        PyInterpreterState *it = PyThreadState_GetInterpreter(PyThreadState_Get());
+        return PyBool_FromLong(it == PyInterpreterState_Get() &&
+                               it == PyInterpreterState_Head() &&
+                               PyInterpreterState_Next(it) == NULL);
+    }
+    if (OLD("collector")) {
+        int before = PyGC_Disable(), off = PyGC_IsEnabled(), was = PyGC_Enable();
+        return Py_BuildValue("(iiii)", before, off, was, PyGC_IsEnabled());
+    }
+    if (OLD("partition")) {
+        return Py_BuildValue("(NN)", PyUnicode_Partition(a, b), PyUnicode_RPartition(a, b));
+    }
+    if (OLD("code")) {
+        return PyCode_GetCode((PyCodeObject *)a);
+    }
+    if (OLD("sys")) {
+        const char *key = PyUnicode_AsUTF8(a);
+        return key && PySys_SetObject(key, b) == 0 ? Py_NewRef(Py_None) : NULL;
+    }
+    if (OLD("wide")) {
+        Py_ssize_t size;
+        wchar_t *text = PyUnicode_AsWideCharString(a, &size);
+        if (text) {
+            result = Py_BuildValue("(NN)", PyUnicode_FromWideChar(text, size),
+                                   PyUnicode_FromWideChar(text, -1));
+            PyMem_Free(text);
+        }
+        return result;
+    }
+#undef OLD
+    return PyErr_Format(PyExc_ValueError, "no %s", name);
+}
+
+/* What `count` adds to, with nothing but one of the locks to keep threads
+ * apart. */
+static PyMutex mutex;
+static PyThread_type_lock thread_lock;
+static volatile long total;
+
+/* count(kind, times): adds 1 so many times without the GIL, in steps that
+ * another thread could spoil. */
+static PyObject *
+values_count(PyObject *Py_UNUSED(m), PyObject *args)
+{
+    int kind;
+    long times;
+    if (!PyArg_ParseTuple(args, "il", &kind, &times)) {
+        return NULL;
+    }
+    if (thread_lock == NULL && (thread_lock = PyThread_allocate_lock()) == NULL) {
+        return PyErr_NoMemory();
+    }
+    Py_BEGIN_ALLOW_THREADS
+    for (long i = 0; i < times; i++) {
+        if (kind) {
+            PyMutex_Lock(&mutex);
+        } else {
+            PyThread_acquire_lock(thread_lock, WAIT_LOCK);
+        }
+        long before = total;
+        for (volatile int spin = 0; spin < 20; spin++) {
+        }
+        total = before + 1;
+        if (kind) {
+            PyMutex_Unlock(&mutex);
+        } else {
+            PyThread_release_lock(thread_lock);
+        }
+    }
+    Py_END_ALLOW_THREADS
+    return PyLong_FromLong(total);
+}
+
+/* The list that `start` made or `hold` was given, for Python. */
+static PyObject *
+values_held(PyObject *Py_UNUSED(m), PyObject *Py_UNUSED(none))
+{
+    return Py_XNewRef(growing);
+}
+
 static int
 add_spares(PyObject *m)
 {
     Spare = (PyTypeObject *)PyType_FromSpec(&spare_spec);
     Alone = (PyTypeObject *)PyType_FromSpec(&alone_spec);
-    return Spare == NULL || Alone == NULL ? -1 : 0;
+    Full = (PyTypeObject *)PyType_FromSpec(&full_spec);
+    return Spare == NULL || Alone == NULL || Full == NULL ||
+                   PyModule_AddObjectRef(m, "Full", (PyObject *)Full) < 0
+               ? -1
+               : 0;
 }
 
 static PyMethodDef values_methods[] = {
     {"vectored", values_vectored, METH_O, NULL},
     {"spare", values_spare, METH_VARARGS, NULL},
     {"gone", values_gone, METH_NOARGS, NULL},
+    {"op", FAST(values_op), METH_FASTCALL, NULL},
+    {"held", values_held, METH_NOARGS, NULL},
+    {"old", values_old, METH_VARARGS, NULL},
+    {"count", values_count, METH_VARARGS, NULL},
     {"risen", values_risen, METH_NOARGS, NULL},
     {"named", FAST(values_named), METH_VARARGS | METH_KEYWORDS, NULL},
     {"quick", FAST(values_quick), METH_FASTCALL | METH_KEYWORDS, NULL},

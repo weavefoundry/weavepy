@@ -11,7 +11,10 @@
 
 use weavepy_vm::object::Object;
 
+use weavepy_vm::fasthash::FxHashMap;
+
 use crate::layout;
+use crate::lock::GilMutex;
 use crate::mirror::{self, prefix_of};
 use crate::object::{PyObject, PySsizeT};
 use crate::stock::Stock;
@@ -222,6 +225,51 @@ pub(crate) fn new_list(n: usize) -> *mut PyObject {
     p
 }
 
+/// The VM's lists, empty, of the lists that are C's alone meanwhile. (Python
+/// code may have asked for the `id` of one, and finds it again.)
+static HUSKS: GilMutex<Option<FxHashMap<usize, Object>>> = GilMutex::new(None);
+
+/// Let the list `p` be a bare one from now on.
+///
+/// # Safety
+/// `p` must be the struct of a `list` with a list of the VM's to which
+/// nothing else refers, and whose items agree with the buffer.
+pub(crate) unsafe fn shed(p: *mut PyObject) {
+    let pre = unsafe { prefix_of(p) };
+    let items = match unsafe { &(*pre).obj } {
+        Object::List(rc) => std::mem::take(&mut *rc.borrow_mut()),
+        _ => return,
+    };
+    unsafe {
+        mirror::detach_list(p);
+        (*pre).list_mint = None;
+        (*pre).plain = None;
+        (*pre).asleep = false;
+        (*pre).shared = false;
+        (*pre).husk = true;
+        (*pre).sheds = (*pre).sheds.saturating_add(1);
+        let list = std::mem::replace(&mut (*pre).obj, Object::None);
+        if let Ok(mut g) = HUSKS.lock() {
+            g.get_or_insert_with(FxHashMap::default)
+                .insert(p as usize, list);
+        }
+    }
+    // (The buffer has a reference to each.)
+    drop(items);
+}
+
+/// The list that [`shed`] put by for `p`, if it did.
+///
+/// # Safety
+/// `p` must have a prefix, which is intact.
+#[inline]
+pub(crate) unsafe fn husk_of(p: *mut PyObject) -> Option<Object> {
+    if !std::mem::take(unsafe { &mut (*prefix_of(p)).husk }) {
+        return None;
+    }
+    HUSKS.lock().ok()?.as_mut()?.remove(&(p as usize))
+}
+
 /// Release the list `p` that no one refers to any more, whose items are the
 /// caller's now if `emptied`. False, with nothing done, if it isn't a bare
 /// one.
@@ -251,6 +299,8 @@ unsafe fn end_list(p: *mut PyObject, emptied: bool) -> bool {
         }
     }
     unsafe { (*(p as *mut layout::PyVarObject)).ob_size = 0 };
+    drop(unsafe { husk_of(p) });
+    unsafe { (*pre).sheds = 0 };
     if unsafe { (*pre).aux_size } <= SLOTS_KEPT * std::mem::size_of::<*mut PyObject>() {
         if SPARE_LISTS.push(p) {
             return true;
@@ -273,7 +323,7 @@ pub(crate) unsafe fn release_list(p: *mut PyObject) -> bool {
 /// # Safety
 /// As for [`release`].
 pub(crate) unsafe fn take_list(p: *mut PyObject) -> Option<Object> {
-    if !unsafe { is_bare_list(p) } {
+    if !unsafe { is_bare_list(p) && !(*prefix_of(p)).husk } {
         return None;
     }
     let n = unsafe { (*(p as *mut layout::PyVarObject)).ob_size }.max(0) as usize;

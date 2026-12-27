@@ -553,20 +553,179 @@ pub fn raw_unicode_escape_decode(
 /// (CPython's `Lib/encodings/*.py` tables use `'\ufffe'` the same way).
 pub const CHARMAP_UNDEFINED: u32 = 0xFFFE;
 
-/// Charmap decode: `table[b]` is the code point for byte `b`,
-/// [`CHARMAP_UNDEFINED`] marks an unmapped position. Runs the full error
-/// handler protocol (codec name `'charmap'`, like CPython's
-/// `charmap_decode`).
+/// How many bytes at the start of `data` are ASCII.
+fn ascii_run(data: &[u8]) -> usize {
+    let mut n = 0;
+    for chunk in data.as_chunks::<8>().0 {
+        let word = u64::from_le_bytes(*chunk);
+        let high = word & 0x8080_8080_8080_8080;
+        if high != 0 {
+            return n + (high.trailing_zeros() / 8) as usize;
+        }
+        n += 8;
+    }
+    n + data[n..].iter().take_while(|b| b.is_ascii()).count()
+}
+
+/// A single-byte codec, for both directions, made once from its decode table.
+#[derive(Debug)]
+pub struct Charmap {
+    /// Each byte's code point, or [`CHARMAP_UNDEFINED`].
+    points: [u32; 256],
+    /// Each byte's character in UTF-8, and how many bytes that is (`0`: the
+    /// byte has none).
+    utf8: [([u8; 4], u8); 256],
+    /// The bytes of the characters up to U+FFFF, by their upper byte's page:
+    /// one more than the byte, `0` where there is none. Page 0 is empty but
+    /// for the characters below U+0100.
+    page: [u8; 256],
+    pages: Vec<[u16; 256]>,
+    /// The bytes of those above.
+    far: std::collections::HashMap<u32, u8>,
+    /// Whether the ASCII characters are themselves.
+    ascii: bool,
+}
+
+impl Charmap {
+    /// A character that several bytes have encodes as the first of them.
+    pub fn new(points: [u32; 256]) -> Charmap {
+        let mut map = Charmap {
+            utf8: [([0; 4], 0); 256],
+            page: [0; 256],
+            pages: vec![[0; 256]],
+            far: std::collections::HashMap::new(),
+            ascii: (0..0x80).all(|b| points[b as usize] == b),
+            points,
+        };
+        // (Page 0's number is a page without characters for every upper byte
+        // but 0, so U+0000 to U+00FF have one of their own.)
+        for (b, &cp) in points.iter().enumerate() {
+            let Some(c) = char::from_u32(cp).filter(|_| cp != CHARMAP_UNDEFINED) else {
+                continue;
+            };
+            let len = c.encode_utf8(&mut map.utf8[b].0).len();
+            map.utf8[b].1 = len as u8;
+            if cp > 0xFFFF {
+                map.far.entry(cp).or_insert(b as u8);
+                continue;
+            }
+            let high = (cp >> 8) as usize;
+            if map.page[high] == 0 {
+                map.page[high] = map.pages.len() as u8;
+                map.pages.push([0; 256]);
+            }
+            let slot = &mut map.pages[usize::from(map.page[high])][(cp & 0xFF) as usize];
+            if *slot == 0 {
+                *slot = b as u16 + 1;
+            }
+        }
+        map
+    }
+
+    /// The byte of the code point `cp`.
+    fn byte(&self, cp: u32) -> Option<u8> {
+        if cp > 0xFFFF {
+            return self.far.get(&cp).copied();
+        }
+        let page = &self.pages[usize::from(self.page[(cp >> 8) as usize])];
+        match page[(cp & 0xFF) as usize] {
+            0 => None,
+            b => Some((b - 1) as u8),
+        }
+    }
+
+    /// The text of `data`, unless a byte has no character.
+    pub fn text(&self, data: &[u8]) -> Option<String> {
+        let high = data.iter().filter(|b| !b.is_ascii()).count();
+        let most = if self.ascii {
+            data.len() + 3 * high
+        } else {
+            data.len() * 4
+        };
+        let mut out: Vec<u8> = Vec::with_capacity(most + 4);
+        let mut rest = data;
+        while !rest.is_empty() {
+            if self.ascii {
+                let n = ascii_run(rest);
+                out.extend_from_slice(&rest[..n]);
+                rest = &rest[n..];
+            }
+            for (n, &b) in rest.iter().enumerate() {
+                if self.ascii && b < 0x80 && rest.get(n + 1).is_none_or(u8::is_ascii) {
+                    rest = &rest[n..];
+                    break;
+                }
+                let (bytes, len) = self.utf8[usize::from(b)];
+                if len == 0 {
+                    return None;
+                }
+                debug_assert!(out.len() + 4 <= out.capacity());
+                // SAFETY: the capacity is at least four bytes more than
+                // every byte's character takes, so all four can be written,
+                // of which `len` are the character's.
+                unsafe {
+                    out.as_mut_ptr()
+                        .add(out.len())
+                        .cast::<[u8; 4]>()
+                        .write(bytes);
+                    out.set_len(out.len() + usize::from(len));
+                }
+                if n + 1 == rest.len() {
+                    rest = &[];
+                    break;
+                }
+            }
+        }
+        // SAFETY: ASCII, and characters in UTF-8.
+        Some(unsafe { String::from_utf8_unchecked(out) })
+    }
+
+    /// The bytes of `text`, unless a character has none.
+    pub fn bytes(&self, text: &str) -> Option<Vec<u8>> {
+        let mut out: Vec<u8> = Vec::with_capacity(text.len());
+        let mut rest = text;
+        while !rest.is_empty() {
+            if self.ascii {
+                let n = ascii_run(rest.as_bytes());
+                out.extend_from_slice(&rest.as_bytes()[..n]);
+                rest = &rest[n..];
+            }
+            let mut left = "";
+            let mut plain = false;
+            for (at, c) in rest.char_indices() {
+                // (Two ASCII characters in a row: a run of them, likely.)
+                if self.ascii && c.is_ascii() {
+                    if plain {
+                        left = &rest[at..];
+                        break;
+                    }
+                    plain = true;
+                } else {
+                    plain = false;
+                }
+                out.push(self.byte(u32::from(c))?);
+            }
+            rest = left;
+        }
+        Some(out)
+    }
+}
+
+/// Charmap decode, with the full error handler protocol (codec name
+/// `'charmap'`, like CPython's `charmap_decode`).
 pub fn charmap_decode_table(
     data: &[u8],
     errors: &str,
-    table: &[u32; 256],
+    map: &Charmap,
 ) -> Result<(Object, usize), RuntimeError> {
+    if let Some(text) = map.text(data) {
+        return Ok((Object::from_str(text), data.len()));
+    }
     let mut ctx = DecCtx::new("charmap", errors, data);
     let mut out: Vec<u32> = Vec::with_capacity(data.len());
     let mut i = 0usize;
     while i < ctx.input.len() {
-        let cp = table[ctx.input[i] as usize];
+        let cp = map.points[ctx.input[i] as usize];
         if cp == CHARMAP_UNDEFINED {
             i = ctx.on_error(&mut out, i, i + 1, "character maps to <undefined>")?;
         } else {
@@ -578,32 +737,37 @@ pub fn charmap_decode_table(
     Ok((Object::str_from_codepoints(out), consumed))
 }
 
-/// Charmap encode via the reverse of a 256-entry decode table. Runs the
-/// full error handler protocol; handler text replacements are re-encoded
-/// through the same charmap (CPython `charmap_encode` semantics).
+/// Charmap encode, with the full error handler protocol; handler text
+/// replacements are re-encoded through the same charmap (CPython
+/// `charmap_encode` semantics).
 pub fn charmap_encode_table(
     cps: &[u32],
     errors: &str,
-    table: &[u32; 256],
+    map: &Charmap,
 ) -> Result<Vec<u8>, RuntimeError> {
-    let mut rev = std::collections::HashMap::with_capacity(256);
-    for (b, &cp) in table.iter().enumerate() {
-        if cp != CHARMAP_UNDEFINED {
-            rev.entry(cp).or_insert(b as u8);
-        }
-    }
     let mut ctx = EncCtx::new("charmap", errors, cps);
     encode_loop(
         &mut ctx,
         "character maps to <undefined>",
-        |cp, out| match rev.get(&cp) {
-            Some(&b) => {
+        |cp, out| match map.byte(cp) {
+            Some(b) => {
                 out.push(b);
                 true
             }
             None => false,
         },
     )
+}
+
+/// [`charmap_encode_table`] for a text without lone surrogates.
+pub fn charmap_encode_str(s: &str, errors: &str, map: &Charmap) -> Result<Vec<u8>, RuntimeError> {
+    match map.bytes(s) {
+        Some(out) => Ok(out),
+        None => {
+            let cps: Vec<u32> = s.chars().map(u32::from).collect();
+            charmap_encode_table(&cps, errors, map)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

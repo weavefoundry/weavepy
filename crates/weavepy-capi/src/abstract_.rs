@@ -69,6 +69,9 @@ pub unsafe extern "C" fn PyObject_Repr(o: *mut PyObject) -> *mut PyObject {
     if o.is_null() {
         return ptr::null_mut();
     }
+    if let Some(text) = unsafe { crate::own_slots::text(o, weavepy_vm::types::CSlot::Repr) } {
+        return text;
+    }
     let obj = unsafe { crate::object::clone_object(o) };
     // RFC 0046 (wave 4): a *foreign* object's `repr` must come from its own
     // `tp_repr` (numpy's `dtype` prints as `dtype('float64')`); the VM-side
@@ -136,6 +139,9 @@ pub unsafe extern "C" fn PyObject_Repr(o: *mut PyObject) -> *mut PyObject {
 pub unsafe extern "C" fn PyObject_Str(o: *mut PyObject) -> *mut PyObject {
     if o.is_null() {
         return ptr::null_mut();
+    }
+    if let Some(text) = unsafe { crate::own_slots::text(o, weavepy_vm::types::CSlot::Str) } {
+        return text;
     }
     let obj = unsafe { crate::object::clone_object(o) };
     // RFC 0046 (wave 4): a foreign object's `str` comes from its `tp_str`
@@ -1432,6 +1438,9 @@ pub unsafe extern "C" fn PyObject_IsTrue(o: *mut PyObject) -> c_int {
     if let Some(n) = unsafe { builtin_len(o) } {
         return c_int::from(n != 0);
     }
+    if let Some(r) = unsafe { crate::own_slots::truth(o) } {
+        return r;
+    }
     let obj = unsafe { crate::object::clone_object(o) };
     // RFC 0046 (wave 4): a *foreign* object (a numpy scalar such as
     // `np.bool_`, a 0-d array, …) is opaque to the VM. Cloning it yields an
@@ -2324,6 +2333,9 @@ pub unsafe extern "C" fn PyObject_Hash(o: *mut PyObject) -> PyHashT {
     if o.is_null() {
         return -1;
     }
+    if let Some(h) = unsafe { crate::own_slots::hash(o) } {
+        return h as PyHashT;
+    }
     let _wpg = WpDepthGuard::enter("PyObject_Hash", o, ptr::null_mut());
     let obj = unsafe { crate::object::clone_object(o) };
     // RFC 0047 (wave 5): route through the VM's `do_hash_call` (the same
@@ -2488,7 +2500,11 @@ unsafe fn builtin_len(o: *mut PyObject) -> Option<usize> {
     }
     if std::ptr::eq(ty, crate::types::PyDict_Type.as_ptr()) && crate::object::is_weavepy_owned(o) {
         if let Object::Dict(rc) = unsafe { &(*crate::mirror::prefix_of(o)).obj } {
-            return Some(rc.try_borrow().ok()?.len());
+            // SAFETY: nothing runs before the length is read.
+            return match unsafe { rc.peek() } {
+                Some(table) => Some(table.len()),
+                None => Some(rc.try_borrow().ok()?.len()),
+            };
         }
     }
     None
@@ -2662,6 +2678,9 @@ pub unsafe extern "C" fn PyObject_Length(o: *mut PyObject) -> PySsizeT {
     if let Some(n) = unsafe { crate::mirror::unicode_len(o) } {
         return n as PySsizeT;
     }
+    if let Some(n) = unsafe { crate::own_slots::length(o) } {
+        return n;
+    }
     let obj = unsafe { crate::object::clone_object(o) };
     if let Some(n) = sequence_len(&obj) {
         return n;
@@ -2799,6 +2818,9 @@ pub unsafe extern "C" fn PyObject_GetItem(o: *mut PyObject, key: *mut PyObject) 
     if c_stack_exhausted(" while subscripting an object") {
         return ptr::null_mut();
     }
+    if let Some(item) = unsafe { crate::own_slots::get_item(o, key) } {
+        return item;
+    }
     let obj = unsafe { crate::object::clone_object(o) };
     let k = unsafe { crate::object::clone_object(key) };
     // RFC 0047 (wave 5): route through the VM's full `__getitem__` dispatch
@@ -2886,6 +2908,11 @@ pub unsafe extern "C" fn PyObject_SetItem(
         }
         if unsafe { is_plain_dict(o) } {
             return unsafe { crate::containers::PyDict_SetItem(o, key, v) };
+        }
+    }
+    if !v.is_null() {
+        if let Some(r) = unsafe { crate::own_slots::set_item(o, key, v) } {
+            return r;
         }
     }
     let obj = unsafe { crate::object::clone_object(o) };
@@ -3028,6 +3055,9 @@ pub unsafe extern "C" fn PyObject_Dir(o: *mut PyObject) -> *mut PyObject {
 pub unsafe extern "C" fn PyObject_GetIter(o: *mut PyObject) -> *mut PyObject {
     if o.is_null() {
         return ptr::null_mut();
+    }
+    if let Some(it) = unsafe { crate::own_slots::iter(o) } {
+        return it;
     }
     let obj = unsafe { crate::object::clone_object(o) };
     let r = crate::interp::with_interp_mut(|interp| interp.iter_object(obj));
@@ -3217,6 +3247,25 @@ pub(crate) fn binop(a: *mut PyObject, b: *mut PyObject, op: BinOp) -> *mut PyObj
 }
 
 fn binop_general(a: *mut PyObject, b: *mut PyObject, op: BinOp) -> *mut PyObject {
+    // (The left operand's own slot, where the right one's doesn't come
+    // first: a subtype's does.)
+    if !matches!(op, BinOp::Pow) && !tsdbg() {
+        let (ta, tb) = unsafe { ((*a).ob_type, (*b).ob_type) };
+        let slot = unsafe { number_slot(ta, op) };
+        if !slot.is_null()
+            && unsafe { crate::own_slots::has_operator(a, op.kind(), slot) }
+            && (ta == tb || unsafe { crate::types::PyType_IsSubtype(tb, ta) } == 0)
+        {
+            type BinaryFunc = unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject;
+            // SAFETY: a `binaryfunc`, as all of the number slots but the
+            // powers are.
+            let f: BinaryFunc = unsafe { std::mem::transmute(slot) };
+            let r = unsafe { f(a, b) };
+            if r != crate::singletons::not_implemented_ptr() {
+                return r;
+            }
+        }
+    }
     // An extension's own object: the slots decide, and the operands needn't
     // be values of the VM's unless they decline.
     let own = |p: *mut PyObject| {
@@ -3386,6 +3435,45 @@ fn binop_kind(op: BinOp) -> weavepy_compiler::BinOpKind {
     }
 }
 
+/// The slot for `op` in a type's number suite, null without one.
+///
+/// # Safety
+/// `nb` is null or a suite.
+#[inline]
+unsafe fn suite_slot(
+    nb: *const crate::layout::PyNumberMethods,
+    op: BinOp,
+) -> *mut std::ffi::c_void {
+    let Some(nb) = (unsafe { nb.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    match op {
+        BinOp::Add => nb.nb_add,
+        BinOp::Sub => nb.nb_subtract,
+        BinOp::Mul => nb.nb_multiply,
+        BinOp::MatMul => nb.nb_matrix_multiply,
+        BinOp::TrueDiv => nb.nb_true_divide,
+        BinOp::FloorDiv => nb.nb_floor_divide,
+        BinOp::Rem => nb.nb_remainder,
+        BinOp::Pow => nb.nb_power,
+        BinOp::And => nb.nb_and,
+        BinOp::Or => nb.nb_or,
+        BinOp::Xor => nb.nb_xor,
+        BinOp::Lshift => nb.nb_lshift,
+        BinOp::Rshift => nb.nb_rshift,
+    }
+}
+
+/// [`suite_slot`] of `ty`'s own suite.
+///
+/// # Safety
+/// `ty` is a type.
+#[inline]
+unsafe fn number_slot(ty: *mut crate::types::PyTypeObject, op: BinOp) -> *mut std::ffi::c_void {
+    let ty = ty.cast::<crate::layout::PyTypeObjectFull>();
+    unsafe { suite_slot((*ty).tp_as_number, op) }
+}
+
 /// CPython `binary_op1` over the operands' `tp_as_number` slots: try
 /// `type(a)`'s slot, then (when `type(b)` differs) `type(b)`'s, honouring
 /// the `NotImplemented` decline protocol — both slots are invoked as
@@ -3408,28 +3496,7 @@ unsafe fn number_slot_binop(a: *mut PyObject, b: *mut PyObject, op: BinOp) -> *m
         }
         unsafe { (*ty).tp_as_number }
     }
-    let slot_of = |nb: *mut crate::layout::PyNumberMethods| -> *mut std::ffi::c_void {
-        if nb.is_null() {
-            return ptr::null_mut();
-        }
-        unsafe {
-            match op {
-                BinOp::Add => (*nb).nb_add,
-                BinOp::Sub => (*nb).nb_subtract,
-                BinOp::Mul => (*nb).nb_multiply,
-                BinOp::MatMul => (*nb).nb_matrix_multiply,
-                BinOp::TrueDiv => (*nb).nb_true_divide,
-                BinOp::FloorDiv => (*nb).nb_floor_divide,
-                BinOp::Rem => (*nb).nb_remainder,
-                BinOp::Pow => (*nb).nb_power,
-                BinOp::And => (*nb).nb_and,
-                BinOp::Or => (*nb).nb_or,
-                BinOp::Xor => (*nb).nb_xor,
-                BinOp::Lshift => (*nb).nb_lshift,
-                BinOp::Rshift => (*nb).nb_rshift,
-            }
-        }
-    };
+    let slot_of = |nb| unsafe { suite_slot(nb, op) };
     let invoke = |slot: *mut std::ffi::c_void| -> *mut PyObject {
         if matches!(op, BinOp::Pow) {
             // `nb_power` is a ternaryfunc; pass `None` for the modulus.
@@ -3569,6 +3636,28 @@ pub(crate) enum BinOp {
     Xor,
     Lshift,
     Rshift,
+}
+
+impl BinOp {
+    /// The interpreter's name for it.
+    fn kind(self) -> weavepy_compiler::BinOpKind {
+        use weavepy_compiler::BinOpKind as K;
+        match self {
+            Self::Add => K::Add,
+            Self::Sub => K::Sub,
+            Self::Mul => K::Mult,
+            Self::MatMul => K::MatMult,
+            Self::TrueDiv => K::Div,
+            Self::FloorDiv => K::FloorDiv,
+            Self::Rem => K::Mod,
+            Self::Pow => K::Pow,
+            Self::And => K::BitAnd,
+            Self::Or => K::BitOr,
+            Self::Xor => K::BitXor,
+            Self::Lshift => K::LShift,
+            Self::Rshift => K::RShift,
+        }
+    }
 }
 
 fn apply_binop(a: &Object, b: &Object, op: BinOp) -> Option<Object> {
@@ -4325,6 +4414,9 @@ pub unsafe extern "C" fn PySequence_Contains(o: *mut PyObject, v: *mut PyObject)
     if o.is_null() || v.is_null() {
         return -1;
     }
+    if let Some(found) = unsafe { crate::own_slots::contains(o, v) } {
+        return found;
+    }
     let obj = unsafe { crate::object::clone_object(o) };
     let needle = unsafe { crate::object::clone_object(v) };
     // A `list`/`tuple` haystack: a shallow `eq_value` hit is definitive, but a
@@ -5009,7 +5101,7 @@ pub unsafe extern "C" fn PyNumber_Index(o: *mut PyObject) -> *mut PyObject {
 #[no_mangle]
 pub unsafe extern "C" fn PyNumber_AsSsize_t(o: *mut PyObject, exc: *mut PyObject) -> PySsizeT {
     let mut overflow = 0;
-    let v = unsafe { crate::numbers::PyLong_AsLongAndOverflow(o, &raw mut overflow) };
+    let v = unsafe { crate::numbers::PyLong_AsLongLongAndOverflow(o, &raw mut overflow) };
     if overflow == 0 {
         return v as PySsizeT;
     }
@@ -5389,7 +5481,7 @@ pub unsafe extern "C" fn PyNumber_ToBase(o: *mut PyObject, base: c_int) -> *mut 
     if o.is_null() {
         return ptr::null_mut();
     }
-    let v = unsafe { crate::numbers::PyLong_AsLong(o) };
+    let v = unsafe { crate::numbers::as_i64(o) };
     if crate::errors::pending().is_some() {
         return ptr::null_mut();
     }

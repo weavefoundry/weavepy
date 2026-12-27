@@ -7,14 +7,15 @@
 //! so the commonest dicts (keyword arguments, small literals, instance
 //! dictionaries) are one allocation.
 //!
-//! A slot is one word: the entry's index plus one in the low half (zero
-//! marks an empty slot) and the high half of the mixed hash (the key's
-//! Python hash times a Fibonacci constant) above it. The top bits of the
-//! mixed hash pick the home slot, and collisions probe linearly; a probe
-//! compares the slot's half-hash before it touches an entry, and an entry
-//! only when the full stored hash matches, so a key's `__eq__` runs only
-//! against keys of equal hash, as in CPython. Removal shifts the run that
-//! follows a freed slot back over it, so the slot table has no tombstones.
+//! A slot is four bytes. In a table of `1 << k` slots, its low `k` bits
+//! hold the entry's index plus one (zero marks an empty slot), and the bits
+//! above them a tag: the bits of the mixed hash (the key's Python hash times
+//! a Fibonacci constant) that follow its top `k`, which pick the home slot
+//! (see [`word_of`]). Collisions probe linearly; a probe compares the slot's
+//! tag before it touches an entry, and an entry only when the full stored
+//! hash matches, so a key's `__eq__` runs only against keys of equal hash,
+//! as in CPython. Removal shifts the run that follows a freed slot back over
+//! it, so the slot table has no tombstones.
 //!
 //! Positions are dense: `get_index(i)` is always the `i`-th key in order
 //! (the contract the iterators and the position caches rely on), and
@@ -42,7 +43,8 @@ pub const SMALL: usize = 8;
 /// The Fibonacci multiplier that mixes a Python hash into slot bits.
 const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// The low half of a slot: the entry index plus one.
+/// The low half of a translation (see [`Holes::last`]): the entry's index,
+/// which an entry list never reaches.
 const IX_MASK: u64 = 0xFFFF_FFFF;
 
 /// A stored entry: the key's Python hash, the key, and its value.
@@ -328,7 +330,7 @@ pub struct Table<V> {
     /// The slot table: `1 << (64 - shift)` words this table owns, none
     /// (a dangling pointer) for a small table. (One word, not a boxed
     /// slice's two: the count is in `shift`.)
-    slots: std::ptr::NonNull<u64>,
+    slots: std::ptr::NonNull<u32>,
     /// `64 - log2(the slot count)`: the shift that takes a mixed hash to
     /// its home slot; 64 for a small table.
     shift: u32,
@@ -352,10 +354,10 @@ impl<V> Drop for Table<V> {
 }
 
 /// `n` zeroed slot words (`n` a power of two).
-fn alloc_slots(n: usize) -> std::ptr::NonNull<u64> {
-    let words: Box<[u64]> = vec![0u64; n].into_boxed_slice();
+fn alloc_slots(n: usize) -> std::ptr::NonNull<u32> {
+    let words: Box<[u32]> = vec![0u32; n].into_boxed_slice();
     // SAFETY: a box's pointer is never null.
-    unsafe { std::ptr::NonNull::new_unchecked(Box::into_raw(words).cast::<u64>()) }
+    unsafe { std::ptr::NonNull::new_unchecked(Box::into_raw(words).cast::<u32>()) }
 }
 
 /// No translation remembered (see [`Holes::last`]).
@@ -614,8 +616,23 @@ fn mix(hash: i64, shift: u32) -> u64 {
     (hash as u64).wrapping_mul(MIX)
 }
 
+/// The low bits of a slot in a table of shift `shift`, which hold an entry's
+/// index plus one (at most two thirds of the slots are taken, so that fits).
+#[inline(always)]
+fn index_mask(shift: u32) -> u32 {
+    (u64::MAX >> (shift & 63)) as u32
+}
+
+/// The slot word of the mixed hash `m` in a table of shift `shift`: its tag
+/// in place, with other bits of it where the index goes.
+#[inline(always)]
+fn word_of(m: u64, shift: u32) -> u32 {
+    // (`m << (64 - shift)`: the home slot's bits out at the top.)
+    (m.wrapping_shl(shift.wrapping_neg()) >> 32) as u32
+}
+
 /// The largest shift of a table that keeps neighbouring hashes together
-/// (see [`mix`]): a million slots, 8 MB of them (600,000 keys or so, where
+/// (see [`mix`]): a million slots, 4 MB of them (600,000 keys or so, where
 /// ints counted up start to cost less this way).
 pub(crate) const NEAR: u32 = 64 - 20;
 
@@ -632,7 +649,6 @@ pub(crate) struct TableLayout {
     pub(crate) bucket_key: usize,
     pub(crate) bucket_value: usize,
     pub(crate) mix: u64,
-    pub(crate) ix_mask: u64,
 }
 
 /// [`TableLayout`], read off a sample table (`None` if it isn't the shape
@@ -671,7 +687,6 @@ pub(crate) fn table_layout() -> Option<TableLayout> {
         bucket_key: std::mem::offset_of!(Bucket<Object>, key),
         bucket_value: std::mem::offset_of!(Bucket<Object>, value),
         mix: MIX,
-        ix_mask: IX_MASK,
     })
 }
 
@@ -880,9 +895,49 @@ impl<V> Table<V> {
         (u64::MAX >> (self.shift & 63)) as usize
     }
 
+    /// The slot of entry `i`, whose mixed hash is `m`.
+    #[inline(always)]
+    fn slot_word(&self, m: u64, i: usize) -> u32 {
+        (word_of(m, self.shift) & !index_mask(self.shift)) | (i as u32 + 1)
+    }
+
+    /// The entry list has no room left: make some, in a table of `nslots`
+    /// slots. In steps of about a half, and no further than that table's keys
+    /// go (a list that doubled held up to twice what it needed, forty
+    /// bytes an entry); long lists at once to there.
+    #[cold]
+    #[inline(never)]
+    fn grow_entries(&mut self, nslots: usize) {
+        let len = self.entries.len();
+        let want = if nslots == 0 {
+            (len * 2).clamp(4, SMALL)
+        } else if len < 21 {
+            // (Two steps to the keys that 32 slots take.)
+            if len < 12 {
+                12
+            } else {
+                21
+            }
+        } else if len < 1024 {
+            (len + len / 2).min(nslots * 2 / 3)
+        } else {
+            nslots * 2 / 3
+        };
+        self.entries.reserve_exact(want.max(len + 1) - len);
+    }
+
+    /// Append `bucket` to the entries, in a table of `nslots` slots.
+    #[inline(always)]
+    fn push_entry(&mut self, bucket: Bucket<V>, nslots: usize) {
+        if self.entries.len() == self.entries.capacity() {
+            self.grow_entries(nslots);
+        }
+        self.entries.push(bucket);
+    }
+
     /// The slot words.
     #[cfg(test)]
-    fn slot_words(&self) -> &[u64] {
+    fn slot_words(&self) -> &[u32] {
         // SAFETY: `nslots` words the table owns (none: a dangling
         // pointer, which an empty slice may hold).
         unsafe { std::slice::from_raw_parts(self.slots.as_ptr(), self.nslots()) }
@@ -890,14 +945,14 @@ impl<V> Table<V> {
 
     /// [`Self::slot_words`], to write.
     #[inline(always)]
-    fn slot_words_mut(&mut self) -> &mut [u64] {
+    fn slot_words_mut(&mut self) -> &mut [u32] {
         // SAFETY: as `slot_words`, and the table is borrowed mutably.
         unsafe { std::slice::from_raw_parts_mut(self.slots.as_ptr(), self.nslots()) }
     }
 
     /// Slot `pos` (below the slot count).
     #[inline(always)]
-    fn slot(&self, pos: usize) -> u64 {
+    fn slot(&self, pos: usize) -> u32 {
         debug_assert!(pos < self.nslots());
         // SAFETY: inside the table's slot words, per the caller.
         unsafe { *self.slots.as_ptr().add(pos) }
@@ -905,7 +960,7 @@ impl<V> Table<V> {
 
     /// Set slot `pos` (below the slot count).
     #[inline(always)]
-    fn set_slot(&mut self, pos: usize, s: u64) {
+    fn set_slot(&mut self, pos: usize, s: u32) {
         debug_assert!(pos < self.nslots());
         // SAFETY: as `slot`, and the table is borrowed mutably.
         unsafe { *self.slots.as_ptr().add(pos) = s }
@@ -926,7 +981,7 @@ impl<V> Table<V> {
     }
 
     /// A copy of the slot words (to go with a copy of `shift`).
-    fn clone_slots(&self) -> std::ptr::NonNull<u64> {
+    fn clone_slots(&self) -> std::ptr::NonNull<u32> {
         let n = self.nslots();
         if n == 0 {
             return std::ptr::NonNull::dangling();
@@ -1090,7 +1145,12 @@ impl<V> Table<V> {
 
     /// Make room for `additional` more entries.
     pub fn reserve(&mut self, additional: usize) {
-        self.entries.reserve(additional);
+        let len = self.entries.len();
+        if self.entries.capacity() - len < additional {
+            // (At least half as many again: a table may be told of its
+            // keys a few at a time.)
+            self.entries.reserve_exact(additional.max(len / 2));
+        }
         self.reserve_slots(additional);
     }
 
@@ -1169,6 +1229,7 @@ impl<V> Table<V> {
         self.slots = alloc_slots(n);
         self.shift = 64 - n.trailing_zeros();
         let mask = n - 1;
+        let low = index_mask(self.shift);
         let holed = self.dead != 0;
         for (i, b) in self.entries.iter().enumerate() {
             if holed && is_tomb(b) {
@@ -1181,7 +1242,7 @@ impl<V> Table<V> {
                 while *self.slots.as_ptr().add(pos) != 0 {
                     pos = (pos + 1) & mask;
                 }
-                *self.slots.as_ptr().add(pos) = (m & !IX_MASK) | (i as u64 + 1);
+                *self.slots.as_ptr().add(pos) = (word_of(m, self.shift) & !low) | (i as u32 + 1);
             }
         }
     }
@@ -1209,6 +1270,7 @@ impl<V> Table<V> {
         }
         let m = mix(hash, self.shift);
         let mask = self.slot_mask();
+        let word = word_of(m, self.shift);
         let mut pos = (m >> self.shift) as usize;
         loop {
             // SAFETY: `pos` is masked into the table, and a nonzero slot
@@ -1218,8 +1280,8 @@ impl<V> Table<V> {
                 if s == 0 {
                     return Err(pos);
                 }
-                if (s ^ m) <= IX_MASK {
-                    let ix = (s & IX_MASK) as usize - 1;
+                if (s ^ word) as usize <= mask {
+                    let ix = (s as usize & mask) - 1;
                     let b = self.entries.get_unchecked(ix);
                     if b.hash == hash && key.probe_eq(&b.key) {
                         return Ok(ix);
@@ -1236,13 +1298,13 @@ impl<V> Table<V> {
         let m = mix(hash, self.shift);
         let mask = self.slot_mask();
         let mut pos = (m >> self.shift) as usize;
-        let want = ix as u64 + 1;
+        let want = ix + 1;
         loop {
             // SAFETY: masked into the table; entry `ix` is present, so
             // the walk ends at its slot before any empty one.
             let s = unsafe { *self.slots.as_ptr().add(pos) };
             debug_assert!(s != 0, "entry {ix} has no slot");
-            if s & IX_MASK == want {
+            if s as usize & mask == want {
                 return pos;
             }
             pos = (pos + 1) & mask;
@@ -1252,14 +1314,15 @@ impl<V> Table<V> {
     /// Free slot `pos`, shifting back the run after it (no tombstones).
     fn erase_slot(&mut self, mut pos: usize) {
         let mask = self.slot_mask();
-        let bits = 64 - self.shift;
         let mut next = (pos + 1) & mask;
         loop {
             let s = self.slot(next);
             if s == 0 {
                 break;
             }
-            let home = (s >> (64 - bits)) as usize;
+            // (Its entry is in place still: the caller takes it out later.)
+            let hash = self.entries[(s as usize & mask) - 1].hash;
+            let home = (mix(hash, self.shift) >> self.shift) as usize;
             // The entry at `next` may fill the hole when its home is not
             // strictly between the hole and itself.
             if (next.wrapping_sub(home) & mask) >= (next.wrapping_sub(pos) & mask) {
@@ -1275,7 +1338,14 @@ impl<V> Table<V> {
     #[inline]
     fn repoint(&mut self, hash: i64, from: usize, to: usize) {
         let pos = self.slot_of(hash, from);
-        self.set_slot(pos, (self.slot(pos) & !IX_MASK) | (to as u64 + 1));
+        self.renumber(pos, to);
+    }
+
+    /// Point slot `pos` at entry `to`.
+    #[inline(always)]
+    fn renumber(&mut self, pos: usize, to: usize) {
+        let low = index_mask(self.shift);
+        self.set_slot(pos, (self.slot(pos) & !low) | (to as u32 + 1));
     }
 
     // ----------------------------------------------------------------
@@ -1344,6 +1414,7 @@ impl<V> Table<V> {
         }
         let m = mix(hash, self.shift);
         let mask = self.slot_mask();
+        let word = word_of(m, self.shift);
         let mut pos = (m >> self.shift) as usize;
         loop {
             // SAFETY: as in `find_hashed`.
@@ -1352,8 +1423,8 @@ impl<V> Table<V> {
                 if s == 0 {
                     return Some(Err(pos));
                 }
-                if (s ^ m) <= IX_MASK {
-                    let ix = (s & IX_MASK) as usize - 1;
+                if (s ^ word) as usize <= mask {
+                    let ix = (s as usize & mask) - 1;
                     let b = self.entries.get_unchecked(ix);
                     if b.hash == hash && eq.native_eq(&b.key)? {
                         return Some(Ok(ix));
@@ -1456,7 +1527,7 @@ impl<V> Table<V> {
             }
             // SAFETY: `pos` is an empty slot inside the table.
             unsafe {
-                *self.slots.as_ptr().add(pos) = (mix(hash, self.shift) & !IX_MASK) | (i as u64 + 1);
+                *self.slots.as_ptr().add(pos) = self.slot_word(mix(hash, self.shift), i);
             }
         }
         // SAFETY: `i` is below the capacity (checked); the length covers
@@ -1737,15 +1808,15 @@ impl<V> Table<V> {
         let i = self.entries.len();
         if self.is_small() {
             if i < SMALL {
-                self.entries.push(Bucket { hash, key, value });
+                self.push_entry(Bucket { hash, key, value }, 0);
                 return i;
             }
         } else if (i + 1) * 3 <= self.nslots() * 2 && i < IX_MASK as usize - 1 {
             // SAFETY: `pos` is an empty slot inside the table.
             unsafe {
-                *self.slots.as_ptr().add(pos) = (mix(hash, self.shift) & !IX_MASK) | (i as u64 + 1);
+                *self.slots.as_ptr().add(pos) = self.slot_word(mix(hash, self.shift), i);
             }
-            self.entries.push(Bucket { hash, key, value });
+            self.push_entry(Bucket { hash, key, value }, self.nslots());
             return i;
         }
         self.push_growing(Bucket { hash, key, value })
@@ -1762,8 +1833,9 @@ impl<V> Table<V> {
             let keys = self.len() + 1;
             self.drop_tombstones();
             let i = self.entries.len();
-            self.entries.push(bucket);
-            self.rebuild_slots(slots_for(keys + keys / 2).max(self.nslots()));
+            let n = slots_for(keys + keys / 2).max(self.nslots());
+            self.push_entry(bucket, n);
+            self.rebuild_slots(n);
             return i;
         }
         let i = self.entries.len();
@@ -1773,7 +1845,7 @@ impl<V> Table<V> {
         } else {
             self.nslots() * 2
         };
-        self.entries.push(bucket);
+        self.push_entry(bucket, n);
         self.rebuild_slots(n);
         i
     }
@@ -1939,7 +2011,7 @@ impl<V> Table<V> {
             while self.slot(pos) != 0 {
                 pos = (pos + 1) & mask;
             }
-            self.set_slot(pos, (m & !IX_MASK) | (i as u64 + 1));
+            self.set_slot(pos, self.slot_word(m, i));
         }
         let b = std::mem::replace(&mut self.entries[i], Bucket { hash, key, value });
         Some((b.key, b.value))
@@ -2042,10 +2114,11 @@ impl<V> Table<V> {
         // renumbered by its old index alone, with no probe and no list of
         // places.
         if (hi - lo + 1) * 4 > self.nslots() {
-            let (lo1, hi1) = (lo as u64 + 1, hi as u64 + 1);
-            let (from1, to1) = (from as u64 + 1, to as u64 + 1);
+            let low = index_mask(self.shift);
+            let (lo1, hi1) = (lo as u32 + 1, hi as u32 + 1);
+            let (from1, to1) = (from as u32 + 1, to as u32 + 1);
             for s in self.slot_words_mut() {
-                let ix = *s & IX_MASK;
+                let ix = *s & low;
                 if (lo1..=hi1).contains(&ix) {
                     let new = if ix == from1 {
                         to1
@@ -2054,7 +2127,7 @@ impl<V> Table<V> {
                     } else {
                         ix + 1
                     };
-                    *s = (*s & !IX_MASK) | new;
+                    *s = (*s & !low) | new;
                 }
             }
             if from < to {
@@ -2076,7 +2149,7 @@ impl<V> Table<V> {
             } else {
                 k + 1
             };
-            self.set_slot(pos, (self.slot(pos) & !IX_MASK) | (new as u64 + 1));
+            self.renumber(pos, new);
         }
         if from < to {
             self.entries[from..=to].rotate_left(1);
@@ -2094,8 +2167,8 @@ impl<V> Table<V> {
         if !self.is_small() {
             let pa = self.slot_of(self.entries[a].hash, a);
             let pb = self.slot_of(self.entries[b].hash, b);
-            self.set_slot(pa, (self.slot(pa) & !IX_MASK) | (b as u64 + 1));
-            self.set_slot(pb, (self.slot(pb) & !IX_MASK) | (a as u64 + 1));
+            self.renumber(pa, b);
+            self.renumber(pb, a);
         }
         self.entries.swap(a, b);
     }
@@ -2218,9 +2291,10 @@ impl<V: Vacant> Table<V> {
                     self.repoint(h, j + 1, j);
                 }
             } else {
-                let above = p as u64 + 1;
+                let above = p as u32 + 1;
+                let low = index_mask(self.shift);
                 for s in self.slot_words_mut() {
-                    if *s & IX_MASK > above {
+                    if *s & low > above {
                         *s -= 1;
                     }
                 }
@@ -2381,7 +2455,7 @@ impl<V: Vacant> Table<V> {
         while self.slot(pos) != 0 {
             pos = (pos + 1) & mask;
         }
-        self.set_slot(pos, (m & !IX_MASK) | (t as u64 + 1));
+        self.set_slot(pos, self.slot_word(m, t));
     }
 
     /// Close the table's gaps and put a run of tombstones, half as many

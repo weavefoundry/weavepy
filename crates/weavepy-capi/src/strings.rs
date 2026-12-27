@@ -986,6 +986,69 @@ unsafe fn wide_units(o: *mut PyObject) -> Option<Vec<libc::wchar_t>> {
     Some(out)
 }
 
+/// The code points of `units`, UTF-16 where `wchar_t` is 16 bits; `None` with a
+/// `ValueError` set for what is no character.
+#[allow(clippy::unnecessary_cast)]
+pub(crate) fn wide_codepoints(units: &[libc::wchar_t]) -> Option<Vec<u32>> {
+    let mut out = Vec::with_capacity(units.len());
+    if std::mem::size_of::<libc::wchar_t>() == 2 {
+        let mut i = 0;
+        while i < units.len() {
+            let u = units[i] as u32 & 0xFFFF;
+            i += 1;
+            if (0xD800..0xDC00).contains(&u) && i < units.len() {
+                let low = units[i] as u32 & 0xFFFF;
+                if (0xDC00..0xE000).contains(&low) {
+                    out.push(0x10000 + ((u - 0xD800) << 10) + (low - 0xDC00));
+                    i += 1;
+                    continue;
+                }
+            }
+            out.push(u);
+        }
+        return Some(out);
+    }
+    for &u in units {
+        let cp = u as u32;
+        if cp > 0x10_FFFF {
+            crate::errors::set_value_error("character is not in range [U+0000; U+10ffff]");
+            return None;
+        }
+        out.push(cp);
+    }
+    Some(out)
+}
+
+/// `PyUnicode_FromWideChar(w, size)`: the `str` of a `wchar_t` array; with
+/// `size` -1, up to its null.
+#[no_mangle]
+pub unsafe extern "C" fn PyUnicode_FromWideChar(
+    w: *const libc::wchar_t,
+    size: PySsizeT,
+) -> *mut PyObject {
+    if w.is_null() && size != 0 {
+        unsafe { crate::errors::PyErr_BadInternalCall() };
+        return ptr::null_mut();
+    }
+    let units = if size == 0 {
+        &[]
+    } else {
+        // SAFETY: the caller's array of so many.
+        unsafe {
+            let n = if size < 0 {
+                libc::wcslen(w)
+            } else {
+                size as usize
+            };
+            std::slice::from_raw_parts(w, n)
+        }
+    };
+    let Some(cps) = wide_codepoints(units) else {
+        return ptr::null_mut();
+    };
+    crate::object::into_owned(Object::str_from_codepoints(cps))
+}
+
 /// `PyUnicode_AsWideChar(unicode, w, size)`: copies at most `size` units
 /// (a terminating NUL only if it fits) and returns how many it copied, or
 /// with `w` NULL, the size the whole string needs, NUL included.

@@ -1128,6 +1128,7 @@ fn builtin_module_names_value() -> Object {
         "_bisect",
         "_blake2",
         "_bz2",
+        "_cjk_runs",
         "_codecs",
         "_contextvars",
         "_csv",

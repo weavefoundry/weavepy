@@ -60,8 +60,8 @@ fn extern_c_fn_name(line: &str) -> Option<String> {
 }
 
 /// Names of all `#[no_mangle] extern "C" fn` defined under `src/`,
-/// skipping `#[cfg(...)]`-gated definitions (which may legitimately be
-/// absent on this target).
+/// skipping `#[cfg(...)]`-gated definitions and modules (which may
+/// legitimately be absent on this target).
 fn defined_symbols() -> BTreeSet<String> {
     let mut files = Vec::new();
     collect_rs(&src_dir(), &mut files);
@@ -72,8 +72,23 @@ fn defined_symbols() -> BTreeSet<String> {
         let text = std::fs::read_to_string(&file).expect("read src file");
         let mut no_mangle_at: Option<usize> = None;
         let mut cfg_gated = false;
+        // The last line was a `#[cfg(...)]`; the closing line of the gated
+        // module we are in.
+        let mut cfg_above = false;
+        let mut module_end: Option<String> = None;
         for (i, raw) in text.lines().enumerate() {
+            if let Some(end) = &module_end {
+                if raw == end {
+                    module_end = None;
+                }
+                continue;
+            }
             let line = raw.trim_start();
+            if cfg_above && line.ends_with('{') && line.split(' ').any(|w| w == "mod") {
+                module_end = Some(format!("{}}}", &raw[..raw.len() - line.len()]));
+                continue;
+            }
+            cfg_above = line.starts_with("#[cfg(");
             // A blank line ends an attribute run: `#[no_mangle]` and the
             // signature it decorates are always contiguous.
             if line.is_empty() {

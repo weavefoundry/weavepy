@@ -939,8 +939,16 @@ fn parse_object<C: JsonChar>(
     let mut object = if is_set(&cfg.object_pairs_hook) {
         DecodedObject::Pairs(Vec::new())
     } else {
-        DecodedObject::Dict(DictData::default())
+        // (Room for as many keys as the last object this deep had: the
+        // objects of a list are mostly records of one shape.)
+        let room = memo.sizes[memo.depth % memo.sizes.len()] as usize;
+        let mut dict = DictData::default();
+        if room != 0 {
+            dict.reserve(room);
+        }
+        DecodedObject::Dict(dict)
     };
+    memo.depth += 1;
     let mut nextchar = cps.get(end).copied().map(Into::into);
 
     if nextchar != Some(0x22) {
@@ -952,6 +960,10 @@ fn parse_object<C: JsonChar>(
         }
         if nextchar == Some(0x7d) {
             // empty object
+            memo.depth -= 1;
+            if let DecodedObject::Dict(dict) = &mut object {
+                *dict = DictData::default();
+            }
             let result = finish_object(interp, cfg, object)?;
             return Ok((result, end + 1));
         } else if nextchar != Some(0x22) {
@@ -1071,6 +1083,15 @@ fn parse_object<C: JsonChar>(
             )));
         }
     }
+    memo.depth -= 1;
+    if let DecodedObject::Dict(dict) = &mut object {
+        let (n, room) = (dict.len(), dict.capacity());
+        if room > n * 2 + 2 {
+            dict.shrink_to_fit();
+        }
+        let at = memo.depth % memo.sizes.len();
+        memo.sizes[at] = n.min(1 << 16) as u32;
+    }
     let result = finish_object(interp, cfg, object)?;
     Ok((result, end))
 }
@@ -1089,6 +1110,10 @@ fn parse_object<C: JsonChar>(
 struct KeyMemo {
     utf8: crate::fasthash::FxHashMap<i64, SharedStr>,
     wide: HashSet<SharedSlice<u32>>,
+    /// How many objects are open around the text being read.
+    depth: usize,
+    /// How many keys the last object at each depth had (deeper ones share).
+    sizes: [u32; 8],
 }
 
 impl KeyMemo {

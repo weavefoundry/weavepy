@@ -145,6 +145,9 @@ pub unsafe extern "C" fn PyIter_Check(o: *mut PyObject) -> c_int {
     if o.is_null() {
         return 0;
     }
+    if !unsafe { (*(*o).ob_type).tp_iternext }.is_null() {
+        return 1;
+    }
     unsafe { crate::abstract_::PyObject_HasAttrString(o, b"__next__\0".as_ptr() as *const c_char) }
 }
 
@@ -231,13 +234,6 @@ pub extern "C" fn PyType_Modified(ty: *mut PyObject) {
         t.invalidate_finalizer_cache();
     }
 }
-
-/// `PyMutex` is uncontended under WeavePy's GIL-serialised execution.
-#[no_mangle]
-pub extern "C" fn PyMutex_Lock(_m: *mut c_void) {}
-
-#[no_mangle]
-pub extern "C" fn PyMutex_Unlock(_m: *mut c_void) {}
 
 /// Weakrefs are cleared by the VM when the referent is collected; the
 /// explicit C hook is a no-op.
@@ -886,7 +882,7 @@ pub unsafe extern "C" fn PyObject_AsFileDescriptor(o: *mut PyObject) -> c_int {
     if res.is_null() {
         return -1;
     }
-    let fd = unsafe { crate::numbers::PyLong_AsLong(res) };
+    let fd = unsafe { crate::numbers::as_i64(res) };
     unsafe { crate::object::Py_DecRef(res) };
     fd as c_int
 }
@@ -1144,15 +1140,6 @@ pub extern "C" fn PyInterpreterState_Main() -> *mut c_void {
 #[no_mangle]
 pub unsafe extern "C" fn _PyErr_BadInternalCall(_filename: *const c_char, _lineno: c_int) {
     unsafe { crate::errors::PyErr_BadInternalCall() };
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn PyErr_SetFromErrno(ty: *mut PyObject) -> *mut PyObject {
-    let err = std::io::Error::last_os_error();
-    let msg = std::ffi::CString::new(err.to_string())
-        .unwrap_or_else(|_| std::ffi::CString::new("OS error").unwrap());
-    unsafe { crate::errors::PyErr_SetString(ty, msg.as_ptr()) };
-    ptr::null_mut()
 }
 
 // ---------------------------------------------------------------------------

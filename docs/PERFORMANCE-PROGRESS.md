@@ -12266,6 +12266,43 @@ branch and pull request.
     `reversed`, `with`, `+=`, `del o[k]`, `pow` with three arguments,
     `bytes`, `os.fspath`, `callable`, and weak references didn't find
     theirs. It has all of them now.
+  - Batch 161 (2026-12-26): text encodings, imports, smaller dictionaries,
+    and Windows. Times in the container, CPython 3.14's in parentheses.
+    The East Asian encodings are native: they were Python code that took
+    40 to 370 times as long as CPython's C. A character of `euc_jp` is
+    decoded in 10 ns and encoded in 15, from 573 and 423; `gbk` 11 and 14,
+    from 324 and 385; `iso2022_jp` 15 and 18, from 4,867 and 3,717
+    (CPython's take 5 to 20). Their tables are read as they are needed, so
+    the first use of `gbk` costs 47.8 million instructions instead of 107.7
+    (38.9).
+  - The single-byte encodings (`cp1252`, `latin_1`'s relatives, `koi8_r`,
+    and about 70 more) read and write runs of characters through tables
+    made once: a character of `cp850` takes 1 to 1.5 ns, from 210 to 340,
+    and a short call 2.3 microseconds or less, from 9.7. `utf_8_sig` and
+    `raw_unicode_escape` are native too.
+  - `import requests` takes 417 million instructions, from 833 (463), and
+    `import charset_normalizer` 240, from 695 (188).
+  - A dictionary of 10 to 20 keys takes about twice CPython's memory, from
+    2.6 to 3.5 times: its table grows in smaller steps, and a slot of the
+    index is 32 bits wide.
+  - C's operations on an extension's objects (`PyObject_GetItem`,
+    `PyNumber_Add`, `PyObject_RichCompare`, and so on) go straight to the
+    slots of their types, and lists that only C code holds are no longer
+    compared with Python's copies.
+  - Faults fixed. The locks that C code makes with `PyThread_allocate_lock`
+    never locked. `PyModule_GetState` and `PyModule_GetDef` read memory
+    before the module's block, since batch 158. A wheel that calls the
+    `_SizeT` names of the argument parsers, as psutil does, couldn't be
+    used. `PyErr_SetFromErrno` lost `errno`, and `PyGC_Enable` and
+    `PyGC_Disable` did nothing. An object of a type made from a spec took
+    any attribute, with or without a `__dict__`. Ten code pages decoded
+    bytes that they don't define, `iso8859_9`, `iso8859_11`, and `koi8_u`
+    followed the web's tables instead of Unicode's, and an incremental
+    decoder repeated an error forever.
+  - On Windows, a negative number from `PyLong_FromLong` came out wrong,
+    wide strings were read as 32 bits a character, a socket with a timeout
+    couldn't connect, `errno` had Linux's numbers, `import ctypes` and
+    `os.add_dll_directory` failed, and pytest couldn't start.
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over
   CPython's.

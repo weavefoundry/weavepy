@@ -401,7 +401,7 @@ mod rtld {
 // ANSI — `GetProcAddress` has no wide variant.
 #[cfg(windows)]
 extern "system" {
-    fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
     fn GetModuleHandleW(name: *const u16) -> *mut c_void;
     fn GetProcAddress(handle: *mut c_void, name: *const c_char) -> *mut c_void;
     fn FreeLibrary(handle: *mut c_void) -> i32;
@@ -420,6 +420,9 @@ fn b_dlopen(args: &[Object]) -> Result<Object, RuntimeError> {
     #[cfg(unix)]
     let mode =
         args.get(1).and_then(Object::as_i64).unwrap_or(rtld::LOCAL) as c_int | rtld::NOW as c_int;
+    // ctypes' `winmode`: 0 is the loader's own search order.
+    #[cfg(windows)]
+    let flags = args.get(1).and_then(Object::as_i64).unwrap_or(0) as u32;
     let handle = match arg(args, 0)? {
         Object::None => {
             #[cfg(unix)]
@@ -441,7 +444,7 @@ fn b_dlopen(args: &[Object]) -> Result<Object, RuntimeError> {
             #[cfg(windows)]
             {
                 let wname = super::nt_support::wide(s);
-                unsafe { LoadLibraryW(wname.as_ptr()) }
+                unsafe { LoadLibraryExW(wname.as_ptr(), std::ptr::null_mut(), flags) }
             }
         }
         // CPython accepts a bytes path and hands it to dlopen() verbatim
@@ -459,7 +462,7 @@ fn b_dlopen(args: &[Object]) -> Result<Object, RuntimeError> {
                 // `LoadLibrary` requires str); decode lossily into the
                 // wide API rather than reject outright.
                 let wname = super::nt_support::wide(&String::from_utf8_lossy(b));
-                unsafe { LoadLibraryW(wname.as_ptr()) }
+                unsafe { LoadLibraryExW(wname.as_ptr(), std::ptr::null_mut(), flags) }
             }
         }
         other => {

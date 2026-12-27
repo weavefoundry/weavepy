@@ -1311,6 +1311,68 @@ pub(crate) mod vm_key {
     pub(crate) const EXT_GETATTR: u32 = 302;
     /// An extension type's own attribute store.
     pub(crate) const EXT_SETATTR: u32 = 303;
+    /// Those that only C asks for: see [`super::CSlot`].
+    pub(crate) const EXT_CONTAINS: u32 = 304;
+    pub(crate) const EXT_LEN: u32 = 305;
+    pub(crate) const EXT_ITER: u32 = 306;
+    pub(crate) const EXT_HASH: u32 = 307;
+    pub(crate) const EXT_REPR: u32 = 308;
+}
+
+/// A special method that C code asks an object for, by the C slot of its
+/// type: see `Interpreter::c_slot_is`.
+#[derive(Clone, Copy, Debug)]
+pub enum CSlot {
+    GetItem,
+    SetItem,
+    Contains,
+    Len,
+    Iter,
+    Hash,
+    Bool,
+    Str,
+    Repr,
+    Float,
+    Int,
+    /// A binary operator's, whose left operand the object is.
+    Binary(weavepy_compiler::BinOpKind),
+}
+
+impl CSlot {
+    #[inline(always)]
+    pub(crate) fn key(self) -> u32 {
+        match self {
+            Self::GetItem => vm_key::EXT_GETITEM,
+            Self::SetItem => vm_key::EXT_SETITEM,
+            Self::Contains => vm_key::EXT_CONTAINS,
+            Self::Len => vm_key::EXT_LEN,
+            Self::Iter => vm_key::EXT_ITER,
+            Self::Hash => vm_key::EXT_HASH,
+            Self::Bool => vm_key::EXT_BOOL,
+            Self::Str => vm_key::EXT_STR,
+            Self::Repr => vm_key::EXT_REPR,
+            Self::Float => vm_key::EXT_FLOAT,
+            Self::Int => vm_key::EXT_INT,
+            Self::Binary(op) => vm_key::EXT_BINOP + op as u32,
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::GetItem => "__getitem__",
+            Self::SetItem => "__setitem__",
+            Self::Contains => "__contains__",
+            Self::Len => "__len__",
+            Self::Iter => "__iter__",
+            Self::Hash => "__hash__",
+            Self::Bool => "__bool__",
+            Self::Str => "__str__",
+            Self::Repr => "__repr__",
+            Self::Float => "__float__",
+            Self::Int => "__int__",
+            Self::Binary(op) => crate::binop_dunders(op).0,
+        }
+    }
 }
 
 /// A builtin type's pure constructor (see [`TypeObject::pure_new`]).
@@ -4357,7 +4419,7 @@ pub fn forbid_dict(ty: &Rc<TypeObject>) {
 }
 
 /// The keys of [`vm_key`]'s `EXT_` block, from its first.
-const EXT_KEYS: usize = (vm_key::EXT_SETATTR - vm_key::EXT_BINOP + 1) as usize;
+const EXT_KEYS: usize = (vm_key::EXT_REPR - vm_key::EXT_BINOP + 1) as usize;
 
 /// The C slots found behind an extension type's special methods, by their
 /// `vm_key`, for the version of the class they were found in.

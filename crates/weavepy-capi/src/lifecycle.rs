@@ -138,6 +138,19 @@ fn currently_holding() -> bool {
     current_thread_holds_gil()
 }
 
+/// Runs `f`, which may wait for other threads, without the GIL if the caller
+/// has it.
+pub(crate) fn without_gil<R>(f: impl FnOnce() -> R) -> R {
+    if !currently_holding() {
+        return f();
+    }
+    // SAFETY: the pair that C calls around what blocks.
+    let state = unsafe { PyEval_SaveThread() };
+    let result = f();
+    unsafe { PyEval_RestoreThread(state) };
+    result
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn PyGILState_Ensure() -> c_int {
     if currently_holding() {

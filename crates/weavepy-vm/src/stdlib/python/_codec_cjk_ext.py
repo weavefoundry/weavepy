@@ -26,6 +26,8 @@ from codecs import (
     StreamWriter,
 )
 
+import base64 as _b64
+import _cjk_runs as _runs
 import _codec_euc_jis_2004 as _jis
 from _cjk_common import (
     ErrorsProperty,
@@ -36,6 +38,8 @@ from _cjk_common import (
     dec_setstate as _dec_setstate,
     enc_getstate as _enc_getstate,
     enc_handle,
+    kept_after,
+    MAXDECPENDING,
     enc_setstate as _enc_setstate,
 )
 
@@ -70,6 +74,55 @@ _dec_handle = dec_handle
 
 
 # ---------------------------------------------------------------------------
+# memos (`_cjk_runs`)
+# ---------------------------------------------------------------------------
+#
+# Each core below runs its text through its codec's memo first and takes the
+# characters it stops at one at a time. A character treated as its state and
+# itself alone decide is then learned.
+
+class _Memo:
+    """A codec's memo in one direction: its handle, and the numbers of the
+    states met."""
+
+    __slots__ = ("handle", "numbers", "keys", "identity")
+
+    def __init__(self, identity):
+        self.handle = _runs.new()
+        self.numbers = {}
+        self.keys = []
+        # The key of a state -> the ASCII characters that aren't themselves
+        # in it, or None if none are.
+        self.identity = identity
+
+    def number(self, key):
+        """The number of the state `key`, -1 if there are too many."""
+        sid = self.numbers.get(key)
+        if sid is None:
+            sid = len(self.keys)
+            if sid >= 32:
+                return -1
+            self.numbers[key] = sid
+            self.keys.append(key)
+            but = self.identity(key)
+            if but is not None:
+                _runs.ascii(self.handle, sid, but)
+        return sid
+
+
+_MEMOS = {}
+
+
+def _memo(name, identity):
+    m = _MEMOS.get(name)
+    if m is None:
+        m = _MEMOS[name] = _Memo(identity)
+        if identity is _iso_enc_identity or identity is _sjis2004_identity:
+            _runs.pairs(m.handle, tuple(_jis._COMB_BASES))
+    return m
+
+
+# ---------------------------------------------------------------------------
 # charset bridges
 # ---------------------------------------------------------------------------
 
@@ -92,6 +145,8 @@ def _euc_cell_enc(ch, backend, rows=None):
 def _euc_cell_dec(c1, c2, backend, rows=None):
     """Decode a 94x94 cell through an EUC-style backend -> str or None."""
     if rows is not None and c1 not in rows:
+        return None
+    if not 0x21 <= c2 <= 0x7E:  # (its high bit would be lost below)
         return None
     try:
         s = bytes((c1 | 0x80, c2 | 0x80)).decode(backend)
@@ -122,38 +177,23 @@ def _build_tables():
     global _P1_ENC, _P2_ENC, _X0212_ENC, _PAIR_ENC, _BASE_LONE
     if _P1_ENC is not None:
         return
-    p1 = {}
-    dec1 = _jis._DEC1
-    for idx in range(len(dec1)):
-        v = dec1[idx]
-        if v >= 0x110000:
-            continue
-        cell = (0x21 + idx // 94, 0x21 + idx % 94)
-        if cell == (0x22, 0x32):
-            # euc_jis_2004 decodes 1-2-18 as U+FF5E; the layered
-            # jisx0208/jisx0213 view used by iso2022/shift_jis gives U+007E,
-            # and neither maps FF5E back on encode.
-            continue
-        p1.setdefault(v, cell)
-    p2 = {}
-    x0212 = {}
-    dec2 = _jis._DEC2
-    for idx in range(len(dec2)):
-        v = dec2[idx]
-        if v >= 0x110000:
-            continue
-        cell = (0x21 + idx // 94, 0x21 + idx % 94)
-        if cell[0] in _X0213_2_ROWS:
-            p2.setdefault(v, cell)
-        else:
-            x0212.setdefault(v, cell)
+    raw1 = _b64.b64decode(_jis._DEC1_B64)
+    raw2 = _b64.b64decode(_jis._DEC2_B64)
+    # euc_jis_2004 decodes 1-2-18 as U+FF5E; the layered jisx0208/jisx0213
+    # view used by iso2022/shift_jis gives U+007E, and neither maps FF5E back
+    # on encode.
+    p1 = _runs.cell_map(raw1, bytes(range(0x21, 0x7F)), b"\x22\x32")
+    p2 = _runs.cell_map(raw2, bytes(_X0213_2_ROWS), b"")
+    x0212 = _runs.cell_map(
+        raw2, bytes(r for r in range(0x21, 0x7F) if r not in _X0213_2_ROWS), b""
+    )
     pair = {}
     lone = {}
     for k, cp_pair in _jis._COMB.items():
         cell = (0x21 + k // 94, 0x21 + k % 94)
         pair[cp_pair] = cell
     for base in _jis._COMB_BASES:
-        b = _jis._ENC.get(chr(base))
+        b = _jis._encoded(chr(base))
         if b is not None and len(b) == 2:
             lone[base] = (b[0] & 0x7F, b[1] & 0x7F)
     _P1_ENC, _P2_ENC, _X0212_ENC, _PAIR_ENC, _BASE_LONE = p1, p2, x0212, pair, lone
@@ -244,6 +284,9 @@ def _enc_ksx1001(c, c2, final):
 
 
 def _dec_ksx1001(c1, c2):
+    if c1 == 0x24 and c2 == 0x54:
+        # The filler, which euc_kr takes for a make-up sequence's start.
+        return "\u3164"
     return _euc_cell_dec(c1, c2, "euc_kr")
 
 
@@ -427,6 +470,25 @@ class _Iso2022State:
         self.escthrough = False
 
 
+def _iso_key(st):
+    g = st.g
+    return (g[0], g[1], g[2], g[3], st.shifted)
+
+
+def _iso_set(st, key):
+    st.g[0], st.g[1], st.g[2], st.g[3], st.shifted = key
+
+
+def _iso_enc_identity(key):
+    return b"" if key[0] == _ASCII_MARK and not key[4] else None
+
+
+def _iso_dec_identity(key):
+    if key[0] == _ASCII_MARK and not key[4]:
+        return b"\x1b\x0e\x0f"
+    return None
+
+
 def _mark_byte(mark):
     if mark is None:
         return 0
@@ -441,12 +503,29 @@ def _byte_mark(b):
 
 def _iso2022_encode_core(name, s, errors, final, state):
     flags, desigs = _ISO2022_CONFIGS[name]
+    memo = _memo("enc " + name, _iso_enc_identity)
     out = bytearray()
     pending = ""
     chars = s
-    i = 0
+    i = at = off = 0
     n = len(chars)
     while i < n:
+        sid = -1 if memo is None else memo.number(_iso_key(state))
+        if sid >= 0:
+            r = _runs.encode(memo.handle, chars, i, sid, at, off)
+            if r is None:  # lone surrogates: a character at a time
+                memo = None
+                sid = -1
+            else:
+                piece, i, new, off = r
+                at = i
+                out += piece
+                if new != sid:
+                    _iso_set(state, memo.keys[new])
+                    sid = new
+                if i >= n:
+                    break
+        before = len(out)
         c = ord(chars[i])
         if c < 0x80:
             if state.g[0] != _ASCII_MARK:
@@ -456,6 +535,10 @@ def _iso2022_encode_core(name, s, errors, final, state):
                 out.append(_SI)
                 state.shifted = False
             out.append(c)
+            if sid >= 0:
+                new = memo.number(_iso_key(state))
+                if new >= 0:
+                    _runs.learn_enc(memo.handle, sid, c, bytes(out[before:]), new)
             i += 1
             continue
 
@@ -526,6 +609,10 @@ def _iso2022_encode_core(name, s, errors, final, state):
         else:
             out.append(encoded[0])
             out.append(encoded[1])
+        if sid >= 0 and consumed == 1:
+            new = memo.number(_iso_key(state))
+            if new >= 0:
+                _runs.learn_enc(memo.handle, sid, c, bytes(out[before:]), new)
         i += consumed
 
     if final:
@@ -544,7 +631,8 @@ _ISO2022ESC_2ND = frozenset(b"()$.&")
 
 def _iso2022_process_esc(name, data, i, final, state):
     """Port of iso2022processesc. Returns ('ok', consumed), ('toofew', 0) or
-    ('err', length)."""
+    ('err', length), or ('cut', length) for a sequence that the text's end
+    cuts short."""
     flags, desigs = _ISO2022_CONFIGS[name]
     n = len(data)
     esclen = 0
@@ -553,7 +641,7 @@ def _iso2022_process_esc(name, data, i, final, state):
         if i + j >= n:
             if not final:
                 return ("toofew", 0)
-            return ("err", n - i)
+            return ("cut", n - i)
         b = data[i + j]
         if b in _IS_ESCEND:
             esclen = j + 1
@@ -631,10 +719,30 @@ def _iso2022_process_g2(data, i, state):
 
 def _iso2022_decode_core(name, data, errors, final, state):
     flags, desigs = _ISO2022_CONFIGS[name]
+    memo = _memo("dec " + name, _iso_dec_identity)
     out = []
-    i = 0
+    i = start = count = 0
+    sid = -1
     n = len(data)
-    while i < n:
+    while True:
+        # (The step before: known from now on if its state and its bytes
+        # alone decided it. A sequence that passes through as it is isn't: what
+        # follows its escape did.)
+        new = -1 if state.escthrough else memo.number(_iso_key(state))
+        if sid >= 0 and new >= 0 and i - start <= 4:
+            _runs.learn_dec(memo.handle, sid, data[start:i],
+                            "".join(out[count:]), new)
+        sid = new
+        if sid >= 0:
+            text, i, new = _runs.decode(memo.handle, data, i, sid)
+            out.append(text)
+            if new != sid:
+                _iso_set(state, memo.keys[new])
+                sid = new
+        if i >= n:
+            break
+        start = i
+        count = len(out)
         c = data[i]
 
         if state.escthrough:
@@ -650,6 +758,7 @@ def _iso2022_decode_core(name, data, errors, final, state):
             if i + 1 >= n:
                 if not final:
                     break
+                sid = -1
                 rep, i = _dec_handle(name, errors, data, i, n, _REASON_INCOMPLETE)
                 out.append(rep)
                 continue
@@ -657,8 +766,11 @@ def _iso2022_decode_core(name, data, errors, final, state):
                 status, length = _iso2022_process_esc(name, data, i, final, state)
                 if status == "toofew":
                     break
-                if status == "err":
-                    rep, i = _dec_handle(name, errors, data, i, i + length, _REASON)
+                if status != "ok":
+                    sid = -1
+                    rep, i = _dec_handle(
+                        name, errors, data, i, i + length,
+                        _REASON if status == "err" else _REASON_INCOMPLETE)
                     out.append(rep)
                     continue
                 i += length
@@ -667,11 +779,13 @@ def _iso2022_decode_core(name, data, errors, final, state):
                 if i + 2 >= n:
                     if not final:
                         break
+                    sid = -1
                     rep, i = _dec_handle(name, errors, data, i, n, _REASON_INCOMPLETE)
                     out.append(rep)
                     continue
                 decoded = _iso2022_process_g2(data, i, state)
                 if decoded is None:
+                    sid = -1
                     rep, i = _dec_handle(name, errors, data, i, i + 3, _REASON)
                     out.append(rep)
                     continue
@@ -701,6 +815,7 @@ def _iso2022_decode_core(name, data, errors, final, state):
             i += 1
             continue
         if c >= 0x80:
+            sid = -1
             rep, i = _dec_handle(name, errors, data, i, i + 1, _REASON)
             out.append(rep)
             continue
@@ -715,6 +830,7 @@ def _iso2022_decode_core(name, data, errors, final, state):
             if _charset_key(cs) == charset:
                 break
         else:  # pragma: no cover - designation validation forbids this
+            sid = -1
             rep, i = _dec_handle(name, errors, data, i, i + 1, _REASON)
             out.append(rep)
             continue
@@ -724,6 +840,7 @@ def _iso2022_decode_core(name, data, errors, final, state):
         if i + width > n:
             if not final:
                 break
+            sid = -1
             rep, i = _dec_handle(name, errors, data, i, n, _REASON_INCOMPLETE)
             out.append(rep)
             continue
@@ -734,6 +851,7 @@ def _iso2022_decode_core(name, data, errors, final, state):
         else:
             decoded = dec(data[i])
         if decoded is None:
+            sid = -1
             rep, i = _dec_handle(name, errors, data, i, i + width, _REASON)
             out.append(rep)
             continue
@@ -747,12 +865,33 @@ def _iso2022_decode_core(name, data, errors, final, state):
 # HZ (HZ-GB-2312) encoder / decoder cores
 # ---------------------------------------------------------------------------
 
+def _hz_identity(key):
+    return None if key else b"~"
+
+
 def _hz_encode_core(s, errors, final, state):
     """state: [in_gb_mode]"""
+    memo = _memo("enc hz", _hz_identity)
     out = bytearray()
-    i = 0
+    i = at = off = 0
     n = len(s)
     while i < n:
+        sid = -1 if memo is None else memo.number(state[0])
+        if sid >= 0:
+            r = _runs.encode(memo.handle, s, i, sid, at, off)
+            if r is None:  # lone surrogates: a character at a time
+                memo = None
+                sid = -1
+            else:
+                piece, i, new, off = r
+                at = i
+                out += piece
+                if new != sid:
+                    state[0] = memo.keys[new]
+                    sid = new
+                if i >= n:
+                    break
+        before = len(out)
         c = ord(s[i])
         if c < 0x80:
             if state[0]:
@@ -761,6 +900,9 @@ def _hz_encode_core(s, errors, final, state):
             out.append(c)
             if c == 0x7E:
                 out.append(0x7E)
+            if sid >= 0:
+                _runs.learn_enc(memo.handle, sid, c, bytes(out[before:]),
+                                memo.number(state[0]))
             i += 1
             continue
         cell = _euc_cell_enc(s[i], "gb2312", _GB2312_ROWS) if c <= 0xFFFF else None
@@ -780,6 +922,9 @@ def _hz_encode_core(s, errors, final, state):
             state[0] = 1
         out.append(cell[0])
         out.append(cell[1])
+        if sid >= 0:
+            _runs.learn_enc(memo.handle, sid, c, bytes(out[before:]),
+                            memo.number(state[0]))
         i += 1
     if final and state[0]:
         out += b"~}"
@@ -788,10 +933,19 @@ def _hz_encode_core(s, errors, final, state):
 
 
 def _hz_decode_core(data, errors, final, state):
+    memo = _memo("dec hz", _hz_identity)
     out = []
     i = 0
     n = len(data)
-    while i < n:
+    while True:
+        sid = memo.number(state[0])
+        text, i, new = _runs.decode(memo.handle, data, i, sid)
+        out.append(text)
+        if new != sid:
+            state[0] = memo.keys[new]
+            sid = new
+        if i >= n:
+            break
         c = data[i]
         if c == 0x7E:  # '~'
             if i + 1 >= n:
@@ -801,8 +955,10 @@ def _hz_decode_core(data, errors, final, state):
                 out.append(rep)
                 continue
             c2 = data[i + 1]
+            text = ""
             if c2 == 0x7E and not state[0]:
-                out.append("~")
+                text = "~"
+                out.append(text)
             elif c2 == 0x7B and not state[0]:
                 state[0] = 1
             elif c2 == 0x0A and not state[0]:
@@ -813,6 +969,8 @@ def _hz_decode_core(data, errors, final, state):
                 rep, i = _dec_handle("hz", errors, data, i, i + 1, _REASON)
                 out.append(rep)
                 continue
+            _runs.learn_dec(memo.handle, sid, data[i:i + 2], text,
+                            memo.number(state[0]))
             i += 2
             continue
         if c & 0x80:
@@ -835,6 +993,7 @@ def _hz_decode_core(data, errors, final, state):
             rep, i = _dec_handle("hz", errors, data, i, i + 1, _REASON)
             out.append(rep)
             continue
+        _runs.learn_dec(memo.handle, sid, data[i:i + 2], decoded, sid)
         out.append(decoded)
         i += 2
     return ("".join(out), i)
@@ -975,14 +1134,30 @@ def _johab_decode_cell(c, c2):
     t2 = (c2 - 0x31) & 0xFF if c2 < 0x91 else (c2 - 0x43) & 0xFF
     t1 = (t1 + (0 if t2 < 0x5E else 1) + 0x21) & 0xFF
     t2 = ((t2 if t2 < 0x5E else t2 - 0x5E) + 0x21) & 0xFF
-    return _euc_cell_dec(t1, t2, "euc_kr")
+    return _dec_ksx1001(t1, t2)
+
+
+def _plain_identity(key):
+    return b""
 
 
 def _johab_encode_core(s, errors, final, state):
+    memo = _memo("johab", _plain_identity)
+    memo.number(None)
     out = bytearray()
-    i = 0
+    i = at = off = 0
     n = len(s)
     while i < n:
+        if memo is not None:
+            r = _runs.encode(memo.handle, s, i, 0, at, off)
+            if r is None:  # lone surrogates: a character at a time
+                memo = None
+            else:
+                piece, i, _, off = r
+                at = i
+                out += piece
+                if i >= n:
+                    break
         c = ord(s[i])
         if c < 0x80:
             out.append(c)
@@ -1000,6 +1175,8 @@ def _johab_encode_core(s, errors, final, state):
                 out += sub
             i = newpos
             continue
+        if memo is not None:
+            _runs.learn_enc(memo.handle, 0, c, bytes(pair), 0)
         out.append(pair[0])
         out.append(pair[1])
         i += 1
@@ -1007,10 +1184,16 @@ def _johab_encode_core(s, errors, final, state):
 
 
 def _johab_decode_core(data, errors, final, state):
+    memo = _memo("johab", _plain_identity)
+    memo.number(None)
     out = []
     i = 0
     n = len(data)
-    while i < n:
+    while True:
+        text, i, _ = _runs.decode(memo.handle, data, i, 0)
+        out.append(text)
+        if i >= n:
+            break
         c = data[i]
         if c < 0x80:
             out.append(chr(c))
@@ -1028,6 +1211,7 @@ def _johab_decode_core(data, errors, final, state):
             rep, i = _dec_handle("johab", errors, data, i, i + 1, _REASON)
             out.append(rep)
             continue
+        _runs.learn_dec(memo.handle, 0, data[i:i + 2], decoded, 0)
         out.append(decoded)
         i += 2
     return ("".join(out), i)
@@ -1123,12 +1307,28 @@ def _sjis2004_encode_char(c, c2, final, y2000):
     return None
 
 
+def _sjis2004_identity(key):
+    return b"\\~"
+
+
 def _sjis2004_encode_core(name, s, errors, final, state, y2000):
+    memo = _memo("sjis2004 y2000" if y2000 else "sjis2004", _sjis2004_identity)
+    memo.number(None)
     out = bytearray()
     pending = ""
-    i = 0
+    i = at = off = 0
     n = len(s)
     while i < n:
+        if memo is not None:
+            r = _runs.encode(memo.handle, s, i, 0, at, off)
+            if r is None:  # lone surrogates: a character at a time
+                memo = None
+            else:
+                piece, i, _, off = r
+                at = i
+                out += piece
+                if i >= n:
+                    break
         c = ord(s[i])
         c2 = ord(s[i + 1]) if i + 1 < n else None
         r = _sjis2004_encode_char(c, c2, final, y2000)
@@ -1147,11 +1347,15 @@ def _sjis2004_encode_core(name, s, errors, final, state, y2000):
             i = newpos
             continue
         if r[0] == "single":
+            if memo is not None:
+                _runs.learn_enc(memo.handle, 0, c, bytes((r[1],)), 0)
             out.append(r[1])
             i += 1
         else:
             _tag, plane, c1, cc2, consumed = r
             b1, b2 = _sjis2004_cell_to_bytes(plane, c1, cc2)
+            if memo is not None and consumed == 1:
+                _runs.learn_enc(memo.handle, 0, c, bytes((b1, b2)), 0)
             out.append(b1)
             out.append(b2)
             i += consumed
@@ -1159,10 +1363,16 @@ def _sjis2004_encode_core(name, s, errors, final, state, y2000):
 
 
 def _sjis2004_decode_core(name, data, errors, final, state, y2000):
+    memo = _memo("sjis2004 y2000" if y2000 else "sjis2004", _sjis2004_identity)
+    memo.number(None)
     out = []
     i = 0
     n = len(data)
-    while i < n:
+    while True:
+        text, i, _ = _runs.decode(memo.handle, data, i, 0)
+        out.append(text)
+        if i >= n:
+            break
         c = data[i]
         # JIS X 0201 layer
         if c < 0x5C:
@@ -1170,6 +1380,7 @@ def _sjis2004_decode_core(name, data, errors, final, state, y2000):
             i += 1
             continue
         if c == 0x5C:
+            _runs.learn_dec(memo.handle, 0, b"\\", "\u00a5", 0)
             out.append("\u00a5")
             i += 1
             continue
@@ -1178,6 +1389,7 @@ def _sjis2004_decode_core(name, data, errors, final, state, y2000):
             i += 1
             continue
         if c == 0x7E:
+            _runs.learn_dec(memo.handle, 0, b"~", "\u203e", 0)
             out.append("\u203e")
             i += 1
             continue
@@ -1186,6 +1398,7 @@ def _sjis2004_decode_core(name, data, errors, final, state, y2000):
             i += 1
             continue
         if 0xA1 <= c <= 0xDF:
+            _runs.learn_dec(memo.handle, 0, data[i:i + 1], chr(0xFEC0 + c), 0)
             out.append(chr(0xFEC0 + c))
             i += 1
             continue
@@ -1231,6 +1444,7 @@ def _sjis2004_decode_core(name, data, errors, final, state, y2000):
                 rep, i = _dec_handle(name, errors, data, i, i + 1, _REASON)
                 out.append(rep)
                 continue
+            _runs.learn_dec(memo.handle, 0, data[i:i + 2], decoded, 0)
             out.append(decoded)
             i += 2
             continue
@@ -1297,10 +1511,19 @@ class _Iso2022IncrementalDecoder(ErrorsProperty, IncrementalDecoder):
         self._buffer = b""
 
     def decode(self, input, final=False):
-        data = self._buffer + bytes(input)
-        result, consumed = _iso2022_decode_core(
-            self.name, data, self.errors, final, self._state
-        )
+        held = self._buffer
+        data = held + bytes(input)
+        try:
+            result, consumed = _iso2022_decode_core(
+                self.name, data, self.errors, final, self._state
+            )
+        except Exception as e:
+            self._buffer = kept_after(e, held, final)
+            raise
+        if len(data) - consumed > MAXDECPENDING:
+            self._buffer = b""
+            raise UnicodeDecodeError(self.name, data, 0, len(data),
+                                     "pending buffer overflow")
         self._buffer = data[consumed:]
         return result
 
@@ -1364,8 +1587,13 @@ class _HzIncrementalDecoder(ErrorsProperty, IncrementalDecoder):
         self._buffer = b""
 
     def decode(self, input, final=False):
-        data = self._buffer + bytes(input)
-        result, consumed = _hz_decode_core(data, self.errors, final, self._state)
+        held = self._buffer
+        data = held + bytes(input)
+        try:
+            result, consumed = _hz_decode_core(data, self.errors, final, self._state)
+        except Exception as e:
+            self._buffer = kept_after(e, held, final)
+            raise
         self._buffer = data[consumed:]
         return result
 
@@ -1408,8 +1636,13 @@ class _BufferedIncrementalDecoder(ErrorsProperty, MbDecStateMixin,
         self._flags = 0
 
     def decode(self, input, final=False):
-        data = self._buffer + bytes(input)
-        result, consumed = type(self)._core(data, self.errors, final, None)
+        held = self._buffer
+        data = held + bytes(input)
+        try:
+            result, consumed = type(self)._core(data, self.errors, final, None)
+        except Exception as e:
+            self._buffer = kept_after(e, held, final)
+            raise
         self._buffer = data[consumed:]
         return result
 
@@ -1447,10 +1680,15 @@ class _Sjis2004IncrementalDecoder(ErrorsProperty, MbDecStateMixin,
         self._flags = 0
 
     def decode(self, input, final=False):
-        data = self._buffer + bytes(input)
-        result, consumed = _sjis2004_decode_core(
-            self.name, data, self.errors, final, None, self.y2000
-        )
+        held = self._buffer
+        data = held + bytes(input)
+        try:
+            result, consumed = _sjis2004_decode_core(
+                self.name, data, self.errors, final, None, self.y2000
+            )
+        except Exception as e:
+            self._buffer = kept_after(e, held, final)
+            raise
         self._buffer = data[consumed:]
         return result
 

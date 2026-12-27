@@ -876,15 +876,14 @@ fn install_obj_obj(
         crate::interp::release_drops();
         Ok(Object::Bool(r != 0))
     };
-    out.push((
-        mname,
-        Object::Builtin(Rc::new(BuiltinFn {
-            name: static_name,
-            binds_instance: true,
-            call: Box::new(f),
-            call_kw: None,
-        })),
-    ));
+    let shim = Rc::new(BuiltinFn {
+        name: static_name,
+        binds_instance: true,
+        call: Box::new(f),
+        call_kw: None,
+    });
+    note_direct(&shim, run_contains, slot.0 as usize, false, type_name);
+    out.push((mname, Object::Builtin(shim)));
 }
 
 fn install_obj_obj_arg(
@@ -2315,6 +2314,16 @@ fn run_inquiry(slot: usize, args: &[Object], _own: bool) -> Result<Object, Runti
     let func: Inquiry = unsafe { slot_fn(slot) };
     let a = Lent::of(a);
     let r = crate::interp::call_released(|| unsafe { func(a.ptr()) });
+    settled(r < 0, Object::Bool(r != 0))
+}
+
+fn run_contains(slot: usize, args: &[Object], own: bool) -> Result<Object, RuntimeError> {
+    let [a, b] = args else {
+        return Err(wrong_operands(args, 1));
+    };
+    let func: ObjObjProc = unsafe { slot_fn(slot) };
+    let (a, b) = (Lent::given(a, own), Lent::given(b, own));
+    let r = crate::interp::call_released(|| unsafe { func(a.ptr(), b.ptr()) });
     settled(r < 0, Object::Bool(r != 0))
 }
 

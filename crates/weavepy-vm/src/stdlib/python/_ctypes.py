@@ -168,11 +168,8 @@ if _sys.platform == "win32":
             "COM pointers are not supported by WeavePy")
 
     def LoadLibrary(name, load_flags=0):
-        """CPython's ``load_library`` (``LoadLibraryExW``-based,
-        callproc.c). ``load_flags`` is ctypes' ``winmode``; the native
-        loader currently applies plain ``LoadLibraryW`` default search
-        semantics and ignores the flag bits (RFC 0063 documents the
-        divergence)."""
+        """CPython's ``load_library`` (``LoadLibraryExW``, callproc.c).
+        ``load_flags`` is ctypes' ``winmode``."""
         return _nat.dlopen(name, load_flags)
 
     def FreeLibrary(handle):

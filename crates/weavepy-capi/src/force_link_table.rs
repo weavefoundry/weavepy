@@ -30,6 +30,7 @@ use crate::genericalloc;
 use crate::initconfig;
 use crate::instancemethod;
 use crate::lifecycle;
+use crate::locks;
 use crate::memory;
 use crate::memoryview;
 use crate::modsupport_ext;
@@ -43,6 +44,7 @@ use crate::pystate;
 use crate::pythonrun;
 use crate::singletons;
 use crate::slice;
+use crate::stable_tail;
 use crate::strings;
 use crate::torch_tail;
 use crate::types;
@@ -172,6 +174,52 @@ extern "C" {
     // defined in varargs.c.
     fn _PyErr_FormatFromCause(
         ty: *mut crate::object::PyObject,
+        fmt: *const core::ffi::c_char,
+        ...
+    ) -> *mut crate::object::PyObject;
+    // The names of the same for code compiled with older headers.
+    fn _PyArg_Parse_SizeT(
+        args: *mut crate::object::PyObject,
+        fmt: *const core::ffi::c_char,
+        ...
+    ) -> core::ffi::c_int;
+    fn _PyArg_ParseTuple_SizeT(
+        args: *mut crate::object::PyObject,
+        fmt: *const core::ffi::c_char,
+        ...
+    ) -> core::ffi::c_int;
+    fn _PyArg_VaParse_SizeT(
+        args: *mut crate::object::PyObject,
+        fmt: *const core::ffi::c_char,
+        va: *mut core::ffi::c_void,
+    ) -> core::ffi::c_int;
+    fn _PyArg_ParseTupleAndKeywords_SizeT(
+        args: *mut crate::object::PyObject,
+        kwargs: *mut crate::object::PyObject,
+        fmt: *const core::ffi::c_char,
+        kwlist: *mut *mut core::ffi::c_char,
+        ...
+    ) -> core::ffi::c_int;
+    fn _PyArg_VaParseTupleAndKeywords_SizeT(
+        args: *mut crate::object::PyObject,
+        kwargs: *mut crate::object::PyObject,
+        fmt: *const core::ffi::c_char,
+        kwlist: *mut *mut core::ffi::c_char,
+        va: *mut core::ffi::c_void,
+    ) -> core::ffi::c_int;
+    fn _Py_BuildValue_SizeT(fmt: *const core::ffi::c_char, ...) -> *mut crate::object::PyObject;
+    fn _Py_VaBuildValue_SizeT(
+        fmt: *const core::ffi::c_char,
+        va: *mut core::ffi::c_void,
+    ) -> *mut crate::object::PyObject;
+    fn _PyObject_CallFunction_SizeT(
+        callable: *mut crate::object::PyObject,
+        fmt: *const core::ffi::c_char,
+        ...
+    ) -> *mut crate::object::PyObject;
+    fn _PyObject_CallMethod_SizeT(
+        target: *mut crate::object::PyObject,
+        name: *const core::ffi::c_char,
         fmt: *const core::ffi::c_char,
         ...
     ) -> *mut crate::object::PyObject;
@@ -668,6 +716,15 @@ static FORCE_LINK: &[FnPtr] = &[
     // static archive that would otherwise get stripped, so we
     // reference each entry through its `extern "C"` declaration.
     addr!(PyArg_ParseTuple),
+    addr!(_PyArg_Parse_SizeT),
+    addr!(_PyArg_ParseTuple_SizeT),
+    addr!(_PyArg_ParseTupleAndKeywords_SizeT),
+    addr!(_PyArg_VaParse_SizeT),
+    addr!(_PyArg_VaParseTupleAndKeywords_SizeT),
+    addr!(_PyObject_CallFunction_SizeT),
+    addr!(_PyObject_CallMethod_SizeT),
+    addr!(_Py_BuildValue_SizeT),
+    addr!(_Py_VaBuildValue_SizeT),
     addr!(PyArg_Parse),
     addr!(PyArg_VaParse),
     addr!(PyArg_ParseTupleAndKeywords),
@@ -945,6 +1002,66 @@ static FORCE_LINK: &[FnPtr] = &[
     // wave4.rs — predicates / iteration
     addr!(wave4::PyCallable_Check),
     addr!(wave4::PyIndex_Check),
+    // stable_tail.rs
+    addr!(stable_tail::PyErr_SetFromErrno),
+    addr!(stable_tail::PyErr_SetFromErrnoWithFilenameObject),
+    addr!(stable_tail::PyErr_SetFromErrnoWithFilenameObjects),
+    addr!(stable_tail::PyErr_SetFromErrnoWithFilename),
+    addr!(stable_tail::PyFile_WriteObject),
+    addr!(stable_tail::PyFile_WriteString),
+    addr!(stable_tail::PyFile_GetLine),
+    addr!(stable_tail::PyCFunction_GetFunction),
+    addr!(stable_tail::PyCFunction_GetFlags),
+    addr!(stable_tail::PyCFunction_GetSelf),
+    addr!(stable_tail::PyObject_AsReadBuffer),
+    addr!(stable_tail::PyObject_AsCharBuffer),
+    addr!(stable_tail::PyObject_AsWriteBuffer),
+    addr!(stable_tail::PyObject_CheckReadBuffer),
+    addr!(stable_tail::PyThreadState_GetInterpreter),
+    addr!(stable_tail::PyInterpreterState_Head),
+    addr!(stable_tail::PyInterpreterState_Next),
+    addr!(stable_tail::PyEval_InitThreads),
+    addr!(stable_tail::PyEval_ThreadsInitialized),
+    addr!(stable_tail::PyThread_init_thread),
+    addr!(stable_tail::PyThread_create_key),
+    addr!(stable_tail::PyThread_delete_key),
+    addr!(stable_tail::PyThread_set_key_value),
+    addr!(stable_tail::PyThread_get_key_value),
+    addr!(stable_tail::PyThread_delete_key_value),
+    addr!(stable_tail::PyThread_ReInitTLS),
+    addr!(stable_tail::PyEval_GetLocals),
+    addr!(stable_tail::PyGC_Enable),
+    addr!(stable_tail::PyGC_Disable),
+    addr!(stable_tail::PyGC_IsEnabled),
+    addr!(stable_tail::PyUnicode_GetSize),
+    addr!(stable_tail::PyUnicode_Partition),
+    addr!(stable_tail::PyUnicode_RPartition),
+    addr!(stable_tail::_PySet_Update),
+    addr!(stable_tail::_Py_SetImmortal),
+    addr!(stable_tail::PyCode_GetCode),
+    addr!(stable_tail::PySys_SetObject),
+    #[cfg(windows)]
+    addr!(stable_tail::PyErr_SetFromWindowsErr),
+    #[cfg(windows)]
+    addr!(stable_tail::PyErr_SetExcFromWindowsErr),
+    #[cfg(windows)]
+    addr!(stable_tail::PyErr_SetExcFromWindowsErrWithFilenameObject),
+    #[cfg(windows)]
+    addr!(stable_tail::PyErr_SetExcFromWindowsErrWithFilenameObjects),
+    #[cfg(windows)]
+    addr!(stable_tail::PyErr_SetExcFromWindowsErrWithFilename),
+    #[cfg(windows)]
+    addr!(stable_tail::PyErr_SetFromWindowsErrWithFilename),
+    #[cfg(windows)]
+    addr!(stable_tail::PyUnicode_DecodeCodePageStateful),
+    #[cfg(windows)]
+    addr!(stable_tail::PyUnicode_EncodeCodePage),
+    #[cfg(windows)]
+    addr!(stable_tail::PyUnicode_DecodeMBCSStateful),
+    #[cfg(windows)]
+    addr!(stable_tail::PyUnicode_DecodeMBCS),
+    #[cfg(windows)]
+    addr!(stable_tail::PyUnicode_AsMBCSString),
     addr!(wave4::PyIter_Check),
     addr!(wave4::PyObject_SelfIter),
     addr!(wave4::PySeqIter_New),
@@ -953,8 +1070,10 @@ static FORCE_LINK: &[FnPtr] = &[
     addr!(wave4::PyTraceMalloc_Track),
     addr!(wave4::PyTraceMalloc_Untrack),
     addr!(wave4::PyType_Modified),
-    addr!(wave4::PyMutex_Lock),
-    addr!(wave4::PyMutex_Unlock),
+    addr!(locks::PyMutex_Lock),
+    addr!(locks::PyMutex_Unlock),
+    addr!(locks::PyMutex_IsLocked),
+    addr!(locks::_PyMutex_LockTimed),
     addr!(wave4::PyObject_ClearWeakRefs),
     addr!(wave4::PyErr_WriteUnraisable),
     // wave4.rs — exception chaining
@@ -1012,7 +1131,6 @@ static FORCE_LINK: &[FnPtr] = &[
     addr!(wave4::PyInterpreterState_Main),
     // wave4.rs — errors
     addr!(wave4::_PyErr_BadInternalCall),
-    addr!(wave4::PyErr_SetFromErrno),
     // wave4.rs — contextvars
     addr!(wave4::PyContextVar_New),
     addr!(wave4::PyContextVar_Get),
@@ -1077,6 +1195,8 @@ static FORCE_LINK: &[FnPtr] = &[
     addr_static!(types::PyModuleDef_Type),
     // IOError alias of OSError.
     addr_static!(mut errors::PyExc_IOError),
+    #[cfg(windows)]
+    addr_static!(mut errors::PyExc_WindowsError),
     // ----------------------------------------------------------------
     // RFC 0047 (wave 5): the CPython 3.13 C-API leaf tail that
     // Cython-generated extensions (and pandas) link. New leaf
@@ -1189,8 +1309,6 @@ static FORCE_LINK: &[FnPtr] = &[
     addr!(modsupport_ext::_PyArg_UnpackKeywords),
     addr!(pystate::Py_FrozenMain),
     addr!(pystate::PyInterpreterState_GetID),
-    addr!(pystate::PyGC_Enable),
-    addr!(pystate::PyGC_Disable),
     // errors.rs — 3.12+ single-object exception API
     addr!(errors::PyErr_GetRaisedException),
     addr!(errors::PyErr_SetRaisedException),
@@ -1214,11 +1332,11 @@ static FORCE_LINK: &[FnPtr] = &[
     // (`crate::wave5_pandas`), plus existing entry points that only an
     // extension references and that the linker therefore dead-stripped.
     // ----------------------------------------------------------------
-    addr!(w5p::PyThread_allocate_lock),
-    addr!(w5p::PyThread_free_lock),
-    addr!(w5p::PyThread_acquire_lock),
-    addr!(w5p::PyThread_acquire_lock_timed),
-    addr!(w5p::PyThread_release_lock),
+    addr!(locks::PyThread_allocate_lock),
+    addr!(locks::PyThread_free_lock),
+    addr!(locks::PyThread_acquire_lock),
+    addr!(locks::PyThread_acquire_lock_timed),
+    addr!(locks::PyThread_release_lock),
     addr!(w5p::PyThreadState_GetFrame),
     addr!(w5p::PyModule_GetState),
     addr!(w5p::PyState_FindModule),
@@ -1226,7 +1344,7 @@ static FORCE_LINK: &[FnPtr] = &[
     addr!(w5p::PyException_GetTraceback),
     addr!(w5p::PyStaticMethod_New),
     addr!(w5p::_PyLong_Copy),
-    addr!(w5p::PyUnicode_FromWideChar),
+    addr!(strings::PyUnicode_FromWideChar),
     addr!(w5p::PyUnicode_DecodeLocale),
     addr!(w5p::PyUnicode_EncodeLocale),
     addr!(w5p::PyUnicode_Resize),

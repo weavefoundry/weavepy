@@ -1,7 +1,7 @@
 //! `PyLong_*`, `PyFloat_*`, `PyBool_*`, `PyComplex_*`.
 
 use std::ffi::CStr;
-use std::os::raw::{c_char, c_int};
+use std::os::raw::{c_char, c_int, c_long, c_ulong};
 use std::ptr;
 use weavepy_vm::sync::Rc;
 
@@ -94,13 +94,38 @@ pub(crate) unsafe fn index_to_builtin_int(o: *mut PyObject) -> Option<Object> {
 
 // ---------- PyLong (Python `int`) ----------
 
-#[no_mangle]
-pub unsafe extern "C" fn PyLong_FromLong(v: i64) -> *mut PyObject {
-    crate::mirror::int_out(v)
+// C's `long` has 32 bits on Windows, and 64 elsewhere: what one of these
+// functions gets or gives as a `long` must have that type here, too, or the
+// high half of the register is whatever it was. (The conversions are none
+// where the two are one type.)
+
+/// The C `long` `v` as an `i64`.
+#[allow(clippy::useless_conversion)]
+#[inline(always)]
+fn wide(v: c_long) -> i64 {
+    i64::from(v)
+}
+
+/// `v` as a C `long`, if it has room for it.
+#[allow(clippy::unnecessary_fallible_conversions)]
+#[inline(always)]
+fn long_of(v: i64) -> Option<c_long> {
+    c_long::try_from(v).ok()
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn PyLong_FromUnsignedLong(v: u64) -> *mut PyObject {
+pub unsafe extern "C" fn PyLong_FromLong(v: c_long) -> *mut PyObject {
+    crate::mirror::int_out(wide(v))
+}
+
+#[no_mangle]
+#[allow(clippy::useless_conversion)]
+pub unsafe extern "C" fn PyLong_FromUnsignedLong(v: c_ulong) -> *mut PyObject {
+    unsafe { PyLong_FromUnsignedLongLong(v.into()) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_FromUnsignedLongLong(v: u64) -> *mut PyObject {
     if v <= i64::MAX as u64 {
         crate::mirror::int_out(v as i64)
     } else {
@@ -111,11 +136,6 @@ pub unsafe extern "C" fn PyLong_FromUnsignedLong(v: u64) -> *mut PyObject {
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_FromLongLong(v: i64) -> *mut PyObject {
     crate::mirror::int_out(v)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn PyLong_FromUnsignedLongLong(v: u64) -> *mut PyObject {
-    unsafe { PyLong_FromUnsignedLong(v) }
 }
 
 #[no_mangle]
@@ -416,8 +436,22 @@ unsafe fn as_unsigned(o: *mut PyObject, negative: &'static str, too_large: &'sta
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn PyLong_AsLong(o: *mut PyObject) -> i64 {
-    unsafe { as_signed(o, true, "Python int too large to convert to C long") }
+pub unsafe extern "C" fn PyLong_AsLong(o: *mut PyObject) -> c_long {
+    let v = unsafe { as_signed(o, true, TOO_LARGE) };
+    long_of(v).unwrap_or_else(|| {
+        crate::errors::set_overflow_error(TOO_LARGE);
+        -1
+    })
+}
+
+const TOO_LARGE: &str = "Python int too large to convert to C long";
+
+/// [`PyLong_AsLong`] as if C's `long` had 64 bits everywhere.
+///
+/// # Safety
+/// `o` must be null or live.
+pub(crate) unsafe fn as_i64(o: *mut PyObject) -> i64 {
+    unsafe { as_signed(o, true, TOO_LARGE) }
 }
 
 #[no_mangle]
@@ -438,17 +472,19 @@ pub(crate) unsafe fn index_as_ssize(o: *mut PyObject) -> isize {
     unsafe { as_signed(o, true, "Python int too large to convert to C ssize_t") as isize }
 }
 
-/// `PyLong_AsUnsignedLong(o)` — the full unsigned 64-bit range `[0, 2^64)`
-/// on LP64/LLP64 (where `unsigned long` is 64-bit).
+/// `PyLong_AsUnsignedLong(o)`: up to `ULONG_MAX`.
 #[no_mangle]
-pub unsafe extern "C" fn PyLong_AsUnsignedLong(o: *mut PyObject) -> u64 {
-    unsafe {
-        as_unsigned(
-            o,
-            "can't convert negative value to unsigned int",
-            "Python int too large to convert to C unsigned long",
-        )
-    }
+#[allow(clippy::unnecessary_fallible_conversions)]
+pub unsafe extern "C" fn PyLong_AsUnsignedLong(o: *mut PyObject) -> c_ulong {
+    const TOO_LARGE: &str = "Python int too large to convert to C unsigned long";
+    let v = unsafe { as_unsigned(o, "can't convert negative value to unsigned int", TOO_LARGE) };
+    c_ulong::try_from(v).unwrap_or_else(|_| {
+        // (`u64::MAX` is as much an error that is set already.)
+        if v != u64::MAX || crate::errors::pending().is_none() {
+            crate::errors::set_overflow_error(TOO_LARGE);
+        }
+        c_ulong::MAX
+    })
 }
 
 #[no_mangle]
@@ -474,11 +510,17 @@ pub unsafe extern "C" fn PyLong_AsSize_t(o: *mut PyObject) -> usize {
 }
 
 /// `PyLong_AsUnsignedLongMask` — like `AsUnsignedLong` but any value wraps
-/// modulo 2^64 instead of raising OverflowError (CPython's "Mask" family),
+/// modulo `ULONG_MAX + 1` instead of raising OverflowError (CPython's "Mask" family),
 /// and `__index__` is asked. numpy < 2.5 links this directly
 /// (`PyUFunc_AddLoop`'s hashing path).
 #[no_mangle]
-pub unsafe extern "C" fn PyLong_AsUnsignedLongMask(o: *mut PyObject) -> u64 {
+pub unsafe extern "C" fn PyLong_AsUnsignedLongMask(o: *mut PyObject) -> c_ulong {
+    unsafe { PyLong_AsUnsignedLongLongMask(o) as c_ulong }
+}
+
+/// [`PyLong_AsUnsignedLongMask`], modulo 2^64.
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_AsUnsignedLongLongMask(o: *mut PyObject) -> u64 {
     match unsafe { c_int_of(o, true) } {
         Some(CInt::Small(i)) => i as u64,
         Some(CInt::Big(big)) => {
@@ -492,11 +534,6 @@ pub unsafe extern "C" fn PyLong_AsUnsignedLongMask(o: *mut PyObject) -> u64 {
         }
         None => u64::MAX,
     }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn PyLong_AsUnsignedLongLongMask(o: *mut PyObject) -> u64 {
-    unsafe { PyLong_AsUnsignedLongMask(o) }
 }
 
 #[no_mangle]
@@ -531,7 +568,25 @@ pub unsafe extern "C" fn PyLong_Check(o: *mut PyObject) -> c_int {
 /// overflow) or `-1` (negative overflow) through `overflow`.
 /// On a type mismatch returns `-1` and sets a `TypeError`.
 #[no_mangle]
-pub unsafe extern "C" fn PyLong_AsLongAndOverflow(o: *mut PyObject, overflow: *mut c_int) -> i64 {
+pub unsafe extern "C" fn PyLong_AsLongAndOverflow(
+    o: *mut PyObject,
+    overflow: *mut c_int,
+) -> c_long {
+    let v = unsafe { PyLong_AsLongLongAndOverflow(o, overflow) };
+    long_of(v).unwrap_or_else(|| {
+        if !overflow.is_null() {
+            unsafe { *overflow = if v < 0 { -1 } else { 1 } };
+        }
+        -1
+    })
+}
+
+/// [`PyLong_AsLongAndOverflow`] for a `long long`.
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_AsLongLongAndOverflow(
+    o: *mut PyObject,
+    overflow: *mut c_int,
+) -> i64 {
     if !overflow.is_null() {
         unsafe { *overflow = 0 };
     }
@@ -547,14 +602,6 @@ pub unsafe extern "C" fn PyLong_AsLongAndOverflow(o: *mut PyObject, overflow: *m
         }
         -1
     })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn PyLong_AsLongLongAndOverflow(
-    o: *mut PyObject,
-    overflow: *mut c_int,
-) -> i64 {
-    unsafe { PyLong_AsLongAndOverflow(o, overflow) }
 }
 
 /// `PyLong_AsByteArray` — write the int's two's-complement
@@ -970,7 +1017,7 @@ pub unsafe extern "C" fn PyFloat_Unpack8(p: *const u8, little_endian: c_int) -> 
 // ---------- PyBool ----------
 
 #[no_mangle]
-pub unsafe extern "C" fn PyBool_FromLong(v: i64) -> *mut PyObject {
+pub unsafe extern "C" fn PyBool_FromLong(v: c_long) -> *mut PyObject {
     if v != 0 {
         unsafe { crate::object::Py_IncRef(crate::singletons::true_ptr()) };
         crate::singletons::true_ptr()

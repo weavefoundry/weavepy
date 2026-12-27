@@ -287,6 +287,11 @@ pub struct MirrorPrefix {
     pub(crate) kept_by_dicts: u8,
     /// Nothing of C's has it: see [`crate::seeded::Seeded::doze`].
     pub(crate) asleep: bool,
+    /// For a **list** mirror: the VM's list it had is by, empty, for the
+    /// next time that the VM asks (see [`crate::bare::shed`]).
+    pub(crate) husk: bool,
+    /// How many times that was so.
+    pub(crate) sheds: u8,
     /// The owning native object. Holding it here pins the value (its
     /// `Rc`s) for as long as C holds a reference; dropped when the
     /// mirror's refcount reaches zero. For a wave-3 **instance body**
@@ -892,6 +897,8 @@ pub(crate) fn alloc_bare(body_size: usize, ty: *mut PyTypeObject) -> *mut PyObje
                 plain_pinned: false,
                 kept_by_dicts: 0,
                 asleep: false,
+                husk: false,
+                sheds: 0,
                 magic: MIRROR_MAGIC,
             },
         );
@@ -994,6 +1001,8 @@ fn mirror_out_fresh_inner(
                 plain_pinned: false,
                 kept_by_dicts: 0,
                 asleep: false,
+                husk: false,
+                sheds: 0,
                 magic: MIRROR_MAGIC,
             },
         );
@@ -1072,6 +1081,8 @@ pub fn alloc_instance_body(
                 plain_pinned: false,
                 kept_by_dicts: 0,
                 asleep: false,
+                husk: false,
+                sheds: 0,
                 magic: MIRROR_MAGIC,
             },
         );
@@ -3067,7 +3078,8 @@ unsafe fn amend_agreement(p: *mut PyObject, longer: usize, c_adds: u64, vm_adds:
 /// as for any list that hasn't been read back yet.
 unsafe fn own_vm_list(p: *mut PyObject) {
     if unsafe { crate::bare::is_bare_list(p) } {
-        let list = Object::new_list(Vec::new());
+        let list =
+            unsafe { crate::bare::husk_of(p) }.unwrap_or_else(|| Object::new_list(Vec::new()));
         let key = list_rc_key(&list);
         unsafe { (*prefix_of(p)).obj = list };
         if let Some(key) = key {
@@ -3385,6 +3397,11 @@ unsafe fn reconcile_lists() {
     thread_local! {
         static CALLS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     }
+    let calls = CALLS.try_with(|c| c.replace((c.get() + 1) % CALLS_BETWEEN_NAPS));
+    let nap = calls == Ok(0);
+    if nap {
+        unsafe { shed_lists() };
+    }
     {
         let Ok(mut g) = SEEDED_LISTS.lock() else {
             return;
@@ -3393,8 +3410,7 @@ unsafe fn reconcile_lists() {
             return;
         };
         if unsafe { lists.buffers_agree() } {
-            let calls = CALLS.try_with(|c| c.replace((c.get() + 1) % CALLS_BETWEEN_NAPS));
-            if calls == Ok(0) {
+            if nap {
                 unsafe { lists.doze() };
                 if listsync_trace_enabled() {
                     unsafe { lists.show() };
@@ -3405,6 +3421,30 @@ unsafe fn reconcile_lists() {
         }
     }
     unsafe { reconcile_changed_lists() };
+}
+
+/// The lists that nothing of the VM's refers to any more are C's alone from
+/// here on: nothing to compare. An extension may keep a table of thousands
+/// of items that Python code never sees.
+#[inline(never)]
+unsafe fn shed_lists() {
+    // (What `PySequence_Fast` gave out is told of what the VM does to it.)
+    if !no_watched_lists() {
+        return;
+    }
+    let alone = match SEEDED_LISTS.lock() {
+        Ok(mut g) => match g.as_mut() {
+            Some(lists) => unsafe { lists.of_c_alone() },
+            None => return,
+        },
+        Err(()) => return,
+    };
+    for p in alone {
+        if listsync_trace_enabled() {
+            eprintln!("[LISTSYNC] shed 0x{p:x}");
+        }
+        unsafe { crate::bare::shed(p as *mut PyObject) };
+    }
 }
 
 #[inline(never)]
@@ -4494,6 +4534,8 @@ pub fn new_unicode_mirror(len: usize, maxchar: u32) -> *mut PyObject {
                 plain_pinned: false,
                 kept_by_dicts: 0,
                 asleep: false,
+                husk: false,
+                sheds: 0,
                 magic: MIRROR_MAGIC,
             },
         );
@@ -4696,7 +4738,14 @@ pub(crate) unsafe fn list_len_now(p: *mut PyObject) -> Option<usize> {
     }
     let n = unsafe { list_size(p) }.max(0) as usize;
     match unsafe { &(*prefix_of(p)).obj } {
-        Object::List(rc) => (rc.try_borrow().ok()?.len() == n).then_some(n),
+        Object::List(rc) => {
+            // SAFETY: nothing runs before the length is read.
+            let len = match unsafe { rc.peek() } {
+                Some(items) => items.len(),
+                None => rc.try_borrow().ok()?.len(),
+            };
+            (len == n).then_some(n)
+        }
         _ => unsafe { crate::bare::is_bare_list(p) }.then_some(n),
     }
 }
@@ -5395,6 +5444,7 @@ unsafe fn release_container_mirror(p: *mut PyObject) {
     if unsafe { is_faithful_list(p) } {
         unsafe { unregister_list_box(p) };
         unwatch_list(p);
+        drop(unsafe { crate::bare::husk_of(p) });
     }
     // RFC 0047 (wave 5): drop this box from the canonical set cache before
     // its prefix (and the native `Rc` the key is derived from) is dropped.

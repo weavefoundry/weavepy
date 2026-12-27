@@ -3324,6 +3324,278 @@ for turn in range(400):
             assert 7 in b
 ";
 
+/// A slot that C defined is called as it stands, unless Python code has
+/// replaced or overridden the method that it makes.
+const SLOTS_THAT_C_ASKS_FOR: &str = "
+op = m.op
+def fails(what, f, *args):
+    try:
+        f(*args)
+    except what as e:
+        return str(e)
+    raise AssertionError((what, args))
+
+class Same(m.Full):
+    pass
+class Other(m.Full):
+    def __getitem__(self, key):
+        return ['mine', key]
+    def __setitem__(self, key, v):
+        self.kept = key, v
+    def __contains__(self, x):
+        return x == 'x'
+    def __len__(self):
+        return 77
+    def __bool__(self):
+        return False
+    def __hash__(self):
+        return 5
+    def __repr__(self):
+        return 'Other'
+    def __iter__(self):
+        return iter('ab')
+    def __add__(self, other):
+        return 'added', other
+    def __radd__(self, other):
+        return 'radded', other
+class Told(Same):
+    def __str__(self):
+        return 'told'
+
+def of_c(o, n):
+    assert op('get', o, 'k') == ('get', n, 'k') == o['k']
+    assert 'none' in fails(KeyError, op, 'get', o, None)
+    assert op('in', o, n) == 1 and op('in', o, n + 1) == 0 and op('in', o, 'x') == 0
+    assert n in o and n + 1 not in o
+    assert op('len', o) == n == len(o)
+    assert op('true', o) == (n != 3) == bool(o)
+    assert op('hash', o) == n + 1000 == hash(o)
+    assert op('repr', o) == f'Full({n})' == repr(o)
+    assert list(op('iter', o)) == [n, 5] == list(o)
+    assert op('add', o, 1) == ('left', 1) == o + 1
+    assert op('add', 1, o) == ('right', 1) == 1 + o
+    assert 'unsupported operand' in fails(TypeError, op, 'add', o, [])
+    assert 'can only concatenate list' in fails(TypeError, op, 'add', [], o)
+
+for turn in range(300):
+    for cls in (m.Full, Same):
+        o = cls(turn % 7)
+        of_c(o, turn % 7)
+        assert op('str', o) == f'full {turn % 7}' == str(o)
+        assert op('set', o, 'k', 4) == 0
+        of_c(o, 4)
+        assert 'int' in fails(TypeError, op, 'set', o, 'k', 'no')
+        assert op('set', o, 'k', -2) == 0
+        assert fails(ValueError, op, 'len', o) == 'less than nothing'
+    o = Told(2)
+    of_c(o, 2)
+    assert op('str', o) == 'told' == str(o)
+    o = Other(1)
+    assert op('get', o, 'k') == ['mine', 'k'] and op('in', o, 'x') == 1 and op('in', o, 1) == 0
+    assert op('set', o, 1, 2) == 0 and o.kept == (1, 2)
+    assert (op('len', o), op('true', o), op('hash', o)) == (77, 0, 5)
+    assert op('repr', o) == 'Other' and op('str', o) == 'full 1' and list(op('iter', o)) == ['a', 'b']
+    assert op('add', o, 1) == ('added', 1) and op('add', 1, o) == ('radded', 1)
+    # The subclass's reflected method goes first.
+    assert op('add', m.Full(1), o)[0] == 'radded'
+    if turn == 200:
+        # What Python stores on a class is what C finds from then on.
+        Same.__contains__ = lambda self, x: x == 'stored'
+        Same.__len__ = lambda self: 12
+        Same.__add__ = lambda self, x: 'stored'
+        o = Same(3)
+        assert op('in', o, 'stored') == 1 and op('in', o, 3) == 0
+        assert op('len', o) == 12 and op('add', o, 1) == 'stored'
+        o = Told(3)
+        assert op('in', o, 'stored') == 1 and op('len', o) == 12
+        del Same.__contains__, Same.__len__, Same.__add__
+
+# An object has a dictionary only if its type asks for one.
+a, b = m.spare(False, 1)[0], m.spare(True, 1)[0]
+for o in (a, b, m.Full(1)):
+    assert not hasattr(o, '__dict__')
+    assert 'no attribute' in fails(AttributeError, setattr, o, 'other', 1)
+Same(1).other = 1
+
+for n in (0, 1, -1, -2, 2**31 - 1, -2**31, 100000, -100000):
+    assert op('long', n) == (n, -7), n
+";
+
+/// Functions of the stable ABI that few extensions call, by the names that
+/// older headers give them, and the locks that C makes.
+const FUNCTIONS_THAT_WHEELS_CALL: &str = r#"
+import errno, gc, io, os, sys, threading
+
+def check(got, wanted):
+    assert got == wanted, (got, wanted)
+
+def raises(kinds, f, *args):
+    try:
+        got = f(*args)
+    except kinds:
+        return
+    raise AssertionError((args, got))
+
+# The names of 3.12's headers for the functions that parse and build.
+check(m.old('parse', (4, 'hello')), (9, 'hello'))
+check(m.old('parse', (4, b'by')), (6, 'by'))
+raises(TypeError, m.old, 'parse', ('x', 'y'))
+check(m.old('keywords', (1,), {'second': 7}), 107)
+check(m.old('keywords', (2,), {}), 205)
+raises(TypeError, m.old, 'keywords', (1,), {'third': 7})
+check(m.old('call', lambda *a: a), (3, 'ab'))
+check(m.old('method', 'banana'), 'bxynxynxy')
+
+# Buffers.
+check(m.old('read', b'bytes'), b'bytes')
+check(m.old('read', bytearray(b'array')), b'array')
+check(m.old('write', bytearray(3)), bytearray(b'www'))
+raises((TypeError, BufferError), m.old, 'write', b'const')
+raises(TypeError, m.old, 'read', 7)
+check([m.old('readable', x) for x in (b'', bytearray(), memoryview(b'a'), 'a', 1, None)],
+      [True, True, True, False, False, False])
+
+# errno: the class, its fields, and the names.
+def fails(*args):
+    try:
+        m.old(*args)
+    except Exception as e:
+        return type(e).__name__, e.args, getattr(e, 'errno', 0), \
+            getattr(e, 'filename', 0), getattr(e, 'filename2', 0)
+text = os.strerror(errno.ENOENT)
+check(fails('errno', OSError, errno.ENOENT),
+      ('FileNotFoundError', (errno.ENOENT, text), errno.ENOENT, None, None))
+check(fails('errno', OSError, errno.EACCES),
+      ('PermissionError', (errno.EACCES, os.strerror(errno.EACCES)), errno.EACCES, None, None))
+check(fails('errno', ValueError, errno.ENOENT), ('ValueError', (errno.ENOENT, text), 0, 0, 0))
+check(fails('errno_name', OSError),
+      ('FileNotFoundError', (errno.ENOENT, text), errno.ENOENT, 'some.txt', None))
+check(fails('errno_object', OSError, b'raw'),
+      ('FileNotFoundError', (errno.ENOENT, text), errno.ENOENT, b'raw', None))
+check(fails('errno', OSError, errno.ENOENT, 'both'),
+      ('FileNotFoundError', (errno.ENOENT, text), errno.ENOENT, 'both', 'both'))
+
+# Files.
+out = io.StringIO()
+m.old('file', out, "it's")
+check(out.getvalue(), '"it\'s" and it\'s')
+raises(AttributeError, m.old, 'file', 1, 2)
+lines = io.StringIO('one\ntwo\nthree')
+check([m.old('line', lines, n) for n in (0, -1, 2, -1)], ['one\n', 'two', 'th', 'ree'])
+raises(EOFError, m.old, 'line', lines, -1)
+check(m.old('line', lines, 0), '')
+check(m.old('line', io.BytesIO(b'raw\n'), -1), b'raw')
+
+# A C function's parts.
+check(m.old('cfunction', m.old), (True, 1, m))
+check(m.old('cfunction', m.held), (False, 4, m))
+raises(SystemError, m.old, 'cfunction', 5)
+
+# The interpreter, the collector, and the rest.
+check(m.old('interpreter'), True)
+check(gc.isenabled(), True)
+check(m.old('collector'), (1, 0, 0, 1))
+gc.disable()
+check(m.old('collector'), (0, 0, 0, 1))
+check(gc.isenabled(), True)
+check(m.old('partition', 'a.b.c', '.'), (('a', '.', 'b.c'), ('a.b', '.', 'c')))
+def f(): pass
+check(m.old('code', f.__code__), f.__code__.co_code)
+m.old('sys', 'of_the_test', [1])
+check(sys.of_the_test, [1])
+m.old('sys', 'of_the_test')
+check(hasattr(sys, 'of_the_test'), False)
+m.old('sys', 'of_the_test')
+for t in ('', 'plain', 'caf\xe9', '\u4e2d\u6587', '\U0001f600!', '\ud800'):
+    check(m.old('wide', t), (t, t))
+check(m.old('wide', 'nu\0ll'), ('nu\0ll', 'nu'))
+
+# C's locks keep threads apart that don't have the GIL.
+before = m.count(0, 0)
+for kind in (0, 1):
+    threads = [threading.Thread(target=m.count, args=(kind, 3000)) for _ in range(4)]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    check(m.count(kind, 0), before + 12000)
+    before += 12000
+"#;
+
+/// What only C has is C's alone, with no copy to compare; asked for again it
+/// is the list it was.
+const LISTS_THAT_ONLY_C_HAS: &str = "
+import gc
+class Item:
+    pass
+def idle(n=200):
+    for _ in range(n):
+        m.truth(1)
+for n in (0, 1, 3, 40, 70000):
+    first = Item()
+    items = [first, 1.5, 'text', None, (1, 2), [3], 2**70, b'b', True, {4: 5}]
+    items = (items * (n // 10 + 1))[:n]
+    l = list(items)
+    known = id(l)
+    m.hold(l)
+    idle()
+    del l
+    idle()
+    # C writes, by the macros and by functions, with no list of the VM's.
+    if n:
+        m.poke(n - 1, 'last')
+        items[-1] = 'last'
+    for v in ('a', first, [6]):
+        items.append(v)
+        assert m.grow(v) == len(items)
+        idle(70)
+    assert m.peek() == tuple(items)
+    l = m.held()
+    assert l == items and id(l) == known and l[-2] is first
+    assert m.held() is l
+    # Both have it again.
+    l.append('vm')
+    assert m.peek()[-1] == 'vm'
+    m.grow('c')
+    assert l[-2:] == ['vm', 'c'] and len(l) == len(items) + 2
+    idle()
+    assert m.peek() == tuple(l)
+    # Lists in it are the same lists, also when only it has them.
+    inner = l[-3]
+    inner.append(7)
+    again = id(inner)
+    del l, inner
+    idle(700)
+    l = m.held()
+    assert l[-3] == [6, 7] and id(l[-3]) == again
+    del l, items, first
+    idle()
+    gc.collect()
+    assert len(m.held()) == n + 5
+    idle(300)
+    m.start()
+
+# Let go of while it is C's alone, or handed over with the last reference.
+for _ in range(50):
+    l = m.start()
+    for i in range(20):
+        m.grow([i])
+    del l
+    idle(130)
+    if _ % 2:
+        l = m.held()
+        m.start()
+        assert l == [[i] for i in range(20)]
+
+# One that holds itself.
+l = m.start()
+l.append(l)
+del l
+idle(300)
+l = m.held()
+assert l[0] is l
+l.clear()
+m.start()
+";
+
 #[test]
 fn values_that_an_extension_builds_and_keeps() {
     let Some(ext) = option_env!("WEAVEPY_CAPI_VALUES_EXTENSION").map(PathBuf::from) else {
@@ -3404,6 +3676,9 @@ fn values_that_an_extension_builds_and_keeps() {
         ("numbers_that_c_works_out", NUMBERS_THAT_C_WORKS_OUT),
         ("maps_over_c_functions", MAPS_OVER_C_FUNCTIONS),
         ("objects_that_c_uses_again", OBJECTS_THAT_C_USES_AGAIN),
+        ("slots_that_c_asks_for", SLOTS_THAT_C_ASKS_FOR),
+        ("lists_that_only_c_has", LISTS_THAT_ONLY_C_HAS),
+        ("functions_that_wheels_call", FUNCTIONS_THAT_WHEELS_CALL),
         (
             "formats_numbers_and_metaclasses",
             FORMATS_NUMBERS_AND_METACLASSES,

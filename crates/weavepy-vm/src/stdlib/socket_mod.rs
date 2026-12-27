@@ -1163,9 +1163,13 @@ fn run_pending_signals_after_eintr() -> Result<(), RuntimeError> {
 /// `internal_select`, socketmodule.c). GIL released for the wait; `0`
 /// ready descriptors at the deadline surfaces as `socket.timeout`,
 /// a `SOCKET_ERROR` as the WSA-code `OSError` via the WS1 error bridge.
+/// Waits until `sock` can be read, for [`POLL_IN`], or written: a connection
+/// being made comes up as one that can be written, or, when it's refused, as
+/// an exceptional one.
 #[cfg(windows)]
-fn wait_readable_win(
+fn wait_ready_win(
     sock: windows_sys::Win32::Networking::WinSock::SOCKET,
+    events: libc::c_short,
     timeout: Duration,
 ) -> Result<(), RuntimeError> {
     use windows_sys::Win32::Networking::WinSock as ws;
@@ -1174,6 +1178,7 @@ fn wait_readable_win(
         fd_array: [0; 64],
     };
     fds.fd_array[0] = sock;
+    let mut failed = fds;
     // Round the timeout *up* so we wait at least the requested span.
     let mut us = timeout.as_micros();
     if u128::from(timeout.subsec_nanos()) % 1_000 != 0 {
@@ -1185,17 +1190,16 @@ fn wait_readable_win(
         tv_usec: (us % 1_000_000) as i32,
     };
     let n = crate::gil::allow_threads_then(|| {
-        // SAFETY: `fds` and `tv` outlive the call; nfds is ignored on
-        // Windows; NULL write/except sets are allowed.
-        unsafe {
-            ws::select(
-                0,
-                &raw mut fds,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &raw const tv,
-            )
-        }
+        let none = std::ptr::null_mut();
+        let fds = &raw mut fds;
+        let (read, write, except) = if events == POLL_IN {
+            (fds, none, none)
+        } else {
+            (none, fds, &raw mut failed)
+        };
+        // SAFETY: the sets and `tv` outlive the call; nfds is ignored on
+        // Windows; a set may be null.
+        unsafe { ws::select(0, read, write, except, &raw const tv) }
     });
     match n {
         0 => Err(timeout_error("timed out")),
@@ -1276,9 +1280,9 @@ fn poll_timeout_ms_ceil(remain: Duration) -> libc::c_int {
 }
 
 /// Readiness masks for [`blocking_socket_io`]. On unix these are the real
-/// `poll(2)` bits; on Windows the wait leg (`wait_readable_win`) ignores
-/// the mask (Winsock `select` is used instead), so only the type has to
-/// line up — `libc` does not export `POLLIN`/`POLLOUT` there.
+/// `poll(2)` bits; on Windows `wait_ready_win` only tells them apart
+/// (Winsock `select` is used instead): `libc` does not export
+/// `POLLIN`/`POLLOUT` there.
 #[cfg(unix)]
 const POLL_IN: libc::c_short = libc::POLLIN;
 #[cfg(unix)]
@@ -1323,8 +1327,11 @@ fn blocking_socket_io<R>(
         #[cfg(windows)]
         if let Some(t) = win_timeout {
             let sock = snapshot_raw_fd(state)?;
-            let _ = events;
-            wait_readable_win(sock as windows_sys::Win32::Networking::WinSock::SOCKET, t)?;
+            wait_ready_win(
+                sock as windows_sys::Win32::Networking::WinSock::SOCKET,
+                events,
+                t,
+            )?;
         }
         match socket_call_once(state, &mut f)? {
             Ok(v) => return Ok(v),
@@ -1799,10 +1806,6 @@ fn sock_connect(args: &[Object]) -> Result<Object, RuntimeError> {
         let b = state.borrow();
         (b.family, b.timeout)
     };
-    // The connect-timeout poll leg below is unix-only; keep the binding
-    // from tripping `-D unused_variables` on Windows.
-    #[cfg(windows)]
-    let _ = timeout;
     let sockaddr = parse_sockaddr2(args.get(1), family)?;
     let mut connect_fn = |sock: &Socket| sock.connect(&sockaddr);
     // Single attempt — *no* EINTR retry: a signal-interrupted blocking
@@ -1845,6 +1848,35 @@ fn sock_connect(args: &[Object]) -> Result<Object, RuntimeError> {
                     return Ok(Object::None);
                 }
             }
+            // (Winsock says WSAEWOULDBLOCK for a connection in progress.)
+            #[cfg(windows)]
+            if e.raw_os_error() == Some(crate::py_errno::EWOULDBLOCK) {
+                if let Some(t) = timeout.filter(|t| !t.is_zero()) {
+                    use windows_sys::Win32::Networking::WinSock as ws;
+                    let sock = snapshot_raw_fd(&state)? as ws::SOCKET;
+                    wait_ready_win(sock, POLL_OUT, t)?;
+                    let mut err: i32 = 0;
+                    let mut len = size_of::<i32>() as i32;
+                    // SAFETY: both outlive the call, and `len` is `err`'s size.
+                    let r = unsafe {
+                        ws::getsockopt(
+                            sock,
+                            ws::SOL_SOCKET,
+                            ws::SO_ERROR,
+                            (&raw mut err).cast(),
+                            &raw mut len,
+                        )
+                    };
+                    if r != 0 {
+                        // SAFETY: reads this thread's last error.
+                        err = unsafe { ws::WSAGetLastError() };
+                    }
+                    if err != 0 {
+                        return Err(io_error_to_py(&std::io::Error::from_raw_os_error(err)));
+                    }
+                    return Ok(Object::None);
+                }
+            }
             Err(io_error_to_py(&e))
         }
     }
@@ -1864,7 +1896,7 @@ fn sock_connect_ex(args: &[Object]) -> Result<Object, RuntimeError> {
                 // errno (CPython's internal_connect reports EWOULDBLOCK for
                 // it — test_timeout_connect_ex asserts EAGAIN/EWOULDBLOCK).
                 if p.type_name() == "TimeoutError" {
-                    i64::from(libc::EWOULDBLOCK)
+                    i64::from(crate::py_errno::EWOULDBLOCK)
                 } else {
                     i64::from(libc::EINVAL)
                 }

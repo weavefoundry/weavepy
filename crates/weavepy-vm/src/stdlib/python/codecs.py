@@ -512,6 +512,10 @@ def charmap_decode(input, errors="strict", mapping=None):
     data = bytes(input)
     if mapping is None:
         return (data.decode("latin-1", errors), len(data))
+    if type(mapping) is str:
+        text = _codecs._charmap_text(data, mapping)
+        if text is not None:
+            return (text, len(data))
     out = []
     i = 0
     n = len(data)
@@ -579,6 +583,10 @@ def charmap_encode(input, errors="strict", mapping=None):
             % type(input).__name__)
     if mapping is None:
         return (input.encode("latin-1", errors), len(input))
+    if type(mapping) is dict and type(input) is str:
+        out = _codecs._charmap_bytes(input, mapping)
+        if out is not None:
+            return (out, len(input))
     out = bytearray()
     i = 0
     n = len(input)

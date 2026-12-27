@@ -23,6 +23,7 @@ from codecs import (
     StreamWriter,
 )
 
+import _cjk_runs as _runs
 from _cjk_common import (
     ErrorsProperty,
     MbDecStateMixin,
@@ -30,6 +31,7 @@ from _cjk_common import (
     MbStreamReaderMixin,
     dec_handle as _common_dec_handle,
     enc_handle as _common_enc_handle,
+    kept_after,
 )
 
 _NAME = "euc_jis_2004"
@@ -880,47 +882,56 @@ _OV_B64 = (
 _COMB = {368: (12363, 12442), 369: (12365, 12442), 370: (12367, 12442), 371: (12369, 12442), 372: (12371, 12442), 462: (12459, 12442), 463: (12461, 12442), 464: (12463, 12442), 465: (12465, 12442), 466: (12467, 12442), 467: (12475, 12442), 468: (12484, 12442), 469: (12488, 12442), 557: (12791, 12442), 975: (230, 768), 979: (596, 768), 980: (596, 769), 981: (652, 768), 982: (652, 769), 983: (601, 768), 984: (601, 769), 985: (602, 768), 986: (602, 769), 1008: (745, 741), 1009: (741, 745)}
 
 
-def _unpack_u24(b64):
-    raw = _b64.b64decode(b64)
-    out = [0] * (len(raw) // 3)
-    for i in range(len(out)):
-        j = i * 3
-        out[i] = (raw[j] << 16) | (raw[j + 1] << 8) | raw[j + 2]
-    return out
+_DEC1 = _runs.u24s(_b64.b64decode(_DEC1_B64))
+_DEC2 = _runs.u24s(_b64.b64decode(_DEC2_B64))
 
 
-_DEC1 = _unpack_u24(_DEC1_B64)
-_DEC2 = _unpack_u24(_DEC2_B64)
-del _DEC1_B64, _DEC2_B64
+def _new_memo(y2000):
+    """A memo (`_cjk_runs`) of the plain characters: plane-2 cells first,
+    plane-1 ones in their place, then katakana, ASCII, and the explicit
+    canonical overrides for ambiguous chars."""
+    h = _runs.new()
+    _runs.fill_cells(h, _b64.b64decode(_DEC2_B64), 3, b"\x8f", False)
+    _runs.fill_cells(h, _b64.b64decode(_DEC1_B64), 3, b"", True)
+    for t in range(0xA1, 0xE0):
+        _runs.learn_enc(h, 0, 0xFF61 + (t - 0xA1), bytes((0x8E, t)), 0)
+        _runs.learn_dec(h, 0, bytes((0x8E, t)), chr(0xFF61 + (t - 0xA1)), 0)
+    _runs.ascii(h, 0, b"")
+    raw = _b64.b64decode(_OV_B64)
+    for i in range(0, len(raw), 6):
+        cp = (raw[i] << 16) | (raw[i + 1] << 8) | raw[i + 2]
+        b0 = raw[i + 3]
+        size = 1 if b0 < 0x80 else 3 if b0 == 0x8F else 2
+        _runs.learn_enc(h, 0, cp, raw[i + 3:i + 3 + size], 0)
+    if y2000:
+        _runs.forget_enc(h, tuple(_EMU2000_ENC_REJECT))
+        _runs.learn_enc(h, 0, 0x9B1D, b"\x8f\xfd\xbb", 0)
+        _runs.forget_dec(h, tuple(
+            bytes((a + 0x80, b + 0x80)) for a, b in _EMU2000_DEC_REJECT_P1))
+    return h
 
-# Reconstruct the canonical encode map: plane-2 first, plane-1 overrides, then
-# katakana, ASCII, and the explicit canonical overrides for ambiguous chars.
-_ENC = {}
-for _c in range(len(_DEC2)):
-    _v = _DEC2[_c]
-    if _v < 0x110000:
-        _ENC.setdefault(chr(_v), bytes([0x8F, 0xA1 + _c // 94, 0xA1 + _c % 94]))
-for _c in range(len(_DEC1)):
-    _v = _DEC1[_c]
-    if _v < 0x110000:
-        _ENC[chr(_v)] = bytes([0xA1 + _c // 94, 0xA1 + _c % 94])
-for _t in range(0xA1, 0xE0):
-    _ENC[chr(0xFF61 + (_t - 0xA1))] = bytes([0x8E, _t])
-for _b in range(0x80):
-    _ENC.setdefault(chr(_b), bytes([_b]))
-_ovraw = _b64.b64decode(_OV_B64)
-for _i in range(0, len(_ovraw), 6):
-    _cp = (_ovraw[_i] << 16) | (_ovraw[_i + 1] << 8) | _ovraw[_i + 2]
-    _b0 = _ovraw[_i + 3]
-    if _b0 < 0x80:
-        _ENC[chr(_cp)] = bytes([_b0])
-    elif _b0 == 0x8E:
-        _ENC[chr(_cp)] = bytes([_b0, _ovraw[_i + 4]])
-    elif _b0 == 0x8F:
-        _ENC[chr(_cp)] = bytes([_b0, _ovraw[_i + 4], _ovraw[_i + 5]])
-    else:
-        _ENC[chr(_cp)] = bytes([_b0, _ovraw[_i + 4]])
-del _OV_B64, _ovraw
+
+_MEMOS = {}
+
+
+def _memo(y2000):
+    """The codec's own memo: a base that may combine with what follows isn't
+    in it."""
+    h = _MEMOS.get(y2000)
+    if h is None:
+        h = _new_memo(y2000)
+        _runs.pairs(h, tuple(_COMB_BASES))
+        _MEMOS[y2000] = h
+    return h
+
+
+def _encoded(ch):
+    """A character's bytes alone, or None."""
+    h = _MEMOS.get(None)
+    if h is None:
+        h = _MEMOS[None] = _new_memo(False)
+    return _runs.encoded(h, ord(ch))
+
 
 # Combining encode map + the set of bases that may *start* a combining sequence.
 _COMB_ENC = {}
@@ -930,25 +941,29 @@ for _c, (_c1, _c2) in _COMB.items():
     _COMB_BASES.add(_c1)
 
 
-def _enc_handle(errors, s, start, end):
+def _name(y2000):
+    return "euc_jisx0213" if y2000 else _NAME
+
+
+def _enc_handle(y2000, errors, s, start, end):
     """Resolve an unencodable run ``s[start:end]`` -> (bytes, new_index).
     Delegates to the shared multibytecodec.c protocol, then re-encodes a
     ``str`` replacement through this codec's own map (strict)."""
-    rep, newpos = _common_enc_handle(_NAME, errors, s, start, end)
+    rep, newpos = _common_enc_handle(_name(y2000), errors, s, start, end)
     if isinstance(rep, str):
         out = bytearray()
         for ch in rep:
-            b = _ENC.get(ch)
+            b = _encoded(ch)
             if b is None:
-                raise UnicodeEncodeError(_NAME, s, start, end, _REASON)
+                raise UnicodeEncodeError(_name(y2000), s, start, end, _REASON)
             out += b
         return (bytes(out), newpos)
     return (bytes(rep), newpos)
 
 
-def _dec_handle(errors, data, start, end, reason):
+def _dec_handle(y2000, errors, data, start, end, reason):
     """Resolve an undecodable run ``data[start:end]`` -> (str, new_index)."""
-    return _common_dec_handle(_NAME, errors, data, start, end, reason)
+    return _common_dec_handle(_name(y2000), errors, data, start, end, reason)
 
 
 # JIS X 0213:2000 emulation (CPython emu_jisx0213_2000.h): `euc_jisx0213`
@@ -967,16 +982,32 @@ _EMU2000_DEC_REJECT_P1 = frozenset(
 def _encode_core(s, errors, final, y2000=False):
     """Encode ``s`` -> (bytes, pending). ``pending`` is a combinable base held
     back at a non-final chunk boundary so it can combine with a following mark."""
-    out = bytearray()
+    memo = _memo(y2000)
     pending = ""
-    i = 0
     n = len(s)
+    i = off = 0
+    r = _runs.encode(memo, s, 0, 0, 0, 0)
+    if r is None:  # lone surrogates: a character at a time
+        memo = None
+        out = bytearray()
+    else:
+        piece, i, _, off = r
+        if i >= n:
+            return (piece, pending)
+        out = bytearray(piece)
+    at = i
     while i < n:
+        if memo is not None and i != at:
+            piece, i, _, off = _runs.encode(memo, s, i, 0, at, off)
+            at = i
+            out += piece
+            if i >= n:
+                break
         ch = s[i]
         o = ord(ch)
         if y2000:
             if o in _EMU2000_ENC_REJECT:
-                rep, newpos = _enc_handle(errors, s, i, i + 1)
+                rep, newpos = _enc_handle(y2000, errors, s, i, i + 1)
                 out += rep
                 i = newpos
                 continue
@@ -994,22 +1025,27 @@ def _encode_core(s, errors, final, y2000=False):
             elif not final:
                 pending = ch
                 break
-        b = _ENC.get(ch)
+        b = _encoded(ch)
         if b is not None:
             out += b
             i += 1
         else:
-            rep, newpos = _enc_handle(errors, s, i, i + 1)
+            rep, newpos = _enc_handle(y2000, errors, s, i, i + 1)
             out += rep
             i = newpos
     return (bytes(out), pending)
 
 
 def _decode_core(data, errors, final, y2000=False):
+    memo = _memo(y2000)
     out = []
     i = 0
     n = len(data)
-    while i < n:
+    while True:
+        text, i, _ = _runs.decode(memo, data, i, 0)
+        out.append(text)
+        if i >= n:
+            break
         b = data[i]
         if b < 0x80:
             out.append(chr(b))
@@ -1019,7 +1055,7 @@ def _decode_core(data, errors, final, y2000=False):
             if i + 1 >= n:
                 if not final:
                     break
-                rep, i = _dec_handle(errors, data, i, n, "incomplete multibyte sequence")
+                rep, i = _dec_handle(y2000, errors, data, i, n, "incomplete multibyte sequence")
                 out.append(rep)
                 continue
             t = data[i + 1]
@@ -1028,14 +1064,14 @@ def _decode_core(data, errors, final, y2000=False):
                 i += 2
             else:
                 # cjkcodecs decoders flag one byte per error (`return 1`)
-                rep, i = _dec_handle(errors, data, i, i + 1, _REASON)
+                rep, i = _dec_handle(y2000, errors, data, i, i + 1, _REASON)
                 out.append(rep)
             continue
         if b == 0x8F:  # SS3 plane 2
             if i + 2 >= n:
                 if not final:
                     break
-                rep, i = _dec_handle(errors, data, i, n, "incomplete multibyte sequence")
+                rep, i = _dec_handle(y2000, errors, data, i, n, "incomplete multibyte sequence")
                 out.append(rep)
                 continue
             lead = data[i + 1]
@@ -1047,24 +1083,25 @@ def _decode_core(data, errors, final, y2000=False):
                     continue
                 v = _DEC2[(lead - 0xA1) * 94 + (trail - 0xA1)]
                 if v < 0x110000:
+                    _runs.learn_dec(memo, 0, data[i:i + 3], chr(v), 0)
                     out.append(chr(v))
                     i += 3
                     continue
-            rep, i = _dec_handle(errors, data, i, i + 1, _REASON)
+            rep, i = _dec_handle(y2000, errors, data, i, i + 1, _REASON)
+            out.append(rep)
+            continue
+        if i + 1 >= n:
+            if not final:
+                break
+            rep, i = _dec_handle(y2000, errors, data, i, n, "incomplete multibyte sequence")
             out.append(rep)
             continue
         if 0xA1 <= b <= 0xFE:  # plane 1
-            if i + 1 >= n:
-                if not final:
-                    break
-                rep, i = _dec_handle(errors, data, i, n, "incomplete multibyte sequence")
-                out.append(rep)
-                continue
             trail = data[i + 1]
             if 0xA1 <= trail <= 0xFE:
                 if y2000 and (b - 0x80, trail - 0x80) in _EMU2000_DEC_REJECT_P1:
                     # EMULATE_JISX0213_2000_DECODE_INVALID flags both bytes
-                    rep, i = _dec_handle(errors, data, i, i + 2, _REASON)
+                    rep, i = _dec_handle(y2000, errors, data, i, i + 2, _REASON)
                     out.append(rep)
                     continue
                 c = (b - 0xA1) * 94 + (trail - 0xA1)
@@ -1079,10 +1116,10 @@ def _decode_core(data, errors, final, y2000=False):
                     out.append(chr(v))
                     i += 2
                     continue
-            rep, i = _dec_handle(errors, data, i, i + 1, _REASON)
+            rep, i = _dec_handle(y2000, errors, data, i, i + 1, _REASON)
             out.append(rep)
             continue
-        rep, i = _dec_handle(errors, data, i, i + 1, _REASON)
+        rep, i = _dec_handle(y2000, errors, data, i, i + 1, _REASON)
         out.append(rep)
     return ("".join(out), i)
 
@@ -1135,8 +1172,13 @@ class _IncrementalDecoder(ErrorsProperty, MbDecStateMixin, IncrementalDecoder):
         self._flags = 0
 
     def decode(self, input, final=False):
-        data = self._buffer + bytes(input)
-        result, consumed = _decode_core(data, self.errors, final, self._y2000)
+        held = self._buffer
+        data = held + bytes(input)
+        try:
+            result, consumed = _decode_core(data, self.errors, final, self._y2000)
+        except Exception as e:
+            self._buffer = kept_after(e, held, final)
+            raise
         self._buffer = data[consumed:]
         return result
 
@@ -1206,6 +1248,7 @@ class _IncrementalEncoder2000(_IncrementalEncoder):
 
 class _IncrementalDecoder2000(_IncrementalDecoder):
     _y2000 = True
+    name = "euc_jisx0213"
 
 
 class _StreamWriter2000(_StreamWriter):

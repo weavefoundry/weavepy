@@ -175,6 +175,7 @@ pub(crate) fn dict_retain_value(
 
 /// Diagnostic: log `_engine`/`_cache` dict operations (RFC 0045 body-reuse
 /// debugging). Gated on `WEAVEPY_BODY_TRACE`.
+#[inline(always)]
 fn engine_dict_trace(
     tag: &str,
     dict: *mut PyObject,
@@ -182,9 +183,13 @@ fn engine_dict_trace(
     found: bool,
     boxp: *mut PyObject,
 ) {
-    if !crate::mirror::body_trace_enabled() {
-        return;
+    if crate::mirror::body_trace_enabled() {
+        engine_dict_log(tag, dict, key, found, boxp);
     }
+}
+
+#[cold]
+fn engine_dict_log(tag: &str, dict: *mut PyObject, key: &Object, found: bool, boxp: *mut PyObject) {
     let key_id = key.repr();
     if !key_id.contains("_engine") {
         return;

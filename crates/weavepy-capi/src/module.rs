@@ -1980,9 +1980,9 @@ pub unsafe extern "C" fn PyModule_AddStringConstant(
 pub unsafe extern "C" fn PyModule_AddIntConstant(
     m: *mut PyObject,
     name: *const c_char,
-    value: i64,
+    value: std::os::raw::c_long,
 ) -> c_int {
-    let p = crate::object::into_owned(Object::Int(value));
+    let p = unsafe { crate::numbers::PyLong_FromLong(value) };
     unsafe { PyModule_AddObject(m, name, p) }
 }
 

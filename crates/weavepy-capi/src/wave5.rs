@@ -247,8 +247,7 @@ pub unsafe extern "C" fn _PyDict_NewPresized(_minused: isize) -> *mut PyObject {
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_AsInt(obj: *mut PyObject) -> c_int {
     let mut overflow = 0;
-    let v = unsafe { crate::numbers::PyLong_AsLongAndOverflow(obj, &raw mut overflow) };
-    // (`v` is 64 bits wide on every platform, unlike C's `long`.)
+    let v = unsafe { crate::numbers::PyLong_AsLongLongAndOverflow(obj, &raw mut overflow) };
     if overflow != 0 || c_int::try_from(v).is_err() {
         crate::errors::set_overflow_error("Python int too large to convert to C int");
         return -1;

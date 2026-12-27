@@ -40726,6 +40726,35 @@ impl Interpreter {
         found
     }
 
+    /// Whether `slot` is what an instance of `cls` has for the special
+    /// method `which`: an extension's own C function, which no class in
+    /// Python and no store on the class has replaced. C code that asks for
+    /// the method can call it as it stands. `o` gives the instance, for the
+    /// first time that a version of the class is asked about.
+    #[inline(always)]
+    pub fn c_slot_is(
+        cls: &TypeObject,
+        which: crate::types::CSlot,
+        slot: usize,
+        o: impl FnOnce() -> Object,
+    ) -> bool {
+        match cls.ext_table.get(cls.attr_version.peek(), which.key()) {
+            Some(d) => d.slot == slot,
+            None => Self::c_slot_found(cls, which, &o()) == Some(slot),
+        }
+    }
+
+    #[inline(never)]
+    fn c_slot_found(cls: &TypeObject, which: crate::types::CSlot, o: &Object) -> Option<usize> {
+        match Self::ext_slot(o, which.key(), which.name())? {
+            ExtFn::Direct(d) => {
+                cls.ext_table.note(cls.attr_version.stamp(), which.key(), d);
+                Some(d.slot)
+            }
+            ExtFn::Method(_) => None,
+        }
+    }
+
     /// The C slot behind the special method `name` of `o` (see
     /// [`Self::ext_slot`]), where the VM can call it itself.
     #[cfg(feature = "jit")]
@@ -66377,6 +66406,14 @@ impl Interpreter {
             Object::Dict(_) | Object::Set(_) | Object::FrozenSet(_)
         ) {
             return container.contains(item);
+        }
+        if let Some(f) = Self::ext_slot(
+            &container,
+            crate::types::vm_key::EXT_CONTAINS,
+            "__contains__",
+        ) {
+            let r = Self::ext_call(&f, &[container.clone(), item.clone()])?;
+            return self.obj_truthy(&r, globals);
         }
         if let Object::Instance(inst) = &container {
             if let Some(f) = Self::instance_dunder_function(
@@ -109510,7 +109547,7 @@ fn binop_type_error(
     ))
 }
 
-fn binop_dunders(op: BinOpKind) -> (&'static str, &'static str) {
+pub(crate) fn binop_dunders(op: BinOpKind) -> (&'static str, &'static str) {
     use BinOpKind as B;
     match op {
         B::Add => ("__add__", "__radd__"),

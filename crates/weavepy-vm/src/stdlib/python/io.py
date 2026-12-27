@@ -89,6 +89,13 @@ for klass in (StringIO, TextIOWrapper):
     TextIOBase.register(klass)
 del klass
 
+try:
+    from _io import _WindowsConsoleIO
+except ImportError:
+    pass
+else:
+    RawIOBase.register(_WindowsConsoleIO)
+
 #
 # Static Typing Support
 #

@@ -602,7 +602,7 @@ fn get_int_attr(o: *mut PyObject, attr: &str) -> c_int {
     if p.is_null() {
         return -1;
     }
-    let v = unsafe { crate::numbers::PyLong_AsLong(p) };
+    let v = unsafe { crate::numbers::as_i64(p) };
     unsafe { crate::object::Py_DecRef(p) };
     v as c_int
 }

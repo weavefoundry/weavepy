@@ -2976,7 +2976,6 @@ struct DictLayout {
     bucket_value: i32,
     str_hash: i32,
     mix: i64,
-    ix_mask: i64,
 }
 
 /// [`DictLayout`], read off a sample dict and string (`None` if they
@@ -3022,7 +3021,7 @@ fn dict_layout() -> Option<DictLayout> {
     let [str_hash] = hits[..] else {
         return None;
     };
-    (idle == 0 && held != 0 && h != -1 && t.ix_mask == 0xFFFF_FFFF).then_some(())?;
+    (idle == 0 && held != 0 && h != -1).then_some(())?;
     let off = |d: usize| i32::try_from(d).ok();
     Some(DictLayout {
         borrow: off(cell + borrow)?,
@@ -3035,7 +3034,6 @@ fn dict_layout() -> Option<DictLayout> {
         bucket_value: off(t.bucket_value)?,
         str_hash: off(8 * str_hash)?,
         mix: t.mix as i64,
-        ix_mask: t.ix_mask as i64,
     })
 }
 
@@ -44120,18 +44118,25 @@ impl<'a> Lower<'a> {
         self.b.switch_to_block(mixed);
         let pos = self.b.ins().ushr(m, shift);
         let slots = self.b.ins().load(self.ptr, FLAGS, obj, l.slots);
-        let at = self.b.ins().ishl_imm(pos, 3);
+        let at = self.b.ins().ishl_imm(pos, 2);
         let at = self.b.ins().iadd(slots, at);
-        let sv = self.b.ins().load(types::I64, FLAGS, at, 0);
+        let sv = self.b.ins().load(types::I32, FLAGS, at, 0);
         let empty = self.b.ins().icmp_imm(IntCC::Equal, sv, 0);
         self.branch_out(empty, helper_block);
-        let x = self.b.ins().bxor(sv, m);
-        let other = self
-            .b
-            .ins()
-            .icmp_imm(IntCC::UnsignedGreaterThan, x, l.ix_mask);
+        // (Its tag, and its entry's index below: see `dictmap::word_of`.)
+        let whole = self.b.ins().iconst(types::I64, 64);
+        let up = self.b.ins().isub(whole, shift);
+        let word = self.b.ins().ishl(m, up);
+        let word = self.b.ins().ushr_imm(word, 32);
+        let word = self.b.ins().ireduce(types::I32, word);
+        let low = self.b.ins().iconst(types::I64, -1);
+        let low = self.b.ins().ushr(low, shift);
+        let low = self.b.ins().ireduce(types::I32, low);
+        let x = self.b.ins().bxor(sv, word);
+        let other = self.b.ins().icmp(IntCC::UnsignedGreaterThan, x, low);
         self.branch_out(other, helper_block);
-        let ix = self.b.ins().band_imm(sv, l.ix_mask);
+        let ix = self.b.ins().band(sv, low);
+        let ix = self.b.ins().uextend(types::I64, ix);
         let ix = self.b.ins().iadd_imm(ix, -1);
         let entries = self.b.ins().load(self.ptr, FLAGS, obj, l.entries);
         let eoff = self.b.ins().imul_imm(ix, l.bucket_size);

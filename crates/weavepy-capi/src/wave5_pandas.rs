@@ -5,8 +5,7 @@
 //! numpy is mostly hand-written C, but `numpy.random` is itself
 //! Cython-generated (`_generator`, `_mt19937`, `bit_generator`, …), and
 //! pandas is ~70% Cython. They lean on a further cluster of leaves —
-//! the single-threaded lock API (`PyThread_allocate_lock` &co), a handful
-//! of `PyUnicode_*` builders, the in-place number ops, list-slice
+//! a handful of `PyUnicode_*` builders, the in-place number ops, list-slice
 //! assignment, the static-/class-method constructors, and a few data
 //! symbols (`PyWrapperDescr_Type`, `_PyByteArray_empty_string`).
 //!
@@ -18,7 +17,7 @@
 
 #![allow(clippy::missing_safety_doc)]
 
-use core::ffi::{c_char, c_int, c_longlong, c_void};
+use core::ffi::{c_char, c_int, c_void};
 use std::ptr;
 
 use weavepy_vm::object::Object;
@@ -26,53 +25,6 @@ use weavepy_vm::object::Object;
 use crate::addrmap::AddrMap;
 use crate::object::{PyObject, PySsizeT};
 use crate::types::PyTypeObject;
-
-// ---------------------------------------------------------------------------
-// The single-threaded lock API
-// ---------------------------------------------------------------------------
-//
-// Cython's generated module-exec allocates locks (e.g. for the cached
-// `__pyx_*` globals and, in numpy.random, the bit-generator guard).
-// WeavePy runs one interpreter thread under a single GIL, so a lock is a
-// non-NULL opaque handle whose acquire always succeeds and whose release
-// is a no-op — exactly the value CPython's lock returns to an uncontended
-// single thread. The handle is a leaked one-byte allocation so each lock
-// has a distinct, non-NULL identity (Cython NULL-checks the handle).
-
-/// CPython's `PyLockStatus`: `PY_LOCK_FAILURE = 0`, `PY_LOCK_ACQUIRED = 1`,
-/// `PY_LOCK_INTR = 2`.
-const PY_LOCK_ACQUIRED: c_int = 1;
-
-#[no_mangle]
-pub extern "C" fn PyThread_allocate_lock() -> *mut c_void {
-    Box::into_raw(Box::new(0u8)) as *mut c_void
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn PyThread_free_lock(lock: *mut c_void) {
-    if !lock.is_null() {
-        unsafe { drop(Box::from_raw(lock as *mut u8)) };
-    }
-}
-
-/// `PyThread_acquire_lock(lock, waitflag)` — 1 on success, 0 on failure.
-/// Uncontended single thread: always succeeds.
-#[no_mangle]
-pub extern "C" fn PyThread_acquire_lock(_lock: *mut c_void, _waitflag: c_int) -> c_int {
-    1
-}
-
-#[no_mangle]
-pub extern "C" fn PyThread_acquire_lock_timed(
-    _lock: *mut c_void,
-    _microseconds: c_longlong,
-    _intr_flag: c_int,
-) -> c_int {
-    PY_LOCK_ACQUIRED
-}
-
-#[no_mangle]
-pub extern "C" fn PyThread_release_lock(_lock: *mut c_void) {}
 
 // ---------------------------------------------------------------------------
 // Thread state / module state
@@ -131,8 +83,10 @@ pub(crate) fn module_state_key(module: *mut PyObject) -> Option<usize> {
             crate::types::PyModule_Type.as_ptr(),
         )
     {
-        // SAFETY: a box of ours has its prefix.
-        if let Object::Module(rc) = unsafe { &(*crate::mirror::prefix_of(module)).obj } {
+        // SAFETY: a module is one of the values that have an ordinary box,
+        // which has no prefix.
+        let bx = unsafe { &*module.cast::<crate::object::PyObjectBox>() };
+        if let Object::Module(rc) = &bx.payload.obj {
             return Some(weavepy_vm::sync::Rc::as_ptr(rc) as usize);
         }
     }
@@ -349,32 +303,6 @@ pub unsafe extern "C" fn _PyLong_Copy(v: *mut PyObject) -> *mut PyObject {
 // ---------------------------------------------------------------------------
 // Unicode builders / locale codecs
 // ---------------------------------------------------------------------------
-
-/// `PyUnicode_FromWideChar(w, size)` — build a `str` from a `wchar_t`
-/// array (4-byte code points on macOS/Linux). `size < 0` means `w` is
-/// NUL-terminated.
-#[no_mangle]
-pub unsafe extern "C" fn PyUnicode_FromWideChar(w: *const i32, size: PySsizeT) -> *mut PyObject {
-    if w.is_null() {
-        crate::errors::set_value_error("PyUnicode_FromWideChar: NULL pointer");
-        return ptr::null_mut();
-    }
-    let n = if size < 0 {
-        let mut n = 0isize;
-        while unsafe { *w.offset(n) } != 0 {
-            n += 1;
-        }
-        n as usize
-    } else {
-        size as usize
-    };
-    let mut s = String::with_capacity(n);
-    for i in 0..n {
-        let cp = unsafe { *w.add(i) } as u32;
-        s.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-    }
-    crate::texts::make(&s)
-}
 
 /// `PyUnicode_DecodeLocale(str, errors)` — decode a NUL-terminated C string
 /// using the locale encoding. Modern macOS/Linux locales are UTF-8, so this

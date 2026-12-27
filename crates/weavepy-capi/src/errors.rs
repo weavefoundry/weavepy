@@ -738,6 +738,11 @@ macro_rules! exc_cell {
     };
 }
 
+/// `OSError` by the name that it has on Windows only.
+#[cfg(windows)]
+#[no_mangle]
+pub static mut PyExc_WindowsError: *mut PyObject = ptr::null_mut();
+
 exc_cell! {
     PyExc_BaseException;
     PyExc_BaseExceptionGroup;
@@ -947,6 +952,8 @@ pub fn init_static_exceptions() {
         // IOError is an alias of OSError in Python 3; share the slot so
         // `PyExc_IOError is PyExc_OSError`.
         publish(&raw mut PyExc_IOError, bt.os_error.clone());
+        #[cfg(windows)]
+        publish(&raw mut PyExc_WindowsError, bt.os_error.clone());
         publish(&raw mut PyExc_OverflowError, bt.overflow_error.clone());
         publish(&raw mut PyExc_RecursionError, bt.recursion_error.clone());
         publish(&raw mut PyExc_ReferenceError, bt.reference_error.clone());
@@ -1403,7 +1410,7 @@ unsafe fn warn_via_warnings(
         return -1;
     }
 
-    let stack = unsafe { crate::numbers::PyLong_FromLong(stacklevel as i64) };
+    let stack = unsafe { crate::numbers::PyLong_FromLongLong(stacklevel as i64) };
     let args = unsafe { crate::containers::PyTuple_New(3) };
     if args.is_null() {
         unsafe {

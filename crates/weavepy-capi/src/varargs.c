@@ -2612,12 +2612,9 @@ static void weavepy_drop_args(PyObject **items, Py_ssize_t n, PyObject **few) {
     if (items != few) free(items);
 }
 
-PyObject *PyObject_CallFunction(PyObject *callable, const char *fmt, ...) {
+static PyObject *call_function_with(PyObject *callable, const char *fmt, va_list *ap) {
     PyObject *few[WEAVEPY_FEW_ARGS + 1], **items, *whole;
-    va_list ap;
-    va_start(ap, fmt);
-    Py_ssize_t n = weavepy_format_args(fmt, &ap, few, &items, &whole);
-    va_end(ap);
+    Py_ssize_t n = weavepy_format_args(fmt, ap, few, &items, &whole);
     if (n < 0) return NULL;
     PyObject *result;
     if (whole) {
@@ -2630,16 +2627,22 @@ PyObject *PyObject_CallFunction(PyObject *callable, const char *fmt, ...) {
     return result;
 }
 
+PyObject *PyObject_CallFunction(PyObject *callable, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    PyObject *result = call_function_with(callable, fmt, &ap);
+    va_end(ap);
+    return result;
+}
+
 extern PyObject *_WeavePy_CallMethodNamed(const char *name, PyObject *const *args,
                                           size_t nargs);
 
-PyObject *PyObject_CallMethod(PyObject *target, const char *name, const char *fmt, ...) {
+static PyObject *call_method_with(PyObject *target, const char *name, const char *fmt,
+                                  va_list *ap) {
     if (!target || !name) return NULL;
     PyObject *few[WEAVEPY_FEW_ARGS + 1], **items, *whole;
-    va_list ap;
-    va_start(ap, fmt);
-    Py_ssize_t n = weavepy_format_args(fmt, &ap, few, &items, &whole);
-    va_end(ap);
+    Py_ssize_t n = weavepy_format_args(fmt, ap, few, &items, &whole);
     if (n < 0) return NULL;
     PyObject *result = NULL;
     if (whole) {
@@ -2654,6 +2657,14 @@ PyObject *PyObject_CallMethod(PyObject *target, const char *name, const char *fm
     items[0] = target;
     result = _WeavePy_CallMethodNamed(name, items, (size_t)n + 1);
     weavepy_drop_args(items, n, few);
+    return result;
+}
+
+PyObject *PyObject_CallMethod(PyObject *target, const char *name, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    PyObject *result = call_method_with(target, name, fmt, &ap);
+    va_end(ap);
     return result;
 }
 
@@ -2737,4 +2748,72 @@ int PyErr_WarnFormat(PyObject *category, Py_ssize_t stack_level,
     va_end(ap);
     buf[sizeof(buf) - 1] = '\0';
     return PyErr_WarnEx(category, buf, stack_level);
+}
+
+/* --------------------------------------------------------------
+ * The names by which an extension calls these functions if it was
+ * compiled with PY_SSIZE_T_CLEAN and the headers of Python 3.12 or
+ * older. Wheels for the limited API are: psutil's, say.
+ * -------------------------------------------------------------- */
+
+int _PyArg_Parse_SizeT(PyObject *args, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int rc = parse_args_from(args, fmt, &ap, true);
+    va_end(ap);
+    return rc;
+}
+
+int _PyArg_ParseTuple_SizeT(PyObject *args, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int rc = PyArg_VaParse(args, fmt, ap);
+    va_end(ap);
+    return rc;
+}
+
+int _PyArg_VaParse_SizeT(PyObject *args, const char *fmt, va_list ap) {
+    return PyArg_VaParse(args, fmt, ap);
+}
+
+int _PyArg_ParseTupleAndKeywords_SizeT(PyObject *args, PyObject *kwargs, const char *fmt,
+                                       char **kwlist, ...) {
+    va_list ap;
+    va_start(ap, kwlist);
+    int rc = parse_args_kw_from(args, kwargs, fmt, kwlist, &ap);
+    va_end(ap);
+    return rc;
+}
+
+int _PyArg_VaParseTupleAndKeywords_SizeT(PyObject *args, PyObject *kwargs, const char *fmt,
+                                         char **kwlist, va_list ap) {
+    return PyArg_VaParseTupleAndKeywords(args, kwargs, fmt, kwlist, ap);
+}
+
+PyObject *_Py_BuildValue_SizeT(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    PyObject *result = Py_VaBuildValue(fmt, ap);
+    va_end(ap);
+    return result;
+}
+
+PyObject *_Py_VaBuildValue_SizeT(const char *fmt, va_list ap) {
+    return Py_VaBuildValue(fmt, ap);
+}
+
+PyObject *_PyObject_CallFunction_SizeT(PyObject *callable, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    PyObject *result = call_function_with(callable, fmt, &ap);
+    va_end(ap);
+    return result;
+}
+
+PyObject *_PyObject_CallMethod_SizeT(PyObject *target, const char *name, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    PyObject *result = call_method_with(target, name, fmt, &ap);
+    va_end(ap);
+    return result;
 }

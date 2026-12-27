@@ -178,11 +178,9 @@ pub unsafe extern "C" fn PyUnicodeWriter_WriteASCII(
     0
 }
 
-/// `PyUnicodeWriter_WriteWideChar(writer, str, size)` — `wchar_t` is
-/// 32-bit on every non-Windows target WeavePy builds; `size < 0` means
+/// `PyUnicodeWriter_WriteWideChar(writer, str, size)`: `size < 0` means
 /// `wcslen`.
 #[no_mangle]
-#[allow(clippy::unnecessary_cast)]
 pub unsafe extern "C" fn PyUnicodeWriter_WriteWideChar(
     writer: *mut PyUnicodeWriter,
     s: *const libc::wchar_t,
@@ -200,33 +198,9 @@ pub unsafe extern "C" fn PyUnicodeWriter_WriteWideChar(
         size as usize
     };
     let units = unsafe { std::slice::from_raw_parts(s, len) };
-    let mut out = Vec::with_capacity(len);
-    if std::mem::size_of::<libc::wchar_t>() == 2 {
-        // UTF-16 surrogate pairs (Windows).
-        let mut i = 0;
-        while i < units.len() {
-            let u = units[i] as u32 & 0xFFFF;
-            if (0xD800..0xDC00).contains(&u) && i + 1 < units.len() {
-                let lo = units[i + 1] as u32 & 0xFFFF;
-                if (0xDC00..0xE000).contains(&lo) {
-                    out.push(0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00));
-                    i += 2;
-                    continue;
-                }
-            }
-            out.push(u);
-            i += 1;
-        }
-    } else {
-        for &u in units {
-            let cp = u as u32;
-            if cp > 0x10_FFFF {
-                crate::errors::set_value_error("character is not in range [U+0000; U+10ffff]");
-                return -1;
-            }
-            out.push(cp);
-        }
-    }
+    let Some(out) = crate::strings::wide_codepoints(units) else {
+        return -1;
+    };
     w.cps.extend(out);
     0
 }
@@ -1170,7 +1144,7 @@ pub unsafe extern "C" fn Py_fopen(path: *mut PyObject, mode: *const c_char) -> *
     let f = unsafe { libc::fopen(cpath.as_ptr(), mode) };
     if f.is_null() {
         unsafe {
-            crate::wave4::PyErr_SetFromErrno(crate::errors::PyExc_OSError);
+            crate::stable_tail::PyErr_SetFromErrno(crate::errors::PyExc_OSError);
         }
     }
     f

@@ -65,6 +65,7 @@ pub mod asyncio_mod;
 pub mod binascii_mod;
 pub mod bisect_accel;
 pub mod bz2_mod;
+pub mod cjk_runs;
 pub mod cmath_mod;
 pub mod codecs_engine;
 pub mod codecs_mod;
@@ -313,6 +314,7 @@ pub fn register_all(cache: &ModuleCache) {
     // RFC 0052 — native lexer core behind the frozen `_tokenize` module
     // (the CPython 3.13 `Parser/lexer` port `tokenize.py` drives).
     cache.register_builtin("_tokenize_core", tokenize_mod::build);
+    cache.register_builtin("_cjk_runs", cjk_runs::build);
     cache.register_builtin("_gzip", gzip_mod::build);
     cache.register_builtin("_bz2", bz2_mod::build);
     cache.register_builtin("_lzma", lzma_mod::build);

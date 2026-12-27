@@ -90,7 +90,7 @@ pub unsafe extern "C" fn _WeavePy_Arg_Item(args: *mut PyObject, i: c_int) -> *mu
 /// `arg` as a C integer, or -1 with the error set.
 #[no_mangle]
 pub unsafe extern "C" fn _WeavePy_Arg_LongLong(arg: *mut PyObject) -> i64 {
-    unsafe { crate::numbers::PyLong_AsLong(arg) }
+    unsafe { crate::numbers::as_i64(arg) }
 }
 
 /// `arg`, or what its `__index__` gives, as a `Py_ssize_t`, or -1 with the
