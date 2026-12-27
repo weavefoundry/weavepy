@@ -186,12 +186,6 @@ pub unsafe extern "C" fn PySeqIter_New(seq: *mut PyObject) -> *mut PyObject {
 // Sound no-ops (subsystem disabled under WeavePy)
 // ---------------------------------------------------------------------------
 
-/// No pending signals to deliver here; numpy polls this in long loops.
-#[no_mangle]
-pub extern "C" fn PyErr_CheckSignals() -> c_int {
-    0
-}
-
 /// `PyTraceMalloc_Track(domain, ptr, size)` — record a C-allocated block
 /// in the given tracemalloc domain (RFC 0047, wave 5). pandas' khash
 /// allocator tracks every hashtable buffer this way (domain 472) and its

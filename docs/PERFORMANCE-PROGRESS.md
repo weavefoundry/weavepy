@@ -12370,6 +12370,39 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 165 (2026-12-27): short-lived containers, classes without an
+    `__init__`, class patterns, and what C asks the interpreter. The
+    collector now knows a new list, dict, or set by a mark in its own
+    counts, so that one which dies leaves the collector's books at once
+    and its memory serves the next; before, its place was found again only
+    at the next collection. Time on the Mac against CPython 3.14's: a
+    program that replaces the rows of a large table went from 1.62 to
+    1.09, with 0.95 times the memory (from 1.71), and one that makes
+    reference cycles from 1.78 to 1.16.
+  - Instructions in the container, CPython 3.14's in parentheses: a list
+    of two lists made and dropped 2,311 to 1,623 (1,430); an instance of a
+    class without an `__init__`, given one attribute, 1,454 to 600 (902),
+    or three 1,575 to 695 (1,134); two such in a cycle, with their
+    collection, 5,402 to 4,002 (2,586).
+  - A class pattern of a `match` statement reads slots, a named tuple's
+    fields, and simple properties in compiled code, which had left it for
+    each: an object with slots 9,663 to 3,094 (3,385), a dataclass with
+    slots 11,198 to 3,369 (3,661), a named tuple 10,625 to 3,339 (3,598),
+    and a property 8,307 to 3,236 (3,323). An expression tree of dataclasses
+    evaluated by `match` went from 11,690 to 8,333 (12,132).
+  - A call from C to a Python function takes 19 to 27 percent fewer
+    instructions (with one argument 1,494 to 1,213), but still three times
+    CPython's (389).
+  - Faults fixed. Windows had no TLS: wrapping a socket raised
+    `NotImplementedError`. `PyErr_CheckSignals` ran no handler, so Ctrl-C
+    couldn't interrupt a loop in C that asks for signals. Trace and profile
+    functions set from C were never called, and a frame that C asked for
+    was a stand-in with none of its values. `Py_AddPendingCall`,
+    `PyContext_Copy`, and ten other names that published packages import
+    were missing; on Windows, a module that imports a missing name can't be
+    loaded. There, `multiprocessing`'s semaphore took no keyword arguments.
+  - The CI job for the bundled tests now prints what each unexpected
+    failure wrote (`tools/regrtest_failures.py`).
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over
   CPython's.

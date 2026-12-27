@@ -131,6 +131,7 @@ pub mod instancemethod;
 pub mod interp;
 mod kept;
 mod kwds;
+pub mod late_names;
 pub mod layout;
 pub mod lifecycle;
 pub mod loader;

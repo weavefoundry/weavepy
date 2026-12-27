@@ -158,6 +158,12 @@ extern "C" {
         ...
     ) -> *mut crate::object::PyObject;
     // RFC 0046 (wave 4): variadic tail numpy links, defined in varargs.c.
+    fn PyOS_vsnprintf(
+        str: *mut core::ffi::c_char,
+        size: usize,
+        format: *const core::ffi::c_char,
+        va: *mut c_void,
+    ) -> core::ffi::c_int;
     fn PyOS_snprintf(
         str: *mut core::ffi::c_char,
         size: usize,
@@ -810,7 +816,7 @@ static FORCE_LINK: &[FnPtr] = &[
     addr!(crate::abi314::PyCodec_NameReplaceErrors),
     addr!(crate::abi314::PyCode_GetCellvars),
     addr!(crate::abi314::PyCode_GetFreevars),
-    addr!(crate::abi314::PyEval_SetTraceAllThreads),
+    addr!(crate::late_names::PyEval_SetTraceAllThreads),
     addr!(crate::abi314::PyThreadState_EnterTracing),
     addr!(crate::abi314::PyThreadState_LeaveTracing),
     addr!(crate::abi314::PyRefTracer_SetTracer),
@@ -1066,7 +1072,7 @@ static FORCE_LINK: &[FnPtr] = &[
     addr!(wave4::PyObject_SelfIter),
     addr!(wave4::PySeqIter_New),
     // wave4.rs — sound no-ops
-    addr!(wave4::PyErr_CheckSignals),
+    addr!(crate::late_names::PyErr_CheckSignals),
     addr!(wave4::PyTraceMalloc_Track),
     addr!(wave4::PyTraceMalloc_Untrack),
     addr!(wave4::PyType_Modified),
@@ -1148,6 +1154,7 @@ static FORCE_LINK: &[FnPtr] = &[
     addr!(wave4::PyOS_double_to_string),
     // varargs.c — wave-4 variadic shims
     addr!(PyOS_snprintf),
+    addr!(PyOS_vsnprintf),
     addr!(PyErr_WarnFormat),
     addr!(_PyErr_FormatFromCause),
     // Already implemented in waves 1-3, now pinned for numpy.
@@ -1323,6 +1330,17 @@ static FORCE_LINK: &[FnPtr] = &[
     addr!(wave5::PyArg_ValidateKeywordArguments),
     addr!(wave5::PyObject_VisitManagedDict),
     addr!(wave5::PyObject_ClearManagedDict),
+    addr!(crate::late_names::Py_AddPendingCall),
+    addr!(crate::late_names::Py_MakePendingCalls),
+    addr!(crate::late_names::PyEval_SetTrace),
+    addr!(crate::late_names::PyEval_SetProfile),
+    addr!(crate::late_names::PyContext_Copy),
+    addr!(crate::late_names::_PyDict_SetItem_KnownHash),
+    addr!(crate::late_names::_PyObject_VisitManagedDict),
+    addr!(crate::late_names::_PyObject_ClearManagedDict),
+    addr!(crate::late_names::_PyStack_AsDict),
+    addr!(crate::late_names::_PyThreadState_UncheckedGet),
+    addr!(crate::late_names::_Py_NewReference),
     addr!(wave5::PyObject_GC_IsFinalized),
     addr!(wave5::PyObject_CallFinalizer),
     addr!(wave5::PyObject_CallFinalizerFromDealloc),
@@ -1517,8 +1535,8 @@ static FORCE_LINK: &[FnPtr] = &[
     addr!(numbers::PyLong_AsSize_t),
     addr!(torch_tail::PyErr_WarnExplicit),
     addr!(torch_tail::PyEval_GetFrame),
-    addr!(torch_tail::PyEval_SetProfileAllThreads),
-    addr!(torch_tail::PyFrame_GetLasti),
+    addr!(crate::late_names::PyEval_SetProfileAllThreads),
+    addr!(code_obj::PyFrame_GetLasti),
     addr!(torch_tail::PyFunction_GetCode),
     addr!(torch_tail::PyFunction_GetClosure),
     addr!(torch_tail::PyFunction_GetDefaults),

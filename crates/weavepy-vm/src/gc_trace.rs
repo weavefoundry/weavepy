@@ -207,6 +207,8 @@ const F_REACHED: u8 = 8;
 ///   goes. The entry's weak handle is one of the count's all that time, so
 ///   the count isn't 1 to anyone who asks whether the object is weakly
 ///   referenced, marked or not;
+/// - from [`NEWBORN`] on, its place among the newborn containers (see
+///   [`Newborn`]), which hold a weak handle on it too;
 /// - a temporary's position, tagged [`TEMP_BIT`], while a collection's mark
 ///   walk runs (the collection holds a reference to it, and no code runs).
 ///
@@ -248,6 +250,25 @@ mod mark {
         }
     }
 
+    /// Change the object's mark `from` one value `to` another.
+    ///
+    /// # Safety
+    ///
+    /// As [`set`], and `from` is its mark.
+    #[inline(always)]
+    pub(super) unsafe fn change(word: *const AtomicUsize, from: u32, to: u32) {
+        // SAFETY: per the caller.
+        unsafe {
+            debug_assert_eq!(get(word), Some(from));
+            add(
+                word,
+                (to as usize)
+                    .wrapping_sub(from as usize)
+                    .wrapping_shl(SHIFT),
+            );
+        }
+    }
+
     /// Take the object's mark off, if it has one.
     ///
     /// # Safety
@@ -279,12 +300,196 @@ mod mark {
     }
 }
 
+/// The marks (see [`mark`]) of the newborn containers: list `l`'s member at
+/// `pos` is marked `NEWBORN + l * NEWBORN_ROOM + pos`. Registry slots stay
+/// below.
+const NEWBORN: u32 = TEMP_BIT - N_NEWBORN * NEWBORN_ROOM;
+/// How many of a newborn list's members have marks. (A list holds fewer: it
+/// is handed on at [`DEFERRED_CAP`] or [`YOUNG_CAP`], unless a sweep finds
+/// it borrowed. Those past this many are found by a search.)
+const NEWBORN_ROOM: u32 = 1 << 14;
+
+/// The newborn lists (see [`GcState::newborn`]): the deferred containers,
+/// those of them that outlived a sweep, and the containers that could close
+/// a cycle at birth.
+const DEFERRED: u32 = 0;
+const AGED: u32 = 1;
+const YOUNG: u32 = 2;
+const N_NEWBORN: u32 = 3;
+
+/// A list, dict, set or `types.SimpleNamespace` on one of the newborn lists,
+/// held weakly: its allocation's address, and its kind in the low bits (an
+/// allocation is aligned to a word). The object records its place in its
+/// [`mark`], so that it leaves the list as it dies, as CPython unlinks a
+/// dying container, and the next one born takes over its memory. One whose
+/// last owner went without looking at the mark (counts are atomic then: see
+/// [`crate::rc`]) stays, dead, until the next sweep or flush.
+///
+/// It has no destructor: whoever takes one off its list turns it
+/// [`into_weak`](Self::into_weak).
+#[derive(Clone, Copy)]
+struct Newborn(usize);
+
+impl Newborn {
+    const LIST: usize = 0;
+    const DICT: usize = 1;
+    const SET: usize = 2;
+    /// (Its dict is its payload.)
+    const NAMESPACE: usize = 3;
+    const KINDS: usize = 3;
+
+    /// The container whose counts are at `counts`, whose handle this takes
+    /// over.
+    #[inline(always)]
+    fn new(counts: *const AtomicUsize, kind: usize) -> Self {
+        debug_assert_eq!(counts as usize & Self::KINDS, 0);
+        Self(counts as usize | kind)
+    }
+
+    /// The counts of `obj` and its kind here, for a kind that has one.
+    #[inline(always)]
+    fn place_of(obj: &Object) -> Option<(*const AtomicUsize, usize)> {
+        let kind = match obj {
+            Object::List(_) => Self::LIST,
+            Object::Dict(_) => Self::DICT,
+            Object::Set(_) => Self::SET,
+            Object::SimpleNamespace(_) => Self::NAMESPACE,
+            _ => return None,
+        };
+        Some((obj.strong_word()?, kind))
+    }
+
+    #[inline(always)]
+    fn counts(self) -> *const AtomicUsize {
+        (self.0 & !Self::KINDS) as *const AtomicUsize
+    }
+
+    #[inline(always)]
+    fn weak_word(self) -> *const AtomicUsize {
+        self.counts().wrapping_add(1)
+    }
+
+    /// Whether the container has died.
+    #[inline(always)]
+    fn is_dead(self) -> bool {
+        // SAFETY: the handle keeps the allocation.
+        unsafe { &*self.counts() }.load(Ordering::Relaxed) == 0
+    }
+
+    /// Where the container is marked as being: its list and position.
+    #[inline(always)]
+    fn decode(m: u32) -> Option<(u32, usize)> {
+        let at = m.checked_sub(NEWBORN)?;
+        (m & TEMP_BIT == 0).then_some((at / NEWBORN_ROOM, (at % NEWBORN_ROOM) as usize))
+    }
+
+    /// Put the container at the end of `items`, list `list`, and mark it so.
+    ///
+    /// # Safety
+    ///
+    /// It isn't marked, and this owns a weak handle on it.
+    #[inline(always)]
+    unsafe fn settle(self, items: &mut Vec<Self>, list: u32) {
+        let pos = items.len() as u32;
+        // (Marks are set by one thread at a time: with counts shared, one
+        // could be registering the container.)
+        if pos < NEWBORN_ROOM && crate::rc::refcounts_biased() {
+            // SAFETY: per the caller; the bias holds.
+            unsafe { mark::set(self.weak_word(), NEWBORN + list * NEWBORN_ROOM + pos) };
+        }
+        items.push(self);
+    }
+
+    /// Take the member of `items` at `pos` out: the last one moves there.
+    #[inline(always)]
+    fn take_out(items: &mut Vec<Self>, pos: usize) -> Self {
+        let taken = items.swap_remove(pos);
+        if let Some(moved) = items.get(pos) {
+            let word = moved.weak_word();
+            // SAFETY: the member's handle keeps its allocation.
+            unsafe {
+                if let Some(m) = mark::get(word) {
+                    if let Some((_, from)) = Self::decode(m) {
+                        mark::change(word, m, m - from as u32 + pos as u32);
+                    }
+                }
+            }
+        }
+        taken
+    }
+
+    /// Take the mark of its place off.
+    #[inline(always)]
+    fn unmark(self) {
+        let word = self.weak_word();
+        // SAFETY: the handle keeps the allocation.
+        unsafe {
+            // (Another mark is the registry's.)
+            if mark::get(word).is_some_and(|m| Self::decode(m).is_some()) {
+                mark::clear(word);
+            }
+        }
+    }
+
+    /// The handle as the registry holds it, the mark taken off.
+    #[inline]
+    fn into_weak(self) -> WeakObject {
+        self.unmark();
+        let p = self.counts().wrapping_add(2);
+        // SAFETY: `counts` came from a live `Rc` of the kind's payload,
+        // which follows them (`ArcInner` is `repr(C)`, the payload aligned
+        // to a word), and this owns one of its weak references.
+        unsafe {
+            match self.0 & Self::KINDS {
+                Self::LIST => WeakObject::List(crate::sync::Weak::from_raw(p.cast())),
+                Self::DICT => WeakObject::Dict(crate::sync::Weak::from_raw(p.cast())),
+                Self::SET => WeakObject::Set(crate::sync::Weak::from_raw(p.cast())),
+                _ => WeakObject::SimpleNamespace(crate::sync::Weak::from_raw(p.cast())),
+            }
+        }
+    }
+
+    /// Drop the members of `items` that have died.
+    fn drop_dead(items: &mut Vec<Self>) {
+        let mut i = 0;
+        while let Some(n) = items.get(i) {
+            if n.is_dead() {
+                drop(Self::take_out(items, i).into_weak());
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Run `f` on the container through a handle that takes no reference.
+    ///
+    /// # Safety
+    ///
+    /// The container must be alive, and nothing `f` does may release it.
+    #[inline(always)]
+    unsafe fn with_borrowed<R>(self, f: impl FnOnce(&Object) -> R) -> R {
+        let p = self.counts().wrapping_add(2);
+        // SAFETY: alive, per the caller, and of the kind it says; the view
+        // owns no reference and is never dropped.
+        let obj = std::mem::ManuallyDrop::new(unsafe {
+            match self.0 & Self::KINDS {
+                Self::LIST => Object::List(crate::Rc::from_raw(p.cast())),
+                Self::DICT => Object::Dict(crate::Rc::from_raw(p.cast())),
+                Self::SET => Object::Set(crate::Rc::from_raw(p.cast())),
+                _ => Object::SimpleNamespace(crate::Rc::from_raw(p.cast())),
+            }
+        });
+        f(&obj)
+    }
+}
+
 /// One registered object: a non-owning handle on it plus the bookkeeping
 /// that outlives a collection. The collector never keeps an object alive.
-/// An entry whose object died stays in its generation until its removal
-/// (an instance removes its own from its `Drop`) or the next prune or
-/// collection of that generation; its weak handle keeps the allocation
-/// reserved until then, with the object's [`mark`].
+/// A dying object takes its entry out (an instance from its `Drop`, one
+/// with a [`mark`] as its last owner releases it: see [`let_go`]). An entry
+/// whose object couldn't stays in its generation until the next prune or
+/// collection of it; its weak handle keeps the allocation reserved until
+/// then, with the object's [`mark`].
 struct Entry {
     /// The object's weak handle, packed with [`Self::kind`] (see
     /// [`WeakObject::into_parts`]), or `0` for a free slot: as a
@@ -587,7 +792,6 @@ impl<T: YoungKind> YoungSet<T> {
 /// growing appends a chunk instead of copying every entry into a buffer
 /// twice the size (whose copy, alongside the old one, set the peak of a
 /// program with many live objects).
-#[derive(Default)]
 struct Slab {
     chunks: Vec<Box<[std::mem::MaybeUninit<Entry>; SLAB_CHUNK]>>,
     len: usize,
@@ -671,11 +875,14 @@ struct Registry {
 }
 
 impl Registry {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
-            slab: Slab::default(),
+            slab: Slab {
+                chunks: Vec::new(),
+                len: 0,
+            },
             free: NO_SLOT,
-            gens: Default::default(),
+            gens: [const { Vec::new() }; N_GENERATIONS],
             frozen: Vec::new(),
         }
     }
@@ -712,7 +919,7 @@ impl Registry {
         }
         // SAFETY: `obj` keeps its allocation.
         let v = unsafe { mark::get(weak_count_word(obj)?) }?;
-        (v & TEMP_BIT == 0).then_some(v)
+        (v < NEWBORN).then_some(v)
     }
 
     /// Add `obj` to list `gen` in a fresh slot.
@@ -727,8 +934,8 @@ impl Registry {
             slot
         } else {
             let slot = u32::try_from(self.slab.len()).expect("collector registry overflow");
-            // (A collection's grey stack tags temporaries with this bit.)
-            assert!(slot < TEMP_BIT, "collector registry overflow");
+            // (The marks from there on are the newborn containers'.)
+            assert!(slot < NEWBORN, "collector registry overflow");
             self.slab.push(entry);
             slot
         };
@@ -824,6 +1031,10 @@ const MAX_IDLE: usize = 6;
 /// the next full one.
 const OLD_PRUNE_BUDGET: usize = 512;
 
+/// How many times a prune's slices are halved at most (see
+/// [`GcState::prune`]).
+const MAX_PRUNE_SHIFT: usize = 6;
+
 /// Public state of the cycle GC.
 ///
 /// A single instance lives in a process-global `LazyLock` (see
@@ -862,19 +1073,23 @@ pub struct GcState {
     /// Lock-free mirror of `counts[0]` and `thresholds[0]`, packed as
     /// `count << 32 | threshold`, for the allocation sites' due check.
     gen0_gauge: AtomicU64,
-    /// Containers born holding only atomic values (see
-    /// [`container_can_cycle`]). They cannot take part in a cycle while
-    /// that holds, so they are not registered with the collector — only
-    /// remembered here, so that a collection can re-examine them and
-    /// promote any that has since acquired a non-atomic element.
-    deferred: RefCell<Vec<DeferredContainer>>,
-    /// The deferred containers that outlived a sweep: an older generation
-    /// of them, re-examined only by collections of the middle generation
-    /// and up (a young collection leaves old objects alone, as CPython's
-    /// does), so each young collection costs what was deferred since the
-    /// last, not every scalar container still alive.
-    deferred_old: RefCell<Vec<DeferredContainer>>,
-    /// Length at which [`GcState::sweep_deferred`] compacts `deferred`.
+    /// The newborn containers (see [`Newborn`]):
+    ///
+    /// - [`DEFERRED`]: containers born holding only atomic values (see
+    ///   [`container_can_cycle`]). They cannot take part in a cycle while
+    ///   that holds, so they are not registered with the collector, only
+    ///   remembered here, so that a collection can re-examine them and
+    ///   promote any that has since acquired a non-atomic element.
+    /// - [`AGED`]: the deferred containers that outlived a sweep, an older
+    ///   generation of them, re-examined only by collections of the middle
+    ///   generation and up (a young collection leaves old objects alone, as
+    ///   CPython's does), so each young collection costs what was deferred
+    ///   since the last, not every scalar container still alive.
+    /// - [`YOUNG`]: lists and dicts born since the last collection that
+    ///   could close a cycle: a function that builds and returns `[a, b]` or
+    ///   `{k: obj}` makes one per call, and most die before any collection.
+    newborn: [RefCell<Vec<Newborn>>; N_NEWBORN as usize],
+    /// Length at which [`GcState::sweep_deferred`] compacts the deferred.
     deferred_limit: AtomicUsize,
     /// Dead entries of the older generations pruned since the last
     /// collection: deallocations the young-generation count owes (see
@@ -900,12 +1115,6 @@ pub struct GcState {
     /// an `await` of a coroutine function makes one per call, and most
     /// finish (holding no frame) and die before any collection.
     young_gens: RefCell<YoungSet<crate::object::PyGenerator>>,
-    /// Lists and dicts born since the last collection that could close a
-    /// cycle, held weakly (they have no room to record a place): a function
-    /// that builds and returns `[a, b]` or `{k: obj}` makes one per call,
-    /// and most die before any collection.
-    young_lists: RefCell<Vec<crate::sync::Weak<RefCell<Vec<Object>>>>>,
-    young_dicts: RefCell<Vec<crate::sync::Weak<RefCell<crate::object::DictData>>>>,
     /// `gc.garbage` — uncollectable objects (cycles whose
     /// finalisers refused to release).
     pub garbage: RefCell<Vec<Object>>,
@@ -926,6 +1135,12 @@ pub struct GcState {
     old_prune_cursor: AtomicUsize,
     /// Where the next partial prune of the young generation does.
     young_prune_cursor: AtomicUsize,
+    /// How many objects have joined the oldest generation since the last full
+    /// collection (see [`GcState::maybe_auto_collect`]).
+    promoted: AtomicUsize,
+    /// How many times the prunes' slices have been halved, having found few
+    /// dead (see [`GcState::prune`]).
+    prune_shift: AtomicUsize,
 }
 
 impl Default for GcState {
@@ -935,7 +1150,7 @@ impl Default for GcState {
 }
 
 impl GcState {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             reg: RefCell::new(Registry::new()),
             collecting: AtomicBool::new(false),
@@ -943,25 +1158,30 @@ impl GcState {
             thresholds: RefCell::new(DEFAULT_THRESHOLDS),
             counts: RefCell::new([0; N_GENERATIONS]),
             gen0_gauge: AtomicU64::new(DEFAULT_THRESHOLDS[0] as u64),
-            deferred: RefCell::new(Vec::new()),
-            deferred_old: RefCell::new(Vec::new()),
+            newborn: [const { RefCell::new(Vec::new()) }; N_NEWBORN as usize],
             deferred_limit: AtomicUsize::new(DEFERRED_FLOOR),
             old_deaths: AtomicUsize::new(0),
             idle_collections: AtomicUsize::new(0),
             young: RefCell::new(YoungSet::new()),
             young_fns: RefCell::new(YoungSet::new()),
             young_gens: RefCell::new(YoungSet::new()),
-            young_lists: RefCell::new(Vec::new()),
-            young_dicts: RefCell::new(Vec::new()),
             garbage: RefCell::new(Vec::new()),
             callbacks: RefCell::new(Vec::new()),
-            stats: RefCell::new([GcStats::default(); N_GENERATIONS]),
+            stats: RefCell::new(
+                [GcStats {
+                    collections: 0,
+                    collected: 0,
+                    uncollectable: 0,
+                }; N_GENERATIONS],
+            ),
             debug: AtomicI64::new(0),
             enabled: AtomicBool::new(true),
             tracked_version: AtomicUsize::new(0),
             tracked_count: AtomicUsize::new(0),
             old_prune_cursor: AtomicUsize::new(0),
             young_prune_cursor: AtomicUsize::new(0),
+            promoted: AtomicUsize::new(0),
+            prune_shift: AtomicUsize::new(0),
         }
     }
 
@@ -986,13 +1206,12 @@ impl GcState {
             RefCell::reinit_lock_after_fork(std::ptr::addr_of_mut!((*this).reg));
             RefCell::reinit_lock_after_fork(std::ptr::addr_of_mut!((*this).thresholds));
             RefCell::reinit_lock_after_fork(std::ptr::addr_of_mut!((*this).counts));
-            RefCell::reinit_lock_after_fork(std::ptr::addr_of_mut!((*this).deferred));
-            RefCell::reinit_lock_after_fork(std::ptr::addr_of_mut!((*this).deferred_old));
+            for i in 0..N_NEWBORN as usize {
+                RefCell::reinit_lock_after_fork(std::ptr::addr_of_mut!((*this).newborn[i]));
+            }
             RefCell::reinit_lock_after_fork(std::ptr::addr_of_mut!((*this).young));
             RefCell::reinit_lock_after_fork(std::ptr::addr_of_mut!((*this).young_fns));
             RefCell::reinit_lock_after_fork(std::ptr::addr_of_mut!((*this).young_gens));
-            RefCell::reinit_lock_after_fork(std::ptr::addr_of_mut!((*this).young_lists));
-            RefCell::reinit_lock_after_fork(std::ptr::addr_of_mut!((*this).young_dicts));
             RefCell::reinit_lock_after_fork(std::ptr::addr_of_mut!((*this).garbage));
             RefCell::reinit_lock_after_fork(std::ptr::addr_of_mut!((*this).callbacks));
             RefCell::reinit_lock_after_fork(std::ptr::addr_of_mut!((*this).stats));
@@ -1048,13 +1267,8 @@ impl GcState {
                     return;
                 }
             }
-            Object::List(l) => {
-                if self.nurse_weak(&self.young_lists, l) {
-                    return;
-                }
-            }
-            Object::Dict(d) => {
-                if self.nurse_weak(&self.young_dicts, d) {
+            Object::List(_) | Object::Dict(_) => {
+                if self.nurse_weak(obj) {
                     return;
                 }
             }
@@ -1098,37 +1312,129 @@ impl GcState {
         true
     }
 
-    /// Put a newborn list or dict in its young set, held weakly. `false`
-    /// leaves it to eager registration.
-    fn nurse_weak<T: 'static>(
+    /// Put the container whose counts are at `counts` on newborn list `list`,
+    /// unless the collector holds it already: `Some(true)` when the list has
+    /// grown to `limit`. `None` leaves it out: a sweep or a flush is walking
+    /// the list.
+    #[inline(always)]
+    fn adopt(
         &self,
-        set: &RefCell<Vec<crate::sync::Weak<T>>>,
-        obj: &crate::Rc<T>,
-    ) -> bool {
-        let over = {
-            // SAFETY: nothing below runs code while the set is borrowed
-            // (a dead predecessor's release only frees memory).
-            let Some(young) = (unsafe { set.peek_mut() }) else {
-                // A flush is walking the set, or cells are shared.
-                return false;
-            };
-            // Churn (a loop that builds an object and drops the previous
-            // one) leaves its dead predecessors at the tail: reclaim them
-            // here, so the set neither grows nor parks dead allocations.
-            let n = young.len();
-            for i in (n.saturating_sub(2)..n).rev() {
-                if young[i].strong_count() == 0 {
-                    young.swap_remove(i);
+        counts: *const AtomicUsize,
+        kind: usize,
+        list: u32,
+        limit: usize,
+    ) -> Option<bool> {
+        if crate::rc::refcounts_biased() {
+            // SAFETY: with the bias held this thread alone reaches the lists
+            // and the counts, and nothing that walks a list runs code that
+            // could be here; the caller's container is alive.
+            unsafe {
+                let items = &mut *self.newborn[list as usize].as_ptr();
+                let word = &*counts.add(1);
+                let w = word.load(Ordering::Relaxed);
+                if w > u32::MAX as usize {
+                    return Some(false);
+                }
+                let pos = items.len();
+                if pos < items.capacity() && pos < NEWBORN_ROOM as usize {
+                    let m = (NEWBORN + 1 + list * NEWBORN_ROOM) as usize + pos;
+                    word.store((w + 1) | (m << 32), Ordering::Relaxed);
+                    items
+                        .as_mut_ptr()
+                        .add(pos)
+                        .write(Newborn::new(counts, kind));
+                    items.set_len(pos + 1);
+                    return Some(pos + 1 >= limit);
                 }
             }
-            young.push(crate::Rc::downgrade(obj));
-            young.len() >= YOUNG_CAP
+        }
+        self.adopt_slow(counts, kind, list, limit)
+    }
+
+    /// [`Self::adopt`] with counts shared, or a list to grow.
+    #[inline(never)]
+    fn adopt_slow(
+        &self,
+        counts: *const AtomicUsize,
+        kind: usize,
+        list: u32,
+        limit: usize,
+    ) -> Option<bool> {
+        let add = |items: &mut Vec<Newborn>| {
+            // SAFETY: the caller's container is alive, and the count this
+            // adds is the member's.
+            unsafe {
+                let word = counts.add(1);
+                if mark::get(word).is_some() {
+                    return false;
+                }
+                crate::rc::increment_word(word);
+                Newborn::new(counts, kind).settle(items, list);
+            }
+            items.len() >= limit
+        };
+        let cell = &self.newborn[list as usize];
+        // SAFETY: nothing here runs code while the list is viewed.
+        match unsafe { cell.peek_mut() } {
+            Some(items) => Some(add(items)),
+            None => cell.try_borrow_mut().ok().map(|mut items| add(&mut items)),
+        }
+    }
+
+    /// Put a newborn list or dict among the young. `false` leaves it to
+    /// eager registration.
+    fn nurse_weak(&self, obj: &Object) -> bool {
+        let Some((counts, kind)) = Newborn::place_of(obj) else {
+            return false;
+        };
+        let Some(over) = self.adopt(counts, kind, YOUNG, YOUNG_CAP) else {
+            return false;
         };
         self.note_gen0_alloc();
         if over {
             self.flush_young();
         }
         true
+    }
+
+    /// Take `obj` off its newborn list, if it's on one.
+    fn leave_newborn(&self, obj: &Object) {
+        let Some((counts, _)) = Newborn::place_of(obj) else {
+            return;
+        };
+        let word = counts.wrapping_add(1);
+        // SAFETY: `obj` keeps its allocation.
+        let place = || unsafe { mark::get(word) }.map(Newborn::decode);
+        let (list, taken) = match place() {
+            // (Registered.)
+            Some(None) => return,
+            Some(Some((list, _))) => {
+                let Ok(mut items) = self.newborn[list as usize].try_borrow_mut() else {
+                    return;
+                };
+                // (Another thread may have moved it before the borrow.)
+                let Some(Some((_, pos))) = place() else {
+                    return;
+                };
+                (list, Newborn::take_out(&mut items, pos))
+            }
+            // One that was put there with no mark, searched from the newest:
+            // an untrack usually follows its birth closely.
+            None => {
+                let Some(found) = (0..N_NEWBORN).find_map(|list| {
+                    let mut items = self.newborn[list as usize].try_borrow_mut().ok()?;
+                    let pos = items.iter().rposition(|n| n.counts() == counts)?;
+                    Some((list, Newborn::take_out(&mut items, pos)))
+                }) else {
+                    return;
+                };
+                found
+            }
+        };
+        drop(taken.into_weak());
+        if list == YOUNG {
+            self.uncount_young();
+        }
     }
 
     /// `obj`, a member of its young set `set` that is dying or leaving, is
@@ -1188,7 +1494,7 @@ impl GcState {
             {
                 self.young_leave(&self.young_gens, crate::Rc::as_ptr(g));
             }
-            _ => {}
+            _ => self.leave_newborn(obj),
         }
     }
 
@@ -1211,8 +1517,7 @@ impl GcState {
                 crate::object::CoroutineKind::AsyncGenerator => WeakObject::AsyncGenerator(w),
             },
         );
-        self.flush_set(&self.young_lists, WeakObject::List);
-        self.flush_set(&self.young_dicts, WeakObject::Dict);
+        self.flush_newborn();
         self.flush_own(&self.young, |_| {}, |_, w| WeakObject::Instance(w));
     }
 
@@ -1260,29 +1565,32 @@ impl GcState {
         let own = self.young.try_borrow().map_or(0, |y| y.0.len())
             + self.young_fns.try_borrow().map_or(0, |y| y.0.len())
             + self.young_gens.try_borrow().map_or(0, |y| y.0.len());
-        own + self.young_lists.try_borrow_mut().map_or(0, |mut lists| {
-            lists.retain(|w| w.strong_count() > 0);
-            lists.len()
-        }) + self.young_dicts.try_borrow_mut().map_or(0, |mut dicts| {
-            dicts.retain(|w| w.strong_count() > 0);
-            dicts.len()
-        })
+        own + self.newborn[YOUNG as usize]
+            .try_borrow_mut()
+            .map_or(0, |mut items| {
+                // (With the bias held, the dead have left.)
+                if !crate::rc::refcounts_biased() {
+                    Newborn::drop_dead(&mut items);
+                }
+                items.len()
+            })
     }
 
     /// Whether `obj` is in a young set.
     fn is_young(&self, obj: &Object) -> bool {
-        fn holds<T: 'static>(set: &RefCell<Vec<crate::sync::Weak<T>>>, id: ObjectId) -> bool {
-            set.try_borrow().is_ok_and(|young| {
-                young
-                    .iter()
-                    .any(|w| w.as_ptr() as usize as ObjectId == id && w.strong_count() > 0)
-            })
+        if let Some(slot) = intrusive_slot(obj) {
+            return slot.is_young();
         }
-        match (intrusive_slot(obj), obj) {
-            (Some(slot), _) => slot.is_young(),
-            (None, Object::List(_)) => holds(&self.young_lists, id_of(obj)),
-            (None, Object::Dict(_)) => holds(&self.young_dicts, id_of(obj)),
-            _ => false,
+        let Some((counts, _)) = Newborn::place_of(obj) else {
+            return false;
+        };
+        // SAFETY: `obj` keeps its allocation.
+        match unsafe { mark::get(counts.wrapping_add(1)) } {
+            Some(m) => Newborn::decode(m).is_some_and(|(list, _)| list == YOUNG),
+            // (One that was put there with no mark.)
+            None => self.newborn[YOUNG as usize]
+                .try_borrow()
+                .is_ok_and(|items| items.iter().any(|n| n.counts() == counts)),
         }
     }
 
@@ -1305,62 +1613,25 @@ impl GcState {
     /// garbage can appear, and nothing deferred here can be part of a
     /// cycle. A population that genuinely accumulates is paced by
     /// `DEFERRED_CAP` instead.
-    #[inline]
-    fn defer_container(&self, obj: &Object) -> bool {
-        let Some(weak) = DeferredContainer::new(obj) else {
-            return false;
-        };
-        // SAFETY: nothing below runs code while the list is viewed (a dead
-        // predecessor's release only frees memory).
-        let Some(deferred) = (unsafe { self.deferred.peek_mut() }) else {
-            return self.defer_container_slow(weak);
-        };
-        Self::push_deferred(deferred, weak);
-        if deferred.len() >= self.deferred_limit.load(Ordering::Relaxed) {
-            self.sweep_deferred(false);
-        }
-        true
-    }
-
-    /// Queue `weak`, first reclaiming the dead predecessors just below the
-    /// tail: the churn shape (a loop that builds a container and drops the
-    /// previous one) leaves them there, so steady churn neither grows the
-    /// list nor parks dead allocations until a sweep.
     #[inline(always)]
-    fn push_deferred(deferred: &mut Vec<DeferredContainer>, weak: DeferredContainer) {
-        // (The last two, the last first, unrolled: a range loop over them
-        // cost a third of every deferral.)
-        if deferred.last().is_some_and(DeferredContainer::is_dead) {
-            deferred.pop();
-            if deferred.last().is_some_and(DeferredContainer::is_dead) {
-                deferred.pop();
-            }
-        } else if let Some(i) = deferred.len().checked_sub(2) {
-            if deferred[i].is_dead() {
-                deferred.swap_remove(i);
-            }
-        }
-        deferred.push(weak);
+    fn defer_container(&self, obj: &Object) -> bool {
+        Newborn::place_of(obj).is_some_and(|(counts, kind)| self.defer_counts(counts, kind))
     }
 
-    /// [`Self::defer_container`] when the list is held by a guard: through
-    /// a borrow of its own, or (a sweep is already walking the list, which
-    /// upgrades and can re-enter through a promotion) not at all, the
-    /// container then tracked eagerly.
-    #[cold]
-    #[inline(never)]
-    fn defer_container_slow(&self, weak: DeferredContainer) -> bool {
-        let over = {
-            let Ok(mut deferred) = self.deferred.try_borrow_mut() else {
-                return false;
-            };
-            Self::push_deferred(&mut deferred, weak);
-            deferred.len() >= self.deferred_limit.load(Ordering::Relaxed)
-        };
-        if over {
-            self.sweep_deferred(false);
+    /// [`Self::defer_container`] of the container whose counts are at
+    /// `counts`.
+    #[inline(always)]
+    fn defer_counts(&self, counts: *const AtomicUsize, kind: usize) -> bool {
+        let limit = self.deferred_limit.load(Ordering::Relaxed);
+        match self.adopt(counts, kind, DEFERRED, limit) {
+            Some(over) => {
+                if over {
+                    self.sweep_deferred(false);
+                }
+                true
+            }
+            None => false,
         }
-        true
     }
 
     /// Re-examine the deferred containers: drop the ones that have died,
@@ -1379,7 +1650,7 @@ impl GcState {
     }
 
     /// [`Self::sweep_deferred`] of the young deferrals, and of the old ones
-    /// too when `old` (see [`Self::deferred_old`]); the young survivors
+    /// too when `old` (see [`AGED`]); the young survivors
     /// join the old.
     ///
     /// The young sets are left alone: a sweep that compacts the deferrals
@@ -1389,45 +1660,41 @@ impl GcState {
         let mut promote: Vec<WeakObject> = Vec::new();
         {
             let (Ok(mut deferred), Ok(mut aged)) = (
-                self.deferred.try_borrow_mut(),
-                self.deferred_old.try_borrow_mut(),
+                self.newborn[DEFERRED as usize].try_borrow_mut(),
+                self.newborn[AGED as usize].try_borrow_mut(),
             ) else {
                 return;
             };
-            // Keep the live entries of `from` that still hold only atomic
-            // values (appending them to `keep`); promote the rest.
-            let mut sift = |from: Vec<DeferredContainer>, keep: &mut Vec<DeferredContainer>| {
-                for entry in from {
-                    if entry.is_dead() {
-                        continue;
-                    }
-                    // SAFETY: alive (checked above), and the scan runs no
-                    // code.
-                    if promote_all || unsafe { entry.with_borrowed(container_can_cycle) } {
-                        promote.push(entry.into_weak());
-                    } else {
-                        keep.push(entry);
-                    }
+            // Keep a live container that still holds only atomic values;
+            // promote any other.
+            let mut sift = |n: Newborn, keep: &mut Vec<Newborn>| {
+                if n.is_dead() {
+                    drop(n.into_weak());
+                // SAFETY: alive (just checked), and the scan runs no code.
+                } else if promote_all || unsafe { n.with_borrowed(container_can_cycle) } {
+                    promote.push(n.into_weak());
+                } else {
+                    n.unmark();
+                    // SAFETY: unmarked, and its handle moves with it.
+                    unsafe { n.settle(keep, AGED) };
                 }
             };
             if old {
-                let from = std::mem::take(&mut *aged);
-                sift(from, &mut aged);
+                for n in std::mem::take(&mut *aged) {
+                    sift(n, &mut aged);
+                }
             }
-            let from = std::mem::take(&mut *deferred);
-            sift(from, &mut aged);
+            for n in deferred.drain(..) {
+                sift(n, &mut aged);
+            }
             if aged.len() >= DEFERRED_CAP && !old {
                 // (Dead entries first: the old ones were left unswept.)
-                aged.retain(|e| !e.is_dead());
+                Newborn::drop_dead(&mut aged);
             }
             if aged.len() >= DEFERRED_CAP {
                 // The set has stopped being a churn buffer: hand it all
                 // over, so these allocations resume pacing collections.
-                promote.extend(
-                    aged.drain(..)
-                        .filter(|e| !e.is_dead())
-                        .map(DeferredContainer::into_weak),
-                );
+                promote.extend(aged.drain(..).map(Newborn::into_weak));
             }
             self.deferred_limit.store(DEFERRED_FLOOR, Ordering::Relaxed);
         }
@@ -1547,15 +1814,11 @@ impl GcState {
         slot
     }
 
-    /// Register the young lists or dicts of `set` still alive under one
-    /// registry borrow, keeping the set's allocation for the next generation
-    /// of young.
-    fn flush_set<T: 'static>(
-        &self,
-        set: &RefCell<Vec<crate::sync::Weak<T>>>,
-        wrap: fn(crate::sync::Weak<T>) -> WeakObject,
-    ) {
-        let Ok(mut young) = set.try_borrow_mut() else {
+    /// Register the young lists and dicts still alive under one registry
+    /// borrow, keeping the list's allocation for the next generation of
+    /// young.
+    fn flush_newborn(&self) {
+        let Ok(mut young) = self.newborn[YOUNG as usize].try_borrow_mut() else {
             return;
         };
         if young.is_empty() {
@@ -1564,13 +1827,11 @@ impl GcState {
         let mut added = 0;
         {
             let mut reg = self.reg.borrow_mut();
-            for w in young.drain(..) {
-                if w.strong_count() == 0 {
-                    continue;
-                }
-                let weak = wrap(w);
+            for n in young.drain(..) {
+                let dead = n.is_dead();
+                let weak = n.into_weak();
                 // SAFETY: the handle keeps the allocation.
-                if unsafe { mark::get(weak.weak_count_word()) }.is_none() {
+                if !dead && unsafe { mark::get(weak.weak_count_word()) }.is_none() {
                     // SAFETY: the object is alive (counted above, and nothing
                     // has run since).
                     unsafe { self.enter(&mut reg, weak) };
@@ -1584,12 +1845,12 @@ impl GcState {
         }
     }
 
-    /// Drop the registry entry of an instance that is dying (from its
-    /// `Drop`, with its `gc_slot` and address), if the registry is free to
-    /// change: its weak handle otherwise keeps the object's allocation
-    /// alive until a collection of its generation prunes it (CPython
-    /// unlinks a dying object from its GC list at once). A busy registry
-    /// (a collection is releasing garbage) is left as it is; that
+    /// Drop the registry entry of an instance, a function or a generator
+    /// that is dying (from its `Drop`, with its `gc_slot` and address), if
+    /// the registry is free to change: its weak handle otherwise keeps the
+    /// object's allocation alive until a collection of its generation prunes
+    /// it (CPython unlinks a dying object from its GC list at once). A busy
+    /// registry (a collection is releasing garbage) is left as it is; that
     /// collection prunes the entry.
     fn forget_instance(&self, slot: u32, addr: usize) {
         // SAFETY: nothing runs code while the views live (a removal only
@@ -1621,11 +1882,7 @@ impl GcState {
         addr: usize,
     ) -> Option<WeakObject> {
         let e = reg.slab.get(slot as usize)?;
-        match e.obj().as_deref() {
-            Some(WeakObject::Instance(w)) if w.as_ptr() as usize == addr => {}
-            _ => return None,
-        }
-        if e.gen == GEN_FROZEN {
+        if e.obj().is_none_or(|w| w.addr() != addr) || e.gen == GEN_FROZEN {
             return None;
         }
         let weak = reg.remove(slot);
@@ -1633,6 +1890,73 @@ impl GcState {
         counts[0] = counts[0].saturating_sub(1);
         self.sync_gen0_gauge(counts[0], None);
         weak
+    }
+
+    /// See [`let_go`]: the place among the newborn that `m` names given up,
+    /// if it's the place of the container whose weak count is `word`.
+    ///
+    /// # Safety
+    ///
+    /// The bias holds, and `word`'s allocation exists.
+    #[inline(always)]
+    unsafe fn give_up_newborn(&self, word: *const AtomicUsize, m: u32) -> bool {
+        let at = (m - NEWBORN) as usize;
+        let (list, pos) = (at / NEWBORN_ROOM as usize, at % NEWBORN_ROOM as usize);
+        // SAFETY: as in `adopt`; a member's handle keeps its allocation.
+        unsafe {
+            let items = &mut *self.newborn.get_unchecked(list).as_ptr();
+            let n = items.len();
+            let p = items.as_mut_ptr();
+            if pos >= n || (*p.add(pos)).weak_word() != word {
+                return false;
+            }
+            let moved = p.add(n - 1).read();
+            items.set_len(n - 1);
+            if pos != n - 1 {
+                p.add(pos).write(moved);
+                let word = &*moved.weak_word();
+                let w = word.load(Ordering::Relaxed);
+                // (One put there with no mark stays without.)
+                if (w >> 32) > NEWBORN as usize {
+                    word.store(
+                        (w & u32::MAX as usize) | ((m as usize + 1) << 32),
+                        Ordering::Relaxed,
+                    );
+                }
+            }
+        }
+        if list == YOUNG as usize {
+            self.uncount_young();
+        }
+        true
+    }
+
+    /// See [`let_go`]: the registry entry `slot` dropped, if it's the entry
+    /// of the object whose weak count is `word` and the registry is free to
+    /// change.
+    #[inline(never)]
+    fn give_up_entry(&self, word: *const AtomicUsize, slot: u32) -> bool {
+        // SAFETY: nothing runs code while the views live.
+        unsafe {
+            let (Some(reg), Some(counts)) = (self.reg.peek_mut(), self.counts.peek_mut()) else {
+                return false;
+            };
+            let Some(e) = reg.slab.get(slot as usize) else {
+                return false;
+            };
+            if e.weak == 0 || e.weak_count_word() != word || e.gen == GEN_FROZEN {
+                return false;
+            }
+            reg.unlink(slot);
+            // (The handle's count is the caller's to take off.)
+            std::mem::forget(reg.release(slot));
+            // (As `untrack_slot` accounts it.)
+            counts[0] = counts[0].saturating_sub(1);
+            self.sync_gen0_gauge(counts[0], None);
+        }
+        serial_add(&self.tracked_count, usize::MAX);
+        serial_add(&self.tracked_version, 1);
+        true
     }
 
     /// Stop tracking `obj`. Backs the explicit `gc._untrack(obj)` extension
@@ -1650,7 +1974,7 @@ impl GcState {
         let slot = self.reg.borrow().slot_of(obj);
         match slot {
             Some(slot) => self.untrack_slot(slot),
-            None => self.untrack_young(id_of(obj)),
+            None => self.leave_newborn(obj),
         }
     }
 
@@ -1672,30 +1996,6 @@ impl GcState {
         drop(weak);
         serial_add(&self.tracked_count, usize::MAX);
         serial_add(&self.tracked_version, 1);
-    }
-
-    /// [`Self::untrack`] for a list or a dict in a young set, which doesn't
-    /// record its place there (searched from the newest: an untrack usually
-    /// follows its birth closely).
-    fn untrack_young(&self, id: ObjectId) {
-        fn remove<T: 'static>(set: &RefCell<Vec<crate::sync::Weak<T>>>, id: ObjectId) -> bool {
-            let Ok(mut young) = set.try_borrow_mut() else {
-                return false;
-            };
-            match young
-                .iter()
-                .rposition(|w| w.as_ptr() as usize as ObjectId == id)
-            {
-                Some(i) => {
-                    young.swap_remove(i);
-                    true
-                }
-                None => false,
-            }
-        }
-        if remove(&self.young_lists, id) || remove(&self.young_dicts, id) {
-            self.uncount_young();
-        }
     }
 
     /// Drop the entries of objects that have died from generation `gen`;
@@ -1736,11 +2036,20 @@ impl GcState {
     /// slice of the young generation, going around it, is examined then.
     /// All of it each time would examine every survivor again and again
     /// while a program that finds no garbage waits for more of them.)
+    ///
+    /// Nearly every object takes its entry out as it dies, so a prune that
+    /// finds few dead halves the next one's slices, down to a sixty-fourth,
+    /// and leaves the young generation at that; one that finds many goes
+    /// back to whole ones. (The entries are scattered over the heap:
+    /// examining thousands for each threshold's worth of allocations was a
+    /// third of the time of a program that keeps a large structure.)
     fn prune(&self, wanted: usize, budget: usize) -> usize {
+        let shift = self.prune_shift.load(Ordering::Relaxed);
+        let budget = budget >> shift;
         let (removed, live) = {
             let mut reg = self.reg.borrow_mut();
             let mut removed = 0;
-            if reg.gens[0].len() < wanted {
+            if reg.gens[0].len() < wanted || shift == MAX_PRUNE_SHIFT {
                 let from = self.young_prune_cursor.load(Ordering::Relaxed);
                 let (r, stop) = Self::prune_dead_in(&mut reg, 0, from, budget);
                 self.young_prune_cursor.store(stop, Ordering::Relaxed);
@@ -1774,6 +2083,14 @@ impl GcState {
             self.old_prune_cursor.store(next, Ordering::Relaxed);
             (removed, reg.gens[0].len())
         };
+        self.prune_shift.store(
+            if removed > budget / 8 {
+                0
+            } else {
+                (shift + 1).min(MAX_PRUNE_SHIFT)
+            },
+            Ordering::Relaxed,
+        );
         if removed > 0 {
             self.tracked_count.fetch_sub(
                 removed.min(self.tracked_count.load(Ordering::Acquire)),
@@ -1833,8 +2150,10 @@ impl GcState {
         // they would have (`test_gc.test_heap_size`).
         self.sweep_deferred_from(false, true);
         let mut counts = *self.counts.borrow();
-        counts[0] = counts[0]
-            .saturating_add(self.deferred.borrow().len() + self.deferred_old.borrow().len());
+        counts[0] = [DEFERRED, AGED]
+            .iter()
+            .map(|&list| self.newborn[list as usize].borrow().len())
+            .fold(counts[0], usize::saturating_add);
         counts
     }
 
@@ -1971,7 +2290,14 @@ impl GcState {
             let mut gen = 0;
             if counts[1] + 1 >= thresholds[1].saturating_mul(1 << older_shift) {
                 gen = 1;
-                if counts[2] + 1 >= thresholds[2] {
+                // (A full collection waits until those that joined the oldest
+                // generation since the last make up a quarter of it, as
+                // CPython's did before it collected in increments: what a
+                // structure costs while it grows stays in proportion to its
+                // size.)
+                if counts[2] + 1 >= thresholds[2]
+                    && self.promoted.load(Ordering::Relaxed) >= self.oldest() / 4
+                {
                     gen = 2;
                 }
             }
@@ -2126,6 +2452,11 @@ impl GcState {
 
     pub(crate) fn exit_observed_span(&self) {
         self.observed_span.store(false, Ordering::Release);
+        // (Allocations meanwhile may have made a collection due, which
+        // none could start.)
+        if self.auto_collect_due() {
+            crate::hot_gates::set(crate::hot_gates::GC_DUE);
+        }
     }
 
     /// Whether a collection's Python code is running: `gc.collect()` does
@@ -2150,6 +2481,13 @@ impl GcState {
         }
         self.collect_generation(N_GENERATIONS - 1, true);
         self.collecting.store(false, Ordering::Release);
+    }
+
+    /// How many objects the oldest generation holds.
+    fn oldest(&self) -> usize {
+        self.reg
+            .try_borrow()
+            .map_or(0, |reg| reg.gens[N_GENERATIONS - 1].len())
     }
 
     /// Shared collection body. `exact` selects between the two cost/precision
@@ -2194,6 +2532,7 @@ impl GcState {
         // Repeating until a pass collects nothing (exact only) reclaims
         // all current cyclic garbage, as CPython's one call does.
         let passes = if exact { MAX_COLLECT_PASSES } else { 1 };
+        let oldest = self.oldest();
         let mut collected = 0usize;
         for _ in 0..passes {
             let n = self.collect_generation(gen, false);
@@ -2202,6 +2541,14 @@ impl GcState {
                 break;
             }
         }
+        self.promoted.store(
+            if gen + 1 < N_GENERATIONS {
+                self.promoted.load(Ordering::Relaxed) + self.oldest().saturating_sub(oldest)
+            } else {
+                0
+            },
+            Ordering::Relaxed,
+        );
         {
             let mut stats = self.stats.borrow_mut();
             stats[gen].collections = stats[gen].collections.saturating_add(1);
@@ -2542,7 +2889,9 @@ impl GcState {
                 protect.push(k as u32);
             }
         }
-        if !protect.is_empty() {
+        // (Marking what they reach empties the list.)
+        let protects = !protect.is_empty();
+        if protects {
             graph.propagate(&mut protect);
             for (slot, _) in &unreachable {
                 let e = reg.entry(*slot);
@@ -2550,11 +2899,21 @@ impl GcState {
             }
         }
 
-        let dead: Vec<Object> = unreachable
-            .iter()
-            .filter(|(slot, _)| !reg.entry(*slot).has(F_REACHED))
-            .map(|(_, obj)| obj.clone())
-            .collect();
+        // (Most often all of it goes, with no callback to ask what is trash:
+        // the references move.)
+        let (dead, unreachable): (Vec<Object>, _) = if !protects && weakref_callbacks.is_empty() {
+            (
+                unreachable.into_iter().map(|(_, obj)| obj).collect(),
+                Vec::new(),
+            )
+        } else {
+            let dead = unreachable
+                .iter()
+                .filter(|(slot, _)| !reg.entry(*slot).has(F_REACHED))
+                .map(|(_, obj)| obj.clone())
+                .collect();
+            (dead, unreachable)
+        };
         let collected = dead.len();
         // Temporarily promoted iterators and immutable containers that ended
         // up unreached are cyclic garbage too, freed by refcount once the
@@ -2604,7 +2963,18 @@ impl GcState {
 
         // Queue the weakref callbacks (after finalisers and cyclic clears,
         // matching CPython's order) for the interpreter's next safe point.
-        queue_weakref_callbacks(weakref_callbacks, wrapper_is_trash);
+        if !weakref_callbacks.is_empty() {
+            let trash: IdSet = unreachable.iter().map(|(_, o)| id_of(o)).collect();
+            queue_weakref_callbacks(weakref_callbacks, |slot| {
+                slot.py_ref
+                    .borrow()
+                    .as_ref()
+                    .and_then(crate::sync::Weak::upgrade)
+                    .is_none_or(|inst| {
+                        trash.contains(&(crate::sync::Rc::as_ptr(&inst) as usize as u64))
+                    })
+            });
+        }
 
         // Phase 6: rebuild the generation lists. Survivors of generation
         // `g` move to generation min(g+1, N_GENERATIONS-1); the dead leave
@@ -2888,7 +3258,7 @@ impl Visit for Tally<'_> {
         } else {
             // Any other kind: its mark answers.
             if let Some(v) = marked_as(child) {
-                if v & TEMP_BIT != 0 || self.nodes.holds(self.reg.entry(v)) {
+                if v & TEMP_BIT != 0 || (v < NEWBORN && self.nodes.holds(self.reg.entry(v))) {
                     self.tally(v);
                     return;
                 }
@@ -3028,7 +3398,8 @@ impl<'a> Finder<'a> {
             return marked_as(child);
         }
         let v = marked_as(child)?;
-        if v & TEMP_BIT != 0 || self.nodes.holds(self.reg.entry(v)) {
+        // (A newborn container isn't registered, but can be a temporary.)
+        if v & TEMP_BIT != 0 || (v < NEWBORN && self.nodes.holds(self.reg.entry(v))) {
             return Some(v);
         }
         if !self.registered_temp.get() {
@@ -3874,6 +4245,22 @@ pub fn clear_object_fields(obj: &Object) -> bool {
             // instance dict to find its side-table slot — so it must run while
             // that dict is still intact.
             run_external_clear(obj);
+            // (Most have split values alone, dropped in place.)
+            if i.dict.published().is_none() {
+                // SAFETY: both cells are read before anything runs code; the
+                // values leave their block before any drops.
+                unsafe {
+                    if i.slots
+                        .peek()
+                        .is_some_and(crate::types::SlotStorage::is_empty_default)
+                    {
+                        if let Some(split) = i.dict.split_cell().peek_mut() {
+                            split.clear_values();
+                            return true;
+                        }
+                    }
+                }
+            }
             if let Ok(mut slots) = i.slots.try_borrow_mut() {
                 if !slots.is_empty_default() {
                     *slots = crate::types::SlotStorage::default();
@@ -4026,7 +4413,7 @@ fn has_finalizer(obj: &Object) -> bool {
 /// memory-safe even if that invariant is ever violated. The state is
 /// never dropped (statics have no drop glue); process teardown
 /// finalizes survivors via [`GcState::finalization_candidates`].
-static GC_STATE: std::sync::LazyLock<GcState> = std::sync::LazyLock::new(GcState::new);
+static GC_STATE: GcState = GcState::new();
 
 pub fn with_state<R>(f: impl FnOnce(&GcState) -> R) -> R {
     f(&GC_STATE)
@@ -4105,99 +4492,96 @@ pub fn track_generator(obj: &Object) {
 /// empty: it joins the deferred containers. Every collection promotes the
 /// deferred containers that can anchor a cycle before its mark phase, so
 /// the collector still sees every cycle.
+#[inline]
 pub fn track_built(obj: &Object) {
-    if !with_state(|s| s.defer_container(obj)) {
+    if !GC_STATE.defer_container(obj) {
         track(obj);
     }
 }
 
-/// One of the last two deferred containers that has died, of the kind
-/// `pick` takes, with nothing else holding its allocation: a new container
-/// of that kind can be born in it, under the same deferral. A loop that
-/// builds a container and drops the one before it (`t = []` each time
-/// around, a literal passed to a call) otherwise frees one allocation,
-/// makes another and swaps their deferrals each time.
+/// Whether an automatic collection may be due: the request
+/// [`GcState::note_gen0_alloc`] posts for the next safe point is pending. For
+/// native code that builds a container, which leaves the building to a site
+/// that can collect.
 #[inline(always)]
-fn dead_deferred<T: 'static>(
-    pick: fn(&DeferredContainer) -> Option<&crate::sync::Weak<T>>,
-) -> Option<&'static crate::sync::Weak<T>> {
-    if !crate::rc::refcounts_biased() {
-        return None;
-    }
-    // SAFETY: nothing runs code while the list is viewed; the caller uses
-    // the handle at once, before anything can touch the list.
-    let deferred = unsafe { GC_STATE.deferred.peek_mut() }?;
-    let n = deferred.len();
-    // (The last: a temporary that died before this one was built. The one
-    // before it: a binding the last one replaced.)
-    for k in [n.wrapping_sub(1), n.wrapping_sub(2)] {
-        if let Some(weak) = deferred.get(k).and_then(pick) {
-            // SAFETY: the bias holds (checked above).
-            if unsafe { weak.sole_dead() } {
-                return Some(weak);
-            }
-        }
-    }
-    None
+pub(crate) fn collection_requested() -> bool {
+    crate::hot_gates::load() & crate::hot_gates::GC_DUE != 0
 }
 
 /// A list of `items` that native code built, tracked as [`track_built`]
-/// tracks one (in a dead predecessor's allocation: see [`dead_deferred`]).
-#[inline]
+/// tracks one.
+#[inline(never)]
 pub fn built_list(items: Vec<Object>) -> Object {
-    fn pick(e: &DeferredContainer) -> Option<&crate::sync::Weak<crate::RefCell<Vec<Object>>>> {
-        match e {
-            DeferredContainer::List(w) => Some(w),
-            _ => None,
-        }
+    born_list(items)
+}
+
+/// [`built_list`] in line.
+#[inline(always)]
+pub(crate) fn born_list(items: Vec<Object>) -> Object {
+    let list = crate::Rc::new(RefCell::new(items));
+    let counts = crate::rc::strong_word(crate::Rc::as_ptr(&list));
+    let held = GC_STATE.defer_counts(counts, Newborn::LIST);
+    let obj = Object::List(list);
+    if !held {
+        track(&obj);
     }
-    if let Some(weak) = dead_deferred(pick) {
-        // SAFETY: the bias holds and the handle is a sole dead one's.
-        return Object::List(unsafe { weak.revive(crate::RefCell::new(items)) });
-    }
-    let obj = Object::new_list(items);
-    track_built(&obj);
     obj
 }
 
 /// [`built_list`] for a dict.
-#[inline]
+#[inline(never)]
 pub fn built_dict(data: crate::object::DictData) -> Object {
-    fn pick(
-        e: &DeferredContainer,
-    ) -> Option<&crate::sync::Weak<crate::RefCell<crate::object::DictData>>> {
-        match e {
-            DeferredContainer::Dict(w) => Some(w),
-            _ => None,
-        }
+    born_dict(data)
+}
+
+/// [`built_dict`] in line.
+#[inline(always)]
+pub(crate) fn born_dict(data: crate::object::DictData) -> Object {
+    let dict = crate::Rc::new(RefCell::new(data));
+    let counts = crate::rc::strong_word(crate::Rc::as_ptr(&dict));
+    let held = GC_STATE.defer_counts(counts, Newborn::DICT);
+    let obj = Object::Dict(dict);
+    if !held {
+        track(&obj);
     }
-    if let Some(weak) = dead_deferred(pick) {
-        // SAFETY: as `built_list`'s.
-        return Object::Dict(unsafe { weak.revive(crate::RefCell::new(data)) });
-    }
-    let obj = Object::Dict(crate::Rc::new(crate::RefCell::new(data)));
-    track_built(&obj);
     obj
 }
 
 /// [`built_list`] for a set.
 #[inline]
 pub fn built_set(data: crate::object::SetData) -> Object {
-    fn pick(
-        e: &DeferredContainer,
-    ) -> Option<&crate::sync::Weak<crate::RefCell<crate::object::SetData>>> {
-        match e {
-            DeferredContainer::Set(w) => Some(w),
-            _ => None,
-        }
-    }
-    if let Some(weak) = dead_deferred(pick) {
-        // SAFETY: as `built_list`'s.
-        return Object::Set(unsafe { weak.revive(crate::RefCell::new(data)) });
-    }
     let obj = Object::Set(crate::Rc::new(crate::RefCell::new(data)));
     track_built(&obj);
     obj
+}
+
+/// Give up the collector's hold on an object that is dying, its weak count
+/// `word`, which holds a mark: its place among the newborn containers or its
+/// registry entry goes, as CPython unlinks a dying object, so that its
+/// allocation is free with its last owner. The weak count that is left: as
+/// it was where the collector's lists can't change now (a sweep or a
+/// collection is walking them, and drops the dead it finds). The caller
+/// stores it.
+///
+/// # Safety
+///
+/// The bias holds, `word` is the weak count of an allocation whose last
+/// strong owner is releasing it, and no code can reach the object any more.
+#[inline(always)]
+pub(crate) unsafe fn let_go(word: &AtomicUsize) -> usize {
+    let w = word.load(Ordering::Relaxed);
+    let m = ((w >> 32) as u32).wrapping_sub(1);
+    // SAFETY: per the caller.
+    let gone = if (NEWBORN..TEMP_BIT).contains(&m) {
+        unsafe { GC_STATE.give_up_newborn(word, m) }
+    } else {
+        m < NEWBORN && GC_STATE.give_up_entry(word, m)
+    };
+    if !gone {
+        return w;
+    }
+    // (The mark goes, and the count of the handle that was there.)
+    (w & u32::MAX as usize) - 1
 }
 
 /// [`track`] for a fresh list, dict or set its builder knows holds only
@@ -4325,20 +4709,38 @@ pub fn forget_instance(inst: &crate::types::PyInstance, slot: u32) {
     });
 }
 
-/// Take the dying function `f` out of the young set, if it's there.
+/// Drop the collector's hold on the dying function `f`, as
+/// [`forget_instance`].
 #[inline]
 pub(crate) fn forget_dying_function(f: &crate::object::PyFunction) {
-    if f.gc_slot.is_young() {
-        with_state(|s| s.young_leave(&s.young_fns, std::ptr::from_ref(f)));
+    let slot = f.gc_slot.get();
+    if slot == NO_SLOT {
+        return;
     }
+    with_state(|s| {
+        if slot >= YOUNG_BIT {
+            s.young_leave(&s.young_fns, std::ptr::from_ref(f));
+        } else {
+            s.forget_instance(slot, std::ptr::from_ref(f) as usize);
+        }
+    });
 }
 
-/// Take the dying generator `g` out of the young set, if it's there.
+/// Drop the collector's hold on the dying generator `g`, as
+/// [`forget_instance`].
 #[inline]
 pub(crate) fn forget_dying_generator(g: &crate::object::PyGenerator) {
-    if g.gc_slot.is_young() {
-        with_state(|s| s.young_leave(&s.young_gens, std::ptr::from_ref(g)));
+    let slot = g.gc_slot.get();
+    if slot == NO_SLOT {
+        return;
     }
+    with_state(|s| {
+        if slot >= YOUNG_BIT {
+            s.young_leave(&s.young_gens, std::ptr::from_ref(g));
+        } else {
+            s.forget_instance(slot, std::ptr::from_ref(g) as usize);
+        }
+    });
 }
 
 /// [`untrack`] for a registered generator only: one still in a young set
@@ -4432,71 +4834,6 @@ const YOUNG_CAP: usize = 8192;
 /// `test_gc.test_bug1055820c` grows a list of empty lists and requires a
 /// collection to trigger within 10000 appends.
 const DEFERRED_CAP: usize = 4096;
-
-/// A weak reference to a container whose tracking is deferred (see
-/// [`GcState::deferred`]). One variant per container kind rather than a
-/// weak `Object`, because `Object`'s payload `Arc` is what has to stay
-/// weak — holding the `Object` itself would pin the container alive.
-enum DeferredContainer {
-    List(crate::sync::Weak<crate::RefCell<Vec<Object>>>),
-    Dict(crate::sync::Weak<crate::RefCell<crate::object::DictData>>),
-    Set(crate::sync::Weak<crate::RefCell<crate::object::SetData>>),
-    /// A `types.SimpleNamespace` (its dict is its payload).
-    Namespace(crate::sync::Weak<crate::RefCell<crate::object::DictData>>),
-}
-
-impl DeferredContainer {
-    /// A weak handle on `obj`, or `None` for a kind that is never deferred.
-    fn new(obj: &Object) -> Option<Self> {
-        match obj {
-            Object::List(l) => Some(Self::List(crate::Rc::downgrade(l))),
-            Object::Dict(d) => Some(Self::Dict(crate::Rc::downgrade(d))),
-            Object::Set(s) => Some(Self::Set(crate::Rc::downgrade(s))),
-            Object::SimpleNamespace(d) => Some(Self::Namespace(crate::Rc::downgrade(d))),
-            _ => None,
-        }
-    }
-
-    /// Whether the container has died.
-    #[inline]
-    fn is_dead(&self) -> bool {
-        match self {
-            Self::List(w) => w.strong_count() == 0,
-            Self::Dict(w) => w.strong_count() == 0,
-            Self::Set(w) => w.strong_count() == 0,
-            Self::Namespace(w) => w.strong_count() == 0,
-        }
-    }
-
-    /// The handle as the registry holds it.
-    fn into_weak(self) -> WeakObject {
-        match self {
-            Self::List(w) => WeakObject::List(w),
-            Self::Dict(w) => WeakObject::Dict(w),
-            Self::Set(w) => WeakObject::Set(w),
-            Self::Namespace(w) => WeakObject::SimpleNamespace(w),
-        }
-    }
-
-    /// Run `f` on the container through a handle that takes no reference.
-    ///
-    /// # Safety
-    ///
-    /// The container must be alive, and nothing `f` does may release it.
-    unsafe fn with_borrowed<R>(&self, f: impl FnOnce(&Object) -> R) -> R {
-        // SAFETY: alive, per the caller; the view owns no reference and is
-        // never dropped.
-        let obj = std::mem::ManuallyDrop::new(unsafe {
-            match self {
-                Self::List(w) => Object::List(crate::Rc::from_raw(w.as_ptr())),
-                Self::Dict(w) => Object::Dict(crate::Rc::from_raw(w.as_ptr())),
-                Self::Set(w) => Object::Set(crate::Rc::from_raw(w.as_ptr())),
-                Self::Namespace(w) => Object::SimpleNamespace(crate::Rc::from_raw(w.as_ptr())),
-            }
-        });
-        f(&obj)
-    }
-}
 
 /// An element that cannot route a cycle back out of the container
 /// holding it: an atomic value, or an instance whose own tracking is

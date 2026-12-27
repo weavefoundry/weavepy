@@ -2214,6 +2214,129 @@ for _ in range(300):
     del A, B
 ";
 
+/// Trace functions in C, calls that wait for the main thread, signals that C
+/// code looks for, and a copy of a context.
+const WHAT_C_IS_TOLD_AND_ASKS_FOR: &str = "
+import _values as m
+import contextvars, signal, sys
+
+def add(a, b):
+    c = a + b
+    return c
+
+def fails():
+    raise KeyError('k')
+
+def outer():
+    try:
+        fails()
+    except KeyError:
+        pass
+    return add(1, 2)
+
+def traced(kind, f):
+    log = []
+    result = m.api(kind, log, f)
+    assert sys.gettrace() is None and sys.getprofile() is None
+    return result, log
+
+first = outer.__code__.co_firstlineno
+for _ in range(60):
+    result, log = traced('traced', outer)
+    assert result == 3
+    here = [(w, line - first) for w, name, line, v in log if name == 'outer']
+    assert here[0] == (0, 0) and here[-1] == (3, 5), here
+    assert (1, 2) in here and [x for w, x in here if w == 2] == [1, 2, 3, 4, 5], here
+    inner = [(w, v) for w, name, line, v in log if name == 'add']
+    assert inner == [(0, None), (2, None), (2, None), (3, 3)], inner
+    kinds = [v[0] for w, name, line, v in log if w == 1]
+    assert kinds == [KeyError, KeyError], kinds
+    result, log = traced('profiled', outer)
+    assert result == 3
+    assert [(w, name, v) for w, name, line, v in log] == [
+        (0, 'outer', None), (0, 'fails', None), (3, 'fails', None),
+        (0, 'add', None), (3, 'add', 3), (3, 'outer', 3)], log
+
+def inside(n):
+    return inside(n - 1) if n else m.api('frames')
+line = inside.__code__.co_firstlineno + 1
+for n in list(range(5)) * 20:
+    frames = m.api('frames')
+    assert frames[0][0] == '<module>' and frames[0][2], frames
+    deeper = inside(n)
+    assert deeper[:n + 1] == [('inside', line, True)] * (n + 1), deeper
+    assert len(deeper) == len(frames) + n + 1
+
+def refuse():
+    return 'refuse'
+
+for kind in 'traced', 'profiled':
+    try:
+        traced(kind, refuse)
+    except LookupError as e:
+        assert str(e) == 'refused'
+    else:
+        assert False
+    assert sys.gettrace() is None and sys.getprofile() is None
+
+try:
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+except ValueError:
+    before = None
+if before is not None:
+    # (On the main thread.)
+    calls = []
+    assert m.api('pending', lambda: calls.append(1))
+    m.api('make_pending')
+    assert calls == [1]
+    assert m.api('pending', lambda: calls.append(2))
+    for i in range(100000):
+        if len(calls) == 2:
+            break
+    assert calls == [1, 2]
+    try:
+        m.api('pending', lambda: 1 / 0)
+        m.api('make_pending')
+        for i in range(100000):
+            pass
+    except ZeroDivisionError:
+        pass
+    else:
+        assert False
+
+    seen = []
+    def handler(number, frame):
+        seen.append(number)
+        raise InterruptedError(number)
+    signal.signal(signal.SIGINT, handler)
+    def interrupted():
+        signal.raise_signal(signal.SIGINT)
+        return m.api('signals', 10)
+    for n in range(1, 60):
+        try:
+            interrupted()
+        except InterruptedError:
+            assert len(seen) == n
+        else:
+            assert False
+    signal.signal(signal.SIGINT, before)
+assert m.api('signals', 10) == 10
+
+var = contextvars.ContextVar('var')
+ctx = contextvars.Context()
+ctx.run(var.set, 5)
+copy = m.api('context_copy', ctx)
+assert type(copy) is contextvars.Context and copy is not ctx and copy[var] == 5
+ctx.run(var.set, 6)
+assert copy[var] == 5
+try:
+    m.api('context_copy', 3)
+except (TypeError, SystemError):
+    pass
+else:
+    assert False
+";
+
 /// A sequence of C's, read by index: all of it at once, by an iterator that
 /// something else has, and up to an item that fails.
 const ALL_OF_A_SEQUENCE: &str = "
@@ -4101,6 +4224,7 @@ fn values_that_an_extension_builds_and_keeps() {
         ("what_changes_while_c_asks", WHAT_CHANGES_WHILE_C_ASKS),
         ("classes_as_keys", CLASSES_AS_KEYS),
         ("all_of_a_sequence", ALL_OF_A_SEQUENCE),
+        ("what_c_is_told_and_asks_for", WHAT_C_IS_TOLD_AND_ASKS_FOR),
         ("fresh_ones_in_fresh_ones", FRESH_ONES_IN_FRESH_ONES),
         ("checks_and_conversions", CHECKS_AND_CONVERSIONS),
         (

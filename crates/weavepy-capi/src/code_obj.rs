@@ -28,6 +28,9 @@ use std::alloc::{self, Layout};
 use std::ptr;
 use std::sync::Mutex;
 
+use weavepy_vm::object::Object;
+use weavepy_vm::sync::Rc;
+
 use crate::lifecycle::PyThreadState;
 use crate::object::{PyObject, IMMORTAL_REFCNT};
 use crate::types::StaticType;
@@ -578,31 +581,74 @@ pub unsafe extern "C" fn PyTraceBack_Here(_frame: *mut PyObject) -> c_int {
     0
 }
 
-/// `PyFrame_GetCode(frame)` — a *new reference* to the frame's code
-/// object, never NULL per CPython's contract. WeavePy's facade frames
-/// carry no code, so mint an empty one (RFC 0066 WS3; pybind11's
-/// traceback formatter walks frames through this accessor).
-#[no_mangle]
-pub unsafe extern "C" fn PyFrame_GetCode(_frame: *mut PyObject) -> *mut PyObject {
-    unsafe {
-        PyCode_NewEmpty(
-            b"<weavepy>\0".as_ptr() as *const c_char,
-            b"<frame>\0".as_ptr() as *const c_char,
-            0,
-        )
+/// The frame that `frame` is of the VM's, if it's one: what
+/// [`PyFrame_New`] makes has no position, and no code.
+unsafe fn vm_frame(frame: *mut PyObject) -> Option<Rc<weavepy_vm::object::PyFrame>> {
+    if frame.is_null() || !crate::object::is_weavepy_owned(frame) {
+        return None;
+    }
+    match unsafe { crate::object::clone_object(frame) } {
+        Object::Frame(f) => Some(f),
+        _ => None,
     }
 }
 
-/// `PyFrame_GetBack(frame)` — NULL means "outermost frame" (a valid,
-/// non-error answer); facade frames carry no chain.
-#[no_mangle]
-pub unsafe extern "C" fn PyFrame_GetBack(_frame: *mut PyObject) -> *mut PyObject {
-    ptr::null_mut()
+/// The attribute `name` of a frame of the VM's: a new reference, or NULL with
+/// no error set.
+unsafe fn frame_attr(frame: *mut PyObject, name: &core::ffi::CStr) -> *mut PyObject {
+    if unsafe { vm_frame(frame) }.is_none() {
+        return ptr::null_mut();
+    }
+    let got = unsafe { crate::abstract_::PyObject_GetAttrString(frame, name.as_ptr()) };
+    if got.is_null() {
+        crate::errors::take_pending();
+    }
+    got
 }
 
-/// `PyFrame_GetLineNumber(frame)` — facade frames have no position; 0
-/// mirrors the "no line" answer callers already handle.
+unsafe fn frame_number(frame: *mut PyObject, name: &core::ffi::CStr, other: c_int) -> c_int {
+    let got = unsafe { frame_attr(frame, name) };
+    if got.is_null() {
+        return other;
+    }
+    let n = match unsafe { crate::object::clone_object(got) } {
+        Object::Int(n) => c_int::try_from(n).unwrap_or(other),
+        // (A line that isn't known is None.)
+        _ => other,
+    };
+    unsafe { crate::object::Py_DecRef(got) };
+    n
+}
+
+/// The code of the frame, a new reference and never NULL: an empty one for
+/// what [`PyFrame_New`] made.
 #[no_mangle]
-pub unsafe extern "C" fn PyFrame_GetLineNumber(_frame: *mut PyObject) -> c_int {
-    0
+pub unsafe extern "C" fn PyFrame_GetCode(frame: *mut PyObject) -> *mut PyObject {
+    let code = unsafe { frame_attr(frame, c"f_code") };
+    if !code.is_null() {
+        return code;
+    }
+    unsafe { PyCode_NewEmpty(c"<weavepy>".as_ptr(), c"<frame>".as_ptr(), 0) }
+}
+
+/// The frame's caller, a new reference; NULL for the outermost.
+#[no_mangle]
+pub unsafe extern "C" fn PyFrame_GetBack(frame: *mut PyObject) -> *mut PyObject {
+    let back = unsafe { frame_attr(frame, c"f_back") };
+    if !back.is_null() && ptr::eq(back, crate::singletons::none_ptr()) {
+        unsafe { crate::object::Py_DecRef(back) };
+        return ptr::null_mut();
+    }
+    back
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn PyFrame_GetLineNumber(frame: *mut PyObject) -> c_int {
+    unsafe { frame_number(frame, c"f_lineno", 0) }
+}
+
+/// The offset of the frame's last instruction, `-1` before the first.
+#[no_mangle]
+pub unsafe extern "C" fn PyFrame_GetLasti(frame: *mut PyObject) -> c_int {
+    unsafe { frame_number(frame, c"f_lasti", -1) }
 }

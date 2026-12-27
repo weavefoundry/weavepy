@@ -3743,33 +3743,16 @@ unsafe extern "C" fn h_store(st: *mut State, site: SlotWord) -> u32 {
             local.write((*st).stack.add(site.slot()).read());
             return 0;
         }
-        // Likewise a list of scalars and strings (`acc = []` each
-        // iteration): its items die by plain releases, running nothing.
+        // Likewise a list of scalars, strings and shared values (`acc = []`
+        // each iteration): its items die by plain releases, running nothing.
         if let Object::List(l) = &*local {
-            if crate::sync::release_gates() == 0
-                && l.peek().is_some_and(|xs| xs.iter().all(dies_plainly))
-            {
-                crate::drop_hot_at(local);
+            if crate::sync::release_gates() == 0 && crate::rc::free_plain_list(l) {
                 local.write((*st).stack.add(site.slot()).read());
                 return 0;
             }
         }
         h_store_slow(st, site)
     }
-}
-
-/// Whether `v`'s death runs nothing: a scalar, a string or bytes.
-#[inline(always)]
-fn dies_plainly(v: &Object) -> bool {
-    matches!(
-        v,
-        Object::Int(_)
-            | Object::Float(_)
-            | Object::Bool(_)
-            | Object::None
-            | Object::Str(_)
-            | Object::Bytes(_)
-    )
 }
 
 /// [`h_store`] of a value over one this may free.
@@ -23552,7 +23535,7 @@ unsafe extern "C" fn h_build(st: *mut State, at: *mut Object, n: u64, list: u32)
             return 1;
         }
         if list != 0 {
-            if crate::gc_trace::auto_collect_due() {
+            if crate::gc_trace::collection_requested() {
                 return 1;
             }
             // (A comprehension's, that takes an item for each of the
@@ -23567,18 +23550,12 @@ unsafe extern "C" fn h_build(st: *mut State, at: *mut Object, n: u64, list: u32)
             }
             let mut items = Vec::<Object>::with_capacity(room);
             if n != 0 {
-                // (Moved whole, not through the stack one by one.)
                 std::ptr::copy_nonoverlapping(at, items.as_mut_ptr(), n);
                 items.set_len(n);
             }
-            // (Deferred as a built list is, a collection promoting it once
-            // it can anchor a cycle; a call's spread arguments, which only
-            // the stack holds until they become a tuple, aren't.)
-            let obj = if list == 1 {
-                crate::gc_trace::built_list(items)
-            } else {
-                Object::new_list(items)
-            };
+            // (A call's spread arguments, which only the stack holds until
+            // they become a tuple, aren't tracked.)
+            let obj = Object::new_list(items);
             at.write(obj);
             return 0;
         }
@@ -23596,10 +23573,45 @@ unsafe extern "C" fn h_build(st: *mut State, at: *mut Object, n: u64, list: u32)
     }
 }
 
-/// `BUILD_MAP` of the `n` key/value pairs at `at` into a dict at `at`, as
-/// the leaf arm builds it: only for keys whose hashing and equality are
-/// native (`str`, `int`, `bool`, `None`). `0` built, anything else
-/// declined with the slots untouched.
+/// `BUILD_LIST` of the `n` items at `at`, a list display's: `0` the list in
+/// the first item's slot, `1` declined, touching nothing.
+#[allow(clippy::cast_ptr_alignment, clippy::same_length_and_capacity)]
+unsafe extern "C" fn h_build_list(at: *mut Object, n: u64) -> u32 {
+    if crate::stdlib::tracemalloc_real::is_tracking()
+        || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
+        || crate::gc_trace::collection_requested()
+    {
+        return 1;
+    }
+    let n = n as usize;
+    // SAFETY: the code passes `n` initialized stack slots (or, for `n == 0`,
+    // a free one), so `n` is an operand's and the size below can't overflow.
+    // The buffer is the vector's own: allocated as it allocates one of `n`.
+    unsafe {
+        let mut items = Vec::<Object>::new();
+        if n != 0 {
+            let layout = std::alloc::Layout::from_size_align_unchecked(
+                n.unchecked_mul(std::mem::size_of::<Object>()),
+                std::mem::align_of::<Object>(),
+            );
+            let to = std::alloc::alloc(layout).cast::<Object>();
+            if to.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            // (Moved whole. The copies of a known size are in line.)
+            match n {
+                1 => std::ptr::copy_nonoverlapping(at, to, 1),
+                2 => std::ptr::copy_nonoverlapping(at, to, 2),
+                3 => std::ptr::copy_nonoverlapping(at, to, 3),
+                _ => std::ptr::copy_nonoverlapping(at, to, n),
+            }
+            items = Vec::from_raw_parts(to, n, n);
+        }
+        at.write(crate::gc_trace::born_list(items));
+    }
+    0
+}
+
 /// `BUILD_SET` of the `n` items at `at`, as the core loop builds it, when
 /// each item's hash and comparisons are native, or evaluate as pure leaves
 /// (see [`build_set_leaf`]): `0` the set in the first item's slot; `1`
@@ -23611,7 +23623,7 @@ unsafe extern "C" fn h_build_set(at: *mut Object, n: u64) -> u32 {
     unsafe {
         if crate::stdlib::tracemalloc_real::is_tracking()
             || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
-            || crate::gc_trace::auto_collect_due()
+            || crate::gc_trace::collection_requested()
         {
             return 1;
         }
@@ -23789,6 +23801,10 @@ unsafe extern "C" fn h_map_into(at: *mut Object, n: u64) -> u32 {
     0
 }
 
+/// `BUILD_MAP` of the `n` key/value pairs at `at` into a dict at `at`, as
+/// the leaf arm builds it: only for keys whose hashing and equality are
+/// native (`str`, `int`, `bool`, `None`). `0` built, anything else
+/// declined with the slots untouched.
 unsafe extern "C" fn h_build_map(st: *mut State, at: *mut Object, n: u64) -> u32 {
     let n = n as usize;
     // SAFETY: the code passes its live state and `2n` initialized stack
@@ -23796,7 +23812,7 @@ unsafe extern "C" fn h_build_map(st: *mut State, at: *mut Object, n: u64) -> u32
     unsafe {
         if crate::stdlib::tracemalloc_real::is_tracking()
             || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
-            || crate::gc_trace::auto_collect_due()
+            || crate::gc_trace::collection_requested()
         {
             return 1;
         }
@@ -23805,6 +23821,39 @@ unsafe extern "C" fn h_build_map(st: *mut State, at: *mut Object, n: u64) -> u32
                 crate::object::DictData::default(),
             ));
             return 0;
+        }
+        // `str` and `int` keys with different hashes, as nearly every
+        // display has: no two are equal, so the entries are laid down in
+        // order.
+        const ROOM: usize = 8;
+        if n <= ROOM {
+            let mut hashes = [0i64; ROOM];
+            let mut j = 0;
+            while j < n {
+                let h = match &*at.add(2 * j) {
+                    Object::Str(s) => crate::shared_value::SharedStr::hash_cached(s),
+                    Object::Int(i) => crate::object::py_hash_long_i64(*i),
+                    _ => break,
+                };
+                if hashes[..j].contains(&h) {
+                    break;
+                }
+                hashes[j] = h;
+                j += 1;
+            }
+            if j == n {
+                let map = crate::dictmap::DictMap::from_unique_hashed(n, |j| {
+                    (
+                        hashes[j],
+                        crate::object::DictKey(at.add(2 * j).read()),
+                        at.add(2 * j + 1).read(),
+                    )
+                });
+                at.write(crate::gc_trace::born_dict(
+                    crate::object::DictData::from_map_for(0, map),
+                ));
+                return 0;
+            }
         }
         // Keys that are natively served values (a `date`, a `datetime`, a
         // `Decimal`) or instances whose `__hash__` is a pure leaf (a frozen
@@ -23873,28 +23922,9 @@ unsafe extern "C" fn h_build_map(st: *mut State, at: *mut Object, n: u64) -> u32
         }
         let mut d =
             crate::object::DictData::with_capacity_and_hasher(n, crate::fasthash::FxBuildHasher);
-        // `str` and `int` keys whose hashes differ from every earlier key's
-        // go in without the probe for an equal one (a repeated key, or a
-        // `bool` or `None` among them, takes it: `True` equals `1`).
-        let mut seen = [0i64; 8];
-        let plain = n <= seen.len()
-            && (0..n).all(|j| matches!(&*at.add(2 * j), Object::Str(_) | Object::Int(_)));
         for j in 0..n {
             let k = at.add(2 * j).read();
             let v = at.add(2 * j + 1).read();
-            if plain {
-                let h = match &k {
-                    Object::Str(s) => crate::shared_value::SharedStr::hash_cached(s),
-                    Object::Int(i) => crate::object::py_hash_long_i64(*i),
-                    _ => unreachable!("checked above"),
-                };
-                let fresh = !seen[..j].contains(&h);
-                seen[j] = h;
-                if fresh {
-                    d.insert_unique_hashed(h, crate::object::DictKey(k), v);
-                    continue;
-                }
-            }
             d.insert(crate::object::DictKey(k), v);
         }
         // (Deferred as a built dict is, a collection promoting it once it
@@ -36624,7 +36654,7 @@ unsafe extern "C" fn h_match_keys(at: *mut Object) -> u32 {
 /// (`Interpreter::match_class_plain`), the three leave and the tuple of
 /// sub-pattern subjects, or `None`, takes the subject's slot (`0`);
 /// anything else declined untouched (`1`).
-unsafe extern "C" fn h_match_class(at: *mut Object, nargs: u64) -> u32 {
+unsafe extern "C" fn h_match_class(st: *const State, at: *mut Object, nargs: u64) -> u32 {
     // SAFETY: the code passes three initialized slots atop its stack;
     // nothing here runs code, and the operands leave by plain releases.
     unsafe {
@@ -36632,8 +36662,8 @@ unsafe extern "C" fn h_match_class(at: *mut Object, nargs: u64) -> u32 {
         if !Interpreter::core_all_droppable(ops) {
             return 1;
         }
-        let Some(v) = Interpreter::match_class_plain(&ops[0], &ops[1], nargs as usize, &ops[2])
-        else {
+        let interp = &*(*st).interp;
+        let Some(v) = interp.match_class_plain(&ops[0], &ops[1], nargs as usize, &ops[2]) else {
             return 1;
         };
         crate::release_run(at, 3);
@@ -41985,7 +42015,11 @@ impl<'a> Lower<'a> {
                 let at = self.slot_addr(self.depth - 3);
                 let nargs = self.b.ins().iconst(types::I64, i64::from(ins.arg));
                 let r = self
-                    .call(h_match_class as *const () as usize, &[at, nargs], true)
+                    .call(
+                        h_match_class as *const () as usize,
+                        &[self.st, at, nargs],
+                        true,
+                    )
                     .expect("returns");
                 let out = self.exit_with(pc, &[], INTERP);
                 self.branch_out(r, out);
@@ -48913,10 +48947,13 @@ impl<'a> Lower<'a> {
             true => 1,
             false => 0,
         };
-        let lv = self.b.ins().iconst(types::I32, kind);
-        let r = self
-            .call(h_build as *const () as usize, &[self.st, at, nv, lv], true)
-            .expect("returns");
+        let r = if kind == 1 {
+            self.call(h_build_list as *const () as usize, &[at, nv], true)
+        } else {
+            let lv = self.b.ins().iconst(types::I32, kind);
+            self.call(h_build as *const () as usize, &[self.st, at, nv, lv], true)
+        }
+        .expect("returns");
         let out = self.exit_with(pc, &[], INTERP);
         self.branch_out(r, out);
         self.depth = self.depth - n + 1;

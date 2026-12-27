@@ -2736,6 +2736,14 @@ int PyOS_snprintf(char *str, size_t size, const char *format, ...) {
     return n;
 }
 
+int PyOS_vsnprintf(char *str, size_t size, const char *format, va_list va) {
+    int n = vsnprintf(str, size, format, va);
+    if (size > 0) {
+        str[size - 1] = '\0';
+    }
+    return n;
+}
+
 /* PyErr_WarnFormat — format the message and route it through the
  * non-variadic PyErr_WarnEx. Warnings are advisory; a failure to render
  * the warning never aborts the caller. */

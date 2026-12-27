@@ -84,6 +84,8 @@ pub(crate) struct QuickFields {
     pub(crate) fresh: Vec<(u8, bool)>,
     /// How many fields all of these cover.
     pub(crate) fields: usize,
+    /// The fewest fields to make room for (split values only).
+    pub(crate) room: usize,
 }
 
 /// A class's [`Rack`], and a [`QuickInit`] for calls with an even and an
@@ -517,10 +519,14 @@ impl ClassPark {
     /// Whether calls with `argc` arguments already have their
     /// [`QuickInit`] at the class version `ver`.
     #[inline]
-    pub(crate) fn knows(&self, ver: u64, argc: usize) -> bool {
+    pub(crate) fn knows<V>(&self, ver: &V, argc: usize) -> bool
+    where
+        u64: PartialEq<V>,
+    {
         // SAFETY: a read under the GIL.
         let q = unsafe { &*self.quick[argc & 1].get() };
-        (q.ver == ver && q.argc as usize == argc) || self.refused.get() == (ver, argc)
+        let (refused, n) = self.refused.get();
+        (q.ver == *ver && q.argc as usize == argc) || (refused == *ver && n == argc)
     }
 
     /// Remember that such calls have none.
@@ -546,6 +552,7 @@ impl ClassPark {
             rest,
             fresh,
             fields,
+            room,
         } = f;
         if !open()
             || ver == 0
@@ -557,6 +564,11 @@ impl ClassPark {
         }
         let Some((shape, cap)) = Self::layout(ty, Some(fields)) else {
             return;
+        };
+        let cap = if shape & SLOTS == 0 {
+            cap.max(room as u32)
+        } else {
+            cap
         };
         let mut places = [0u8; FIELDS];
         places[..argc].copy_from_slice(&dest);
@@ -646,14 +658,22 @@ impl crate::Interpreter {
             if (*depth_cell).get() >= crate::recursion::recursion_limit() {
                 return None;
             }
-            // The plan of this version holds the `__init__` proved.
+            // The plan of this version holds the `__init__` proved, or none
+            // to run.
             let (ver, plan) = ty.instance_plan.peek()?.as_ref()?;
-            let (init, code) = plan.lean_init.as_ref()?;
-            if *ver != q.ver
-                || !std::ptr::eq(Rc::as_ptr(&*init.code.as_ptr()), Rc::as_ptr(code))
-                || (q.defaults && init.defaults_maybe_overridden())
-            {
+            if *ver != q.ver {
                 return None;
+            }
+            match plan.lean_init.as_ref() {
+                Some((init, code)) => {
+                    if !std::ptr::eq(Rc::as_ptr(&*init.code.as_ptr()), Rc::as_ptr(code))
+                        || (q.defaults && init.defaults_maybe_overridden())
+                    {
+                        return None;
+                    }
+                }
+                None if plan.bare_alloc => {}
+                None => return None,
             }
             // (Empty containers count toward a collection, which the full
             // call runs once it's due.)
@@ -730,6 +750,47 @@ impl crate::Interpreter {
         Some(holds.then_some(gen))
     }
 
+    /// Leave a [`QuickInit`] for the next calls of `ty`, a class with neither
+    /// an `__init__` nor a `__new__`, whose plan is `plan` (see
+    /// `InstancePlan::bare_alloc`): nothing set, and room for the names that
+    /// its instances were given after theirs. (Not before one was: the
+    /// values have no names to be laid out over.)
+    #[inline]
+    pub(crate) fn learn_bare(ty: &TypeObject, plan: &InstancePlan) {
+        let room = ty.shared_keys.get().map_or(0, |keys| keys.len());
+        if ty.park.knows(&ty.attr_version.peek(), 0) || (room == 0 && !ty.declares_slots.get()) {
+            return;
+        }
+        Self::learn_bare_with(ty, plan, room);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn learn_bare_with(ty: &TypeObject, plan: &InstancePlan, room: usize) {
+        let ver = ty.attr_version.stamp();
+        // SAFETY: a guard-free read under the GIL; only compared.
+        let own = unsafe { ty.instance_plan.peek() }
+            .and_then(Option::as_ref)
+            .is_some_and(|(v, p)| *v == ver && std::ptr::eq(Rc::as_ptr(p), plan));
+        if !own || !plan.bare_alloc || ty.flags.is_builtin || ty.native_kind.get() != 0 {
+            return;
+        }
+        let none = QuickFields {
+            dest: Vec::new(),
+            rest: Vec::new(),
+            fresh: Vec::new(),
+            fields: 0,
+            room,
+        };
+        ty.park.learn(ty, ver, 0, none, false);
+        if ty.park.knows(&ver, 0) {
+            // (Compiled code's class dispatch builds the next one.)
+            ty.store_ctor.set(ver);
+        } else {
+            ty.park.refuse(ver, 0);
+        }
+    }
+
     /// Leave a [`QuickInit`] for the next calls of `ty` with `argc`
     /// arguments (`missing` defaults filling the rest), after its
     /// store-only `__init__` `init` of code `code` made an instance by
@@ -744,7 +805,7 @@ impl crate::Interpreter {
     ) {
         // (What is kept under the version is no plain value of the class's.)
         let ver = ty.attr_version.stamp();
-        if ty.park.knows(ver, argc) || !matches!(plan.native, crate::types::NativeKind::Plain) {
+        if ty.park.knows(&ver, argc) || !matches!(plan.native, crate::types::NativeKind::Plain) {
             return;
         }
         // (The class's own plan, not one with a trivial `__new__` set

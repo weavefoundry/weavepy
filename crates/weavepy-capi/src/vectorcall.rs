@@ -192,6 +192,13 @@ pub unsafe extern "C" fn PyObject_Vectorcall(
         return ptr::null_mut();
     }
 
+    // One of the VM's own functions, by far the commonest: no slot of its
+    // type's is C code's.
+    if let Some(target) = unsafe { crate::peek::function(callable) } {
+        let nargs = nargsf & !PY_VECTORCALL_ARGUMENTS_OFFSET;
+        return unsafe { call_with(target, args, nargs, kwnames) };
+    }
+
     // 1) Try the type's vectorcall slot.
     let slot = unsafe { PyVectorcall_Function(callable) };
     if env_flag!("WEAVEPY_TRACE_CALL") {
@@ -224,17 +231,9 @@ pub unsafe extern "C" fn PyObject_Vectorcall(
         if let Some(r) = unsafe { crate::module::call_from_c(callable, args, nargs, kwnames) } {
             return r;
         }
-        let target = unsafe { crate::object::clone_object(callable) };
-        let names = unsafe { names_of(kwnames) };
-        let names: &[Object] = match &names {
-            Object::Tuple(items) => items,
-            _ => &[],
-        };
-        let result = call_vm(&target, None, nargs, names, |k| unsafe {
-            crate::object::clone_object(*args.add(k))
-        });
-        unsafe { sync_sizes(args, nargs) };
-        return result;
+        // SAFETY: the caller's, which it holds until the call begins.
+        let target = unsafe { crate::peek::callee(callable) };
+        return unsafe { call_with(&target, args, nargs, kwnames) };
     }
 
     // 3) Fallback: decode and forward to PyObject_Call. A keyword-less
@@ -412,6 +411,30 @@ impl Drop for Args {
     }
 }
 
+/// Call `target`, one of the VM's own callables, on what C passes.
+///
+/// # Safety
+/// As [`PyObject_Vectorcall`]'s, for a count with no flag.
+#[inline]
+unsafe fn call_with(
+    target: &Object,
+    args: *const *mut PyObject,
+    nargs: usize,
+    kwnames: *mut PyObject,
+) -> *mut PyObject {
+    let arg = |k| unsafe { crate::object::clone_object(*args.add(k)) };
+    let result = if kwnames.is_null() {
+        call_vm(target, None, nargs, &[], arg)
+    } else {
+        match unsafe { crate::object::clone_object(kwnames) } {
+            Object::Tuple(names) => call_vm(target, None, nargs, &names, arg),
+            _ => call_vm(target, None, nargs, &[], arg),
+        }
+    };
+    unsafe { sync_sizes(args, nargs) };
+    result
+}
+
 /// Whether `callable` is one of the VM's own, or an object of a class of
 /// Python's: the VM calls it, not a slot of its type.
 #[inline]
@@ -433,6 +456,9 @@ unsafe fn names_of(kwnames: *mut PyObject) -> Object {
 /// Call `target`, with `recv` ahead of the arguments if it's a method found
 /// on a class: `nargs` positional arguments and then the value of each of
 /// `names`, all made by `arg` from their place.
+///
+/// (`target` may be one that only C holds, which what runs may let go of:
+/// it's held here before anything does.)
 pub(crate) fn call_vm(
     target: &Object,
     recv: Option<&Object>,
@@ -441,23 +467,28 @@ pub(crate) fn call_vm(
     arg: impl Fn(usize) -> Object + Copy,
 ) -> *mut PyObject {
     use weavepy_vm::VectorCallee;
-    let callee = match recv {
-        Some(recv) => VectorCallee::method(target, recv),
-        None => VectorCallee::of(target),
-    };
-    if let Some(callee) = callee {
+    fn callee<'a>(target: &'a Object, recv: Option<&'a Object>) -> Option<VectorCallee<'a>> {
+        match recv {
+            Some(recv) => VectorCallee::method(target, recv),
+            None => VectorCallee::of(target),
+        }
+    }
+    if let Some(leaf) = callee(target, recv) {
         let kept = crate::interp::with_interp_mut(|interp| {
-            if let Some(v) = interp.call_vector_leaf(callee, nargs, names, arg) {
+            // (Which runs no code but its own, and lets go of nothing.)
+            if let Some(v) = interp.call_vector_leaf(leaf, nargs, names, arg) {
                 return Some(Ok(v));
             }
-            interp.call_vector_kept(callee, nargs, names, arg)
+            let held = target.clone();
+            interp.call_vector_kept(callee(&held, recv)?, nargs, names, arg)
         });
         if let Some(Some(result)) = kept {
             return crate::abstract_::hand_result(result);
         }
     } else if names.is_empty() {
         let ran = crate::interp::with_interp_mut(|interp| {
-            interp.call_native_body(target, recv, nargs, arg)
+            let held = target.clone();
+            interp.call_native_body(&held, recv, nargs, arg)
         });
         if let Some(Some(result)) = ran {
             return crate::abstract_::hand_result(result);
@@ -523,7 +554,7 @@ pub(crate) unsafe fn call_unpacked(
         if r.is_some() {
             return r;
         }
-        let target = unsafe { crate::object::clone_object(callable) };
+        let target = unsafe { crate::peek::callee(callable) };
         return Some(call_vm(&target, None, items.len(), &[], item));
     }
     let given = unsafe { crate::peek::Arg::new(kwargs) };
@@ -539,7 +570,7 @@ pub(crate) unsafe fn call_unpacked(
         let values: Vec<Object> = given.iter().map(|(_, v)| v.clone()).collect();
         (names, values)
     };
-    let target = unsafe { crate::object::clone_object(callable) };
+    let target = unsafe { crate::peek::callee(callable) };
     Some(call_vm(&target, None, items.len(), &names, |k| {
         match k.checked_sub(items.len()) {
             Some(k) => values[k].clone(),

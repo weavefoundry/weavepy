@@ -83,7 +83,7 @@ unsafe fn raise_errno(
     name2: *mut PyObject,
 ) -> *mut PyObject {
     // A signal that came: its handler's error goes first.
-    if code == libc::EINTR && crate::wave4::PyErr_CheckSignals() != 0 {
+    if code == libc::EINTR && crate::late_names::PyErr_CheckSignals() != 0 {
         return ptr::null_mut();
     }
     let message = if code == 0 {

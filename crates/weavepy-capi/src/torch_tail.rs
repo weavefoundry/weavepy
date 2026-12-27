@@ -74,19 +74,6 @@ pub extern "C" fn PyEval_GetFrame() -> *mut PyObject {
     ptr::null_mut()
 }
 
-/// `PyEval_SetProfileAllThreads(func, arg)` — install a profile hook on
-/// every thread. The C-level profile hook surface is not wired (Python-
-/// level `sys.setprofile` is); accept and drop, like `PyEval_SetProfile`.
-#[no_mangle]
-pub extern "C" fn PyEval_SetProfileAllThreads(_func: *mut c_void, _arg: *mut PyObject) {}
-
-/// `PyFrame_GetLasti(frame)` — last executed instruction offset. With no
-/// faithful frame surface, -1 ("not executing") is the honest constant.
-#[no_mangle]
-pub extern "C" fn PyFrame_GetLasti(_frame: *mut PyObject) -> c_int {
-    -1
-}
-
 // ---------------------------------------------------------------------------
 // Function object getters (borrowed-reference contracts)
 // ---------------------------------------------------------------------------

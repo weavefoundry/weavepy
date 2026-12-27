@@ -31,12 +31,13 @@ use crate::types::PyTypeObject;
 // ---------------------------------------------------------------------------
 
 /// `PyThreadState_GetFrame(tstate)` — the current frame (new ref) or NULL.
-/// WeavePy executes Python on the Rust stack and exposes no C-level
-/// `PyFrameObject` for the running frame, so report "no frame" (CPython
-/// permits NULL). Cython uses it only for traceback/line bookkeeping.
+/// (Of the calling thread, which is the only one that `tstate` can be.)
 #[no_mangle]
 pub extern "C" fn PyThreadState_GetFrame(_tstate: *mut c_void) -> *mut PyObject {
-    ptr::null_mut()
+    let frame = crate::interp::with_interp_mut(|vm| vm.capi_current_py_frame()).flatten();
+    frame.map_or(ptr::null_mut(), |f| {
+        crate::object::into_owned(weavepy_vm::object::Object::Frame(f))
+    })
 }
 
 // ---------------------------------------------------------------------------

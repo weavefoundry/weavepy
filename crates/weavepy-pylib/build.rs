@@ -35,6 +35,7 @@ pub const VARARGS_C_EXPORTS: &[&str] = &[
     "PyErr_FormatV",
     "PyErr_WarnFormat",
     "PyOS_snprintf",
+    "PyOS_vsnprintf",
     "PySys_Audit",
     "PySys_FormatStderr",
     "PySys_FormatStdout",

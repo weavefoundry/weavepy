@@ -1066,6 +1066,15 @@ pub fn enter_for_c(ctx_obj: &Object) -> Result<(), RuntimeError> {
     fire_switch_hook(ctx_obj)
 }
 
+/// `PyContext_Copy`.
+///
+/// # Errors
+/// `ctx_obj` is no context.
+pub fn copy_for_c(ctx_obj: &Object) -> Result<Object, RuntimeError> {
+    c_context(ctx_obj)?;
+    ctx_copy(std::slice::from_ref(ctx_obj))
+}
+
 /// The context that C names.
 fn c_context(ctx_obj: &Object) -> Result<&Rc<PyInstance>, RuntimeError> {
     match ctx_obj {

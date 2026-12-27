@@ -1400,11 +1400,34 @@ fn tcp_from_fd(fd: i64) -> Result<TcpStream, RuntimeError> {
     Ok(unsafe { TcpStream::from_raw_fd(dup) })
 }
 
-#[cfg(not(unix))]
-fn tcp_from_fd(_fd: i64) -> Result<TcpStream, RuntimeError> {
-    Err(crate::error::not_implemented_error(
-        "ssl.wrap_socket: only POSIX fds are supported",
-    ))
+#[cfg(windows)]
+fn tcp_from_fd(fd: i64) -> Result<TcpStream, RuntimeError> {
+    use std::os::windows::io::FromRawSocket;
+    if fd < 0 {
+        return Err(value_error("ssl: invalid file descriptor"));
+    }
+    // SAFETY: a socket of the caller's, which this doesn't close.
+    let theirs = std::mem::ManuallyDrop::new(unsafe { TcpStream::from_raw_socket(fd as u64) });
+    theirs
+        .try_clone()
+        .map_err(|e| os_error(format!("ssl: dup failed: {e}")))
+}
+
+/// What the waits below take: a file descriptor, or Windows's `SOCKET`.
+#[cfg(unix)]
+type RawSock = std::os::unix::io::RawFd;
+#[cfg(windows)]
+type RawSock = std::os::windows::io::RawSocket;
+
+fn raw_sock(sock: &TcpStream) -> RawSock {
+    #[cfg(unix)]
+    {
+        std::os::unix::io::AsRawFd::as_raw_fd(sock)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::io::AsRawSocket::as_raw_socket(sock)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1553,39 +1576,41 @@ fn tls_process_error(e: &rustls::Error) -> RuntimeError {
 /// `O_NONBLOCK` is "block forever".
 #[cfg(unix)]
 fn sock_is_nonblocking(sock: &TcpStream) -> bool {
-    use std::os::unix::io::AsRawFd;
-    let flags = unsafe { libc::fcntl(sock.as_raw_fd(), libc::F_GETFL) };
-    flags >= 0 && (flags & libc::O_NONBLOCK) != 0 && recv_timeout(sock.as_raw_fd()).is_none()
+    let fd = raw_sock(sock);
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    flags >= 0 && (flags & libc::O_NONBLOCK) != 0 && recv_timeout(fd).is_none()
 }
 
-#[cfg(not(unix))]
-fn sock_is_nonblocking(_sock: &TcpStream) -> bool {
-    false
+/// Windows can't be asked whether a socket blocks: `socket_mod` leaves a
+/// timeout for writes, and none for reads, on one that doesn't.
+#[cfg(windows)]
+fn sock_is_nonblocking(sock: &TcpStream) -> bool {
+    matches!(sock.read_timeout(), Ok(None)) && matches!(sock.write_timeout(), Ok(Some(_)))
 }
 
 /// Block (GIL already released by the caller) until `fd` is readable, or the
 /// timeout expires. `None` timeout means wait forever. Returns whether the
 /// fd became readable.
-#[cfg(unix)]
-fn wait_fd_readable(
-    fd: std::os::unix::io::RawFd,
-    timeout: Option<std::time::Duration>,
-) -> std::io::Result<bool> {
-    wait_fd_events(fd, libc::POLLIN, timeout)
+fn wait_fd_readable(fd: RawSock, timeout: Option<std::time::Duration>) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    let events = libc::POLLIN;
+    #[cfg(windows)]
+    let events = windows_sys::Win32::Networking::WinSock::POLLRDNORM;
+    wait_fd_events(fd, events, timeout)
 }
 
 /// As [`wait_fd_readable`], for writability.
-#[cfg(unix)]
-fn wait_fd_writable(
-    fd: std::os::unix::io::RawFd,
-    timeout: Option<std::time::Duration>,
-) -> std::io::Result<bool> {
-    wait_fd_events(fd, libc::POLLOUT, timeout)
+fn wait_fd_writable(fd: RawSock, timeout: Option<std::time::Duration>) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    let events = libc::POLLOUT;
+    #[cfg(windows)]
+    let events = windows_sys::Win32::Networking::WinSock::POLLWRNORM;
+    wait_fd_events(fd, events, timeout)
 }
 
 #[cfg(unix)]
 fn wait_fd_events(
-    fd: std::os::unix::io::RawFd,
+    fd: RawSock,
     events: libc::c_short,
     timeout: Option<std::time::Duration>,
 ) -> std::io::Result<bool> {
@@ -1611,15 +1636,50 @@ fn wait_fd_events(
     }
 }
 
+#[cfg(windows)]
+fn wait_fd_events(
+    fd: RawSock,
+    events: i16,
+    timeout: Option<std::time::Duration>,
+) -> std::io::Result<bool> {
+    use windows_sys::Win32::Networking::WinSock as ws;
+    let ms = timeout.map_or(-1, |d| {
+        // (Rounded up: less than a millisecond isn't "at once".)
+        i32::try_from(d.as_micros().div_ceil(1000)).unwrap_or(i32::MAX)
+    });
+    let mut pfd = ws::WSAPOLLFD {
+        fd: fd as ws::SOCKET,
+        events,
+        revents: 0,
+    };
+    // SAFETY: one entry, live for the call.
+    let rc = unsafe { ws::WSAPoll(&raw mut pfd, 1, ms) };
+    if rc < 0 {
+        // SAFETY: reads the thread's last socket error.
+        return Err(std::io::Error::from_raw_os_error(unsafe {
+            ws::WSAGetLastError()
+        }));
+    }
+    Ok(rc > 0)
+}
+
 /// Non-blocking readability probe (poll with a zero timeout).
-#[cfg(unix)]
-fn fd_readable_now(fd: std::os::unix::io::RawFd) -> bool {
+fn fd_readable_now(fd: RawSock) -> bool {
     wait_fd_readable(fd, Some(std::time::Duration::ZERO)).unwrap_or(true)
 }
 
 /// The socket's `SO_RCVTIMEO` as a `Duration` (`None` = block forever).
+#[cfg(windows)]
+fn recv_timeout(fd: RawSock) -> Option<std::time::Duration> {
+    use std::os::windows::io::FromRawSocket;
+    // SAFETY: a live socket of ours, which this doesn't close.
+    let sock = std::mem::ManuallyDrop::new(unsafe { TcpStream::from_raw_socket(fd) });
+    sock.read_timeout().ok().flatten()
+}
+
+/// The socket's `SO_RCVTIMEO` as a `Duration` (`None` = block forever).
 #[cfg(unix)]
-fn recv_timeout(fd: std::os::unix::io::RawFd) -> Option<std::time::Duration> {
+fn recv_timeout(fd: RawSock) -> Option<std::time::Duration> {
     let mut tv = libc::timeval {
         tv_sec: 0,
         tv_usec: 0,
@@ -1802,15 +1862,10 @@ fn write_all(id: i64, data: &[u8]) -> Result<usize, RuntimeError> {
                 // up to the mirrored SO_SNDTIMEO deadline and resume; only
                 // a poll timeout propagates as WouldBlock (→ socket.timeout
                 // below).
-                #[cfg(unix)]
-                let fd = {
-                    use std::os::unix::io::AsRawFd;
-                    sock.as_raw_fd()
-                };
+                let fd = raw_sock(sock);
                 while conn.wants_write() {
                     match conn.write_tls(sock) {
                         Ok(_) => {}
-                        #[cfg(unix)]
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             if !wait_fd_writable(fd, recv_timeout(fd))? {
                                 return Err(std::io::ErrorKind::WouldBlock.into());
@@ -1821,7 +1876,6 @@ fn write_all(id: i64, data: &[u8]) -> Result<usize, RuntimeError> {
                 }
                 match sock.flush() {
                     Ok(()) => Ok(()),
-                    #[cfg(unix)]
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
                     Err(e) => Err(e),
                 }
@@ -1906,10 +1960,8 @@ fn read_n(id: i64, n: usize, ragged_eof_error: bool) -> Result<Vec<u8>, RuntimeE
         // (CPython GH-137583 — test_thread_recv_while_main_thread_sends
         // deadlocks otherwise, with the writer stuck behind the reader's
         // session borrow).
-        #[cfg(unix)]
         if !nonblocking {
-            use std::os::unix::io::AsRawFd;
-            let fd = s.sock.as_raw_fd();
+            let fd = raw_sock(&s.sock);
             if !fd_readable_now(fd) {
                 let timeout = recv_timeout(fd);
                 drop(s);
@@ -1986,14 +2038,22 @@ fn read_n(id: i64, n: usize, ragged_eof_error: bool) -> Result<Vec<u8>, RuntimeE
                 // the reset reaches it as an OSError.
                 return Err(crate::error::oserror_subclass_with_errno(
                     "ConnectionResetError",
-                    libc::ECONNRESET,
+                    if cfg!(windows) {
+                        10054
+                    } else {
+                        libc::ECONNRESET
+                    },
                     "Connection reset by peer",
                 ));
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::ConnectionAborted => {
                 return Err(crate::error::oserror_subclass_with_errno(
                     "ConnectionAbortedError",
-                    libc::ECONNABORTED,
+                    if cfg!(windows) {
+                        10053
+                    } else {
+                        libc::ECONNABORTED
+                    },
                     "Software caused connection abort",
                 ));
             }
@@ -2850,13 +2910,11 @@ fn ns_server_read_client_hello(args: &[Object]) -> Result<Object, RuntimeError> 
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock && nonblocking => {
                 return Err(want_read_error());
             }
-            #[cfg(unix)]
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 // Blocking or timeout-mode socket (O_NONBLOCK + mirrored
                 // SO_RCVTIMEO): wait for the ClientHello bytes up to the
                 // deadline, then retry the acceptor.
-                use std::os::unix::io::AsRawFd;
-                let fd = p.sock.as_raw_fd();
+                let fd = raw_sock(&p.sock);
                 let timeout = recv_timeout(fd);
                 let ready = crate::gil::allow_threads_then(|| wait_fd_readable(fd, timeout))
                     .map_err(|e2| handshake_io_error(&e2))?;
@@ -3116,14 +3174,11 @@ fn ns_do_handshake(args: &[Object]) -> Result<Object, RuntimeError> {
             // application data the peer won't send before it. Poll and resume
             // until `is_handshaking()` actually clears.
             Ok(_) => {}
-            #[cfg(unix)]
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(handshake_io_error(&e)),
         }
-        #[cfg(unix)]
         {
-            use std::os::unix::io::AsRawFd;
-            let fd = s.sock.as_raw_fd();
+            let fd = raw_sock(&s.sock);
             let timeout = recv_timeout(fd);
             let want_write = s.conn.wants_write();
             let ready = crate::gil::allow_threads_then(|| {
@@ -3647,10 +3702,8 @@ fn ns_shutdown(args: &[Object]) -> Result<Object, RuntimeError> {
         let mut s = cell.borrow_mut();
         let nonblocking = sock_is_nonblocking(&s.sock);
         s.conn.send_close_notify();
-        #[cfg(unix)]
         let (fd, drain_timeout) = {
-            use std::os::unix::io::AsRawFd;
-            let fd = s.sock.as_raw_fd();
+            let fd = raw_sock(&s.sock);
             (fd, recv_timeout(fd))
         };
         let TlsSession {
@@ -3708,13 +3761,10 @@ fn ns_shutdown(args: &[Object]) -> Result<Object, RuntimeError> {
                         if nonblocking {
                             break;
                         }
-                        #[cfg(unix)]
                         match wait_fd_readable(fd, drain_timeout) {
                             Ok(true) => continue,
                             _ => break,
                         }
-                        #[cfg(not(unix))]
-                        break;
                     }
                     Err(e) => {
                         if dbg {

@@ -76,6 +76,48 @@ pub(crate) unsafe fn dict_value<'a>(p: *mut PyObject) -> Option<&'a Rc<RefCell<D
     }
 }
 
+/// The function `p`, if it's one of the VM's own.
+///
+/// # Safety
+/// As [`value_of`]'s, for a `p` that isn't null.
+#[inline]
+pub(crate) unsafe fn function<'a>(p: *mut PyObject) -> Option<&'a Object> {
+    if !std::ptr::eq(
+        unsafe { (*p).ob_type },
+        crate::types::PyFunction_Type.as_ptr(),
+    ) || !crate::object::is_weavepy_owned(p)
+    {
+        return None;
+    }
+    let obj = unsafe { &(*p.cast::<crate::object::PyObjectBox>()).payload.obj };
+    matches!(obj, Object::Function(_)).then_some(obj)
+}
+
+/// The VM's own callable `p`: a function or a method is lent by its box.
+///
+/// # Safety
+/// As [`Arg::new`]'s.
+pub(crate) unsafe fn callee(p: *mut PyObject) -> Arg {
+    let lent = if std::ptr::eq(
+        unsafe { (*p).ob_type },
+        crate::types::PyMethod_Type.as_ptr(),
+    ) {
+        // (One of these types has a prefix.)
+        let obj = unsafe { &(*crate::mirror::prefix_of(p)).obj };
+        matches!(obj, Object::BoundMethod(_)).then_some(obj)
+    } else {
+        unsafe { function(p) }
+    };
+    match lent {
+        Some(o) => Arg {
+            // SAFETY: as in `Arg::new`.
+            obj: ManuallyDrop::new(unsafe { std::ptr::read(o) }),
+            own: false,
+        },
+        None => Arg::own(unsafe { crate::object::clone_object(p) }),
+    }
+}
+
 /// An argument's object: lent by its box where [`value_of`] has it, and a
 /// reference of its own otherwise.
 pub(crate) struct Arg {

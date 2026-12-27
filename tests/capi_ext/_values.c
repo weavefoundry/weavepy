@@ -1632,6 +1632,35 @@ values_own(PyObject *m, PyObject *const *a, Py_ssize_t n)
 
 /* api(name, ...): one C API function on the arguments, as an extension would
  * use it. */
+/* A trace function that tells the list `log` of each event. */
+static int
+api_tracer(PyObject *log, PyFrameObject *frame, int what, PyObject *value)
+{
+    PyCodeObject *code = PyFrame_GetCode(frame);
+    PyObject *told = Py_BuildValue("(iOiO)", what, code->co_name,
+                                   PyFrame_GetLineNumber(frame),
+                                   value ? value : Py_None);
+    int failed = told == NULL || PyList_Append(log, told) < 0;
+    Py_XDECREF(told);
+    Py_DECREF(code);
+    if (!failed && value != NULL && PyUnicode_Check(value)
+        && PyUnicode_CompareWithASCIIString(value, "refuse") == 0) {
+        PyErr_SetString(PyExc_LookupError, "refused");
+        return -1;
+    }
+    return failed ? -1 : 0;
+}
+
+/* A call that waits: `arg` is called. */
+static int
+api_pending(void *arg)
+{
+    PyObject *f = arg, *r = PyObject_CallNoArgs(f);
+    Py_DECREF(f);
+    Py_XDECREF(r);
+    return r == NULL ? -1 : 0;
+}
+
 static PyObject *
 api_next(PyObject *dict, PyObject *each)
 {
@@ -1869,6 +1898,51 @@ values_api(PyObject *self, PyObject *const *args, Py_ssize_t n)
         Py_DECREF(old);
         return c == Py_None ? Py_NewRef(c) : PyObject_CallNoArgs(c);
     }
+    if (IS("traced") || IS("profiled")) {
+        /* `b` called with a trace function in C, which tells the list `a`. */
+        void (*set)(Py_tracefunc, PyObject *) = IS("traced") ? PyEval_SetTrace : PyEval_SetProfile;
+        set(api_tracer, a);
+        r = PyObject_CallNoArgs(b);
+        PyObject *error = PyErr_GetRaisedException();
+        set(NULL, NULL);
+        PyErr_SetRaisedException(error);
+        return r;
+    }
+    if (IS("pending")) {
+        if (Py_AddPendingCall(api_pending, Py_NewRef(a)) < 0) {
+            Py_DECREF(a);
+            return Py_NewRef(Py_False);
+        }
+        Py_RETURN_TRUE;
+    }
+    if (IS("make_pending")) DONE(Py_MakePendingCalls());
+    if (IS("signals")) {
+        /* Up to `a` looks for a signal; how many it took. */
+        for (i = 0; i < PyLong_AsLong(a); i++) {
+            if (PyErr_CheckSignals() < 0) {
+                return NULL;
+            }
+        }
+        return PyLong_FromLong(i);
+    }
+    if (IS("frames")) {
+        /* The code's name and the line of each running frame. */
+        PyObject *all = PyList_New(0);
+        PyFrameObject *f = PyThreadState_GetFrame(PyThreadState_Get());
+        while (f != NULL) {
+            PyCodeObject *code = PyFrame_GetCode(f);
+            PyObject *one = Py_BuildValue("(OiN)", code->co_name, PyFrame_GetLineNumber(f),
+                                          PyBool_FromLong(PyFrame_GetLasti(f) >= 0));
+            PyFrameObject *back = PyFrame_GetBack(f);
+            PyList_Append(all, one);
+            Py_XDECREF(one);
+            Py_DECREF(code);
+            Py_DECREF(f);
+            f = back;
+        }
+        return all;
+    }
+    if (IS("context_copy")) return PyContext_Copy(a);
     if (IS("append_call")) {
         /* The items of the tuple `b` appended to the list as Cython's macro
            does it where there's room, with a call after each. */

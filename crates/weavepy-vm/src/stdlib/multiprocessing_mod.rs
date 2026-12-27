@@ -505,14 +505,9 @@ fn semlock_init(_args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::None)
 }
 
-/// `_multiprocessing.SemLock(kind, value, maxvalue, name, unlink)` —
-/// `sem_open(3)` a fresh named semaphore (`O_CREAT|O_EXCL` so a name
-/// collision raises `FileExistsError`, which `synchronize.SemLock`
-/// retries). `unlink=True` (the fork start method / Windows) unlinks
-/// the name immediately and forgets it; otherwise the name is kept so a
-/// `spawn`ed child can re-open it and `resource_tracker` can clean up.
-#[cfg(unix)]
-fn semlock_new(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+/// What `SemLock(…)` was given, the class first, each argument given by name in
+/// its place.
+fn semlock_args(args: &[Object], kwargs: &[(String, Object)]) -> Result<Vec<Object>, RuntimeError> {
     // args[0] is the class object (SemLock); the constructor params
     // follow it. CPython parses with `PyArg_ParseTupleAndKeywords`
     // (kwlist: kind, value, maxvalue, name, unlink) — joblib's
@@ -539,6 +534,18 @@ fn semlock_new(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, R
             args.push(v.clone());
         }
     }
+    Ok(args)
+}
+
+/// `_multiprocessing.SemLock(kind, value, maxvalue, name, unlink)` —
+/// `sem_open(3)` a fresh named semaphore (`O_CREAT|O_EXCL` so a name
+/// collision raises `FileExistsError`, which `synchronize.SemLock`
+/// retries). `unlink=True` (the fork start method / Windows) unlinks
+/// the name immediately and forgets it; otherwise the name is kept so a
+/// `spawn`ed child can re-open it and `resource_tracker` can clean up.
+#[cfg(unix)]
+fn semlock_new(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+    let args = semlock_args(args, kwargs)?;
     let args = &args[..];
     let kind = sem_arg_int(args, 1, "kind")?;
     let value = sem_arg_int(args, 2, "value")?;
@@ -1132,7 +1139,7 @@ fn nt_semlock_type() -> Rc<TypeObject> {
         );
         d.insert(
             DictKey(Object::from_static("__new__")),
-            nt_b_dyn("__new__", nt_semlock_new),
+            crate::stdlib::os::builtin_kw("__new__", nt_semlock_new),
         );
         d.insert(
             DictKey(Object::from_static("__init__")),
@@ -1179,7 +1186,8 @@ fn nt_sem_arg_int(args: &[Object], idx: usize, what: &str) -> Result<i64, Runtim
 /// see `reduction.py`), so `name`/`unlink` only feed the Python-level
 /// attribute and are otherwise ignored.
 #[cfg(windows)]
-fn nt_semlock_new(args: &[Object]) -> Result<Object, RuntimeError> {
+fn nt_semlock_new(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+    let args = &semlock_args(args, kwargs)?[..];
     // args[0] is the class object (SemLock); the constructor params
     // follow it.
     let kind = nt_sem_arg_int(args, 1, "kind")?;

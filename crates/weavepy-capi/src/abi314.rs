@@ -1571,12 +1571,6 @@ pub unsafe extern "C" fn PyCode_GetFreevars(code: *mut PyObject) -> *mut PyObjec
 // Tracing / ref tracing / atexit (honest no-ops and registries)
 // ---------------------------------------------------------------------------
 
-/// `PyEval_SetTraceAllThreads(func, arg)` — like the profile twin, the
-/// VM's tracing is Python-level (`sys.settrace`); C tracers are not
-/// invoked.
-#[no_mangle]
-pub extern "C" fn PyEval_SetTraceAllThreads(_func: *mut c_void, _arg: *mut PyObject) {}
-
 /// `PyThreadState_EnterTracing`/`LeaveTracing` — suppress C tracer
 /// re-entry; nothing to suppress here.
 #[no_mangle]

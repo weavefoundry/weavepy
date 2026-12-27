@@ -2270,6 +2270,10 @@ fn mirror_timeout_sockopts(sock: &Socket, timeout: Option<Duration>) {
         _ => None,
     };
     let _ = sock.set_read_timeout(d);
+    // (Windows can't be asked whether a socket blocks: `_ssl` tells one that
+    // doesn't by a timeout for writes alone.)
+    #[cfg(windows)]
+    let d = d.or(timeout.map(|_| Duration::from_millis(1)));
     let _ = sock.set_write_timeout(d);
 }
 
@@ -2285,7 +2289,7 @@ fn sock_setblocking(args: &[Object]) -> Result<Object, RuntimeError> {
         let sock = s_borrow.inner.as_ref().ok_or_else(closed_socket_error)?;
         sock.set_nonblocking(!flag)
             .map_err(|e| io_error_to_py(&e))?;
-        mirror_timeout_sockopts(sock, None);
+        mirror_timeout_sockopts(sock, (!flag).then_some(Duration::ZERO));
     }
     {
         let mut s = state.borrow_mut();

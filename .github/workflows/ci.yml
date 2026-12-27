@@ -124,6 +124,10 @@ jobs:
             --mode subprocess \
             --workers 4 \
             --timeout 60
+      - name: Print the output of unexpected failures
+        if: always()
+        shell: bash
+        run: python tools/regrtest_failures.py || python3 tools/regrtest_failures.py
       - name: Append regrtest report to job summary
         if: always()
         shell: bash

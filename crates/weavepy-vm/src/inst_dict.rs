@@ -1080,6 +1080,39 @@ impl SplitValues {
         }
     }
 
+    /// Drop every value, keeping the allocation and its names.
+    ///
+    /// # Safety
+    ///
+    /// The caller has the only use of the block until the call, and none
+    /// after (a value's drop can run code that reaches it).
+    #[inline]
+    pub(crate) unsafe fn clear_values(&mut self) {
+        const STAGE: usize = 4;
+        let Some(b) = self.block else {
+            return;
+        };
+        let h = b.as_ptr();
+        // SAFETY: as `take`: the first `len` values move out exactly once,
+        // the length zeroed before anything can observe it.
+        unsafe {
+            let n = (*h).len as usize;
+            if n > STAGE {
+                drop(self.take());
+                return;
+            }
+            let mut staged = [const { std::mem::MaybeUninit::<Object>::uninit() }; STAGE];
+            let vals = Self::values_ptr(h);
+            for (k, place) in staged[..n].iter_mut().enumerate() {
+                place.write(vals.add(k).read());
+            }
+            (*h).len = 0;
+            for place in &staged[..n] {
+                crate::drop_hot(place.assume_init_read());
+            }
+        }
+    }
+
     /// Drop every value, keeping the allocation, and forget the names.
     ///
     /// The values leave the block before any of them drops (a drop can run

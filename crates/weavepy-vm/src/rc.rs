@@ -361,7 +361,12 @@ unsafe fn release_last<T: ?Sized>(value: *const T, strong: &AtomicUsize) {
     // SAFETY: the last strong owner drops the payload exactly once.
     unsafe { ptr::drop_in_place(value.cast_mut()) };
     let free = if refcounts_biased() {
-        let w = weak.load(Ordering::Relaxed);
+        let mut w = weak.load(Ordering::Relaxed);
+        if w > u32::MAX as usize {
+            // The collector holds the object, and its count says where.
+            // SAFETY: the bias holds, and the payload is gone.
+            w = unsafe { crate::gc_trace::let_go(weak) };
+        }
         weak.store(w - 1, Ordering::Relaxed);
         w == 1
     } else {
@@ -377,6 +382,82 @@ unsafe fn release_last<T: ?Sized>(value: *const T, strong: &AtomicUsize) {
         // one `Arc` allocated with (see `arc_layout`).
         unsafe { std::alloc::dealloc(ptr::from_ref(strong).cast::<u8>().cast_mut(), layout) };
     }
+}
+
+/// The payload of a list's allocation.
+type ListCell = crate::sync::RefCell<Vec<crate::object::Object>>;
+
+/// [`release_last`] of a list with no items left.
+///
+/// # Safety
+///
+/// As [`release_last`]'s, and the list's length is zero.
+#[inline(always)]
+unsafe fn free_empty_list(cell: *const ListCell) {
+    // SAFETY: per the caller; the weak count is the word after the strong
+    // one (`ArcInner` is `repr(C)`). The payload is a vector with no items:
+    // dropping it frees its buffer and runs nothing.
+    unsafe {
+        let strong = &*strong_word(cell);
+        let weak = &*ptr::from_ref(strong).add(1);
+        strong.store(0, Ordering::Relaxed);
+        ptr::drop_in_place(cell.cast_mut());
+        let mut w = weak.load(Ordering::Relaxed);
+        if w > u32::MAX as usize {
+            w = crate::gc_trace::let_go(weak);
+        }
+        if w != 1 {
+            weak.store(w - 1, Ordering::Relaxed);
+            return;
+        }
+        std::alloc::dealloc(
+            ptr::from_ref(strong).cast::<u8>().cast_mut(),
+            arc_layout(cell),
+        );
+    }
+}
+
+/// Free the list `list` owns the last reference to, if that runs nothing:
+/// its items are scalars, or shared, or strings and bytes that die with it.
+/// `false` when an item's death might run something: the list, with that
+/// item and those before it, is left to the full release (the items released
+/// here are gone, last first, as the full release takes them).
+///
+/// # Safety
+///
+/// The bias holds, and on `true` the reference `list` owns is gone.
+#[inline(always)]
+pub(crate) unsafe fn free_plain_list(list: &Rc<ListCell>) -> bool {
+    use crate::object::Object;
+    let cell = Arc::as_ptr(&list.0);
+    // SAFETY: the last strong owner's, with no weak owner that could reach
+    // the items while this runs, which is no code of anyone's.
+    unsafe {
+        if (*strong_word(cell)).load(Ordering::Relaxed) != 1 {
+            return false;
+        }
+        let Some(items) = (*cell).peek_mut() else {
+            return false;
+        };
+        let base = items.as_mut_ptr();
+        let mut n = items.len();
+        while n != 0 {
+            let o = base.add(n - 1);
+            if let Some(word) = (*o).strong_word() {
+                if !plain_release(word) {
+                    if !matches!(&*o, Object::Str(_) | Object::Bytes(_)) {
+                        items.set_len(n);
+                        return false;
+                    }
+                    ptr::drop_in_place(o);
+                }
+            }
+            n -= 1;
+        }
+        items.set_len(0);
+        free_empty_list(cell);
+    }
+    true
 }
 
 /// [`release_nested`] of an `Arc`'s last owner, freed through [`drop_arc`].
@@ -436,7 +517,20 @@ impl<T: 'static> Rc<T> {
         // never dropped.
         unsafe {
             if !sole_owner(p) {
-                return Err(this);
+                // (The collector's own hold on a container that dies here
+                // goes with it.)
+                let strong = &*strong_word(p);
+                let weak = &*ptr::from_ref(strong).add(1);
+                let w = weak.load(Ordering::Relaxed);
+                if strong.load(Ordering::Relaxed) != 1 || u32::try_from(w).is_ok() || w as u32 != 2
+                {
+                    return Err(this);
+                }
+                let left = crate::gc_trace::let_go(weak);
+                weak.store(left, Ordering::Relaxed);
+                if left != 1 {
+                    return Err(this);
+                }
             }
             let value = ptr::read(p);
             let _ = ManuallyDrop::new(this);
@@ -685,7 +779,11 @@ impl<T: ?Sized + 'static> Rc<T> {
                     // (Released: those slots leave the list.)
                     items.set_len(kept);
                     if kept == 0 {
-                        drop_arc_in(&mut self.0);
+                        if biased {
+                            free_empty_list(cell);
+                        } else {
+                            drop_arc_in(&mut self.0);
+                        }
                         return;
                     }
                     // The rest go last first too: the vector's own drop
@@ -1036,54 +1134,17 @@ impl<T: ?Sized> Weak<T> {
 }
 
 impl<T: 'static> Weak<T> {
-    /// Whether this handle alone still holds the allocation of a payload
-    /// that has died (dropped when its last strong owner went, with no
-    /// other weak handle left): one [`Self::revive`] can fill again.
+    /// The handle that owns the weak reference the caller has on the payload
+    /// at `p`.
     ///
     /// # Safety
     ///
-    /// The bias holds.
+    /// `p` is the payload of an allocation an [`Rc`] of `T` made, and one of
+    /// its weak references is the caller's to give.
     #[inline(always)]
-    pub(crate) unsafe fn sole_dead(&self) -> bool {
-        let p = self.0.as_ptr();
-        // (A handle with no allocation holds the address `usize::MAX`.)
-        if p.cast::<()>() as usize == usize::MAX {
-            return false;
-        }
-        // SAFETY: the allocation is live (this handle keeps it), the
-        // counts are the two words before the payload, and this thread
-        // alone updates them while the bias holds. (A payload that is
-        // still being dropped has its owners' shared weak reference: the
-        // count reads two.)
-        unsafe {
-            let strong = &*strong_word(p);
-            let weak = &*ptr::from_ref(strong).add(1);
-            strong.load(Ordering::Relaxed) == 0 && weak.load(Ordering::Relaxed) == 1
-        }
-    }
-
-    /// `value` in a strong owner of its own, in the allocation of the dead
-    /// payload this handle alone still holds: the handle then refers to
-    /// the new owner's payload, as one downgraded from it would.
-    ///
-    /// # Safety
-    ///
-    /// The bias holds, and [`Self::sole_dead`] just answered `true`.
-    #[inline(always)]
-    pub(crate) unsafe fn revive(&self, value: T) -> Rc<T> {
-        let p = self.0.as_ptr();
-        // SAFETY: per the caller, the allocation holds no payload and
-        // nothing else refers to it. The dead payload's slot is written,
-        // not dropped; the strong owners' shared weak reference comes
-        // back with the first of them.
-        unsafe {
-            let strong = &*strong_word(p);
-            let weak = &*ptr::from_ref(strong).add(1);
-            ptr::write(p.cast_mut(), value);
-            weak.store(2, Ordering::Relaxed);
-            strong.store(1, Ordering::Relaxed);
-            Rc::from_raw(p)
-        }
+    pub(crate) unsafe fn from_raw(p: *const T) -> Self {
+        // SAFETY: per the caller.
+        Self(ManuallyDrop::new(unsafe { std::sync::Weak::from_raw(p) }))
     }
 }
 

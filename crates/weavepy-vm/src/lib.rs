@@ -1606,6 +1606,48 @@ pub struct VectorCallee<'a> {
     recv: Option<&'a Object>,
 }
 
+/// Up to `N` arguments on the stack, of which only those that there are get
+/// made and dropped.
+struct FewArgs<const N: usize> {
+    items: [std::mem::MaybeUninit<Object>; N],
+    n: usize,
+}
+
+impl<const N: usize> FewArgs<N> {
+    /// `n` arguments, no more than `N`, each made by `arg` from its place.
+    #[inline]
+    fn collect(n: usize, arg: impl Fn(usize) -> Object) -> Self {
+        let mut args = Self {
+            items: [const { std::mem::MaybeUninit::uninit() }; N],
+            n: 0,
+        };
+        for (k, item) in args.items.iter_mut().enumerate().take(n) {
+            item.write(arg(k));
+            args.n = k + 1;
+        }
+        args
+    }
+}
+
+impl<const N: usize> std::ops::Deref for FewArgs<N> {
+    type Target = [Object];
+    #[inline]
+    fn deref(&self) -> &[Object] {
+        // SAFETY: the first `n` are made.
+        unsafe { std::slice::from_raw_parts(self.items.as_ptr().cast(), self.n) }
+    }
+}
+
+impl<const N: usize> Drop for FewArgs<N> {
+    #[inline]
+    fn drop(&mut self) {
+        for item in &mut self.items[..self.n] {
+            // SAFETY: made, and dropped once.
+            unsafe { item.assume_init_drop() };
+        }
+    }
+}
+
 impl<'a> VectorCallee<'a> {
     /// `callable`, a function or a method bound to its object; `None` for
     /// anything else.
@@ -7401,7 +7443,7 @@ impl Interpreter {
     /// any thread). Callbacks take no arguments; the first error
     /// propagates and the remaining callbacks stay queued for the next
     /// safe point.
-    fn run_pending_py_calls(&mut self) -> Result<(), RuntimeError> {
+    pub fn run_pending_py_calls(&mut self) -> Result<(), RuntimeError> {
         if !crate::vm_singletons::begin_pending_py_calls() {
             // Another drain is live (possibly this very thread, inside a
             // running callback): skip — CPython's `pending->busy` latch.
@@ -25854,6 +25896,7 @@ impl Interpreter {
                 return true;
             }
             if argc == 0 && plan.bare_alloc && ty.native_kind.get() == 0 {
+                Self::learn_bare(ty, plan);
                 let (inst, tracked) = self.alloc_plain_instance_obj(ty);
                 frame.stack.truncate(start);
                 frame.stack.push(inst);
@@ -52698,6 +52741,10 @@ impl Interpreter {
                 let names_obj = frame.pop()?;
                 let cls = frame.pop()?;
                 let subject = frame.pop()?;
+                if let Some(v) = self.match_class_plain(&subject, &cls, nargs, &names_obj) {
+                    frame.push(v);
+                    return Ok(StepOutcome::Continue);
+                }
                 let kw_names: Vec<String> = match names_obj {
                     Object::Tuple(items) => items.iter().map(|x| x.to_str()).collect(),
                     _ => {
@@ -70995,20 +71042,16 @@ impl Interpreter {
         }
     }
 
-    /// Implement `MATCH_CLASS`: check `isinstance(subject, cls)` and
-    /// pull out positional + keyword sub-values into a single tuple.
-    /// Returns `None` if the type test or any attribute access fails.
     /// `MATCH_CLASS` (`nargs` positional sub-patterns, the keyword ones'
     /// `names`) of `subject` against `cls` when nothing about it runs code:
     /// a class whose metaclass is `type` (so the instance check is the
     /// MRO's), positional names from a tuple `__match_args__` (or a
-    /// builtin's self match), and attributes the subject holds in its own
-    /// dictionary under the default attribute access, with at most plain
-    /// data under the name on its class (a dataclass field's default). The
-    /// tuple of sub-pattern subjects, or `None` for no match;
-    /// `Option::None` leaves anything else, every error among it, to
-    /// [`Self::match_class`].
+    /// builtin's self match), and attributes that read as
+    /// [`Self::match_attr_plain`] reads one. The tuple of sub-pattern
+    /// subjects, or `None` for no match; `Option::None` leaves anything
+    /// else, every error among it, to [`Self::match_class`].
     pub(crate) fn match_class_plain(
+        &self,
         subject: &Object,
         cls: &Object,
         nargs: usize,
@@ -71020,21 +71063,26 @@ impl Interpreter {
         if !ty.metaclass_is_type() || crate::object::exotic_str_keys_possible() {
             return None;
         }
-        let scls = crate::builtins::class_of(subject);
+        let of;
+        let scls = if let Object::Instance(inst) = subject {
+            inst.cls_raw()
+        } else {
+            of = crate::builtins::class_of(subject);
+            &of
+        };
         if !scls.is_subclass_of(ty) {
             // (An instance may still answer through a `__class__` of its
             // own making: the full check's to ask.)
-            let plain_class = match scls.lookup_with_owner("__class__") {
-                Some((_, owner)) => Rc::ptr_eq(&owner, &builtin_types().object_),
-                None => false,
-            };
+            let plain_class = scls.class_read_is_plain()
+                || match scls.lookup_with_owner("__class__") {
+                    Some((_, owner)) => Rc::ptr_eq(&owner, &builtin_types().object_),
+                    None => false,
+                };
             return plain_class.then_some(Object::None);
         }
         if nargs == 0 && kw.is_empty() {
             return Some(Object::new_tuple(Vec::new()));
         }
-        let mut values: Vec<Object> = Vec::with_capacity(nargs + kw.len());
-        let mut taken: Vec<&str> = Vec::with_capacity(nargs + kw.len());
         let positional =
             if nargs == 0 {
                 None
@@ -71064,63 +71112,84 @@ impl Interpreter {
                         if !own || nargs != 1 {
                             return None;
                         }
-                        values.push(subject.clone());
-                        None
+                        // (With names besides, the full match reads them.)
+                        return kw
+                            .is_empty()
+                            .then(|| Object::new_tuple_array([subject.clone()]));
                     }
                 }
             };
         let Object::Instance(inst) = subject else {
             // (A builtin value has no attribute sub-pattern to read here.)
-            return (positional.is_none() && kw.is_empty()).then(|| Object::new_tuple(values));
+            return None;
         };
-        if (positional.is_some() || !kw.is_empty()) && !Self::default_getattribute(&scls) {
+        if !Self::default_getattribute(scls) {
             return None;
         }
         let args: &[Object] = match &positional {
             Some(args) => &args[..nargs],
             None => &[],
         };
-        for name in args.iter().chain(kw.iter()) {
-            let Object::Str(name) = name else {
+        let name_at = |k: usize| args.get(k).unwrap_or_else(|| &kw[k - args.len()]);
+        let n = args.len() + kw.len();
+        for k in 1..n {
+            let Object::Str(name) = name_at(k) else {
                 return None;
             };
-            let name: &str = name;
-            if taken.contains(&name) {
+            // (An attribute named twice is an error.)
+            if (0..k).any(|j| matches!(name_at(j), Object::Str(o) if **o == **name)) {
                 return None;
             }
-            taken.push(name);
-            // The class supplies nothing under the name, or plain data the
-            // instance's own value shadows.
-            let on_class = match scls.lookup(name) {
-                None => None,
-                Some(
-                    v @ (Object::None
-                    | Object::Bool(_)
-                    | Object::Int(_)
-                    | Object::Float(_)
-                    | Object::Str(_)
-                    | Object::Tuple(_)),
-                ) => Some(v),
-                Some(_) => return None,
-            };
-            let own = match inst.dict.published() {
-                Some(d) => d
-                    .try_borrow()
-                    .ok()?
-                    .get(&crate::object::StrKey(name))
-                    .cloned(),
-                None => inst
-                    .dict
-                    .split_cell()
-                    .try_borrow()
-                    .ok()?
-                    .get_str(name)
-                    .cloned(),
-            };
-            // (A name found nowhere may still come from `__getattr__`.)
-            values.push(own.or(on_class)?);
         }
-        Some(Object::new_tuple(values))
+        // Each attribute in turn; one that is missing ends the match. (What
+        // was read before is dropped with nothing run: the subject has it.)
+        macro_rules! read {
+            ($k:expr) => {
+                match self.match_attr_plain(subject, inst, name_at($k))? {
+                    Some(v) => v,
+                    None => return Some(Object::None),
+                }
+            };
+        }
+        Some(match n {
+            1 => Object::new_tuple_array([read!(0)]),
+            2 => Object::new_tuple_array([read!(0), read!(1)]),
+            3 => Object::new_tuple_array([read!(0), read!(1), read!(2)]),
+            _ => {
+                let mut values = Vec::with_capacity(n);
+                for k in 0..n {
+                    values.push(read!(k));
+                }
+                Object::new_tuple(values)
+            }
+        })
+    }
+
+    /// `subject.name` for a class pattern, `subject` the instance `inst` of
+    /// a class with the default attribute access, when the read runs no
+    /// code of the program's that anything could tell of: its own value, a
+    /// slot, a named tuple's field, plain data or a method of its class, a
+    /// property that evaluates as a pure leaf. `Some(None)` for an
+    /// attribute that is missing; `Option::None` for the full read.
+    #[inline]
+    fn match_attr_plain(
+        &self,
+        subject: &Object,
+        inst: &PyInstance,
+        name: &Object,
+    ) -> Option<Option<Object>> {
+        // (The place an earlier read of the class's instances found.)
+        if let Some(at) = Self::split_member_place(inst, name) {
+            // SAFETY: a read that runs no code, cloned out.
+            if let Some(v) = unsafe { inst.split_field(at) } {
+                return Some(Some(v.clone()));
+            }
+        }
+        if let Some(found) = Self::optional_attr_quick(subject, name) {
+            return Some(found);
+        }
+        let read = self.leaf_getattr_property(&[subject.clone(), name.clone()])?;
+        read.ok().map(Some)
     }
 
     /// `MATCH_KEYS` of the exact dict `subject` for the tuple `keys` of
@@ -71153,6 +71222,9 @@ impl Interpreter {
         Some(Object::new_tuple(values))
     }
 
+    /// Implement `MATCH_CLASS`: check `isinstance(subject, cls)` and
+    /// pull out positional + keyword sub-values into a single tuple.
+    /// Returns `None` if the type test or any attribute access fails.
     fn match_class(
         &mut self,
         subject: &Object,
@@ -87495,11 +87567,8 @@ impl Interpreter {
         if misses >= ENOUGH {
             return None;
         }
-        let mut few = [const { Object::None }; MOST];
-        for (k, v) in few[..given].iter_mut().enumerate() {
-            *v = arg(k);
-        }
-        let r = self.vector_leaf_here(f, code, recv, nargs, names, &few[..given]);
+        let few = FewArgs::<MOST>::collect(given, arg);
+        let r = self.vector_leaf_here(f, code, recv, nargs, names, &few);
         let misses = if r.is_some() { 0 } else { misses + 1 };
         ext.vector_misses
             .store(misses, std::sync::atomic::Ordering::Relaxed);
@@ -117902,6 +117971,7 @@ pub(crate) fn quick_init_fields(
         rest,
         fresh,
         fields,
+        room: 0,
     })
 }
 
