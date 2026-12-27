@@ -12326,6 +12326,25 @@ branch and pull request.
     that C starts failed. `POINTER(T)(array)` and `p[0] = c_int(2)` were
     refused, a structure of the wrong type was accepted through a pointer,
     and a bit field took an instance of another type.
+  - Batch 163 (2026-12-27): nested iterators, and repairs for Windows.
+    Adapters over adapters (`chain`, `islice`, `map`, `takewhile`, and
+    partial objects over one another), which `more_itertools` is made of,
+    run in compiled code without a call for each layer. Instructions in the
+    container, CPython 3.14's in parentheses: `windowed` 10,915 to 6,089
+    (3,385), `unique_everseen` 11,714 to 6,446 (4,388), and `chunked` 9,194
+    to 4,610 (3,232).
+  - The numbers in `socket` come from a table for each system. Many were
+    wrong before. On Linux, `AF_INET6` was 30, macOS's number; on macOS,
+    setting `IP_TTL` or `TCP_KEEPIDLE` set another option without a word;
+    and on Windows nearly every option was wrong, and an unknown one was
+    ignored. CPython's own socket tests skip 244 fewer tests now.
+  - Faults fixed on Windows. `os.add_dll_directory` had been missing at
+    start-up since batch 161, so NumPy and other packages couldn't load
+    their libraries. `os.path.samefile` said yes to any two files, because
+    `os.stat` had no file numbers. `os.open` with a mode failed.
+    `WindowsError` was missing, and so were `closesocket`, `send`, and
+    `recv` for multiprocessing. A test compared a C `long` with a 64-bit
+    number and didn't compile.
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over
   CPython's.

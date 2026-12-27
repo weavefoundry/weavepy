@@ -27643,6 +27643,20 @@ unsafe extern "C" fn h_call_ctor(
                 }
             }
         }
+        // An `itertools` class's (`islice(it, n)`), whose adapter is built
+        // with no code run: here, ahead of the constructor's shapes.
+        if let Object::Type(t) = &*s.stack.add(len as usize - argc - 2) {
+            if t.lazy_ctor.get() != 0 && !t.flags.is_builtin && !s.sw.is_null() {
+                let start = len as usize - argc - 2;
+                let ops = std::slice::from_raw_parts(s.stack.add(start), argc + 2);
+                if let Some(v) = Interpreter::core_native_ctor_kw(ops, argc, false) {
+                    crate::release_operands(&*s.interp, s.stack.add(start), argc + 2);
+                    s.stack.add(start).write(v);
+                    s.len = start + 1;
+                    return 0;
+                }
+            }
+        }
         // A builtin type's call (`int(text)`, `range(n)`, `ValueError(m)`)
         // whose construction runs no code, in place as `h_call_type` makes
         // it: the site was compiled before the core loop noted the type
@@ -27666,9 +27680,9 @@ unsafe extern "C" fn h_call_ctor(
                 let args = std::slice::from_raw_parts(s.stack.add(first), len as usize - first);
                 let interp = &*s.interp;
                 // (A generator is no pure constructor's: `list(x for x in
-                // xs)` goes straight to the lane below.)
-                let gen_arg =
-                    matches!(args, [Object::Generator(_)]) && Interpreter::core_container_class(t);
+                // xs)` goes straight to the lane below, as an `islice`
+                // does.)
+                let gen_arg = lane_drains(args) && Interpreter::core_container_class(t);
                 if let Some(v) = (!gen_arg)
                     .then(|| {
                         interp
@@ -27727,6 +27741,22 @@ unsafe extern "C" fn h_call_ctor(
             }
         }
         h_call(st, code, ext, pc, len)
+    }
+}
+
+/// Whether the one argument of a container's call is a generator or an
+/// `islice`, which no pure constructor takes and [`type_lane_direct`]
+/// drains.
+#[inline]
+fn lane_drains(args: &[Object]) -> bool {
+    match args {
+        [Object::Generator(_)] => true,
+        // SAFETY: a read that runs no code, ending with the test.
+        [Object::LazyIter(l)] => matches!(
+            unsafe { l.state.peek() },
+            Some(crate::object::LazyIterKind::Islice { .. })
+        ),
+        _ => false,
     }
 }
 
@@ -32365,8 +32395,7 @@ unsafe extern "C" fn h_call_type(
             }
             // (A generator is no pure constructor's: `list(x for x in xs)`
             // goes straight to the lane below.)
-            let gen_arg = matches!(args, [Object::Generator(_)])
-                && Interpreter::core_container_class(&site.cls);
+            let gen_arg = lane_drains(args) && Interpreter::core_container_class(&site.cls);
             if let Some(v) = quick.or_else(|| {
                 // A class with a native constructor of its own
                 // (`OrderedDict()`, `itemgetter(1)`, `defaultdict(list)`).

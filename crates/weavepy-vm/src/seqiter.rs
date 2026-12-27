@@ -307,6 +307,63 @@ impl Interpreter {
         None
     }
 
+    /// [`Self::lazy_core_next`] of an adapter's source, itself an adapter,
+    /// out of line.
+    #[inline(never)]
+    fn nested_core_next(&self, l: &Rc<PyLazyIter>) -> Option<Option<Object>> {
+        self.lazy_core_next(l)
+    }
+
+    /// Whether [`Self::pure_callback`] is likely to take every item of an
+    /// adapter's `func`: a leaf builtin or built-in method, or a Python
+    /// function that is a pure leaf.
+    #[cfg(feature = "jit")]
+    fn callback_settled(&self, func: &Object) -> bool {
+        match func {
+            Object::Builtin(b) => self.leaf_call_kind(b).is_some(),
+            Object::BoundMethod(bm) if !bm.redispatch_descriptor => match &bm.function {
+                Object::Builtin(b) => self.leaf_call_kind(b).is_some(),
+                _ => false,
+            },
+            // SAFETY: a function's code is only replaced under the GIL, and
+            // the reference ends here.
+            Object::Function(f) => crate::code_is_pure_leaf(unsafe { &*f.code.as_ptr() }),
+            _ => false,
+        }
+    }
+
+    /// The step of an `islice` or `chain` that the plain state machines
+    /// don't take: over an adapter of its own whose step runs no code
+    /// (`islice(map(f, xs), 0, None, 2)`, nothing to skip and the stop not
+    /// reached), or over a Python iterator (see [`Self::lazy_python_item`]).
+    #[inline(never)]
+    fn lazy_wrapped_item(&self, l: &Rc<PyLazyIter>) -> Option<Option<Object>> {
+        // SAFETY: the source's step runs no code that could reach the
+        // adapter; the view ends with this call.
+        if let Some(LazyIterKind::Islice {
+            source: Object::LazyIter(inner),
+            next_idx,
+            pos,
+            stop,
+            step,
+            done: false,
+        }) = unsafe { l.state.peek_mut() }
+        {
+            if pos != next_idx || stop.is_some_and(|s| *pos >= s) {
+                return None;
+            }
+            // (Its end is the general step's, which lets the source go.)
+            let v = self.nested_core_next(inner)??;
+            *pos += 1;
+            *next_idx = next_idx.saturating_add(*step);
+            if let Some(s) = *stop {
+                *next_idx = (*next_idx).min(s);
+            }
+            return Some(Some(v));
+        }
+        self.lazy_python_item(l).map(Some)
+    }
+
     /// The next item of an `islice` over an instance that iterates by a
     /// Python `__next__`, or of a `chain` whose current source is one (see
     /// [`Self::quiet_item`]). `None` for any other adapter, and for a step
@@ -437,8 +494,13 @@ impl Interpreter {
                 });
                 if let Some((f, mut all)) = parts {
                     all.push(v);
-                    if let Some(r) = self.pure_callback(&f, &all, true) {
-                        return Ok(r);
+                    if pure_callback_maybe(&f) {
+                        if let Some(r) = self.pure_callback(&f, &all, true) {
+                            return Ok(r);
+                        }
+                    }
+                    if let Some(r) = self.lean_callback_of(&f, &all, false) {
+                        return r;
                     }
                     return self.call(&f, &all, &[], globals);
                 }
@@ -518,7 +580,7 @@ impl Interpreter {
 
     /// Whether calling `inst` is `functools.partial`'s own native
     /// `__call__` (its class is `partial` or a subclass that keeps it).
-    fn is_plain_partial(inst: &crate::types::PyInstance) -> bool {
+    pub(crate) fn is_plain_partial(inst: &crate::types::PyInstance) -> bool {
         Self::instance_call_native(inst)
             .is_some_and(|b| crate::stdlib::functools_mod::is_partial_call(&b))
     }
@@ -805,6 +867,18 @@ impl Interpreter {
                 let (b, src) = (b.clone(), src.clone());
                 let kind = self.leaf_call_kind(&b)?;
                 return Some(self.starmap_leaf_cursor_drain(&b, kind, &src, out) == Some(true));
+            }
+            // `list(islice(it, n))`, its end too.
+            LazyIterKind::Islice {
+                stop: Some(_),
+                done: false,
+                ..
+            } => {
+                let taken = out.len();
+                if islice_drain(l, out) {
+                    return Some(true);
+                }
+                return (out.len() > taken).then_some(false);
             }
             // (A `chain`'s bulk copy is `seq_drain`'s.)
             LazyIterKind::Map { .. }
@@ -4947,11 +5021,46 @@ pub(crate) fn lazy_gen_lane(l: &PyLazyIter, nested: bool) -> GenLane {
     lane
 }
 
+/// Whether `l` is a `chain` whose iterable at hand, and those left to it,
+/// are plain containers and their cursors.
+#[cfg(feature = "jit")]
+fn chain_without_generators(l: &PyLazyIter) -> bool {
+    let container = |s: &Object| {
+        matches!(
+            s,
+            Object::Iter(_)
+                | Object::List(_)
+                | Object::Tuple(_)
+                | Object::Str(_)
+                | Object::Range(_)
+                | Object::Dict(_)
+                | Object::Set(_)
+                | Object::FrozenSet(_)
+        )
+    };
+    // SAFETY (both views): reads that run no code, ending with this call.
+    let Some(LazyIterKind::Chain { source, active }) = (unsafe { l.state.peek() }) else {
+        return false;
+    };
+    let rest = match source {
+        None => true,
+        Some(Object::Iter(c)) => match unsafe { c.peek() } {
+            Some(PyIterator::Tuple { items, index }) => items
+                .get(*index..)
+                .is_none_or(|left| left.len() <= 16 && left.iter().all(container)),
+            _ => false,
+        },
+        Some(_) => false,
+    };
+    rest && active.as_ref().is_none_or(container)
+}
+
 /// Mark `l`, which no generator lane took, as one none ever takes when
 /// that is settled by its sources (see [`PyLazyIter::no_gen_lane`]):
 /// none is a generator, and any that is itself an adapter is so marked.
-/// A `chain` isn't settled (its iterable changes), nor is a put-back
-/// wrapper.
+/// A `chain` is settled once what it holds and the iterables left to it
+/// are plain containers and their cursors (`chain(iterator, padding)`); any
+/// other's iterable changes, and a put-back wrapper's isn't looked at.
 #[cfg(feature = "jit")]
 #[cold]
 #[inline(never)]
@@ -4959,12 +5068,17 @@ fn note_no_gen_lane(l: &PyLazyIter) {
     use std::sync::atomic::Ordering::Relaxed;
     let plain = |s: &Object| match s {
         Object::Generator(_) => false,
-        Object::LazyIter(inner) => inner.no_gen_lane.load(Relaxed),
+        // (A chain's own steps don't come here: `lazy_gen_lane` answers
+        // them by the iterable at hand.)
+        Object::LazyIter(inner) => {
+            inner.no_gen_lane.load(Relaxed) || chain_without_generators(inner)
+        }
         _ => true,
     };
     // SAFETY: a read that runs no code, ending with the match.
     let settled = match unsafe { l.state.peek() } {
-        None | Some(LazyIterKind::Chain { .. } | LazyIterKind::Ahead { .. }) => false,
+        None | Some(LazyIterKind::Ahead { .. }) => false,
+        Some(LazyIterKind::Chain { .. }) => chain_without_generators(l),
         Some(LazyIterKind::Map { iters, .. } | LazyIterKind::Zip { iters, .. }) => {
             iters.iter().all(plain)
         }
@@ -6438,10 +6552,19 @@ fn islice_drain(l: &PyLazyIter, out: &mut Vec<Object>) -> bool {
             if *pos >= *next_idx && *pos >= *stop {
                 break;
             }
-            match lazy_hot_step_in_line(st) {
-                Some(v) => out.push(v),
-                None => return false,
+            if let Some(v) = lazy_hot_step_in_line(st) {
+                out.push(v);
+                continue;
             }
+            // (The source at its end first: the end too, where letting
+            // its sequence go runs nothing.)
+            let LazyIterKind::Islice { source, .. } = st else {
+                return false;
+            };
+            if cursor_end_quietly(source).is_none() {
+                return false;
+            }
+            break;
         }
         let LazyIterKind::Islice { source, done, .. } = st else {
             return false;
@@ -6524,6 +6647,41 @@ fn ready_next(it: &Object) -> Option<Object> {
         return None;
     }
     src_step(it)
+}
+
+/// Whether `l` is an `islice` or a one-source `map` over an adapter that
+/// the steps which run no code don't step for it (see
+/// `Interpreter::lazy_layer_step`): any but the plain state machines and
+/// `groupby`'s groups.
+#[inline(always)]
+pub(crate) fn lazy_layered(l: &PyLazyIter) -> bool {
+    // SAFETY (both views): reads that run no code, ending with the test.
+    let src = match unsafe { l.state.peek() } {
+        Some(LazyIterKind::Islice { source, .. }) => source,
+        Some(LazyIterKind::Map {
+            iters,
+            strict: false,
+            ..
+        }) => match iters.as_slice() {
+            [src] => src,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let Object::LazyIter(inner) = src else {
+        return false;
+    };
+    let map = matches!(unsafe { l.state.peek() }, Some(LazyIterKind::Map { .. }));
+    match unsafe { inner.state.peek() } {
+        Some(LazyIterKind::Grouper { .. }) | None => false,
+        Some(
+            LazyIterKind::Islice { .. }
+            | LazyIterKind::Chain { .. }
+            | LazyIterKind::Count { .. }
+            | LazyIterKind::Cycle { .. },
+        ) => map,
+        Some(_) => true,
+    }
 }
 
 /// Whether `l` is a `zip`, `map`, `filter` or `enumerate` with a generator
@@ -8201,6 +8359,10 @@ pub(crate) fn type_site_quick(cls: &Rc<TypeObject>) -> Option<fn(&Object) -> Opt
             Object::Range(r) if !crate::stdlib::tracemalloc_real::is_tracking() => Some(
                 Object::new_tuple(crate::object::range_int_list(r, 1 << 20)?),
             ),
+            // (`tuple(window)` of a deque.)
+            Object::Instance(_) if !crate::stdlib::tracemalloc_real::is_tracking() => {
+                crate::stdlib::collections_native::deque_with_items(x, Object::tuple_from_slice)
+            }
             _ => None,
         }
     }
@@ -8214,6 +8376,7 @@ pub(crate) fn type_site_quick(cls: &Rc<TypeObject>) -> Option<fn(&Object) -> Opt
                 | Object::FrozenSet(_)
                 | Object::DictView(_)
                 | Object::Range(_)
+                | Object::Instance(_)
         ) || crate::stdlib::tracemalloc_real::is_tracking()
             || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
             || crate::gc_trace::auto_collect_due()
@@ -8226,6 +8389,10 @@ pub(crate) fn type_site_quick(cls: &Rc<TypeObject>) -> Option<fn(&Object) -> Opt
             Object::List(l) => crate::object::cloned_vec(unsafe { l.peek() }?),
             // (`list(range(n))`: a range of machine ints.)
             Object::Range(r) => crate::object::range_int_list(r, 1 << 20)?,
+            // (`list(d)` of a deque.)
+            Object::Instance(_) => {
+                crate::stdlib::collections_native::deque_with_items(x, crate::object::cloned_vec)?
+            }
             _ => plain_contents(x)?,
         };
         Some(crate::gc_trace::built_list(items))
@@ -11271,6 +11438,14 @@ impl MapCall {
     }
 }
 
+/// Whether the registered fast half `f` only reads its operands, so that a
+/// caller may yet decline after it: a membership test's or a dictionary
+/// look-up's.
+fn fast_only_reads(f: crate::leaf_builtins::Fast) -> bool {
+    let is = |g: crate::leaf_builtins::Fast| std::ptr::fn_addr_eq(f, g);
+    is(crate::builtins::contains_leaf) || is(crate::builtins::dict_getitem_leaf)
+}
+
 /// Whether [`Interpreter::pure_callback`] could run `func` at all: not a
 /// Python function (or a method over one) whose code isn't a pure leaf,
 /// one load where that verdict is recorded.
@@ -11297,6 +11472,15 @@ pub(crate) fn pure_callback_maybe(func: &Object) -> bool {
     // reference ends here.
     let code = unsafe { &*f.code.as_ptr() };
     crate::code_is_pure_leaf(code) || crate::code_forwards(code) || crate::code_reads_part(code)
+}
+
+/// Whether `l` is a `groupby` group's iterator.
+fn is_grouper(l: &PyLazyIter) -> bool {
+    // SAFETY: a read that runs no code, ending with the test.
+    matches!(
+        unsafe { l.state.peek() },
+        Some(LazyIterKind::Grouper { .. })
+    )
 }
 
 impl Interpreter {
@@ -11433,6 +11617,10 @@ impl Interpreter {
         effects: bool,
     ) -> Option<Object> {
         let admit = |kind: LeafKind| -> Option<LeafKind> {
+            // (`filter(seen.__contains__, xs)`: a half that only reads.)
+            if matches!(kind, LeafKind::Fast(f) if fast_only_reads(f)) {
+                return Some(kind);
+            }
             let effect = matches!(
                 kind,
                 LeafKind::ListAppend
@@ -11508,35 +11696,33 @@ impl Interpreter {
                     }
                     self.leaf_builtin_call(kind, b, &call[..=args.len()])?.ok()
                 }
-                // `d.get` of a dict subclass's instance that reads as its
-                // payload does (`max(counts, key=counts.get)`): the
-                // payload's own.
-                Object::Builtin(b) if b.binds_instance => {
-                    let payload = Interpreter::plain_dict_payload(&bm.receiver)?;
-                    let kind = match self.leaf_call_kind(b)? {
-                        kind @ LeafKind::DictGet => kind,
-                        _ => return None,
-                    };
-                    let call = match args {
-                        [a] => [Object::Dict(payload.clone()), a.clone()],
-                        _ => return None,
-                    };
-                    self.leaf_builtin_call(kind, b, &call)?.ok()
-                }
-                // A leaf method's fast half bound to an instance of a
-                // built-in subclass (`map(_Quoter(dict).__getitem__, bs)` in
-                // `urllib.parse.quote`), which settles what it can natively.
                 Object::Builtin(b)
                     if b.binds_instance && matches!(bm.receiver, Object::Instance(_)) =>
                 {
-                    let LeafKind::Fast(f) = admit(self.leaf_call_kind(b)?)? else {
+                    let [a] = args else {
                         return None;
                     };
-                    let call = match args {
-                        [a] => [bm.receiver.clone(), a.clone()],
-                        _ => return None,
-                    };
-                    f(&call)?.ok()
+                    match self.leaf_call_kind(b)? {
+                        // `d.get` of a dict subclass's instance that reads as
+                        // its payload does (`max(counts, key=counts.get)`):
+                        // the payload's own.
+                        kind @ LeafKind::DictGet => {
+                            let payload = Interpreter::plain_dict_payload(&bm.receiver)?;
+                            let call = [Object::Dict(payload.clone()), a.clone()];
+                            self.leaf_builtin_call(kind, b, &call)?.ok()
+                        }
+                        // A leaf method's fast half bound to an instance of
+                        // a built-in subclass (`map(_Quoter(dict).__getitem__,
+                        // bs)` in `urllib.parse.quote`), which settles what
+                        // it can natively, or a method that is a leaf whole
+                        // (`map(window.append, xs)` of a deque).
+                        kind @ (LeafKind::Fast(_) | LeafKind::Opaque) => {
+                            let kind = admit(kind)?;
+                            let call = [bm.receiver.clone(), a.clone()];
+                            self.leaf_builtin_call(kind, b, &call)?.ok()
+                        }
+                        _ => None,
+                    }
                 }
                 _ => None,
             },
@@ -13054,7 +13240,7 @@ impl Interpreter {
             | LazyIterKind::Cycle { .. } => match lazy_hot_step(st) {
                 Some(v) => Some(Some(v)),
                 None => match itertools_pure_next(l) {
-                    None => self.lazy_python_item(l).map(Some),
+                    None => self.lazy_wrapped_item(l),
                     r => r,
                 },
             },
@@ -13179,6 +13365,7 @@ impl Interpreter {
             {
                 None
             }
+            // (A strict `map` of one source ends as any other does.)
             LazyIterKind::Map { func, iters, .. } => match iters.as_slice() {
                 [src @ Object::Iter(c)] => {
                     let Some(v) = cursor_peek(c) else {
@@ -13198,13 +13385,33 @@ impl Interpreter {
                 // `map(f, values)` over a `groupby` group (`statistics`'
                 // `_sum`): the group's next value held by its parent, then
                 // taken once the callback has run.
-                [Object::LazyIter(g)] => {
+                [Object::LazyIter(g)] if is_grouper(g) => {
                     let Some(v) = self.grouper_peek(g)? else {
                         return Some(None);
                     };
                     let r = self.pure_callback_fn(func, std::slice::from_ref(&v), true)?;
                     grouper_take(g);
                     Some(Some(r))
+                }
+                // Over another adapter whose step runs no code
+                // (`map(window.append, chain(it, padding))`): its item
+                // taken, and put back ahead of it for a call that declines
+                // after all.
+                #[cfg(feature = "jit")]
+                [Object::LazyIter(inner)] if self.callback_settled(func) => {
+                    let Some(v) = self.nested_core_next(inner)? else {
+                        return Some(None);
+                    };
+                    match self.pure_callback_fn(func, std::slice::from_ref(&v), true) {
+                        Some(r) => {
+                            self.release_item(v);
+                            Some(Some(r))
+                        }
+                        None => {
+                            put_ahead(&mut iters[0], v);
+                            None
+                        }
+                    }
                 }
                 _ => None,
             },
@@ -13692,9 +13899,10 @@ impl Interpreter {
         };
         let called = match self.kept_callback(&callable, &[]) {
             Some(r) => Err(r),
-            None => self
-                .pure_callback_fn(&callable, &[], true)
-                .ok_or_else(|| self.call(&callable, &[], &[], globals)),
+            None => self.pure_callback_fn(&callable, &[], true).ok_or_else(|| {
+                self.lean_callback_of(&callable, &[], false)
+                    .unwrap_or_else(|| self.call(&callable, &[], &[], globals))
+            }),
         };
         let v = match called {
             Ok(v) => v,

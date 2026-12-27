@@ -462,7 +462,47 @@ class _wrap_close:
         return iter(self._stream)
 
 
+class _AddedDllDirectory:
+    def __init__(self, path, cookie, remove_dll_directory):
+        self.path = path
+        self._cookie = cookie
+        self._remove_dll_directory = remove_dll_directory
+
+    def close(self):
+        self._remove_dll_directory(self._cookie)
+        self.path = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def __repr__(self):
+        if self.path:
+            return "<AddedDllDirectory({!r})>".format(self.path)
+        return "<AddedDllDirectory()>"
+
+
+def add_dll_directory(path):
+    """Add a path to the DLL search path.
+
+    This search path is used when resolving dependencies for imported
+    extension modules (the module itself is resolved through sys.path),
+    and also by ctypes.
+
+    Remove the directory by calling close() on the returned object or
+    using it in a with statement.
+    """
+    cookie = _os._add_dll_directory(path)
+    return _AddedDllDirectory(path, cookie, _os._remove_dll_directory)
+
+
 def _install_helpers():
+    if _os.name == 'nt':
+        _AddedDllDirectory.__module__ = add_dll_directory.__module__ = 'os'
+        _os._AddedDllDirectory = _AddedDllDirectory
+        _os.add_dll_directory = add_dll_directory
     _os.removedirs = removedirs
     _os.renames = renames
     # Native get_exec_path ignores its ``env`` argument; the os.py port honours

@@ -2344,9 +2344,10 @@ fn os_open_stub(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
     let p = path_arg_or_kw(args, 0, "path", kwargs, "open")?;
     let flags = int_arg_or_kw(args, 1, "flags", kwargs)
         .ok_or_else(|| crate::error::type_error("open() flags must be an int".to_owned()))?;
-    // `mode` feeds the CRT pmode (only `_S_IREAD`/`_S_IWRITE` matter); CPython
-    // passes it through untranslated.
-    let mode = int_arg_or_kw(args, 2, "mode", kwargs).unwrap_or(0o777) as i32;
+    // `mode` feeds the CRT's pmode, where only `_S_IREAD` and `_S_IWRITE`
+    // count. CPython's `_wopen` passes over the other bits; `_wsopen_s`
+    // refuses them (`EINVAL`).
+    let mode = int_arg_or_kw(args, 2, "mode", kwargs).unwrap_or(0o777) as i32 & 0o600;
     // No `openat` on NT — CPython rejects a non-None `dir_fd` the same way.
     reject_dir_fd(kwargs, "open")?;
     if p.as_bytes().contains(&0) {
@@ -2642,13 +2643,88 @@ fn os_stat_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
         }
     }
     let p = first_path(args, "stat")?;
-    let meta = if dir_entry_follow(kwargs) {
-        std::fs::metadata(&p)
+    stat_path(&p, dir_entry_follow(kwargs)).map_err(|e| path_io_err(&e, args.first(), &p))
+}
+
+/// The `stat_result` of what `path` names: of a link itself unless `follow`.
+#[cfg(not(windows))]
+fn stat_path(path: &str, follow: bool) -> std::io::Result<Object> {
+    let meta = if follow {
+        std::fs::metadata(path)
     } else {
-        std::fs::symlink_metadata(&p)
-    }
-    .map_err(|e| path_io_err(&e, args.first(), &p))?;
+        std::fs::symlink_metadata(path)
+    }?;
     Ok(stat_result_from_meta(&meta))
+}
+
+/// The same on Windows, where a file's identity (`st_dev`, `st_ino`) comes
+/// from an open handle: one open serves both. What can't be opened for its
+/// attributes (`pagefile.sys`) has the directory's word for the rest.
+#[cfg(windows)]
+fn stat_path(path: &str, follow: bool) -> std::io::Result<Object> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem as fs;
+    let link = if follow {
+        0
+    } else {
+        fs::FILE_FLAG_OPEN_REPARSE_POINT
+    };
+    let runs = [".exe", ".bat", ".cmd", ".com"].iter().any(|suffix| {
+        path.len() >= 4 && path.as_bytes()[path.len() - 4..].eq_ignore_ascii_case(suffix.as_bytes())
+    });
+    let opened = std::fs::OpenOptions::new()
+        .access_mode(fs::FILE_READ_ATTRIBUTES)
+        .custom_flags(fs::FILE_FLAG_BACKUP_SEMANTICS | link)
+        .open(path);
+    if let Ok(file) = opened {
+        // SAFETY: the handle is open as long as `file` is.
+        match unsafe { fs::GetFileType(file.as_raw_handle()) } {
+            fs::FILE_TYPE_PIPE => return Ok(stat_result_synthetic(0o010_666)),
+            fs::FILE_TYPE_CHAR => return Ok(stat_result_synthetic(0o020_666)),
+            _ => {}
+        }
+        if let Ok(meta) = file.metadata() {
+            return Ok(stat_result_from_meta(&meta, &FileId::of(&file), runs));
+        }
+    }
+    let meta = if follow {
+        std::fs::metadata(path)
+    } else {
+        std::fs::symlink_metadata(path)
+    }?;
+    Ok(stat_result_from_meta(&meta, &FileId::default(), runs))
+}
+
+/// What tells one file from another on Windows, which `Metadata` doesn't
+/// give out: with zeros, `os.path.samefile` said yes of any two files.
+#[cfg(windows)]
+#[derive(Default)]
+struct FileId {
+    dev: i64,
+    ino: i64,
+    links: i64,
+}
+
+#[cfg(windows)]
+impl FileId {
+    fn of(file: &std::fs::File) -> Self {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        // SAFETY: the structure is plain numbers, for which zeros will do.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: the handle is open as long as `file` is.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0 {
+            return Self::default();
+        }
+        Self {
+            dev: i64::from(info.dwVolumeSerialNumber),
+            ino: (i64::from(info.nFileIndexHigh) << 32) | i64::from(info.nFileIndexLow),
+            links: i64::from(info.nNumberOfLinks),
+        }
+    }
 }
 
 /// `os.strerror(code)` — the OS message for an `errno`. The Rust formatter
@@ -2738,7 +2814,7 @@ fn os_fstat(args: &[Object]) -> Result<Object, RuntimeError> {
                 let meta = view
                     .metadata()
                     .map_err(|e| crate::error::io_error_to_py(&e))?;
-                Ok(stat_result_from_meta(&meta))
+                Ok(stat_result_from_meta(&meta, &FileId::of(&view), false))
             }
         }
     }
@@ -2789,8 +2865,7 @@ fn os_lstat_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, R
     #[cfg(not(unix))]
     reject_dir_fd(kwargs, "lstat")?;
     let p = first_path(args, "lstat")?;
-    let meta = std::fs::symlink_metadata(&p).map_err(|e| path_io_err(&e, args.first(), &p))?;
-    Ok(stat_result_from_meta(&meta))
+    stat_path(&p, false).map_err(|e| path_io_err(&e, args.first(), &p))
 }
 
 /// Finish a Rust-built `stat_result`: give the instance its native 10-slot
@@ -3033,138 +3108,78 @@ fn stat_result_from_meta(meta: &std::fs::Metadata) -> Object {
     Object::Instance(Rc::new(inst))
 }
 
-#[cfg(not(unix))]
-fn stat_result_from_meta(meta: &std::fs::Metadata) -> Object {
+#[cfg(windows)]
+fn stat_result_from_meta(meta: &std::fs::Metadata, id: &FileId, runs: bool) -> Object {
     use crate::types::PyInstance;
-    let ty = stat_result_type();
-    let inst = PyInstance::new(ty);
+    use std::os::windows::fs::MetadataExt;
+    let inst = PyInstance::new(stat_result_type());
     let mut d = StatFields(Vec::with_capacity(24));
-    // On Unix the OS already encodes the full `st_mode` — file-type bits
-    // (S_IFREG / S_IFDIR / S_IFCHR / S_IFBLK / S_IFLNK / S_IFIFO / S_IFSOCK)
-    // *and* permissions — so use it verbatim; otherwise char/block devices,
-    // fifos, and sockets would all misclassify (e.g. `/dev/null` showing up
-    // as a symlink). Off Unix we synthesize from the coarse `is_dir`/
-    // `is_file` shape plus a best-effort permission guess.
-    #[cfg(unix)]
-    let mode: i64 = {
-        use std::os::unix::fs::MetadataExt;
-        i64::from(meta.mode())
+    // `attributes_to_mode`, and the names that `stat` finds executable.
+    let kind = if meta.is_symlink() {
+        0o120_000
+    } else if meta.is_dir() {
+        0o040_111
+    } else if runs {
+        0o100_111
+    } else {
+        0o100_000
     };
-    #[cfg(not(unix))]
-    let mode: i64 = {
-        let kind_bits: i64 = if meta.is_dir() {
-            0o040_000
-        } else if meta.is_file() {
-            0o100_000
-        } else {
-            0o120_000
-        };
-        let perm_bits: i64 = if meta.is_dir() {
-            0o755
-        } else if meta.permissions().readonly() {
+    let mode = kind
+        | if meta.permissions().readonly() {
             0o444
         } else {
-            0o644
+            0o666
         };
-        kind_bits | perm_bits
-    };
-    d.insert("st_size", Object::Int(meta.len() as i64));
     d.insert("st_mode", Object::Int(mode));
-    // On Unix derive the float `st_*time` straight from the integer
-    // nanosecond fields below, so `st_atime` and `st_atime_ns` describe the
-    // *same* instant (CPython invariant: `test_stat_attributes` checks they
-    // agree to within tens of microseconds). Using `Metadata::accessed()` —
-    // a separately-rounded `SystemTime` — drifts from the raw `atime_nsec`.
-    #[cfg(unix)]
-    let (atime, mtime, ctime) = {
-        use std::os::unix::fs::MetadataExt;
-        let ns = |s: i64, n: i64| (s as f64) + (n as f64) * 1e-9;
-        (
-            ns(meta.atime(), meta.atime_nsec()),
-            ns(meta.mtime(), meta.mtime_nsec()),
-            ns(meta.ctime(), meta.ctime_nsec()),
-        )
-    };
-    #[cfg(not(unix))]
-    let (atime, mtime, ctime) = {
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0.0_f64, |d| d.as_secs_f64());
-        let atime = meta
-            .accessed()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0.0_f64, |d| d.as_secs_f64());
-        let ctime = meta
-            .created()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(mtime, |d| d.as_secs_f64());
-        (atime, mtime, ctime)
-    };
-    d.insert("st_mtime", Object::Float(mtime));
-    d.insert("st_atime", Object::Float(atime));
-    d.insert("st_ctime", Object::Float(ctime));
-    // The remaining fields come straight from the OS `stat(2)` record on
-    // Unix. Real `st_ino`/`st_dev` are essential: `posixpath.samefile`/
-    // `samestat` compare exactly those two, so leaving them 0 made every
-    // file look identical. The `_ns` integer times, `st_blocks`,
-    // `st_blksize`, and `st_rdev` round out CPython's `stat_result`
-    // struct-sequence (RFC 0038 WS-B).
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        d.insert("st_ino", Object::Int(meta.ino() as i64));
-        d.insert("st_dev", Object::Int(meta.dev() as i64));
-        d.insert("st_nlink", Object::Int(meta.nlink() as i64));
-        d.insert("st_uid", Object::Int(i64::from(meta.uid())));
-        d.insert("st_gid", Object::Int(i64::from(meta.gid())));
-        d.insert("st_rdev", Object::Int(meta.rdev() as i64));
-        d.insert("st_blocks", Object::Int(meta.blocks() as i64));
-        d.insert("st_blksize", Object::Int(meta.blksize() as i64));
-        d.insert(
-            "st_mtime_ns",
-            Object::Int(meta.mtime() * 1_000_000_000 + meta.mtime_nsec()),
-        );
-        d.insert(
-            "st_atime_ns",
-            Object::Int(meta.atime() * 1_000_000_000 + meta.atime_nsec()),
-        );
-        d.insert(
-            "st_ctime_ns",
-            Object::Int(meta.ctime() * 1_000_000_000 + meta.ctime_nsec()),
-        );
+    d.insert("st_size", Object::Int(meta.len() as i64));
+    d.insert("st_ino", Object::Int(id.ino));
+    d.insert("st_dev", Object::Int(id.dev));
+    d.insert("st_nlink", Object::Int(id.links));
+    for name in ["st_uid", "st_gid", "st_rdev", "st_blocks", "st_reparse_tag"] {
+        d.insert(name, Object::Int(0));
     }
-    #[cfg(not(unix))]
-    {
-        d.insert("st_ino", Object::Int(0));
-        d.insert("st_dev", Object::Int(0));
-        d.insert("st_nlink", Object::Int(1));
-        d.insert("st_uid", Object::Int(0));
-        d.insert("st_gid", Object::Int(0));
-        d.insert("st_rdev", Object::Int(0));
-        d.insert("st_blocks", Object::Int(0));
-        d.insert("st_blksize", Object::Int(4096));
-        let mtime_ns = (mtime * 1e9) as i64;
-        d.insert("st_mtime_ns", Object::Int(mtime_ns));
-        d.insert("st_atime_ns", Object::Int((atime * 1e9) as i64));
-        d.insert("st_ctime_ns", Object::Int((ctime * 1e9) as i64));
+    d.insert("st_blksize", Object::Int(4096));
+    // Windows counts tenths of microseconds from 1601.
+    let ns = |ticks: u64| (ticks as i64 - 116_444_736_000_000_000).wrapping_mul(100);
+    for (name, name_ns, ticks) in [
+        ("st_mtime", "st_mtime_ns", meta.last_write_time()),
+        ("st_atime", "st_atime_ns", meta.last_access_time()),
+        ("st_ctime", "st_ctime_ns", meta.creation_time()),
+    ] {
+        let ns = ns(ticks);
+        d.insert(name, Object::Float(ns as f64 * 1e-9));
+        d.insert(name_ns, Object::Int(ns));
     }
-    // Windows-only extras CPython adds to `stat_result` (posixmodule.c's
-    // `STRUCT_STAT` under `MS_WINDOWS`): the raw `dwFileAttributes` word —
-    // `ntpath.isjunction`/`stat.FILE_ATTRIBUTE_*` consumers read it — and the
-    // reparse tag (0 here: `std::fs::Metadata` doesn't surface the tag, and 0
-    // is what CPython reports for non-reparse-point files).
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        d.insert(
-            "st_file_attributes",
-            Object::Int(i64::from(meta.file_attributes())),
-        );
-        d.insert("st_reparse_tag", Object::Int(0));
+    d.insert(
+        "st_file_attributes",
+        Object::Int(i64::from(meta.file_attributes())),
+    );
+    stat_fields_finish(&inst, d);
+    Object::Instance(Rc::new(inst))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn stat_result_from_meta(meta: &std::fs::Metadata) -> Object {
+    use crate::types::PyInstance;
+    let inst = PyInstance::new(stat_result_type());
+    let mut d = StatFields(Vec::with_capacity(24));
+    let mode = if meta.is_dir() { 0o040_755 } else { 0o100_644 };
+    d.insert("st_mode", Object::Int(mode));
+    d.insert("st_size", Object::Int(meta.len() as i64));
+    for name in [
+        "st_ino",
+        "st_dev",
+        "st_nlink",
+        "st_uid",
+        "st_gid",
+        "st_mtime_ns",
+        "st_atime_ns",
+        "st_ctime_ns",
+    ] {
+        d.insert(name, Object::Int(0));
+    }
+    for name in ["st_mtime", "st_atime", "st_ctime"] {
+        d.insert(name, Object::Float(0.0));
     }
     stat_fields_finish(&inst, d);
     Object::Instance(Rc::new(inst))
@@ -4620,13 +4635,7 @@ fn build_dir_entry_fd(name: String, dir_fd: libc::c_int, kind: i64, inode: i64) 
 /// `DirEntry.stat(follow_symlinks=True)` — a full `stat_result` for the entry,
 /// optionally on the link itself.
 fn dir_entry_stat(fs_path: &str, follow: bool) -> Result<Object, RuntimeError> {
-    let meta = if follow {
-        std::fs::metadata(fs_path)
-    } else {
-        std::fs::symlink_metadata(fs_path)
-    }
-    .map_err(|e| crate::error::io_error_to_py_named(&e, Some(fs_path)))?;
-    Ok(stat_result_from_meta(&meta))
+    stat_path(fs_path, follow).map_err(|e| crate::error::io_error_to_py_named(&e, Some(fs_path)))
 }
 
 /// `DirEntry.inode()` — the entry's inode (lstat; `0` off Unix / on error).
@@ -4638,7 +4647,21 @@ fn dir_entry_inode(fs_path: &str) -> i64 {
             .map(|m| m.ino() as i64)
             .unwrap_or(0)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        match stat_path(fs_path, false) {
+            Ok(Object::Instance(st)) => match st
+                .dict_cell()
+                .borrow()
+                .get(&DictKey(Object::from_static("st_ino")))
+            {
+                Some(Object::Int(ino)) => *ino,
+                _ => 0,
+            },
+            _ => 0,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = fs_path;
         0

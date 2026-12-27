@@ -1437,6 +1437,22 @@ pub(crate) fn native_new_pure(
     cls: &Rc<crate::types::TypeObject>,
     args: &[Object],
 ) -> Option<Object> {
+    // `islice(it, n)`, the commonest by far, with no argument unpacked
+    // into objects of its own.
+    if let (K_ISLICE, [src, Object::Int(stop @ 0..)]) = (cls.lazy_ctor.get(), args) {
+        return Some(Object::LazyIter(Rc::new(PyLazyIter {
+            state: RefCell::new(LazyIterKind::Islice {
+                source: pure_iter(src)?.ok()?,
+                next_idx: 0,
+                pos: 0,
+                stop: Some(stop.unsigned_abs()),
+                step: 1,
+                done: false,
+            }),
+            cls: Some(cls.clone()),
+            no_gen_lane: std::sync::atomic::AtomicBool::new(false),
+        })));
+    }
     let core = native_new(
         cls.lazy_ctor.get(),
         args,

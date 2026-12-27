@@ -117,12 +117,128 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             DictKey(Object::from_static("SEM_VALUE_MAX")),
             Object::Int(NT_SEM_VALUE_MAX),
         );
+        for (name, body) in [
+            ("closesocket", nt_closesocket as fn(&[Object]) -> _),
+            ("recv", nt_recv),
+            ("send", nt_send),
+        ] {
+            d.insert(DictKey(Object::from_static(name)), nt_builtin(name, body));
+        }
     }
     Rc::new(PyModule {
         name: "_multiprocessing".to_owned(),
         filename: None,
         dict,
     })
+}
+
+#[cfg(windows)]
+fn nt_builtin(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeError>) -> Object {
+    Object::Builtin(Rc::new(BuiltinFn {
+        name,
+        binds_instance: false,
+        call: Box::new(body),
+        call_kw: None,
+    }))
+}
+
+/// A SOCKET, as `socket.detach()` gives it out.
+#[cfg(windows)]
+fn nt_socket_arg(
+    args: &[Object],
+    count: usize,
+    name: &str,
+) -> Result<windows_sys::Win32::Networking::WinSock::SOCKET, RuntimeError> {
+    if args.len() != count {
+        return Err(type_error(format!(
+            "{name}() takes exactly {count} argument{} ({} given)",
+            if count == 1 { "" } else { "s" },
+            args.len()
+        )));
+    }
+    args[0]
+        .as_i64()
+        .map(|h| h as usize as windows_sys::Win32::Networking::WinSock::SOCKET)
+        .ok_or_else(|| {
+            type_error(format!(
+                "'{}' object cannot be interpreted as an integer",
+                args[0].type_name()
+            ))
+        })
+}
+
+/// The error of the Winsock call just made. (`WSAGetLastError` has to run
+/// before the GIL is taken back.)
+#[cfg(windows)]
+fn nt_socket_error(code: i32) -> RuntimeError {
+    crate::error::io_error_to_py(&std::io::Error::from_raw_os_error(code))
+}
+
+/// `_multiprocessing.closesocket(handle)`
+#[cfg(windows)]
+fn nt_closesocket(args: &[Object]) -> Result<Object, RuntimeError> {
+    use windows_sys::Win32::Networking::WinSock as ws;
+    let handle = nt_socket_arg(args, 1, "closesocket")?;
+    // SAFETY: Winsock checks the handle.
+    let error = crate::gil::allow_threads_then(|| unsafe {
+        if ws::closesocket(handle) == 0 {
+            0
+        } else {
+            ws::WSAGetLastError()
+        }
+    });
+    if error != 0 {
+        return Err(nt_socket_error(error));
+    }
+    Ok(Object::None)
+}
+
+/// `_multiprocessing.recv(handle, size)`
+#[cfg(windows)]
+fn nt_recv(args: &[Object]) -> Result<Object, RuntimeError> {
+    use windows_sys::Win32::Networking::WinSock as ws;
+    let handle = nt_socket_arg(args, 2, "recv")?;
+    let size = args[1]
+        .as_i64()
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or_else(|| type_error("recv() size must be an int"))?;
+    if size < 0 {
+        return Err(value_error("negative size"));
+    }
+    let mut buf = vec![0u8; size as usize];
+    // SAFETY: the call writes at most `size` bytes to `buf`.
+    let (read, error) = crate::gil::allow_threads_then(|| unsafe {
+        let read = ws::recv(handle, buf.as_mut_ptr(), size, 0);
+        (read, if read < 0 { ws::WSAGetLastError() } else { 0 })
+    });
+    if read < 0 {
+        return Err(nt_socket_error(error));
+    }
+    buf.truncate(read as usize);
+    Ok(Object::new_bytes(buf))
+}
+
+/// `_multiprocessing.send(handle, data)`: how many bytes went.
+#[cfg(windows)]
+fn nt_send(args: &[Object]) -> Result<Object, RuntimeError> {
+    use windows_sys::Win32::Networking::WinSock as ws;
+    let handle = nt_socket_arg(args, 2, "send")?;
+    let data = args[1].as_bytes_view().ok_or_else(|| {
+        type_error(format!(
+            "a bytes-like object is required, not '{}'",
+            args[1].type_name()
+        ))
+    })?;
+    let size = i32::try_from(data.len()).unwrap_or(i32::MAX);
+    // SAFETY: the call reads `size` bytes of `data`.
+    let (sent, error) = crate::gil::allow_threads_then(|| unsafe {
+        let sent = ws::send(handle, data.as_ptr(), size, 0);
+        (sent, if sent < 0 { ws::WSAGetLastError() } else { 0 })
+    });
+    if sent < 0 {
+        return Err(nt_socket_error(error));
+    }
+    Ok(Object::Int(i64::from(sent)))
 }
 
 #[cfg(unix)]

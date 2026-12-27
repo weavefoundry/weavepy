@@ -1419,11 +1419,7 @@ fn leg_cext(python3: &Path, scratch: &Path, env: &[(OsString, OsString)]) -> Leg
             return Leg {
                 name: "cext",
                 status: LegStatus::Skip,
-                detail: stdout
-                    .lines()
-                    .last()
-                    .unwrap_or("no MSVC toolchain")
-                    .to_owned(),
+                detail: stdout.lines().collect::<Vec<_>>().join("; "),
             };
         }
     }
@@ -1885,6 +1881,7 @@ def msvc_env():
         "Microsoft Visual Studio", "Installer", "vswhere.exe",
     )
     if not os.path.isfile(vswhere):
+        print("no", vswhere)
         return None
     proc = subprocess.run(
         [vswhere, "-latest", "-products", "*",
@@ -1894,9 +1891,11 @@ def msvc_env():
     )
     lines = [l.strip() for l in proc.stdout.splitlines() if l.strip()]
     if proc.returncode != 0 or not lines:
+        print("vswhere:", proc.returncode, repr(proc.stdout), repr(proc.stderr))
         return None
     vcvars = os.path.join(lines[0], "VC", "Auxiliary", "Build", "vcvars64.bat")
     if not os.path.isfile(vcvars):
+        print("no", vcvars)
         return None
     # Capture the env vcvars64 sets up (setuptools' _get_vc_env trick).
     probe = subprocess.run(
@@ -1904,6 +1903,7 @@ def msvc_env():
         capture_output=True, text=True,
     )
     if probe.returncode != 0:
+        print("vcvars64:", probe.returncode, repr(probe.stdout[-300:]))
         return None
     env = {}
     for line in probe.stdout.splitlines():

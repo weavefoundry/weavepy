@@ -50,7 +50,7 @@ fn eval_int(expr: &str) -> Option<i64> {
         unsafe { weavepy_capi::errors::PyErr_Clear() };
         return None;
     }
-    let value = unsafe { weavepy_capi::numbers::PyLong_AsLong(result) };
+    let value = unsafe { weavepy_capi::numbers::PyLong_AsLongLong(result) };
     unsafe { weavepy_capi::object::Py_DecRef(result) };
     Some(value)
 }

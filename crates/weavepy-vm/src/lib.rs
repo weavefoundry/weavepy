@@ -67648,6 +67648,13 @@ impl Interpreter {
         if let Some(r) = self.lazy_core_next(l) {
             return Ok(r);
         }
+        // (An `islice` or `map` over another adapter: that one's step, then
+        // its own part.)
+        if crate::seqiter::lazy_layered(l) {
+            if let Some(r) = self.lazy_layer_step(l, globals) {
+                return r;
+            }
+        }
         self.lazy_iter_step_general(l, globals)
     }
 
@@ -67683,6 +67690,76 @@ impl Interpreter {
             GenLane::Pair => self
                 .lazy_gen_pair(l, snap_gen, dead, depth)
                 .map(|(a, b)| Object::new_tuple_array([a, b])),
+        }
+    }
+
+    /// [`Self::lazy_iter_step`]'s step of an `islice` over another
+    /// adapter with nothing to skip, or a one-source `map` over one
+    /// (`islice(map(f, chain(xs, ys)), 0, None, 1)`): the source stepped
+    /// first, holding no view of `l`, then `l`'s own part. `None`, nothing
+    /// stepped, for any other.
+    #[inline(never)]
+    fn lazy_layer_step(
+        &mut self,
+        l: &Rc<crate::object::PyLazyIter>,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Option<Result<Option<Object>, RuntimeError>> {
+        use crate::object::LazyIterKind;
+        // SAFETY: the view ends with the copy, before anything runs.
+        match unsafe { l.state.peek() }? {
+            LazyIterKind::Islice {
+                source: Object::LazyIter(src),
+                next_idx,
+                pos,
+                stop,
+                done: false,
+                ..
+            } if pos == next_idx && stop.is_none_or(|s| *pos < s) => {
+                let src = src.clone();
+                let r = self.lazy_iter_step(&src, globals);
+                // (The step may have stepped `l` itself: its state as it
+                // stands is advanced, as CPython's `islice_next` does.)
+                let old = match &mut *l.state.borrow_mut() {
+                    LazyIterKind::Islice {
+                        source,
+                        next_idx,
+                        pos,
+                        stop,
+                        step,
+                        done,
+                    } => {
+                        if matches!(r, Ok(Some(_))) {
+                            *pos += 1;
+                            *next_idx = next_idx.saturating_add(*step);
+                            if let Some(s) = *stop {
+                                *next_idx = (*next_idx).min(s);
+                            }
+                            None
+                        } else {
+                            *done = true;
+                            Some(std::mem::replace(source, Object::None))
+                        }
+                    }
+                    _ => None,
+                };
+                drop(old);
+                Some(r)
+            }
+            LazyIterKind::Map {
+                func,
+                iters,
+                strict: false,
+            } => {
+                let [Object::LazyIter(src)] = iters.as_slice() else {
+                    return None;
+                };
+                let (func, src) = (func.clone(), src.clone());
+                Some(match self.lazy_iter_step(&src, globals) {
+                    Ok(Some(v)) => self.seq_call1(&func, v, globals).map(Some),
+                    r => r,
+                })
+            }
+            _ => None,
         }
     }
 
@@ -87799,10 +87876,78 @@ impl Interpreter {
                         .ok();
                 }
             }
+            Object::Instance(_) => return self.lean_callback_of(func, args, true),
             _ => {}
         }
         #[cfg(not(feature = "jit"))]
         let _ = (func, args);
+        None
+    }
+
+    /// `func(*args)` for a native driver, of a Python function, a method
+    /// bound to one, or a plain `functools.partial` over one, with up to
+    /// four arguments in all (`iter(partial(take, 7, it), [])`): run in the
+    /// activation its last call left (see [`Self::lean_callback`]), one
+    /// kept for it from here on unless `kept` asks for one already there.
+    /// `None` for any other call, nothing done.
+    #[cfg(feature = "jit")]
+    pub(crate) fn lean_callback_of(
+        &mut self,
+        func: &Object,
+        args: &[Object],
+        kept: bool,
+    ) -> Option<Result<Object, RuntimeError>> {
+        const MOST: usize = 4;
+        let gather =
+            |f: &Object, stored: &[Object]| -> Option<(Rc<PyFunction>, [Object; MOST], usize)> {
+                let Object::Function(f) = f else {
+                    return None;
+                };
+                let n = stored.len() + args.len();
+                if n > MOST || (kept && !self.lean_kept(f)) {
+                    return None;
+                }
+                let mut all = [const { Object::Unbound }; MOST];
+                for (slot, a) in all.iter_mut().zip(stored.iter().chain(args)) {
+                    *slot = a.clone();
+                }
+                Some((f.clone(), all, n))
+            };
+        let (f, all, n) = match func {
+            Object::Function(_) => gather(func, &[])?,
+            Object::BoundMethod(bm) if !bm.redispatch_descriptor => {
+                gather(&bm.function, std::slice::from_ref(&bm.receiver))?
+            }
+            Object::Instance(inst) if Self::is_plain_partial(inst) => {
+                crate::stdlib::functools_mod::with_partial_call(inst, |f, stored, kw| {
+                    if kw.is_empty() {
+                        gather(f, stored)
+                    } else {
+                        None
+                    }
+                })?
+            }
+            _ => return None,
+        };
+        let [a, b, c, d] = all;
+        match n {
+            0 => self.lean_callback(&f, []).ok(),
+            1 => self.lean_callback(&f, [a]).ok(),
+            2 => self.lean_callback(&f, [a, b]).ok(),
+            3 => self.lean_callback(&f, [a, b, c]).ok(),
+            _ => self.lean_callback(&f, [a, b, c, d]).ok(),
+        }
+    }
+
+    /// [`Self::lean_callback_of`] without the frame JIT: no activation is
+    /// kept.
+    #[cfg(not(feature = "jit"))]
+    pub(crate) fn lean_callback_of(
+        &mut self,
+        _func: &Object,
+        _args: &[Object],
+        _kept: bool,
+    ) -> Option<Result<Object, RuntimeError>> {
         None
     }
 

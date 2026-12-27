@@ -1265,6 +1265,8 @@ impl BuiltinTypes {
             // in Python 3 (`IOError is OSError`), kept as builtin aliases.
             pair!(os_error, "IOError"),
             pair!(os_error, "EnvironmentError"),
+            #[cfg(windows)]
+            pair!(os_error, "WindowsError"),
             pair!(overflow_error, "OverflowError"),
             pair!(floating_point_error, "FloatingPointError"),
             pair!(runtime_error, "RuntimeError"),
@@ -1371,6 +1373,8 @@ impl BuiltinTypes {
             "NameError" => Some(self.name_error.clone()),
             "NotImplementedError" => Some(self.not_implemented_error.clone()),
             "OSError" | "IOError" | "EnvironmentError" => Some(self.os_error.clone()),
+            #[cfg(windows)]
+            "WindowsError" => Some(self.os_error.clone()),
             "OverflowError" => Some(self.overflow_error.clone()),
             "FloatingPointError" => Some(self.floating_point_error.clone()),
             "RuntimeError" => Some(self.runtime_error.clone()),

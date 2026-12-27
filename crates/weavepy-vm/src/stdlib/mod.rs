@@ -129,6 +129,7 @@ pub mod resource_mod;
 pub mod select_mod;
 pub mod shutil_mod;
 pub mod signal_mod;
+mod socket_constants;
 pub mod socket_mod;
 pub mod sqlite3_native;
 pub mod sre_mod;

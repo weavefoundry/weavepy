@@ -898,12 +898,12 @@ class CField:
                     "unicode string expected instead of %s instance"
                     % (_builtins.type(value).__name__,))
             nchars = finfo.size // _WCHAR
-            nul = value.find("\x00")
-            data = value if nul < 0 else value[:nul]
-            if len(data) > nchars:
-                raise ValueError("string too long")
-            raw = b"".join(ord(c).to_bytes(_WCHAR, _BO) for c in data)
-            if len(data) < nchars:
+            # (U_set: the whole string, nulls and all, unlike `s_set`.)
+            if len(value) > nchars:
+                raise ValueError("string too long (%d, maximum length %d)"
+                                 % (len(value), nchars))
+            raw = b"".join(ord(c).to_bytes(_WCHAR, _BO) for c in value)
+            if len(value) < nchars:
                 raw += (0).to_bytes(_WCHAR, _BO)
             _write_at(obj, self.byte_offset, raw)
             return
