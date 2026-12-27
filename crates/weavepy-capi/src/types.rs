@@ -3833,6 +3833,7 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
             slot_ptr = unsafe { slot_ptr.add(1) };
         }
     }
+    crate::genericalloc::adopt_named_slots_of(&mut slot_table);
 
     // ----------------------------------------------------------------
     // Build the type's dict: doc + module + methods + getset/member
@@ -4598,6 +4599,7 @@ pub unsafe extern "C" fn PyType_Ready(t: *mut PyTypeObject) -> c_int {
         return 0;
     }
 
+    unsafe { crate::genericalloc::adopt_named_slots(t) };
     let mut h = unsafe { harvest_faithful(t) };
 
     // Resolve name (qualified + bare) from tp_name.

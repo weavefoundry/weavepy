@@ -1443,6 +1443,21 @@ impl CmdOutput {
             }
             tail = format!("{}\n[…]\n{tail}", kept.join("\n"));
         }
+        // Of exceptions raised one from another, the last lines show the
+        // last; the first says what went wrong. (After the rest, since a
+        // reason that is too long loses its start.)
+        let chained = |l: &&str| {
+            l.starts_with("The above exception was the direct cause")
+                || l.starts_with("During handling of the above exception")
+        };
+        if let Some(end) = lines[..start].iter().position(chained) {
+            let end = lines[..end]
+                .iter()
+                .rposition(|l| !l.trim().is_empty())
+                .map_or(0, |i| i + 1);
+            let first = lines[end.saturating_sub(6)..end].join("\n");
+            tail = format!("{tail}\n[first error]\n{first}");
+        }
         if tail.trim().is_empty() {
             // A silent nonzero exit (e.g. a crash) would otherwise
             // produce an empty, undebuggable reason.
@@ -2043,6 +2058,27 @@ mod tests {
         assert_eq!(trim_front("h: ", "short", 100), "h: short");
         let t = trim_front("h: ", &format!("{}é the cause", "x".repeat(300)), 20);
         assert!(t.starts_with("h: …") && t.ends_with(" the cause"), "{t}");
+    }
+
+    #[test]
+    fn tail_names_the_first_of_chained_exceptions() {
+        let mut out = String::from("Traceback (most recent call last):\n");
+        for k in 0..20 {
+            out.push_str(&format!("  File \"a{k}.py\", line 1, in f\n"));
+        }
+        out.push_str("KeyError: 'cause'\n\nThe above exception was the direct cause of the following exception:\n\n");
+        for k in 0..20 {
+            out.push_str(&format!("  File \"b{k}.py\", line 1, in g\n"));
+        }
+        out.push_str("RuntimeError: 0\n");
+        let o = CmdOutput {
+            success: false,
+            code: Some(1),
+            combined: out,
+        };
+        let t = o.tail();
+        assert!(t.contains("RuntimeError: 0\n[first error]\n  File \"a15.py\""));
+        assert!(t.ends_with("\nKeyError: 'cause'"));
     }
 
     #[test]

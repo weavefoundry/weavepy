@@ -1950,6 +1950,25 @@ for k, x in enumerate(kept): x.at = k; x.width = -k
 assert [x.at + x.width for x in kept] == [0] * 50
 ";
 
+const ATTRIBUTES_BY_TEXT: &str = r"
+# A type whose slots take an attribute's name as text, as f2py's do.
+class Py(m.Fort): pass
+for make in (m.Fort, m.FortSub, m.FortSpec, Py):
+    for n in range(300):
+        o = make()
+        assert o.__doc__ == 'made by C' and o.__class__ is make
+        o.__doc__ = 'my own'; o.width = n
+        assert (o.__doc__, o.width, getattr(o, 'width')) == ('my own', n, n)
+        setattr(o, 'width', -n); assert o.width == -n and hasattr(o, 'width')
+        assert not hasattr(o, 'height') and getattr(o, 'height', 3) == 3
+        del o.width; assert not hasattr(o, 'width')
+    assert raised(delattr, o, 'width') == ('AttributeError', 'nothing to delete')
+    assert raised(setattr, o, 'fixed', 1) == ('AttributeError', 'over-writing a routine')
+    try: o.fixed = 1
+    except AttributeError as e: assert str(e) == 'over-writing a routine'
+    else: raise AssertionError
+";
+
 const SLOTS_OF_CLASSES_THAT_PYTHON_MAKES: &str = r"
 # A class derived from `type`, or from a type of C's, has its base's slots.
 TP_ALLOC, TP_CALL, TP_INIT, TP_NEW, TP_FREE = 47, 50, 60, 65, 74
@@ -3334,6 +3353,7 @@ fn values_that_an_extension_builds_and_keeps() {
         ("capsules", CAPSULES),
         ("imports_from_c", IMPORTS_FROM_C),
         ("stores_on_objects_of_c", STORES_ON_OBJECTS_OF_C),
+        ("attributes_by_text", ATTRIBUTES_BY_TEXT),
         (
             "slots_of_classes_that_python_makes",
             SLOTS_OF_CLASSES_THAT_PYTHON_MAKES,

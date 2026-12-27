@@ -12206,6 +12206,25 @@ branch and pull request.
     caller hadn't asked for the length. `print` ignored
     `sys.stdout.reconfigure(line_buffering=True)` where the output was a
     file or a pipe, so a program that was killed lost its last lines.
+  - Repairs after batch 159 (2026-12-26). A type of an extension that names
+    its attributes by C strings (`tp_getattr` and `tp_setattr`, the slots of
+    old) never had them called. Until batch 159 its objects took any
+    attribute, so only the reading went wrong; then the storing failed too,
+    and with it the import of SciPy and scikit-learn, whose modules made by
+    f2py store their documentation so. Both slots are called as CPython
+    calls them, for static types and for those made from a spec.
+  - On Windows, compiled code corrupted two registers of the function that
+    had called it, `rsi` and `rdi`. The helpers that enter a frame directly
+    are called by the System V convention there, which may overwrite both,
+    where Windows's own promises to keep them, and code that didn't use
+    them itself didn't save them. The generator saves every register that a
+    call of the other convention may overwrite, and a unit test compiles
+    such a function on every x86-64 machine. `import ctypes` failed on
+    Windows for want of `_ctypes.COMError`.
+  - The ecosystem check shows the first of a chain of exceptions, with the
+    reason, where it cut that part off. A unit test that shared the state of
+    the process with others, and failed when they ran first, has a process
+    of its own.
 - **Generator drains, a warm-up gate, and email's token tree** (PR #112,
   November 16, evening). Ratios are instructions, WeavePy's over
   CPython's.

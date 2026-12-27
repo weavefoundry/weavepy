@@ -128522,9 +128522,30 @@ print(run(Box(3, 4), 3000, prop, 1000))
     #[cfg(feature = "jit")]
     #[test]
     fn jit_side_exit_retires_temporary_pins_before_continuation() {
-        let _heap_guard = HEAP_SNAPSHOT_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The gates that a native loop's poll watches are the process's: a
+        // peer test that raises one has the loop leave part of the way
+        // through, its pins then in the order of the locals that a second
+        // entry finds, not in that of their objects' last uses.
+        const CHILD: &str = "WEAVEPY_PIN_RETIREMENT_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status =
+                std::process::Command::new(std::env::current_exe().expect("test executable"))
+                    .args([
+                        "--exact",
+                        "tests::jit_side_exit_retires_temporary_pins_before_continuation",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, "1")
+                    .status()
+                    .expect("spawn pin-retirement test");
+            assert!(
+                status.success(),
+                "isolated pin-retirement test failed: {status}"
+            );
+            return;
+        }
+        // Its loop over a chain is one that tier 2 leaves alone otherwise.
+        weavepy_jit::admit_generic_loops();
         std::thread::spawn(|| {
             crate::tier2::force_enable_for_test(2);
             let out = run(include_str!(

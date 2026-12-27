@@ -137,15 +137,25 @@ if _sys.platform == "win32":
         CPython's ``format_error`` (callproc.c)."""
         return _nat.format_error(code)
 
+    class COMError(Exception):
+        """Raised when a COM method call failed."""
+
+        def __init__(self, hresult, text, details, /):
+            self.args = (text, details)
+            self.hresult = hresult
+            self.text = text
+            self.details = details
+
+    COMError.__module__ = "_ctypes"
+
     def _check_HRESULT(result):
         # CPython's check_hresult (callproc.c) raises via
         # PyErr_SetFromWindowsErr when FAILED(hr) — i.e. the HRESULT is
         # negative as a signed 32-bit int — and returns the value
         # otherwise. We raise the same WinError-shaped OSError (winerror
-        # carries the HRESULT). Divergence note: ctypes' *COMError* (an
-        # HRESULT failure returned by a COM method call through a
-        # FUNCFLAG_HRESULT prototype) does not exist in WeavePy; OleDLL
-        # results route through this checker and get OSError instead.
+        # carries the HRESULT). A `COMError` (an HRESULT failure of a COM
+        # method called through a FUNCFLAG_HRESULT prototype) isn't raised:
+        # WeavePy has no COM object model.
         if result < 0:
             raise OSError(None, FormatError(result).strip(), None, result)
         return result

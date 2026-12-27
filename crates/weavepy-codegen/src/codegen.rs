@@ -129,6 +129,7 @@ struct Gen<'f, A: Asm> {
     held: u64,
     pinned: u64,
     locked: u64,
+    /// The registers that every call of the function leaves alone.
     callee_saved: u64,
     used: u64,
     nslots: u32,
@@ -192,6 +193,14 @@ pub(crate) fn compile<A: Asm>(f: &mut Function) -> Result<crate::Code, Error> {
     let abi = A::abi(conv).ok_or(Error::Unsupported("the function's calling convention"))?;
     let t0 = std::time::Instant::now();
     let an = analyze(f);
+    // What a call by another convention overwrites: `rsi` and `rdi` belong
+    // to a Windows function's caller, and System V callees (the frame JIT's
+    // entry helpers, which return two words) use them. Such a function
+    // keeps nothing in them across calls, and saves them for its caller.
+    let foreign = called_sigs(f, &an)
+        .into_iter()
+        .filter_map(|sig| A::abi(f.dfg.sigs[sig].call_conv))
+        .fold(0, |set, callee| set | callee.clobbers);
     let loops = Loops::find(f, &an, an.hot);
     let t_an = t0.elapsed();
     let nv = f.dfg.values.len();
@@ -213,7 +222,7 @@ pub(crate) fn compile<A: Asm>(f: &mut Function) -> Result<crate::Code, Error> {
         held: 0,
         pinned: 0,
         locked: 0,
-        callee_saved: A::callee_saved(conv),
+        callee_saved: A::callee_saved(conv) & !foreign,
         used: 0,
         nslots: 0,
         free_slots: Vec::new(),
@@ -267,7 +276,7 @@ pub(crate) fn compile<A: Asm>(f: &mut Function) -> Result<crate::Code, Error> {
     g.a.hot(false);
     g.a.bind(g.epi);
     let frame = Frame {
-        saved: g.used & g.callee_saved,
+        saved: (g.used & g.callee_saved) | (A::callee_saved(conv) & foreign),
         slots: g.explicit + g.nslots * 8,
         out: g.out,
     };
@@ -280,34 +289,39 @@ pub(crate) fn compile<A: Asm>(f: &mut Function) -> Result<crate::Code, Error> {
     g.a.finish(&frame)
 }
 
+/// The signatures of the calls in `f`, by index, each once: a function has a
+/// handful of signatures and can have hundreds of calls.
+fn called_sigs(f: &Function, an: &Analysis) -> Vec<usize> {
+    let mut seen = vec![false; f.dfg.sigs.len()];
+    let mut sigs = Vec::new();
+    for &b in &an.order {
+        for &inst in &f.dfg.blocks[b.index()].insts {
+            let sig = match f.dfg.insts[inst.index()].op {
+                Op::CallIndirect(sig) => sig,
+                Op::Call(fr) => f.dfg.funcs[fr.index()].sig,
+                _ => continue,
+            };
+            if !std::mem::replace(&mut seen[sig.index()], true) {
+                sigs.push(sig.index());
+            }
+        }
+    }
+    sigs
+}
+
 impl<A: Asm> Gen<'_, A> {
     // ---- setup ----
 
     /// The bytes below the spill slots that calls' stack arguments take.
     fn outgoing_area(&self) -> Result<u32, Error> {
-        // (Each signature's arguments placed once: a function has a
-        // handful of signatures and can have hundreds of calls.)
-        let mut placed = vec![false; self.f.dfg.sigs.len()];
         let mut most = 0;
-        for &b in &self.an.order {
-            for &inst in &self.f.dfg.blocks[b.index()].insts {
-                let sig = match self.f.dfg.insts[inst.index()].op {
-                    Op::CallIndirect(sig) => Some(sig),
-                    Op::Call(fr) => Some(self.f.dfg.funcs[fr.index()].sig),
-                    _ => None,
-                };
-                if let Some(sig) = sig {
-                    if std::mem::replace(&mut placed[sig.index()], true) {
-                        continue;
-                    }
-                    let sig = &self.f.dfg.sigs[sig.index()];
-                    let abi = A::abi(sig.call_conv)
-                        .ok_or(Error::Unsupported("a callee's calling convention"))?;
-                    let tys: Vec<Type> = sig.params.iter().map(|p| p.value_type).collect();
-                    let (_, stack) = arg_locs(abi, &tys);
-                    most = most.max(abi.shadow + 8 * stack);
-                }
-            }
+        for sig in called_sigs(self.f, &self.an) {
+            let sig = &self.f.dfg.sigs[sig];
+            let abi =
+                A::abi(sig.call_conv).ok_or(Error::Unsupported("a callee's calling convention"))?;
+            let tys: Vec<Type> = sig.params.iter().map(|p| p.value_type).collect();
+            let (_, stack) = arg_locs(abi, &tys);
+            most = most.max(abi.shadow + 8 * stack);
         }
         Ok(most)
     }

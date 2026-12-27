@@ -216,6 +216,107 @@ extern "sysv64" fn pair_sysv(a: i64) -> Pair {
     Pair { a: a + 1, b: a * 2 }
 }
 
+/// A Windows function that calls a System V helper, as the frame JIT's do:
+/// `rsi` and `rdi`, which the helper overwrites, hold nothing across the
+/// call, and keep their values for the function's own caller. (Any x86-64
+/// system can run one.)
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn windows_function_calls_system_v() {
+    extern "sysv64" fn clobber(a: i64, b: i64) -> Pair {
+        // SAFETY: a System V callee may overwrite both.
+        unsafe {
+            std::arch::asm!(
+                "mov rsi, -1",
+                "mov rdi, -1",
+                out("rsi") _,
+                out("rdi") _,
+                options(nomem, nostack)
+            );
+        }
+        Pair { a: a + b, b: a - b }
+    }
+    /// Call `p`: what it returns, and what it leaves in `rsi` and `rdi`.
+    fn call(p: *const u8, a: [i64; 4]) -> (i64, i64, i64) {
+        let (mut si, mut di) = (0x5151_i64, 0xd1d1_i64);
+        let r: i64;
+        // SAFETY: a Windows call: four arguments in registers, 32 bytes of
+        // the stack for the callee's use.
+        unsafe {
+            std::arch::asm!(
+                "mov r12, rsp",
+                "sub rsp, 32",
+                "and rsp, -16",
+                "call r13",
+                "mov rsp, r12",
+                in("r13") p,
+                inout("rcx") a[0] => _,
+                inout("rdx") a[1] => _,
+                inout("r8") a[2] => _,
+                inout("r9") a[3] => _,
+                inout("rsi") si,
+                inout("rdi") di,
+                out("rax") r,
+                out("r12") _,
+                clobber_abi("win64"),
+            );
+        }
+        (r, si, di)
+    }
+    fn windows(body: impl FnOnce(&mut FunctionBuilder<'_>, &[crate::Value])) -> *const u8 {
+        let mut f = func(&[types::I64; 4], &[types::I64]);
+        f.signature.call_conv = CallConv::WindowsFastcall;
+        let mut b = FunctionBuilder::new(&mut f);
+        let a = entry(&mut b);
+        body(&mut b, &a);
+        compile_and_install(&mut f).unwrap()
+    }
+    let target = clobber as *const () as usize as i64;
+
+    // The call alone, which needs no register but the arguments' own.
+    let p = windows(|b, a| {
+        let s = sig(b, 2, 2, CallConv::SystemV);
+        let h = b.ins().iconst(types::I64, target);
+        let c = b.ins().call_indirect(s, h, &[a[0], a[1]]);
+        let r = b.inst_results(c)[0];
+        b.ins().return_(&[r]);
+    });
+    assert_eq!(call(p, [7, 3, 0, 0]), (10, 0x5151, 0xd1d1));
+
+    // A loop, whose values are live in most blocks: some get a register
+    // for good.
+    let p = windows(|b, a| {
+        let s = sig(b, 2, 2, CallConv::SystemV);
+        let h = b.ins().iconst(types::I64, target);
+        let head = b.create_block();
+        let done = b.create_block();
+        b.append_block_param(head, types::I64);
+        b.append_block_param(head, types::I64);
+        b.append_block_param(done, types::I64);
+        let zero = b.ins().iconst(types::I64, 0);
+        b.ins().jump(head, &[a[0].into(), zero.into()]);
+        b.switch_to_block(head);
+        let (n, acc) = (b.block_params(head)[0], b.block_params(head)[1]);
+        let c = b.ins().call_indirect(s, h, &[a[1], a[2]]);
+        let (x, y) = (b.inst_results(c)[0], b.inst_results(c)[1]);
+        let mut t = b.ins().imul(x, y);
+        for &v in &a[1..] {
+            t = b.ins().iadd(t, v);
+        }
+        let acc = b.ins().iadd(acc, t);
+        let n = b.ins().iadd_imm(n, -1);
+        b.ins()
+            .brif(n, head, &[n.into(), acc.into()], done, &[acc.into()]);
+        b.switch_to_block(done);
+        let r = b.block_params(done)[0];
+        b.ins().return_(&[r]);
+    });
+    assert_eq!(
+        call(p, [5, 7, 3, 100]),
+        (5 * (10 * 4 + 110), 0x5151, 0xd1d1)
+    );
+}
+
 #[test]
 fn pressure() {
     // 30 values live at once, across a call.

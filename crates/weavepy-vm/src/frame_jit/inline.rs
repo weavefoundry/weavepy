@@ -4729,8 +4729,12 @@ unsafe extern "sysv64" fn h_inline_enter_regs(
     slot: *mut Object,
     call: *const InlineCall,
 ) -> super::records::Entered {
+    // (Called through a pointer: its body here could overwrite `xmm6` to
+    // `xmm15`, which a System V function may and compiled code's caller
+    // counts on.)
+    let enter = std::hint::black_box(h_inline_enter as unsafe extern "C" fn(_, _, _) -> _);
     // SAFETY: per the caller.
-    unsafe { h_inline_enter(st, slot, call) }
+    unsafe { enter(st, slot, call) }
 }
 
 #[cfg(not(all(windows, target_arch = "x86_64")))]

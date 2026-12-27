@@ -2695,6 +2695,117 @@ static struct PyModuleDef values_module = {
     .m_methods = values_methods,
 };
 
+/* Objects whose type reads and stores attributes by functions that take the
+ * name as text, as the functions that f2py makes do: a static type, one that
+ * takes its base's, and one from a spec. */
+
+typedef struct {
+    PyObject_HEAD
+    PyObject *dict;
+} FortObject;
+
+static PyObject *
+fort_new(PyTypeObject *type, PyObject *Py_UNUSED(args), PyObject *Py_UNUSED(kwds))
+{
+    FortObject *self = (FortObject *)type->tp_alloc(type, 0);
+    if (self != NULL && (self->dict = PyDict_New()) == NULL) {
+        Py_CLEAR(self);
+    }
+    return (PyObject *)self;
+}
+
+static void
+fort_dealloc(PyObject *self)
+{
+    PyTypeObject *type = Py_TYPE(self);
+    Py_XDECREF(((FortObject *)self)->dict);
+    type->tp_free(self);
+    if (PyType_HasFeature(type, Py_TPFLAGS_HEAPTYPE)) {
+        Py_DECREF(type);
+    }
+}
+
+static PyObject *
+fort_getattr(PyObject *self, char *name)
+{
+    PyObject *v = PyDict_GetItemString(((FortObject *)self)->dict, name);
+    if (v != NULL) {
+        return Py_NewRef(v);
+    }
+    if (strcmp(name, "__doc__") == 0) {
+        return PyUnicode_FromString("made by C");
+    }
+    PyObject *key = PyUnicode_FromString(name);
+    if (key == NULL) {
+        return NULL;
+    }
+    v = PyObject_GenericGetAttr(self, key);
+    Py_DECREF(key);
+    return v;
+}
+
+static int
+fort_setattr(PyObject *self, char *name, PyObject *v)
+{
+    PyObject *dict = ((FortObject *)self)->dict;
+    if (strcmp(name, "fixed") == 0) {
+        PyErr_SetString(PyExc_AttributeError, "over-writing a routine");
+        return -1;
+    }
+    if (v != NULL) {
+        return PyDict_SetItemString(dict, name, v);
+    }
+    if (PyDict_DelItemString(dict, name) < 0) {
+        PyErr_SetString(PyExc_AttributeError, "nothing to delete");
+        return -1;
+    }
+    return 0;
+}
+
+static PyTypeObject Fort_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "_values.Fort",
+    .tp_basicsize = sizeof(FortObject),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_new = fort_new,
+    .tp_dealloc = fort_dealloc,
+    .tp_getattr = fort_getattr,
+    .tp_setattr = fort_setattr,
+};
+
+static PyTypeObject FortSub_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "_values.FortSub",
+    .tp_flags = Py_TPFLAGS_DEFAULT,
+    .tp_base = &Fort_Type,
+};
+
+static PyType_Slot fort_slots[] = {
+    {Py_tp_new, fort_new},
+    {Py_tp_dealloc, fort_dealloc},
+    {Py_tp_getattr, fort_getattr},
+    {Py_tp_setattr, fort_setattr},
+    {0, NULL},
+};
+
+static PyType_Spec fort_spec = {
+    .name = "_values.FortSpec",
+    .basicsize = sizeof(FortObject),
+    .flags = Py_TPFLAGS_DEFAULT,
+    .slots = fort_slots,
+};
+
+static int
+add_forts(PyObject *m)
+{
+    return PyType_Ready(&Fort_Type) < 0 || PyType_Ready(&FortSub_Type) < 0 ||
+                   PyModule_AddObjectRef(m, "Fort", (PyObject *)&Fort_Type) < 0 ||
+                   PyModule_AddObjectRef(m, "FortSub", (PyObject *)&FortSub_Type) < 0 ||
+                   PyModule_Add(m, "FortSpec", PyType_FromSpec(&fort_spec)) < 0
+               ? -1
+               : 0;
+}
+
 PyMODINIT_FUNC
 PyInit__values(void)
 {
@@ -2729,7 +2840,7 @@ PyInit__values(void)
                       PyModule_AddObjectRef(m, "Caller", (PyObject *)&Caller_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Base", (PyObject *)&Base_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Host", (PyObject *)&Host_Type) < 0 ||
-                      add_tagged(m) < 0 || add_owners(m) < 0 ||
+                      add_tagged(m) < 0 || add_owners(m) < 0 || add_forts(m) < 0 ||
                       PyModule_Add(m, "Func", PyType_FromSpec(&func_spec)) < 0 ||
                       PyModule_Add(m, "Bare", PyType_FromSpec(&bare_spec)) < 0)) {
         Py_CLEAR(m);

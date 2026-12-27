@@ -749,8 +749,12 @@ pub(super) unsafe extern "sysv64" fn h_direct_enter_regs(
     slot: *mut Object,
     call: CallAt,
 ) -> Entered {
+    // (Called through a pointer: its body here could overwrite `xmm6` to
+    // `xmm15`, which a System V function may and compiled code's caller
+    // counts on.)
+    let enter = std::hint::black_box(h_direct_enter as unsafe extern "C" fn(_, _, _) -> _);
     // SAFETY: per the caller.
-    unsafe { h_direct_enter(st, slot, call) }
+    unsafe { enter(st, slot, call) }
 }
 
 /// [`h_direct_enter`] as compiled code calls it: this convention's C
@@ -1128,8 +1132,12 @@ pub(super) unsafe extern "sysv64" fn h_direct_enter_kw_regs(
     call: CallAt,
     code: *const CodeObject,
 ) -> Entered {
+    // (Called through a pointer: its body here could overwrite `xmm6` to
+    // `xmm15`, which a System V function may and compiled code's caller
+    // counts on.)
+    let enter = std::hint::black_box(h_direct_enter_kw as unsafe extern "C" fn(_, _, _, _) -> _);
     // SAFETY: per the caller.
-    unsafe { h_direct_enter_kw(st, slot, call, code) }
+    unsafe { enter(st, slot, call, code) }
 }
 
 /// [`h_direct_enter_kw`] as compiled code calls it.
@@ -1365,8 +1373,12 @@ pub(super) unsafe extern "sysv64" fn ctor_enter_regs(
     slot: *mut Object,
     call: CallAt,
 ) -> Entered {
+    // (Called through a pointer: its body here could overwrite `xmm6` to
+    // `xmm15`, which a System V function may and compiled code's caller
+    // counts on.)
+    let enter = std::hint::black_box(ctor_enter as unsafe extern "C" fn(_, _, _) -> _);
     // SAFETY: per the caller.
-    unsafe { ctor_enter(st, slot, call) }
+    unsafe { enter(st, slot, call) }
 }
 
 /// [`ctor_enter`] as compiled code calls it.

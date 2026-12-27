@@ -340,6 +340,91 @@ pub unsafe extern "C" fn PyObject_InitVar(
     unsafe { PyObject_Init(o, ty) }
 }
 
+/// The slot that `get` reads of the type at `t`, or of the first of its bases
+/// to have one.
+unsafe fn slot_up(
+    mut t: *mut PyTypeObject,
+    get: impl Fn(&PyTypeObject) -> *mut std::ffi::c_void,
+) -> *mut std::ffi::c_void {
+    while !t.is_null() {
+        let slot = get(unsafe { &*t });
+        if !slot.is_null() {
+            return slot;
+        }
+        t = unsafe { (*t).tp_base };
+    }
+    ptr::null_mut()
+}
+
+/// The `tp_getattro` of a type that has the older `tp_getattr` only, which
+/// takes the name as text.
+unsafe extern "C" fn getattro_by_text(o: *mut PyObject, name: *mut PyObject) -> *mut PyObject {
+    let text = unsafe { crate::strings::PyUnicode_AsUTF8(name) };
+    let slot = unsafe { slot_up((*o).ob_type, |t| t.tp_getattr) };
+    if text.is_null() || slot.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: the slot holds a `getattrfunc`.
+    let slot: unsafe extern "C" fn(*mut PyObject, *mut std::ffi::c_char) -> *mut PyObject =
+        unsafe { std::mem::transmute(slot) };
+    unsafe { slot(o, text.cast_mut()) }
+}
+
+/// Likewise its `tp_setattro`, by `tp_setattr`.
+unsafe extern "C" fn setattro_by_text(
+    o: *mut PyObject,
+    name: *mut PyObject,
+    value: *mut PyObject,
+) -> c_int {
+    let text = unsafe { crate::strings::PyUnicode_AsUTF8(name) };
+    let slot = unsafe { slot_up((*o).ob_type, |t| t.tp_setattr) };
+    if text.is_null() || slot.is_null() {
+        return -1;
+    }
+    // SAFETY: the slot holds a `setattrfunc`.
+    let slot: unsafe extern "C" fn(*mut PyObject, *mut std::ffi::c_char, *mut PyObject) -> c_int =
+        unsafe { std::mem::transmute(slot) };
+    unsafe { slot(o, text.cast_mut(), value) }
+}
+
+/// Give the type at `t`, which is just being readied, the slots that take a
+/// name as an object where it has the older ones only (`tp_getattr` and
+/// `tp_setattr`, which f2py's modules still use), before it takes any from
+/// its base.
+///
+/// # Safety
+/// `t` must point at a type.
+pub(crate) unsafe fn adopt_named_slots(t: *mut PyTypeObject) {
+    let t = unsafe { &mut *t };
+    if t.tp_getattro.is_null() && !t.tp_getattr.is_null() {
+        t.tp_getattro = getattro_by_text as *mut std::ffi::c_void;
+    }
+    if t.tp_setattro.is_null() && !t.tp_setattr.is_null() {
+        t.tp_setattro = setattro_by_text as *mut std::ffi::c_void;
+    }
+}
+
+/// The same for the slots of a type made from a spec.
+pub(crate) fn adopt_named_slots_of(slots: &mut crate::slottable::SlotTable) {
+    use crate::slottable as ids;
+    for (named, by_text, slot) in [
+        (
+            ids::Py_tp_getattro,
+            ids::Py_tp_getattr,
+            getattro_by_text as *mut std::ffi::c_void,
+        ),
+        (
+            ids::Py_tp_setattro,
+            ids::Py_tp_setattr,
+            setattro_by_text as *mut std::ffi::c_void,
+        ),
+    ] {
+        if slots.get(named).is_null() && !slots.get(by_text).is_null() {
+            slots.install(named, slot);
+        }
+    }
+}
+
 /// `PyObject_GenericGetAttr(o, name)` — default `__getattribute__`:
 /// data descriptor → instance dict → class attr, the `object.__getattribute__`
 /// body.

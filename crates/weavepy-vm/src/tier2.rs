@@ -20491,6 +20491,9 @@ pub(crate) fn force_enable_for_test(threshold: u32) {
     // (Its tests check that their calls and attribute paths run natively.)
     KEEP_CALL_DENSE.with(|k| k.set(true));
     weavepy_jit::admit_attr_loops();
+    // (Nothing else says so in a test's process, and until then compiles
+    // are held to a budget: see `compile_allowed`.)
+    note_startup_finished();
     JIT_PROCESS_GATE.store(1, std::sync::atomic::Ordering::Relaxed);
     JIT.with(|cell| {
         let mut st = cell.borrow_mut();
