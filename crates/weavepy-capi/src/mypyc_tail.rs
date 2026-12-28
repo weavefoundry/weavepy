@@ -703,6 +703,18 @@ pub unsafe extern "C" fn PyUnicode_Append(pleft: *mut *mut PyObject, right: *mut
     }
 }
 
+/// `PyUnicode_AppendAndDel(&left, right)`: [`PyUnicode_Append`], which takes
+/// the reference to `right` too.
+#[no_mangle]
+pub unsafe extern "C" fn PyUnicode_AppendAndDel(pleft: *mut *mut PyObject, right: *mut PyObject) {
+    unsafe {
+        PyUnicode_Append(pleft, right);
+        if !right.is_null() {
+            Py_DecRef(right);
+        }
+    }
+}
+
 /// `_PyBytes_Join(sep, iterable)` — `sep.join(iterable)` over bytes-likes.
 #[no_mangle]
 pub unsafe extern "C" fn _PyBytes_Join(sep: *mut PyObject, x: *mut PyObject) -> *mut PyObject {

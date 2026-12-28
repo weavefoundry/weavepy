@@ -2143,6 +2143,74 @@ pub struct InstancePlan {
     /// `user_new` is a Python `__new__` that only allocates (see
     /// [`TrivialNew`]).
     pub trivial_new: Option<Box<TrivialNew>>,
+    /// The C functions that a call of the class runs, once that was asked;
+    /// `None` if it takes more than those.
+    pub ext_ctor: std::sync::OnceLock<Option<ExtCtor>>,
+}
+
+/// What calling an extension's class, or one that derives from it and leaves
+/// construction to it, comes to: its C type, and what `tp_new` and `tp_init`
+/// run (see [`InstancePlan::ext_ctor`]).
+#[derive(Debug)]
+pub struct ExtCtor {
+    /// The class's `PyTypeObject`.
+    pub ty: usize,
+    pub new: usize,
+    /// Zero if the class has `object`'s, or a Python one.
+    pub init: usize,
+    /// Whether the class's `__init__` is a Python function, which the VM calls
+    /// once the object is made.
+    pub python_init: bool,
+    /// What `ty` had for its `tp_new`, its type, and its type's `tp_call`
+    /// when this was found. (C may write in all three.)
+    pub seen: [usize; 3],
+    /// The attribute version of the class's metaclass; zero if that's `type`.
+    pub meta_ver: u64,
+}
+
+/// What a class's metaclass is, for [`ExtCtorFns::find`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetaKind {
+    /// `type`.
+    Type,
+    /// One that has `type`'s `__call__`, as far as the VM knows.
+    Python,
+    /// Another one of an extension's, whose `tp_call` says.
+    Foreign,
+}
+
+/// The C-API layer's part of [`InstancePlan::ext_ctor`].
+#[derive(Clone, Copy, Debug)]
+pub struct ExtCtorFns {
+    /// Look for the functions behind the class's `__new__` and its `__init__`,
+    /// if that isn't `object`'s. (The version is for the VM to fill in.)
+    pub find: fn(
+        &Rc<TypeObject>,
+        &Rc<crate::object::BuiltinFn>,
+        Option<&Rc<crate::object::BuiltinFn>>,
+        MetaKind,
+    ) -> Option<ExtCtor>,
+    /// Call them with the arguments, which end with the values of the
+    /// keywords that the tuple names, if there is one. `None`, with nothing
+    /// done, if the type isn't as it was.
+    #[allow(clippy::type_complexity)]
+    pub call: fn(
+        &ExtCtor,
+        &[Object],
+        Option<&Object>,
+    ) -> Option<Result<ExtBuilt, crate::error::RuntimeError>>,
+}
+
+static EXT_CTOR: std::sync::OnceLock<ExtCtorFns> = std::sync::OnceLock::new();
+
+/// Register the C-API layer's part. Idempotent.
+pub fn register_ext_ctor(fns: ExtCtorFns) {
+    let _ = EXT_CTOR.set(fns);
+}
+
+#[cfg(feature = "jit")]
+pub(crate) fn ext_ctor() -> Option<&'static ExtCtorFns> {
+    EXT_CTOR.get()
 }
 
 /// How many reads a trivial `__new__`'s remembered reassignment
@@ -2396,16 +2464,17 @@ impl TypeObject {
     /// Python subclassing must still raise — test_gh_23737, RFC 0076 WS1).
     pub fn validate_python_bases(bases: &[Rc<TypeObject>]) -> Result<(), RuntimeError> {
         for b in bases {
-            let ext = b.c_ext_ptr.get();
-            if ext != 0 {
-                const BASETYPE: u64 = 1 << 10;
-                let fl = crate::foreign::type_flags(ext);
-                if fl != 0 && fl & BASETYPE == 0 {
-                    return Err(type_error(format!(
-                        "type '{}' is not an acceptable base type",
-                        b.name
-                    )));
-                }
+            let fl = match b.c_ext_ptr.get() {
+                0 if b.from_c_spec.get() => crate::descr_registry::ext_type_c_flags(b),
+                0 => None,
+                ext => Some(crate::foreign::type_flags(ext)),
+            };
+            const BASETYPE: u64 = 1 << 10;
+            if fl.is_some_and(|fl| fl != 0 && fl & BASETYPE == 0) {
+                return Err(type_error(format!(
+                    "type '{}' is not an acceptable base type",
+                    b.error_tp_name()
+                )));
             }
         }
         Ok(())
@@ -4338,24 +4407,6 @@ pub fn register_ext_new(f: ExtNew) {
 /// See [`ExtNew`].
 pub(crate) fn is_ext_new(b: &Rc<crate::object::BuiltinFn>) -> bool {
     EXT_NEW.get().is_some_and(|f| f(b))
-}
-
-/// Whether the extension type `cls`'s own type is exactly `type`, as the C
-/// struct has it now (an extension may give it another at any time).
-#[cfg(feature = "jit")]
-pub(crate) fn ext_plain_call(cls: &TypeObject) -> bool {
-    let p = cls.c_ext_ptr.get();
-    // SAFETY: a readied type, which lives as long as its class; its second
-    // word is its type.
-    p != 0 && Some(unsafe { *(p as *const usize).add(1) }) == EXT_TYPE_TYPE.get().copied()
-}
-
-/// The address of the C-API layer's `PyType_Type`.
-static EXT_TYPE_TYPE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-
-/// Register [`EXT_TYPE_TYPE`]. Idempotent.
-pub fn register_ext_type_type(p: usize) {
-    let _ = EXT_TYPE_TYPE.set(p);
 }
 
 pub(crate) fn ext_construct() -> Option<ExtConstruct> {

@@ -56,7 +56,7 @@ pub(crate) struct ListSync {
 }
 
 /// The longest list whose words are kept.
-pub(crate) const LONGEST: usize = 1 << 16;
+pub(crate) const LONGEST: usize = 1 << 20;
 
 /// How many elements' words stand in the row itself.
 const FEW: usize = 4;

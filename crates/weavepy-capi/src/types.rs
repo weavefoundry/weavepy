@@ -27,6 +27,7 @@ use std::ptr;
 use std::sync::Mutex;
 use weavepy_vm::sync::Rc;
 
+use weavepy_vm::descr_registry::DescrKind;
 use weavepy_vm::object::{BoundMethod, DictData, DictKey, Object};
 use weavepy_vm::types::TypeObject;
 
@@ -1545,6 +1546,9 @@ unsafe extern "C" fn type_tp_init(
 /// chain-off-the-static pattern on `PyBaseObject_Type.tp_init`. The
 /// excess-argument diagnostics live in the VM's real `__init__`; a
 /// direct C caller chaining here gets the successful no-op.
+// (One function at one address, which slots are compared with: so small a one
+// is otherwise copied into each unit of the crate that names it.)
+#[inline(never)]
 unsafe extern "C" fn object_tp_init(
     _slf: *mut PyObject,
     _args: *mut PyObject,
@@ -3913,6 +3917,22 @@ pub(crate) fn live_tp_doc(cls: &Rc<TypeObject>) -> Option<String> {
     )
 }
 
+/// Note that the attributes `names` of `ty` are descriptors of C's, of the kind
+/// `kind`, which `type()`, `repr()`, and C itself then see (and not the
+/// `property` that each is to the VM).
+fn note_descriptors(ty: &Rc<TypeObject>, names: &[String], kind: DescrKind) {
+    for name in names {
+        let entry = ty
+            .dict
+            .borrow()
+            .get(&weavepy_vm::object::StrKey(name))
+            .cloned();
+        if let Some(prop @ Object::Property(_)) = entry {
+            weavepy_vm::descr_registry::register(&prop, kind, ty.clone(), name, None);
+        }
+    }
+}
+
 /// Build a faithful C-level tuple of the canonical `PyTypeObject*` for
 /// each class in `types`. Used to publish `tp_bases` / `tp_mro` on a
 /// readied / spec-built type so Cython-generated code can walk them via
@@ -4225,6 +4245,10 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
     // `Py_tp_new` slot stays instantiable. Only an explicit
     // `Py_TPFLAGS_DISALLOW_INSTANTIATION` in the spec forbids creation.
     let new_null_raises = (spec_ref.flags & PY_TPFLAGS_DISALLOW_INSTANTIATION) != 0;
+    let names = |pairs: &[(String, Object)]| -> Vec<String> {
+        pairs.iter().map(|(name, _)| name.clone()).collect()
+    };
+    let (getset_names, member_names) = (names(&getset_pairs), names(&member_pairs));
     let dict = assemble_type_dict(
         &qualified,
         &bare,
@@ -4284,6 +4308,11 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
     // classified correctly by an extension's inlined `tp_flags` reads.
     let subclass_flags = fast_subclass_flags(&ty);
     register_methods(&ty, &methods);
+    note_descriptors(&ty, &getset_names, DescrKind::GetSet);
+    note_descriptors(&ty, &member_names, DescrKind::Member);
+    if u64::from(spec_ref.flags) & crate::layout::tpflags::IMMUTABLETYPE != 0 {
+        ty.immutable.set(true);
+    }
     let bx = PyTypeObjectBox {
         head: PyTypeObject {
             head: PyObject {
@@ -4379,6 +4408,11 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
         // RFC 0066 WS3: publish every remaining protocol slot onto the
         // faithful struct — stock extensions read them directly.
         publish_spec_struct_slots(ty_ptr, &leaked.slot_table);
+        // (What calls an instance comes from the base: a metaclass's is
+        // `type`'s.)
+        if (*ty_ptr).tp_call.is_null() && !base_ptr.is_null() {
+            (*ty_ptr).tp_call = (*base_ptr).tp_call;
+        }
     }
     ty_ptr as *mut PyObject
 }
@@ -5123,22 +5157,7 @@ pub unsafe extern "C" fn PyType_Ready(t: *mut PyTypeObject) -> c_int {
     // `object::GetSetDescrBox`) instead of a generic `property` box —
     // torch's `add_docstr(torch.Generator.device, …)` classifies by
     // `tp_name` and writes `d_getset->doc` into the struct.
-    for name in &getset_names {
-        let entry = ty
-            .dict
-            .borrow()
-            .get(&weavepy_vm::object::StrKey(name))
-            .cloned();
-        if let Some(prop @ Object::Property(_)) = entry {
-            weavepy_vm::descr_registry::register(
-                &prop,
-                weavepy_vm::descr_registry::DescrKind::GetSet,
-                ty.clone(),
-                name,
-                None,
-            );
-        }
-    }
+    note_descriptors(&ty, &getset_names, DescrKind::GetSet);
     // Same for harvested `tp_members`: CPython types them
     // `member_descriptor`, and numpy's `_needs_add_docstring` keys off
     // `isinstance(obj, property)` — an unregistered member surfaced as a
@@ -5146,22 +5165,7 @@ pub unsafe extern "C" fn PyType_Ready(t: *mut PyTypeObject) -> c_int {
     // …))` warned "used on a pure-python object" (the warning text also
     // pollutes subprocess stdout asserted by test_nditer's
     // test_buffered_cast_error_paths_unraisable — RFC 0076 WS1).
-    for name in &member_names {
-        let entry = ty
-            .dict
-            .borrow()
-            .get(&weavepy_vm::object::StrKey(name))
-            .cloned();
-        if let Some(prop @ Object::Property(_)) = entry {
-            weavepy_vm::descr_registry::register(
-                &prop,
-                weavepy_vm::descr_registry::DescrKind::Member,
-                ty.clone(),
-                name,
-                None,
-            );
-        }
-    }
+    note_descriptors(&ty, &member_names, DescrKind::Member);
 
     // RFC 0047 (wave 5): publish the C-level `tp_dict`. Cython-generated
     // module init writes into `type->tp_dict` *directly*

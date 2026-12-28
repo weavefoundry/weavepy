@@ -6064,6 +6064,464 @@ for n in 1, 3, 8, 9, 20, 40:
                     crowd(n, some, size, mode)
 "#;
 
+const ATTRIBUTES_OF_A_SUBCLASS: &str = r#"
+import gc, weakref
+def store(o, a, b):
+    o.a = a
+    o.b = b
+def read(o): return o.a, o.b
+def bump(o): o.a += 1
+def call(o): return o.meth()
+def prop(o): return o.prop
+def setp(o, v): o.prop = v
+def cls_of(o): return o.__class__
+def same(o, p): return o.__class__ is p.__class__
+def drop(o): del o.a
+def has(o): return hasattr(o, 'a'), hasattr(o, 'zz')
+def gets(o): return getattr(o, 'a', None), getattr(o, 'zz', 7)
+def sets(o, v): setattr(o, 'c', v)
+def missing(o): return o.zz
+def dct(o): return o.__dict__
+def known(o): return o.shared
+
+def kinds():
+    out = []
+    for Base in (m.Wide, m.Base, m.Vat, m.Table, m.PairOwn):
+        class Plain(Base):
+            shared = 'class'
+            def __init__(self, *a):
+                self.a = 1
+                self.b = 'two'
+            def meth(self): return self.a
+            @property
+            def prop(self): return self.b
+            @prop.setter
+            def prop(self, v): self.b = v
+        class Under(Plain):
+            def __init__(self, *a):
+                self.first = a
+                super().__init__()
+        out += Plain, Under
+    return out
+
+def everything(T):
+    keep = []
+    for i in range(250):
+        o = T()
+        names = list(vars(o)) if i % 3 == 0 else None
+        assert read(o) == (1, 'two')
+        if names is not None:
+            assert names == (['first'] if 'Under' in T.__name__ else []) + ['a', 'b']
+        store(o, i, [i])
+        assert read(o) == (i, [i]) and call(o) == i and prop(o) == [i]
+        bump(o)
+        setp(o, 'set')
+        assert read(o) == (i + 1, 'set')
+        assert cls_of(o) is T and same(o, o) and not same(o, i)
+        assert has(o) == (True, False) and gets(o) == (i + 1, 7)
+        assert raised(missing, o) == (
+            'AttributeError', f"'{T.__name__}' object has no attribute 'zz'")
+        assert known(o) == 'class'
+        o.shared = 'own'
+        assert known(o) == 'own' and T.shared == 'class'
+        del o.shared
+        assert known(o) == 'class'
+        sets(o, i)
+        assert o.c == i
+        # From C.
+        assert m.api('getattr', o, 'a', None) == i + 1
+        m.api('setattr', o, 'late', i)
+        assert o.late == i and vars(o)['late'] == i
+        drop(o)
+        assert has(o) == (False, False) and raised(read, o)[0] == 'AttributeError'
+        assert raised(drop, o)[0] == 'AttributeError'
+        o.a = 'again'
+        assert list(dct(o))[-1] == 'a' and gets(o) == ('again', 7)
+        dct(o)['a'] = 'direct'
+        assert read(o) == ('direct', 'set')
+        o.__dict__ = {'a': 5, 'b': 6}
+        assert read(o) == (5, 6) and raised(getattr, o, 'c')[0] == 'AttributeError'
+        store(o, 7, 8)
+        assert dct(o) == {'a': 7, 'b': 8}
+        keep.append(o)
+    assert [read(o) for o in keep] == [(7, 8)] * 250
+for T in kinds():
+    everything(T)
+
+# What a getter or setter of C's answers comes first, and its methods last.
+class W(m.Wide):
+    def __init__(self, n):
+        self.own = n
+        self.width = n
+def width(o): return o.width
+def fixed(o): return o.fixed
+def widen(o, n): o.width = n
+def fix(o, n): o.fixed = n
+def getters():
+    for i in range(300):
+        o = W(i)
+        assert width(o) == fixed(o) == o.own == i and list(vars(o)) == ['own']
+        widen(o, i + 1)
+        assert width(o) == i + 1 and vars(o) == {'own': i}
+        assert raised(fix, o, 1)[0] == 'AttributeError'
+        vars(o)['width'] = 'hidden'
+        assert width(o) == i + 1
+        assert raised(widen, o, 'x')[0] == 'TypeError'
+getters()
+class D(m.Base): pass
+def double(o): return o.double()
+def doubles():
+    for i in range(300):
+        o = D()
+        o.n = i
+        o.x = i
+        assert double(o) == 2 * i and o.x == i and vars(o) == {'x': i}
+        o.double = lambda: 'own'
+        assert double(o) == 'own'
+        del o.double
+        assert double(o) == 2 * i
+doubles()
+
+# A class with a say of its own.
+class Hooked(m.Wide):
+    def __getattr__(self, name): return name, self.a
+class Sets(m.Wide):
+    def __setattr__(self, name, value): super().__setattr__(name, (value,))
+class Reads(m.Wide):
+    def __getattribute__(self, name):
+        v = super().__getattribute__(name)
+        return ('read', v) if name == 'a' else v
+class Slots(m.Wide):
+    __slots__ = ('a', 'b')
+def hooks():
+    for i in range(300):
+        o = Hooked()
+        o.a = i
+        assert missing(o) == ('zz', i) and has(o) == (True, True)
+        o = Sets()
+        store(o, i, i)
+        assert read(o) == ((i,), (i,))
+        sets(o, i)
+        assert o.c == (i,)
+        o = Reads()
+        store(o, i, i)
+        assert read(o) == (('read', i), i) and gets(o)[0] == ('read', i)
+        o = Slots()
+        assert raised(read, o)[0] == 'AttributeError' and has(o) == (False, False)
+        store(o, i, 0)
+        assert read(o) == (i, 0) and raised(sets, o, 1)[0] == 'AttributeError'
+        drop(o)
+        assert raised(read, o)[0] == 'AttributeError'
+        o = m.Wide()
+        assert raised(store, o, 1, 2)[0] == 'AttributeError' and has(o) == (False, False)
+hooks()
+
+# Another class for it, and one that changes.
+class One(m.Wide):
+    def meth(self): return 1, self.a
+class Two(m.Wide):
+    def meth(self): return 2, self.a
+def becomes():
+    for i in range(300):
+        o = One()
+        store(o, i, 0)
+        assert call(o) == (1, i)
+        o.__class__ = Two
+        assert call(o) == (2, i) and cls_of(o) is Two and read(o) == (i, 0)
+        o.z = o.a = 5
+        assert vars(o) == {'a': 5, 'b': 0, 'z': 5}
+    o.meth = lambda: 'own'
+    assert call(o) == 'own'
+    Two.a = property(lambda self: 'prop')
+    assert read(o) == ('prop', 0) and gets(o)[0] == 'prop'
+    del Two.a
+    assert read(o) == (5, 0)
+becomes()
+
+# When they die.
+class Holds(m.Vat):
+    def __init__(self, *a):
+        self.held = Noted()
+        self.me = None
+def dies():
+    Noted.dead = 0
+    for i in range(200):
+        o = Holds()
+        assert Noted.dead == i
+        o = None
+        assert Noted.dead == i + 1
+    refs = []
+    for i in range(200):
+        o = Holds()
+        o.me = [o]
+        refs.append(weakref.ref(o))
+        o = None
+    gc.collect()
+    assert Noted.dead == 400 and all(r() is None for r in refs), Noted.dead
+    for i in range(200):
+        o = Holds()
+        o.held = i
+    assert Noted.dead == 600
+dies()
+"#;
+
+const WHAT_A_CONSTRUCTOR_IS_GIVEN: &str = r#"
+import abc
+Vat, Cask = m.Vat, m.Cask
+Tagged = m.Tagged('Sort', (), {'TAG': 1})
+
+class Sub(Vat):
+    pass
+class Init(Vat):
+    def __init__(self, *args, **kwargs):
+        self.own = args, kwargs
+class New(Vat):
+    def __new__(cls, *args, **kwargs):
+        self = super().__new__(cls, *args)
+        self.made = True
+        return self
+class Both(Vat):
+    def __new__(cls, a):
+        return super().__new__(cls, a, by=1)
+    def __init__(self, a):
+        super().__init__(a, 2)
+class Counted(type):
+    calls = 0
+    def __call__(cls, *args, **kwargs):
+        Counted.calls += 1
+        return super().__call__(*args, **kwargs)
+class Abstract(Vat, metaclass=abc.ABCMeta):
+    pass
+class Needs(Vat, metaclass=abc.ABCMeta):
+    @abc.abstractmethod
+    def f(self): pass
+class ByMeta(Vat, metaclass=Counted):
+    pass
+def look(v):
+    # (CPython gives an empty dictionary for `**{}`, and null for no `**`.)
+    return type(v).__name__, (v.given[0], v.given[1] or None), v.inits, v.seen
+
+def none(T): return T()
+def one(T, a): return T(a)
+def two(T, a, b): return T(a, b)
+def named(T, a, b): return T(a, by=b)
+def names(T, a, b): return T(x=a, y=b)
+def spread(T, args, kwargs): return T(*args, **kwargs)
+def attr(o, a): return o.T(a)
+
+class Space:
+    pass
+
+def all_of(T):
+    space = Space()
+    space.T = T
+    name = T.__name__
+    a, b = object(), [1]
+    for i in range(400):
+        assert look(none(T)) == (name, ((), None), 1, True)
+        assert look(one(T, i)) == (name, ((i,), None), 1, True)
+        assert look(two(T, a, b)) == (name, ((a, b), None), 1, True)
+        assert look(named(T, a, i)) == (name, ((a,), {'by': i}), 1, True)
+        assert look(names(T, a, b)) == (name, ((), {'x': a, 'y': b}), 1, True)
+        assert look(spread(T, (a, i), {})) == (name, ((a, i), None), 1, True)
+        assert look(spread(T, [i], {'k': b})) == (name, ((i,), {'k': b}), 1, True)
+        assert look(attr(space, i)) == (name, ((i,), None), 1, True)
+
+for T in (Vat, Cask, Sub, Abstract):
+    all_of(T)
+all_of(ByMeta)
+assert Counted.calls == 3200, Counted.calls
+
+# What goes wrong, and what `tp_new` returns that isn't new.
+def goes_wrong(T):
+    for i in range(300):
+        assert raised(one, T, 'fail in new') == ('KeyError', "'new'")
+        assert raised(one, T, 'fail in init') == ('ValueError', 'init')
+        assert raised(named, T, 'fail in init', i) == ('ValueError', 'init')
+        assert two(T, 'given', i) is i
+        assert two(T, 'given', None) is None
+        old = T(5)
+        assert old.inits == 1
+        assert two(T, 'given', old) is old and old.inits == 2 and old.seen is False
+        old = Noted()
+        assert two(T, 'given', old) is old
+for T in (Vat, Cask, Sub):
+    goes_wrong(T)
+def given_a_subclass():
+    for i in range(300):
+        o = Init(1)
+        assert o.own == ((1,), {}) and o.inits == 0
+        # (Its own `__init__` runs, with this call's arguments.)
+        assert two(Vat, 'given', o) is o and o.own == (('given', o), {}), o.own
+        o.own = None
+given_a_subclass()
+
+def python_halves():
+    for i in range(300):
+        o = one(Init, i)
+        assert o.given == ((i,), None) and o.inits == 0 and o.own == ((i,), {})
+        o = named(Init, i, 2)
+        assert o.given == ((i,), {'by': 2}) and o.inits == 0 and o.own == ((i,), {'by': 2})
+        o = named(New, i, 3)
+        assert o.given == ((i,), None) and o.inits == 1 and o.made and not o.seen
+        o = one(Both, i)
+        assert o.given == ((i,), {'by': 1}) and o.inits == 1
+        assert raised(two, Both, 1, 2)[0] == 'TypeError'
+        assert raised(none, Init) is None
+python_halves()
+class Answers(Vat):
+    def __init__(self, x):
+        self.x = Noted()
+        if x == 'raise':
+            raise KeyError(x)
+        return x
+class Many(Vat):
+    def __init__(self, a, b=2, *rest, c=3, **more):
+        self.all = a, b, rest, c, more
+class Deep(Init):
+    def __init__(self, a):
+        super().__init__(a, a)
+        self.deep = type(self)(a - 1) if a else None
+def python_inits():
+    Noted.dead = 0
+    for i in range(300):
+        assert one(Answers, None).inits == 0
+        assert raised(one, Answers, i) == (
+            'TypeError', "__init__() should return None, not 'int'")
+        assert raised(one, Answers, 'raise') == ('KeyError', "'raise'")
+        assert raised(none, Answers)[0] == raised(two, Answers, 1, 2)[0] == 'TypeError'
+        assert one(Many, i).all == (i, 2, (), 3, {})
+        assert spread(Many, (i, 1, 2, 3), {}).all == (i, 1, (2, 3), 3, {})
+        assert spread(Many, (i,), {'c': 4, 'd': 5}).all == (i, 2, (), 4, {'d': 5})
+        assert named(Many, i, 6).all == (i, 2, (), 3, {'by': 6})
+        assert raised(none, Many)[0] == 'TypeError'
+        d = one(Deep, 3)
+        assert d.own == ((3, 3), {}) and d.deep.deep.deep.deep is None
+    assert Noted.dead == 900, Noted.dead
+python_inits()
+
+# A class that changes between calls.
+def changes():
+    class T(Vat):
+        pass
+    for i in range(200):
+        o = one(T, i)
+        assert o.inits == 1
+    T.__init__ = lambda self, a: setattr(self, 'late', a)
+    for i in range(200):
+        o = one(T, i)
+        assert o.inits == 0 and o.late == i
+    del T.__init__
+    for i in range(200):
+        o = one(T, i)
+        assert o.inits == 1 and not hasattr(o, 'late')
+    T.__new__ = lambda cls, a: ('new', a)
+    for i in range(200):
+        assert one(T, i) == ('new', i)
+    del T.__new__
+    for i in range(200):
+        assert one(T, i).inits == 1
+changes()
+def metaclass_changes():
+    class Meta(type):
+        pass
+    class T(Vat, metaclass=Meta):
+        pass
+    for i in range(200):
+        assert one(T, i).inits == 1
+        assert named(T, i, 1).inits == 1
+    Meta.__call__ = lambda cls, *a, **k: (cls, a, k)
+    for i in range(200):
+        assert one(T, i) == (T, (i,), {})
+        assert named(T, i, 1) == (T, (i,), {'by': 1})
+    del Meta.__call__
+    for i in range(200):
+        assert one(T, i).inits == 1
+metaclass_changes()
+
+# Through a metaclass of C's.
+def by_c():
+    for i in range(300):
+        assert type(none(Tagged)) is Tagged and none(Tagged).mark() == 77
+        assert type(named(Tagged, 1, 2)) is Tagged
+        assert type(names(Tagged, 1, 2)) is Tagged
+by_c()
+
+# What the arguments hold is let go of.
+def lets_go():
+    Noted.dead = 0
+    for i in range(300):
+        one(Vat, Noted())
+        named(Cask, Noted(), Noted())
+        one(Sub, Noted())
+        raised(two, Vat, 'fail in new', Noted())
+        raised(two, Vat, 'fail in init', Noted())
+lets_go()
+assert Noted.dead == 1800, Noted.dead
+
+# What kinds of types and attributes they are.
+IMMUTABLE, HEAP, BASE = 1 << 8, 1 << 9, 1 << 10
+def kinds(T):
+    return tuple(bool(T.__flags__ & f) for f in (IMMUTABLE, HEAP, BASE))
+assert kinds(Vat) == (False, True, True)
+assert kinds(Cask) == (True, True, False)
+assert kinds(m.Num) == (True, False, False)
+assert kinds(m.Base) == (True, False, True)
+assert kinds(Sub) == (False, True, True)
+assert raised(setattr, Cask, 'x', 1) == (
+    'TypeError', "cannot set 'x' attribute of immutable type '_values.Cask'")
+Vat.extra = 1
+assert Sub.extra == 1
+del Vat.extra
+try:
+    class Bad(Cask): pass
+    raise AssertionError('a subclass of a final type')
+except TypeError as e:
+    assert str(e) == "type '_values.Cask' is not an acceptable base type", e
+for T in (Vat, Cask):
+    name = '_values.' + T.__name__
+    d = T.__dict__
+    assert type(d['given']).__name__ == 'getset_descriptor'
+    assert type(d['inits']).__name__ == type(d['seen']).__name__ == 'member_descriptor'
+    assert repr(T.given) == "<attribute 'given' of '%s' objects>" % name
+    assert repr(T.inits) == "<member 'inits' of '%s' objects>" % name
+    assert not isinstance(T.given, property) and not isinstance(T.inits, property)
+    assert T.given.__doc__ == 'what it was made with' and T.inits.__doc__ is None
+    assert T.given.__objclass__ is T and T.given.__qualname__ == T.__name__ + '.given'
+    assert T.given.__get__(T(1)) == ((1,), None)
+    assert raised(setattr, T(), 'given', 1)[0] == 'AttributeError'
+    assert raised(setattr, T(), 'inits', 1)[0] == 'AttributeError'
+assert repr(m.Num.half) == "<attribute 'half' of '_values.Num' objects>"
+assert repr(m.Num.item) == "<method 'item' of '_values.Num' objects>"
+assert repr(property()).startswith('<property object at 0x')
+
+# Functions that the newest wheels call.
+var, other = contextvars.ContextVar('var', default=0), contextvars.ContextVar('other')
+for i in range(300):
+    first = m.api('context_set', var, i)
+    second = m.api('context_set', var, 'second')
+    assert type(first) is contextvars.Token and var.get() == 'second'
+    assert first.old_value is contextvars.Token.MISSING and second.old_value == i
+    assert m.api('context_reset', var, second) == 0 and var.get() == i
+    assert m.context(var) == i
+    assert raised(m.api, 'context_reset', other, first)[0] == 'ValueError'
+    assert raised(m.api, 'context_reset', var, second)[0] == 'RuntimeError'
+    assert m.api('context_reset', var, first) == 0 and var.get() == 0
+    assert m.context(var) == 0
+    assert raised(m.api, 'context_reset', var, 1) == (
+        'TypeError', 'an instance of Token was expected')
+    assert raised(m.api, 'context_reset', 1, first) == (
+        'TypeError', 'an instance of ContextVar was expected')
+    assert raised(m.api, 'context_set', 1, first) == (
+        'TypeError', 'an instance of ContextVar was expected')
+    assert m.api('append_and_del', 'a' * i, 'b') == 'a' * i + 'b'
+    assert m.api('dict_getstrwe', {'k': i}, 'k') == i
+    assert m.api('dict_getstrwe', {'k': i}, 'j') == 'nothing'
+    assert m.api('is', None, None) == (1, 1, 0, 0)
+    assert m.api('is', True, None) == (0, 0, 1, 0)
+    assert m.api('is', False, True) == (0, 0, 0, 1)
+"#;
+
 #[test]
 fn values_that_an_extension_builds_and_keeps() {
     let Some(ext) = option_env!("WEAVEPY_CAPI_VALUES_EXTENSION").map(PathBuf::from) else {
@@ -6169,6 +6627,8 @@ fn values_that_an_extension_builds_and_keeps() {
         ("what_runs_no_code", WHAT_RUNS_NO_CODE),
         ("answers_without_a_detour", ANSWERS_WITHOUT_A_DETOUR),
         ("attributes_of_classes", ATTRIBUTES_OF_CLASSES),
+        ("attributes_of_a_subclass", ATTRIBUTES_OF_A_SUBCLASS),
+        ("what_a_constructor_is_given", WHAT_A_CONSTRUCTOR_IS_GIVEN),
         (
             "formats_numbers_and_metaclasses",
             FORMATS_NUMBERS_AND_METACLASSES,

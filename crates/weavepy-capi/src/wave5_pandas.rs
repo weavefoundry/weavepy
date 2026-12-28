@@ -391,6 +391,12 @@ pub unsafe extern "C" fn _Py_FatalErrorFunc(func: *const c_char, msg: *const c_c
     std::process::abort();
 }
 
+/// `Py_FatalError(msg)`, which the limited API calls as a function.
+#[no_mangle]
+pub unsafe extern "C" fn Py_FatalError(msg: *const c_char) {
+    unsafe { _Py_FatalErrorFunc(std::ptr::null(), msg) }
+}
+
 // ---------------------------------------------------------------------------
 // Data symbols
 // ---------------------------------------------------------------------------

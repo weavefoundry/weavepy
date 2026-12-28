@@ -2047,6 +2047,25 @@ values_api(PyObject *self, PyObject *const *args, Py_ssize_t n)
         return all;
     }
     if (IS("context_copy")) return PyContext_Copy(a);
+    if (IS("context_set")) return PyContextVar_Set(a, b);
+    if (IS("context_reset")) DONE(PyContextVar_Reset(a, b));
+    if (IS("append_and_del")) {
+        r = Py_NewRef(a);
+        PyUnicode_AppendAndDel(&r, Py_NewRef(b));
+        return r;
+    }
+    if (IS("dict_getstrwe")) {
+        _Py_COMP_DIAG_PUSH
+        _Py_COMP_DIAG_IGNORE_DEPR_DECLS
+        LENT(_PyDict_GetItemStringWithError(a, PyUnicode_AsUTF8(b)));
+        _Py_COMP_DIAG_POP
+    }
+    if (IS("is")) {
+        int (*is)(PyObject *, PyObject *) = Py_Is;
+        int (*none)(PyObject *) = Py_IsNone, (*yes)(PyObject *) = Py_IsTrue,
+            (*no)(PyObject *) = Py_IsFalse;
+        return Py_BuildValue("iiii", is(a, b), none(a), yes(a), no(a));
+    }
     if (IS("append_call")) {
         /* The items of the tuple `b` appended to the list as Cython's macro
            does it where there's room, with a call after each. */
@@ -4253,6 +4272,117 @@ add_forts(PyObject *m)
                : 0;
 }
 
+/* ---- Vat: what the constructor of a type made from a spec is given ---- */
+
+typedef struct {
+    PyObject_HEAD
+    PyObject *args;
+    PyObject *kwargs;
+    PyObject *seen;
+    int inits;
+} VatObject;
+
+/* Whether the first argument is `what`. */
+static int
+vat_asked(PyObject *args, const char *what)
+{
+    return PyTuple_GET_SIZE(args) > 0 && PyUnicode_Check(PyTuple_GET_ITEM(args, 0)) &&
+           PyUnicode_CompareWithASCIIString(PyTuple_GET_ITEM(args, 0), what) == 0;
+}
+
+static PyObject *
+vat_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
+{
+    if (vat_asked(args, "fail in new")) {
+        PyErr_SetString(PyExc_KeyError, "new");
+        return NULL;
+    }
+    if (vat_asked(args, "given")) {
+        return Py_NewRef(PyTuple_GET_ITEM(args, 1));
+    }
+    VatObject *v = (VatObject *)type->tp_alloc(type, 0);
+    if (v != NULL) {
+        v->args = Py_NewRef(args);
+        v->kwargs = Py_XNewRef(kwargs);
+    }
+    return (PyObject *)v;
+}
+
+static int
+vat_init(PyObject *self, PyObject *args, PyObject *kwargs)
+{
+    VatObject *v = (VatObject *)self;
+    if (vat_asked(args, "fail in init")) {
+        PyErr_SetString(PyExc_ValueError, "init");
+        return -1;
+    }
+    v->inits++;
+    Py_XSETREF(v->seen, PyBool_FromLong(v->args == args && v->kwargs == kwargs));
+    return 0;
+}
+
+static void
+vat_dealloc(PyObject *self)
+{
+    VatObject *v = (VatObject *)self;
+    PyTypeObject *type = Py_TYPE(self);
+    Py_XDECREF(v->args);
+    Py_XDECREF(v->kwargs);
+    Py_XDECREF(v->seen);
+    type->tp_free(self);
+    Py_DECREF(type);
+}
+
+static PyObject *
+vat_given(PyObject *self, void *Py_UNUSED(closure))
+{
+    VatObject *v = (VatObject *)self;
+    return Py_BuildValue("OO", v->args, v->kwargs ? v->kwargs : Py_None);
+}
+
+static PyGetSetDef vat_getset[] = {
+    {"given", vat_given, NULL, "what it was made with", NULL},
+    {NULL},
+};
+
+static PyMemberDef vat_members[] = {
+    {"inits", Py_T_INT, offsetof(VatObject, inits), Py_READONLY, NULL},
+    {"seen", Py_T_OBJECT_EX, offsetof(VatObject, seen), Py_READONLY, NULL},
+    {NULL},
+};
+
+static PyType_Slot vat_slots[] = {
+    {Py_tp_new, vat_new},
+    {Py_tp_init, vat_init},
+    {Py_tp_dealloc, vat_dealloc},
+    {Py_tp_getset, vat_getset},
+    {Py_tp_members, vat_members},
+    {0, NULL},
+};
+
+static PyType_Spec vat_spec = {
+    .name = "_values.Vat",
+    .basicsize = sizeof(VatObject),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .slots = vat_slots,
+};
+
+static PyType_Spec cask_spec = {
+    .name = "_values.Cask",
+    .basicsize = sizeof(VatObject),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = vat_slots,
+};
+
+static int
+add_vats(PyObject *m)
+{
+    return PyModule_Add(m, "Vat", PyType_FromSpec(&vat_spec)) < 0 ||
+                   PyModule_Add(m, "Cask", PyType_FromSpec(&cask_spec)) < 0
+               ? -1
+               : 0;
+}
+
 /* ---- Branch: objects of C that refer to one another, for the collector ---- */
 
 typedef struct {
@@ -4527,7 +4657,7 @@ PyInit__values(void)
                       PyModule_AddObjectRef(m, "Caller", (PyObject *)&Caller_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Base", (PyObject *)&Base_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Host", (PyObject *)&Host_Type) < 0 ||
-                      add_tagged(m) < 0 || add_owners(m) < 0 || add_forts(m) < 0 ||
+                      add_tagged(m) < 0 || add_owners(m) < 0 || add_forts(m) < 0 || add_vats(m) < 0 ||
                       add_spares(m) < 0 || add_over(m) < 0 ||
                       PyModule_Add(m, "Func", PyType_FromSpec(&func_spec)) < 0 ||
                       PyModule_Add(m, "Branch", PyType_FromSpec(&branch_spec)) < 0 ||

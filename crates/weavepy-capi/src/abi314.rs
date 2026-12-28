@@ -1051,6 +1051,7 @@ pub unsafe extern "C" fn PyType_Freeze(ty: *mut PyTypeObject) -> c_int {
     }
     t.immutable.set(true);
     t.frozen_heap_type.set(true);
+    unsafe { (*ty).tp_flags |= crate::layout::tpflags::IMMUTABLETYPE };
     0
 }
 
@@ -1744,6 +1745,34 @@ pub extern "C" fn PyContext_ClearWatcher(id: c_int) -> c_int {
 // ---------------------------------------------------------------------------
 // Stable-ABI function forms of the object-header macros
 // ---------------------------------------------------------------------------
+
+/// `Py_REFCNT(ob)` as a function, for the limited API of 3.14.
+#[no_mangle]
+pub unsafe extern "C" fn Py_REFCNT(ob: *mut PyObject) -> isize {
+    // (The low half: what's over it is the flags of an immortal one.)
+    unsafe { (*ob).ob_refcnt as u32 as isize }
+}
+
+/// `Py_Is(x, y)` as a function; and the three like it, below.
+#[no_mangle]
+pub unsafe extern "C" fn Py_Is(x: *mut PyObject, y: *mut PyObject) -> c_int {
+    c_int::from(std::ptr::eq(x, y))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Py_IsNone(x: *mut PyObject) -> c_int {
+    c_int::from(std::ptr::eq(x, crate::singletons::none_ptr()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Py_IsTrue(x: *mut PyObject) -> c_int {
+    c_int::from(std::ptr::eq(x, crate::singletons::true_ptr()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Py_IsFalse(x: *mut PyObject) -> c_int {
+    c_int::from(std::ptr::eq(x, crate::singletons::false_ptr()))
+}
 
 /// `Py_TYPE(ob)` as a function (the limited API links it instead of
 /// reading `ob_type` inline).

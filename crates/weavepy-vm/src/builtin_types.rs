@@ -3328,7 +3328,6 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
         if n.starts_with("__")
             || n == "args"
             || inst.native.get().is_some()
-            || inst.c_body.is_struct()
             || cls.native_kind.get() != 0
             || cls.is_super_proxy_type()
             || matches!(value, Object::BoundMethod(_))
@@ -3584,10 +3583,7 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
         // `isinstance` against a runtime-checkable protocol): its managed
         // dict, as a plain read gives it.
         if name == "__dict__" {
-            if inst.native.get().is_some()
-                || inst.c_body.is_struct()
-                || !crate::Interpreter::managed_dict_attr(cls)
-            {
+            if inst.native.get().is_some() || !crate::Interpreter::managed_dict_attr(cls) {
                 return None;
             }
             return Some(Ok(Object::Dict(inst.dict_shared())));
@@ -3595,7 +3591,6 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
         // (Dunders may be the object's or a builtin base's own.)
         if name.starts_with("__") && name.ends_with("__")
             || inst.native.get().is_some()
-            || inst.c_body.is_struct()
             || cls.native_kind.get() != 0
             || cls.is_super_proxy_type()
             || crate::object::exotic_str_keys_possible()

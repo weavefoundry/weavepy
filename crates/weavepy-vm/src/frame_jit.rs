@@ -17390,8 +17390,7 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
         // the receiver released (see `instance_class_read`).
         if let Object::Instance(inst) = &*top {
             let code = &*s.code;
-            if !inst.c_body.is_struct()
-                && droppable(&*top)
+            if droppable(&*top)
                 && code
                     .instructions
                     .get(s.pc as usize)
@@ -19067,7 +19066,7 @@ unsafe fn class_descr_leaf_read(
     cls: &Rc<crate::types::TypeObject>,
 ) -> Option<Object> {
     let name = site_name(site)?;
-    if !Interpreter::reads_as_any_name(cls, name)
+    if !Interpreter::reads_as_any_name(name)
         || !cls.metaclass_is_type()
         || crate::object::exotic_str_keys_possible()
     {
@@ -20340,7 +20339,6 @@ unsafe fn miss_known(
         // is settled by its version: no full lookup.
         let known = slot_unset_known(site, inst)
             || (site.miss_dict.get()
-                && !inst.c_body.is_struct()
                 && inst.native.get().is_none()
                 && site_name(site).is_some_and(|n| crate::inst_dict_misses(inst, n)));
         attr_miss_raise(st, site, at, local, known)
@@ -21923,7 +21921,7 @@ fn instance_class_read(site: &AttrSite, inst: &Rc<crate::types::PyInstance>) -> 
         return None;
     }
     let cls = inst.cls_raw();
-    (!inst.c_body.is_struct() && cls.class_read_is_plain()).then(|| Object::Type(inst.cls()))
+    cls.class_read_is_plain().then(|| Object::Type(inst.cls()))
 }
 
 /// Whether `a.__class__ is b.__class__` for the values at `a` and `b`,
@@ -21935,8 +21933,7 @@ unsafe extern "C" fn h_same_class(a: *const Object, b: *const Object) -> u32 {
         match v {
             Object::Instance(inst) => {
                 let cls = inst.cls_raw();
-                (!inst.c_body.is_struct() && cls.class_read_is_plain())
-                    .then_some(std::ptr::from_ref(cls))
+                cls.class_read_is_plain().then_some(std::ptr::from_ref(cls))
             }
             Object::None
             | Object::Bool(_)
@@ -21970,7 +21967,7 @@ unsafe extern "C" fn h_class_read(dst: *mut Object, src: *const Object) -> u32 {
             return 1;
         };
         let cls = inst.cls_raw();
-        if inst.c_body.is_struct() || !cls.class_read_is_plain() {
+        if !cls.class_read_is_plain() {
             return 1;
         }
         let ty = Object::Type(inst.cls());
@@ -22328,7 +22325,7 @@ fn type_attr_resolve(
         site.meta_ok.set(meta_ver);
     }
     // (One that `type` has a part in, or may have.)
-    let odd = !Interpreter::reads_as_any_name(cls, name);
+    let odd = !Interpreter::reads_as_any_name(name);
     let v = if name == "__doc__" {
         cls.dict
             .try_borrow()
@@ -27069,7 +27066,6 @@ unsafe fn property_resolved(
         if ver == 0
             || site.no_prop[0].get() == ver
             || site.no_prop[1].get() == ver
-            || inst.c_body.is_struct()
             || cls.native_kind.get() != 0
             || crate::object::exotic_str_keys_possible()
         {
@@ -27682,18 +27678,8 @@ unsafe extern "C" fn h_call_ctor(
         // An extension's type: its C slots.
         {
             let start = len as usize - argc - 2;
-            if let (Object::Type(t), Object::Unbound) =
-                (&*s.stack.add(start), &*s.stack.add(start + 1))
-            {
-                if let Some(plan) =
-                    Interpreter::ext_ctor_plan(t).filter(|_| foreign_getter_runs(s, code))
-                {
-                    let t = t.clone();
-                    let at = (start, start + 1);
-                    return operator_here(s, pc as usize, at, len as usize, |interp, a| {
-                        interp.ext_construct_here(&t, &plan, &a[1..], None)
-                    });
-                }
+            if let Some(r) = ext_construct_call(s, code, pc as usize, start, len as usize, false) {
+                return r;
             }
         }
         // An `itertools` class's (`islice(it, n)`), whose adapter is built
@@ -28100,6 +28086,15 @@ unsafe extern "C" fn h_call_site(
                 return gen_call(&mut *st, pc, lenu - argc - 2, lenu);
             }
         } else if matches!(callee, Object::Type(_)) {
+            // (An extension's class, or one made over it.)
+            {
+                let (pc, lenu) = ((pc_argc & u64::from(u32::MAX)) as usize, len as usize);
+                if let Some(r) =
+                    ext_construct_call(&mut *st, code, pc, lenu - argc - 2, lenu, false)
+                {
+                    return r;
+                }
+            }
             if argc == 1
                 && matches!(callee, Object::Type(t) if Rc::ptr_eq(t, &crate::builtin_types::builtin_types().str_))
                 && matches!(&*at.add(1), Object::Unbound)
@@ -32939,8 +32934,7 @@ unsafe fn setattr_direct(
             return None;
         };
         let cls = inst.cls_raw();
-        if inst.c_body.is_struct()
-            || cls.is_super_proxy_type()
+        if cls.is_super_proxy_type()
             || crate::object::exotic_str_keys_possible()
             || crate::trace::any_observers_active()
         {
@@ -33153,6 +33147,70 @@ unsafe fn unwrap_ext_method(at: *mut Object) {
     }
 }
 
+/// The call at `pc` of the class at `start`, whose operands run up the
+/// `len`-deep stack, to the names of the last of them if it's `named`, when it
+/// comes to C functions alone (see `Interpreter::ext_ctor_plan`): run on the
+/// operands where they are, with [`h_call_native`]'s results.
+///
+/// # Safety
+///
+/// As [`h_call_native`]'s, the operands initialized.
+#[inline(always)]
+unsafe fn ext_construct_call(
+    st: &mut State,
+    code: *const CodeObject,
+    pc: usize,
+    start: usize,
+    len: usize,
+    named: bool,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let at = st.stack.add(start);
+        let (Object::Type(t), Object::Unbound) = (&*at, &*at.add(1)) else {
+            return None;
+        };
+        let plan = Interpreter::ext_ctor_plan(t)?;
+        if !foreign_getter_runs(st, code) {
+            return None;
+        }
+        Some(ext_construct_run(st, pc, start, len, &plan, named))
+    }
+}
+
+/// [`ext_construct_call`] by the class's plan.
+///
+/// # Safety
+///
+/// As [`ext_construct_call`]'s.
+#[inline(never)]
+unsafe fn ext_construct_run(
+    st: &mut State,
+    pc: usize,
+    start: usize,
+    len: usize,
+    plan: &Rc<crate::types::InstancePlan>,
+    named: bool,
+) -> u32 {
+    // SAFETY: the caller's contract. (The class stays where it is on the
+    // stack for the call.)
+    unsafe {
+        let at = st.stack.add(start);
+        let interp = st.interp.cast_mut();
+        let run = |ops: &[Object]| {
+            let Object::Type(t) = &*at else {
+                unreachable!("the callee is a class")
+            };
+            let (args, names) = match ops.split_last() {
+                Some((names, args)) if named => (args, Some(names)),
+                _ => (ops, None),
+            };
+            (*interp).ext_construct_here(t, plan, args, names)
+        };
+        ext_run_by::<2>(st, pc, start + 2, len - start - 2, run, ExtAfter::Plain)
+    }
+}
+
 /// The `CALL_KW` at `pc`, whose operands run from `start` up the `len`-deep
 /// stack to the names, of an extension's function, method, or callable
 /// object: called on the operands where they are, with [`h_call_native`]'s
@@ -33170,19 +33228,9 @@ unsafe fn ext_call_kw_here(st: &mut State, pc: usize, start: usize, len: usize) 
         }
         let at = st.stack.add(start);
         // (A type: `np.nditer(a, flags=...)`.)
-        if let (Object::Type(t), Object::Unbound) = (&*at, &*at.add(1)) {
-            let plan = Interpreter::ext_ctor_plan(t)?;
-            let t = t.clone();
-            return Some(operator_here(
-                st,
-                pc,
-                (start, start + 1),
-                len,
-                |interp, a| match a.split_last() {
-                    Some((names, a)) => interp.ext_construct_here(&t, &plan, &a[1..], Some(names)),
-                    None => unreachable!("the names are an operand"),
-                },
-            ));
+        if let (Object::Type(_), Object::Unbound) = (&*at, &*at.add(1)) {
+            let code = Rc::as_ptr(&(*st.frame).code);
+            return ext_construct_call(st, code, pc, start, len, true);
         }
         let call = crate::types::ext_call_kw()?;
         unwrap_ext_method(at);
@@ -47626,17 +47674,12 @@ impl<'a> Lower<'a> {
                     self.b.switch_to_block(add);
                 }
                 let cap = self.b.ins().uload32(FLAGS, block, l.split_cap);
-                let body = self.b.ins().uload8(types::I64, FLAGS, inst, l.inst_c_body);
                 let next = self.b.ins().icmp_imm(IntCC::NotEqual, len, i64::from(idx));
                 let full =
                     self.b
                         .ins()
                         .icmp_imm(IntCC::UnsignedLessThanOrEqual, cap, i64::from(idx));
-                // (A C struct's bit: see `CBody::is_struct`.)
-                let native = self.b.ins().band_imm(body, 1);
-                let native = self.b.ins().icmp_imm(IntCC::NotEqual, native, 0);
                 let bad = self.b.ins().bor(next, full);
-                let bad = self.b.ins().bor(bad, native);
                 self.branch_out(bad, helper);
                 let off = i64::from(idx) * 16 + i64::from(l.split_values);
                 (self.b.ins().iadd_imm(block, off), Some(block))

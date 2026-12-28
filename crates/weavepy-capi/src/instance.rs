@@ -65,9 +65,12 @@ pub fn install() {
     weavepy_vm::types::register_instance_body_keep(crate::object::keep_instance_for_c);
     weavepy_vm::park::register_pair_free(free_parked_body);
     weavepy_vm::types::register_ext_construct(crate::dunder_shim::construct);
+    weavepy_vm::types::register_ext_ctor(weavepy_vm::types::ExtCtorFns {
+        find: crate::dunder_shim::find_ctor,
+        call: crate::dunder_shim::call_ctor,
+    });
     weavepy_vm::types::register_ext_new(crate::dunder_shim::is_new_shim);
     weavepy_vm::types::register_ext_sizes(crate::types::sizes_of_ext);
-    weavepy_vm::types::register_ext_type_type(crate::types::PyType_Type.as_ptr() as usize);
     weavepy_vm::types::register_ext_next(crate::dunder_shim::step);
     weavepy_vm::types::register_ext_direct(crate::dunder_shim::direct_of);
     weavepy_vm::types::register_ext_item(crate::dunder_shim::item);

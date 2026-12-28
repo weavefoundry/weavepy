@@ -1066,6 +1066,32 @@ pub fn enter_for_c(ctx_obj: &Object) -> Result<(), RuntimeError> {
     fire_switch_hook(ctx_obj)
 }
 
+/// `PyContextVar_Set(var, value)`, with the token.
+///
+/// # Errors
+/// `var` is no `ContextVar`.
+pub fn set_for_c(var: &Object, value: &Object) -> Result<Object, RuntimeError> {
+    if installed_as(var, |st| &st.var_cls).is_none() {
+        return Err(type_error("an instance of ContextVar was expected"));
+    }
+    var_set(&[var.clone(), value.clone()])
+}
+
+/// `PyContextVar_Reset(var, token)`.
+///
+/// # Errors
+/// `var` is no `ContextVar` or `token` no `Token`, or the token isn't one that
+/// resets the variable here and now.
+pub fn reset_for_c(var: &Object, token: &Object) -> Result<(), RuntimeError> {
+    if installed_as(var, |st| &st.var_cls).is_none() {
+        return Err(type_error("an instance of ContextVar was expected"));
+    }
+    if installed_as(token, |st| &st.token_cls).is_none() {
+        return Err(type_error("an instance of Token was expected"));
+    }
+    var_reset(&[var.clone(), token.clone()]).map(|_| ())
+}
+
 /// `PyContext_Copy`.
 ///
 /// # Errors

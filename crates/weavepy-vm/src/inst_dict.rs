@@ -1613,7 +1613,7 @@ impl crate::types::PyInstance {
     /// As [`crate::sync::GilCell::peek_mut`].
     #[inline(always)]
     pub unsafe fn split_append(&self, i: usize, value: Object) -> Result<(), Object> {
-        if self.c_body.is_struct() || crate::gil::free_threading_enabled() {
+        if crate::gil::free_threading_enabled() {
             return Err(value);
         }
         let cls = self.cls_raw();
@@ -1668,7 +1668,7 @@ impl crate::types::PyInstance {
             drop(std::mem::replace(slot, value));
             return Ok(());
         }
-        if self.c_body.is_struct() || crate::gil::free_threading_enabled() {
+        if crate::gil::free_threading_enabled() {
             return Err((value, false));
         }
         split
@@ -1693,7 +1693,7 @@ impl crate::types::PyInstance {
         cursor: &mut Option<usize>,
         droppable: impl FnOnce(&Object) -> bool,
     ) -> Option<bool> {
-        if self.c_body.is_struct() || crate::gil::free_threading_enabled() {
+        if crate::gil::free_threading_enabled() {
             return None;
         }
         let keys = self.cls_raw().shared_keys.get()?;
@@ -2025,7 +2025,6 @@ impl crate::types::PyInstance {
     /// `__dict__` deletion is what this `del` means.
     pub fn split_remove(&self, name: &str) -> Option<Option<Object>> {
         if self.dict.published().is_some()
-            || self.c_body.is_struct()
             || crate::gil::free_threading_enabled()
             || self.cls_raw().native_kind.get() != 0
         {
@@ -2042,10 +2041,7 @@ impl crate::types::PyInstance {
     /// store is what this assignment means.
     #[inline]
     pub fn split_store(&self, name: &SharedStr, value: Object) -> Result<Option<Object>, Object> {
-        if self.dict.published().is_some()
-            || self.c_body.is_struct()
-            || crate::gil::free_threading_enabled()
-        {
+        if self.dict.published().is_some() || crate::gil::free_threading_enabled() {
             return Err(value);
         }
         let cls = self.cls_raw();

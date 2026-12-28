@@ -6380,9 +6380,6 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let cls = self.b.ins().load(ptr, t, inst, l.inst_class);
         let cver = self.b.ins().load(types::I64, t, cls, l.type_attr_version);
         let lazy = self.b.ins().load(ptr, t, inst, l.inst_dict_lazy);
-        // (The bit of a body that is a C struct.)
-        let body = self.b.ins().uload8(ptr, t, inst, l.inst_c_body);
-        let body = self.b.ins().band_imm(body, 1);
         let flag = self.b.ins().iconst(ptr, l.cells_unguarded as i64);
         let shared = self.b.ins().uload8(types::I64, t, flag, 0);
         let watchers = self.b.ins().iconst(ptr, l.dict_watchers as i64);
@@ -6392,8 +6389,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let stale = self.b.ins().icmp(IntCC::NotEqual, cver, ver);
         let busy = self.b.ins().icmp_imm(IntCC::NotEqual, borrow, 0);
         let empty = self.b.ins().icmp_imm(IntCC::Equal, block, 0);
-        let other = self.b.ins().bor(lazy, body);
-        let other = self.b.ins().bor(other, shared);
+        let other = self.b.ins().bor(lazy, shared);
         let other = self.b.ins().bor(other, watchers);
         let other = self.b.ins().icmp_imm(IntCC::NotEqual, other, 0);
         let bad = self.b.ins().bor(stale, busy);

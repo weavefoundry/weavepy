@@ -27222,8 +27222,7 @@ impl Interpreter {
             // (A recycled instance may carry a published, empty `__dict__`,
             // which then holds its attributes instead.)
             // SAFETY: the instance is fresh and unshared.
-            let filled = !i.c_body.is_struct()
-                && !crate::gil::free_threading_enabled()
+            let filled = !crate::gil::free_threading_enabled()
                 && unsafe { i.dict.split_peek_mut() }.is_some_and(|split| {
                     let at = vals.as_ptr();
                     // SAFETY: as above.
@@ -30054,7 +30053,7 @@ impl Interpreter {
         name_idx: u32,
     ) -> Option<Object> {
         let name = code.names.get(name_idx as usize)?.as_str();
-        if !Self::reads_as_any_name(cls, name) || crate::object::exotic_str_keys_possible() {
+        if !Self::reads_as_any_name(name) || crate::object::exotic_str_keys_possible() {
             return None;
         }
         if let Some(m) = meta {
@@ -36427,7 +36426,6 @@ impl Interpreter {
         };
         let cls = inst.cls_raw();
         !crate::object::exotic_str_keys_possible()
-            && !inst.c_body.is_struct()
             && cls.native_kind.get() == 0
             && !crate::capi_watchers::dicts_active()
             && Self::plain_store_verdict(cls, name)
@@ -40780,34 +40778,90 @@ impl Interpreter {
         }
     }
 
-    /// The memoized plan of `cls` when it is an extension's type that a call
-    /// constructs through the C slot behind its own `__new__`, with nothing
-    /// for `instantiate` to look at first and nothing observing calls.
+    /// The memoized plan of `cls` when it is a class that a call constructs
+    /// through C functions alone (see [`crate::types::ExtCtor`]), with nothing
+    /// observing calls: an extension's, or one made in Python over it.
     #[cfg(feature = "jit")]
     #[inline]
-    pub(crate) fn ext_ctor_plan(cls: &TypeObject) -> Option<Rc<crate::types::InstancePlan>> {
-        if cls.c_ext_ptr.get() == 0 || cls.flags.is_builtin {
+    pub(crate) fn ext_ctor_plan(cls: &Rc<TypeObject>) -> Option<Rc<crate::types::InstancePlan>> {
+        if cls.flags.is_builtin {
             return None;
         }
         // SAFETY: a guard-free read of the memoized plan, taken before
         // anything runs.
         let (ver, plan) = unsafe { cls.instance_plan.peek() }?.as_ref()?;
-        (*ver == cls.attr_version.peek()
-            && matches!(plan.user_new, Some(Object::Builtin(_)))
-            && plan.abstract_error.is_none()
-            && plan.tuple_new.is_none()
-            && cls.native_kind.get() == 0
-            && cls.lazy_ctor.get() == 0
-            && cls.native_ext.get().is_none()
-            && !cls.is_type_subclass()
+        if !matches!(plan.user_new, Some(Object::Builtin(_))) || *ver != cls.attr_version.peek() {
+            return None;
+        }
+        let ctor = match plan.ext_ctor.get() {
+            Some(found) => found.as_ref()?,
+            None => {
+                let plan = plan.clone();
+                Self::find_ext_ctor(cls, &plan);
+                return plan.ext_ctor.get()?.is_some().then_some(plan);
+            }
+        };
+        // SAFETY: GIL-serialized raw read, as in `plain_metaclass`.
+        let meta_ver = match unsafe { (*cls.metaclass.as_ptr()).as_ref() } {
+            Some(m) if !Rc::ptr_eq(m, &builtin_types().type_) => m.attr_version.peek().key(),
+            _ => 0,
+        };
+        (ctor.meta_ver == meta_ver
             && !crate::trace::any_observers_active()
             && !crate::stdlib::tracemalloc_real::is_tracking())
         .then(|| plan.clone())
     }
 
+    /// Fill in `plan`'s, the plan of `cls`, [`crate::types::InstancePlan::ext_ctor`].
+    #[cfg(feature = "jit")]
+    #[cold]
+    #[inline(never)]
+    fn find_ext_ctor(cls: &Rc<TypeObject>, plan: &crate::types::InstancePlan) {
+        use crate::types::MetaKind;
+        let found = || {
+            let Some(Object::Builtin(new)) = &plan.user_new else {
+                return None;
+            };
+            let (init, python_init) = match &plan.init_fn {
+                Some(_) if plan.init_from_object => (None, false),
+                Some(Object::Builtin(b)) => (Some(b), false),
+                Some(Object::Function(_)) => (None, true),
+                _ => return None,
+            };
+            if plan.abstract_error.is_some()
+                || plan.tuple_new.is_some()
+                || plan.payload != crate::types::PayloadKind::No
+                || cls.native_kind.get() != 0
+                || cls.lazy_ctor.get() != 0
+                || cls.native_ext.get().is_some()
+                || cls.is_type_subclass()
+            {
+                return None;
+            }
+            let meta = cls.metaclass_or_type();
+            let (kind, ver) = if Rc::ptr_eq(&meta, &builtin_types().type_) {
+                (MetaKind::Type, 0)
+            } else if meta.c_ext_ptr.get() != 0 || meta.from_c_spec.get() {
+                (MetaKind::Foreign, meta.attr_version.get())
+            } else if Self::metaclass_calls_like_type(cls) {
+                (MetaKind::Python, meta.attr_version.get())
+            } else {
+                return None;
+            };
+            if kind != MetaKind::Type && ver == 0 {
+                return None;
+            }
+            let mut ctor = (crate::types::ext_ctor()?.find)(cls, new, init, kind)?;
+            ctor.meta_ver = ver;
+            ctor.python_init = python_init;
+            Some(ctor)
+        };
+        let _ = plan.ext_ctor.set(found());
+    }
+
     /// `cls(*args)` by `plan`, [`Self::ext_ctor_plan`]'s, `args` ending with
-    /// the values of the keywords `names`, a tuple: its C slots called at once, or the general call where the C-API layer declines (a class
-    /// with a metaclass of its own, a slot written in Python).
+    /// the values of the keywords `names`, a tuple: its C functions called at
+    /// once.
     #[cfg(feature = "jit")]
     pub(crate) fn ext_construct_here(
         &mut self,
@@ -40816,45 +40870,104 @@ impl Interpreter {
         args: &[Object],
         names: Option<&Object>,
     ) -> Result<Object, RuntimeError> {
-        let (args, kw) = match names {
-            Some(names @ Object::Tuple(items)) => {
-                let (args, values) = args.split_at(args.len() - items.len());
-                (args, crate::types::ExtKw::Named(names, values))
-            }
-            _ => (args, crate::types::ExtKw::Pairs(&[])),
+        let built = match (plan.ext_ctor.get(), crate::types::ext_ctor()) {
+            (Some(Some(ctor)), Some(fns)) => (fns.call)(ctor, args, names),
+            _ => None,
         };
-        let pairs = || match kw {
-            crate::types::ExtKw::Named(Object::Tuple(names), values) => names
-                .iter()
-                .zip(values)
-                .map(|(k, v)| (k.to_str(), v.clone()))
-                .collect(),
-            _ => Vec::new(),
-        };
-        if let (Some(Object::Builtin(new)), Some(construct), true) = (
-            &plan.user_new,
-            crate::types::ext_construct(),
-            crate::types::ext_plain_call(cls),
-        ) {
-            let init = match &plan.init_fn {
-                Some(_) if plan.init_from_object => Some(None),
-                Some(Object::Builtin(b)) => Some(Some(b)),
-                Some(_) => None,
-                None => Some(None),
-            };
-            if let Some(init) = init {
-                match construct(cls, new, init, args, kw) {
-                    Some(Ok(crate::types::ExtBuilt::Done(obj))) => return Ok(obj),
-                    Some(Ok(crate::types::ExtBuilt::Made(obj))) => {
-                        return self.init_constructed(cls, plan, obj, args, &pairs());
+        match built {
+            Some(Ok(crate::types::ExtBuilt::Done(obj))) => Ok(obj),
+            Some(Err(e)) => Err(e),
+            Some(Ok(crate::types::ExtBuilt::Made(obj))) => {
+                match self.ext_init_python(cls, plan, &obj, args, names) {
+                    Some(Ok(())) => Ok(obj),
+                    Some(Err(e)) => {
+                        self.release(obj);
+                        Err(e)
                     }
-                    Some(Err(e)) => return Err(e),
-                    None => {}
+                    None => {
+                        let made = Some(Ok(crate::types::ExtBuilt::Made(obj)));
+                        self.ext_construct_rest(cls, plan, args, names, made)
+                    }
                 }
             }
+            None => self.ext_construct_rest(cls, plan, args, names, None),
+        }
+    }
+
+    /// Run `plan`'s `__init__` on `obj`, a new instance of `cls`, if it's a
+    /// Python function (see [`Self::ext_construct_here`]). `None`, with nothing
+    /// done, if it isn't, or the class isn't as it was.
+    #[cfg(feature = "jit")]
+    fn ext_init_python(
+        &mut self,
+        cls: &Rc<TypeObject>,
+        plan: &Rc<crate::types::InstancePlan>,
+        obj: &Object,
+        args: &[Object],
+        names: Option<&Object>,
+    ) -> Option<Result<(), RuntimeError>> {
+        let (Some(Object::Function(f)), Object::Instance(i)) = (&plan.init_fn, obj) else {
+            return None;
+        };
+        // SAFETY: a guard-free read of the memoized plan.
+        let (ver, now) = unsafe { cls.instance_plan.peek() }?.as_ref()?;
+        if !std::ptr::eq(i.cls_raw(), &raw const **cls)
+            || !Rc::ptr_eq(now, plan)
+            || *ver != cls.attr_version.peek()
+        {
+            return None;
+        }
+        let names = match names {
+            Some(Object::Tuple(names)) => &names[..],
+            _ => &[],
+        };
+        let npos = args.len() - names.len();
+        let callee = VectorCallee { f, recv: Some(obj) };
+        let done = match self.call_vector_kept(callee, npos, names, |k| args[k].clone()) {
+            Some(r) => r,
+            None => {
+                let mut all = Vec::with_capacity(npos + 1);
+                all.push(obj.clone());
+                all.extend_from_slice(&args[..npos]);
+                self.call_python_kw_names(f, all, names, args[npos..].to_vec())
+            }
+        };
+        Some(match done {
+            Ok(Object::None) => Ok(()),
+            Ok(other) => Err(type_error(format!(
+                "__init__() should return None, not '{}'",
+                other.type_name()
+            ))),
+            Err(e) => Err(e),
+        })
+    }
+
+    /// [`Self::ext_construct_here`] of an object that has its `__init__` yet
+    /// to run (`rest`), or of a type that isn't as it was: the general call.
+    #[cfg(feature = "jit")]
+    #[cold]
+    #[inline(never)]
+    fn ext_construct_rest(
+        &mut self,
+        cls: &Rc<TypeObject>,
+        plan: &Rc<crate::types::InstancePlan>,
+        args: &[Object],
+        names: Option<&Object>,
+        rest: Option<Result<crate::types::ExtBuilt, RuntimeError>>,
+    ) -> Result<Object, RuntimeError> {
+        let (args, pairs) = match names {
+            Some(Object::Tuple(names)) => {
+                let (args, values) = args.split_at(args.len() - names.len());
+                let named = names.iter().zip(values);
+                (args, named.map(|(k, v)| (k.to_str(), v.clone())).collect())
+            }
+            _ => (args, Vec::new()),
+        };
+        if let Some(Ok(crate::types::ExtBuilt::Made(obj))) = rest {
+            return self.init_constructed(cls, plan, obj, args, &pairs);
         }
         let globals = self.builtins.clone();
-        self.call(&Object::Type(cls.clone()), args, &pairs(), &globals)
+        self.call(&Object::Type(cls.clone()), args, &pairs, &globals)
     }
 
     /// The native `name` special method of `o`'s class when `o` is an
@@ -43504,7 +43617,6 @@ impl Interpreter {
         let cls = inst.cls_raw();
         if cls.native_kind.get() != 0
             || inst.native.get().is_some()
-            || inst.c_body.is_struct()
             || !Self::default_getattribute(cls)
         {
             return None;
@@ -43568,10 +43680,7 @@ impl Interpreter {
         let (Object::Instance(inst), Object::Str(n)) = (obj, name) else {
             return None;
         };
-        if inst.c_body.is_struct()
-            || inst.native.get().is_some()
-            || crate::object::exotic_str_keys_possible()
-        {
+        if inst.native.get().is_some() || crate::object::exotic_str_keys_possible() {
             return None;
         }
         let cls = inst.cls_raw();
@@ -45048,7 +45157,6 @@ impl Interpreter {
         let cls = inst.cls_raw();
         if cls.native_kind.get() != 0
             || inst.native.get().is_some()
-            || inst.c_body.is_struct()
             || !Self::default_getattribute(cls)
         {
             return None;
@@ -45080,7 +45188,6 @@ impl Interpreter {
         let cls = inst.cls_raw();
         if cls.native_kind.get() != 0
             || inst.native.get().is_some()
-            || inst.c_body.is_struct()
             || !Self::default_getattribute(cls)
         {
             return None;
@@ -45163,7 +45270,6 @@ impl Interpreter {
             let cls = inst.cls_raw();
             if name.starts_with("__")
                 && inst.native.get().is_none()
-                && !inst.c_body.is_struct()
                 && cls.native_kind.get() == 0
                 && cls.verdict_cached(crate::types::Verdict::AttrMissing, name) == Some(true)
                 && !cls.dunder(crate::types::Dunder::GetAttr).present()
@@ -45439,7 +45545,6 @@ impl Interpreter {
             if probe {
                 let cls = inst.cls_raw();
                 if cls.native_kind.get() == 0
-                    && !inst.c_body.is_struct()
                     && Self::default_getattribute(cls)
                     && !cls.is_super_proxy_type()
                     && matches!(cls.lookup(name), Some(Object::Function(_)))
@@ -45509,7 +45614,6 @@ impl Interpreter {
                     // as `attr_certainly_missing` finds it after asking
                     // both again.
                     let certain = if held == Some(false)
-                        && !inst.c_body.is_struct()
                         && !cls.dunder(crate::types::Dunder::GetAttr).present()
                     {
                         payload_class_misses(payload, name)
@@ -45890,7 +45994,7 @@ impl Interpreter {
             let class = Self::type_dunder_class(name);
             if class != Some(true)
                 && !matches!(name, "__format__" | "__new_member__")
-                && !(class != Some(false) && Self::type_dunder_unclaimed_rest(cls, name))
+                && !(class != Some(false) && Self::type_dunder_unclaimed_rest(name))
             {
                 if !Self::plain_metaclass(cls) || name.starts_with("__weavepy") {
                     return Decline;
@@ -46078,7 +46182,6 @@ impl Interpreter {
         let cls = inst.cls_raw();
         if cls.native_kind.get() != 0
             || inst.native.get().is_some()
-            || inst.c_body.is_struct()
             || !Self::default_getattribute(cls)
             || cls.is_super_proxy_type()
         {
@@ -46159,7 +46262,6 @@ impl Interpreter {
         }
         let cls = inst.cls_raw();
         if crate::object::exotic_str_keys_possible()
-            || inst.c_body.is_struct()
             || crate::capi_watchers::dicts_active()
             || cls.native_kind.get() != 0
             // (An escaping bound method starts tracking: the full path's.)
@@ -47071,7 +47173,6 @@ impl Interpreter {
             .names
             .get(name_idx as usize)
             .is_some_and(|n| n.as_str() == "__class__")
-            && !inst.c_body.is_struct()
             && inst.cls_raw().class_read_is_plain()
         {
             return Some(Object::Type(inst.cls()));
@@ -47432,7 +47533,7 @@ impl Interpreter {
         let kind = if name.starts_with("__")
             && name != "__new__"
             && !Self::type_dunder_transparent(name)
-            && !Self::reads_as_any_name(cls, name)
+            && !Self::reads_as_any_name(name)
         {
             K::Other
         } else {
@@ -48243,22 +48344,23 @@ impl Interpreter {
 
     /// Whether a class attribute read of dunder `name` (one that isn't on
     /// [`Self::type_dunder_transparent`]'s list) still resolves in the
-    /// class's own MRO: the class's metaclass is `type`, which defines no
-    /// attribute of that name, and `load_attr_type` doesn't serve it from
-    /// outside the dicts (`__dataclass_fields__`, `__slots__`,
-    /// `__match_args__`). Only the checks past the lists: the caller
-    /// classified the name ([`Self::type_dunder_class`]) as not claimed.
-    fn type_dunder_unclaimed_rest(cls: &TypeObject, name: &str) -> bool {
-        !name.starts_with("__weavepy") && Self::plain_metaclass(cls) && Self::type_lacks(name)
+    /// class's own MRO: `type` defines no attribute of that name, and
+    /// `load_attr_type` doesn't serve it from outside the dicts
+    /// (`__dataclass_fields__`, `__slots__`, `__match_args__`). (What a
+    /// metaclass written in Python has to say of the name is a question for
+    /// whoever reads it, as it is for any other name.) Only the checks past
+    /// the lists: the caller classified the name
+    /// ([`Self::type_dunder_class`]) as not claimed.
+    fn type_dunder_unclaimed_rest(name: &str) -> bool {
+        !name.starts_with("__weavepy") && Self::type_lacks(name)
     }
 
-    /// Whether a read of `name` off the class `cls` is any other name's: one
+    /// Whether a read of `name` off a class is any other name's: one
     /// that's no dunder, or a dunder that neither `type` nor the VM has a
     /// part in (`__html__`, `__array_priority__`).
-    pub(crate) fn reads_as_any_name(cls: &TypeObject, name: &str) -> bool {
+    pub(crate) fn reads_as_any_name(name: &str) -> bool {
         !name.starts_with("__")
-            || (Self::type_dunder_class(name).is_none()
-                && Self::type_dunder_unclaimed_rest(cls, name))
+            || (Self::type_dunder_class(name).is_none() && Self::type_dunder_unclaimed_rest(name))
     }
 
     /// Whether a read of the dunder `name` off `inst` is any other name's:
@@ -48281,7 +48383,7 @@ impl Interpreter {
                     | "__getstate__"
                     | "__sizeof__"
             )
-            && Self::reads_as_any_name(cls, name)
+            && Self::reads_as_any_name(name)
     }
 
     /// Whether `type` (with `object` behind it) defines no attribute
@@ -48712,7 +48814,6 @@ impl Interpreter {
                     _ => {
                         let cls = inst.cls_raw();
                         if crate::object::exotic_str_keys_possible()
-                            || inst.c_body.is_struct()
                             || crate::capi_watchers::dicts_active()
                             // (The class's part, settled per class version.)
                             || !Self::plain_store_verdict(cls, name)
@@ -56756,7 +56857,7 @@ impl Interpreter {
         // on the MRO overrides `__class__` or `__getattribute__` (a
         // builtin class's instances, weak proxies among them, keep the
         // full lookup).
-        if name == "__class__" && !inst.c_body.is_struct() {
+        if name == "__class__" {
             let cls = inst.cls();
             if cls.class_read_is_plain() {
                 return Ok(Object::Type(cls));
@@ -64522,7 +64623,6 @@ impl Interpreter {
     #[inline]
     pub fn attr_in_place<'a>(inst: &'a PyInstance, name: &str) -> Option<&'a Object> {
         if name.starts_with("__")
-            || inst.c_body.is_struct()
             || inst.native.get().is_some()
             || crate::object::exotic_str_keys_possible()
         {
@@ -75227,8 +75327,7 @@ impl Interpreter {
             return None;
         };
         let cls = inst.cls_raw();
-        if inst.c_body.is_struct()
-            || cls.native_kind.get() != 0
+        if cls.native_kind.get() != 0
             || crate::object::exotic_str_keys_possible()
             || !cls.dunder(crate::types::Dunder::GetAttr).present()
         {
@@ -78206,11 +78305,10 @@ impl Interpreter {
                 // `object.__delattr__`, the class's (the memo kept by its
                 // attribute version): the generic delete, as that method
                 // runs it, without its lookup and call.
-                if !inst.c_body.is_struct()
-                    && inst
-                        .cls_raw()
-                        .dunder(crate::types::Dunder::DelAttr)
-                        .object_owner()
+                if inst
+                    .cls_raw()
+                    .dunder(crate::types::Dunder::DelAttr)
+                    .object_owner()
                 {
                     return self.generic_delattr_instance(inst, obj, name);
                 }
@@ -79805,8 +79903,7 @@ impl Interpreter {
             return false;
         };
         let cls = inst.cls_raw();
-        if inst.c_body.is_struct()
-            || cls.native_kind.get() != 0
+        if cls.native_kind.get() != 0
             || crate::object::exotic_str_keys_possible()
             || !Self::default_setattr(cls)
         {
@@ -85285,6 +85382,7 @@ impl Interpreter {
             store_init: std::sync::atomic::AtomicU8::new(0),
             slot_members: std::sync::OnceLock::new(),
             trivial_new,
+            ext_ctor: std::sync::OnceLock::new(),
         }
     }
 
@@ -104195,7 +104293,7 @@ const SITE_PTR: u64 = (1 << SITE_PTR_BITS) - 1;
 fn site_getattr_how(inst: &PyInstance, name_obj: &SharedStr, probe: bool, missed: bool) -> u64 {
     let name: &str = name_obj;
     let cls = inst.cls_raw();
-    if cls.native_kind.get() != 0 || inst.c_body.is_struct() || cls.flags.is_exception {
+    if cls.native_kind.get() != 0 || cls.flags.is_exception {
         return 0;
     }
     // How many of the class's leading shared names aren't the name: an
@@ -111775,11 +111873,19 @@ fn type_dunder_flags(ty: &Rc<TypeObject>) -> i64 {
     // bit. numpy's `_needs_add_docstring` keys on it (a static
     // type's docs can only arrive through `add_docstring`);
     // misreporting HEAPTYPE drew the "add_newdoc was used on a
-    // pure-python object" UserWarning for every scalar type.
+    // pure-python object" UserWarning for every scalar type. So for
+    // the bit that forbids subclasses, and (since NumPy 2.6 keys on
+    // that one) for the one of a type that C froze.
+    const IMMUTABLETYPE: i64 = 1 << 8;
     const HEAPTYPE: i64 = 1 << 9;
+    const BASETYPE: i64 = 1 << 10;
     if let Some(c_flags) = crate::descr_registry::ext_type_c_flags(ty) {
         if c_flags as i64 & HEAPTYPE == 0 {
             bits &= !HEAPTYPE;
+        }
+        if ty.c_ext_ptr.get() != 0 || ty.from_c_spec.get() {
+            bits &= !BASETYPE | c_flags as i64;
+            bits |= c_flags as i64 & IMMUTABLETYPE;
         }
     }
     bits
@@ -115808,7 +115914,7 @@ fn inst_dict_attr(
 /// [`inst_dict_attr`] once the name is `__dict__`.
 #[inline(never)]
 fn inst_dict_attr_named(code: &CodeObject, inst: &PyInstance, pc: usize) -> Option<Object> {
-    if inst.native.get().is_some() || inst.c_body.is_struct() {
+    if inst.native.get().is_some() {
         return None;
     }
     let cls = inst.cls_raw();

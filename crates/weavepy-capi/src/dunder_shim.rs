@@ -1874,6 +1874,105 @@ pub(crate) fn construct(
     })
 }
 
+/// What a call of the class `ty` depends on that C may change: its `tp_new`,
+/// its type, and its type's `tp_call`.
+///
+/// # Safety
+/// `ty` must be a live type.
+#[inline]
+unsafe fn ctor_seen(ty: *mut crate::types::PyTypeObject) -> [usize; 3] {
+    unsafe {
+        let meta = (*ty).head.ob_type;
+        let call = if meta.is_null() {
+            0
+        } else {
+            (*meta).tp_call as usize
+        };
+        [(*ty).tp_new as usize, meta as usize, call]
+    }
+}
+
+/// See [`weavepy_vm::types::ExtCtorFns::find`].
+pub(crate) fn find_ctor(
+    cls: &Rc<weavepy_vm::types::TypeObject>,
+    new: &Rc<BuiltinFn>,
+    init: Option<&Rc<BuiltinFn>>,
+    meta: weavepy_vm::types::MetaKind,
+) -> Option<weavepy_vm::types::ExtCtor> {
+    use weavepy_vm::types::MetaKind;
+    let captured = slot_of(new, "__new__").filter(|s| !s.0.is_null())?;
+    let init = match init {
+        Some(b) => slot_of(b, "__init__").filter(|s| !s.0.is_null())?.0 as usize,
+        None => 0,
+    };
+    let ty = class_ptr(cls);
+    let plain = crate::types::PyType_Type.as_ptr();
+    let seen = unsafe { ctor_seen(ty) };
+    let calls_like_type = match meta {
+        MetaKind::Type => seen[1] == plain as usize,
+        MetaKind::Python => true,
+        MetaKind::Foreign => seen[2] == unsafe { (*plain).tp_call } as usize,
+    };
+    calls_like_type.then(|| weavepy_vm::types::ExtCtor {
+        ty: ty as usize,
+        new: effective_new_slot(ty, captured).0 as usize,
+        init,
+        python_init: false,
+        seen,
+        meta_ver: 0,
+    })
+}
+
+/// See [`weavepy_vm::types::ExtCtorFns::call`].
+pub(crate) fn call_ctor(
+    ctor: &weavepy_vm::types::ExtCtor,
+    args: &[Object],
+    names: Option<&Object>,
+) -> Option<Result<weavepy_vm::types::ExtBuilt, RuntimeError>> {
+    use weavepy_vm::types::ExtBuilt;
+    let ty = ctor.ty as *mut crate::types::PyTypeObject;
+    if unsafe { ctor_seen(ty) } != ctor.seen {
+        return None;
+    }
+    // SAFETY: the functions behind a type's own two slots, as `find_ctor` has
+    // them.
+    let (new, init) = unsafe {
+        (
+            std::mem::transmute::<usize, NewFunc>(ctor.new),
+            (ctor.init != 0).then(|| std::mem::transmute::<usize, InitProc>(ctor.init)),
+        )
+    };
+    let (args, named) = match names {
+        Some(names @ Object::Tuple(items)) => {
+            let (args, values) = args.split_at(args.len() - items.len());
+            (args, crate::kwds::Kwds::of(names, values))
+        }
+        _ => (args, crate::kwds::Kwds::none()),
+    };
+    let arg_tuple = args_out(args);
+    let kw = named.ptr();
+    let (raw, failed) = crate::interp::ensure_active_released(|| unsafe {
+        let raw = new(ty, arg_tuple, kw);
+        // (An instance of another class has its own `tp_init`.)
+        match init {
+            Some(init) if !raw.is_null() && std::ptr::eq((*raw).ob_type, ty) => {
+                (raw, init(raw, arg_tuple, kw) < 0)
+            }
+            _ => (raw, false),
+        }
+    });
+    unsafe { crate::object::Py_DecRef(arg_tuple) };
+    drop(named);
+    if failed {
+        let err = take_pending_or_default();
+        unsafe { crate::object::Py_DecRef(raw) };
+        crate::interp::release_drops();
+        return Some(Err(err));
+    }
+    let done = !ctor.python_init && !raw.is_null() && std::ptr::eq(unsafe { (*raw).ob_type }, ty);
+    Some(unwrap_pyobject(raw).map(if done { ExtBuilt::Done } else { ExtBuilt::Made }))
+}
+
 /// Whether `ty`, a type that an extension readied, is built by its own
 /// `tp_new` and `tp_init`, as far as the class's `__new__` and `__init__`
 /// say: C can then call the two itself. (Neither changes: `ty` is static.)

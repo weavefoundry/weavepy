@@ -17169,32 +17169,8 @@ impl Object {
                 // slot wrapper, and so on. Untagged builtins (and
                 // staticmethod-wrapped C functions, whose type stays
                 // `builtin_function_or_method`) keep the plain form.
-                use crate::descr_registry::DescrKind;
-                match crate::descr_registry::lookup(self) {
-                    Some(meta) => match meta.kind {
-                        DescrKind::Method => format!(
-                            "<method '{}' of '{}' objects>",
-                            meta.name, meta.objclass.name
-                        ),
-                        DescrKind::Wrapper => format!(
-                            "<slot wrapper '{}' of '{}' objects>",
-                            meta.name, meta.objclass.name
-                        ),
-                        DescrKind::GetSet => format!(
-                            "<attribute '{}' of '{}' objects>",
-                            meta.name, meta.objclass.name
-                        ),
-                        DescrKind::Member => format!(
-                            "<member '{}' of '{}' objects>",
-                            meta.name, meta.objclass.name
-                        ),
-                        DescrKind::StaticBuiltin => {
-                            format!(
-                                "<built-in function {}>",
-                                crate::builtin_display_name(b.name)
-                            )
-                        }
-                    },
+                match crate::descr_registry::lookup(self).and_then(|meta| meta.repr()) {
+                    Some(text) => text,
                     None => format!(
                         "<built-in function {}>",
                         crate::builtin_display_name(b.name)
@@ -17502,7 +17478,12 @@ impl Object {
                     )
                 }
             }
-            Object::Property(_) => "<property object>".to_owned(),
+            Object::Property(p) => match crate::descr_registry::lookup(self) {
+                // (A getter or a field of C's.)
+                Some(meta) => meta.repr(),
+                None => None,
+            }
+            .unwrap_or_else(|| format!("<property object at 0x{:x}>", Rc::as_ptr(p) as usize)),
             // CPython 3.10+: `<staticmethod(<function f at 0x..>)>` — the
             // wrapped callable's repr is embedded so the address matches
             // `'{!r}'.format(func)`.

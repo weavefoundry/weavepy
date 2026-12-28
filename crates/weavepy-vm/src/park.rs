@@ -319,7 +319,6 @@ unsafe fn bare_pair(i: &PyInstance) -> bool {
             && !i.finalize_ran.get()
             && i.native.get().is_none()
             && i.dict.published().is_none()
-            && !(*i.dict.split_cell().as_ptr()).has_block()
             && (*i.slots.as_ptr()).is_empty_default()
             && !(*ty).instances_need_finalize()
             && !crate::weakref_registry::may_have_weakrefs(
@@ -331,7 +330,9 @@ unsafe fn bare_pair(i: &PyInstance) -> bool {
 
 /// Whether `inst`, whose last reference is going and which has a C struct,
 /// can be kept with it ([`park_pair`]) once the struct's own deallocation
-/// has run. An instance that may leaves the collector's young set.
+/// has run. An instance that may leaves the collector's young set, and its
+/// attributes go (first, as CPython's `subtype_dealloc` has it), their place
+/// staying for the class's next instance.
 #[must_use]
 pub fn pair_may_park(inst: &Rc<PyInstance>) -> bool {
     // SAFETY: the bias `open` asks for is only ever held with the GIL.
@@ -344,6 +345,14 @@ pub fn pair_may_park(inst: &Rc<PyInstance>) -> bool {
             return false;
         }
         crate::gc_trace::forget_instance(inst, slot);
+    }
+    // SAFETY: nothing else has the instance (`bare_pair`), so that no code
+    // that a value's end runs can come to it.
+    unsafe {
+        let split = inst.dict.split_cell().as_ptr();
+        if !(*split).is_empty() {
+            (*split).clear_values();
+        }
     }
     true
 }
@@ -359,6 +368,7 @@ pub fn park_pair(inst: Rc<PyInstance>) -> Result<(), Rc<PyInstance>> {
         if (*(*ty).park.pairs.get()).len() >= PAIRS
             || !open()
             || !bare_pair(&inst)
+            || !(*inst.dict.split_cell().as_ptr()).is_empty()
             || inst.gc_slot.get() != crate::gc_trace::NO_SLOT
         {
             return Err(inst);

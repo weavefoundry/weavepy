@@ -363,6 +363,21 @@ fn key(obj: &Object) -> Option<usize> {
     }
 }
 
+impl DescrMeta {
+    /// The descriptor's `repr()`, unless it's a plain function's.
+    pub fn repr(&self) -> Option<String> {
+        let what = match self.kind {
+            DescrKind::Method => "method",
+            DescrKind::Wrapper => "slot wrapper",
+            DescrKind::GetSet => "attribute",
+            DescrKind::Member => "member",
+            DescrKind::StaticBuiltin => return None,
+        };
+        let owner = self.objclass.error_tp_name();
+        Some(format!("<{what} '{}' of '{owner}' objects>", self.name))
+    }
+}
+
 /// Tag `obj` as a built-in descriptor of `kind` owned by `objclass`.
 pub fn register(
     obj: &Object,

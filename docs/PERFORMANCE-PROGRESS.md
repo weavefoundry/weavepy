@@ -12370,6 +12370,31 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 171 (2026-12-28): programs that build and extend an extension's
+    types cost less (instructions in the container, before and after, with
+    CPython 3.14's in parentheses).
+  - Calling an extension's class runs its `tp_new` and `tp_init` at once,
+    from compiled Python code and from C: one from a spec with no arguments
+    3,981 to 1,848 (637), with keywords 5,512 to 2,622 (1,055), and one of a
+    Python subclass 4,373 to 2,112 (957). A static type without `tp_init`,
+    called from C, went from 3,211 to 1,385 (388): a comparison of slots had
+    missed.
+  - An instance of a Python subclass of an extension's type keeps its
+    attributes as any other instance does. A turn of a loop that reads one
+    went from 167 to 12 (226), one that stores one from 370 to 16 (201), one
+    that calls a method from 652 to 16 (474), and one that makes an instance
+    with three attributes from 8,669 to 3,118 (1,650).
+  - `cls.__name__` and the like, and class methods, of a class with a
+    metaclass: 3,290 to 187 (228) and 4,490 to 979 (868).
+  - Packages on the Mac, in instructions: protobuf's timestamps a third
+    fewer, PyYAML's `dump` with libyaml 10 percent, and `cryptography`'s
+    hashes 9 percent.
+  - Faults fixed: NumPy 2.6.0 couldn't be imported, since
+    `PyContextVar_Reset` was missing (with `PyUnicode_AppendAndDel`,
+    `Py_FatalError`, `Py_REFCNT`, `Py_Is`, `Py_IsNone`, `Py_IsTrue`,
+    `Py_IsFalse`, and `_PyDict_GetItemStringWithError`); a type made from a
+    spec could be subclassed or changed when its flags said otherwise, and
+    its getters and members weren't descriptors of their own kinds.
   - Batch 170 (2026-12-28): objects that C sees take less memory, and
     compiled mypy 2.4 checks a file in 2.35 times CPython's instructions
     (2.49 before), with a peak of 207 MB (246 before; CPython: 86).

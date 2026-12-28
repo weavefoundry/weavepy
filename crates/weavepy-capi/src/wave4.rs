@@ -322,6 +322,24 @@ pub unsafe extern "C" fn PyDict_GetItemWithError(
     unsafe { crate::containers::dict_item(d, key) }.unwrap_or(ptr::null_mut())
 }
 
+/// `_PyDict_GetItemStringWithError(d, key)`: [`PyDict_GetItemWithError`] by the
+/// text of the key.
+#[no_mangle]
+pub unsafe extern "C" fn _PyDict_GetItemStringWithError(
+    d: *mut PyObject,
+    key: *const c_char,
+) -> *mut PyObject {
+    unsafe {
+        let key = crate::strings::PyUnicode_FromString(key);
+        if key.is_null() {
+            return ptr::null_mut();
+        }
+        let found = PyDict_GetItemWithError(d, key);
+        crate::object::Py_DecRef(key);
+        found
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_GetItemRef(
     d: *mut PyObject,
@@ -1310,19 +1328,24 @@ pub unsafe extern "C" fn PyContextVar_Set(
     var: *mut PyObject,
     value: *mut PyObject,
 ) -> *mut PyObject {
-    let setter = unsafe {
-        crate::abstract_::PyObject_GetAttrString(var, b"set\0".as_ptr() as *const c_char)
-    };
-    if setter.is_null() {
-        return ptr::null_mut();
+    let (var, value) = unsafe { (crate::peek::Arg::new(var), crate::peek::Arg::new(value)) };
+    crate::abstract_::hand_result(weavepy_vm::stdlib::contextvars_native::set_for_c(
+        &var, &value,
+    ))
+}
+
+/// `PyContextVar_Reset(var, token)`: the value that `var` had before the
+/// `PyContextVar_Set` that made the token. (NumPy 2.6 calls it.)
+#[no_mangle]
+pub unsafe extern "C" fn PyContextVar_Reset(var: *mut PyObject, token: *mut PyObject) -> c_int {
+    let (var, token) = unsafe { (crate::peek::Arg::new(var), crate::peek::Arg::new(token)) };
+    match weavepy_vm::stdlib::contextvars_native::reset_for_c(&var, &token) {
+        Ok(()) => 0,
+        Err(e) => {
+            crate::module::install_runtime_error(e);
+            -1
+        }
     }
-    let args = unsafe { pack_tuple(&[value]) };
-    let token = unsafe { crate::abstract_::PyObject_CallObject(setter, args) };
-    unsafe {
-        crate::object::Py_DecRef(setter);
-        crate::object::Py_DecRef(args);
-    }
-    token
 }
 
 // ---------------------------------------------------------------------------
