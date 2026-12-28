@@ -33,9 +33,12 @@ pub(crate) fn is_type(ty: *mut types::PyTypeObject) -> bool {
         || std::ptr::eq(ty, types::PyGen_Type.as_ptr())
 }
 
-/// A box of `obj`, which [`takes`] says yes to, with a reference of the
+/// The box of `obj`, which [`takes`] says yes to, with a reference of the
 /// caller's.
 pub(crate) fn out(obj: Object) -> *mut PyObject {
+    if let Some(p) = crate::idents::again(&obj) {
+        return p;
+    }
     let ty = match &obj {
         Object::Function(_) => types::PyFunction_Type.as_ptr(),
         Object::Generator(_) => types::PyGen_Type.as_ptr(),
@@ -47,6 +50,7 @@ pub(crate) fn out(obj: Object) -> *mut PyObject {
         unsafe {
             (*p).ob_refcnt = 1;
             (*p).ob_type = ty;
+            crate::idents::note(&obj, p);
             (*p.cast::<PyObjectBox>()).payload.obj = obj;
         }
         return p;
@@ -61,6 +65,7 @@ pub(crate) fn out(obj: Object) -> *mut PyObject {
     });
     let p = Box::into_raw(boxed).cast::<PyObject>();
     crate::object::register_minted(p);
+    crate::idents::note(unsafe { &(*p.cast::<PyObjectBox>()).payload.obj }, p);
     p
 }
 
@@ -84,6 +89,7 @@ pub(crate) unsafe fn release(p: *mut PyObject) -> bool {
         bx.payload.obj = obj;
         return false;
     }
+    crate::idents::forget(&obj, p);
     // (As `free_box` has it: what a generator holds goes when C is done.)
     if weavepy_vm::vm_singletons::cext_call_active() {
         weavepy_vm::vm_singletons::queue_cext_dropped(&obj);

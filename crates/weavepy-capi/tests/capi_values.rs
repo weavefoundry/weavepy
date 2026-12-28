@@ -2470,6 +2470,40 @@ for i in range(1000):
     assert at(A) == (-i if i % 2 else 'nothing')
 e = {Any: 1}
 assert api('dict_get', e, A) == 'nothing' and api('dict_get', e, Any) == 1
+# A list there that Python writes in between two questions.
+l = [1]
+e = {A: l}
+for i in range(5):
+    assert api('dict_get', e, A) is l
+    l.append(i)
+    assert api('dict_items_of', e, A) == tuple(l) == api('dict_items_of', e, A)
+# Tuples of them, made anew for each question.
+class Cased(type):
+    def __eq__(self, other): return self.__name__.lower() == getattr(other, '__name__', '').lower()
+    def __hash__(self): return hash(self.__name__.lower())
+class Up(metaclass=Cased): pass
+class UP(metaclass=Cased): pass
+class Unhashable(type):
+    __hash__ = None
+class Un(metaclass=Unhashable): pass
+kinds = [A, B, int, str, m.Num, type, Alike, None]
+e = {(a, b): (i, j) for i, a in enumerate(kinds) for j, b in enumerate(kinds)}
+e[Up, A] = 'up'
+for r in range(3):
+    for i, a in enumerate(kinds):
+        for j, b in enumerate(kinds):
+            assert api('dict_get', e, (a, b)) == (i, j) == api('dict_getref', e, (a, b))[1]
+            assert api('dict_has', e, (a, b)) and not api('dict_has', e, (a, b, a))
+    assert api('dict_get', e, (float, A)) == 'nothing' == api('dict_get', e, (A, float))
+    assert api('dict_get', e, (UP, A)) == 'up' == api('dict_get', e, (Up, A))
+    assert api('dict_get', e, (Any, A)) == 'nothing'
+s = set(e)
+assert api('set_has', s, (B, m.Num)) and api('set_has', s, (UP, A)) and not api('set_has', s, (float, A))
+try:
+    api('dict_getwe', e, (Un, A))
+    raise SystemExit('no error')
+except TypeError as x:
+    assert 'unhashable type' in str(x), x
 ";
 
 /// A list that changes while C reads it, and types whose bases change.
@@ -4275,8 +4309,947 @@ for n in (0, 1, -1, -2, 2**31 - 1, -2**31, 100000, -100000):
     assert op('long', n) == (n, -7), n
 ";
 
+/// What C lets go of dies then, or at the latest when C next calls Python,
+/// and not only when the call into C that is under way ends.
+const WHAT_C_LETS_GO_OF: &str = r#"
+import weakref
+import _values as m
+q = m.seq
+class P:
+    def __init__(self, k): self.k = k
+class S:
+    __slots__ = ("k", "__weakref__")
+    def __init__(self, k): self.k = k
+class D(P):
+    def __del__(self): log.append(self.k)
+class L(list): pass
+class N:
+    def __init__(self, k): self.held = [D(k), P(k)]
+def started(k):
+    def g():
+        try:
+            yield k
+        finally:
+            log.append(k)
+    it = g()
+    next(it)
+    return it
+def check(make, kind, logs):
+    refs, alive, done = [], [], []
+    log.clear()
+    def f(k):
+        alive.append(sum(r() is not None for r in refs))
+        done.append(log == list(range(k)))
+        o = make(k)
+        refs.append(weakref.ref(o))
+        return o
+    q("over", f, 40, kind)
+    assert alive == [0] * 40, (make, kind, alive)
+    assert not any(r() for r in refs)
+    assert log == (list(range(40)) if logs else [])
+    assert all(done) or not logs, (make, kind, done)
+log = []
+for make, logs in (P, 0), (S, 0), (D, 1), (lambda k: L([k]), 0), (N, 1), (started, 1):
+    for kind in range(5):
+        # (A list subclass has no hash.)
+        if kind != 3 or make(1).__hash__:
+            check(make, kind, logs)
+log.clear()
+try:
+    q("over_raised", lambda: D(7))
+except KeyError as e:
+    assert e.args == ("mine",) and e.__context__ is None
+else:
+    raise AssertionError("no KeyError")
+assert log == [7]
+# A finalizer that raises, and one that calls C again.
+class R:
+    def __init__(self, k): self.k = k
+    def __del__(self):
+        log.append(q("over", D, 1, 0))
+        log.append(self.k)
+log.clear()
+q("over", R, 3, 1)
+assert log == [0, None, 0, 0, None, 1, 0, None, 2], log
+"#;
+
+/// Lists of lists that C makes, and goes on writing in by macros while Python
+/// code has them, and lists that contain themselves.
+const LISTS_OF_LISTS_THAT_C_WRITES: &str = r#"
+import _values as m
+q = m.seq
+def cell(k, r, c): return k * 1000 + r * 100 + c
+def rows(n, w, deep, writes, looks):
+    kept, seen, k = [], [], 0
+    def inner(row): return row[0] if deep else row
+    def f(rows):
+        nonlocal k
+        if kept: assert kept[0] is rows and kept[1] is rows[0]
+        else: kept[:] = [rows, rows[0]]
+        if looks:
+            assert [inner(r)[:w] for r in rows[:n]] == [[cell(k, r, c) for c in range(w)] for r in range(n)]
+        if writes == 1: inner(rows[0])[0] = "p"
+        if writes == 2: inner(rows[-1]).append(k)
+        if writes == 3: rows.append([[k] * w] if deep else [k] * w)
+        if writes == 4: rows.reverse(); rows.reverse(); inner(rows[n // 2]).sort(reverse=True)
+        if looks: seen.append(tuple(tuple(inner(r)) for r in rows))
+        k += 1
+    got, views = q("rows", f, n, w, *([1] if deep else []))
+    assert got is kept[0] and len(views) == 6
+    if looks: assert views == seen
+    last = [[cell(5, r, c) for c in range(w)] for r in range(n)]
+    if not writes: assert [inner(r) for r in got] == last
+for n, w in (1, 1), (3, 4), (5, 9), (70, 2), (3, 80), (100, 70):
+    for deep in False, True:
+        for writes in range(5):
+            for looks in True, False:
+                rows(n, w, deep, writes, looks)
+def rings(n):
+    found = []
+    def f(one): found.append(one)
+    ring = q("rings", f, n)
+    assert len(ring) == n and all(r[0] is ring and r[1] == i for i, r in enumerate(ring))
+    assert all(a is b for a, b in zip(ring, found))
+    ring[0][1] = "x"
+    assert ring[-1][0][0][1] == "x"
+    ring.clear()
+for n in 1, 2, 7, 40, 400: rings(n)
+# One that a call is given over and over, and that Python or C writes in at times.
+def passes(n):
+    l = [[i] for i in range(n)]
+    lens = []
+    q("over", lambda k: (l.append([k]) if k % 7 == 0 else None, lens.append(len(l)), l)[2], 50, 1)
+    assert lens == [n + k // 7 + 1 for k in range(50)] and l[-1] == [49]
+for n in 0, 3, 63, 64, 65, 1000: passes(n)
+# One that C appends to, and that either side writes in or reads meanwhile.
+def grows(n, more):
+    l = m.start()
+    l.extend(range(n))
+    w = list(range(n))
+    for i in range(200):
+        w.append([i])
+        assert m.grow([i]) == len(w)
+        if more:
+            if i % 5 == 0: assert l[-1] == [i] and len(l) == len(w)
+            if i % 7 == 0: l[0] = w[0] = i
+            if i % 11 == 0: m.poke(1, "p%d" % i); w[1] = "p%d" % i
+            if i % 13 == 0: del l[2], w[2]
+            if i % 17 == 0: assert m.peek() == tuple(w)
+            if i % 40 == 9: l.sort(key=str); w.sort(key=str)
+            if i % 60 == 11: m.poke(len(w) - 1, i); w[-1] = i; assert l[-1] == i
+        elif i % 50 == 0:
+            assert l == w
+    assert l == w == list(m.peek())
+    m.start()
+for n in 3, 4, 5, 60, 64, 300:
+    grows(n, False); grows(n, True)
+"#;
+
+/// Lists of any length that C keeps while either side writes in them, types in
+/// C over dictionaries and lists, and which class C sees that an object has.
+const WHAT_C_KEEPS_AND_SEES: &str = r#"
+import _values as m, gc, io, random, sys, tempfile, types, weakref
+q = m.seq
+class Dies:
+    pass
+def lists_that_c_keeps(count, size, seed, turns):
+    rnd = random.Random(seed)
+    lists = [[(i, j) for j in range(size)] for i in range(count)]
+    want = [list(l) for l in lists]
+    m.keep(*lists)
+    def look(k): return lists[rnd.randrange(count)]
+    for turn in range(turns):
+        i = rnd.randrange(count)
+        l, w, how = lists[i], want[i], rnd.randrange(14)
+        for x in (l, w):
+            if how == 0: x.append(turn)
+            if how == 1 and x: x.pop()
+            if how == 2 and x: x[len(x) // 2] = turn
+            if how == 3: x.insert(1, turn)
+            if how == 4: x[1:3] = [turn, turn, turn]
+            if how == 5: x.sort(key=repr)
+            if how == 6: x.reverse()
+            if how == 7 and turn % 5 == 0: x.clear()
+            if how == 8: x += [turn, str(turn)]
+            if how == 9 and x: del x[0]
+        if how == 10 and w:
+            q("slot", l, len(w) - 1, 0, turn); w[-1] = turn
+        if how == 11:
+            q("over", look, 3)
+        if how == 12:
+            q("over", lambda k: l.append(k), 3); w += [0, 1, 2]
+        i = rnd.randrange(count)
+        assert q("items", lists[i], 0) == tuple(want[i]), (count, size, seed, turn)
+        if turn % 16 == 0:
+            assert lists == want
+    assert lists == want and [q("items", l, 0) for l in lists] == [tuple(w) for w in want]
+    one = Dies(); dead = weakref.ref(one)
+    lists[0].append(one)
+    q("items", lists[0], 0)
+    del lists[0][-1], one
+    q("items", lists[0], 0)
+    gc.collect()
+    assert dead() is None
+    m.keep()
+for count, size in (1, 5), (3, 70), (40, 3), (40, 200), (2, 3000):
+    for seed in range(4):
+        lists_that_c_keeps(count, size, seed, 200)
+# A dictionary and a list with more to them.
+def over(cls, fill):
+    was = m.over()
+    a = cls(); a.more = Dies(); fill(a, 1)
+    dead = weakref.ref(a.more)
+    assert m.over() == was + 1 and a.more is dead()
+    gc.collect(); gc.collect()
+    assert a.more is dead() and len(a) == 1
+    del a
+    assert dead() is None and m.over() == was
+    for ring in range(3):
+        a = cls(); more = Dies(); dead = weakref.ref(more); a.more = more
+        if ring == 0: more.back = a
+        if ring == 1: fill(a, a)
+        if ring == 2: b = cls(); fill(a, b); b.more = a; del b
+        del more
+        gc.collect()
+        assert dead() is not None
+        del a
+        gc.collect(); gc.collect()
+        assert dead() is None and m.over() == was, (cls, ring, m.over(), was)
+over(m.Table, lambda d, v: d.__setitem__("k", v))
+over(m.Rack, lambda l, v: l.append(v))
+class Under(m.Table): pass
+over(Under, lambda d, v: d.__setitem__("k", v))
+assert m.Table(a=1) == {"a": 1} and m.Rack("ab") == ["a", "b"] and Under({1: 2})[1] == 2
+# The class that an object says it has is the one that C sees.
+d = {1: 2}
+def gen(): yield
+async def coro(): pass
+running = coro()
+with tempfile.TemporaryFile() as raw, tempfile.TemporaryFile("w+") as text:
+    for o in (raw, text, text.buffer, io.StringIO(), io.BytesIO(), sys, types.SimpleNamespace(), types.MappingProxyType(d),
+              d.keys(), d.values(), d.items(), list[int], int | str, d, [], (), {1}, frozenset(), 1, 1.5, 2j, "s", b"b",
+              bytearray(), None, ..., NotImplemented, True, slice(1), range(2), memoryview(b"m"), len, gen, gen(),
+              running, Dies, Dies(), int, type, property(len), classmethod(len), staticmethod(len),
+              weakref.ref(Dies), KeyError("x"), m, m.Num, m.Table(), m.Rack(), Under()):
+        assert q("typed", o, 0) is type(o), (o, q("typed", o, 0))
+running.close()
+# An attribute that isn't there is reported for the object that lacks it.
+class Named:
+    def __init__(self, name): self.name = name
+for kind in Dies, Named:
+    got = []
+    for i in range(6):
+        o = kind() if kind is Dies else kind(i)
+        for name in ("absent", "missing"):
+            try: m.api("getattr", o, name)
+            except AttributeError as e: got.append(e); assert e.obj is o and e.name == name
+            else: raise AssertionError("found")
+            assert str(got[-1]) == "%r object has no attribute %r" % (kind.__name__, name)
+    assert len(set(map(id, got))) == 12
+    e = weakref.ref(got[0].obj); del o; got.clear(); gc.collect()
+    assert e() is None
+"#;
+
+/// The functions of strings, which answer from the characters that C has:
+/// strings of every width, with parts that are wider and narrower.
+const TEXT_BY_ITS_CHARACTERS: &str = r#"
+import gc, sys, weakref
+from itertools import product
+class S(str): pass
+long = "the quick brown fox jumps over the lazy dog, and then some more of it: "
+texts = ["", "a", "ab", "abcabcab", "\xe9", "a\xe9b\xe9", "caf\xe9 \xe9 au lait", "\u4f60\u597d a\u4f60\u597d", "\u0101b\u0101",
+         "\U0001f600", "x\U0001f600y\u4f60\U0001f600", "\ud800", "a\udc00b\ud800", long, long * 3 + "\xff", long + "\u4e4e\u4e4e\u4e4e",
+         "\U0001f600" + long, "\u4e2d" * 70, S("sub\xe9sub"), S("sub"), " a  b\tc ", "l1\r\nl2\nl3\r\x0bl4\u2028l5", "\0nul\0"]
+parts = ["", "a", "b", "ab", "\xe9", "\u4f60", "\u4f60\u597d", "\U0001f600", "\ud800", "the", "it: ", "\u4e4e\u4e4e", "\u4e2d\u4e2d", S("sub"), "sub", " ", "\u2e4e"]
+def form(s):
+    top = ord(max(s, default="a"))
+    return (s, 1 if top < 256 else 2 if top < 65536 else 4, int(top < 128), len(s))
+def ends(n):
+    return sorted({0, 1, 2, n - 1, n, n + 3, -1, -2, -n, -n - 2, sys.maxsize})
+big = sys.maxsize
+for s in texts:
+    n = len(s)
+    for i, j in product((0, 1, 2, n - 1, n, n + 3), (0, 1, 2, n - 1, n, n + 3, big)):
+        if i >= 0 and j >= 0:
+            assert m.chars("substring", s, None, None, i, j) == form(s[i:j]), (s, i, j)
+    for i in range(-n, n):
+        assert m.chars("item", s, None, None, i) == form(s[i])
+    for i in (n, -n - 1)[:2 - isinstance(s, S)]:
+        assert raised(m.chars, "item", s, None, None, i) == ("IndexError", "string index out of range")
+    assert m.chars("from_object", s) == form(str(s)) and type(m.chars("from_object", s)[0]) is str
+    assert m.chars("identifier", s) == s.isidentifier(), s
+    assert m.chars("splitlines", s, None, None, 0, 0, 0) == s.splitlines(), s
+    assert m.chars("splitlines", s, None, None, 0, 0, 1) == s.splitlines(True), s
+    for most in (-1, 0, 1, 2):
+        assert m.chars("split", s, None, None, most) == s.split(None, most), s
+        assert m.chars("rsplit", s, None, None, most) == s.rsplit(None, most), s
+    for k in (1, 2, 4):
+        for off in (0, 1):
+            if s and ord(max(s)) >= 1 << 8 * k:
+                continue
+            assert m.chars("units", str(s), None, None, off, 0, k) == form(s), (s, k)
+    try:
+        coded = s.encode()
+    except UnicodeEncodeError:
+        coded = b"?"
+    for with_ in (coded, b"", b"a", b"abcabcab", coded + b"x", coded[:-1], b"\xe9", b"\xff\xfe"):
+        cut = with_.split(b"\0")[0]
+        assert m.chars("equal_utf8", s, with_) == (cut == coded and "\ud800" not in s and "\udc00" not in s), (s, with_)
+        assert m.chars("equal_utf8_n", s, with_) == (with_ == coded and "\ud800" not in s and "\udc00" not in s), (s, with_)
+        with_ = cut.decode("latin-1")
+        assert m.chars("with_ascii", s, cut) == (s > with_) - (s < with_), (s, cut)
+    for i in range(0, n + 3):
+        if n < 12:
+            assert list(m.chars("resize", str(s), None, None, i)) == list(s[:i] + "." * (i - n))
+    if n:
+        assert m.chars("used", s, s[1:], None, 1) == ({s[1:]: True}, True, s[1:], s[1:])
+    for t in texts + parts:
+        assert m.chars("concat", s, t) == form(s + t), (s, t)
+        assert m.chars("append", str(s), str(t)) == form(s + t), (s, t)
+        assert m.chars("compare", s, t) == (s > t) - (s < t), (s, t)
+        for op, want in enumerate((s < t, s <= t, s == t, s != t, s > t, s >= t)):
+            assert m.chars("rich", s, t, None, 0, 0, op) is want, (s, t, op)
+        assert m.chars("contains", s, t) == (t in s), (s, t)
+        assert m.chars("contains", s * 2, t) == (t in s * 2), (s, t)
+    for t in parts:
+        for i, j in product(ends(n), ends(n)):
+            assert m.chars("find", s, t, None, i, j, 1) == s.find(t, i, j), (s, t, i, j)
+            assert m.chars("find", s, t, None, i, j, -1) == s.rfind(t, i, j), (s, t, i, j)
+            assert m.chars("tailmatch", s, t, None, i, j, 1) == s.endswith(t, i, j), (s, t, i, j)
+            assert m.chars("tailmatch", s, t, None, i, j, -1) == s.startswith(t, i, j), (s, t, i, j)
+            assert m.chars("count", s, t, None, i, j) == s.count(t, i, j), (s, t, i, j)
+            if len(t) == 1:
+                assert m.chars("find_char", s, t, None, i, j, 1) == s.find(t, i, j)
+                assert m.chars("find_char", s, t, None, i, j, -1) == s.rfind(t, i, j)
+        for by in ("", "x", "\xe9\xe9", "\u4f60", t):
+            for most in (-1, 0, 1, 2):
+                assert m.chars("replace", s, t, by, most) == form(s.replace(t, by, most)), (s, t, by, most)
+        if t:
+            for most in (-1, 0, 1, 2):
+                assert m.chars("split", s, t, None, most) == s.split(t, most), (s, t, most)
+                assert m.chars("rsplit", s, t, None, most) == s.rsplit(t, most), (s, t, most)
+            assert m.chars("partition", s, t) == s.partition(t), (s, t)
+            assert m.chars("partition", s, t, None, 0, 0, 0) == s.rpartition(t), (s, t)
+        else:
+            for f in ("split", "rsplit", "partition"):
+                assert raised(m.chars, f, s, t) == ("ValueError", "empty separator")
+for by in (*parts, None):
+    space = " " if by is None else by
+    for these in ([], ["a"], ["a", "\xe9"], texts, [""] * 5, [long] * 4, ("\u4f60",) * 3, {"k": 1, "v": 2}, (c for c in "abc"), "\xe9t\xe9"):
+        want = list(these)
+        if not isinstance(these, (list, tuple, dict, str)):
+            these = iter(want)
+        assert m.chars("join", by, these) == form(space.join(want)), (by, want)
+# A string that nothing is done to is itself.
+for s in ("some text", "caf\xe9 " * 20, "\u4f60\u597d" * 40):
+    assert m.chars("substring", s)[0] is s and m.chars("from_object", s)[0] is s
+    assert m.chars("concat", s, "")[0] is s and m.chars("concat", "", s)[0] is s
+    assert m.chars("replace", s, "zzz", "y", -1)[0] is s and m.chars("join", ", ", [s])[0] is s
+# Where the characters go in C's own.
+for s, k in (("abcdef", 6), ("a\xe9", 2), ("\u4f60\u597d", 2), ("a\U0001f600", 2)):
+    n = len(s)
+    for size in range(0, 8):
+        whole, got, room = m.chars("wide", s, None, None, size)
+        units = len(s.encode("utf-16-le")) // 2 if sys.platform == "win32" else n
+        assert whole == units + 1 and got == min(units, size)
+        assert size > units or room[size:] == "~" * (8 - size)
+        assert size <= units or room == s + "\0" + "~" * (7 - units)
+    assert m.chars("ucs4", s, None, None, n + 1, 0, 1) == (s + "\0", s + "\0")
+    assert m.chars("ucs4", s, None, None, n, 0, 0) == (s, s + "\0")
+    assert raised(m.chars, "ucs4", s, None, None, n, 0, 1) == ("SystemError", "string is longer than the buffer")
+assert m.chars("write", "a", "bcd", ".", 1, 6, 9) == (6, 3, ".bcd..")
+assert m.chars("write", "\xe9", "bcd", "\xe8", 1, 5, 2) == (5, 2, "\xe8bc\xe8\xe8")
+assert m.chars("write", "\u4f60", "b\xe9\u597d", "\u4f60", 3, 6, 3) == (6, 3, "\u4f60\u4f60\u4f60b\xe9\u597d")
+assert m.chars("write", "\U0001f600", "b\xe9\U0001f601", "z", 0, 4, 3) == (4, 3, "b\xe9\U0001f601z")
+assert raised(m.chars, "write", "a", "bcd", ".", 4, 6, 9) == ("SystemError", "Cannot write 3 characters at 4 in a string of 6 characters")
+assert raised(m.chars, "write", "a", "bcd", ".", 1, 6, -1) == ("SystemError", "how_many cannot be negative")
+assert raised(m.chars, "write", "a", "\xe9", ".", 1, 6, 1)[0] == "SystemError"
+assert raised(m.chars, "write", "a", "b", "\xe9", 1, 6, 1) == ("ValueError", "fill character is bigger than the string maximum character")
+shared = "".join(["sh", "ared"])
+assert raised(m.chars, "copy_into", shared, "x") == ("SystemError", "Cannot modify a string currently used")
+assert raised(m.chars, "copy_into", shared, "x", None, 2) == ("IndexError", "string index out of range")
+assert raised(m.chars, "fill_into", shared) == ("SystemError", "Cannot modify a string currently used")
+assert shared == "shared"
+# What is no string.
+assert raised(m.chars, "substring", "abc", None, None, -1) == ("IndexError", "string index out of range")
+assert raised(m.chars, "concat", "a", 1) == ("TypeError", 'can only concatenate str (not "int") to str')
+assert raised(m.chars, "concat", 1, "a") == ("TypeError", "must be str, not int")
+assert raised(m.chars, "from_object", 1) == ("TypeError", "Can't convert 'int' object to str implicitly")
+assert raised(m.chars, "contains", "a", 1) == ("TypeError", "'in <string>' requires string as left operand, not int")
+assert raised(m.chars, "compare", "a", 1) == ("TypeError", "Can't compare str and int")
+assert m.chars("rich", "a", 1) is NotImplemented and m.chars("identifier", "") == 0
+for f in ("find", "count", "tailmatch", "split", "rsplit", "partition", "replace"):
+    assert raised(m.chars, f, "abc", 1, "x") == ("TypeError", "must be str, not int"), f
+assert raised(m.chars, "join", 1, ["a", "b"]) == ("TypeError", "separator: expected str instance, int found")
+assert raised(m.chars, "join", ",", ["a", 1]) == ("TypeError", "sequence item 1: expected str instance, int found")
+assert raised(m.chars, "join", ",", 1) == ("TypeError", "can only join an iterable")
+assert raised(m.chars, "bad_kind", "", None, None, 1, 0, 3) == ("SystemError", "invalid kind")
+assert raised(m.chars, "bad_kind", "", None, None, -1, 0, 1) == ("ValueError", "size must be positive")
+for b in (b"", b"a", b"\x00\xff\x80" * 30):
+    for i in range(-len(b), len(b)):
+        assert m.chars("bytes_item", b, None, None, i) == b[i]
+    assert raised(m.chars, "bytes_item", b, None, None, len(b)) == ("IndexError", "index out of range")
+# Tuples of any length, and what is in them when they go.
+class Thing: pass
+for n in (0, 1, 2, 8, 9, 10, 40, 1000):
+    things = [Thing() for i in range(n)]
+    dead = [weakref.ref(t) for t in things]
+    a, b, c, d = m.chars("tuples", things)
+    assert a == b == d == tuple(things) and c == a[1:] and type(a) is type(c) is tuple
+    a = b = c = d = None
+    m.chars("tuples", things)
+    things.clear()
+    gc.collect()
+    assert not any(r() for r in dead)
+"#;
+
+/// Objects that C has twice, which are one object to it: `x is y` in
+/// compiled code compares two pointers.
+const ONE_OBJECT_FOR_C: &str = r#"
+import collections, functools, gc, io, itertools, re, threading, types, weakref
+def f(): pass
+class C:
+    __slots__ = ("slot", "__weakref__")
+    def g(self): pass
+    @staticmethod
+    def s(): pass
+    @classmethod
+    def c(cls): pass
+    @property
+    def p(self): pass
+async def co(): pass
+async def ag(): yield
+def cell():
+    x = 1
+    return (lambda: x).__closure__[0]
+d = {"a": 1}
+def objects():
+    c = co(); c.close()
+    return [
+        f, C.g, C().g, C.__dict__["s"], C.__dict__["c"], C.__dict__["p"], C.slot, C, C(), Num(1.0), Num(1.0).item,
+        (i for i in ()), iter([1]), iter("ab"), c, ag(), len, [].append, re, f.__code__, cell(), int.__add__, str.upper,
+        (1).__add__, range(5), memoryview(b"x"), slice(1, 2), 1j, 10**30, 1.5, "a text", b"bytes", bytearray(b"b"),
+        [1], {1: 2}, {1}, frozenset([1]), (1, 2, f), (3, 4), (), d.keys(), d.items(), C.__dict__, enumerate([]),
+        map(f, []), itertools.count(), re.compile("a"), types.SimpleNamespace(), list[int], int | str, io.StringIO(),
+        threading.Lock(), functools.partial(f), collections.deque(), collections.OrderedDict(),
+    ]
+def one(n):
+    for i in range(n):
+        for v in objects():
+            assert m.seq("one", v, v) is True, v
+            if type(v) not in (int, float, complex):
+                assert m.seq("one_read", [v, v], 0) == m.seq("one_read", (v, v), 0) == 3, v
+            r = m.api("getattr", types.SimpleNamespace(v=v), "v")
+            assert r is v or type(v) in (int, float, complex), v
+one(120)
+# And two of a kind are two.
+def two(n):
+    for i in range(n):
+        for a, b in zip(objects(), objects()):
+            if a is not b and type(a) not in (int, float, complex, str, bytes, range, slice):
+                assert m.seq("one", a, b) is False, (a, b)
+two(60)
+# What C read from a class before: another function there is another, and the
+# one that was there goes.
+class K:
+    def run(self): return 1
+first = weakref.ref(K.run)
+def reads(n, want):
+    for i in range(n):
+        g = m.api("getattr", K, "run")
+        assert g is K.run and g(None) == want
+reads(300, 1)
+K.run = lambda self: 2
+reads(300, 2)
+gc.collect()
+assert first() is None
+del K.run
+assert raised(m.api, "getattr", K, "run")[0] == "AttributeError"
+class L(K):
+    def run(self): return 3
+K.run = L.run
+reads(100, 3)
+assert m.api("getattr", L, "run") is L.run is K.run
+"#;
+
+/// Methods of a type in C that are called through the type, however they are,
+/// and docstrings that C changes.
+const METHODS_THROUGH_THEIR_CLASS: &str = r#"
+import _values as m
+from functools import partial
+plus, item = Num.plus, Num.item
+def calls(n):
+    for i in range(n):
+        a, b = Num(1.5), Num(2.5)
+        assert item(a) == 1.5 and Num.item(b) == 2.5
+        args = (a, i, 2.0)
+        assert plus(*args).item() == Num.plus(*args).item() == i + 3.5 and plus(a, *(i,)).item() == i + 1.5
+        assert plus(*args, **{}).item() == i + 3.5 and plus(*[b]).item() == 2.5
+        assert list(map(item, (a, b, a))) == [1.5, 2.5, 1.5] and max(a, b, key=item) is b
+        assert [x.item() for x in map(plus, (a, b), (i, i))] == [i + 1.5, i + 2.5]
+        assert partial(item, b)() == partial(plus, b)(1).item() - 1 == 2.5
+def fails(n):
+    for i in range(n):
+        for call in (lambda: item(5), lambda: item(*(5,)), lambda: list(map(item, (Num(1.0), 5))),
+                     lambda: item(*(None,), **{}), lambda: plus(*(object(), 1)), lambda: plus(None, 1),
+                     lambda: item(Num), lambda: item(*(Num,)), lambda: partial(item, "x")()):
+            kind, text = raised(call)[:2]
+            assert kind == "TypeError" and "doesn't apply to" in text, (kind, text)
+        for call in (lambda: item(), lambda: item(*()), lambda: plus(*(), **{}), lambda: partial(plus)()):
+            kind, text = raised(call)[:2]
+            assert kind == "TypeError" and "needs an argument" in text, (kind, text)
+        assert raised(lambda: item(Num(1.0), 2))[0] == raised(lambda: item(*(Num(1.0), 2)))[0] == "TypeError"
+        assert raised(lambda: item(*(Num(1.0),), **{"k": 2}))[0] == "TypeError"
+calls(400); fails(100); calls(100)
+f = m.message
+def docs(n):
+    for i in range(n):
+        text = None if i % 4 == 3 else "text %d" % (i // 2)
+        m.seq("doc", "message", text)
+        assert f.__doc__ == getattr(f, "__doc__") == getattr(m.message, "__doc__", 5) == text, (i, f.__doc__)
+        assert (f.__doc__, m.compared.__doc__) == (text, None)
+docs(300)
+m.seq("doc", "message", "message(k, v)\n--\n\nWhat it says.")
+assert f.__doc__ == "What it says." and f.__text_signature__ == "(k, v)"
+m.seq("doc", "message", None)
+"#;
+
 /// Functions of the stable ABI that few extensions call, by the names that
 /// older headers give them, and the locks that C makes.
+const KEYS_THAT_C_HASHES: &str = r#"
+import gc, sys
+
+api, N, F = m.api, m.Num, m.Full
+make = m.seq
+
+def tried(f, *args):
+    try:
+        return f(*args)
+    except Exception as e:
+        return type(e).__name__, str(e)
+
+class P:
+    """Hashed and compared by Python code, which says so."""
+    def __init__(self, n): self.n = n
+    def __hash__(self): log.append("hash"); return self.n % 4
+    def __eq__(self, other):
+        log.append("eq")
+        return isinstance(other, P) and self.n == other.n
+log = []
+
+# (Those of the first line and of the second are equal in pairs, and N(4) and
+# N(4.5) have the same hash.)
+def keys():
+    n, f = N(7), F(2)
+    return [N(1), N(4), N(4.5), n, f, (N(1), "a"), (n, f), (N(4),), (N(4.5),), P(3), (P(3), n), ((N(1),),),
+            (1, "b", None, True), make("tuple_of", (1, N(1), "c")), object, (object, 1.5), frozenset((n,)),
+            (), 2.5, "text", 12, (frozenset((N(4),)), f)]
+
+def same(a, b):
+    return a is b or a == b
+
+for made in (lambda x: x), (lambda x: make("tuple_of", x) if type(x) is tuple else x):
+    k1, k2 = [made(k) for k in keys()], [made(k) for k in keys()]
+    mates = []
+    for a in k1:
+        found = [i for i, b in enumerate(k2) if hash(a) == hash(b) and same(a, b)]
+        mates.append(found[0] if found else None)
+    assert mates.count(None) == 3, mates
+    d, s, by_python = {}, set(), {}
+    for i, k in enumerate(k1):
+        assert api("hash", k) == hash(k)
+        assert api("dict_has", d, k) == 0 and api("set_has", s, k) == 0
+        assert api("dict_set", d, k, i) == 0 and api("set_add", s, k) == 0
+        by_python[k] = i
+        assert api("dict_has", d, k) == 1 and api("set_has", s, k) == 1
+    assert len(d) == len(s) == len(k1)
+    assert list(d.items()) == list(by_python.items())
+    assert all(k in d and d[k] == i and k in s for i, k in enumerate(k1))
+    frozen = api("frozen_new", k1)
+    assert frozen == s == set(k1) == api("set_new", k1) == api("set_new", tuple(k1)) == api("set_new", iter(k1))
+    # Equal ones, that aren't the same.
+    for i, k in enumerate(k2):
+        there = k in by_python
+        assert api("dict_has", d, k) == there and api("set_has", s, k) == there, k
+        assert api("set_has", frozen, k) == there
+        assert make("in", d, k) == there and make("in", s, k) == there and make("in", frozen, k) == there
+        if there:
+            assert make("get", d, k) == by_python[k] == api("dict_get", d, k)
+            assert api("dict_set", d, k, "new") == 0 and d[k] == "new"
+            assert make("set", d, k, "newer") == 0 and d[k] == "newer"
+            api("set_add", s, k)
+        else:
+            assert tried(make, "get", d, k)[0] == "KeyError"
+        assert len(d) == len(s) == len(k1)
+    # The key that was there first stays.
+    assert all(a is b for a, b in zip(d, k1))
+    for i, k in enumerate(k2):
+        n = len(s)
+        api("set_discard", s, k)
+        assert len(s) == n - (k in by_python)
+        if k in by_python:
+            assert make("del", d, k) == 0 and k not in d
+        else:
+            assert tried(make, "del", d, k)[0] == "KeyError"
+    assert set(d) == s and len(s) == mates.count(None)
+
+# How often a method runs.
+def counted(f, *args):
+    del log[:]
+    r = f(*args)
+    return r, log.copy()
+d = {P(3): 1, N(1): 2, (P(5), N(2)): 3}
+s = set(d)
+h, e = "hash", "eq"
+assert counted(api, "dict_has", d, P(3)) == (1, [h, e]) and counted(api, "dict_has", d, P(4)) == (0, [h])
+assert counted(api, "set_has", s, P(3)) == (1, [h, e]) and counted(api, "set_has", s, (P(5), N(2))) == (1, [h, e])
+assert counted(api, "set_has", s, (P(5), N(3))) == (0, [h]) and counted(api, "dict_has", d, N(1)) == (1, [])
+assert counted(api, "dict_set", d, (P(5), N(2)), 4)[1] == [h, e] and d[P(5), N(2)] == 4
+assert counted(api, "set_add", s, (P(10), N(2)))[1] == [h] and len(s) == 4
+
+# Keys that have no hash, and comparisons that raise.
+for bad, name, said in ([], "list", "list"), ({}, "dict", "dict"), ((N(1), []), "tuple", "list"), \
+        ((1, (2, {3})), "tuple", "set"), (make("tuple_of", ([],)), "tuple", "list"):
+    e = f"cannot use '{name}' as a dict key (unhashable type: '{said}')"
+    for f, args in ("dict_has", (d, bad)), ("dict_set", (d, bad, 1)), ("dict_del", (d, bad)):
+        assert tried(api, f, *args) == ("TypeError", e), (f, tried(api, f, *args))
+    assert tried(make, "get", d, bad) == ("TypeError", e) and tried(make, "set", d, bad, 1) == ("TypeError", e)
+    e = f"cannot use '{name}' as a set element (unhashable type: '{said}')"
+    for f, args in ("set_has", (s, bad)), ("set_add", (s, bad)), ("set_discard", (s, bad)), \
+            ("set_new", ([bad],)), ("frozen_new", (iter([1, bad]),)), ("set_has", (frozenset(s), bad)):
+        assert tried(api, f, *args) == ("TypeError", e), (f, tried(api, f, *args))
+    assert tried(api, "hash", bad) == ("TypeError", f"unhashable type: '{said}'")
+unlucky = N(13.5), N(13)
+d, s = {unlucky[0]: 1}, {unlucky[0]}
+for f, args in ("dict_has", (d, unlucky[1])), ("dict_set", (d, unlucky[1], 2)), ("set_has", (s, unlucky[1])), \
+        ("set_add", (s, unlucky[1])), ("set_discard", (s, unlucky[1])), ("set_new", (list(unlucky),)), \
+        ("set_has", (frozenset(s), (unlucky[1]))), ("dict_has", ({(unlucky[0],): 1}, (unlucky[1],))):
+    assert tried(api, f, *args) == ("ValueError", "unlucky"), (f, tried(api, f, *args))
+assert len(d) == len(s) == 1
+
+# A comparison that changes the table.
+class Clears:
+    def __init__(self, n, of): self.n, self.of = n, of
+    def __hash__(self): return 1 + self.n
+    def __eq__(self, other):
+        if self.of:
+            self.of.clear()
+        return False
+for f, table in ("dict_has", {}), ("set_has", set()):
+    k = Clears(5, table)
+    if f == "dict_has":
+        table[k] = 1
+    else:
+        table.add(k)
+    assert api(f, table, N(5)) == 0 and not table
+table = set()
+table.add(Clears(5, table))
+api("set_add", table, N(5))
+assert table == {N(5)}
+
+# The hash of a tuple that C fills.
+t = make("tuple_of", (1, 2))
+assert api("hash", t) == hash((1, 2)) == hash(t)
+deep = ()
+for _ in range(200):
+    deep = make("tuple_of", (deep, 1))
+again = ()
+for _ in range(200):
+    again = (again, 1)
+assert api("hash", deep) == hash(again) and api("dict_has", {again: 1}, deep) == 1
+x = object()
+before = sys.getrefcount(x)
+key = N(3), x
+d, s = {}, set()
+for _ in range(50):
+    key = make("tuple_of", (N(3), x))
+    api("dict_set", d, key, x)
+    api("set_add", s, key)
+    assert api("dict_get", d, (N(3), x)) is x and make("get", d, key) is x and api("set_has", s, (N(3), x)) == 1
+assert len(d) == len(s) == 1
+del d, s, key
+gc.collect()
+assert sys.getrefcount(x) == before
+"#;
+
+const SEQUENCES_AND_THEIR_COPIES: &str = r#"
+import gc, sys
+
+q = m.seq
+
+def tried(f, *args):
+    try:
+        r = f(*args)
+    except Exception as e:
+        return type(e).__name__, str(e)
+    return type(r).__name__, r
+
+class Odd:
+    """Compares by a method."""
+    def __init__(self, n): self.n = n
+    def __eq__(self, other): return isinstance(other, Odd) and self.n == other.n
+    def __lt__(self, other): return self.n < other.n
+    def __hash__(self): return hash(self.n)
+    def __repr__(self): return f"Odd({self.n})"
+
+class Bad:
+    def __eq__(self, other): raise KeyError("no")
+    __hash__ = None
+    def __repr__(self): return "Bad()"
+
+class L(list): pass
+class T(tuple): pass
+class D(dict): pass
+class Miss(dict):
+    def __missing__(self, key): return ("missed", key)
+class Own(dict):
+    def __getitem__(self, key): return ("own", key)
+    def __contains__(self, key): return True
+    def __setitem__(self, key, value): dict.__setitem__(self, key, ("set", value))
+class In:
+    """Has in-place operators of its own."""
+    def __iadd__(self, other): return ("iadd", other)
+    def __add__(self, other): return ("add", other)
+class Right:
+    def __radd__(self, other): return ("radd", list(other))
+    def __repr__(self): return "Right()"
+
+nan = float("nan")
+inner = [1, [2]]
+sizes = [], [1], ["a", None], [1, 2.5, "c", None, True], list(range(12)), [inner, inner, (1, inner)], \
+    [Odd(i) for i in range(9)], [nan, 1], ["x" * i for i in range(70)]
+
+# Both sides of a list that stays with C: what Python has, and the macros.
+def agree(l, wanted):
+    assert l == wanted and list(q("items", l)) == wanted, (l, q("items", l), wanted)
+    assert all(a is b for a, b in zip(l, q("items", l))), l
+
+def kinds(items):
+    """The items as lists and tuples of Python's and of C's."""
+    yield list(items)
+    yield tuple(items)
+    yield q("list_of", items)
+    yield q("tuple_of", items)
+    held = list(items)
+    keep.append(held)
+    m.op("in", held, 0)
+    yield held
+
+keep = []
+bounds = -70, -3, -1, 0, 1, 2, 5, 11, 100
+for items in sizes:
+    for s in kinds(items):
+        t = type(s)
+        assert q("list", s) == items and type(q("list", s)) is list
+        assert q("tuple", s) == tuple(items) and type(q("tuple", s)) is tuple
+        assert (q("tuple", s) is s) == (t is tuple)
+        for i in bounds:
+            for j in bounds:
+                assert q("slice", s, i, j) == s[i:j] and type(q("slice", s, i, j)) is t, (s, i, j)
+                if t is list:
+                    lo = max(0, min(i, len(s)))
+                    assert q("list_slice", s, i, j) == s[lo:max(lo, j)]
+            assert q("repeat", s, i % 5) == s * (i % 5)
+        assert q("repeat", s, -2) == s * 0
+        for other in kinds([0, "z"]):
+            if type(other) is t:
+                assert q("concat", s, other) == s + other and type(q("concat", s, other)) is t
+            else:
+                assert tried(q, "concat", s, other) == tried(lambda: s + other)
+        for x in items + [Odd(3), Odd(99), 1.0, "nothing", None, (1, inner)]:
+            assert q("in", s, x) == (x in s), (s, x)
+            assert q("count", s, x) == s.count(x)
+            if x in s:
+                assert q("index", s, x) == s.index(x)
+            else:
+                assert tried(q, "index", s, x) == ("ValueError", "sequence.index(x): x not in sequence")
+
+for f in "in", "count", "index":
+    assert tried(q, f, [1, Bad(), 2], 5) == ("KeyError", "'no'")
+    if f != "count":
+        assert q(f, [5, Bad()], 5) == (f == "in")
+    assert q(f, iter("abc"), "b") == 1 and q(f, {"b": 1}, "b") == (0 if f == "index" else 1)
+    assert tried(q, f, 5, 5)[0] == "TypeError"
+assert tried(q, "count", 5, 5)[1] == "argument of type 'int' is not iterable"
+assert q("in", "abcd", "bc") == 1 and q("in", "abcd", "db") == 0 and q("in", b"abc", b"b") == 1
+assert tried(q, "in", "abcd", 5) == ("TypeError", "'in <string>' requires string as left operand, not int")
+assert q("in", {1, 2}, 2) == 1 and q("in", frozenset((1, frozenset((2,)))), {2}) == 1
+assert tried(q, "in", {1}, [1])[0] == "TypeError" and tried(q, "in", {1: 2}, [1])[0] == "TypeError"
+assert q("in", {1: 2}, 1) == 1 and q("in", {1: 2}.values(), 2) == 1 and q("in", range(5), 4) == 1
+
+# A comparison that changes the list.
+class Drops:
+    def __init__(self, l): self.l = l
+    def __eq__(self, other):
+        self.l.clear()
+        return False
+l = []
+l += [Drops(l), Drops(l), 1, 2, 3]
+assert q("in", l, 9) == 0 and l == []
+
+# Comparisons.
+some = [None, 1, 1.0, "a", Odd(1), Odd(1), Odd(2), object, object(), Right, [], (), [1], (1,), [1, 2],
+        [1, [2]], [1, [2, 3]], (1, "a"), (1, "b"), ("a", None), ("a", None, 2), [Odd(1)], [Odd(2)],
+        L([1]), T((1,)), nan, [nan], (nan,), {1: 2}, {1}, q("list_of", [1, 2]), q("tuple_of", (1, "a"))]
+import operator
+for a in some:
+    for b in some:
+        for op, f in enumerate((operator.lt, operator.le, operator.eq, operator.ne, operator.gt, operator.ge)):
+            got, wanted = tried(q, "compare", a, b, op), tried(f, a, b)
+            if wanted[0] == "bool":
+                # (The same object is equal to itself where only that is asked.)
+                assert got[1][0] is wanted[1], (a, b, f, got)
+                assert got[1][1] or a is b, (a, b, f, got)
+            else:
+                assert got == wanted, (a, b, f, got, wanted)
+assert tried(q, "compare", [1, Bad()], [1, 2], 2) == ("KeyError", "'no'")
+assert q("compare", [Bad()], [Bad(), 1], 3) == (True, True)
+deep = []
+deep.append(deep)
+other = [deep]
+assert tried(q, "compare", [deep], [[[other]]], 0)[0] in ("RecursionError", "tuple")
+
+# Slices stored in lists of each kind and length, with both sides told.
+for items in sizes:
+    for how in range(3):
+        for i, j in (0, 0), (0, 1), (1, 1), (1, 3), (0, 100), (3, 2), (100, 100), (-5, 2):
+            for new in None, [], [7], ("p", "q", inner), list(range(20)):
+                l = list(items) if how else q("list_of", items)
+                if how == 2:
+                    keep.append(l)
+                    m.op("in", l, 0)
+                wanted = list(items)
+                lo = max(0, min(i, len(l)))
+                hi = max(lo, min(j, len(l)))
+                wanted[lo:hi] = new or []
+                r = q("list_store", l, i, j) if new is None else q("list_store", l, i, j, new)
+                assert r == 0
+                agree(l, wanted)
+                l.append("more")
+                agree(l, wanted + ["more"])
+                l = list(items)
+                wanted = list(items)
+                wanted[i:j] = new or []
+                r = q("store", l, i, j) if new is None else q("store", l, i, j, new)
+                agree(l, wanted)
+        l = list(items) if how else q("list_of", items)
+        if l:
+            q("del", l, 0)
+            agree(l, items[1:])
+            q("del", l, slice(0, 2))
+            agree(l, items[3:])
+        assert tried(q, "del_item", l, 500) == ("IndexError", "list assignment index out of range")
+        while l:
+            q("del_item", l, -1)
+            agree(l, items[3:3 + len(l)])
+        l = list(items)
+        assert q("list_clear", l) == 0
+        agree(l, [])
+        l = q("list_of", items)
+        assert q("list_extend", l, l) == 0
+        agree(l, items * 2)
+        for more in (), (1,), [2, inner], range(3), iter("ab"), {3: 4}:
+            wanted = list(l) + (["a", "b"] if hasattr(more, "__next__") else list(more))
+            assert q("list_extend", l, more) == 0
+            agree(l, wanted)
+        q("list_reverse", l)
+        agree(l, wanted[::-1])
+        assert q("list_tuple", l) == tuple(wanted[::-1])
+l = [1, 2, 3]
+q("list_store", l, 1, 2, l)
+agree(l, [1, 1, 2, 3, 3])
+assert tried(q, "list_store", (1,), 0, 1, [])[0] == "SystemError"
+assert tried(q, "list_slice", (1,), 0, 1)[0] == "SystemError"
+assert tried(q, "list_store", l, 0, 1, 5)[0] == "TypeError"
+s = L([1, 2, 3])
+assert q("list_store", s, 0, 1, ["a", "b"]) == 0 and s == ["a", "b", 2, 3] and type(s) is L
+assert q("list_slice", s, 1, 3) == ["b", 2] and type(q("list_slice", s, 1, 3)) is list
+
+# What goes with the items that are taken out.
+class Gone:
+    def __init__(self, l): self.l = l
+    def __del__(self): log.append(len(self.l))
+log = []
+l = []
+l += [Gone(l), 1, Gone(l), 2]
+q("list_store", l, 0, 3)
+assert log == [1, 1] and l == [2], (log, l)
+x = object()
+before = sys.getrefcount(x)
+l = q("list_of", [x] * 6)
+for s in (l, tuple(l)):
+    q("slice", s, 1, 3), q("concat", s, s), q("repeat", s, 3), q("in", s, 5), q("tuple", s), q("list", s)
+q("list_extend", l, l)
+q("list_store", l, 2, 5, [x, x])
+q("del", l, 0)
+q("repeat_in", l, 2)
+q("list_clear", l)
+del l, s
+assert sys.getrefcount(x) == before
+
+# In place.
+def in_place(f, make, *args):
+    got, wanted = [], []
+    a = make()
+    r = tried(q, f, a, *args)
+    return r[0], r[1], r[1] is a, a
+def as_python(op, make, *args):
+    a = first = make()
+    try:
+        exec(f"a {op}= b", scope := {"a": a, "b": args[0]})
+        a = scope["a"]
+    except Exception as e:
+        return type(e).__name__, str(e), False, first
+    return type(a).__name__, a, a is first, first
+makes = (lambda: [1, 2], lambda: q("list_of", [1, 2]), lambda: (1, 2), lambda: L([1]), lambda: {1, 2},
+         lambda: {1: 2}, lambda: bytearray(b"ab"), lambda: frozenset((1, 2)), lambda: "ab", lambda: 5,
+         lambda: D({1: 2}))
+for make in makes:
+    for b in [3], (3,), "xy", 2, -1, {2, 3}, {2: 3}, b"c", range(2), 1.5, None:
+        for f, op in ("add_in", "+"), ("mul_in", "*"), ("or_in", "|"), ("and_in", "&"), ("sub_in", "-"), \
+                ("xor_in", "^"):
+            got, wanted = in_place(f, make, b), as_python(op, make, b)
+            assert got[2:] == wanted[2:] or type(wanted[1]) in (int, str), (make(), op, b, got, wanted)
+            assert got[:2] == wanted[:2] or got[0] == wanted[0] == "TypeError", (make(), op, b, got, wanted)
+            if type(got[3]) is list:
+                agree(got[3], wanted[3])
+class B(bytearray): pass
+for a, f, b in ((L([1]), "__iadd__", (2,)), (L([1]), "__imul__", 2), (D(a=1), "__ior__", {2: 3}),
+                (D(a=1), "__ior__", [(2, 3)]), (B(b"a"), "__iadd__", b"b"), (B(b"a"), "__imul__", 2)):
+    assert getattr(a, f)(b) is a and getattr(type(a), f)(a, b) is a and getattr(type(a).__base__, f)(a, b) is a
+assert tried(list.__iadd__, (1,), [2])[0] == "TypeError"
+assert q("add_in", In(), 1) == ("iadd", 1) and q("concat", [1], [2]) == [1, 2]
+assert q("add_in", [1], Right()) == ("radd", [1])
+for b in (3,), "xy", range(2), {5: 6}:
+    l = [1]
+    assert q("concat_in", l, b) is l
+    agree(l, [1, *b])
+l = [1, 2]
+assert q("repeat_in", l, 3) is l
+agree(l, [1, 2] * 3)
+b = bytearray(b"ab")
+assert q("concat_in", b, b"c") is b and b == b"abc" and q("repeat_in", b, 2) is b and b == b"abcabc"
+assert q("concat_in", (1,), (2,)) == (1, 2) and q("repeat_in", (1,), 2) == (1, 1)
+assert tried(q, "concat_in", [1], 5)[0] == "TypeError" and tried(q, "concat_in", 1, 5)[0] == "TypeError"
+
+# Classes over `dict`.
+d = D(a=1, b=[2])
+assert q("get", d, "a") == 1 and q("get", d, "b") is d["b"] and q("in", d, "a") == 1 and q("in", d, "z") == 0
+assert tried(q, "get", d, "z") == ("KeyError", "'z'") and tried(q, "get", d, [])[0] == "TypeError"
+assert q("set", d, "c", inner) == 0 and d["c"] is inner and q("get", d, "c") is inner
+assert q("get", Miss(a=1), "a") == 1 and q("get", Miss(a=1), "b") == ("missed", "b")
+o = Own(a=1)
+assert q("get", o, "a") == ("own", "a") and q("in", o, "zz") == 1
+q("set", o, "k", 5)
+assert dict.__getitem__(o, "k") == ("set", 5)
+D.__getitem__ = lambda self, key: "later"
+D.__contains__ = lambda self, key: True
+D.__setitem__ = lambda self, key, value: None
+assert q("get", d, "a") == "later" and q("in", d, "z") == 1 and q("set", d, "n", 1) == 0 and len(d) == 3
+keep.clear()
+gc.collect()
+"#;
+
 const FUNCTIONS_THAT_WHEELS_CALL: &str = r#"
 import errno, gc, io, os, sys, threading
 
@@ -4539,6 +5512,152 @@ assert l[0] is l
 l.clear()
 m.start()
 ";
+
+/// The attributes of classes, which the bridge remembers the places of: every
+/// change to one shows at once.
+const ATTRIBUTES_OF_CLASSES: &str = r#"
+import enum, gc, weakref
+
+api = m.api
+
+class Color(enum.Enum):
+    RED = 1
+    GREEN = 2
+
+class Meta(type): pass
+class Base(metaclass=Meta):
+    first = "base"
+    shared = [1]
+class Kid(Base):
+    own = 5
+class Thing: pass
+thing = Thing()
+Kid.thing = thing
+
+def get(c, name):
+    for _ in range(3):
+        a = api("getattr", c, name)
+        b = api("getattrs", c, name)
+        assert a is b or a == b, (c, name, a, b)
+    return a
+
+def missing(c, name):
+    for _ in range(3):
+        try:
+            api("getattr", c, name)
+        except AttributeError as e:
+            assert e.name == name and e.obj is c
+        else:
+            raise AssertionError((c, name))
+
+for _ in range(20):
+    assert get(Color, "RED") is Color.RED and get(Color, "GREEN") is Color.GREEN
+    assert get(Color, "RED").value == 1
+    assert get(Kid, "first") == "base" and get(Kid, "own") == 5
+    assert get(Kid, "shared") is Base.shared and get(Kid, "thing") is thing
+missing(Color, "BLUE")
+missing(Kid, "none")
+
+# The value replaced, on the class and a base, by one of its kind and not.
+for v in 6, 7, "text", None, 2.5, [2], thing, Color.RED, 8:
+    Kid.own = v
+    assert get(Kid, "own") is v
+    Base.first = v
+    assert get(Kid, "first") is v and get(Base, "first") is v
+Kid.first = "kid"
+assert get(Kid, "first") == "kid" and get(Base, "first") == 8
+del Kid.first
+assert get(Kid, "first") == 8
+del Kid.own
+missing(Kid, "own")
+Kid.own = 1
+assert get(Kid, "own") == 1
+
+# Functions, methods, and what else a read binds.
+Kid.own = lambda self=None: 3
+assert get(Kid, "own")() == 3
+Kid.own = classmethod(lambda c: c)
+assert get(Kid, "own")() is Kid and get(Kid, "own").__self__ is Kid
+Kid.own = staticmethod(lambda: 4)
+assert get(Kid, "own")() == 4
+Kid.own = property(lambda self: 5)
+assert get(Kid, "own") is Kid.__dict__["own"]
+
+# The value's class comes to be a descriptor's, and no more.
+assert get(Kid, "thing") is thing
+Thing.__get__ = lambda self, o, c: ("got", c)
+assert get(Kid, "thing") == ("got", Kid)
+del Thing.__get__
+assert get(Kid, "thing") is thing
+class Other:
+    def __get__(self, o, c): return "other"
+thing.__class__ = Other
+assert get(Kid, "thing") == "other"
+thing.__class__ = Thing
+assert get(Kid, "thing") is thing
+
+# The metaclass has the name first.
+Meta.first = "plain"
+assert get(Kid, "first") == 8
+Meta.first = property(lambda c: "of the metaclass")
+assert get(Kid, "first") == "of the metaclass" == get(Base, "first")
+del Meta.first
+assert get(Kid, "first") == 8
+Meta.__getattribute__ = lambda c, name: "all"
+assert get(Kid, "first") == "all" == get(Kid, "none")
+del Meta.__getattribute__
+assert get(Kid, "first") == 8
+Meta.__getattr__ = lambda c, name: "else"
+assert get(Kid, "none") == "else" and get(Kid, "first") == 8
+del Meta.__getattr__
+missing(Kid, "none")
+
+# The bases change.
+class Before:
+    first = "before"
+class After(Before): pass
+class Instead:
+    first = "instead"
+assert get(After, "first") == "before"
+After.__bases__ = (Instead,)
+assert get(After, "first") == "instead"
+
+# Nothing is kept that the class let go of.
+gone = []
+class Dies:
+    def __del__(self): gone.append(get(Kid, "dies"))
+Kid.dies = Dies()
+ref = weakref.ref(get(Kid, "dies"))
+Kid.dies = 1
+gc.collect()
+assert ref() is None and gone == [1], gone
+
+# Many names and classes, more than there are places.
+many = [type("C%d" % i, (Base,), {"n%d" % k: (i, k) for k in range(20)}) for i in range(40)]
+for _ in range(3):
+    for i, c in enumerate(many):
+        for k in range(20):
+            assert api("getattr", c, "n%d" % k) == (i, k)
+        c.n3 = (i, 3)
+# Super objects, one of which lacks what the other has.
+class Full:
+    kind = 'full'
+    def greet(self): return 'hello'
+class Fuller(Full):
+    kind = 'fuller'
+class Empty: pass
+class Emptier(Empty): pass
+full, empty = Fuller(), Emptier()
+for i in range(20):
+    for how in 'getattr', 'getattrs':
+        assert api(how, super(Fuller, full), 'greet')() == 'hello'
+        assert api(how, super(Fuller, full), 'kind') == 'full'
+        for name in 'greet', 'kind':
+            try:
+                raise SystemExit(api(how, super(Emptier, empty), name))
+            except AttributeError as e:
+                assert str(e) == "'super' object has no attribute '%s'" % name, e
+"#;
 
 /// The calls that the bridge answers without telling the VM of a change of
 /// sides where they run none of the program's code: they give what they give
@@ -4826,10 +5945,19 @@ fn values_that_an_extension_builds_and_keeps() {
         ("objects_that_c_uses_again", OBJECTS_THAT_C_USES_AGAIN),
         ("slots_that_c_asks_for", SLOTS_THAT_C_ASKS_FOR),
         ("lists_that_only_c_has", LISTS_THAT_ONLY_C_HAS),
+        ("keys_that_c_hashes", KEYS_THAT_C_HASHES),
+        ("methods_through_their_class", METHODS_THROUGH_THEIR_CLASS),
+        ("one_object_for_c", ONE_OBJECT_FOR_C),
+        ("text_by_its_characters", TEXT_BY_ITS_CHARACTERS),
+        ("what_c_keeps_and_sees", WHAT_C_KEEPS_AND_SEES),
+        ("lists_of_lists_that_c_writes", LISTS_OF_LISTS_THAT_C_WRITES),
+        ("what_c_lets_go_of", WHAT_C_LETS_GO_OF),
+        ("sequences_and_their_copies", SEQUENCES_AND_THEIR_COPIES),
         ("functions_that_wheels_call", FUNCTIONS_THAT_WHEELS_CALL),
         ("classes_that_c_generates", CLASSES_THAT_C_GENERATES),
         ("cycles_through_c", CYCLES_THROUGH_C),
         ("what_runs_no_code", WHAT_RUNS_NO_CODE),
+        ("attributes_of_classes", ATTRIBUTES_OF_CLASSES),
         (
             "formats_numbers_and_metaclasses",
             FORMATS_NUMBERS_AND_METACLASSES,

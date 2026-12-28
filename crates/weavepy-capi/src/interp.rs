@@ -127,6 +127,7 @@ pub fn with_interp_mut<R>(f: impl FnOnce(&mut Interpreter) -> R) -> Option<R> {
     if p.is_null() {
         return None;
     }
+    release_held();
     unsafe { crate::kept::before_python() };
     enter_python();
     let r = f(unsafe { &mut *p });
@@ -332,8 +333,34 @@ fn run_active<R>(
 /// `Interpreter::release_cext_drops`.)
 #[inline(always)]
 pub(crate) fn release_drops() {
-    if weavepy_vm::vm_singletons::has_pending_cext_drops() {
+    if weavepy_vm::vm_singletons::drops_held() {
+        // (With another call into C under way too: see `release_held`.)
+        release_held_rest();
+    } else if weavepy_vm::vm_singletons::has_pending_cext_drops() {
         release_parked_drops();
+    }
+}
+
+/// C asks for something that may run any code, or makes an object: what it
+/// dropped before that goes, although its call is still under way. (See
+/// `Interpreter::release_held_drops`.)
+#[inline(always)]
+pub(crate) fn release_held() {
+    if weavepy_vm::vm_singletons::drops_held() {
+        release_held_rest();
+    }
+}
+
+#[inline(never)]
+fn release_held_rest() {
+    // (A finalizer would lose the exception that C is raising.)
+    if crate::errors::has_pending() {
+        return;
+    }
+    if let Some(p) = effective_interpreter_mut() {
+        if !p.is_null() {
+            unsafe { &*p }.release_held_drops();
+        }
     }
 }
 

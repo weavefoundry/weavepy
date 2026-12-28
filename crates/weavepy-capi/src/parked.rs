@@ -308,6 +308,7 @@ pub(crate) unsafe fn park_dict(p: *mut PyObject) -> bool {
     }
     let of = Of::Dict(Rc::downgrade(rc));
     unsafe {
+        crate::idents::forget(&(*pre).obj, p);
         (*pre).obj = Object::None;
         (*p).ob_refcnt = 0;
     }
@@ -334,6 +335,7 @@ pub(crate) fn unpark_dict(obj: &Object) -> Option<*mut PyObject> {
     let p = found.mirror as *mut PyObject;
     unsafe {
         (*prefix_of(p)).obj = obj.clone();
+        crate::idents::note(obj, p);
         (*p).ob_refcnt = 1;
         mirror::sync_dict_ma_used(p);
     }

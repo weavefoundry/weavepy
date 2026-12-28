@@ -109,6 +109,15 @@ pub(crate) unsafe fn known_by_type(
 /// # Safety
 /// As [`known_by_type`]'s.
 pub(crate) unsafe fn note_by_type(dict: *mut PyObject, key: *mut PyObject, found: *mut PyObject) {
+    // (A list's items are brought up to date for each time that C gets it.)
+    if !found.is_null()
+        && std::ptr::eq(
+            unsafe { (*found).ob_type },
+            crate::types::PyList_Type.as_ptr(),
+        )
+    {
+        return;
+    }
     let Some(now) = (unsafe { cell_of(dict) }) else {
         return;
     };

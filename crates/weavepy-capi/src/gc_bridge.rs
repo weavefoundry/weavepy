@@ -57,6 +57,31 @@ fn instance_type_ptr(obj: &Object) -> Option<*mut PyTypeObject> {
     }
 }
 
+/// The `tp_traverse` of `dict` and the other containers, which the slot of an
+/// extension's type that derives from one calls after its own part: the
+/// collector finds the items of the VM's own value by itself.
+pub(crate) unsafe extern "C" fn container_traverse(
+    _slf: *mut PyObject,
+    _visit: VisitProc,
+    _arg: *mut c_void,
+) -> c_int {
+    0
+}
+
+/// The `tp_clear` that goes with [`container_traverse`].
+pub(crate) unsafe extern "C" fn container_clear(_slf: *mut PyObject) -> c_int {
+    0
+}
+
+/// Whether `slot`, a `tp_traverse` or `tp_clear`, needn't be called: there is
+/// none, or it's one of the two above.
+#[inline]
+fn says_nothing(slot: *mut c_void) -> bool {
+    slot.is_null()
+        || std::ptr::eq(slot, container_traverse as *mut c_void)
+        || std::ptr::eq(slot, container_clear as *mut c_void)
+}
+
 /// Trampoline handed to `tp_traverse`. `arg` is a thin pointer to the
 /// collector's `&mut dyn FnMut(&Object)` visitor (see [`traverse`]).
 unsafe extern "C" fn gc_visit(child: *mut PyObject, arg: *mut c_void) -> c_int {
@@ -78,7 +103,7 @@ fn traverse(obj: &Object, visit: &mut dyn FnMut(&Object)) {
         return;
     };
     let slot = unsafe { (*ty).tp_traverse };
-    if slot.is_null() {
+    if says_nothing(slot) {
         return;
     }
     let func: TraverseProc = unsafe { std::mem::transmute::<*mut c_void, TraverseProc>(slot) };
@@ -131,9 +156,7 @@ fn clear_slot(obj: &Object) -> Option<*mut c_void> {
 
 /// True when `obj` is an instance whose C type carries a `tp_traverse`.
 fn has_traverse(obj: &Object) -> bool {
-    instance_type_ptr(obj)
-        .map(|ty| !unsafe { (*ty).tp_traverse }.is_null())
-        .unwrap_or(false)
+    instance_type_ptr(obj).is_some_and(|ty| !says_nothing(unsafe { (*ty).tp_traverse }))
 }
 
 /// True when `obj` is an instance whose C type carries a `tp_clear`.
@@ -150,7 +173,12 @@ pub fn install() {
     weavepy_vm::gc_trace::register_traverse_for(kind, has_traverse, traverse);
     weavepy_vm::gc_trace::register_clear_for(kind, has_clear, clear);
     weavepy_vm::gc_trace::register_c_hooks(CHooks {
-        scope: |body| crate::interp::ensure_active(body),
+        scope: |body| {
+            crate::interp::ensure_active(|| {
+                crate::abstract_::class_reads::let_go();
+                body();
+            });
+        },
         instance: |inst, visit| unsafe { instance_edges(inst, visit) },
         children: |p, visit| unsafe { struct_edges(p as *mut PyObject, visit) },
         refs: |p| unsafe { references(p as *mut PyObject) },
@@ -355,7 +383,7 @@ unsafe fn slot_in_line(
     let mut at = ty;
     while let Some(ty) = unsafe { at.as_ref() } {
         let found = slot(ty);
-        if !found.is_null() {
+        if !says_nothing(found) {
             return Some(found);
         }
         at = ty.tp_base;
@@ -575,7 +603,16 @@ pub unsafe extern "C" fn PyObject_GC_IsTracked(op: *mut c_void) -> c_int {
     if !crate::object::is_weavepy_owned(op as *mut PyObject) {
         return 0;
     }
-    let obj = unsafe { crate::object::clone_object(op as *mut PyObject) };
+    let p = op as *mut PyObject;
+    if std::ptr::eq(unsafe { (*p).ob_type }, crate::types::PyList_Type.as_ptr()) {
+        // (What is in it makes no difference, so it isn't looked through. One
+        // that C has made is tracked from the start.)
+        let obj = unsafe { &(*crate::mirror::prefix_of(p)).obj };
+        return c_int::from(
+            !matches!(obj, Object::List(_)) || weavepy_vm::gc_trace::is_tracked(obj),
+        );
+    }
+    let obj = unsafe { crate::object::clone_object(p) };
     c_int::from(weavepy_vm::gc_trace::is_tracked(&obj))
 }
 

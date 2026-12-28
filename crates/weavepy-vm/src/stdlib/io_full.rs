@@ -130,7 +130,7 @@ pub fn build(cache: &ModuleCache) -> Rc<PyModule> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "text_encoding",
                 binds_instance: false,
-                call: Box::new(crate::stdlib::io::io_text_encoding),
+                call: crate::plain_args::call("text_encoding", crate::stdlib::io::io_text_encoding),
                 call_kw: None,
             })),
         );
@@ -139,8 +139,8 @@ pub fn build(cache: &ModuleCache) -> Rc<PyModule> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "open",
                 binds_instance: false,
-                call: Box::new(io_open),
-                call_kw: Some(Box::new(io_open_kw)),
+                call: crate::plain_args::call("open", io_open),
+                call_kw: Some(crate::plain_args::call_kw("open", io_open_kw)),
             })),
         );
         d.insert(
@@ -148,8 +148,8 @@ pub fn build(cache: &ModuleCache) -> Rc<PyModule> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "open_code",
                 binds_instance: false,
-                call: Box::new(io_open_code),
-                call_kw: Some(Box::new(io_open_code_kw)),
+                call: crate::plain_args::call("open_code", io_open_code),
+                call_kw: Some(crate::plain_args::call_kw("open_code", io_open_code_kw)),
             })),
         );
     }
@@ -175,7 +175,7 @@ fn install_closed_getset(ty: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "closed",
             binds_instance: true,
-            call: Box::new(closed_get),
+            call: crate::plain_args::call("closed", closed_get),
             call_kw: None,
         })),
         Object::None,
@@ -227,7 +227,7 @@ fn make_protocol(name: &'static str, bases: Vec<Rc<TypeObject>>) -> Rc<TypeObjec
             Object::Builtin(Rc::new(BuiltinFn {
                 name: stub_name,
                 binds_instance: true,
-                call: Box::new(stub_method),
+                call: crate::plain_args::call(stub_name, stub_method),
                 call_kw: None,
             })),
         );

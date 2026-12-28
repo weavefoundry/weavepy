@@ -39,6 +39,7 @@ pub(crate) fn mint(obj: Object) -> *mut PyObject {
         let pre = prefix_of(p);
         (*pre).shared = shared;
         std::ptr::write(&raw mut (*pre).obj, obj);
+        crate::idents::note(&(*pre).obj, p);
     }
     p
 }
@@ -65,6 +66,7 @@ pub(crate) unsafe fn release(p: *mut PyObject) -> bool {
         return false;
     }
     let obj = std::mem::replace(&mut pre.obj, Object::None);
+    crate::idents::forget(&obj, p);
     pre.plain = None;
     // (See `mirror::free_mirror`.)
     weavepy_vm::vm_singletons::queue_cext_dropped(&obj);

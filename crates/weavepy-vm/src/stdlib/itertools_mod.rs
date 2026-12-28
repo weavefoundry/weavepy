@@ -40,7 +40,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
                     Object::Builtin(Rc::new(BuiltinFn {
                         name: $name,
                         binds_instance: false,
-                        call: Box::new($f),
+                        call: crate::plain_args::call($name, $f),
                         call_kw: None,
                     })),
                 );
@@ -58,7 +58,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "__repr__",
                 binds_instance: true,
-                call: Box::new(count_repr),
+                call: crate::plain_args::call("__repr__", count_repr),
                 call_kw: None,
             })),
         );
@@ -89,7 +89,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         let core_next_fn = Rc::new(BuiltinFn {
             name: "__next__",
             binds_instance: true,
-            call: Box::new(core_next),
+            call: crate::plain_args::call("__next__", core_next),
             call_kw: None,
         });
         crate::leaf_builtins::register_fast(&core_next_fn, core_next_fast);
@@ -98,7 +98,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         let iter_self_fn = Rc::new(BuiltinFn {
             name: "__iter__",
             binds_instance: true,
-            call: Box::new(iter_self),
+            call: crate::plain_args::call("__iter__", iter_self),
             call_kw: None,
         });
         crate::leaf_builtins::register_fast(&iter_self_fn, iter_self_fast);

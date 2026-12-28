@@ -785,7 +785,7 @@ fn b(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeError>) ->
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }))
 }
@@ -1118,6 +1118,12 @@ fn strsignal(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn set_wakeup_fd(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+    if args.len() != 1 {
+        return Err(type_error(format!(
+            "set_wakeup_fd() takes exactly 1 positional argument ({} given)",
+            args.len()
+        )));
+    }
     let fd = match args.first() {
         Some(Object::Int(n)) => *n as i32,
         Some(Object::Bool(b)) => i32::from(*b),

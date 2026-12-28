@@ -319,8 +319,11 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "getaddrinfo",
                 binds_instance: false,
-                call: Box::new(mod_getaddrinfo),
-                call_kw: Some(Box::new(mod_getaddrinfo_kw)),
+                call: crate::plain_args::call("getaddrinfo", mod_getaddrinfo),
+                call_kw: Some(crate::plain_args::call_kw(
+                    "getaddrinfo",
+                    mod_getaddrinfo_kw,
+                )),
             })),
         );
     }
@@ -336,7 +339,7 @@ fn b(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeError>) ->
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }))
 }
@@ -457,7 +460,7 @@ fn socket_methods() -> Vec<(&'static str, Object)> {
                 Object::Builtin(Rc::new(BuiltinFn {
                     name: $name,
                     binds_instance: true,
-                    call: Box::new($body),
+                    call: crate::plain_args::call($name, $body),
                     call_kw: None,
                 })),
             )
@@ -472,8 +475,8 @@ fn socket_methods() -> Vec<(&'static str, Object)> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "__init__",
                 binds_instance: true,
-                call: Box::new(|args| sock_init_kw(args, &[])),
-                call_kw: Some(Box::new(sock_init_kw)),
+                call: crate::plain_args::call("__init__", |args| sock_init_kw(args, &[])),
+                call_kw: Some(crate::plain_args::call_kw("__init__", sock_init_kw)),
             })),
         ),
         m!("__enter__", sock_enter),
@@ -2907,7 +2910,7 @@ fn sock_makefile(args: &[Object]) -> Result<Object, RuntimeError> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "read",
                 binds_instance: false,
-                call: Box::new(read),
+                call: crate::plain_args::call("read", read),
                 call_kw: None,
             })),
         );
@@ -2916,7 +2919,7 @@ fn sock_makefile(args: &[Object]) -> Result<Object, RuntimeError> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "write",
                 binds_instance: false,
-                call: Box::new(write),
+                call: crate::plain_args::call("write", write),
                 call_kw: None,
             })),
         );
@@ -2925,7 +2928,7 @@ fn sock_makefile(args: &[Object]) -> Result<Object, RuntimeError> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "close",
                 binds_instance: false,
-                call: Box::new(close),
+                call: crate::plain_args::call("close", close),
                 call_kw: None,
             })),
         );
@@ -3007,7 +3010,7 @@ fn install_socket_getset(cls: &Rc<TypeObject>) {
             Object::Builtin(Rc::new(BuiltinFn {
                 name,
                 binds_instance: true,
-                call: Box::new(getter),
+                call: crate::plain_args::call(name, getter),
                 call_kw: None,
             })),
             Object::None,

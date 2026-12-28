@@ -60,7 +60,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
                 Object::Builtin(Rc::new(BuiltinFn {
                     name,
                     binds_instance: false,
-                    call: Box::new(body),
+                    call: crate::plain_args::call(name, body),
                     call_kw: None,
                 })),
             );
@@ -129,8 +129,8 @@ fn register_kw(
         Object::Builtin(Rc::new(BuiltinFn {
             name,
             binds_instance: false,
-            call: Box::new(move |args| body(args, &[])),
-            call_kw: Some(Box::new(body)),
+            call: crate::plain_args::call(name, move |args| body(args, &[])),
+            call_kw: Some(crate::plain_args::call_kw(name, body)),
         })),
     );
 }

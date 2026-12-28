@@ -1088,9 +1088,11 @@ thread_local! {
     ///
     /// The low half is the depth. The high half counts the objects that
     /// were parked at `depth > 0` and that the interpreter's loop hasn't been
-    /// told of: none of them can go before the outermost call ends, and to
-    /// raise the gate for one sooner would keep every loop beneath that call,
-    /// the Python functions that C calls, on its slow path to no end.
+    /// told of: to raise the gate for one would keep every loop beneath that
+    /// call, the Python functions that C calls, on its slow path to no end.
+    /// They go when C next calls Python or makes an object
+    /// (`Interpreter::release_held_drops`), or else when the outermost call
+    /// ends: a compiled program can be one call from start to end.
     static CEXT_CALL_DEPTH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -1132,11 +1134,24 @@ pub fn queue_cext_dropped(obj: &Object) {
             | Object::Generator(_)
             | Object::Coroutine(_)
             | Object::AsyncGenerator(_)
-    ) || drop_shows_nothing(obj)
+    ) || held_elsewhere(obj)
+        || drop_shows_nothing(obj)
     {
         return;
     }
     queue_parked_drop(obj);
+}
+
+/// Whether `obj`, a list or a dictionary, goes on living without the reference
+/// that is about to go. (Not looked at in the free-threaded lane.)
+#[inline]
+fn held_elsewhere(obj: &Object) -> bool {
+    !crate::gil::free_threading_enabled()
+        && match obj {
+            Object::List(rc) => Rc::strong_count(rc) > 1,
+            Object::Dict(rc) => Rc::strong_count(rc) > 1,
+            _ => false,
+        }
 }
 
 /// Whether the container `obj` can go at once: whatever is in it is a
@@ -1147,6 +1162,7 @@ pub fn drop_shows_nothing(obj: &Object) -> bool {
         return false;
     }
     // (`n`: as many references as the container could have to one item.)
+    #[inline(always)]
     fn stays(o: &Object, n: usize) -> bool {
         match o {
             Object::None
@@ -1315,6 +1331,30 @@ pub fn drain_pending_cext_drops() -> Vec<Object> {
         crate::hot_gates::set(crate::hot_gates::PENDING_CEXT);
     }
     taken
+}
+
+/// Whether C has dropped objects that wait in this thread's queue, in the
+/// calls into C that are under way.
+#[inline(always)]
+pub fn drops_held() -> bool {
+    CEXT_CALL_DEPTH
+        .try_with(|c| c.get() > DEPTH_MASK)
+        .unwrap_or(false)
+}
+
+/// Give back what [`drain_pending_cext_drops`] took, empty by now, for the
+/// queue to go on in.
+pub(crate) fn return_drop_queue(spent: Vec<Object>) {
+    if !spent.is_empty() || spent.capacity() > 1024 {
+        return;
+    }
+    let _ = PENDING_CEXT_DROPS.try_with(|cell| {
+        if let Ok(mut q) = cell.try_borrow_mut() {
+            if q.capacity() == 0 {
+                *q = spent;
+            }
+        }
+    });
 }
 
 /// RAII guard for one VM→C-extension transition; see [`enter_cext_call`].

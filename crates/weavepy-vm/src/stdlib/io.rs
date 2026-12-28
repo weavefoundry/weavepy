@@ -59,8 +59,11 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "open",
                 binds_instance: false,
-                call: Box::new(crate::stdlib::io_full::io_open),
-                call_kw: Some(Box::new(crate::stdlib::io_full::io_open_kw)),
+                call: crate::plain_args::call("open", crate::stdlib::io_full::io_open),
+                call_kw: Some(crate::plain_args::call_kw(
+                    "open",
+                    crate::stdlib::io_full::io_open_kw,
+                )),
             })),
         );
         // `io.open_code(path)` forces binary mode (`open(path, 'rb')`) so
@@ -70,8 +73,11 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "open_code",
                 binds_instance: false,
-                call: Box::new(crate::stdlib::io_full::io_open_code),
-                call_kw: Some(Box::new(crate::stdlib::io_full::io_open_code_kw)),
+                call: crate::plain_args::call("open_code", crate::stdlib::io_full::io_open_code),
+                call_kw: Some(crate::plain_args::call_kw(
+                    "open_code",
+                    crate::stdlib::io_full::io_open_code_kw,
+                )),
             })),
         );
         // CPython's `io.__all__`; consumers (and `test_io`) read it directly.
@@ -186,7 +192,7 @@ fn builtin(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeErro
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }))
 }
@@ -311,8 +317,8 @@ pub(crate) fn make_text_io_wrapper(
         Object::Builtin(Rc::new(BuiltinFn {
             name: "reconfigure",
             binds_instance: true,
-            call: Box::new(tw_reconfigure),
-            call_kw: Some(Box::new(tw_reconfigure_kw)),
+            call: crate::plain_args::call("reconfigure", tw_reconfigure),
+            call_kw: Some(crate::plain_args::call_kw("reconfigure", tw_reconfigure_kw)),
         })),
     );
     // `__new__` only allocates (CPython `textiowrapper_new`); `__init__` binds
@@ -336,8 +342,8 @@ pub(crate) fn make_text_io_wrapper(
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(|args| tw_init(args, &[])),
-            call_kw: Some(Box::new(tw_init)),
+            call: crate::plain_args::call("__init__", |args| tw_init(args, &[])),
+            call_kw: Some(crate::plain_args::call_kw("__init__", tw_init)),
         })),
     );
     let ty = TypeObject::new_with_flags(
@@ -468,7 +474,7 @@ fn stringio_newline_arg(
     kwargs: &[(String, Object)],
 ) -> Result<Option<String>, RuntimeError> {
     let arg = args.get(2).cloned().or_else(|| kw_get(kwargs, "newline"));
-    match arg {
+    match arg.as_ref().map(crate::plain_args::plain) {
         None => Ok(Some("\n".to_owned())),
         Some(Object::None) => Ok(None),
         Some(Object::Str(s)) => {
@@ -518,7 +524,7 @@ fn stringio_file(args: &[Object], kwargs: &[(String, Object)]) -> Result<Rc<PyFi
         .cloned()
         .or_else(|| kw_get(kwargs, "initial_value"));
     let mut has_surrogates = false;
-    let data = match initial {
+    let data = match initial.as_ref().map(crate::plain_args::plain) {
         Some(Object::Str(s)) => s.to_string(),
         // A surrogate-bearing initial value is stored bridged (lone surrogates
         // → PUA window) so it round-trips through `getvalue`/`read`.
@@ -873,7 +879,7 @@ fn install_fileio_ctor(ty: &Rc<crate::types::TypeObject>) {
                 Object::Builtin(Rc::new(BuiltinFn {
                     name: n,
                     binds_instance: true,
-                    call: Box::new(body),
+                    call: crate::plain_args::call(n, body),
                     call_kw: None,
                 })),
             );
@@ -941,7 +947,7 @@ fn bytesio_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
         .get(1)
         .cloned()
         .or_else(|| kw_get(kwargs, "initial_bytes"));
-    let initial = match initial {
+    let initial = match initial.as_ref().map(crate::plain_args::plain) {
         None | Some(Object::None) => return Ok(Object::None),
         Some(o) => o,
     };
@@ -989,7 +995,7 @@ fn stringio_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object,
         .get(1)
         .cloned()
         .or_else(|| kw_get(kwargs, "initial_value"));
-    let initial = match initial {
+    let initial = match initial.as_ref().map(crate::plain_args::plain) {
         None | Some(Object::None) => return Ok(Object::None),
         Some(s @ Object::Str(_)) => s,
         Some(o) => {
@@ -1050,7 +1056,7 @@ fn install_mem_closed_property(ty: &Rc<crate::types::TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "closed",
             binds_instance: true,
-            call: Box::new(closed_get),
+            call: crate::plain_args::call("closed", closed_get),
             call_kw: None,
         })),
         Object::None,
@@ -1082,7 +1088,7 @@ fn install_delegating_attr(
         Object::Builtin(Rc::new(BuiltinFn {
             name: attr,
             binds_instance: true,
-            call: Box::new(getter),
+            call: crate::plain_args::call(attr, getter),
             call_kw: None,
         })),
         Object::None,
@@ -1219,7 +1225,7 @@ fn make_memory_stream(
             Object::Builtin(Rc::new(BuiltinFn {
                 name: n,
                 binds_instance: true,
-                call: Box::new(body),
+                call: crate::plain_args::call(n, body),
                 call_kw: None,
             })),
         );
@@ -1585,7 +1591,7 @@ pub(crate) fn make_incremental_newline_decoder() -> Rc<crate::types::TypeObject>
             Object::Builtin(Rc::new(BuiltinFn {
                 name: n,
                 binds_instance: true,
-                call: Box::new(body),
+                call: crate::plain_args::call(n, body),
                 call_kw: None,
             })),
         );
@@ -1634,7 +1640,7 @@ pub(crate) fn make_incremental_newline_decoder() -> Rc<crate::types::TypeObject>
         Object::Builtin(Rc::new(BuiltinFn {
             name: "newlines",
             binds_instance: true,
-            call: Box::new(ind_newlines_get),
+            call: crate::plain_args::call("newlines", ind_newlines_get),
             call_kw: None,
         })),
         Object::None,
@@ -2548,7 +2554,7 @@ fn iobase_method(
         Object::Builtin(Rc::new(BuiltinFn {
             name,
             binds_instance: true,
-            call: Box::new(body),
+            call: crate::plain_args::call(name, body),
             call_kw: None,
         })),
     );
@@ -2727,7 +2733,7 @@ fn install_closed_property(ty: &Rc<crate::types::TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "closed",
             binds_instance: true,
-            call: Box::new(closed_get),
+            call: crate::plain_args::call("closed", closed_get),
             call_kw: None,
         })),
         Object::None,
@@ -5423,8 +5429,8 @@ pub(crate) fn make_buffered(
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(|args| bw_init(args, &[])),
-            call_kw: Some(Box::new(bw_init)),
+            call: crate::plain_args::call("__init__", |args| bw_init(args, &[])),
+            call_kw: Some(crate::plain_args::call_kw("__init__", bw_init)),
         })),
     );
     let ty = TypeObject::new_with_flags(

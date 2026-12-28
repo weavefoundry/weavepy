@@ -120,7 +120,7 @@ pub fn build_with_state(
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "excepthook",
                 binds_instance: false,
-                call: Box::new(sys_default_excepthook),
+                call: crate::plain_args::call("excepthook", sys_default_excepthook),
                 call_kw: None,
             })),
         );
@@ -473,8 +473,13 @@ pub fn build_with_state(
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "set_asyncgen_hooks",
                 binds_instance: false,
-                call: Box::new(|args| sys_set_asyncgen_hooks(args, &[])),
-                call_kw: Some(Box::new(sys_set_asyncgen_hooks)),
+                call: crate::plain_args::call("set_asyncgen_hooks", |args| {
+                    sys_set_asyncgen_hooks(args, &[])
+                }),
+                call_kw: Some(crate::plain_args::call_kw(
+                    "set_asyncgen_hooks",
+                    sys_set_asyncgen_hooks,
+                )),
             })),
         );
         // `displayhook` — invoked by the REPL after every
@@ -503,8 +508,13 @@ pub fn build_with_state(
                 Object::Builtin(Rc::new(BuiltinFn {
                     name: "breakpointhook",
                     binds_instance: false,
-                    call: Box::new(|args| sys_breakpointhook_kw(args, &[])),
-                    call_kw: Some(Box::new(sys_breakpointhook_kw)),
+                    call: crate::plain_args::call("breakpointhook", |args| {
+                        sys_breakpointhook_kw(args, &[])
+                    }),
+                    call_kw: Some(crate::plain_args::call_kw(
+                        "breakpointhook",
+                        sys_breakpointhook_kw,
+                    )),
                 })),
             );
         }
@@ -1218,7 +1228,7 @@ fn builtin(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeErro
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }))
 }

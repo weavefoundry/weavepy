@@ -227,7 +227,7 @@ impl CompiledFormat {
                         out.extend_from_slice(&data[..take]);
                         out.resize(out.len() + (f.count - take), 0);
                     };
-                    match v {
+                    match &crate::plain_args::plain(v) {
                         Object::Bytes(b) => put(b),
                         Object::ByteArray(b) => put(&b.borrow()),
                         Object::Str(s) => put(s.as_bytes()),
@@ -1181,7 +1181,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         let install = Rc::new(BuiltinFn {
             name: "_install_struct",
             binds_instance: false,
-            call: Box::new(install_struct),
+            call: crate::plain_args::call("_install_struct", install_struct),
             call_kw: None,
         });
         d.insert(
@@ -1230,7 +1230,7 @@ fn register(
     let bf = Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     });
     // The core reads and writes plain values only (the Python wrapper

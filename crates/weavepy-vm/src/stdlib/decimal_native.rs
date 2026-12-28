@@ -6276,7 +6276,7 @@ pub(crate) fn build(_cache: &ModuleCache) -> Rc<PyModule> {
     let function = Object::Builtin(Rc::new(BuiltinFn {
         name: "install",
         binds_instance: false,
-        call: Box::new(install),
+        call: crate::plain_args::call("install", install),
         call_kw: None,
     }));
     crate::descr_registry::register_module(&function, "_weave_decimal");

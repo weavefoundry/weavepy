@@ -3178,7 +3178,7 @@ fn holds_only_scalars(w: &WeakObject) -> bool {
     unsafe {
         match w {
             WeakObject::List(l) => (*l.as_ptr())
-                .peek()
+                .peek_as_it_is()
                 .is_some_and(|v| v.iter().all(Object::never_gc_candidate)),
             WeakObject::Dict(d) => (*d.as_ptr()).peek().is_some_and(|m| {
                 m.iter()
@@ -3875,7 +3875,9 @@ pub(crate) fn with_read<const PEEK: bool, T, R>(
     // SAFETY: a `PEEK` traversal's visitor runs no code and borrows no
     // container (see `traverse_collected`), so nothing can borrow the cell
     // mutably while the view lives.
-    let value = match PEEK.then(|| unsafe { cell.peek() }).flatten() {
+    // (What C may have written in a list meanwhile isn't asked for: it would
+    // change what refers to what in the middle of a collection.)
+    let value = match PEEK.then(|| unsafe { cell.peek_as_it_is() }).flatten() {
         Some(v) => v,
         None => {
             guard = cell.try_borrow().ok()?;
@@ -4373,6 +4375,32 @@ pub fn register_clear_for(kinds: u8, matches: fn(&Object) -> bool, clear: fn(&Ob
     CLEAR_TABLE.push(kinds, matches, clear);
 }
 
+/// Empty the list, dictionary, or set that the instance `i` of a subclass is,
+/// as `subtype_clear` has the base's `tp_clear` do. (One that is tracked by
+/// itself is cleared as such too, but an instance that C made has none.) Who
+/// else holds it, as a view of the dictionary does, goes on to see the items.
+fn clear_own_value(i: &crate::types::PyInstance) {
+    let Some(value) = i.native.get() else {
+        return;
+    };
+    // (The items go once nothing is borrowed.)
+    match value {
+        Object::List(l) if crate::sync::Rc::strong_count(l) == 1 => {
+            let items = l.try_borrow_mut().map(|mut l| std::mem::take(&mut *l));
+            drop(items);
+        }
+        Object::Dict(d) if crate::sync::Rc::strong_count(d) == 1 => {
+            let items = d.try_borrow_mut().map(|mut d| std::mem::take(&mut *d));
+            drop(items);
+        }
+        Object::Set(s) if crate::sync::Rc::strong_count(s) == 1 => {
+            let items = s.try_borrow_mut().map(|mut s| std::mem::take(&mut *s));
+            drop(items);
+        }
+        _ => {}
+    }
+}
+
 /// Drain a container's child references in place. Used during
 /// the GC's clear phase to break cycles.
 ///
@@ -4413,6 +4441,7 @@ pub fn clear_object_fields(obj: &Object) -> bool {
             // instance dict to find its side-table slot — so it must run while
             // that dict is still intact.
             run_external_clear(obj);
+            clear_own_value(i);
             // (Most have split values alone, dropped in place.)
             if i.dict.published().is_none() {
                 // SAFETY: both cells are read before anything runs code; the
@@ -4594,7 +4623,7 @@ pub fn track(obj: &Object) {
     // without the element scan.
     // SAFETY: guard-free views that end before anything runs.
     let empty = match obj {
-        Object::List(l) => unsafe { l.peek() }.is_some_and(Vec::is_empty),
+        Object::List(l) => unsafe { l.peek_as_it_is() }.is_some_and(Vec::is_empty),
         Object::Set(st) => unsafe { st.peek() }.is_some_and(|m| m.is_empty()),
         Object::Dict(d) => unsafe { d.peek() }.is_some_and(|m| m.is_empty()),
         _ => false,
@@ -5192,12 +5221,15 @@ pub fn take_maybe_dead() -> bool {
 /// Convenience: run a full collection on the shared GC. Returns the
 /// number of objects collected.
 pub fn collect_all() -> usize {
+    // (What C dropped from lists goes too.)
+    crate::sync::bring_all_back();
     with_state(|s| s.collect(N_GENERATIONS - 1))
 }
 
 /// Convenience: run a partial collection of generations
 /// `0..=upto`.
 pub fn collect_upto(upto: usize) -> usize {
+    crate::sync::bring_all_back();
     with_state(|s| s.collect(upto))
 }
 

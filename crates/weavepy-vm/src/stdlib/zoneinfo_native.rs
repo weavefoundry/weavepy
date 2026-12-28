@@ -810,7 +810,7 @@ pub(crate) fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "install",
             binds_instance: false,
-            call: Box::new(install),
+            call: crate::plain_args::call("install", install),
             call_kw: None,
         })),
     );

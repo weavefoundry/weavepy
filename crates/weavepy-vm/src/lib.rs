@@ -82,6 +82,7 @@ pub mod malloc_stats;
 mod monitor;
 pub mod object;
 pub mod park;
+pub(crate) mod plain_args;
 pub mod proc_init;
 mod ptrmap;
 pub mod py_errno;
@@ -3039,10 +3040,22 @@ impl Interpreter {
         if crate::vm_singletons::has_pending_cext_drops()
             && !crate::vm_singletons::cext_call_active()
         {
-            for dropped in crate::vm_singletons::drain_pending_cext_drops() {
-                self.release(dropped);
-            }
+            self.release_held_drops();
         }
+    }
+
+    /// [`Self::release_cext_drops`] with calls into C under way, at a point
+    /// where C has just asked for something that may run any code: whatever
+    /// it dropped, CPython would have freed when it did, so that nothing C
+    /// has a use for depends on it. (All of it used to wait for the outermost
+    /// call to end, which is mypy's whole run: 439 MB where CPython took 86.)
+    #[inline(never)]
+    pub fn release_held_drops(&self) {
+        let mut held = crate::vm_singletons::drain_pending_cext_drops();
+        for dropped in held.drain(..) {
+            self.release(dropped);
+        }
+        crate::vm_singletons::return_drop_queue(held);
     }
 
     /// Release `dropped`: CPython's `Py_DECREF` at the end of a binding.
@@ -40665,6 +40678,66 @@ impl Interpreter {
         Self::ext_direct(obj, crate::types::vm_key::EXT_SETATTR, "__setattr__")
     }
 
+    /// The setter of an extension's type that `obj.<co_names[name_idx]> = v`
+    /// calls, given that `obj` is an instance of one and has no slot for all
+    /// of them ([`Self::ext_setattr`]). `None` while something observes
+    /// calls.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn ext_setter(
+        code: &CodeObject,
+        obj: &Object,
+        name_idx: u32,
+    ) -> Option<crate::types::ExtDirect> {
+        use crate::types::LeafAttrKind as K;
+        let Object::Instance(inst) = obj else {
+            return None;
+        };
+        let Some(Object::Str(name)) = code_name_obj(code, name_idx) else {
+            return None;
+        };
+        if !inst.c_body.is_struct() || crate::trace::any_observers_active() {
+            return None;
+        }
+        let cls = inst.cls_raw();
+        let key = crate::types::AttrKey::store(name);
+        match cls.leaf_attrs.get(key, cls.attr_version.peek().key()) {
+            Some(K::ExtSlot(d)) => Some(*d),
+            Some(_) => None,
+            None => Self::ext_setter_found(code, obj, cls, name_idx, key),
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    #[cold]
+    #[inline(never)]
+    fn ext_setter_found(
+        code: &CodeObject,
+        obj: &Object,
+        cls: &TypeObject,
+        name_idx: u32,
+        key: crate::types::AttrKey,
+    ) -> Option<crate::types::ExtDirect> {
+        use crate::types::LeafAttrKind as K;
+        if crate::object::exotic_str_keys_possible() {
+            return None;
+        }
+        let ver = cls.attr_version.get();
+        let d = match cls.lookup(code.names.get(name_idx as usize)?) {
+            // (A property written in Python can get another setter.)
+            Some(Object::Property(p)) if Self::default_setattr(cls) => match &*p.fset.borrow() {
+                Object::Builtin(b) if crate::descr_registry::is_native_descr_accessor(b) => {
+                    crate::types::ext_direct().and_then(|of| of(b, obj))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let d = d.map(|(d, _)| d);
+        cls.leaf_attrs.set(key, ver, d.map_or(K::Other, K::ExtSlot));
+        d
+    }
+
     /// `getattr(obj, name, default)` by [`Self::ext_getattr`]'s slot, or with
     /// an `Unbound` default `hasattr(obj, name)`. (Not where a Python class
     /// derived from the type has a `__getattr__`.)
@@ -41691,6 +41764,35 @@ impl Interpreter {
                 true,
             )
             .is_some()
+    }
+
+    /// The dictionary that `inst`, an instance of a class over `dict`, is
+    /// subscripted as: a key that is in it needs nothing of the class's.
+    #[inline]
+    pub fn subscripts_as_dict(inst: &PyInstance) -> Option<&Rc<RefCell<DictData>>> {
+        match inst.native.get() {
+            Some(Object::Dict(rc)) if Self::native_payload_getitem(inst) => Some(rc),
+            _ => None,
+        }
+    }
+
+    /// The dictionary that `key in inst` asks, likewise.
+    #[inline]
+    pub fn contains_as_dict(inst: &PyInstance) -> Option<&Rc<RefCell<DictData>>> {
+        let Some(Object::Dict(rc)) = inst.native.get() else {
+            return None;
+        };
+        Self::native_payload_for(inst, crate::types::vm_key::NATIVE_CONTAINS, "__contains__")
+            .map(|_| rc)
+    }
+
+    /// The dictionary that `inst[key] = value` stores in, likewise.
+    pub fn stores_as_dict(inst: &PyInstance) -> Option<&Rc<RefCell<DictData>>> {
+        let Some(Object::Dict(rc)) = inst.native.get() else {
+            return None;
+        };
+        let (_, owner) = inst.cls_raw().lookup_with_owner("__setitem__")?;
+        Rc::ptr_eq(&owner, &builtin_types().dict_).then_some(rc)
     }
 
     /// `type(v).name(v)` for an instance `v` whose class's `name` (a
@@ -45137,6 +45239,9 @@ impl Interpreter {
             }
         }
         let inst = match recv {
+            // (`super(C, x)` reads what comes after `C` in the order of `x`'s
+            // class: nothing that is known of the class `super`.)
+            Object::Instance(inst) if inst.cls_raw().is_super_proxy_type() => return None,
             Object::Instance(inst) => inst,
             // A Python function's bound method, the function storing
             // nothing under the name: the default for a name the full
@@ -55838,8 +55943,10 @@ impl Interpreter {
                 "__objclass__" if crate::descr_registry::lookup(obj).is_some() => Ok(Object::Type(
                     crate::descr_registry::lookup(obj).unwrap().objclass,
                 )),
+                // (An extension's has none there, and is read below.)
                 "__doc__"
-                    if crate::descr_registry::lookup(obj).is_some_and(|m| m.doc.is_some()) =>
+                    if !is_extension_fn(b.name)
+                        && crate::descr_registry::lookup(obj).is_some_and(|m| m.doc.is_some()) =>
                 {
                     Ok(crate::descr_registry::lookup(obj)
                         .and_then(|m| m.doc)
@@ -55896,11 +56003,9 @@ impl Interpreter {
                     // `add_docstring` rewrites after harvest — re-read
                     // it live, serving the text after the signature
                     // line (RFC 0075 WS8).
-                    if let Some(raw) = crate::descr_registry::live_c_doc_of(obj) {
-                        let bare = builtin_display_name(b.name);
-                        return Ok(c_doc_without_signature(bare, &raw)
-                            .map(Object::from_str)
-                            .unwrap_or(Object::None));
+                    let bare = builtin_display_name(b.name);
+                    if let Some(doc) = crate::descr_registry::live_c_doc_shown(obj, bare) {
+                        return Ok(doc);
                     }
                     // (A native method keeps the docstring of the Python
                     // one it replaced.)
@@ -58099,24 +58204,24 @@ impl Interpreter {
                 // (`builtin_print_impl`: "sep must be None or a string").
                 "sep" => {
                     if !matches!(v, Object::None) {
-                        if !v.is_str() {
+                        let Some(text) = crate::builtins::text_of(v) else {
                             return Err(type_error(format!(
                                 "sep must be None or a string, not {}",
                                 v.type_name_owned()
                             )));
-                        }
-                        sep = v.to_str();
+                        };
+                        sep = text.to_str();
                     }
                 }
                 "end" => {
                     if !matches!(v, Object::None) {
-                        if !v.is_str() {
+                        let Some(text) = crate::builtins::text_of(v) else {
                             return Err(type_error(format!(
                                 "end must be None or a string, not {}",
                                 v.type_name_owned()
                             )));
-                        }
-                        end = v.to_str();
+                        };
+                        end = text.to_str();
                     }
                 }
                 "file" => {
@@ -64401,6 +64506,79 @@ impl Interpreter {
         }
     }
 
+    /// Whether the metaclass of `cls`, one that Python code made, has a part in
+    /// what `cls.name` is ahead of the class itself: a `__getattribute__` of
+    /// its own, or a data descriptor (a property) of that name.
+    pub fn metaclass_comes_first(cls: &TypeObject, name: &str) -> bool {
+        if Self::plain_metaclass(cls) {
+            return false;
+        }
+        let Some(meta) = cls.metaclass.borrow().clone() else {
+            return false;
+        };
+        if meta.flags.is_builtin || meta.c_ext_ptr.get() != 0 {
+            return false;
+        }
+        !Self::default_getattribute(&meta)
+            || !matches!(
+                meta.lookup(name),
+                None | Some(
+                    Object::None
+                        | Object::Bool(_)
+                        | Object::Int(_)
+                        | Object::Float(_)
+                        | Object::Str(_)
+                        | Object::Function(_)
+                        | Object::Builtin(_)
+                        | Object::StaticMethod(_)
+                        | Object::ClassMethod(_)
+                )
+            )
+    }
+
+    /// Where `cls` finds its attribute `name`, a string that is no dunder's
+    /// but `with`'s, if reading it takes nothing else. Runs no code.
+    pub fn class_place(cls: &Rc<TypeObject>, name: &Object) -> Option<ClassPlace> {
+        let Object::Str(text) = name else {
+            return None;
+        };
+        // (`with` reads two that are methods like any other.)
+        let special = text.starts_with("__") && !matches!(&**text, "__enter__" | "__exit__");
+        if special || crate::object::exotic_str_keys_possible() {
+            return None;
+        }
+        let TypeGetattr::Found(found, _) = Self::leaf_type_getattr_how(cls, text, false) else {
+            return None;
+        };
+        let key = crate::object::StrKey(text);
+        let mro = cls.mro.try_borrow().ok()?;
+        let (owner, at) = mro.iter().find_map(|t| {
+            let at = t.dict.try_borrow().ok()?.get_index_of(&key)?;
+            Some((Rc::as_ptr(t) as usize, at))
+        })?;
+        let (of, of_ver) = match &found {
+            Object::Instance(i) => {
+                let of = i.cls_raw();
+                (std::ptr::from_ref(of) as usize, of.attr_version.stamp())
+            }
+            _ => (0, 0),
+        };
+        let place = ClassPlace {
+            cls: Rc::as_ptr(cls) as usize,
+            ver: cls.attr_version.stamp(),
+            meta: cls.meta_stamp(),
+            name: name.clone(),
+            owner,
+            at,
+            of,
+            of_ver,
+        };
+        // (A static method, say, isn't what its read gives.)
+        // SAFETY: the class is, and nothing runs meanwhile.
+        let same = unsafe { place.read() }.is_some_and(|v| v.is_same(&found));
+        same.then_some(place)
+    }
+
     /// Whether `obj` has the attribute `name`, as far as
     /// [`Self::optional_attr_quick`] can say, without making its value.
     pub fn has_attr_quick(obj: &Object, name: &Object) -> Option<bool> {
@@ -64428,6 +64606,16 @@ impl Interpreter {
         obj: &Object,
         name: &str,
     ) -> Result<Option<Object>, RuntimeError> {
+        // An extension's function's docstring (`getattr(func, "__doc__",
+        // None)` in `contextlib` and `functools`).
+        if let Object::Builtin(b) = obj {
+            if name == "__doc__" && is_extension_fn(b.name) {
+                let bare = builtin_display_name(b.name);
+                if let Some(doc) = crate::descr_registry::live_c_doc_shown(obj, bare) {
+                    return Ok(Some(doc));
+                }
+            }
+        }
         if attr_certainly_missing(obj, name)
             || matches!(obj, Object::Type(t) if type_attr_certainly_missing(t, name))
         {
@@ -65907,6 +66095,18 @@ impl Interpreter {
             Some(method) => self.call(&method, std::slice::from_ref(b), &[], &globals),
             None => Ok(crate::vm_singletons::not_implemented()),
         }
+    }
+
+    /// `a <op>= b` as the statement does it, for the C bridge: a built-in
+    /// container changes, and is what comes of it.
+    pub fn inplace_op_public(
+        &mut self,
+        a: &Object,
+        b: &Object,
+        op: BinOpKind,
+    ) -> Result<Object, RuntimeError> {
+        let globals = self.builtins.clone();
+        self.dispatch_inplace_op(a, b, op, &globals)
     }
 
     /// CPython `SLOT0` (`slot_nb_negative`/`slot_nb_int`/…): call the
@@ -80333,16 +80533,12 @@ impl Interpreter {
                         // test_pickle test_nonencodable_module_name_error) is
                         // still a `str`; the lookup below simply won't find a
                         // frozen/disk module and raises ModuleNotFoundError.
-                        let name = match args.first() {
-                            Some(s @ (Object::Str(_) | Object::WStr(_))) => s.to_str(),
-                            Some(_) => {
-                                return Err(type_error("__import__() argument 1 must be str"))
-                            }
-                            None => match kwarg("name") {
-                                Some(s @ (Object::Str(_) | Object::WStr(_))) => s.to_str(),
-                                _ => return Err(type_error("__import__() argument 1 must be str")),
-                            },
-                        };
+                        let name = args
+                            .first()
+                            .cloned()
+                            .or_else(|| kwarg("name"))
+                            .and_then(|name| crate::builtins::text_of(&name).map(Object::to_str))
+                            .ok_or_else(|| type_error("__import__() argument 1 must be str"))?;
                         // CPython's `import_get_module` looks the name up in
                         // `sys.modules` as an object, so a module registered
                         // under a surrogate-bearing name *is* found
@@ -80895,7 +81091,7 @@ impl Interpreter {
                     // the interpreter-aware engine so nested specs,
                     // conversions and user `__format__` all work.
                     if b.name == ".format" {
-                        let recv = args.first();
+                        let recv = args.first().and_then(crate::builtins::text_of);
                         let template = match recv {
                             Some(Object::Str(s)) => s.to_string(),
                             // A lone-surrogate template bridges into the PUA
@@ -80917,7 +81113,7 @@ impl Interpreter {
                         });
                     }
                     if b.name == ".format_map" {
-                        let recv = args.first();
+                        let recv = args.first().and_then(crate::builtins::text_of);
                         let template = match recv {
                             Some(Object::Str(s)) => s.to_string(),
                             Some(Object::WStr(cps)) => crate::builtins::bridge_encode_cps(cps),
@@ -83009,7 +83205,7 @@ impl Interpreter {
         // `__init__` afterwards with the real class-creation kwargs.
         call_init: bool,
     ) -> Result<Object, RuntimeError> {
-        let name = match &args[0] {
+        let name = match crate::builtins::text_of(&args[0]).unwrap_or(&args[0]) {
             Object::Str(s) => s.to_string(),
             // A name carrying a lone surrogate can't be encoded to UTF-8 —
             // CPython's `type_new_set_name` fails with UnicodeEncodeError
@@ -83560,7 +83756,7 @@ impl Interpreter {
             .dict
             .borrow()
             .keys()
-            .any(|k| !matches!(&k.0, Object::Str(_)));
+            .any(|k| crate::builtins::text_of(&k.0).is_none());
         if has_non_str {
             self.emit_runtime_warning(format!(
                 "non-string key in the __dict__ of class '{}'",
@@ -92824,7 +93020,8 @@ impl Interpreter {
             }
         }
         let source_obj = bound[0]
-            .clone()
+            .as_ref()
+            .map(plain_args::plain)
             .ok_or_else(|| type_error("compile() missing required argument 'source' (pos 1)"))?;
         let filename = match bound[1].clone() {
             Some(v) => compile_filename_arg(self, &v)?,
@@ -92834,7 +93031,7 @@ impl Interpreter {
                 ))
             }
         };
-        let mode = match bound[2].clone() {
+        let mode = match bound[2].as_ref().map(plain_args::plain) {
             Some(Object::Str(s)) => s.to_string(),
             Some(other) => {
                 return Err(type_error(format!(
@@ -93250,7 +93447,7 @@ impl Interpreter {
         self.flush_pending_callers();
         let source = args
             .first()
-            .cloned()
+            .map(plain_args::plain)
             .ok_or_else(|| type_error("exec() missing required argument 'source'"))?;
         // CPython fires `compile` while compiling a string source (from
         // the parser entry), then `exec` with the resulting code object
@@ -93491,7 +93688,7 @@ impl Interpreter {
         self.flush_pending_callers();
         let source = args
             .first()
-            .cloned()
+            .map(plain_args::plain)
             .ok_or_else(|| type_error("eval() missing required argument 'source'"))?;
         // See `do_exec_call`: string sources fire `compile` then `exec`.
         if matches!(source, Object::Str(_) | Object::Bytes(_)) {
@@ -103417,6 +103614,67 @@ fn attr_certainly_missing(obj: &Object, name: &str) -> bool {
     default_lookup_misses(obj, name, false)
 }
 
+/// Where a class finds one of its attributes, if to read it is only that: the
+/// dictionary of a class on its MRO has the very value (see
+/// [`Interpreter::class_place`]).
+///
+/// It holds no value and no class, only what tells whether it still stands:
+/// the versions of the class and its metaclass and, for a value that is an
+/// instance, of that one's class, which doesn't make it a descriptor.
+#[derive(Debug)]
+pub struct ClassPlace {
+    cls: usize,
+    ver: u64,
+    meta: u64,
+    name: Object,
+    owner: usize,
+    at: usize,
+    of: usize,
+    of_ver: u64,
+}
+
+impl ClassPlace {
+    /// Whether it is a place for `name`, as far as the string's address says.
+    #[inline]
+    pub fn is_for(&self, name: &Object) -> bool {
+        matches!((&self.name, name), (Object::Str(a), Object::Str(b))
+            if crate::shared_value::SharedStr::ptr_eq(a, b))
+    }
+
+    /// The value, if the place still stands.
+    ///
+    /// # Safety
+    /// The class must be alive, and the value isn't used past the next code
+    /// that could change its dictionary.
+    #[inline]
+    pub unsafe fn read(&self) -> Option<&Object> {
+        if crate::object::exotic_str_keys_possible() || crate::capi_watchers::types_active() {
+            return None;
+        }
+        let cls = unsafe { &*(self.cls as *const TypeObject) };
+        if cls.attr_version.stamp() != self.ver || cls.meta_stamp() != self.meta {
+            return None;
+        }
+        // (On the MRO of a class that is as it was.)
+        let owner = unsafe { &*(self.owner as *const TypeObject) };
+        let (k, v) = unsafe { owner.dict.peek() }?.get_index(self.at)?;
+        let (Object::Str(k), Object::Str(name)) = (&k.0, &self.name) else {
+            return None;
+        };
+        if !crate::shared_value::SharedStr::ptr_eq(k, name) && **k != **name {
+            return None;
+        }
+        if let Object::Instance(i) = v {
+            let of = i.cls_raw();
+            if std::ptr::from_ref(of) as usize != self.of || of.attr_version.stamp() != self.of_ver
+            {
+                return None;
+            }
+        }
+        Some(v)
+    }
+}
+
 /// How `getattr(cls, name[, default])` resolves without the full path (see
 /// [`Interpreter::leaf_type_getattr_how`]).
 enum TypeGetattr {
@@ -108043,6 +108301,9 @@ pub(crate) fn percent_format_with(
                     // arrays, user classes.
                     let indexed = match &item {
                         Object::Foreign(s) => crate::foreign::as_index(s).ok(),
+                        Object::Instance(_) if crate::builtins::text_of(&item).is_some() => {
+                            crate::builtins::text_of(&item).cloned()
+                        }
                         Object::Instance(_) if item.as_i64().is_none() => {
                             percent_coerce_via_dunders(&item, &["__index__"])?
                                 .filter(percent_is_int)
@@ -119981,9 +120242,9 @@ fn function_unstored_field(f: &crate::object::PyFunction, name: &str) -> Option<
 /// no code.
 fn bound_builtin_doc(bm: &BoundMethod, b: &crate::object::BuiltinFn) -> Object {
     // (An extension's: read from its `PyMethodDef`, as the unbound one's is.)
-    if let Some(raw) = crate::descr_registry::live_c_doc_of(&bm.function) {
-        return c_doc_without_signature(builtin_display_name(b.name), &raw)
-            .map_or(Object::None, Object::from_str);
+    let bare = builtin_display_name(b.name);
+    if let Some(doc) = crate::descr_registry::live_c_doc_shown(&bm.function, bare) {
+        return doc;
     }
     if let Some(doc) = crate::descr_registry::doc_of(&bm.function) {
         return doc;

@@ -191,18 +191,14 @@ fn intern_module_name(name: &str) -> &'static str {
 }
 
 /// [`weavepy_vm::descr_registry::LiveDocReader`] over a harvested
-/// `PyMethodDef` entry: decode whatever `ml_doc` points at *now* (the
+/// `PyMethodDef` entry: whatever `ml_doc` points at *now* (the
 /// extension may have rewritten it since harvest).
-unsafe fn read_ml_doc(def_addr: usize) -> Option<String> {
+unsafe fn read_ml_doc(def_addr: usize) -> Option<&'static CStr> {
     let doc = unsafe { (*(def_addr as *const PyMethodDef)).ml_doc };
     if doc.is_null() {
         return None;
     }
-    Some(
-        unsafe { CStr::from_ptr(doc) }
-            .to_string_lossy()
-            .into_owned(),
-    )
+    Some(unsafe { CStr::from_ptr(doc) })
 }
 
 /// Walk a null-terminated `PyMethodDef` array, decoding entries.

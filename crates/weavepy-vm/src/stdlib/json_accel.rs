@@ -90,7 +90,7 @@ fn b(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeError>) ->
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }))
 }
@@ -103,8 +103,8 @@ fn bkw(
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(move |args| body(args, &[])),
-        call_kw: Some(Box::new(body)),
+        call: crate::plain_args::call(name, move |args| body(args, &[])),
+        call_kw: Some(crate::plain_args::call_kw(name, body)),
     }))
 }
 

@@ -2404,6 +2404,7 @@ dependencies = [
  "cc",
  "libc",
  "libloading",
+ "memchr",
  "num-bigint",
  "num-traits",
  "stacker",

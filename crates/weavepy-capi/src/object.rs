@@ -473,7 +473,7 @@ pub fn into_owned(obj: Object) -> *mut PyObject {
                 return p;
             }
         }
-        if let Some(p) = cached_property_box(key) {
+        if let Some(p) = PROPERTY_BOXES.again(key) {
             return p;
         }
         let ty = crate::types::type_for_object(&obj);
@@ -487,7 +487,7 @@ pub fn into_owned(obj: Object) -> *mut PyObject {
         });
         let raw = Box::into_raw(boxed) as *mut PyObject;
         register_minted(raw);
-        register_property_box(key, raw);
+        PROPERTY_BOXES.put(key, raw);
         return raw;
     }
     // RFC 0045 (wave 3): a capsule round-trips as its original retained box
@@ -546,6 +546,9 @@ pub fn into_owned(obj: Object) -> *mut PyObject {
         }
         return mint_instance_box(inst, ty);
     }
+    if let Some(p) = crate::idents::again(&obj) {
+        return p;
+    }
     let boxed = Box::new(PyObjectBox {
         head: PyObject {
             ob_refcnt: 1,
@@ -556,6 +559,7 @@ pub fn into_owned(obj: Object) -> *mut PyObject {
     });
     let raw = Box::into_raw(boxed) as *mut PyObject;
     register_minted(raw);
+    crate::idents::note(unsafe { &(*raw.cast::<PyObjectBox>()).payload.obj }, raw);
     raw
 }
 
@@ -699,36 +703,7 @@ pub(crate) fn getset_live_doc(prop: &Object) -> Option<String> {
 /// the `Object::Property` arm of [`into_owned`]). Unlike [`MODULE_BOXES`]
 /// these are ordinary refcounted boxes; [`free_box`] evicts the entry
 /// when the box is released, so the map only ever holds live pointers.
-static PROPERTY_BOXES: crate::lock::GilMutex<Option<std::collections::HashMap<usize, usize>>> =
-    crate::lock::GilMutex::new(None);
-
-/// Live canonical box for property identity `key`, as a fresh reference
-/// (matching the mint path's "+1" contract); `None` when uncached.
-fn cached_property_box(key: usize) -> Option<*mut PyObject> {
-    let g = PROPERTY_BOXES.lock().ok()?;
-    let p = *g.as_ref()?.get(&key)? as *mut PyObject;
-    unsafe { Py_IncRef(p) };
-    Some(p)
-}
-
-fn register_property_box(key: usize, p: *mut PyObject) {
-    if let Ok(mut g) = PROPERTY_BOXES.lock() {
-        g.get_or_insert_with(Default::default)
-            .insert(key, p as usize);
-    }
-}
-
-/// Evict `p` from the canonical property cache (no-op when a racing mint
-/// already replaced the entry).
-fn evict_property_box(key: usize, p: *mut PyObject) {
-    if let Ok(mut g) = PROPERTY_BOXES.lock() {
-        if let Some(map) = g.as_mut() {
-            if map.get(&key) == Some(&(p as usize)) {
-                map.remove(&key);
-            }
-        }
-    }
-}
+static PROPERTY_BOXES: crate::idents::Table = crate::idents::Table::new();
 
 /// One immortal box per module, keyed by the module's native `Rc`
 /// identity (see the `Object::Module` arm of [`into_owned`]). The map
@@ -790,6 +765,31 @@ fn recross_instance(inst: &weavepy_vm::sync::Rc<weavepy_vm::types::PyInstance>) 
         give_box_to_instance(p, inst);
     }
     p
+}
+
+/// A new reference to the struct of the instance `v`, if it has one.
+#[inline]
+pub(crate) fn out_again(v: &Object) -> Option<*mut PyObject> {
+    match v {
+        Object::Instance(inst) if inst.c_body.is_set() => Some(recross_instance(inst)),
+        _ => None,
+    }
+}
+
+/// [`out_again`] of an instance that keeps its struct for as long as it
+/// lives: C may know the object by its address.
+#[inline]
+pub(crate) fn out_for_life(v: &Object) -> Option<*mut PyObject> {
+    let Object::Instance(inst) = v else {
+        return None;
+    };
+    if !inst.c_body.is_set() {
+        return None;
+    }
+    let p = inst.c_body.get() as *mut PyObject;
+    let ty = unsafe { (*p).ob_type };
+    (crate::types::known_flags(ty) & crate::types::tyflag::INLINE != 0 || box_has_home(p))
+        .then(|| recross_instance(inst))
 }
 
 /// Return the cached identity box for a non-inline `inst` if one already
@@ -870,8 +870,8 @@ unsafe fn unpin_instance_box(p: *mut PyObject) -> bool {
 }
 
 /// Release a value C held. One that dies here, inside an extension's call,
-/// waits for the next point between bytecodes: the extension may still hold
-/// a borrowed pointer into it.
+/// waits until C calls Python or makes an object, or its call ends: this may
+/// be in the middle of anything, and its end may run code.
 fn drop_from_c(obj: Object) {
     let last = match &obj {
         Object::Instance(i) => weavepy_vm::sync::Rc::strong_count(i) == 1,
@@ -1710,9 +1710,11 @@ pub unsafe fn raw_payload(p: *mut PyObject) -> Option<Object> {
 pub unsafe fn set_payload(p: *mut PyObject, obj: Object) {
     if unsafe { crate::mirror::is_mirror(p) } {
         let pre = unsafe { crate::mirror::prefix_of(p) };
+        crate::idents::forget(unsafe { &(*pre).obj }, p);
         unsafe { (*pre).obj = obj };
     } else {
         let bx = unsafe { &mut *(p as *mut PyObjectBox) };
+        crate::idents::forget(&bx.payload.obj, p);
         bx.payload.obj = obj;
     }
 }
@@ -1751,10 +1753,7 @@ pub unsafe extern "C" fn _PyWeavePy_Dealloc(op: *mut PyObject) {
 /// `op` must be a live heap object whose refcount has reached zero.
 #[no_mangle]
 pub unsafe extern "C" fn _Py_Dealloc(op: *mut PyObject) {
-    if op.is_null() {
-        return;
-    }
-    if unsafe { crate::scalars::release(op) || crate::texts::release(op) } {
+    if op.is_null() || unsafe { end_builtin(op) } {
         return;
     }
     // RFC 0046 (wave 4): a faithful *instance body*'s lifetime is owned by
@@ -1780,13 +1779,6 @@ pub unsafe extern "C" fn _Py_Dealloc(op: *mut PyObject) {
     // A foreign object is never one of our bodies; let its own `tp_dealloc`
     // (below) run.
     let owned = is_weavepy_owned(op);
-    // (A built-in type's own `tp_dealloc` is `free_box`.)
-    if owned
-        && crate::types::known_flags(unsafe { (*op).ob_type }) & crate::types::tyflag::FAITHFUL != 0
-    {
-        unsafe { free_box(op) };
-        return;
-    }
     if owned && unsafe { crate::mirror::is_instance_body(op) } {
         unsafe { free_box(op) };
         return;
@@ -1824,9 +1816,9 @@ pub unsafe fn free_owned_storage(p: *mut PyObject) {
 /// helpers. Static singletons short-circuit through the immortal
 /// check in [`Py_DecRef`].
 pub(crate) unsafe fn free_box(p: *mut PyObject) {
-    // A value mirror that's pinned stays as it is, and one that isn't goes
-    // straight to its own path.
-    // (An instance's body or box is unpinned: it belongs to the instance.)
+    if unsafe { end_builtin(p) } {
+        return;
+    }
     let owned = is_weavepy_owned(p);
     // An extension's own object goes to its type's `tp_dealloc`.
     if !owned && !weavepy_vm::foreign::debugging() {
@@ -1836,38 +1828,9 @@ pub(crate) unsafe fn free_box(p: *mut PyObject) {
             return;
         }
     }
-    let watching = crate::mirror::watch_enabled();
-    if owned && !watching {
+    if owned && !crate::mirror::watch_enabled() {
         use crate::types::tyflag;
         let ty = unsafe { (*p).ob_type };
-        if crate::mirror::is_leaf_type(ty) {
-            if unsafe { crate::mirror::is_scalar_pinned(p) } {
-                crate::containers::invalidate_borrowed_cache(p);
-                crate::argparse::drop_tethered(p);
-                return;
-            }
-            crate::containers::invalidate_borrowed_cache(p);
-            crate::argparse::drop_tethered(p);
-            let kept = if crate::scalars::is_number_type(ty) {
-                unsafe { crate::scalars::keep(p) }
-            } else {
-                (std::ptr::eq(ty, crate::types::PyUnicode_Type.as_ptr())
-                    && unsafe { crate::texts::keep(p) })
-                    || (std::ptr::eq(ty, crate::types::PyBytes_Type.as_ptr())
-                        && unsafe { crate::mirror::pin_shared_bytes(p) })
-            };
-            if !kept {
-                unsafe { crate::mirror::free_mirror(p) };
-            }
-            return;
-        }
-        if std::ptr::eq(ty, crate::types::PyTuple_Type.as_ptr()) {
-            crate::containers::invalidate_borrowed_cache(p);
-            crate::argparse::drop_tethered(p);
-            if unsafe { crate::bare::release(p) } {
-                return;
-            }
-        }
         if crate::boxes::is_type(ty) {
             crate::containers::invalidate_borrowed_cache(p);
             crate::argparse::drop_tethered(p);
@@ -1876,36 +1839,6 @@ pub(crate) unsafe fn free_box(p: *mut PyObject) {
             }
         }
         let flags = crate::types::known_flags(ty);
-        if flags & tyflag::FAITHFUL != 0 {
-            // A dict takes the boxes C borrowed from it along.
-            if std::ptr::eq(ty, crate::types::PyDict_Type.as_ptr())
-                && unsafe { crate::parked::park_dict(p) }
-            {
-                crate::argparse::drop_tethered(p);
-                return;
-            }
-            crate::containers::invalidate_borrowed_cache(p);
-            crate::argparse::drop_tethered(p);
-            if std::ptr::eq(ty, crate::types::PyList_Type.as_ptr())
-                && unsafe { crate::bare::release_list(p) || crate::parked::park_list(p) }
-            {
-                return;
-            }
-            if std::ptr::eq(ty, crate::types::PyDict_Type.as_ptr())
-                && unsafe { crate::dicts::release(p) }
-            {
-                return;
-            }
-            if std::ptr::eq(ty, crate::types::PyMethod_Type.as_ptr())
-                && unsafe { crate::methods::release(p) }
-            {
-                return;
-            }
-            if !unsafe { crate::mirror::is_scalar_pinned(p) } {
-                unsafe { crate::mirror::free_mirror(p) };
-            }
-            return;
-        }
         if flags & (tyflag::INLINE | tyflag::CONTAINER) != 0 {
             let pre = unsafe { &*crate::mirror::prefix_of(p) };
             if pre.magic == crate::mirror::MIRROR_MAGIC && pre.inst.is_some() {
@@ -1923,6 +1856,69 @@ pub(crate) unsafe fn free_box(p: *mut PyObject) {
         }
     }
     unsafe { free_box_rest(p) }
+}
+
+/// [`free_box`] of an object of ours whose type is a built-in one with
+/// mirrors: a number, a string, a container. False, with nothing done, for
+/// any other.
+#[inline]
+unsafe fn end_builtin(p: *mut PyObject) -> bool {
+    use crate::types::{known_flags, tyflag};
+    let ty = unsafe { (*p).ob_type };
+    let ours = known_flags(ty) & tyflag::FAITHFUL != 0
+        && is_weavepy_owned(p)
+        && !crate::mirror::watch_enabled();
+    if ours {
+        unsafe { end_mirror(p, ty) };
+    }
+    ours
+}
+
+/// The end of `p`, a mirror of the built-in type `ty`: a pinned one stays as
+/// it is, a block that others of its kind can use is put by for them, and
+/// the rest is freed.
+unsafe fn end_mirror(p: *mut PyObject, ty: *mut crate::types::PyTypeObject) {
+    use crate::types;
+    let is = |other: *mut types::PyTypeObject| std::ptr::eq(ty, other);
+    // SAFETY (of all this): the count is zero, so that the object is ours
+    // alone; whatever says that it kept the block has it from then on.
+    unsafe {
+        crate::argparse::drop_tethered(p);
+        let done = if is(types::PyUnicode_Type.as_ptr()) {
+            crate::containers::invalidate_borrowed_cache(p);
+            crate::mirror::is_scalar_pinned(p) || crate::texts::keep(p)
+        } else if crate::scalars::is_number_type(ty) {
+            crate::mirror::is_scalar_pinned(p) || crate::scalars::keep(p)
+        } else if is(types::PyTuple_Type.as_ptr()) {
+            crate::containers::invalidate_borrowed_cache(p);
+            crate::bare::release(p) || crate::mirror::is_scalar_pinned(p)
+        } else if is(types::PyDict_Type.as_ptr()) {
+            // (One takes the boxes that C borrowed from it along.)
+            if crate::parked::park_dict(p) {
+                true
+            } else {
+                crate::containers::invalidate_borrowed_cache(p);
+                crate::dicts::release(p) || crate::mirror::is_scalar_pinned(p)
+            }
+        } else {
+            crate::containers::invalidate_borrowed_cache(p);
+            (if is(types::PyList_Type.as_ptr()) {
+                crate::bare::release_list(p)
+                    || crate::bare::release_crossed_list(p)
+                    || crate::parked::park_list(p)
+            } else if crate::sets::is_type(ty) {
+                crate::sets::release(p)
+            } else if is(types::PyMethod_Type.as_ptr()) {
+                crate::methods::release(p)
+            } else {
+                false
+            }) || crate::mirror::is_scalar_pinned(p)
+                || (is(types::PyBytes_Type.as_ptr()) && crate::mirror::pin_shared_bytes(p))
+        };
+        if !done {
+            crate::mirror::free_mirror(p);
+        }
+    }
 }
 
 /// The end of `p`, an extension's own object of the type `ty`, whose count
@@ -2111,6 +2107,7 @@ unsafe fn free_box_rest(p: *mut PyObject) {
     unregister_minted(p);
 
     let bx = unsafe { Box::from_raw(p as *mut PyObjectBox) };
+    crate::idents::forget(&bx.payload.obj, p);
     // Release the exception tail's owned references (see
     // [`PyObjectBox::exc`]); all-NULL for non-exception boxes.
     for field in bx.exc.owned_fields() {
@@ -2129,7 +2126,7 @@ unsafe fn free_box_rest(p: *mut PyObject) {
     // RFC 0076 WS1: likewise drop a canonical property box from its cache
     // so the next crossing re-mints instead of handing out freed memory.
     if let Object::Property(rc) = &bx.payload.obj {
-        evict_property_box(weavepy_vm::sync::Rc::as_ptr(rc) as usize, p);
+        PROPERTY_BOXES.take(weavepy_vm::sync::Rc::as_ptr(rc) as usize, p);
     }
     // RFC 0047 (wave 5): C is dropping what may be the payload's last
     // program-visible reference, from inside an extension call that may
@@ -2224,7 +2221,7 @@ pub unsafe extern "C" fn Py_DecRef(op: *mut PyObject) {
             std::backtrace::Backtrace::force_capture()
         );
     }
-    if head.ob_refcnt == 0 && !unsafe { crate::scalars::release(op) || crate::texts::release(op) } {
+    if head.ob_refcnt == 0 {
         unsafe { free_box(op) };
     }
 }

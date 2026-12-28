@@ -152,7 +152,7 @@ fn b(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeError>) ->
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }))
 }
@@ -165,8 +165,8 @@ fn bkw(
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(move |args| body(args, &[])),
-        call_kw: Some(Box::new(body)),
+        call: crate::plain_args::call(name, move |args| body(args, &[])),
+        call_kw: Some(crate::plain_args::call_kw(name, body)),
     }))
 }
 
@@ -175,7 +175,7 @@ fn method(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeError
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: true,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }))
 }
@@ -252,8 +252,8 @@ fn dialect_type() -> Rc<TypeObject> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "__new__",
                 binds_instance: false,
-                call: Box::new(|args| dialect_new(args, &[])),
-                call_kw: Some(Box::new(dialect_new)),
+                call: crate::plain_args::call("__new__", |args| dialect_new(args, &[])),
+                call_kw: Some(crate::plain_args::call_kw("__new__", dialect_new)),
             })),
         );
         // Dialects are unpicklable (CPython overrides __reduce__ to raise).
@@ -1235,6 +1235,7 @@ fn reader_iternext(args: &[Object]) -> Result<Object, RuntimeError> {
                     return Err(stop_iteration());
                 }
                 Some(obj) => {
+                    let obj = crate::plain_args::plain(&obj);
                     let line = match str_chars(&obj) {
                         Some(s) => s,
                         None => {
@@ -1604,7 +1605,7 @@ fn reader_type() -> Rc<TypeObject> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "__new__",
                 binds_instance: false,
-                call: Box::new(reader_disallow_new),
+                call: crate::plain_args::call("__new__", reader_disallow_new),
                 call_kw: None,
             })),
         );
@@ -1995,7 +1996,7 @@ fn writer_type() -> Rc<TypeObject> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "__new__",
                 binds_instance: false,
-                call: Box::new(writer_disallow_new),
+                call: crate::plain_args::call("__new__", writer_disallow_new),
                 call_kw: None,
             })),
         );

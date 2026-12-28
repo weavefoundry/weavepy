@@ -38,13 +38,23 @@ pub(crate) fn mint(
         let mo = p.cast::<PyMethodObject>();
         (*mo).im_func = func;
         (*mo).im_self = this;
-        std::ptr::write(&raw mut (*prefix_of(p)).obj, Object::BoundMethod(bound));
+        let pre = prefix_of(p);
+        std::ptr::write(&raw mut (*pre).obj, Object::BoundMethod(bound));
+        crate::idents::note(&(*pre).obj, p);
     }
     p
 }
 
-/// [`mint`] of a method whose parts have yet to cross.
+/// The mirror of `bound`, which has one or gets one, with a reference for the
+/// caller.
 pub(crate) fn out(bound: Rc<BoundMethod>) -> *mut PyObject {
+    let bound = Object::BoundMethod(bound);
+    if let Some(p) = crate::idents::again(&bound) {
+        return p;
+    }
+    let Object::BoundMethod(bound) = bound else {
+        unreachable!()
+    };
     let func = crate::object::into_owned(bound.function.clone());
     let this = crate::object::into_owned(bound.receiver.clone());
     mint(bound, func, this)
@@ -75,6 +85,7 @@ pub(crate) unsafe fn release(p: *mut PyObject) -> bool {
         return false;
     }
     let obj = std::mem::replace(&mut pre.obj, Object::None);
+    crate::idents::forget(&obj, p);
     pre.plain = None;
     let func = std::mem::replace(&mut mo.im_func, std::ptr::null_mut());
     let this = std::mem::replace(&mut mo.im_self, std::ptr::null_mut());

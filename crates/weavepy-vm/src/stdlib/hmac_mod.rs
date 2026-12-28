@@ -193,7 +193,7 @@ fn hmac_class() -> Rc<TypeObject> {
                     Object::Builtin(Rc::new(BuiltinFn {
                         name: $name,
                         binds_instance: true,
-                        call: Box::new($body),
+                        call: crate::plain_args::call($name, $body),
                         call_kw: None,
                     })),
                 );
@@ -280,7 +280,7 @@ fn b(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeError>) ->
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }))
 }

@@ -11,6 +11,7 @@ use std::ops::Deref;
 
 use weavepy_vm::object::{DictData, Object};
 use weavepy_vm::sync::{Rc, RefCell};
+use weavepy_vm::types::TypeObject;
 
 use crate::object::PyObject;
 
@@ -58,6 +59,50 @@ unsafe fn other_value<'a>(
         | Object::ByteArray(_) => Some(&pre.obj),
         _ => None,
     }
+}
+
+/// The class whose type `p` is, if classes with its metaclass are hashed and
+/// compared by identity.
+///
+/// # Safety
+/// `p` must be live. (A type that the bridge knows lives on.)
+#[inline]
+pub(crate) unsafe fn class_of<'a>(p: *mut PyObject) -> Option<&'a Rc<TypeObject>> {
+    if unsafe { (*(*p).ob_type).tp_flags } & crate::layout::tpflags::TYPE_SUBCLASS == 0 {
+        return None;
+    }
+    unsafe { crate::types::bridge_ref(p.cast()) }
+        .filter(|t| weavepy_vm::object::type_hash_is_identity(t))
+}
+
+/// The instance `p` of a class, where its box or its body holds it for C's
+/// references; `None` for anything else, and for what is more than that (a
+/// value that C may have changed, an instance that's only lent to C).
+///
+/// # Safety
+/// `p` must be live, and stay so for `'a`: the caller's reference is one of
+/// those that it's held for.
+#[inline]
+pub(crate) unsafe fn instance_of<'a>(p: *mut PyObject) -> Option<&'a Object> {
+    use crate::types::{known_flags, tyflag};
+    let flags = known_flags(unsafe { (*p).ob_type });
+    if flags & (tyflag::FAITHFUL | tyflag::CONTAINER) != 0 || !crate::object::is_weavepy_owned(p) {
+        return None;
+    }
+    let obj = if flags & tyflag::INLINE != 0 {
+        let pre = unsafe { &*crate::mirror::prefix_of(p) };
+        if flags & (tyflag::VALUE_BASE_KNOWN | tyflag::VALUE_BASE) != tyflag::VALUE_BASE_KNOWN
+            || pre.list_synced
+        {
+            return None;
+        }
+        &pre.obj
+    } else if flags & tyflag::HEAP != 0 {
+        unsafe { &(*p.cast::<crate::object::PyObjectBox>()).payload.obj }
+    } else {
+        return None;
+    };
+    matches!(obj, Object::Instance(_)).then_some(obj)
 }
 
 /// The dictionary of `p`, if that is a `dict`. (No C code can make one but
@@ -130,7 +175,11 @@ impl Arg {
     /// `p` must be null (which reads as `None`) or live, and outlive this.
     #[inline]
     pub(crate) unsafe fn new(p: *mut PyObject) -> Self {
-        match unsafe { value_of(p) } {
+        let lent = match unsafe { value_of(p) } {
+            None if !p.is_null() => unsafe { instance_of(p) },
+            lent => lent,
+        };
+        match lent {
             Some(o) => Self {
                 // SAFETY: a second handle to the box's value, never dropped,
                 // that the box outlives (the caller's word).
@@ -204,6 +253,8 @@ impl Deref for Arg {
 /// The dictionary behind an argument.
 pub(crate) enum DictArg<'a> {
     Lent(&'a Rc<RefCell<DictData>>),
+    /// An instance's.
+    Inner(&'a Rc<RefCell<DictData>>),
     Own(Rc<RefCell<DictData>>),
 }
 
@@ -217,7 +268,13 @@ impl DictArg<'_> {
     pub(crate) unsafe fn new(p: *mut PyObject) -> Option<Self> {
         match unsafe { dict_value(p) } {
             Some(rc) => Some(Self::Lent(rc)),
-            None => unsafe { Self::of_other(p) },
+            None => match unsafe { instance_of(p) } {
+                Some(Object::Instance(inst)) => match inst.native.get() {
+                    Some(Object::Dict(rc)) => Some(Self::Inner(rc)),
+                    _ => None,
+                },
+                _ => unsafe { Self::of_other(p) },
+            },
         }
     }
 
@@ -238,7 +295,7 @@ impl DictArg<'_> {
                 let used = rc.borrow().len() as crate::object::PySsizeT;
                 unsafe { (*p.cast::<crate::layout::PyDictObject>()).ma_used = used };
             }
-            Self::Own(_) => unsafe { crate::mirror::sync_dict_ma_used(p) },
+            Self::Inner(_) | Self::Own(_) => unsafe { crate::mirror::sync_dict_ma_used(p) },
         }
     }
 }
@@ -248,7 +305,7 @@ impl Deref for DictArg<'_> {
     #[inline]
     fn deref(&self) -> &RefCell<DictData> {
         match self {
-            Self::Lent(rc) => rc,
+            Self::Lent(rc) | Self::Inner(rc) => rc,
             Self::Own(rc) => rc,
         }
     }

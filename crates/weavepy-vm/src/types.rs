@@ -1122,6 +1122,18 @@ impl AttrKey {
         }
     }
 
+    /// The key for what a store to the attribute `name` calls.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn store(name: &crate::shared_value::SharedStr) -> Self {
+        let Self { id, hash } = Self::name(name);
+        // (No name is at an odd address.)
+        Self {
+            id: id | 1,
+            hash: hash ^ 0x5bd1_e995,
+        }
+    }
+
     /// The VM's own key `id` (one of [`vm_key`]'s).
     #[inline]
     pub const fn vm(id: u32) -> Self {
@@ -3053,7 +3065,7 @@ impl TypeObject {
     /// The stamp of the class's metaclass (`0` without one): what a read
     /// of the class's own attribute asks first.
     #[inline]
-    fn meta_stamp(&self) -> u64 {
+    pub(crate) fn meta_stamp(&self) -> u64 {
         // SAFETY: GIL-serialized raw read; the reference ends with the
         // read.
         unsafe { (*self.metaclass.as_ptr()).as_ref() }.map_or(0, |m| m.attr_version.stamp())
@@ -7089,12 +7101,21 @@ impl PyInstance {
         );
         let mut slots = self.slots.try_borrow_mut().ok()?;
         for (k, v) in slots.iter() {
-            let known = matches!(&k.0, Object::Str(s)
-                if matches!(&**s, "args" | "__traceback__") || about && matches!(&**s, "name" | "obj"));
-            // (A `StopIteration()` has a `value` of `None`.)
-            let empty =
-                matches!(v, Object::None) && matches!(&k.0, Object::Str(s) if &**s == "value");
-            if !known && !empty && !matches!(v, Object::Unbound) {
+            // (Most are unset.)
+            if matches!(v, Object::Unbound) {
+                continue;
+            }
+            let Object::Str(k) = &k.0 else {
+                return None;
+            };
+            let known = match (&**k, v) {
+                ("args" | "__traceback__", _) => true,
+                // (A `StopIteration()` has a `value` of `None`.)
+                ("value", Object::None) => true,
+                ("name" | "obj", _) => about,
+                _ => false,
+            };
+            if !known {
                 return None;
             }
         }
@@ -7118,6 +7139,21 @@ impl PyInstance {
         drop(slots);
         drop((old, of));
         Some(text)
+    }
+
+    /// Have an exception that [`Self::exception_renewed`] vouched for say
+    /// `text`: `false`, with nothing done, if it has no place for that.
+    pub fn exception_reworded(&self, text: Object) -> bool {
+        let Ok(mut slots) = self.slots.try_borrow_mut() else {
+            return false;
+        };
+        if slots.exc_args_get().is_none() {
+            return false;
+        }
+        let old = slots.insert("args", Object::new_tuple(vec![text]));
+        drop(slots);
+        drop(old);
+        true
     }
 
     /// [`Self::slot_get`] of an exception's `args` (see

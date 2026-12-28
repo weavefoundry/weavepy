@@ -18,6 +18,7 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+pub use crate::units::{PyUnicode_AsUCS4, PyUnicode_AsUCS4Copy};
 use core::ffi::{c_char, c_double, c_int, c_long, c_uint, c_ulong, c_void};
 use std::ptr;
 
@@ -554,67 +555,6 @@ pub unsafe extern "C" fn PyFloat_FromString(s: *mut PyObject) -> *mut PyObject {
 // ---------------------------------------------------------------------------
 // Unicode tail
 // ---------------------------------------------------------------------------
-
-#[no_mangle]
-pub unsafe extern "C" fn PyUnicode_AsUCS4(
-    u: *mut PyObject,
-    buffer: *mut u32,
-    buflen: isize,
-    copy_null: c_int,
-) -> *mut u32 {
-    let text = match unsafe { crate::object::clone_object_value(u) } {
-        Object::Str(t) => t.to_string(),
-        _ => {
-            crate::errors::set_type_error("PyUnicode_AsUCS4: argument must be str");
-            return ptr::null_mut();
-        }
-    };
-    let chars: Vec<u32> = text.chars().map(|c| c as u32).collect();
-    let need = chars.len() + if copy_null != 0 { 1 } else { 0 };
-    if env_flag!("WEAVEPY_TRACE_UCS4") {
-        eprintln!(
-            "[UCS4] AsUCS4({u:p}, buf={buffer:p}, buflen={buflen}, copy_null={copy_null}) value={text:?} nchars={}",
-            chars.len()
-        );
-    }
-    if buflen < need as isize {
-        crate::errors::set_value_error("PyUnicode_AsUCS4: buffer too small");
-        return ptr::null_mut();
-    }
-    unsafe {
-        for (i, &c) in chars.iter().enumerate() {
-            *buffer.add(i) = c;
-        }
-        if copy_null != 0 {
-            *buffer.add(chars.len()) = 0;
-        }
-    }
-    buffer
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn PyUnicode_AsUCS4Copy(u: *mut PyObject) -> *mut u32 {
-    let text = match unsafe { crate::object::clone_object_value(u) } {
-        Object::Str(t) => t.to_string(),
-        _ => {
-            crate::errors::set_type_error("PyUnicode_AsUCS4Copy: argument must be str");
-            return ptr::null_mut();
-        }
-    };
-    let chars: Vec<u32> = text.chars().map(|c| c as u32).collect();
-    let n = chars.len() + 1;
-    let buf = unsafe { crate::memory::PyMem_Malloc(n * 4) } as *mut u32;
-    if buf.is_null() {
-        return ptr::null_mut();
-    }
-    unsafe {
-        for (i, &c) in chars.iter().enumerate() {
-            *buf.add(i) = c;
-        }
-        *buf.add(chars.len()) = 0;
-    }
-    buf
-}
 
 #[no_mangle]
 pub unsafe extern "C" fn PyUnicode_Format(

@@ -1220,7 +1220,7 @@ fn method(
         Object::Builtin(Rc::new(BuiltinFn {
             name,
             binds_instance: true,
-            call: Box::new(body),
+            call: crate::plain_args::call(name, body),
             call_kw: None,
         })),
     );
@@ -2268,8 +2268,8 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "ParserCreate",
                 binds_instance: false,
-                call: Box::new(move |args| parser_create(args, &[])),
-                call_kw: Some(Box::new(parser_create)),
+                call: crate::plain_args::call("ParserCreate", move |args| parser_create(args, &[])),
+                call_kw: Some(crate::plain_args::call_kw("ParserCreate", parser_create)),
             })),
         );
         d.insert(
@@ -2277,7 +2277,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "ErrorString",
                 binds_instance: false,
-                call: Box::new(error_string_fn),
+                call: crate::plain_args::call("ErrorString", error_string_fn),
                 call_kw: None,
             })),
         );

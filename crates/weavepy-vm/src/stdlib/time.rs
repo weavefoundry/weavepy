@@ -283,7 +283,7 @@ fn b(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeError>) ->
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }))
 }
@@ -790,8 +790,9 @@ fn gettmarg(arg: Option<&Object>, func: &str) -> Result<TmFields, RuntimeError> 
         // A `struct_time`'s visible fields are its tuple's (they are
         // read-only).
         Some(Object::Instance(inst))
-            if std::ptr::eq(inst.cls_raw(), Rc::as_ptr(&struct_time_type()))
-                && matches!(inst.native.get(), Some(Object::Tuple(t)) if t.len() == 9) =>
+            if matches!(inst.native.get(), Some(Object::Tuple(t))
+                if t.len() == 9
+                    || !std::ptr::eq(inst.cls_raw(), Rc::as_ptr(&struct_time_type()))) =>
         {
             match inst.native.get() {
                 Some(Object::Tuple(t)) => t.to_vec(),
@@ -1015,7 +1016,8 @@ fn time_strftime(args: &[Object]) -> Result<Object, RuntimeError> {
     // (`t.strftime('%y\ud800%m')`) arrives as an `Object::WStr`. Bridge the
     // code points into the PUA window — non-ASCII chars are copied through
     // verbatim (never handed to libc), then mapped back at the end.
-    let cps = match args.first() {
+    let format = args.first().map(crate::plain_args::plain);
+    let cps = match &format {
         // An ASCII format (the usual one) is its own bridge encoding.
         Some(Object::Str(s)) if s.is_ascii() => {
             return strftime_bridged(s.to_string(), args);

@@ -195,10 +195,13 @@ pub unsafe extern "C" fn PyList_SetSlice(
         crate::errors::set_type_error("PyList_SetSlice: list is NULL");
         return -1;
     }
-    let rc = match unsafe { crate::object::clone_object(list) } {
+    if let Some(done) = unsafe { crate::seqs::splice(list, low, high, itemlist) } {
+        return done;
+    }
+    let rc = match unsafe { crate::object::clone_object_value(list) } {
         Object::List(rc) => rc,
         _ => {
-            crate::errors::set_type_error("PyList_SetSlice: expected list");
+            unsafe { crate::errors::PyErr_BadInternalCall() };
             return -1;
         }
     };

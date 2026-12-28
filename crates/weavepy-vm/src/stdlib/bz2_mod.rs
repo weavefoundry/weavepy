@@ -58,7 +58,7 @@ fn register(
     let bf = BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     };
     d.insert(
@@ -320,7 +320,7 @@ fn class_method(
         Object::Builtin(Rc::new(BuiltinFn {
             name,
             binds_instance: true,
-            call: Box::new(body),
+            call: crate::plain_args::call(name, body),
             call_kw: None,
         })),
     );
@@ -336,8 +336,8 @@ fn class_method_kw(
         Object::Builtin(Rc::new(BuiltinFn {
             name,
             binds_instance: true,
-            call: Box::new(move |args| body(args, &[])),
-            call_kw: Some(Box::new(body)),
+            call: crate::plain_args::call(name, move |args| body(args, &[])),
+            call_kw: Some(crate::plain_args::call_kw(name, body)),
         })),
     );
 }

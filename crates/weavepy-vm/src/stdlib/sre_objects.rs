@@ -1757,7 +1757,7 @@ fn native(name: &'static str, f: fn(&[Object]) -> Result<Object, RuntimeError>) 
     Rc::new(BuiltinFn {
         name,
         binds_instance: true,
-        call: Box::new(f),
+        call: crate::plain_args::call(name, f),
         call_kw: None,
     })
 }
@@ -1998,7 +1998,7 @@ pub(crate) fn compile_cached_builtin() -> Object {
     let b = Rc::new(BuiltinFn {
         name: "compile_cached",
         binds_instance: false,
-        call: Box::new(compile_cached),
+        call: crate::plain_args::call("compile_cached", compile_cached),
         call_kw: None,
     });
     crate::leaf_builtins::register_fast(&b, compile_cached_fast);

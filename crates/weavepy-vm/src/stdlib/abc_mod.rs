@@ -129,7 +129,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
                 Object::Builtin(Rc::new(BuiltinFn {
                     name,
                     binds_instance: false,
-                    call: Box::new(fn_),
+                    call: crate::plain_args::call(name, fn_),
                     call_kw: None,
                 })),
             );

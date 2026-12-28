@@ -83,7 +83,7 @@ fn make_builtin_type_constructor(name: &str) -> Option<Rc<BuiltinFn>> {
             Some(Rc::new(BuiltinFn {
                 name: $n,
                 binds_instance: false,
-                call: Box::new($body),
+                call: crate::plain_args::call($n, $body),
                 call_kw: None,
             }))
         };
@@ -91,8 +91,8 @@ fn make_builtin_type_constructor(name: &str) -> Option<Rc<BuiltinFn>> {
             Some(Rc::new(BuiltinFn {
                 name: $n,
                 binds_instance: false,
-                call: Box::new($body),
-                call_kw: Some(Box::new($kw)),
+                call: crate::plain_args::call($n, $body),
+                call_kw: Some(crate::plain_args::call_kw($n, $kw)),
             }))
         };
     }
@@ -172,7 +172,7 @@ pub fn default_builtins() -> DictData {
             let f = BuiltinFn {
                 name: $name,
                 binds_instance: false,
-                call: Box::new($body),
+                call: crate::plain_args::call($name, $body),
                 call_kw: None,
             };
             d.insert(
@@ -188,8 +188,8 @@ pub fn default_builtins() -> DictData {
             let f = BuiltinFn {
                 name: $name,
                 binds_instance: false,
-                call: Box::new(|args| $body(args, &[])),
-                call_kw: Some(Box::new($body)),
+                call: crate::plain_args::call($name, |args| $body(args, &[])),
+                call_kw: Some(crate::plain_args::call_kw($name, $body)),
             };
             d.insert(
                 DictKey(Object::from_static($name)),
@@ -230,8 +230,8 @@ pub fn default_builtins() -> DictData {
         let f = BuiltinFn {
             name: "open",
             binds_instance: false,
-            call: Box::new(b_open),
-            call_kw: Some(Box::new(b_open_kw)),
+            call: crate::plain_args::call("open", b_open),
+            call_kw: Some(crate::plain_args::call_kw("open", b_open_kw)),
         };
         d.insert(
             DictKey(Object::from_static("open")),
@@ -296,7 +296,7 @@ pub fn default_builtins() -> DictData {
         let f = BuiltinFn {
             name: "__vm:input",
             binds_instance: false,
-            call: Box::new(b_input_unsupported),
+            call: crate::plain_args::call("__vm:input", b_input_unsupported),
             call_kw: None,
         };
         d.insert(
@@ -353,7 +353,7 @@ pub fn default_builtins() -> DictData {
         let f = BuiltinFn {
             name: "__vm:__import__",
             binds_instance: false,
-            call: Box::new(b_import_placeholder),
+            call: crate::plain_args::call("__vm:__import__", b_import_placeholder),
             call_kw: None,
         };
         d.insert(
@@ -365,7 +365,7 @@ pub fn default_builtins() -> DictData {
         let f = BuiltinFn {
             name: "__vm:compile",
             binds_instance: false,
-            call: Box::new(b_vm_intrinsic),
+            call: crate::plain_args::call("__vm:compile", b_vm_intrinsic),
             call_kw: None,
         };
         d.insert(
@@ -377,7 +377,7 @@ pub fn default_builtins() -> DictData {
         let f = BuiltinFn {
             name: "__vm:exec",
             binds_instance: false,
-            call: Box::new(b_vm_intrinsic),
+            call: crate::plain_args::call("__vm:exec", b_vm_intrinsic),
             call_kw: None,
         };
         d.insert(
@@ -389,7 +389,7 @@ pub fn default_builtins() -> DictData {
         let f = BuiltinFn {
             name: "__vm:eval",
             binds_instance: false,
-            call: Box::new(b_vm_intrinsic),
+            call: crate::plain_args::call("__vm:eval", b_vm_intrinsic),
             call_kw: None,
         };
         d.insert(
@@ -1370,8 +1370,8 @@ fn lookup_method_uncached(obj: &Object, name: &str) -> Option<Object> {
             "__replace__" => Some(BuiltinFn {
                 name: "__replace__",
                 binds_instance: true,
-                call: Box::new(|args| namespace_replace(args, &[])),
-                call_kw: Some(Box::new(namespace_replace)),
+                call: crate::plain_args::call("__replace__", |args| namespace_replace(args, &[])),
+                call_kw: Some(crate::plain_args::call_kw("__replace__", namespace_replace)),
             }),
             _ => None,
         },
@@ -2010,7 +2010,7 @@ fn method(
     BuiltinFn {
         name,
         binds_instance: true,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }
 }
@@ -2026,7 +2026,7 @@ fn static_method(
     BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }
 }
@@ -2483,8 +2483,10 @@ fn method_kw(
     BuiltinFn {
         name,
         binds_instance: true,
-        call: Box::new(move |args| positional(args, &[])),
-        call_kw: Some(Box::new(move |args, kwargs| body(args, kwargs))),
+        call: crate::plain_args::call(name, move |args| positional(args, &[])),
+        call_kw: Some(crate::plain_args::call_kw(name, move |args, kwargs| {
+            body(args, kwargs)
+        })),
     }
 }
 
@@ -5033,8 +5035,8 @@ fn code_method_kw(
         Object::Builtin(Rc::new(BuiltinFn {
             name,
             binds_instance: false,
-            call: Box::new(move |args| body(args, &[])),
-            call_kw: Some(Box::new(body)),
+            call: crate::plain_args::call(name, move |args| body(args, &[])),
+            call_kw: Some(crate::plain_args::call_kw(name, body)),
         })),
     )))
 }
@@ -5122,8 +5124,8 @@ pub(crate) fn code_dunder_replace_object() -> Object {
     Object::Builtin(Rc::new(BuiltinFn {
         name: "__replace__",
         binds_instance: false,
-        call: Box::new(|args| code_replace(args, &[])),
-        call_kw: Some(Box::new(code_replace)),
+        call: crate::plain_args::call("__replace__", |args| code_replace(args, &[])),
+        call_kw: Some(crate::plain_args::call_kw("__replace__", code_replace)),
     }))
 }
 
@@ -6458,7 +6460,8 @@ fn int_to_bytes_body(args: &[Object], kwargs: &[(String, Object)]) -> Result<Obj
             kwargs,
         )?;
     }
-    let length = match arg_or_kw(args, 1, kwargs, "length") {
+    let length = arg_or_kw(args, 1, kwargs, "length").map(crate::plain_args::plain);
+    let length = match &length {
         Some(Object::Int(i)) if *i >= 0 => *i as usize,
         Some(Object::Bool(b)) => usize::from(*b),
         Some(Object::Long(b)) if !b.is_negative() => b
@@ -11816,7 +11819,7 @@ pub fn vm_intrinsic(name: &str) -> Option<Object> {
                 Object::Builtin(Rc::new(BuiltinFn {
                     name: vm_name,
                     binds_instance: false,
-                    call: Box::new(call),
+                    call: crate::plain_args::call(vm_name, call),
                     call_kw: None,
                 })),
             );
@@ -12714,6 +12717,18 @@ fn str_self(args: &[Object]) -> Result<std::borrow::Cow<'_, str>, RuntimeError> 
         Some(Object::Str(s)) => Ok(std::borrow::Cow::Borrowed(s)),
         Some(Object::WStr(cps)) => Ok(std::borrow::Cow::Owned(bridge_encode_cps(cps))),
         _ => Err(type_error("expected str method receiver")),
+    }
+}
+
+/// The text of a string, or of an instance of a subclass of `str`.
+pub(crate) fn text_of(obj: &Object) -> Option<&Object> {
+    match obj {
+        Object::Str(_) | Object::WStr(_) => Some(obj),
+        Object::Instance(inst) => match inst.native.get() {
+            text @ Some(Object::Str(_) | Object::WStr(_)) => text,
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -13734,7 +13749,11 @@ fn str_startswith(args: &[Object]) -> Result<Object, RuntimeError> {
     let slice = str_tail_window(args, s.as_ref())?;
     match slice {
         Some(slice) => Ok(Object::Bool(str_match_prefix_suffix(slice, target, true)?)),
-        None => Ok(Object::Bool(false)),
+        None => {
+            // (What isn't text is refused all the same.)
+            str_match_prefix_suffix("", target, true)?;
+            Ok(Object::Bool(false))
+        }
     }
 }
 
@@ -13748,7 +13767,11 @@ fn str_endswith(args: &[Object]) -> Result<Object, RuntimeError> {
     let slice = str_tail_window(args, s.as_ref())?;
     match slice {
         Some(slice) => Ok(Object::Bool(str_match_prefix_suffix(slice, target, false)?)),
-        None => Ok(Object::Bool(false)),
+        None => {
+            // (What isn't text is refused all the same.)
+            str_match_prefix_suffix("", target, false)?;
+            Ok(Object::Bool(false))
+        }
     }
 }
 
@@ -13878,11 +13901,14 @@ fn str_match_prefix_suffix(
             slice.ends_with(needle)
         }
     };
-    match target {
-        Object::Str(_) | Object::WStr(_) => {
-            let needle = str_arg_bridged(target).expect("str/WStr");
-            Ok(test(&needle))
-        }
+    if let Some(needle) = str_arg_bridged(target) {
+        return Ok(test(&needle));
+    }
+    let tuple = match target {
+        Object::Instance(inst) => inst.native.get().unwrap_or(target),
+        _ => target,
+    };
+    match tuple {
         Object::Tuple(parts) => {
             for item in parts.iter() {
                 match str_arg_bridged(item) {
@@ -13895,7 +13921,7 @@ fn str_match_prefix_suffix(
                         return Err(type_error(format!(
                             "tuple for {} must only contain str, not {}",
                             if prefix { "startswith" } else { "endswith" },
-                            item.type_name()
+                            item.type_name_owned()
                         )));
                     }
                 }
@@ -13905,7 +13931,7 @@ fn str_match_prefix_suffix(
         _ => Err(type_error(format!(
             "{} first arg must be str or a tuple of str, not {}",
             if prefix { "startswith" } else { "endswith" },
-            target.type_name()
+            target.type_name_owned()
         ))),
     }
 }
@@ -15174,6 +15200,28 @@ fn str_istitle(args: &[Object]) -> Result<Object, RuntimeError> {
     )?)))
 }
 
+/// The methods of strings that the C API has functions for: `args` starts with
+/// the string.
+pub mod text {
+    use super::{Object, RuntimeError};
+
+    pub fn split(args: &[Object]) -> Result<Object, RuntimeError> {
+        super::str_split(args, &[])
+    }
+
+    pub fn rsplit(args: &[Object]) -> Result<Object, RuntimeError> {
+        super::str_rsplit(args, &[])
+    }
+
+    pub fn splitlines(args: &[Object]) -> Result<Object, RuntimeError> {
+        super::str_splitlines(args, &[])
+    }
+
+    pub fn replace(args: &[Object]) -> Result<Object, RuntimeError> {
+        super::str_replace_kw(args, &[])
+    }
+}
+
 fn str_isascii(args: &[Object]) -> Result<Object, RuntimeError> {
     str_arity("isascii", args, 0, 0)?;
     Ok(Object::Bool(str_self(args)?.is_ascii()))
@@ -15275,7 +15323,17 @@ fn pad_str(args: &[Object], right_align: bool) -> Result<Object, RuntimeError> {
     let fill = match args.get(2).map(str_arg_bridged) {
         Some(Some(f)) if f.chars().count() == 1 => f.chars().next().unwrap(),
         None => ' ',
-        _ => return Err(type_error("fill must be single char")),
+        Some(Some(_)) => {
+            return Err(type_error(
+                "The fill character must be exactly one character long",
+            ))
+        }
+        Some(None) => {
+            return Err(type_error(format!(
+                "The fill character must be a unicode character, not {}",
+                args[2].type_name_owned()
+            )))
+        }
     };
     let len = s.chars().count();
     if len >= width {
@@ -15328,7 +15386,17 @@ fn str_center(args: &[Object]) -> Result<Object, RuntimeError> {
     let fill = match args.get(2).map(str_arg_bridged) {
         Some(Some(f)) if f.chars().count() == 1 => f.chars().next().unwrap(),
         None => ' ',
-        _ => return Err(type_error("fill must be single char")),
+        Some(Some(_)) => {
+            return Err(type_error(
+                "The fill character must be exactly one character long",
+            ))
+        }
+        Some(None) => {
+            return Err(type_error(format!(
+                "The fill character must be a unicode character, not {}",
+                args[2].type_name_owned()
+            )))
+        }
     };
     let len = s.chars().count();
     if len >= width {
@@ -15569,24 +15637,53 @@ fn str_format_map(args: &[Object]) -> Result<Object, RuntimeError> {
 
 fn str_translate(args: &[Object]) -> Result<Object, RuntimeError> {
     let s = str_self(args)?;
+    if args.len() != 2 {
+        return Err(type_error(format!(
+            "str.translate() takes exactly one argument ({} given)",
+            args.len() - 1
+        )));
+    }
     // CPython's `str.translate(table)` accepts *any* object supporting
     // `table[ord(c)]`: a `dict` (the `str.maketrans` case), or a sequence
     // indexed by ordinal (`email.quoprimime` passes a 256-entry `list`).
     // A missing key / out-of-range index leaves the character unchanged; a
     // value of `None` deletes it.
+    // Anything else is asked for each of them.
     enum Table {
         Dict(Object),
         Seq(Vec<Object>),
+        Any(Object),
     }
-    let table = match args.get(1) {
-        Some(d @ Object::Dict(_)) => Table::Dict(d.clone()),
-        Some(Object::List(l)) => Table::Seq(l.borrow().clone()),
-        Some(Object::Tuple(t)) => Table::Seq(t.to_vec()),
-        _ => {
-            return Err(type_error(
-                "translate() argument must be a mapping or sequence",
-            ))
+    impl Table {
+        fn get(&self, cp: u32) -> Result<Option<Object>, RuntimeError> {
+            match self {
+                Table::Dict(Object::Dict(d)) => Ok(d
+                    .borrow()
+                    .get(&DictKey(Object::Int(i64::from(cp))))
+                    .cloned()),
+                Table::Dict(_) => Ok(None),
+                Table::Seq(v) => Ok(v.get(cp as usize).cloned()),
+                Table::Any(o) => {
+                    let at = Object::Int(i64::from(cp));
+                    match reentrant_interp()?.subscr_get_public(o, &at) {
+                        Ok(entry) => Ok(Some(entry)),
+                        Err(RuntimeError::PyException(e))
+                            if matches!(&e.instance, Object::Instance(i)
+                                if i.class.borrow().is_subclass_of(&builtin_types().lookup_error)) =>
+                        {
+                            Ok(None)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            }
         }
+    }
+    let table = match &args[1] {
+        d @ Object::Dict(_) => Table::Dict(d.clone()),
+        Object::List(l) => Table::Seq(l.borrow().clone()),
+        Object::Tuple(t) => Table::Seq(t.to_vec()),
+        other => Table::Any(other.clone()),
     };
     let receiver_bridged = matches!(args.first(), Some(Object::WStr(_)));
     if matches!(args.first(), Some(Object::Str(r)) if crate::shared_value::SharedStr::is_ascii(r)) {
@@ -15612,14 +15709,7 @@ fn str_translate(args: &[Object]) -> Result<Object, RuntimeError> {
                 continue;
             }
             if m == UNSEEN {
-                let entry = match &table {
-                    Table::Dict(Object::Dict(d)) => {
-                        d.borrow().get(&DictKey(Object::Int(i64::from(b)))).cloned()
-                    }
-                    Table::Dict(_) => None,
-                    Table::Seq(v) => v.get(b as usize).cloned(),
-                };
-                m = match entry {
+                m = match table.get(u32::from(b))? {
                     None => u16::from(b),
                     Some(Object::None) => DELETE,
                     Some(Object::Int(i)) if (0..128).contains(&i) => i as u16,
@@ -15684,19 +15774,12 @@ fn str_translate(args: &[Object]) -> Result<Object, RuntimeError> {
         } else {
             cp
         };
-        let lookup = |cp: u32| match &table {
-            Table::Dict(Object::Dict(d)) => d
-                .borrow()
-                .get(&DictKey(Object::Int(i64::from(cp))))
-                .cloned(),
-            Table::Dict(_) => None,
-            Table::Seq(v) => v.get(cp as usize).cloned(),
-        };
         let entry = match ascii_memo.get_mut(real_cp as usize) {
-            Some(slot) => slot.get_or_insert_with(|| lookup(real_cp)).clone(),
-            None => lookup(real_cp),
+            Some(Some(entry)) => entry.clone(),
+            Some(slot) => slot.insert(table.get(real_cp)?).clone(),
+            None => table.get(real_cp)?,
         };
-        match entry {
+        match entry.as_ref().map(crate::plain_args::plain) {
             Some(Object::None) => {}
             Some(Object::Int(i)) => {
                 // CPython: an out-of-range target ordinal is a ValueError.
@@ -15712,16 +15795,12 @@ fn str_translate(args: &[Object]) -> Result<Object, RuntimeError> {
                 saw_surrogate = true;
                 out.push_str(&bridge_encode_cps(&cps));
             }
-            // `str` subclass value: fall back to its text view. Any other
-            // type is a TypeError (CPython `charmaptranslate_lookup`).
-            Some(other) => match other.native_value() {
-                Some(Object::Str(v)) => out.push_str(&v),
-                _ => {
-                    return Err(type_error(
-                        "character mapping must return integer, None or str",
-                    ))
-                }
-            },
+            Some(Object::Bool(b)) => push_cp(&mut out, u32::from(b), &mut saw_surrogate),
+            Some(_) => {
+                return Err(type_error(
+                    "character mapping must return integer, None or str",
+                ))
+            }
             None => out.push(c),
         }
     }
@@ -15733,73 +15812,81 @@ fn str_translate(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn str_maketrans(args: &[Object]) -> Result<Object, RuntimeError> {
+    let code = |c: u32| DictKey(Object::Int(i64::from(c)));
     let mut d = DictData::default();
-    match args.len() {
-        1 => match &args[0] {
-            Object::Dict(map) => {
-                for (k, v) in map.borrow().iter() {
-                    let key = match &k.0 {
-                        // CPython requires exactly one character per string
-                        // key (`maketrans({'xy': 2})` is ValueError).
-                        Object::Str(s) => {
-                            let mut chars = s.chars();
-                            match (chars.next(), chars.next()) {
-                                (Some(c), None) => DictKey(Object::Int(i64::from(u32::from(c)))),
-                                _ => {
-                                    return Err(value_error(
-                                        "string keys in translate table must be of length 1",
-                                    ))
-                                }
-                            }
-                        }
-                        Object::Int(_) => k.clone(),
+    match args {
+        [Object::Dict(map)] => {
+            for (k, v) in map.borrow().iter() {
+                let key = match (text_of(&k.0), &k.0) {
+                    // CPython requires exactly one character per string
+                    // key (`maketrans({'xy': 2})` is ValueError).
+                    (Some(text), _) => match text.str_codepoints().as_deref() {
+                        Some(&[c]) => code(c),
                         _ => {
-                            return Err(type_error(
-                                "keys in translate table must be strings or integers",
+                            return Err(value_error(
+                                "string keys in translatetable must be of length 1",
                             ))
                         }
-                    };
-                    d.insert(key, v.clone());
-                }
+                    },
+                    (None, Object::Int(_) | Object::Bool(_) | Object::Long(_)) => k.clone(),
+                    (None, Object::Instance(i))
+                        if matches!(i.native.get(), Some(Object::Int(_) | Object::Long(_))) =>
+                    {
+                        k.clone()
+                    }
+                    _ => {
+                        return Err(type_error(
+                            "keys in translate table mustbe strings or integers",
+                        ))
+                    }
+                };
+                d.insert(key, v.clone());
             }
-            _ => return Err(type_error("maketrans expected dict")),
-        },
-        2 | 3 => {
-            let from = match &args[0] {
-                Object::Str(s) => s.to_string(),
-                _ => return Err(type_error("maketrans expected str")),
+        }
+        [_] => {
+            return Err(type_error(
+                "if you give only one argument to maketrans it must be a dict",
+            ))
+        }
+        [from, to, gone @ ..] if gone.len() < 2 => {
+            let argument = |n: usize, o: &Object| {
+                text_of(o).and_then(Object::str_codepoints).ok_or_else(|| {
+                    type_error(format!(
+                        "maketrans() argument {n} must be str, not {}",
+                        if matches!(o, Object::None) {
+                            "None".to_owned()
+                        } else {
+                            o.type_name_owned()
+                        }
+                    ))
+                })
             };
-            let to = match &args[1] {
-                Object::Str(s) => s.to_string(),
-                _ => return Err(type_error("maketrans expected str")),
+            let to = argument(2, to)?;
+            let gone = gone.first().map(|o| argument(3, o)).transpose()?;
+            let Some(from) = text_of(from).and_then(Object::str_codepoints) else {
+                return Err(type_error(
+                    "first maketrans argument must be a string if there is a second argument",
+                ));
             };
-            if from.chars().count() != to.chars().count() {
+            if from.len() != to.len() {
                 return Err(value_error(
                     "the first two maketrans arguments must have equal length",
                 ));
             }
-            for (a, b) in from.chars().zip(to.chars()) {
-                d.insert(
-                    DictKey(Object::Int(i64::from(u32::from(a)))),
-                    Object::Int(i64::from(u32::from(b))),
-                );
+            for (a, b) in from.iter().zip(to.iter()) {
+                d.insert(code(*a), Object::Int(i64::from(*b)));
             }
-            match args.get(2) {
-                Some(Object::Str(rm)) => {
-                    for c in rm.chars() {
-                        d.insert(DictKey(Object::Int(i64::from(u32::from(c)))), Object::None);
-                    }
-                }
-                None => {}
-                Some(other) => {
-                    return Err(type_error(format!(
-                        "maketrans() argument 3 must be str, not {}",
-                        other.type_name()
-                    )))
-                }
+            for c in gone.iter().flat_map(|g| g.iter()) {
+                d.insert(code(*c), Object::None);
             }
         }
-        _ => return Err(type_error("maketrans expected 1-3 arguments")),
+        [] => return Err(type_error("maketrans expected at least 1 argument, got 0")),
+        _ => {
+            return Err(type_error(format!(
+                "maketrans expected at most 3 arguments, got {}",
+                args.len()
+            )))
+        }
     }
     Ok(Object::Dict(Rc::new(RefCell::new(d))))
 }
@@ -15959,7 +16046,17 @@ fn list_pop(args: &[Object]) -> Result<Object, RuntimeError> {
                 }
                 n as usize
             }
-            _ => return Err(type_error("pop index must be int")),
+            Object::Long(_) => {
+                return Err(crate::error::overflow_error(
+                    "Python int too large to convert to C ssize_t",
+                ))
+            }
+            other => {
+                return Err(type_error(format!(
+                    "'{}' object cannot be interpreted as an integer",
+                    other.type_name_owned()
+                )))
+            }
         }
     } else {
         if l.is_empty() {
@@ -16048,13 +16145,13 @@ fn list_extend(args: &[Object]) -> Result<Object, RuntimeError> {
 
 /// `list.__iadd__(self, other)` — extend in place, return self
 /// (CPython `list_inplace_concat`; accepts any iterable).
-fn list_iadd(args: &[Object]) -> Result<Object, RuntimeError> {
+pub(crate) fn list_iadd(args: &[Object]) -> Result<Object, RuntimeError> {
     list_extend(args)?;
     Ok(args[0].clone())
 }
 
 /// `list.__imul__(self, n)` — repeat in place, return self.
-fn list_imul(args: &[Object]) -> Result<Object, RuntimeError> {
+pub(crate) fn list_imul(args: &[Object]) -> Result<Object, RuntimeError> {
     if args.len() != 2 {
         return Err(type_error("list.__imul__() expected 1 argument"));
     }
@@ -17976,7 +18073,7 @@ fn dict_ror(args: &[Object]) -> Result<Object, RuntimeError> {
 
 /// PEP 584 `d |= other` (in place): unlike binary `|`, accepts anything
 /// `dict.update` does — a mapping, or an iterable of key/value pairs.
-fn dict_ior(args: &[Object]) -> Result<Object, RuntimeError> {
+pub(crate) fn dict_ior(args: &[Object]) -> Result<Object, RuntimeError> {
     let d = dict_self(args)?;
     let other = args
         .get(1)
@@ -23752,7 +23849,7 @@ fn reentrant_delitem(args: &[Object]) -> Result<Object, RuntimeError> {
 
 /// `bytearray.__iadd__(other)` — in-place extend with any bytes-like,
 /// returning the receiver (CPython `bytearray_iconcat`).
-fn bytearray_iadd(args: &[Object]) -> Result<Object, RuntimeError> {
+pub(crate) fn bytearray_iadd(args: &[Object]) -> Result<Object, RuntimeError> {
     let recv = args
         .first()
         .cloned()
@@ -23781,7 +23878,7 @@ fn bytearray_iadd(args: &[Object]) -> Result<Object, RuntimeError> {
 
 /// `bytearray.__imul__(n)` — in-place repeat, returning the receiver
 /// (CPython `bytearray_irepeat`).
-fn bytearray_imul(args: &[Object]) -> Result<Object, RuntimeError> {
+pub(crate) fn bytearray_imul(args: &[Object]) -> Result<Object, RuntimeError> {
     let recv = args
         .first()
         .cloned()
@@ -24146,7 +24243,7 @@ pub(crate) fn install_mappingproxy_methods(ty: &Rc<crate::types::TypeObject>) {
             BuiltinFn {
                 name: "__class_getitem__",
                 binds_instance: false,
-                call: Box::new(class_getitem),
+                call: crate::plain_args::call("__class_getitem__", class_getitem),
                 call_kw: None,
             },
         )))),

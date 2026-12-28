@@ -161,7 +161,7 @@ fn m(name: &'static str, f: fn(&[Object]) -> Result<Object, RuntimeError>) -> Ob
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: true,
-        call: Box::new(f),
+        call: crate::plain_args::call(name, f),
         call_kw: None,
     }))
 }
@@ -229,8 +229,8 @@ fn mmap_type() -> Rc<TypeObject> {
             BuiltinFn {
                 name: "mmap.__new__",
                 binds_instance: false,
-                call: Box::new(|args| mm_new(args, &[])),
-                call_kw: Some(Box::new(mm_new)),
+                call: crate::plain_args::call("mmap.__new__", |args| mm_new(args, &[])),
+                call_kw: Some(crate::plain_args::call_kw("mmap.__new__", mm_new)),
             },
         )))),
     );

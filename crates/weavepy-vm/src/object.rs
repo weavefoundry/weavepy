@@ -4993,6 +4993,12 @@ fn int_like(o: &Object) -> Option<i64> {
     }
 }
 
+/// The hash of the class `t`, for which [`type_hash_is_identity`].
+#[inline]
+pub fn class_hash(t: &Rc<crate::types::TypeObject>) -> i64 {
+    pointer_hash(Rc::as_ptr(t).cast())
+}
+
 /// Whether class `t` hashes and compares by identity: its metaclass
 /// keeps `type`'s `__hash__` and `__eq__` (no Python runs for either).
 #[inline]
@@ -5332,6 +5338,13 @@ fn class_has_custom_dunder(t: &crate::types::TypeObject, dunder: crate::types::D
 #[inline]
 pub(crate) fn plain_identity_eq(inst: &crate::types::PyInstance) -> bool {
     inst.native.get().is_none() && inst.class_dunder(crate::types::Dunder::Eq).object_owner()
+}
+
+/// Whether `==` and `!=` ask `inst` nothing but whether it's the same object:
+/// it has no value of its own, and neither method is its class's.
+#[inline]
+pub fn compares_by_identity(inst: &crate::types::PyInstance) -> bool {
+    plain_identity_eq(inst) && inst.class_dunder(crate::types::Dunder::Ne).object_owner()
 }
 
 /// The needle of a scan (`node in nodes`, `nodes.index(node)`) when it is
@@ -5876,7 +5889,7 @@ pub(crate) struct ReentrantProbe {
 
 /// What a table of keys, a dictionary's or a set's, tells the borrow-free
 /// probe.
-pub(crate) trait KeyTable {
+pub trait KeyTable {
     fn find_by_hash(&self, hash: i64, eq: impl FnMut(&DictKey) -> bool) -> Option<usize>;
     fn stamp(&self) -> (usize, usize, u32, i64);
     fn key_is_at(&self, place: *const DictKey, key: &Object) -> bool;
@@ -7743,7 +7756,7 @@ impl BuiltinFn {
         Self {
             name,
             binds_instance: false,
-            call: Box::new(body),
+            call: crate::plain_args::call(name, body),
             call_kw: None,
         }
     }
@@ -7763,8 +7776,8 @@ impl BuiltinFn {
         Self {
             name,
             binds_instance: false,
-            call: Box::new(move |args| body_pos(args, &[])),
-            call_kw: Some(Box::new(move |args, kwargs| body(args, kwargs))),
+            call: crate::plain_args::call(name, move |args| body_pos(args, &[])),
+            call_kw: Some(crate::plain_args::call_kw(name, body)),
         }
     }
 }
@@ -16301,6 +16314,21 @@ impl Object {
         }
     }
 
+    /// `item in self` for a string and what isn't one itself: an instance of
+    /// a subclass of `str` stands for its text.
+    #[cold]
+    fn contains_text_of(&self, item: &Self) -> Result<bool, RuntimeError> {
+        if let Object::Instance(inst) = item {
+            if let Some(text @ (Object::Str(_) | Object::WStr(_))) = inst.native.get() {
+                return self.contains(text);
+            }
+        }
+        Err(type_error(format!(
+            "'in <string>' requires string as left operand, not {}",
+            item.type_name_owned()
+        )))
+    }
+
     /// Membership: `x in container`.
     pub fn contains(&self, item: &Self) -> Result<bool, RuntimeError> {
         match self {
@@ -16329,10 +16357,7 @@ impl Object {
                 // `"..." in wstr`: a surrogate-bearing needle can never be a
                 // substring of a pure-UTF-8 haystack, so this is always false.
                 Object::WStr(_) => Ok(false),
-                _ => Err(type_error(format!(
-                    "'in <string>' requires string as left operand, not {}",
-                    item.type_name_owned()
-                ))),
+                _ => self.contains_text_of(item),
             },
             // Substring search over a surrogate-bearing haystack works on code
             // points so a lone surrogate matches itself.
@@ -16342,10 +16367,7 @@ impl Object {
                     let needle = item.str_codepoints().unwrap();
                     Ok(codepoint_subslice_contains(&hay, &needle))
                 }
-                _ => Err(type_error(format!(
-                    "'in <string>' requires string as left operand, not {}",
-                    item.type_name_owned()
-                ))),
+                _ => self.contains_text_of(item),
             },
             Object::Dict(d) => {
                 // `unhashable in {…}` raises TypeError, exactly like a
@@ -19009,7 +19031,8 @@ fn native_is_immutable(native: Option<&Object>) -> bool {
 /// rotate/multiply order must match CPython exactly. Shared by the value
 /// hasher below and the interpreter's `hash()` (which dispatches each lane's
 /// `__hash__` so element errors propagate).
-pub(crate) struct TupleHasher {
+#[derive(Debug)]
+pub struct TupleHasher {
     acc: u64,
 }
 
@@ -19018,18 +19041,21 @@ impl TupleHasher {
     const PRIME_2: u64 = 14_029_467_366_897_019_727;
     const PRIME_5: u64 = 2_870_177_450_012_600_261;
 
-    pub(crate) fn new() -> Self {
+    #[allow(clippy::new_without_default)]
+    #[must_use]
+    pub fn new() -> Self {
         Self { acc: Self::PRIME_5 }
     }
 
-    pub(crate) fn push(&mut self, lane: i64) {
+    pub fn push(&mut self, lane: i64) {
         self.acc = self
             .acc
             .wrapping_add((lane as u64).wrapping_mul(Self::PRIME_2));
         self.acc = self.acc.rotate_left(31).wrapping_mul(Self::PRIME_1);
     }
 
-    pub(crate) fn finish(self, len: usize) -> i64 {
+    #[must_use]
+    pub fn finish(self, len: usize) -> i64 {
         let value = self
             .acc
             .wrapping_add((len as u64) ^ (Self::PRIME_5 ^ 3_527_539)) as i64;

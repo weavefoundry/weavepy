@@ -4181,7 +4181,7 @@ fn builtin(name: &'static str, f: fn(&[Object]) -> Result<Object, RuntimeError>)
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(f),
+        call: crate::plain_args::call(name, f),
         call_kw: None,
     }))
 }

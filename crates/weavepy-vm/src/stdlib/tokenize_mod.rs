@@ -2090,7 +2090,7 @@ fn tokenizer_fn(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::Builtin(Rc::new(BuiltinFn {
         name: ".tokenizer.step",
         binds_instance: false,
-        call: Box::new(step),
+        call: crate::plain_args::call(".tokenizer.step", step),
         call_kw: None,
     })))
 }

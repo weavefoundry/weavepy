@@ -11,6 +11,7 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+pub use crate::units::PyUnicode_FromObject;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::os::raw::{c_char, c_int, c_void};
@@ -610,32 +611,6 @@ pub unsafe extern "C" fn _PyDict_SetItem_KnownHash_LockHeld(
 // ---------------------------------------------------------------------------
 // PyUnicode extras
 // ---------------------------------------------------------------------------
-
-/// `PyUnicode_FromObject(o)` — exact `str` passes through (new ref);
-/// a subclass is flattened to exact `str`; anything else is a TypeError.
-#[no_mangle]
-pub unsafe extern "C" fn PyUnicode_FromObject(o: *mut PyObject) -> *mut PyObject {
-    if o.is_null() {
-        crate::errors::set_type_error("PyUnicode_FromObject: NULL");
-        return ptr::null_mut();
-    }
-    match unsafe { crate::object::clone_object(o) } {
-        obj @ (Object::Str(_) | Object::WStr(_)) => crate::object::into_owned(obj),
-        Object::Instance(inst) => match inst.native.get() {
-            Some(native @ (Object::Str(_) | Object::WStr(_))) => {
-                crate::object::into_owned(native.clone())
-            }
-            _ => {
-                crate::errors::set_type_error("Can't convert object to str implicitly");
-                ptr::null_mut()
-            }
-        },
-        _ => {
-            crate::errors::set_type_error("Can't convert object to str implicitly");
-            ptr::null_mut()
-        }
-    }
-}
 
 /// `PyUnicode_DecodeUTF8Stateful(s, size, errors, consumed)` — like
 /// `PyUnicode_DecodeUTF8`, but a truncated multi-byte sequence at the

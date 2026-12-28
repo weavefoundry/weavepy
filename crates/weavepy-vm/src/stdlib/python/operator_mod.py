@@ -230,9 +230,7 @@ def length_hint(obj, default=0):
     integer >= 0.
     """
     if not isinstance(default, int):
-        msg = ("'%s' object cannot be interpreted as an integer" %
-               type(default).__name__)
-        raise TypeError(msg)
+        default = index(default)
 
     try:
         return len(obj)

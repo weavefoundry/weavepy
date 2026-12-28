@@ -78,6 +78,7 @@ pub fn install() {
     // …and *add* raw C refs an extension took with the inline Py_INCREF
     // macro (no Rc clone to count — test_nditer test_iter_refcount).
     weavepy_vm::gc_trace::register_extra_c_refs(crate::object::extra_c_refs_hook);
+    crate::mirror::register_away();
 }
 
 /// Hand `inst` to C as its single, stable faithful body (RFC 0045).
@@ -655,6 +656,7 @@ fn free_instance_body_hook(body: usize) {
     }
 
     unsafe { dealloc_and_free_body(p) };
+    release_what_it_held();
 }
 
 /// The instance that C has just made and gives its only reference to,
@@ -739,8 +741,25 @@ pub(crate) fn park_dead(p: *mut PyObject, inst: Rc<PyInstance>) -> Result<(), Rc
     if !unsafe { run_dealloc(p) } {
         // The extension keeps the struct, which the instance gives up.
         inst.c_body.set(0);
+        release_what_it_held();
         return Err(inst);
     }
+    let parked = park_pair(p, inst);
+    release_what_it_held();
+    parked
+}
+
+/// What a `tp_dealloc` let go of goes with the object, unless a call into C is
+/// under way, which may have borrowed it.
+#[inline]
+fn release_what_it_held() {
+    if !weavepy_vm::vm_singletons::cext_call_active() {
+        crate::interp::release_drops();
+    }
+}
+
+/// The end of [`park_dead`], with `p`'s `tp_dealloc` run.
+fn park_pair(p: *mut PyObject, inst: Rc<PyInstance>) -> Result<(), Rc<PyInstance>> {
     match weavepy_vm::park::park_pair(inst) {
         Ok(()) => {
             unsafe { (*p).ob_refcnt = 0 };

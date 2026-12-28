@@ -130,7 +130,163 @@ pub fn dict_place_quiet(d: &RefCell<DictData>, key: &Object) -> Option<Option<us
     if let Some((_, at)) = d.borrow().find_object_hashing(key) {
         return Some(at.ok().map(|p| d.borrow().position_of(p)));
     }
+    if let Some(probe) = LeafProbe::new(key) {
+        let at = d.borrow().get_index_of(&probe);
+        if at.is_some() || probe.miss_is_exact() {
+            return Some(at);
+        }
+    }
     Some(crate::object::leaf_instance_place(d, key)?.1)
+}
+
+/// [`dict_store`] of a key that [`dict_place_quiet`] settles. `Err(value)`,
+/// with nothing done, for any other.
+pub fn dict_store_quiet(
+    d: &RefCell<DictData>,
+    key: &Object,
+    value: Object,
+) -> Result<(usize, Option<Object>), Object> {
+    let value = match d.borrow_mut().store_native(key, value) {
+        Ok((at, old)) => {
+            if old.is_none() {
+                dict_watch_bump(d);
+            }
+            dict_mutation_event(d);
+            return Ok((at, old));
+        }
+        Err(value) => value,
+    };
+    let Some(probe) = LeafProbe::new(key) else {
+        return Err(value);
+    };
+    let at = d.borrow().get_index_of(&probe);
+    if at.is_none() && !probe.miss_is_exact() {
+        return Err(value);
+    }
+    Ok(dict_store_at(d, key, value, probe.probe_hash(), at))
+}
+
+/// `dict[key] = value` for a key of the hash `hash` that is at `at`, or
+/// isn't in the dictionary: the entry's position, and the value it had.
+pub fn dict_store_at(
+    d: &RefCell<DictData>,
+    key: &Object,
+    value: Object,
+    hash: i64,
+    at: Option<usize>,
+) -> (usize, Option<Object>) {
+    let mut m = d.borrow_mut();
+    let done = match at {
+        Some(i) => {
+            let old = m
+                .get_index_mut(i)
+                .map(|(_, slot)| std::mem::replace(slot, value));
+            (i, old)
+        }
+        None => (
+            m.insert_unique_hashed(hash, DictKey(key.clone()), value),
+            None,
+        ),
+    };
+    drop(m);
+    if done.1.is_none() {
+        dict_watch_bump(d);
+    }
+    dict_mutation_event(d);
+    done
+}
+
+/// What a table has at the hash of a key that was hashed by its owner.
+#[derive(Debug)]
+pub enum Met {
+    /// The key itself, at this position.
+    At(usize),
+    /// No key of that hash.
+    Nothing,
+    /// Another key, for the caller to compare with it.
+    Another {
+        key: Object,
+        at: usize,
+        place: *const DictKey,
+        stamp: (usize, usize, u32, i64),
+    },
+}
+
+/// Look for `key`, whose hash is `hash`, as far as that takes no comparison.
+pub fn meet(table: &impl crate::object::KeyTable, key: &Object, hash: i64) -> Met {
+    let mut other = None;
+    let at = table.find_by_hash(hash, |k| {
+        if !k.0.is_same(key) {
+            other = Some((k.0.clone(), std::ptr::from_ref(k)));
+        }
+        true
+    });
+    match (at, other) {
+        (Some(at), Some((key, place))) => Met::Another {
+            key,
+            at,
+            place,
+            stamp: table.stamp(),
+        },
+        (Some(at), None) => Met::At(at),
+        (None, _) => Met::Nothing,
+    }
+}
+
+/// Whether the other key that [`meet`] found is still where it was, once it
+/// was compared.
+#[must_use]
+pub fn still_met(table: &impl crate::object::KeyTable, met: &Met) -> bool {
+    match met {
+        Met::Another {
+            key, place, stamp, ..
+        } => table.stamp() == *stamp && table.key_is_at(*place, key),
+        _ => true,
+    }
+}
+
+/// Where `key` is in the dictionary, given its hash.
+///
+/// # Errors
+/// Whatever an `__eq__` raises.
+pub fn dict_place_hashed(
+    d: &RefCell<DictData>,
+    key: &Object,
+    hash: i64,
+) -> Result<Option<usize>, RuntimeError> {
+    let probe = reentrant_probe_hashed(d, key, hash)?;
+    Ok(probe
+        .stored
+        .and_then(|own| d.borrow().find_by_hash(hash, |k| k.0.is_same(&own))))
+}
+
+/// [`dict_place_hashed`] of a set.
+///
+/// # Errors
+/// As its.
+pub fn set_place_hashed(
+    s: &RefCell<SetData>,
+    key: &Object,
+    hash: i64,
+) -> Result<Option<usize>, RuntimeError> {
+    let probe = reentrant_probe_hashed(s, key, hash)?;
+    Ok(probe
+        .stored
+        .and_then(|own| s.borrow().find_by_hash(hash, |k| k.0.is_same(&own))))
+}
+
+/// `key` was hashed by its owner: what is recorded of a hash that the VM
+/// asked for.
+pub fn note_hash(key: &Object, hash: i64) {
+    if let Object::Instance(inst) = key {
+        inst.hash_cache.store(hash);
+    }
+}
+
+/// Add `key`, whose hash is `hash` and which isn't in the set.
+pub fn set_add_new(s: &RefCell<SetData>, key: &Object, hash: i64) {
+    s.borrow_mut()
+        .insert_unique_hashed(hash, DictKey(key.clone()));
 }
 
 /// [`set_has`], likewise.

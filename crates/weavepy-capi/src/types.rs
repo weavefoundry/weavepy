@@ -581,10 +581,9 @@ pub fn init_static_types() {
     // when the MRO's `complex` entry *is* the builtin one.
     install(&PyComplex_Type, b"complex\0", bt.complex_.clone());
 
-    // The NotImplemented/Ellipsis/Capsule/CFunction/Slice/Method types
-    // don't correspond directly to BuiltinTypes entries; we synthesise
-    // minimal native types so `type(Py_None) is _PyNone_Type` (and
-    // friends) round-trips correctly.
+    // For the types without an entry in BuiltinTypes a minimal native type
+    // is made here. (Those that have one stand for it: `type(x)` in compiled
+    // code is the very class that Python code has under that name.)
     fn install_synth(slot: &StaticType, name: &'static [u8], display: &str) {
         let rc = TypeObject::new_builtin(
             display,
@@ -593,20 +592,20 @@ pub fn init_static_types() {
         .expect("synthetic builtin type must linearise");
         install(slot, name, rc);
     }
-    install_synth(
+    install(
         &_PyNotImplemented_Type,
         b"NotImplementedType\0",
-        "NotImplementedType",
+        bt.not_implemented_type_.clone(),
     );
-    install_synth(&PyEllipsis_Type, b"ellipsis\0", "ellipsis");
+    install(&PyEllipsis_Type, b"ellipsis\0", bt.ellipsis_.clone());
     install_synth(&PyCapsule_Type, b"PyCapsule\0", "PyCapsule");
-    install_synth(&PySlice_Type, b"slice\0", "slice");
-    install_synth(
+    install(&PySlice_Type, b"slice\0", bt.slice_.clone());
+    install(
         &PyCFunction_Type,
         b"builtin_function_or_method\0",
-        "builtin_function_or_method",
+        bt.builtin_function_.clone(),
     );
-    install_synth(&PyMethod_Type, b"method\0", "method");
+    install(&PyMethod_Type, b"method\0", bt.method_.clone());
     // `memoryview` bridges to the VM's *real* builtin class: Cython caches
     // `_memoryview = memoryview` as `&PyMemoryView_Type` and later *calls*
     // it (gevent's `get_memory`), so `type_tp_call` must instantiate a
@@ -616,7 +615,11 @@ pub fn init_static_types() {
     install(&PyMemoryView_Type, b"memoryview\0", bt.memoryview_.clone());
     // RFC 0046 (wave 4): numpy references these by address. Synthetic
     // minimal types are enough for symbol resolution + pointer identity.
-    install_synth(&PyDictProxy_Type, b"mappingproxy\0", "mappingproxy");
+    install(
+        &PyDictProxy_Type,
+        b"mappingproxy\0",
+        bt.mappingproxy_.clone(),
+    );
     install_synth(
         &PyGetSetDescr_Type,
         b"getset_descriptor\0",
@@ -720,6 +723,11 @@ pub fn init_static_types() {
         (*PyType_Type.as_ptr()).tp_init = type_tp_init as *mut c_void;
         (*PyType_Type.as_ptr()).tp_new = type_tp_new as *mut c_void;
         (*PyBaseObject_Type.as_ptr()).tp_init = object_tp_init as *mut c_void;
+        // A type in C over a list or a dictionary goes on to the base's
+        // `tp_init` from its own; the rest have `object`'s.
+        for slot in WITH_AN_INIT {
+            (*slot.as_ptr()).tp_init = builtin_tp_init as *mut c_void;
+        }
     }
 
     // RFC 0047 (wave 5): advertise `tp_call` on the callable built-in types.
@@ -926,6 +934,45 @@ pub fn init_static_types() {
             if ty.tp_hash.is_null() {
                 ty.tp_hash = synth_tp_hash as *mut c_void;
             }
+            if ty.tp_init.is_null() {
+                ty.tp_init = object_tp_init as *mut c_void;
+            }
+        }
+    }
+    // The containers' `tp_traverse` and `tp_clear`, which the slots of a
+    // class that mypyc compiles over one of them call unasked.
+    for slot in [
+        &PyType_Type,
+        &PyDict_Type,
+        &PyList_Type,
+        &PyTuple_Type,
+        &PySet_Type,
+        &PyFrozenSet_Type,
+        &PyFunction_Type,
+        &PyCFunction_Type,
+        &PyMethod_Type,
+        &PyModule_Type,
+        &PyProperty_Type,
+        &PyClassMethod_Type,
+        &PyStaticMethod_Type,
+        &PyMemoryView_Type,
+        &PyDictProxy_Type,
+        &PySlice_Type,
+        &PyGen_Type,
+        &PyCoro_Type,
+        &PyAsyncGen_Type,
+        &PySeqIter_Type,
+        &PySuper_Type,
+        &PyReversed_Type,
+    ] {
+        unsafe {
+            let ty = &mut *slot.as_ptr();
+            if ty.tp_traverse.is_null() {
+                ty.tp_traverse = crate::gc_bridge::container_traverse as *mut c_void;
+            }
+            if ty.tp_clear.is_null() {
+                ty.tp_clear = crate::gc_bridge::container_clear as *mut c_void;
+            }
         }
     }
     // The static bridges wired above are registry events for the
@@ -987,9 +1034,7 @@ pub fn type_for_object(o: &Object) -> *mut PyTypeObject {
             // `tzinfo` shell. `install_user_type` builds that chain (minting
             // intermediate bases), so use it as the final fallback rather than
             // collapsing every unregistered instance to `object`.
-            find_type_ptr(&cls)
-                .or_else(|| synth_type_for_class(&cls))
-                .unwrap_or_else(|| install_user_type(&cls))
+            struct_of_class(&cls)
         }
         // RFC 0045 (wave 3): capsules round-trip as their retained box in
         // `into_owned`, but report the faithful `PyCapsule_Type` for any
@@ -1013,8 +1058,19 @@ pub fn type_for_object(o: &Object) -> *mut PyTypeObject {
         // RFC 0076 WS5: VM code objects wear the faithful `PyCode_Type`
         // (they cross as facades — see `code_obj::facade_for_vm_code`).
         O::Code(_) => crate::code_obj::code_type_ptr(),
-        _ => PyBaseObject_Type.as_ptr(),
+        O::Cell(_) | O::Unbound => PyBaseObject_Type.as_ptr(),
+        // The rest (a file, a namespace, a dictionary's view, ...) have the
+        // type that Python code sees too: `with f:` in compiled code looks
+        // for `__exit__` on `Py_TYPE(f)`.
+        _ => struct_of_class(&weavepy_vm::builtins::class_of(o)),
     }
+}
+
+/// The struct that stands for `cls`, made if there is none yet.
+fn struct_of_class(cls: &Rc<TypeObject>) -> *mut PyTypeObject {
+    find_type_ptr(cls)
+        .or_else(|| synth_type_for_class(cls))
+        .unwrap_or_else(|| install_user_type(cls))
 }
 
 /// Monotonic stamp of the C-type registry: bumped whenever an event
@@ -1495,6 +1551,61 @@ unsafe extern "C" fn object_tp_init(
     _kwds: *mut PyObject,
 ) -> c_int {
     0
+}
+
+/// The built-in types whose `__init__` does something.
+static WITH_AN_INIT: [&StaticType; 9] = [
+    &PyList_Type,
+    &PyDict_Type,
+    &PySet_Type,
+    &PyByteArray_Type,
+    &PyProperty_Type,
+    &PyClassMethod_Type,
+    &PyStaticMethod_Type,
+    &PySuper_Type,
+    &PyModule_Type,
+];
+
+/// `tp_init` of [`WITH_AN_INIT`]: `__init__` of the one that `o` is an
+/// instance of, whatever its own class makes of it.
+unsafe extern "C" fn builtin_tp_init(
+    o: *mut PyObject,
+    args: *mut PyObject,
+    kwds: *mut PyObject,
+) -> c_int {
+    let mut at = unsafe { (*o).ob_type };
+    while !at.is_null() && !WITH_AN_INIT.iter().any(|t| std::ptr::eq(t.as_ptr(), at)) {
+        at = unsafe { (*at).tp_base };
+    }
+    let init = if at.is_null() {
+        None
+    } else {
+        unsafe { bridge_ref(at) }.and_then(|cls| cls.lookup("__init__"))
+    };
+    let Some(init) = init else {
+        crate::errors::set_type_error("descriptor '__init__' requires another type");
+        return -1;
+    };
+    let recv = unsafe { crate::object::clone_object(o) };
+    let mut all = vec![recv];
+    if !args.is_null() {
+        if let Object::Tuple(rest) = unsafe { crate::object::clone_object(args) } {
+            all.extend(rest.iter().cloned());
+        }
+    }
+    let named = unsafe { keyword_pairs(kwds) };
+    let done = crate::interp::with_interp_mut(|interp| interp.call_object(init, &all, &named));
+    match done {
+        Some(Ok(_)) => 0,
+        Some(Err(e)) => {
+            crate::errors::set_pending_from_runtime(e);
+            -1
+        }
+        None => {
+            crate::errors::set_type_error("tp_init: no active interpreter");
+            -1
+        }
+    }
 }
 
 unsafe extern "C" fn synth_tp_repr(o: *mut PyObject) -> *mut PyObject {
@@ -3880,6 +3991,13 @@ fn publish_static_types() {
                 let tup = build_type_ptr_tuple(&mro);
                 if !tup.is_null() {
                     ty.tp_mro = tup;
+                }
+            }
+            if ty.tp_base.is_null() && !std::ptr::eq(ty, PyBaseObject_Type.as_ptr()) {
+                // (Of several, the first is the one that lays them out.)
+                let base = rc.bases.borrow().first().cloned();
+                if let Some(p) = base.and_then(|b| type_ptr_for_class(&b)) {
+                    ty.tp_base = p;
                 }
             }
             if ty.tp_bases.is_null() {

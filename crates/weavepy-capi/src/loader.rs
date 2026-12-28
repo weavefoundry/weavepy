@@ -392,8 +392,12 @@ pub fn load_extension_module(
     // Copy in __file__ / __loader__ stubs.
     {
         let mut d = module.dict.borrow_mut();
-        d.entry(DictKey(Object::from_static("__file__")))
-            .or_insert_with(|| Object::from_str(path.display().to_string()));
+        // (A module with an init function that does all the work has whatever
+        // it set replaced, as in CPython's `import_run_extension`.)
+        let file = DictKey(Object::from_static("__file__"));
+        if single_phase.get() || !d.contains_key(&file) {
+            d.insert(file, Object::from_str(path.display().to_string()));
+        }
         // Always the *dotted import name*, not the def's `m_name` leaf:
         // CPython swaps `_Py_PackageContext` around the init call, so a
         // single-phase `PyModule_Create2` names the fresh module

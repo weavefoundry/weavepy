@@ -242,6 +242,7 @@ pub unsafe extern "C" fn PyType_GenericAlloc(
 
 /// An instance of `ty` with an inline body, its first reference C's.
 fn inline_alloc(ty: *mut PyTypeObject, nitems: PySsizeT) -> *mut PyObject {
+    crate::interp::release_held();
     let body = crate::instance::make_inline_instance(ty, nitems);
     if body.is_null() {
         crate::errors::set_runtime_error("PyType_GenericAlloc: type is not bridged");
@@ -537,7 +538,7 @@ pub unsafe extern "C" fn PyObject_GenericGetAttr(
         match weavepy_vm::struct_attr(&obj, &key) {
             weavepy_vm::StructAttr::Value(v) => return crate::object::into_owned(v),
             weavepy_vm::StructAttr::Missing => {
-                unsafe { crate::errors::raise_missing(&obj, name, &key) };
+                crate::errors::raise_missing(&obj, &Object::Str(key.clone()), &key);
                 return ptr::null_mut();
             }
             weavepy_vm::StructAttr::Unknown => {}

@@ -8,6 +8,7 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+pub use crate::units::{PyUnicode_Partition, PyUnicode_RPartition};
 use core::ffi::{c_char, c_int, c_void, CStr};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -778,24 +779,6 @@ pub extern "C" fn PyGC_IsEnabled() -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn PyUnicode_GetSize(text: *mut PyObject) -> PySsizeT {
     unsafe { crate::strings::PyUnicode_GetLength(text) }
-}
-
-/// `PyUnicode_Partition(text, separator)`.
-#[no_mangle]
-pub unsafe extern "C" fn PyUnicode_Partition(
-    text: *mut PyObject,
-    separator: *mut PyObject,
-) -> *mut PyObject {
-    unsafe { call_named(text, c"partition", &[separator]) }
-}
-
-/// `PyUnicode_RPartition(text, separator)`.
-#[no_mangle]
-pub unsafe extern "C" fn PyUnicode_RPartition(
-    text: *mut PyObject,
-    separator: *mut PyObject,
-) -> *mut PyObject {
-    unsafe { call_named(text, c"rpartition", &[separator]) }
 }
 
 /// `_PySet_Update(set, items)`: mypyc's code calls it.

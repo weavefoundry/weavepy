@@ -105,25 +105,3 @@ pub(crate) unsafe fn keep(p: *mut PyObject) -> bool {
     pre.obj = Object::None;
     true
 }
-
-/// Let go of `p`, which C has no reference to, if it's the mirror of a
-/// string: false, with nothing done, for anything else. A pinned one stays.
-///
-/// # Safety
-/// `p` must be an object whose count has reached zero, and not be used
-/// afterwards if this returns true.
-#[inline]
-pub(crate) unsafe fn release(p: *mut PyObject) -> bool {
-    if !std::ptr::eq(unsafe { (*p).ob_type }, types::PyUnicode_Type.as_ptr())
-        || !crate::object::is_weavepy_owned(p)
-        || mirror::watch_enabled()
-    {
-        return false;
-    }
-    crate::containers::invalidate_borrowed_cache(p);
-    crate::argparse::drop_tethered(p);
-    if !unsafe { (*prefix_of(p)).scalar_pinned } && !unsafe { keep(p) } {
-        unsafe { mirror::free_mirror(p) };
-    }
-    true
-}

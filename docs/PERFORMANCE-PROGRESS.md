@@ -12370,6 +12370,47 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 168 (2026-12-28): what goes back and forth between C and Python
+    costs far less, which compiled programs do all day. Compiled mypy 2.4
+    checks a file with CPython's output in 2.55 times CPython's
+    instructions (4.0 before), and one more file through compiled Black
+    takes 2.3 times CPython's (3.7 before).
+  - Strings that C holds are read where they are. Most C functions on
+    strings copied the whole string or counted its characters from the
+    start, up to several thousand times CPython's time on long ones, and a
+    slice of non-ASCII text did so too. They now take the time that the
+    answer needs.
+  - A list goes to a function in C, and comes back from it, in a time that
+    its length has no part in; an append to one that C keeps is constant
+    too; and lists that contain the same list no longer take exponential
+    time. A call into a module that keeps several hundred lists cost 40 to
+    60 times CPython's, and costs 2 to 5.
+  - Objects of extension types that C code lets go of are freed when they
+    die, not when the outermost call into C returns, which for a compiled
+    program is its end: mypy's peak went from 439 MB to 260 (CPython: 86).
+  - An object that C has seen keeps the pointer it was seen with, so that
+    compiled code comparing functions, bound methods, iterators, tuples, or
+    dictionaries with `is` gets the right answer.
+  - Every function takes an instance of a subclass of `str`, `int`,
+    `float`, or `bytes`, such as a member of a `StrEnum`, for the value in
+    it. About 60 refused one, `eval`, `struct.pack`, `list.pop`, and
+    `open` among them, as did `in`, `str.format`, `startswith`, and
+    `str.maketrans`. Those that ask for an `__index__` take a NumPy
+    integer.
+  - Faults fixed in the C API. `+=` from compiled code made a new object of
+    a list, a set, a dictionary, or a bytearray; a type over `dict` or
+    `list` that calls its base's `tp_init`, as the documentation shows,
+    crashed, and one that contained itself was never freed; files, streams,
+    dictionary views, and generic aliases were plain objects to C, so
+    that `with open(...)` failed there; metaclass properties weren't seen;
+    `PyUnicode_Splitlines` and `PyUnicode_Split` gave wrong results,
+    `PyUnicode_Fill` did nothing, `PySequence_GetSlice` ignored negative
+    bounds, `PySequence_Count` and `PySequence_Index` were wrong for other
+    iterables than lists and tuples, and C's macros didn't see what
+    `PyList_Clear` did.
+  - `getattr(super(), name, default)` and `hasattr(super(), name)` said that
+    a method was missing once any other `super` object had been found
+    without one of that name, which cooperative classes rely on.
   - After batch 167 (2026-12-28): a repair. That batch taught the collector
     to go through the objects of extension types, and packages made with
     PyO3 0.29 for CPython 3.14's stable ABI (cryptography, polars) crashed

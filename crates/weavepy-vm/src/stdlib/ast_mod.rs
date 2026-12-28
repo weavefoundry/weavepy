@@ -54,7 +54,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         let bf = BuiltinFn {
             name: "parse",
             binds_instance: false,
-            call: Box::new(parse),
+            call: crate::plain_args::call("parse", parse),
             call_kw: None,
         };
         d.insert(
@@ -75,7 +75,10 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "_validate_fields",
                 binds_instance: false,
-                call: Box::new(super::ast_validate::validate_fields),
+                call: crate::plain_args::call(
+                    "_validate_fields",
+                    super::ast_validate::validate_fields,
+                ),
                 call_kw: None,
             })),
         );
@@ -84,7 +87,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "_children",
                 binds_instance: false,
-                call: Box::new(super::ast_validate::children),
+                call: crate::plain_args::call("_children", super::ast_validate::children),
                 call_kw: None,
             })),
         );
@@ -93,7 +96,10 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "_validate_nodes",
                 binds_instance: false,
-                call: Box::new(super::ast_semantics::validate_nodes),
+                call: crate::plain_args::call(
+                    "_validate_nodes",
+                    super::ast_semantics::validate_nodes,
+                ),
                 call_kw: None,
             })),
         );

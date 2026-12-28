@@ -41,6 +41,7 @@ use crate::types::TypeObject;
 pub fn install(bt: &BuiltinTypes) {
     install_callables(bt);
     install_hash_markers(bt);
+    install_container_iops(bt);
     install_container_protocols(bt);
     install_set_operators(bt);
     install_dict_operators(bt);
@@ -931,7 +932,11 @@ fn install_value_richcmp(bt: &BuiltinTypes) {
         )
     }
     fn fam_str(o: &Object) -> bool {
-        matches!(o, Object::Str(_))
+        matches!(o, Object::Str(_) | Object::WStr(_))
+    }
+    // (`bytes` leaves a comparison with a `bytearray` to that.)
+    fn fam_just_bytes(o: &Object) -> bool {
+        matches!(o, Object::Bytes(_))
     }
     fn fam_bytes(o: &Object) -> bool {
         matches!(o, Object::Bytes(_) | Object::ByteArray(_))
@@ -1036,7 +1041,7 @@ fn install_value_richcmp(bt: &BuiltinTypes) {
         (&bt.int_, fam_int),
         (&bt.float_, fam_float),
         (&bt.str_, fam_str),
-        (&bt.bytes_, fam_bytes),
+        (&bt.bytes_, fam_just_bytes),
         (&bt.bytearray_, fam_bytes),
         (&bt.tuple_, fam_tuple),
         (&bt.list_, fam_list),
@@ -1860,6 +1865,46 @@ set_iop! {
     set_iand_builtin, set_intersection_update;
     set_ior_builtin, set_update;
     set_ixor_builtin, set_symmetric_difference_update;
+}
+
+/// In-place ops of the other containers that change: as `builtins` has them
+/// for the container itself, and a subclass's instance is what comes of one
+/// on it (the container behind it used to be, so that `x = x.__iadd__(y)`
+/// changed `x`'s class).
+macro_rules! container_iop {
+    ($($fname:ident, $method:ident;)*) => {$(
+        fn $fname(args: &[Object]) -> Result<Object, RuntimeError> {
+            let Some(own @ Object::Instance(_)) = args.first() else {
+                return crate::builtins::$method(args);
+            };
+            let mut inner = args.to_vec();
+            inner[0] = as_native(own);
+            let r = crate::builtins::$method(&inner)?;
+            Ok(if r.is_same(&inner[0]) { own.clone() } else { r })
+        }
+    )*};
+}
+
+container_iop! {
+    list_iadd_builtin, list_iadd;
+    list_imul_builtin, list_imul;
+    dict_ior_builtin, dict_ior;
+    bytearray_iadd_builtin, bytearray_iadd;
+    bytearray_imul_builtin, bytearray_imul;
+}
+
+fn install_container_iops(bt: &BuiltinTypes) {
+    type Op = fn(&[Object]) -> Result<Object, RuntimeError>;
+    let ops: [(&Rc<TypeObject>, &'static str, Op); 5] = [
+        (&bt.list_, "__iadd__", list_iadd_builtin),
+        (&bt.list_, "__imul__", list_imul_builtin),
+        (&bt.dict_, "__ior__", dict_ior_builtin),
+        (&bt.bytearray_, "__iadd__", bytearray_iadd_builtin),
+        (&bt.bytearray_, "__imul__", bytearray_imul_builtin),
+    ];
+    for (ty, name, op) in ops {
+        insert_if_absent(ty, name, owned_builtin(name, ty, op));
+    }
 }
 
 fn install_set_operators(bt: &BuiltinTypes) {

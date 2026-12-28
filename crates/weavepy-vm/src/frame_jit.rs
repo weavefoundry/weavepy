@@ -5898,9 +5898,8 @@ unsafe fn map_ext_call(
                 let d = Interpreter::ext_direct(func, EXT_CALL, "__call__")?;
                 (d, false, func, None)
             }
-            Object::Builtin(b) if !b.binds_instance => {
-                (crate::extension_fn_direct(b)?, true, &none, None)
-            }
+            // (One called through its class checks the item itself.)
+            Object::Builtin(b) => (crate::extension_fn_direct(b)?, true, &none, None),
             Object::BoundMethod(bm) if !bm.redispatch_descriptor => match &bm.function {
                 Object::Builtin(b) => {
                     let d = crate::extension_fn_direct(b)?;
@@ -14707,6 +14706,13 @@ unsafe extern "C" fn h_store_attr(
         }
         // (A site that has only run frameless has no inline cache yet.)
         match local {
+            // A C setter's: likewise.
+            Object::Instance(inst)
+                if inst.c_body.is_struct()
+                    && Interpreter::ext_setter(code, local, name).is_some() =>
+            {
+                1
+            }
             // A property's setter site: the setter store decides.
             Object::Instance(inst) if Interpreter::setter_site_known(code, pc + 1, inst) => 1,
             // A `threading.local`'s entry, through its native hook (the
@@ -14876,17 +14882,27 @@ unsafe fn ext_store_here(
         if site.is_null() || (*st).sw.is_null() {
             return None;
         }
-        let d = Interpreter::ext_setattr(&*recv)?;
-        let name = crate::code_name_obj(code, code.instructions[pc].arg)?;
-        // `[value, recv]` becomes the call `[_, recv, name, value]`.
+        let arg = code.instructions[pc].arg;
+        let setter = Interpreter::ext_setter(code, &*recv, arg);
+        let d = match setter {
+            Some(d) => d,
+            None => Interpreter::ext_setattr(&*recv)?,
+        };
+        // `[value, recv]` becomes the call `[_, recv, name, value]`, a
+        // setter's without the name.
         let slot = value.offset_from((*st).stack) as usize;
+        let n = if setter.is_some() {
+            2
+        } else {
+            value.add(2).write(crate::code_name_obj(code, arg)?.clone());
+            3
+        };
         if !stack_recv {
             value.add(1).write(crate::clone_hot(&*recv));
         }
-        value.add(2).write(name.clone());
-        value.add(3).write(value.read());
+        value.add(n).write(value.read());
         value.write(Object::None);
-        let r = ext_run::<1>(&mut *st, pc, slot + 1, 3, d, ExtAfter::Plain);
+        let r = ext_run::<1>(&mut *st, pc, slot + 1, n, d, ExtAfter::Plain);
         // (The call's `None` isn't the store's.)
         if r == 0 {
             (*st).len = slot;
@@ -33189,8 +33205,10 @@ unsafe fn ext_call_kw_here(st: &mut State, pc: usize, start: usize, len: usize) 
         let slot = match &*at {
             Object::Builtin(b) => {
                 let d = crate::extension_fn_direct(b)?;
+                // (One called through its class, `S.frame(s, a=1)`, checks its
+                // first argument itself.)
                 let takes = match &*at.add(1) {
-                    Object::Unbound => !b.binds_instance,
+                    Object::Unbound => true,
                     recv => crate::lane_recv_ok(b, recv, false),
                 };
                 if b.call_kw.is_none() || !takes {
@@ -33310,10 +33328,9 @@ unsafe fn ext_fn_here(
             _ => return None,
         }
         match &*at.add(1) {
-            Object::Unbound if !(*f).binds_instance => {
-                Some(ext_run::<2>(s, pc, start + 2, len - start - 2, d, after))
-            }
-            Object::Unbound => None,
+            // (A method called through its class too: C's own check of the
+            // receiver is the call's.)
+            Object::Unbound => Some(ext_run::<2>(s, pc, start + 2, len - start - 2, d, after)),
             recv if crate::lane_recv_ok(&*f, recv, false) => {
                 Some(ext_run::<1>(s, pc, start + 1, len - start - 1, d, after))
             }
@@ -35316,10 +35333,9 @@ unsafe fn spread_ext(
         let (d, object) = match f {
             Object::Type(_) if recv.is_none() => (None, true),
             Object::Builtin(b) => {
-                let takes = match recv {
-                    None => !b.binds_instance,
-                    Some(r) => crate::lane_recv_ok(b, r, false),
-                };
+                // (`func(*args, **kwds)` of a method of an extension type, as
+                // `contextlib` calls it: it checks its first argument.)
+                let takes = recv.is_none_or(|r| crate::lane_recv_ok(b, r, false));
                 if !takes || (kwc != 0 && b.call_kw.is_none()) {
                     return None;
                 }

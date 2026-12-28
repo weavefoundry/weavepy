@@ -271,19 +271,7 @@ fn make_setter(
                 "setter for '{name}' expects 2 arguments (self, value)"
             )));
         }
-        let self_p = crate::object::into_owned(args[0].clone());
-        let val_p = crate::object::into_owned(args[1].clone());
-        let r = crate::interp::ensure_active(|| unsafe {
-            s(self_p, val_p, closure as *mut std::ffi::c_void)
-        });
-        unsafe {
-            crate::object::Py_DecRef(self_p);
-            crate::object::Py_DecRef(val_p);
-        }
-        if r < 0 {
-            return Err(take_pending_or_default());
-        }
-        Ok(Object::None)
+        set((s, closure), &args[0], &args[1])
     };
     let setter = Rc::new(BuiltinFn {
         name,
@@ -294,7 +282,9 @@ fn make_setter(
     let known: &'static Setter = Box::leak(Box::new((s, closure)));
     // (Kept, so that its address stays its own.)
     let at = Rc::into_raw(setter.clone()) as usize;
-    SETTERS.add(at, 1, Some(std::ptr::from_ref(known) as usize));
+    let slot = std::ptr::from_ref(known) as usize;
+    SETTERS.add(at, 1, Some(slot));
+    crate::dunder_shim::note_getter(&setter, run_setter, slot);
     let setter = Object::Builtin(setter);
     weavepy_vm::descr_registry::mark_native_descr_accessor(&setter);
     setter
@@ -305,6 +295,34 @@ type Setter = (
     unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut std::ffi::c_void) -> c_int,
     usize,
 );
+
+/// Have a [`Setter`] store `value` in `slf`.
+#[inline(always)]
+fn set((set, closure): Setter, slf: &Object, value: &Object) -> Result<Object, RuntimeError> {
+    let slf = crate::instance::Lent::of(slf);
+    let value = crate::instance::Lent::of(value);
+    let r = crate::interp::call_released(|| unsafe {
+        set(slf.ptr(), value.ptr(), closure as *mut std::ffi::c_void)
+    });
+    drop((slf, value));
+    let done = if r < 0 {
+        Err(take_pending_or_default())
+    } else {
+        Ok(Object::None)
+    };
+    crate::interp::release_drops();
+    done
+}
+
+/// The [`Setter`] at `slot`, for the VM to call in place of [`make_setter`]'s
+/// function.
+fn run_setter(slot: usize, args: &[Object], _own: bool) -> Result<Object, RuntimeError> {
+    let [slf, value] = args else {
+        return Err(type_error("setter expects 2 arguments".to_owned()));
+    };
+    // SAFETY: leaked by `make_setter`.
+    set(unsafe { *(slot as *const Setter) }, slf, value)
+}
 
 /// The [`Setter`] behind each function that [`make_setter`] made.
 static SETTERS: crate::ptrset::TypeTable = crate::ptrset::TypeTable::new();

@@ -133,8 +133,8 @@ fn register(
     let bf = BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(move |args| body(args, &[])),
-        call_kw: Some(Box::new(body)),
+        call: crate::plain_args::call(name, move |args| body(args, &[])),
+        call_kw: Some(crate::plain_args::call_kw(name, body)),
     };
     d.insert(
         DictKey(Object::from_static(name)),

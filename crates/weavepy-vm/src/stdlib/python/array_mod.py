@@ -373,6 +373,9 @@ class array:
             return float(value)
         tofloat = getattr(type(value), '__float__', None)
         if tofloat is None:
+            toindex = getattr(type(value), '__index__', None)
+            if toindex is not None:
+                return float(toindex(value))
             raise TypeError(
                 'must be real number, not %s' % type(value).__name__
             )

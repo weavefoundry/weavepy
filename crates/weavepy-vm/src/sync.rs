@@ -413,7 +413,7 @@ fn cells_shared() -> bool {
 static CELLS_UNGUARDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[inline]
-pub(crate) fn cells_unguarded() -> bool {
+pub fn cells_unguarded() -> bool {
     CELLS_UNGUARDED.load(Ordering::Relaxed)
 }
 
@@ -1161,6 +1161,34 @@ impl<T> GilCell<T> {
 /// [`GilCell::watch`]).
 const WATCHED: i32 = 1 << 30;
 
+/// The borrow counter of a watched cell whose value is
+/// [away](GilCell::send_away): below zero, as if it were being written to,
+/// for whoever only asks whether it may read or write.
+const AWAY: i32 = i32::MIN;
+
+/// What brings the value of the cell at an address up to date, which was
+/// [away](GilCell::send_away).
+static BRING_BACK: std::sync::OnceLock<fn(usize)> = std::sync::OnceLock::new();
+
+/// What does so for every cell whose value may be out of date.
+static BRING_ALL_BACK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Have `one` called with the address of each cell whose value is away and is
+/// asked for, and `all` when every such value is to be brought up to date.
+/// `one` ends that first ([`GilCell::end_away`]), so that it can have the cell
+/// itself, and runs no Python code.
+pub fn register_away(one: fn(usize), all: fn()) {
+    let _ = BRING_BACK.set(one);
+    let _ = BRING_ALL_BACK.set(all);
+}
+
+/// Bring every value that is away up to date.
+pub(crate) fn bring_all_back() {
+    if let Some(all) = BRING_ALL_BACK.get() {
+        all();
+    }
+}
+
 /// Whether a watched cell was borrowed to be written to.
 static WATCHED_WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1183,6 +1211,12 @@ pub fn watched_written() -> bool {
 #[inline]
 pub fn take_watched_written() -> bool {
     WATCHED_WRITTEN.swap(false, Ordering::Relaxed)
+}
+
+/// Whether [`take_written_cells`] has anything to say.
+#[inline]
+pub fn any_written_cells() -> bool {
+    WRITTEN_COUNT.load(Ordering::Relaxed) != 0
 }
 
 /// The addresses of the watched cells that were borrowed mutably since this
@@ -1239,17 +1273,87 @@ impl<T: ?Sized> GilCell<T> {
     pub fn watch(&self) -> bool {
         let borrow = self.borrow.load(Ordering::Relaxed);
         if cells_unguarded() || borrow < 0 {
-            return false;
+            return borrow == AWAY;
         }
         self.borrow.store(borrow | WATCHED, Ordering::Relaxed);
         true
+    }
+
+    /// Have the value of the cell, a watched one, be away: someone else may
+    /// change the copy they have, which counts from then on. The next borrow
+    /// or view of it of any kind asks for the value first (see
+    /// [`register_away`]). `false`, with nothing done, if the cell isn't
+    /// watched, or is borrowed.
+    ///
+    /// Whoever hands out copies of many values needn't compare all of them
+    /// when they are done with, then, but only those that are asked for.
+    /// (Compiled code finds the counter below zero, as while the cell is
+    /// written to, and leaves the access to the functions here.)
+    #[inline]
+    pub fn send_away(&self) -> bool {
+        match self.borrow.load(Ordering::Relaxed) {
+            AWAY => true,
+            WATCHED if !cells_unguarded() => {
+                self.borrow.store(AWAY, Ordering::Relaxed);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the value is [away](Self::send_away).
+    #[inline]
+    pub fn is_away(&self) -> bool {
+        self.borrow.load(Ordering::Relaxed) == AWAY
+    }
+
+    /// Have the value be there again, and watched, whatever it is: whether it
+    /// was [away](Self::send_away).
+    #[inline]
+    pub fn end_away(&self) -> bool {
+        let was = self.is_away();
+        if was {
+            self.borrow.store(WATCHED, Ordering::Relaxed);
+        }
+        was
+    }
+
+    /// Bring the value up to date if it's [away](Self::send_away), given the
+    /// counter, which is below zero: whether it was.
+    #[cold]
+    #[inline(never)]
+    fn bring_back(&self) -> bool {
+        if !self.is_away() {
+            return false;
+        }
+        if let Some(bring) = BRING_BACK.get() {
+            bring(std::ptr::from_ref(self).cast::<()>() as usize);
+        }
+        // (It is by now, unless nobody knows of it any more.)
+        self.end_away();
+        true
+    }
+
+    /// A view of the value as it is here, [away](Self::send_away) or not.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::peek`]'s.
+    #[inline]
+    pub unsafe fn peek_as_it_is(&self) -> Option<&T> {
+        if self.is_away() {
+            // SAFETY: nothing borrows a cell whose value is away.
+            return Some(unsafe { &*self.data.get() });
+        }
+        // SAFETY: the caller's contract.
+        unsafe { self.peek() }
     }
 
     /// Whether the cell is watched, and wasn't written to since.
     #[inline]
     pub fn is_watched(&self) -> bool {
         let borrow = self.borrow.load(Ordering::Relaxed);
-        borrow > 0 && borrow & WATCHED != 0
+        borrow > 0 && borrow & WATCHED != 0 || borrow == AWAY
     }
 
     /// End the watch, with nothing noted: whether the cell was watched. For
@@ -1257,7 +1361,7 @@ impl<T: ?Sized> GilCell<T> {
     #[inline]
     pub fn unwatch(&self) -> bool {
         let borrow = self.borrow.load(Ordering::Relaxed);
-        if borrow != WATCHED {
+        if borrow != WATCHED && borrow != AWAY {
             return false;
         }
         self.borrow.store(0, Ordering::Relaxed);
@@ -1268,6 +1372,12 @@ impl<T: ?Sized> GilCell<T> {
     /// watched. If so it no longer is.
     #[cold]
     fn claim_watched(&self, borrow: i32) -> bool {
+        if borrow == AWAY {
+            return self.bring_back() && {
+                let borrow = self.borrow.load(Ordering::Relaxed);
+                borrow == 0 || self.claim_watched(borrow)
+            };
+        }
         if borrow != WATCHED {
             return false;
         }
@@ -1478,7 +1588,10 @@ impl<T: ?Sized> GilCell<T> {
         // but the biased thread borrows without it, so a plain
         // load/store pair here would let the two lose each other's
         // updates and hand out a `&mut T` alongside a live `&T`.
-        let prev = self.borrow.load(Ordering::Relaxed);
+        let mut prev = self.borrow.load(Ordering::Relaxed);
+        if prev < 0 && self.bring_back() {
+            prev = self.borrow.load(Ordering::Relaxed);
+        }
         if prev < 0 || prev == i32::MAX {
             if fresh {
                 self.lock_release();
@@ -1593,7 +1706,7 @@ impl<T: ?Sized> GilCell<T> {
     /// a read-only peek between two instructions.
     #[inline]
     pub unsafe fn peek(&self) -> Option<&T> {
-        if cells_unguarded() || self.borrow.load(Ordering::Relaxed) < 0 {
+        if cells_unguarded() || self.borrow.load(Ordering::Relaxed) < 0 && !self.bring_back() {
             return None;
         }
         // SAFETY: no exclusive borrow is live (checked above) and the
@@ -1628,7 +1741,7 @@ impl<T: ?Sized> GilCell<T> {
     /// As [`Self::peek`], with `cells_unguarded` false.
     #[inline(always)]
     pub(crate) unsafe fn peek_guarded(&self) -> Option<&T> {
-        if self.borrow.load(Ordering::Relaxed) < 0 {
+        if self.borrow.load(Ordering::Relaxed) < 0 && !self.bring_back() {
             return None;
         }
         // SAFETY: as in `peek`.
@@ -2777,6 +2890,49 @@ mod tests {
         let held = c.borrow_mut();
         assert!(!c.watch() && !c.is_watched());
         drop(held);
+    }
+
+    #[test]
+    fn a_value_that_is_away_is_asked_for() {
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        fn one(_: usize) {
+            ASKED.fetch_add(1, Ordering::Relaxed);
+        }
+        register_away(one, || ());
+        let asked = || ASKED.swap(0, Ordering::Relaxed);
+        let c = GilCell::new(vec![1]);
+        assert!(!c.send_away() && !c.is_away());
+        if !c.watch() {
+            // (Another test has shared the cells.)
+            return;
+        }
+        {
+            let _held = c.borrow();
+            assert!(!c.send_away());
+        }
+        for read in [true, false] {
+            assert!(c.send_away() && c.send_away() && c.is_away() && c.is_watched());
+            assert_eq!(asked(), 0);
+            // SAFETY: nothing else has the cell.
+            assert_eq!(unsafe { c.peek_as_it_is() }, Some(&vec![1]));
+            assert!(c.is_away());
+            if read {
+                assert_eq!(*c.borrow(), [1]);
+                assert!(c.is_watched());
+            } else {
+                *c.borrow_mut() = vec![1];
+                assert!(!c.is_watched() && c.watch());
+            }
+            assert_eq!(asked(), 1);
+        }
+        assert!(c.send_away());
+        // SAFETY: as above.
+        assert!(unsafe { c.peek() }.is_some() && asked() == 1 && !c.is_away());
+        assert!(c.send_away());
+        // SAFETY: as above.
+        assert!(unsafe { c.peek_mut() }.is_some() && asked() == 1 && !c.is_watched());
+        assert!(c.watch() && c.send_away() && c.end_away() && !c.end_away());
+        assert!(c.send_away() && c.unwatch() && !c.is_watched() && asked() == 0);
     }
 
     #[test]

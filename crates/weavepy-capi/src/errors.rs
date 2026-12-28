@@ -291,6 +291,33 @@ pub(crate) fn clear_end_of_sequence() -> bool {
     ends
 }
 
+/// Clear the pending exception if it's a `StopIteration` with no value, which
+/// says no more than a null pointer alone does. `false`, with everything as
+/// it was, for another, or none.
+pub(crate) fn clear_plain_stop() -> bool {
+    let slot = crate::pystate::current_exception_slot();
+    // SAFETY: the thread's own slot, whose exception lives while it's there;
+    // its reference leaves with it.
+    unsafe {
+        let p = *slot;
+        if p.is_null() || !ptr::eq((*p).ob_type.cast(), PyExc_StopIteration) {
+            return false;
+        }
+        *slot = ptr::null_mut();
+        if !keep_cleared(p) {
+            *slot = p;
+            return false;
+        }
+        // (It has just been put there.)
+        let kept = &mut *kept_slot((*p).ob_type.cast());
+        if kept.text.is_some() {
+            raise_again(kept);
+            return false;
+        }
+    }
+    true
+}
+
 /// Exceptions of the built-in classes that were raised and cleared with
 /// nothing else referring to them, each with C's one reference, to be raised
 /// again: a loop that tries something and clears the error (a missing key, or
@@ -392,6 +419,37 @@ pub(crate) unsafe fn raise_kept(ty: *mut PyObject, text: Option<&[u8]>) -> bool 
     {
         return false;
     }
+    unsafe { raise_again(kept) };
+    true
+}
+
+/// [`raise_kept`] with another text: the one that was kept for `ty(...)`
+/// says `text` from now on.
+///
+/// # Safety
+/// As [`raise_kept`]'s.
+unsafe fn raise_reworded(ty: *mut PyObject, text: weavepy_vm::shared_value::SharedStr) -> bool {
+    // SAFETY: see `Kept`.
+    let kept = unsafe { &mut *kept_slot(ty) };
+    if kept.exc.is_null() || kept.ty != ty || weavepy_vm::gil::free_threading_enabled() {
+        return false;
+    }
+    let Object::Instance(inst) = (unsafe { crate::object::clone_object(kept.exc) }) else {
+        return false;
+    };
+    if !inst.exception_reworded(Object::Str(text)) {
+        return false;
+    }
+    drop(inst);
+    unsafe { raise_again(kept) };
+    true
+}
+
+/// Raise what `kept` holds.
+///
+/// # Safety
+/// As [`raise_kept`]'s; there is one.
+unsafe fn raise_again(kept: &mut Kept) {
     let p = std::mem::replace(&mut kept.exc, ptr::null_mut());
     if let Some(note) = unsafe { crate::object::raised_note(p) } {
         *note = 1;
@@ -402,7 +460,6 @@ pub(crate) unsafe fn raise_kept(ty: *mut PyObject, text: Option<&[u8]>) -> bool 
     if !old.is_null() {
         unsafe { crate::object::Py_DecRef(old) };
     }
-    true
 }
 
 /// The message of the last `AttributeError` that [`raise_missing`] raised:
@@ -420,42 +477,39 @@ static LAST_MISSING: crate::lock::GilMutex<LastMissing> = crate::lock::GilMutex:
     text: String::new(),
 });
 
-/// Raise the `AttributeError` for `name`, which `obj` lacks: a proxy, or a
-/// class with a `__getattr__` in C, gets one for each name that it passes on,
-/// and clears it (see [`Kept`]). `key` is the name's text.
-///
-/// # Safety
-/// `name` is a live `str`; called under the GIL.
-pub(crate) unsafe fn raise_missing(obj: &Object, name: *mut PyObject, key: &str) {
+/// Raise the `AttributeError` for `name`, a string whose text is `key`, which
+/// the instance `obj` lacks: a proxy, or a class with a `__getattr__` in C,
+/// gets one for each name that it passes on, and compiled code one for each
+/// `getattr` with a default, and clears it (see [`Kept`]).
+pub(crate) fn raise_missing(obj: &Object, name: &Object, key: &str) {
     let ver = weavepy_vm::class_stamp(obj);
     let ty = unsafe { PyExc_AttributeError };
-    if ver != 0 && !ty.is_null() {
-        let raised = LAST_MISSING.lock().is_ok_and(|last| {
-            last.ver == ver
-                && last.name == key
-                && unsafe { raise_kept(ty, Some(last.text.as_bytes())) }
+    if ver != 0 && !ty.is_null() && !weavepy_vm::gil::free_threading_enabled() {
+        let raised = LAST_MISSING.lock().is_ok_and(|mut last| {
+            if last.ver == ver && last.name == key {
+                return unsafe { raise_kept(ty, Some(last.text.as_bytes())) };
+            }
+            let text = weavepy_vm::error::attribute_error_text(obj, key);
+            last.ver = ver;
+            last.name.clear();
+            last.name.push_str(key);
+            last.text.clear();
+            last.text.push_str(&text);
+            unsafe { raise_kept(ty, Some(text.as_bytes())) || raise_reworded(ty, text) }
         });
         if raised {
             let slot = crate::pystate::current_exception_slot();
             // SAFETY: the thread's own slot, just filled.
             if let Object::Instance(exc) = unsafe { crate::object::clone_object(*slot) } {
-                weavepy_vm::attribute_error_about(&exc, obj, || unsafe {
-                    crate::object::clone_object(name)
+                weavepy_vm::attribute_error_about(&exc, obj, || match name {
+                    Object::Str(_) => name.clone(),
+                    _ => Object::from_str(key),
                 });
             }
             return;
         }
     }
-    let err = weavepy_vm::error::attribute_error_named(obj, key);
-    if ver != 0 && !weavepy_vm::gil::free_threading_enabled() {
-        if let (RuntimeError::PyException(pe), Ok(mut last)) = (&err, LAST_MISSING.lock()) {
-            last.ver = ver;
-            last.name.clear();
-            last.name.push_str(key);
-            last.text = pe.message();
-        }
-    }
-    set_pending_from_runtime(err);
+    set_pending_from_runtime(weavepy_vm::error::attribute_error_named(obj, key));
 }
 
 /// Raise `cls(msg)`, `cls` the built-in exception that C knows as `ty`: the
@@ -647,6 +701,14 @@ pub fn set_type_error(msg: impl Into<String>) {
 pub fn set_recursion_error(msg: impl Into<String>) {
     set_pending(
         Some(builtin_types().recursion_error.clone()),
+        Object::from_str(msg.into()),
+    );
+}
+
+/// Set a `SystemError`.
+pub(crate) fn set_pending_system_error(msg: impl Into<String>) {
+    set_pending(
+        Some(builtin_types().system_error.clone()),
         Object::from_str(msg.into()),
     );
 }
@@ -1101,6 +1163,9 @@ pub unsafe extern "C" fn PyErr_SetObject(ty: *mut PyObject, value: *mut PyObject
                 return;
             }
         }
+    }
+    if ptr::eq(value, crate::singletons::none_ptr()) && unsafe { raise_kept(ty, None) } {
+        return;
     }
     let Some(cls) = class_to_raise(ty) else {
         return;

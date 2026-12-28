@@ -360,7 +360,7 @@ impl BuiltinTypes {
                 Object::Builtin(Rc::new(BuiltinFn {
                     name: "__new__",
                     binds_instance: false,
-                    call: Box::new(proxy_new),
+                    call: crate::plain_args::call("__new__", proxy_new),
                     call_kw: None,
                 })),
             );
@@ -569,8 +569,8 @@ impl BuiltinTypes {
                 Object::Builtin(Rc::new(BuiltinFn {
                     name: "__new__",
                     binds_instance: false,
-                    call: Box::new(move |args| build_ns(args, &[])),
-                    call_kw: Some(Box::new(build_ns)),
+                    call: crate::plain_args::call("__new__", move |args| build_ns(args, &[])),
+                    call_kw: Some(crate::plain_args::call_kw("__new__", build_ns)),
                 })),
             );
             // CPython tp_name is "types.SimpleNamespace"; pickle's
@@ -588,7 +588,7 @@ impl BuiltinTypes {
                 Object::Builtin(Rc::new(BuiltinFn {
                     name: "__reduce__",
                     binds_instance: true,
-                    call: Box::new(crate::builtins::namespace_reduce),
+                    call: crate::plain_args::call("__reduce__", crate::builtins::namespace_reduce),
                     call_kw: None,
                 })),
             );
@@ -597,7 +597,10 @@ impl BuiltinTypes {
                 Object::Builtin(Rc::new(BuiltinFn {
                     name: "__reduce_ex__",
                     binds_instance: true,
-                    call: Box::new(crate::builtins::namespace_reduce),
+                    call: crate::plain_args::call(
+                        "__reduce_ex__",
+                        crate::builtins::namespace_reduce,
+                    ),
                     call_kw: None,
                 })),
             );
@@ -639,7 +642,7 @@ impl BuiltinTypes {
                 crate::object::BuiltinFn {
                     name: "__class_getitem__",
                     binds_instance: true,
-                    call: Box::new(crate::union_class_getitem),
+                    call: crate::plain_args::call("__class_getitem__", crate::union_class_getitem),
                     call_kw: None,
                 },
             )))),
@@ -2327,7 +2330,7 @@ fn install_gen_name_getsets(ty: &Rc<TypeObject>, kind: &'static str) {
                 Object::Builtin(Rc::new(BuiltinFn {
                     name: attr,
                     binds_instance: true,
-                    call: Box::new(f),
+                    call: crate::plain_args::call(attr, f),
                     call_kw: None,
                 })),
                 Object::None,
@@ -2376,7 +2379,7 @@ fn install_frame_getsets(frame_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "f_locals",
             binds_instance: true,
-            call: Box::new(get_f_locals),
+            call: crate::plain_args::call("f_locals", get_f_locals),
             call_kw: None,
         })),
         Object::None,
@@ -2451,7 +2454,7 @@ fn install_function_methods(function_: &Rc<TypeObject>) {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: attr,
                 binds_instance: true,
-                call: Box::new(f),
+                call: crate::plain_args::call(attr, f),
                 call_kw: None,
             })),
             Object::None,
@@ -2560,7 +2563,7 @@ fn install_get(ty: &Rc<TypeObject>, get: fn(&[Object]) -> Result<Object, Runtime
     let get = Object::Builtin(Rc::new(BuiltinFn {
         name: "__get__",
         binds_instance: true,
-        call: Box::new(get),
+        call: crate::plain_args::call("__get__", get),
         call_kw: None,
     }));
     crate::descr_registry::register(
@@ -2607,7 +2610,7 @@ fn install_classmethod_descriptor_get(ty: &Rc<TypeObject>) {
     let get = Object::Builtin(Rc::new(BuiltinFn {
         name: "__get__",
         binds_instance: true,
-        call: Box::new(cmd_get),
+        call: crate::plain_args::call("__get__", cmd_get),
         call_kw: None,
     }));
     crate::descr_registry::register(
@@ -2712,7 +2715,7 @@ fn install_member_descriptor_methods(member_: &Rc<TypeObject>) {
             Object::Builtin(Rc::new(BuiltinFn {
                 name,
                 binds_instance: true,
-                call: Box::new(f),
+                call: crate::plain_args::call(name, f),
                 call_kw: None,
             })),
         );
@@ -2736,7 +2739,7 @@ fn install_descriptor_init(ty: &Rc<TypeObject>, is_static: bool) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(call),
+            call: crate::plain_args::call("__init__", call),
             call_kw: None,
         })),
     );
@@ -2770,7 +2773,7 @@ fn install_super_methods(super_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(crate::builtins::super_init_impl),
+            call: crate::plain_args::call("__init__", crate::builtins::super_init_impl),
             call_kw: None,
         })),
     );
@@ -2779,7 +2782,7 @@ fn install_super_methods(super_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__get__",
             binds_instance: true,
-            call: Box::new(crate::builtins::super_descr_get_impl),
+            call: crate::plain_args::call("__get__", crate::builtins::super_descr_get_impl),
             call_kw: None,
         })),
     );
@@ -2788,7 +2791,7 @@ fn install_super_methods(super_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__repr__",
             binds_instance: true,
-            call: Box::new(super_repr),
+            call: crate::plain_args::call("__repr__", super_repr),
             call_kw: None,
         })),
     );
@@ -2812,7 +2815,9 @@ fn install_module_init(module_: &Rc<TypeObject>) {
             )));
         }
         let name = match args.get(1) {
-            Some(Object::Str(s)) => Object::Str(s.clone()),
+            Some(name) if crate::builtins::text_of(name).is_some() => {
+                crate::plain_args::plain(name)
+            }
             Some(_) => {
                 return Err(crate::error::type_error(
                     "module.__init__() argument 1 must be str".to_owned(),
@@ -2838,7 +2843,7 @@ fn install_module_init(module_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(module_init),
+            call: crate::plain_args::call("__init__", module_init),
             call_kw: None,
         })),
     );
@@ -3008,7 +3013,7 @@ fn install_module_methods(module_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name,
             binds_instance: true,
-            call: Box::new(f),
+            call: crate::plain_args::call(name, f),
             call_kw: None,
         }))
     }
@@ -3288,7 +3293,7 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__hash__",
             binds_instance: true,
-            call: Box::new(object_hash),
+            call: crate::plain_args::call("__hash__", object_hash),
             call_kw: None,
         })),
     );
@@ -3300,7 +3305,7 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(object_init),
+            call: crate::plain_args::call("__init__", object_init),
             call_kw: None,
         })),
     );
@@ -3388,7 +3393,7 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
     let setattr = Rc::new(BuiltinFn {
         name: "__setattr__",
         binds_instance: true,
-        call: Box::new(object_setattr),
+        call: crate::plain_args::call("__setattr__", object_setattr),
         call_kw: None,
     });
     crate::leaf_builtins::register_fast(&setattr, object_setattr_fast);
@@ -3405,7 +3410,7 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__delattr__",
             binds_instance: true,
-            call: Box::new(object_delattr),
+            call: crate::plain_args::call("__delattr__", object_delattr),
             call_kw: None,
         })),
     );
@@ -3456,19 +3461,19 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "__class__",
                 binds_instance: true,
-                call: Box::new(object_class_get),
+                call: crate::plain_args::call("__class__", object_class_get),
                 call_kw: None,
             })),
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "__class__",
                 binds_instance: true,
-                call: Box::new(object_class_set),
+                call: crate::plain_args::call("__class__", object_class_set),
                 call_kw: None,
             })),
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "__class__",
                 binds_instance: true,
-                call: Box::new(object_class_set),
+                call: crate::plain_args::call("__class__", object_class_set),
                 call_kw: None,
             })),
             Object::None,
@@ -3493,7 +3498,7 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
         Object::ClassMethod(MethodWrapper::new(Object::Builtin(Rc::new(BuiltinFn {
             name: "__init_subclass__",
             binds_instance: true,
-            call: Box::new(object_no_op),
+            call: crate::plain_args::call("__init_subclass__", object_no_op),
             call_kw: None,
         })))),
     );
@@ -3509,7 +3514,7 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
         Object::ClassMethod(MethodWrapper::new(Object::Builtin(Rc::new(BuiltinFn {
             name: "__subclasshook__",
             binds_instance: true,
-            call: Box::new(object_subclasshook),
+            call: crate::plain_args::call("__subclasshook__", object_subclasshook),
             call_kw: None,
         })))),
     );
@@ -3534,7 +3539,7 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: ".object_reduce_ex",
             binds_instance: true,
-            call: Box::new(object_reduce_ex_sentinel),
+            call: crate::plain_args::call(".object_reduce_ex", object_reduce_ex_sentinel),
             call_kw: None,
         })),
     );
@@ -3543,7 +3548,7 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: ".object_reduce",
             binds_instance: true,
-            call: Box::new(object_reduce_sentinel),
+            call: crate::plain_args::call(".object_reduce", object_reduce_sentinel),
             call_kw: None,
         })),
     );
@@ -3618,7 +3623,7 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
     let getattribute = Rc::new(BuiltinFn {
         name: ".object_getattribute",
         binds_instance: true,
-        call: Box::new(object_getattribute_sentinel),
+        call: crate::plain_args::call(".object_getattribute", object_getattribute_sentinel),
         call_kw: None,
     });
     crate::leaf_builtins::register_fast(&getattribute, object_getattribute_fast);
@@ -4099,19 +4104,19 @@ pub fn install_type_dunders(type_: &Rc<TypeObject>) {
             Object::Builtin(Rc::new(BuiltinFn {
                 name,
                 binds_instance: true,
-                call: Box::new(get),
+                call: crate::plain_args::call(name, get),
                 call_kw: None,
             })),
             Object::Builtin(Rc::new(BuiltinFn {
                 name,
                 binds_instance: true,
-                call: Box::new(set),
+                call: crate::plain_args::call(name, set),
                 call_kw: None,
             })),
             Object::Builtin(Rc::new(BuiltinFn {
                 name,
                 binds_instance: true,
-                call: Box::new(del),
+                call: crate::plain_args::call(name, del),
                 call_kw: None,
             })),
             Object::None,
@@ -4189,7 +4194,7 @@ pub fn install_type_dunders(type_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__setattr__",
             binds_instance: true,
-            call: Box::new(type_setattr),
+            call: crate::plain_args::call("__setattr__", type_setattr),
             call_kw: None,
         })),
     );
@@ -4198,7 +4203,7 @@ pub fn install_type_dunders(type_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__delattr__",
             binds_instance: true,
-            call: Box::new(type_delattr),
+            call: crate::plain_args::call("__delattr__", type_delattr),
             call_kw: None,
         })),
     );
@@ -4207,7 +4212,7 @@ pub fn install_type_dunders(type_: &Rc<TypeObject>) {
         Object::StaticMethod(MethodWrapper::new(Object::Builtin(Rc::new(BuiltinFn {
             name: "__new__",
             binds_instance: true,
-            call: Box::new(type_new_sentinel),
+            call: crate::plain_args::call("__new__", type_new_sentinel),
             call_kw: None,
         })))),
     );
@@ -4216,7 +4221,7 @@ pub fn install_type_dunders(type_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(type_init),
+            call: crate::plain_args::call("__init__", type_init),
             call_kw: None,
         })),
     );
@@ -4424,7 +4429,7 @@ fn install_os_error_init(os_error: &Rc<TypeObject>) {
     let init = Rc::new(BuiltinFn {
         name: "__init__",
         binds_instance: true,
-        call: Box::new(oserror_init),
+        call: crate::plain_args::call("__init__", oserror_init),
         call_kw: None,
     });
     OS_ERROR_INIT.store(
@@ -4440,7 +4445,7 @@ fn install_os_error_init(os_error: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__str__",
             binds_instance: true,
-            call: Box::new(oserror_str),
+            call: crate::plain_args::call("__str__", oserror_str),
             call_kw: None,
         })),
     );
@@ -4750,7 +4755,7 @@ fn install_unicode_error_dunders(ty: &Rc<TypeObject>, kind: UnicodeErrorKind) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(init),
+            call: crate::plain_args::call("__init__", init),
             call_kw: None,
         })),
     );
@@ -4759,7 +4764,7 @@ fn install_unicode_error_dunders(ty: &Rc<TypeObject>, kind: UnicodeErrorKind) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__str__",
             binds_instance: true,
-            call: Box::new(str_fn),
+            call: crate::plain_args::call("__str__", str_fn),
             call_kw: None,
         })),
     );
@@ -4912,7 +4917,7 @@ fn install_syntax_error_dunders(syntax_error: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(syntaxerror_init),
+            call: crate::plain_args::call("__init__", syntaxerror_init),
             call_kw: None,
         })),
     );
@@ -4922,7 +4927,7 @@ fn install_syntax_error_dunders(syntax_error: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__str__",
             binds_instance: true,
-            call: Box::new(syntaxerror_str),
+            call: crate::plain_args::call("__str__", syntaxerror_str),
             call_kw: None,
         })),
     );
@@ -5413,8 +5418,8 @@ fn install_exception_str_repr(base_exception: &Rc<TypeObject>) {
     let init = Rc::new(BuiltinFn {
         name: "__init__",
         binds_instance: true,
-        call: Box::new(exc_init),
-        call_kw: Some(Box::new(exc_init_kw)),
+        call: crate::plain_args::call("__init__", exc_init),
+        call_kw: Some(crate::plain_args::call_kw("__init__", exc_init_kw)),
     });
     EXC_INIT.store(
         Rc::as_ptr(&init) as usize,
@@ -5429,7 +5434,7 @@ fn install_exception_str_repr(base_exception: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__setstate__",
             binds_instance: true,
-            call: Box::new(exc_setstate),
+            call: crate::plain_args::call("__setstate__", exc_setstate),
             call_kw: None,
         })),
     );
@@ -5438,14 +5443,14 @@ fn install_exception_str_repr(base_exception: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__reduce__",
             binds_instance: true,
-            call: Box::new(exc_reduce),
+            call: crate::plain_args::call("__reduce__", exc_reduce),
             call_kw: None,
         })),
     );
     let str_fn = Rc::new(BuiltinFn {
         name: "__str__",
         binds_instance: true,
-        call: Box::new(exc_str),
+        call: crate::plain_args::call("__str__", exc_str),
         call_kw: None,
     });
     BASE_EXC_STR.store(
@@ -5461,7 +5466,7 @@ fn install_exception_str_repr(base_exception: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__repr__",
             binds_instance: true,
-            call: Box::new(exc_repr),
+            call: crate::plain_args::call("__repr__", exc_repr),
             call_kw: None,
         })),
     );
@@ -5470,7 +5475,7 @@ fn install_exception_str_repr(base_exception: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "add_note",
             binds_instance: true,
-            call: Box::new(exc_add_note),
+            call: crate::plain_args::call("add_note", exc_add_note),
             call_kw: None,
         })),
     );
@@ -5479,7 +5484,7 @@ fn install_exception_str_repr(base_exception: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "with_traceback",
             binds_instance: true,
-            call: Box::new(exc_with_traceback),
+            call: crate::plain_args::call("with_traceback", exc_with_traceback),
             call_kw: None,
         })),
     );
@@ -5691,7 +5696,7 @@ fn install_exception_group_init(base: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(eg_init),
+            call: crate::plain_args::call("__init__", eg_init),
             call_kw: None,
         })),
     );
@@ -5700,7 +5705,7 @@ fn install_exception_group_init(base: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__str__",
             binds_instance: true,
-            call: Box::new(eg_str),
+            call: crate::plain_args::call("__str__", eg_str),
             call_kw: None,
         })),
     );
@@ -5709,7 +5714,7 @@ fn install_exception_group_init(base: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__repr__",
             binds_instance: true,
-            call: Box::new(eg_repr),
+            call: crate::plain_args::call("__repr__", eg_repr),
             call_kw: None,
         })),
     );
@@ -5718,7 +5723,7 @@ fn install_exception_group_init(base: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "derive",
             binds_instance: true,
-            call: Box::new(eg_derive),
+            call: crate::plain_args::call("derive", eg_derive),
             call_kw: None,
         })),
     );
@@ -5727,7 +5732,7 @@ fn install_exception_group_init(base: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "split",
             binds_instance: true,
-            call: Box::new(eg_split),
+            call: crate::plain_args::call("split", eg_split),
             call_kw: None,
         })),
     );
@@ -5736,7 +5741,7 @@ fn install_exception_group_init(base: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "subgroup",
             binds_instance: true,
-            call: Box::new(eg_subgroup),
+            call: crate::plain_args::call("subgroup", eg_subgroup),
             call_kw: None,
         })),
     );
@@ -5749,7 +5754,7 @@ fn install_exception_group_init(base: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__new__",
             binds_instance: true,
-            call: Box::new(eg_new),
+            call: crate::plain_args::call("__new__", eg_new),
             call_kw: None,
         })),
     );
@@ -6739,8 +6744,8 @@ fn install_mutable_container_init(bt: &BuiltinTypes) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(dict_init),
-            call_kw: Some(Box::new(dict_init_kw)),
+            call: crate::plain_args::call("__init__", dict_init),
+            call_kw: Some(crate::plain_args::call_kw("__init__", dict_init_kw)),
         })),
     );
     bt.list_.dict.borrow_mut().insert(
@@ -6748,7 +6753,7 @@ fn install_mutable_container_init(bt: &BuiltinTypes) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(list_init),
+            call: crate::plain_args::call("__init__", list_init),
             call_kw: None,
         })),
     );
@@ -6757,7 +6762,7 @@ fn install_mutable_container_init(bt: &BuiltinTypes) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(set_init),
+            call: crate::plain_args::call("__init__", set_init),
             call_kw: None,
         })),
     );
@@ -6769,8 +6774,11 @@ fn install_mutable_container_init(bt: &BuiltinTypes) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(crate::builtins::bytearray_init),
-            call_kw: Some(Box::new(crate::builtins::bytearray_init_kw)),
+            call: crate::plain_args::call("__init__", crate::builtins::bytearray_init),
+            call_kw: Some(crate::plain_args::call_kw(
+                "__init__",
+                crate::builtins::bytearray_init_kw,
+            )),
         })),
     );
 }
@@ -6790,7 +6798,7 @@ fn install_numeric_class_methods(bt: &BuiltinTypes) {
         let builtin = Object::Builtin(Rc::new(BuiltinFn {
             name,
             binds_instance: true,
-            call: Box::new(f),
+            call: crate::plain_args::call(name, f),
             call_kw: None,
         }));
         // Wrap as `classmethod` so descriptor binding skips the
@@ -6810,8 +6818,8 @@ fn install_numeric_class_methods(bt: &BuiltinTypes) {
         let builtin = Object::Builtin(Rc::new(BuiltinFn {
             name,
             binds_instance: true,
-            call: Box::new(move |args| f(args, &[])),
-            call_kw: Some(Box::new(f)),
+            call: crate::plain_args::call(name, move |args| f(args, &[])),
+            call_kw: Some(crate::plain_args::call_kw(name, f)),
         }));
         let cm = Object::ClassMethod(MethodWrapper::new(builtin));
         ty.dict
@@ -6881,7 +6889,7 @@ fn install_numeric_class_methods(bt: &BuiltinTypes) {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "__hash__",
                 binds_instance: true,
-                call: Box::new(value_hash),
+                call: crate::plain_args::call("__hash__", value_hash),
                 call_kw: None,
             })),
         );
@@ -6913,7 +6921,7 @@ fn install_numeric_class_methods(bt: &BuiltinTypes) {
             Object::Builtin(Rc::new(BuiltinFn {
                 name,
                 binds_instance: true,
-                call: Box::new(f),
+                call: crate::plain_args::call(name, f),
                 call_kw: None,
             })),
         );

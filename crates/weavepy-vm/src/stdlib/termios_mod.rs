@@ -63,7 +63,10 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
                 Object::Builtin(Rc::new(BuiltinFn {
                     name: Box::leak(name.to_owned().into_boxed_str()),
                     binds_instance: false,
-                    call: Box::new(body),
+                    call: crate::plain_args::call(
+                        Box::leak(name.to_owned().into_boxed_str()),
+                        body,
+                    ),
                     call_kw: None,
                 })),
             );

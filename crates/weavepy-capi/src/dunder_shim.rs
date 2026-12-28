@@ -1189,6 +1189,10 @@ fn iter_step(
     let self_p = slf.ptr();
     let raw = crate::interp::ensure_active_released(|| unsafe { func(self_p) });
     if raw.is_null() {
+        if crate::errors::clear_plain_stop() {
+            crate::interp::release_drops();
+            return Ok(None);
+        }
         let raised = crate::errors::take_pending().map(crate::errors::to_runtime_error);
         crate::interp::release_drops();
         return raised.map_or(Ok(None), Err);

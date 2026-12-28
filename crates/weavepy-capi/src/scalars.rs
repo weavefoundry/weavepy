@@ -270,27 +270,6 @@ pub(crate) unsafe fn keep(p: *mut PyObject) -> bool {
     SPARES.push(p)
 }
 
-/// Let go of `p`, which C has no reference to, if it's the mirror of a
-/// number: false, with nothing done, for anything else. A pinned one stays.
-///
-/// # Safety
-/// `p` must be an object whose count has reached zero, and not be used
-/// afterwards if this returns true.
-#[inline]
-pub(crate) unsafe fn release(p: *mut PyObject) -> bool {
-    if !is_number_type(unsafe { (*p).ob_type })
-        || !crate::object::is_weavepy_owned(p)
-        || mirror::watch_enabled()
-    {
-        return false;
-    }
-    crate::argparse::drop_tethered(p);
-    if !unsafe { (*prefix_of(p)).scalar_pinned } && !unsafe { keep(p) } {
-        unsafe { mirror::free_mirror(p) };
-    }
-    true
-}
-
 /// An exact `int` of one digit or an exact `float`, as its C struct has it.
 #[derive(Clone, Copy)]
 pub(crate) enum Number {
@@ -370,6 +349,71 @@ pub(crate) unsafe fn binop(a: *mut PyObject, b: *mut PyObject, op: BinOp) -> Opt
         _ => return None,
     };
     (!r.is_nan()).then(|| float_out(r))
+}
+
+/// [`compare`] of two tuples by their items, as far as those are the same
+/// objects, or are numbers, strings, `None`, or tuples of them. `None` for
+/// anything else.
+///
+/// # Safety
+/// `a` and `b` must be live objects.
+pub(crate) unsafe fn compare_tuples(
+    a: *mut PyObject,
+    b: *mut PyObject,
+    op: c_int,
+    depth: usize,
+) -> Option<bool> {
+    let tuple =
+        |p: *mut PyObject| unsafe { std::ptr::eq((*p).ob_type, types::PyTuple_Type.as_ptr()) };
+    if depth == 0 || !tuple(a) || !tuple(b) {
+        return None;
+    }
+    let (x, y) = unsafe { (crate::bare::pointers(a), crate::bare::pointers(b)) };
+    let none = crate::singletons::none_ptr();
+    for (&p, &q) in x.iter().zip(y) {
+        if p.is_null() || q.is_null() {
+            return None;
+        }
+        if p == q {
+            continue;
+        }
+        let same = if p == none || q == none {
+            let other = if p == none { q } else { p };
+            if !unsafe { is_plain(other) } {
+                return None;
+            }
+            false
+        } else {
+            let either =
+                |op| unsafe { compare(p, q, op).or_else(|| compare_tuples(p, q, op, depth - 1)) };
+            either(2)?
+        };
+        if same {
+            continue;
+        }
+        return match op {
+            2 => Some(false),
+            3 => Some(true),
+            _ => unsafe { compare(p, q, op).or_else(|| compare_tuples(p, q, op, depth - 1)) },
+        };
+    }
+    let (x, y) = (x.len(), y.len());
+    Some(match op {
+        0 => x < y,
+        1 => x <= y,
+        2 => x == y,
+        3 => x != y,
+        4 => x > y,
+        5 => x >= y,
+        _ => return None,
+    })
+}
+
+/// Whether `p` is an exact string or number, which `None` never equals.
+#[inline]
+unsafe fn is_plain(p: *mut PyObject) -> bool {
+    let ty = unsafe { (*p).ob_type };
+    std::ptr::eq(ty, types::PyUnicode_Type.as_ptr()) || is_number_type(ty)
 }
 
 /// The answer of the comparison `op` (`Py_LT` and so on) of two small

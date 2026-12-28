@@ -49,7 +49,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
                 let f = Object::Builtin(Rc::new(BuiltinFn {
                     name: $name,
                     binds_instance: false,
-                    call: Box::new($f),
+                    call: crate::plain_args::call($name, $f),
                     call_kw: None,
                 }));
                 // Attribute `__module__ == "_operator"` (CPython's C module)
@@ -292,7 +292,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         let compare_digest_fn = Object::Builtin(Rc::new(BuiltinFn {
             name: "_compare_digest",
             binds_instance: false,
-            call: Box::new(compare_digest),
+            call: crate::plain_args::call("_compare_digest", compare_digest),
             call_kw: None,
         }));
         crate::descr_registry::register_module(&compare_digest_fn, "_operator");
@@ -685,7 +685,7 @@ fn attrgetter_call(args: &[Object]) -> Result<Object, RuntimeError> {
         };
         let mut results = Vec::with_capacity(attrs.len());
         for attr in attrs.iter() {
-            let Object::Str(path) = attr else {
+            let Some(Object::Str(path)) = crate::builtins::text_of(attr) else {
                 return Err(type_error("attribute name must be a string"));
             };
             let mut cur = obj.clone();
@@ -1282,7 +1282,7 @@ fn methodcaller_call(args: &[Object]) -> Result<Object, RuntimeError> {
                 field(interp, slf, "_kwargs")?,
             ),
         };
-        let Object::Str(name) = &name else {
+        let Some(Object::Str(name)) = crate::builtins::text_of(&name) else {
             return Err(type_error("method name must be a string"));
         };
         let call_args: Vec<Object> = match &stored_args {

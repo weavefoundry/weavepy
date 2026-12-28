@@ -40,7 +40,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "fork_exec",
                 binds_instance: false,
-                call: Box::new(fork_exec),
+                call: crate::plain_args::call("fork_exec", fork_exec),
                 call_kw: None,
             })),
         );

@@ -44,7 +44,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
                 Object::Builtin(Rc::new(BuiltinFn {
                     name,
                     binds_instance: false,
-                    call: Box::new(f),
+                    call: crate::plain_args::call(name, f),
                     call_kw: None,
                 })),
             );
@@ -76,7 +76,7 @@ fn random_type() -> Rc<TypeObject> {
         let b = Rc::new(BuiltinFn {
             name,
             binds_instance: true,
-            call: Box::new(fn_),
+            call: crate::plain_args::call(name, fn_),
             call_kw: None,
         });
         // `random()` runs no Python code, so the dispatch loop and

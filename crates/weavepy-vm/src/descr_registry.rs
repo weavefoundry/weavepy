@@ -451,10 +451,10 @@ pub fn text_signature_of(obj: &Object) -> Option<&'static str> {
 // bridge attach a *reader* that consults the C field on each access,
 // so whatever the extension wrote after ready is served live.
 
-/// Decodes the current docstring behind `addr`, a C struct address
+/// Finds the current docstring behind `addr`, a C struct address
 /// whose meaning the installer fixed (`weavepy-capi` passes the
 /// `PyMethodDef` entry address and re-reads its `ml_doc`).
-pub type LiveDocReader = unsafe fn(usize) -> Option<String>;
+pub type LiveDocReader = unsafe fn(usize) -> Option<&'static std::ffi::CStr>;
 
 /// Per-object doc readers. PROCESS-GLOBAL for the same reason as
 /// [`BUILTIN_MODULE`]: the descriptor objects travel across threads
@@ -475,7 +475,53 @@ pub fn register_live_c_doc(obj: &Object, addr: usize, read: LiveDocReader) {
 pub fn live_c_doc_of(obj: &Object) -> Option<String> {
     let k = key(obj)?;
     let (addr, read) = *LIVE_C_DOC.read().get(&k)?;
-    unsafe { read(addr) }
+    unsafe { read(addr) }.map(|doc| doc.to_string_lossy().into_owned())
+}
+
+/// What `__doc__` shows of [`live_c_doc_of`] for `obj`, which is named
+/// `name`: `None` for an empty one. The string made for a text is kept with
+/// it, and good for as long as C has the same bytes there (`contextlib`
+/// reads the docstring of its function in every `with`).
+pub(crate) fn live_c_doc_shown(obj: &Object, name: &str) -> Option<Object> {
+    const WAYS: usize = 64;
+    /// The struct's address, the bytes read there, and what's shown.
+    type Kept = (usize, Vec<u8>, Object);
+    thread_local! {
+        static KEPT: crate::gil::ReleaseUnderGil<std::cell::RefCell<Vec<Option<Kept>>>> =
+            const { crate::gil::ReleaseUnderGil::new(std::cell::RefCell::new(Vec::new())) };
+    }
+    let k = key(obj)?;
+    let (addr, read) = *LIVE_C_DOC.read().get(&k)?;
+    let raw = unsafe { read(addr) }?;
+    let make = || {
+        crate::c_doc_without_signature(name, &raw.to_string_lossy())
+            .map_or(Object::None, Object::from_str)
+    };
+    let bytes = raw.to_bytes();
+    if bytes.len() > 4096 {
+        return Some(make());
+    }
+    let at = (addr >> 5) % WAYS;
+    let (shown, old) = KEPT
+        .try_with(|kept| {
+            let Ok(mut kept) = kept.try_borrow_mut() else {
+                return (make(), None);
+            };
+            if kept.is_empty() {
+                kept.resize_with(WAYS, || None);
+            }
+            if let Some((a, b, shown)) = &kept[at] {
+                if *a == addr && b == bytes {
+                    return (shown.clone(), None);
+                }
+            }
+            let shown = make();
+            let old = kept[at].replace((addr, bytes.to_vec(), shown.clone()));
+            (shown, old)
+        })
+        .unwrap_or_else(|_| (make(), None));
+    drop(old);
+    Some(shown)
 }
 
 /// Class-doc hook: given a class, returns the current `tp_doc` of the

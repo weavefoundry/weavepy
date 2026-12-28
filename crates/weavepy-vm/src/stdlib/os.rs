@@ -1183,7 +1183,7 @@ pub(super) fn builtin(
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }))
 }
@@ -1213,8 +1213,8 @@ pub(super) fn builtin_kw(
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(move |args| body(args, &[])),
-        call_kw: Some(Box::new(body)),
+        call: crate::plain_args::call(name, move |args| body(args, &[])),
+        call_kw: Some(crate::plain_args::call_kw(name, body)),
     }))
 }
 
@@ -3895,7 +3895,7 @@ fn scandir_method(
     let b = Rc::new(crate::object::BuiltinFn {
         name,
         binds_instance: true,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     });
     dict.insert(
@@ -7956,7 +7956,7 @@ where
         Object::Builtin(Rc::new(crate::object::BuiltinFn {
             name,
             binds_instance: true,
-            call: Box::new(body),
+            call: crate::plain_args::call(name, body),
             call_kw: None,
         })),
     );
@@ -7978,8 +7978,10 @@ where
         Object::Builtin(Rc::new(crate::object::BuiltinFn {
             name,
             binds_instance: true,
-            call: Box::new(move |args| body_pos(args, &[])),
-            call_kw: Some(Box::new(move |args, kwargs| body(args, kwargs))),
+            call: crate::plain_args::call(name, move |args| body_pos(args, &[])),
+            call_kw: Some(crate::plain_args::call_kw(name, move |args, kwargs| {
+                body(args, kwargs)
+            })),
         })),
     );
 }

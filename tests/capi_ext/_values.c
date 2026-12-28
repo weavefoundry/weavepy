@@ -1978,6 +1978,11 @@ values_api(PyObject *self, PyObject *const *args, Py_ssize_t n)
         r = PyDict_GetItemWithError(a, b);
         return PyBool_FromLong(r != NULL && r == PyDict_GetItemWithError(a, b));
     }
+    if (IS("dict_items_of")) {
+        /* The items of a list in a dictionary, by the macros. */
+        r = PyDict_GetItemWithError(a, b);
+        return r == NULL ? NULL : api_struct(r);
+    }
     if (IS("dict_poke")) {
         /* A list in a dictionary, written as the macros do through the
          * borrowed reference. */
@@ -3278,6 +3283,324 @@ static PyType_Spec full_spec = {
     "_values.Full", sizeof(spare), 0, Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, full_slots,
 };
 
+static PyMethodDef *values_table(void);
+
+/* A string with what the macros say of its form, so that one that isn't in
+ * the narrowest is found; anything else as it is. */
+static PyObject *
+text_form(PyObject *text)
+{
+    if (text == NULL || !PyUnicode_CheckExact(text)) return text;
+    return Py_BuildValue("(Niin)", text, (int)PyUnicode_KIND(text), (int)PyUnicode_IS_ASCII(text),
+                         PyUnicode_GET_LENGTH(text));
+}
+
+/* chars(name, a, b, c, i, j, k): the function of strings `name`. */
+static PyObject *
+values_chars(PyObject *Py_UNUSED(m), PyObject *args)
+{
+    const char *name;
+    PyObject *a, *b = Py_None, *c = Py_None;
+    Py_ssize_t i = 0, j = PY_SSIZE_T_MAX;
+    int k = 1;
+    if (!PyArg_ParseTuple(args, "sO|OOnni", &name, &a, &b, &c, &i, &j, &k)) return NULL;
+#define IS(s) (strcmp(name, s) == 0)
+#define COUNT(e, bad) do { Py_ssize_t r = (e); return r == (bad) && PyErr_Occurred() ? NULL : PyLong_FromSsize_t(r); } while (0)
+    if (IS("substring")) return text_form(PyUnicode_Substring(a, i, j));
+    if (IS("concat")) return text_form(PyUnicode_Concat(a, b));
+    if (IS("append")) {
+        PyObject *left = Py_NewRef(a);
+        PyUnicode_Append(&left, b);
+        return text_form(left);
+    }
+    if (IS("from_object")) return text_form(PyUnicode_FromObject(a));
+    if (IS("item")) return text_form(PySequence_GetItem(a, i));
+    if (IS("bytes_item")) return PySequence_GetItem(a, i);
+    if (IS("compare")) COUNT(PyUnicode_Compare(a, b), -1);
+    if (IS("rich")) return PyUnicode_RichCompare(a, b, k);
+    if (IS("with_ascii")) COUNT(PyUnicode_CompareWithASCIIString(a, PyBytes_AS_STRING(b)), -2);
+    if (IS("equal_utf8")) COUNT(PyUnicode_EqualToUTF8(a, PyBytes_AS_STRING(b)), -1);
+    if (IS("equal_utf8_n")) COUNT(PyUnicode_EqualToUTF8AndSize(a, PyBytes_AS_STRING(b), PyBytes_GET_SIZE(b)), -1);
+    if (IS("contains")) COUNT(PyUnicode_Contains(a, b), -1);
+    if (IS("identifier")) COUNT(PyUnicode_IsIdentifier(a), -1);
+    if (IS("find")) COUNT(PyUnicode_Find(a, b, i, j, k), -2);
+    if (IS("find_char")) COUNT(PyUnicode_FindChar(a, PyUnicode_READ_CHAR(b, 0), i, j, k), -2);
+    if (IS("tailmatch")) COUNT(PyUnicode_Tailmatch(a, b, i, j, k), -1);
+    if (IS("count")) COUNT(PyUnicode_Count(a, b, i, j), -1);
+    if (IS("split")) return PyUnicode_Split(a, b == Py_None ? NULL : b, i);
+    if (IS("rsplit")) return PyUnicode_RSplit(a, b == Py_None ? NULL : b, i);
+    if (IS("splitlines")) return PyUnicode_Splitlines(a, k);
+    if (IS("partition")) return k > 0 ? PyUnicode_Partition(a, b) : PyUnicode_RPartition(a, b);
+    if (IS("join")) return text_form(PyUnicode_Join(a == Py_None ? NULL : a, b));
+    if (IS("replace")) return text_form(PyUnicode_Replace(a, b, c, i));
+    /* The characters of `a` as units of `k` bytes, and a string of those. */
+    if (IS("units")) {
+        Py_ssize_t n = PyUnicode_GET_LENGTH(a), at;
+        char *room = PyMem_Malloc((n + 1) * k + 1), *data = room + i;
+        PyObject *made;
+        for (at = 0; at < n; at++) {
+            Py_UCS4 u = PyUnicode_READ_CHAR(a, at);
+            Py_UCS2 u2 = (Py_UCS2)u;
+            Py_UCS1 u1 = (Py_UCS1)u;
+            memcpy(data + at * k, k == 4 ? (void *)&u : k == 2 ? (void *)&u2 : (void *)&u1, k);
+        }
+        made = PyUnicode_FromKindAndData(k, data, n);
+        PyMem_Free(room);
+        return text_form(made);
+    }
+    if (IS("bad_kind")) return PyUnicode_FromKindAndData(k, "abcd", i);
+    if (IS("wide")) {
+        wchar_t room[8];
+        Py_ssize_t n, whole = PyUnicode_AsWideChar(a, NULL, 0);
+        wmemset(room, L'~', 8);
+        n = whole < 0 ? -1 : PyUnicode_AsWideChar(a, room, i);
+        if (n < 0) return NULL;
+        return Py_BuildValue("(nnN)", whole, n, PyUnicode_FromWideChar(room, 8));
+    }
+    if (IS("ucs4")) {
+        Py_UCS4 room[8], *copy;
+        PyObject *one;
+        memset(room, 1, sizeof room);
+        if (!PyUnicode_AsUCS4(a, room, i, k)) return NULL;
+        copy = PyUnicode_AsUCS4Copy(a);
+        one = PyUnicode_FromKindAndData(4, copy, PyUnicode_GET_LENGTH(a) + 1);
+        PyMem_Free(copy);
+        return Py_BuildValue("(NN)", PyUnicode_FromKindAndData(4, room, i), one);
+    }
+    /* A new string as wide as `a`, `j` long, with `b` copied to it at `i`, and
+     * the rest filled with the first character of `c`. */
+    if (IS("write")) {
+        PyObject *made = PyUnicode_New(j, PyUnicode_MAX_CHAR_VALUE(a));
+        Py_ssize_t n = PyUnicode_Fill(made, 0, j, PyUnicode_READ_CHAR(c, 0)), copied;
+        copied = n < 0 ? -1 : PyUnicode_CopyCharacters(made, i, b, 0, k);
+        if (copied < 0) { Py_DECREF(made); return NULL; }
+        return Py_BuildValue("(nnN)", n, copied, made);
+    }
+    /* `b` copied into `a`, which others have, and over it. */
+    if (IS("copy_into")) COUNT(PyUnicode_CopyCharacters(a, 0, b, i, 1), -1);
+    if (IS("fill_into")) COUNT(PyUnicode_Fill(a, i, 1, 'x'), -1);
+    if (IS("resize")) {
+        PyObject *made = PyUnicode_New(PyUnicode_GET_LENGTH(a), PyUnicode_MAX_CHAR_VALUE(a));
+        if (PyUnicode_CopyCharacters(made, 0, a, 0, PyUnicode_GET_LENGTH(a)) < 0
+            || PyUnicode_Resize(&made, i) < 0) return NULL;
+        if (i > PyUnicode_GET_LENGTH(a))
+            PyUnicode_Fill(made, PyUnicode_GET_LENGTH(a), i, '.');
+        return made;
+    }
+    /* A slice of `a` that is hashed, compared, and a key before the program
+     * has it. */
+    if (IS("used")) {
+        PyObject *part = PyUnicode_Substring(a, i, j), *d, *found;
+        if (part == NULL || (d = PyDict_New()) == NULL) return NULL;
+        if (PyObject_Hash(part) != PyObject_Hash(b) || PyDict_SetItem(d, part, Py_True) < 0
+            || !PyUnicode_Equal(part, b) || PyObject_RichCompareBool(part, b, Py_EQ) != 1)
+            return PyErr_Format(PyExc_AssertionError, "%R isn't %R", part, b);
+        found = Py_XNewRef(PyDict_GetItem(d, b));
+        return Py_BuildValue("(NNOO)", d, found, part, part);
+    }
+    /* A tuple of the items of the list `a`, by each of the ways there are. */
+    if (IS("tuples")) {
+        Py_ssize_t n = PyList_GET_SIZE(a), at;
+        PyObject *made = PyTuple_New(n), *other, *part;
+        for (at = 0; at < n; at++) PyTuple_SET_ITEM(made, at, Py_NewRef(PyList_GET_ITEM(a, at)));
+        other = PySequence_Tuple(a);
+        part = PyTuple_GetSlice(other, 1, n);
+        return Py_BuildValue("(NNNN)", made, other, part, PyList_AsTuple(a));
+    }
+#undef COUNT
+#undef IS
+    return PyErr_Format(PyExc_ValueError, "no %s", name);
+}
+
+/* seq(name, a, ...): the function of the API for it, on lists, tuples, and
+ * whatever else is given. Numbers are indexes. */
+static PyObject *
+values_seq(PyObject *Py_UNUSED(m), PyObject *const *args, Py_ssize_t n)
+{
+    const char *name = PyUnicode_AsUTF8(args[0]);
+    PyObject *a = args[1], *b = n > 2 ? args[2] : NULL, *c = n > 3 ? args[3] : NULL;
+    PyObject *d = n > 4 ? args[4] : NULL;
+    Py_ssize_t i = b && PyLong_CheckExact(b) ? PyLong_AsSsize_t(b) : 0;
+    Py_ssize_t j = c && PyLong_CheckExact(c) ? PyLong_AsSsize_t(c) : 0;
+#define IS(s) (strcmp(name, s) == 0)
+#define ANSWER(e) do { i = (e); return i == -1 && PyErr_Occurred() ? NULL : PyLong_FromSsize_t(i); } while (0)
+    /* A list or a tuple that C made: the items of `a`. */
+    if (IS("list_of") || IS("tuple_of")) {
+        int list = IS("list_of");
+        PyObject *items = PySequence_Fast(a, "no items"), *made;
+        if (items == NULL) return NULL;
+        n = PySequence_Fast_GET_SIZE(items);
+        made = list ? PyList_New(n) : PyTuple_New(n);
+        for (i = 0; made && i < n; i++) {
+            PyObject *item = Py_NewRef(PySequence_Fast_GET_ITEM(items, i));
+            if (list) PyList_SET_ITEM(made, i, item); else PyTuple_SET_ITEM(made, i, item);
+        }
+        Py_DECREF(items);
+        return made;
+    }
+    /* What the macros see of the list `a`. */
+    if (IS("items")) {
+        PyObject *t = PyTuple_New(PyList_GET_SIZE(a));
+        for (i = 0; t && i < PyList_GET_SIZE(a); i++)
+            PyTuple_SET_ITEM(t, i, Py_NewRef(PyList_GET_ITEM(a, i)));
+        return t;
+    }
+    /* Calls `a` `i` times and lets go of what it returns, alone or in a
+     * container of the kind `j`. */
+    if (IS("over")) {
+        Py_ssize_t k;
+        for (k = 0; k < i; k++) {
+            PyObject *at = PyLong_FromSsize_t(k), *r = PyObject_CallOneArg(a, at), *box = NULL;
+            Py_DECREF(at);
+            if (r == NULL) return NULL;
+            if (j == 1 && (box = PyList_New(1))) PyList_SET_ITEM(box, 0, Py_NewRef(r));
+            if (j == 2 && (box = PyTuple_New(1))) PyTuple_SET_ITEM(box, 0, Py_NewRef(r));
+            if (j == 3 && (box = PySet_New(NULL))) PySet_Add(box, r);
+            if (j == 4 && (box = PyDict_New())) PyDict_SetItemString(box, "k", r);
+            Py_DECREF(r);
+            Py_XDECREF(box);
+        }
+        Py_RETURN_NONE;
+    }
+    /* A list of `i` lists of `j` items, whose items are written by macros
+     * before each of six calls of `a` with it: what the macros see after
+     * each. (With `d`, every list is in one more.) */
+    if (IS("rows")) {
+        PyObject *rows = PyList_New(i), *seen = PyList_New(0);
+        Py_ssize_t k, r, c;
+        for (r = 0; r < i; r++) {
+            PyObject *row = PyList_New(j);
+            for (c = 0; c < j; c++) PyList_SET_ITEM(row, c, Py_NewRef(Py_None));
+            if (d) row = Py_BuildValue("[N]", row);
+            PyList_SET_ITEM(rows, r, row);
+        }
+        for (k = 0; k < 6; k++) {
+            PyObject *got, *view;
+            for (r = 0; r < i; r++) {
+                PyObject *row = PyList_GET_ITEM(rows, r);
+                if (d) row = PyList_GET_ITEM(row, 0);
+                for (c = 0; c < j; c++) {
+                    PyObject *old = PyList_GET_ITEM(row, c);
+                    PyList_SET_ITEM(row, c, PyLong_FromSsize_t(k * 1000 + r * 100 + c));
+                    Py_DECREF(old);
+                }
+            }
+            got = PyObject_CallOneArg(a, rows);
+            if (got == NULL) return NULL;
+            Py_DECREF(got);
+            view = PyTuple_New(PyList_GET_SIZE(rows));
+            for (r = 0; r < PyList_GET_SIZE(rows); r++) {
+                PyObject *row = PyList_GET_ITEM(rows, r), *t;
+                if (d) row = PyList_GET_ITEM(row, 0);
+                t = PyTuple_New(PyList_GET_SIZE(row));
+                for (c = 0; c < PyList_GET_SIZE(row); c++)
+                    PyTuple_SET_ITEM(t, c, Py_NewRef(PyList_GET_ITEM(row, c)));
+                PyTuple_SET_ITEM(view, r, t);
+            }
+            PyList_Append(seen, view);
+            Py_DECREF(view);
+        }
+        return Py_BuildValue("(NN)", rows, seen);
+    }
+    /* A list of `i` lists, all of which have it in them. */
+    if (IS("rings")) {
+        PyObject *ring = PyList_New(0);
+        Py_ssize_t k;
+        for (k = 0; k < i; k++) {
+            PyObject *one = Py_BuildValue("[On]", ring, k);
+            PyObject *got = PyObject_CallOneArg(a, one);
+            if (got == NULL) return NULL;
+            Py_DECREF(got);
+            PyList_Append(ring, one);
+            Py_DECREF(one);
+        }
+        return ring;
+    }
+    /* The class of `a`, by its struct. */
+    if (IS("typed")) return Py_NewRef((PyObject *)Py_TYPE(a));
+    /* What is written in the slot `i` of the list `a` as the macros write. */
+    if (IS("slot")) {
+        PyObject *old = PyList_GET_ITEM(a, i);
+        PyList_SET_ITEM(a, i, Py_NewRef(d));
+        Py_DECREF(old);
+        Py_RETURN_NONE;
+    }
+    /* Whether C has `a` and `b`, two arguments, as one object. */
+    if (IS("one")) {
+        PyErr_Clear(); /* (An integer may be too large for `i`.) */
+        return PyBool_FromLong(a == b);
+    }
+    /* Whether what `a[0]` holds, read twice, is one object, `a[1]`'s too. */
+    if (IS("one_read")) {
+        PyObject *x = PySequence_GetItem(a, 0), *y = PySequence_GetItem(a, 0), *z = PySequence_GetItem(a, 1);
+        long same = (x == y) + 2 * (x == z);
+        Py_XDECREF(x);
+        Py_XDECREF(y);
+        Py_XDECREF(z);
+        return PyLong_FromLong(same);
+    }
+    /* The docstring of the module's function `a` is `b` from now on. */
+    if (IS("doc")) {
+        PyMethodDef *def = values_table();
+        while (def->ml_name && !PyUnicode_EqualToUTF8(a, def->ml_name)) def++;
+        def->ml_doc = b == Py_None ? NULL : strdup(PyUnicode_AsUTF8(b));
+        Py_RETURN_NONE;
+    }
+    /* Lets go of what `a()` returns while it raises, and makes a list. */
+    if (IS("over_raised")) {
+        PyObject *r = PyObject_CallNoArgs(a);
+        if (r == NULL) return NULL;
+        PyErr_SetString(PyExc_KeyError, "mine");
+        Py_DECREF(r);
+        r = PyList_New(0);
+        Py_XDECREF(r);
+        return NULL;
+    }
+    if (IS("list_slice")) return PyList_GetSlice(a, i, j);
+    if (IS("list_store")) ANSWER(PyList_SetSlice(a, i, j, d));
+    if (IS("list_clear")) ANSWER(PyList_Clear(a));
+    if (IS("list_extend")) ANSWER(PyList_Extend(a, b));
+    if (IS("list_tuple")) return PyList_AsTuple(a);
+    if (IS("list_reverse")) ANSWER(PyList_Reverse(a));
+    if (IS("list")) return PySequence_List(a);
+    if (IS("tuple")) return PySequence_Tuple(a);
+    if (IS("concat")) return PySequence_Concat(a, b);
+    if (IS("concat_in")) return PySequence_InPlaceConcat(a, b);
+    if (IS("repeat")) return PySequence_Repeat(a, i);
+    if (IS("repeat_in")) return PySequence_InPlaceRepeat(a, i);
+    if (IS("slice")) return PySequence_GetSlice(a, i, j);
+    if (IS("store")) ANSWER(PySequence_SetSlice(a, i, j, d));
+    if (IS("delete")) ANSWER(PySequence_DelSlice(a, i, j));
+    if (IS("del_item")) ANSWER(PySequence_DelItem(a, i));
+    if (IS("del")) ANSWER(PyObject_DelItem(a, b));
+    if (IS("count")) ANSWER(PySequence_Count(a, b));
+    if (IS("index")) ANSWER(PySequence_Index(a, b));
+    if (IS("in")) ANSWER(PySequence_Contains(a, b));
+    if (IS("get")) return PyObject_GetItem(a, b);
+    if (IS("set")) ANSWER(PyObject_SetItem(a, b, c));
+    if (IS("add_in")) return PyNumber_InPlaceAdd(a, b);
+    if (IS("mul_in")) return PyNumber_InPlaceMultiply(a, b);
+    if (IS("or_in")) return PyNumber_InPlaceOr(a, b);
+    if (IS("and_in")) return PyNumber_InPlaceAnd(a, b);
+    if (IS("sub_in")) return PyNumber_InPlaceSubtract(a, b);
+    if (IS("xor_in")) return PyNumber_InPlaceXor(a, b);
+    if (IS("compare")) {
+        PyObject *r = PyObject_RichCompare(a, b, (int)j);
+        int same, truth;
+        if (r == NULL) return NULL;
+        truth = PyObject_IsTrue(r);
+        same = PyObject_RichCompareBool(a, b, (int)j);
+        if (same < 0) {
+            Py_DECREF(r);
+            return NULL;
+        }
+        return Py_BuildValue("(Ni)", r, same == truth);
+    }
+#undef ANSWER
+#undef IS
+    return PyErr_Format(PyExc_ValueError, "no %s", name);
+}
+
 /* op(name, a, b, c): what the function of the API for it answers. */
 static PyObject *
 values_op(PyObject *Py_UNUSED(m), PyObject *const *args, Py_ssize_t n)
@@ -3729,6 +4052,8 @@ static PyMethodDef values_methods[] = {
     {"spare", values_spare, METH_VARARGS, NULL},
     {"gone", values_gone, METH_NOARGS, NULL},
     {"op", FAST(values_op), METH_FASTCALL, NULL},
+    {"seq", FAST(values_seq), METH_FASTCALL, NULL},
+    {"chars", values_chars, METH_VARARGS, NULL},
     {"held", values_held, METH_NOARGS, NULL},
     {"old", values_old, METH_VARARGS, NULL},
     {"count", values_count, METH_VARARGS, NULL},
@@ -3779,6 +4104,12 @@ static PyMethodDef values_methods[] = {
     {"places", values_places, METH_VARARGS, NULL},
     {NULL},
 };
+
+static PyMethodDef *
+values_table(void)
+{
+    return values_methods;
+}
 
 static struct PyModuleDef values_module = {
     PyModuleDef_HEAD_INIT,
@@ -4057,6 +4388,86 @@ values_branches(PyObject *Py_UNUSED(m), PyObject *Py_UNUSED(none))
 
 static PyMethodDef branches_def = {"branches", values_branches, METH_NOARGS, NULL};
 
+/* Table and Rack: a dictionary and a list with an object more, whose types go
+ * on to the base's functions as CPython's own subclasses in C do. */
+typedef struct {
+    PyDictObject dict;
+    PyObject *more;
+} table;
+
+typedef struct {
+    PyListObject list;
+    PyObject *more;
+} rack;
+
+static int n_over = 0;
+
+#define OVER(name, type, base)                                                \
+    static int name##_traverse(PyObject *o, visitproc visit, void *arg)       \
+    {                                                                         \
+        Py_VISIT(((type *)o)->more);                                          \
+        return base.tp_traverse(o, visit, arg);                               \
+    }                                                                         \
+    static int name##_clear(PyObject *o)                                      \
+    {                                                                         \
+        Py_CLEAR(((type *)o)->more);                                          \
+        return base.tp_clear(o);                                              \
+    }                                                                         \
+    static void name##_dealloc(PyObject *o)                                   \
+    {                                                                         \
+        PyObject_GC_UnTrack(o);                                               \
+        Py_CLEAR(((type *)o)->more);                                          \
+        n_over--;                                                             \
+        base.tp_dealloc(o);                                                   \
+    }                                                                         \
+    static int name##_init(PyObject *o, PyObject *args, PyObject *kwargs)     \
+    {                                                                         \
+        n_over++;                                                             \
+        return base.tp_init(o, args, kwargs);                                 \
+    }                                                                         \
+    static PyMemberDef name##_members[] = {                                   \
+        {"more", Py_T_OBJECT_EX, offsetof(type, more), 0, NULL},              \
+        {NULL, 0, 0, 0, NULL},                                                \
+    };
+
+OVER(table, table, PyDict_Type)
+OVER(rack, rack, PyList_Type)
+
+#define OVER_TYPE(kind, spelled, name)                                        \
+    static PyTypeObject kind = {                                              \
+        PyVarObject_HEAD_INIT(NULL, 0).tp_name = "_values." spelled,          \
+        .tp_basicsize = sizeof(name),                                         \
+        .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE | Py_TPFLAGS_HAVE_GC, \
+        .tp_traverse = name##_traverse,                                       \
+        .tp_clear = name##_clear,                                             \
+        .tp_dealloc = name##_dealloc,                                         \
+        .tp_init = name##_init,                                               \
+        .tp_members = name##_members,                                         \
+    };
+
+OVER_TYPE(Table_Type, "Table", table)
+OVER_TYPE(Rack_Type, "Rack", rack)
+
+/* over(): how many tables and racks there are. */
+static PyObject *
+values_over(PyObject *Py_UNUSED(m), PyObject *Py_UNUSED(none))
+{
+    return PyLong_FromLong(n_over);
+}
+
+static PyMethodDef over_def = {"over", values_over, METH_NOARGS, NULL};
+
+static int
+add_over(PyObject *m)
+{
+    Table_Type.tp_base = &PyDict_Type;
+    Rack_Type.tp_base = &PyList_Type;
+    if (PyType_Ready(&Table_Type) < 0 || PyType_Ready(&Rack_Type) < 0) return -1;
+    if (PyModule_AddObjectRef(m, "Table", (PyObject *)&Table_Type) < 0) return -1;
+    if (PyModule_AddObjectRef(m, "Rack", (PyObject *)&Rack_Type) < 0) return -1;
+    return PyModule_Add(m, "over", PyCFunction_New(&over_def, NULL));
+}
+
 PyMODINIT_FUNC
 PyInit__values(void)
 {
@@ -4093,7 +4504,7 @@ PyInit__values(void)
                       PyModule_AddObjectRef(m, "Base", (PyObject *)&Base_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Host", (PyObject *)&Host_Type) < 0 ||
                       add_tagged(m) < 0 || add_owners(m) < 0 || add_forts(m) < 0 ||
-                      add_spares(m) < 0 ||
+                      add_spares(m) < 0 || add_over(m) < 0 ||
                       PyModule_Add(m, "Func", PyType_FromSpec(&func_spec)) < 0 ||
                       PyModule_Add(m, "Branch", PyType_FromSpec(&branch_spec)) < 0 ||
                       PyModule_Add(m, "branches", PyCFunction_New(&branches_def, NULL)) < 0 ||

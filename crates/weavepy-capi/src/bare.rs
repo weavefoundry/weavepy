@@ -20,7 +20,7 @@ use crate::object::{PyObject, PySsizeT};
 use crate::stock::Stock;
 use crate::types;
 
-/// The longest tuple that is such a block.
+/// The longest tuple whose block is used again.
 pub(crate) const FEW: usize = 8;
 /// The body of each, whatever its length.
 const BODY: usize = layout::TUPLE_HEAD_BYTES + FEW * std::mem::size_of::<*mut PyObject>();
@@ -49,14 +49,18 @@ pub(crate) unsafe fn pointers<'a>(p: *mut PyObject) -> &'a [*mut PyObject] {
     unsafe { std::slice::from_raw_parts(items(p), n as usize) }
 }
 
-/// A tuple of `n` pointers, 1 to [`FEW`], each of which the caller writes
-/// before anything else happens.
+/// A tuple of `n` pointers, at least one, each of which the caller writes
+/// before anything else happens. (Blocks for up to [`FEW`] are used again.)
 #[inline]
 pub(crate) fn unfilled(n: usize) -> (*mut PyObject, *mut *mut PyObject) {
-    debug_assert!((1..=FEW).contains(&n));
-    let p = match SPARES.pop() {
+    debug_assert!(n > 0);
+    let spare = if n <= FEW { SPARES.pop() } else { None };
+    let p = match spare {
         Some(p) => p,
-        None => mirror::alloc_bare(BODY, types::PyTuple_Type.as_ptr()),
+        None => {
+            let body = layout::TUPLE_HEAD_BYTES + n.max(FEW) * std::mem::size_of::<*mut PyObject>();
+            mirror::alloc_bare(body, types::PyTuple_Type.as_ptr())
+        }
     };
     unsafe {
         (*p).ob_refcnt = 1;
@@ -183,7 +187,7 @@ unsafe fn is_bare(p: *mut PyObject) -> bool {
     let pre = unsafe { &*prefix_of(p) };
     matches!(pre.obj, Object::None)
         && pre.aux_ptr.is_null()
-        && pre.alloc_size == mirror::PREFIX_SIZE + BODY
+        && pre.alloc_size >= mirror::PREFIX_SIZE + BODY
         && pre.destructor.is_none()
         && pre.user_data.is_null()
         && !pre.scalar_pinned
@@ -192,7 +196,8 @@ unsafe fn is_bare(p: *mut PyObject) -> bool {
 /// Put the block of `p`, whose items are gone, by for the next tuple.
 unsafe fn put_by(p: *mut PyObject) {
     unsafe { (*(p as *mut layout::PyVarObject)).ob_size = 0 };
-    if !SPARES.push(p) {
+    let long = unsafe { (*prefix_of(p)).alloc_size } != mirror::PREFIX_SIZE + BODY;
+    if long || !SPARES.push(p) {
         unsafe { mirror::free_mirror(p) };
     }
 }
@@ -252,6 +257,33 @@ pub(crate) unsafe fn is_bare_list(p: *mut PyObject) -> bool {
 
 /// A list of `n` references to `None`.
 pub(crate) fn new_list(n: usize) -> *mut PyObject {
+    let p = no_list_items();
+    if n > 0 {
+        unsafe {
+            let slots = mirror::list_reserve(p, n);
+            for i in 0..n {
+                *slots.add(i) = crate::singletons::none_ptr();
+            }
+            (*(p as *mut layout::PyVarObject)).ob_size = n as PySsizeT;
+        }
+    }
+    p
+}
+
+/// A list of the `n` new references that `fill` writes, which may run code.
+pub(crate) fn new_list_of(n: usize, fill: impl FnOnce(*mut *mut PyObject)) -> *mut PyObject {
+    let p = no_list_items();
+    if n > 0 {
+        unsafe {
+            fill(mirror::list_reserve(p, n));
+            (*(p as *mut layout::PyVarObject)).ob_size = n as PySsizeT;
+        }
+    }
+    p
+}
+
+/// A new list with nothing in it.
+fn no_list_items() -> *mut PyObject {
     let p = match SPARE_LISTS.pop() {
         Some(p) => p,
         None => mirror::alloc_bare(
@@ -261,13 +293,7 @@ pub(crate) fn new_list(n: usize) -> *mut PyObject {
     };
     unsafe {
         (*p).ob_refcnt = 1;
-        if n > 0 {
-            let slots = mirror::list_reserve(p, n);
-            for i in 0..n {
-                *slots.add(i) = crate::singletons::none_ptr();
-            }
-        }
-        (*(p as *mut layout::PyVarObject)).ob_size = n as PySsizeT;
+        (*(p as *mut layout::PyVarObject)).ob_size = 0;
     }
     p
 }
@@ -292,6 +318,7 @@ pub(crate) unsafe fn shed(p: *mut PyObject) {
         (*pre).list_mint = None;
         (*pre).plain = None;
         (*pre).asleep = false;
+        (*pre).here = false;
         (*pre).shared = false;
         (*pre).husk = true;
         (*pre).sheds = (*pre).sheds.saturating_add(1);
@@ -363,6 +390,39 @@ unsafe fn end_list(p: *mut PyObject, emptied: bool) -> bool {
 /// As for [`release`].
 pub(crate) unsafe fn release_list(p: *mut PyObject) -> bool {
     unsafe { end_list(p, false) }
+}
+
+/// [`release_list`] for a list that crossed to the VM, which has let go of it:
+/// whatever is in it goes, and what C wrote in it makes no difference.
+///
+/// # Safety
+/// As for [`release`].
+pub(crate) unsafe fn release_crossed_list(p: *mut PyObject) -> bool {
+    let pre = unsafe { &mut *prefix_of(p) };
+    let alone = matches!(&pre.obj, Object::List(rc)
+        if weavepy_vm::sync::Rc::strong_count(rc) == 1);
+    if !alone
+        || pre.row == 0
+        || pre.list_synced
+        || pre.scalar_pinned
+        || pre.kept_by_dicts != 0
+        || pre.inst.is_some()
+        || pre.destructor.is_some()
+        || !pre.user_data.is_null()
+        || !mirror::no_watched_lists()
+        || !std::ptr::eq(unsafe { (*p).ob_type }, types::PyList_Type.as_ptr())
+    {
+        return false;
+    }
+    unsafe { mirror::unregister_list_box(p) };
+    let list = std::mem::replace(&mut pre.obj, Object::None);
+    pre.list_mint = None;
+    pre.plain = None;
+    (pre.asleep, pre.shared) = (false, false);
+    unsafe { end_list(p, false) };
+    // (As in `free_mirror`.)
+    weavepy_vm::vm_singletons::queue_cext_dropped(&list);
+    true
 }
 
 /// [`take`] for a list.

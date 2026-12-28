@@ -16,6 +16,7 @@
 
 import sys
 import _sre
+from _operator import index as _index
 from types import GenericAlias as _GenericAlias
 from types import MappingProxyType as _MappingProxy
 from . import _parser
@@ -98,6 +99,10 @@ def _plain_slice(string, s, e):
 
 
 def _clamp_span(string, pos, endpos):
+    if pos is not None and type(pos) is not int:
+        pos = _index(pos)
+    if endpos is not None and type(endpos) is not int:
+        endpos = _index(endpos)
     if pos is not None and not -_MAXSIZE - 1 <= pos <= _MAXSIZE:
         raise OverflowError("Python int too large to convert to C ssize_t")
     if endpos is not None and not -_MAXSIZE - 1 <= endpos <= _MAXSIZE:
@@ -248,6 +253,8 @@ class Pattern:
         return self._subx(repl, string, count)
 
     def _subx(self, repl, string, count):
+        if type(count) is not int:
+            count = _index(count)
         # CPython substitutes nothing for a negative count.
         if count < 0:
             count = 0
@@ -295,6 +302,8 @@ class Pattern:
         return empty.join(out), n
 
     def split(self, string, maxsplit=0):
+        if type(maxsplit) is not int:
+            maxsplit = _index(maxsplit)
         if maxsplit < 0:
             return [string]
         g = self.groups

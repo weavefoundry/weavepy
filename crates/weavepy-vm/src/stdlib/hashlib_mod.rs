@@ -357,7 +357,7 @@ fn hasher_class() -> Rc<TypeObject> {
                     Object::Builtin(Rc::new(BuiltinFn {
                         name: $name,
                         binds_instance: true,
-                        call: Box::new($body),
+                        call: crate::plain_args::call($name, $body),
                         call_kw: None,
                     })),
                 );
@@ -721,7 +721,7 @@ fn b(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeError>) ->
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }))
 }
@@ -737,8 +737,8 @@ fn b_kw(
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(move |args| body(args, &[])),
-        call_kw: Some(Box::new(body)),
+        call: crate::plain_args::call(name, move |args| body(args, &[])),
+        call_kw: Some(crate::plain_args::call_kw(name, body)),
     }))
 }
 
@@ -1243,7 +1243,7 @@ fn blake2_class(
                 Object::Builtin(Rc::new(BuiltinFn {
                     name: $name,
                     binds_instance: true,
-                    call: Box::new($body),
+                    call: crate::plain_args::call($name, $body),
                     call_kw: None,
                 })),
             );
@@ -1254,8 +1254,8 @@ fn blake2_class(
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(move |args| init(args, &[])),
-            call_kw: Some(Box::new(init)),
+            call: crate::plain_args::call("__init__", move |args| init(args, &[])),
+            call_kw: Some(crate::plain_args::call_kw("__init__", init)),
         })),
     );
     dict.insert(DictKey(Object::from_static("SALT_SIZE")), Object::Int(salt));

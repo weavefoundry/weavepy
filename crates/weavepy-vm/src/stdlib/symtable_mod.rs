@@ -197,7 +197,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         let bf = BuiltinFn {
             name: "symtable",
             binds_instance: false,
-            call: Box::new(symtable),
+            call: crate::plain_args::call("symtable", symtable),
             call_kw: None,
         };
         d.insert(

@@ -339,6 +339,17 @@ pub(crate) fn attribute_error_named_memo(
             return attribute_error_message(obj, name, name_obj, message);
         }
     }
+    let message = attribute_error_text(obj, name);
+    if ver != 0 {
+        if let Some(Ok(mut m)) = memo.map(|m| m.try_borrow_mut()) {
+            *m = Some((ver, message.clone()));
+        }
+    }
+    attribute_error_message(obj, name, name_obj, message)
+}
+
+/// The message of the [`attribute_error_named`] for `obj` and `name`.
+pub fn attribute_error_text(obj: &Object, name: &str) -> crate::shared_value::SharedStr {
     let cls = match obj {
         Object::Instance(inst) => Some(inst.cls()),
         _ => None,
@@ -371,14 +382,7 @@ pub(crate) fn attribute_error_named_memo(
             &owned
         }
     };
-    let message =
-        crate::shared_value::SharedStr::concat(&["'", type_name, NO_ATTRIBUTE, name, "'"]);
-    if ver != 0 {
-        if let Some(Ok(mut m)) = memo.map(|m| m.try_borrow_mut()) {
-            *m = Some((ver, message.clone()));
-        }
-    }
-    attribute_error_message(obj, name, name_obj, message)
+    crate::shared_value::SharedStr::concat(&["'", type_name, NO_ATTRIBUTE, name, "'"])
 }
 
 /// [`attribute_error_named`] whose message names the type `type_name`
