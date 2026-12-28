@@ -443,6 +443,18 @@ pub(crate) fn forget_all(dict: *mut PyObject) {
     }
 }
 
+/// Visit each reference that `dict` keeps for C: the struct, and what it was
+/// made for, which has a reference of its own.
+pub(crate) fn each_kept(dict: *mut PyObject, visit: &mut dyn FnMut(*mut PyObject, &Object)) {
+    with_table(dict, |t| {
+        for entry in &t.entries {
+            for (p, of) in [&entry.key, &entry.value].into_iter().flatten() {
+                visit(*p as *mut PyObject, of);
+            }
+        }
+    });
+}
+
 /// How many entries of the dict mirror `dict` have boxes, if every one that
 /// belongs to it is of a plain value.
 pub(crate) fn plain_count(dict: *mut PyObject) -> Option<usize> {

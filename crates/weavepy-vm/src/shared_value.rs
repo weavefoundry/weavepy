@@ -882,6 +882,11 @@ impl SharedStr {
     pub fn as_ptr(this: &Self) -> *const str {
         ptr::from_ref(&**this)
     }
+    /// [`ThinArc::word`] of the string: its allocation isn't read.
+    #[inline]
+    pub fn text_word(this: &Self) -> usize {
+        ThinArc::word(&this.0)
+    }
     /// The text with a NUL after it, for C: valid while the string is.
     #[inline]
     pub fn as_c_text(this: &Self) -> *const std::ffi::c_char {

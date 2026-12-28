@@ -24,6 +24,11 @@ use crate::shared_value::SharedSlice;
 static METACLASS_DRIFT_HOOK: std::sync::OnceLock<fn(usize, &TypeObject)> =
     std::sync::OnceLock::new();
 
+/// What the C-API bridge does when a special method is stored on a class or
+/// deleted from it: see [`TypeObject::special_method_changed`].
+static CLASS_SLOTS_HOOK: std::sync::OnceLock<fn(&Rc<TypeObject>, &str)> =
+    std::sync::OnceLock::new();
+
 /// Process-wide allocator for [`AttrVersion`] values. Starts at 1 so a
 /// zeroed [`type_cache`] entry can never match a live type.
 static NEXT_TYPE_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -3492,6 +3497,21 @@ impl TypeObject {
     /// see [`TypeObject::c_ext_ptr`]). Idempotent.
     pub fn install_metaclass_drift_hook(f: fn(usize, &TypeObject)) {
         let _ = METACLASS_DRIFT_HOOK.set(f);
+    }
+
+    /// Install the C-API bridge's [`Self::special_method_changed`].
+    pub fn install_class_slots_hook(f: fn(&Rc<TypeObject>, &str)) {
+        let _ = CLASS_SLOTS_HOOK.set(f);
+    }
+
+    /// `name` was stored on `cls` or deleted from it: if it's a special
+    /// method, the C structs of the class and its subclasses follow.
+    pub(crate) fn special_method_changed(cls: &Rc<Self>, name: &str) {
+        if name.starts_with("__") && name.ends_with("__") {
+            if let Some(h) = CLASS_SLOTS_HOOK.get() {
+                h(cls, name);
+            }
+        }
     }
 
     /// The metaclass slot, falling back to `type` for any type that

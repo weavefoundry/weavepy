@@ -155,19 +155,25 @@ pub(crate) fn list_of(items: Vec<Object>) -> *mut PyObject {
     of_alone(&list).unwrap_or_else(|| crate::object::into_owned(list))
 }
 
-/// The empty tuple, with a reference for the caller.
+/// The empty tuple. There is one for the process and it's never freed, as
+/// CPython's is: generated code takes it without a reference and may give
+/// one back.
 #[inline]
 pub(crate) fn no_items() -> *mut PyObject {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static EMPTY: AtomicUsize = AtomicUsize::new(0);
-    let mut p = EMPTY.load(Ordering::Acquire) as *mut PyObject;
-    if p.is_null() {
-        p = crate::object::into_owned(Object::new_tuple(Vec::new()));
-        // (One that another thread's replaced is never freed.)
-        EMPTY.store(p as usize, Ordering::Release);
+    let p = EMPTY.load(Ordering::Acquire) as *mut PyObject;
+    if !p.is_null() {
+        return p;
     }
-    unsafe { crate::object::Py_IncRef(p) };
-    p
+    let ty = crate::types::PyTuple_Type.as_ptr();
+    let p = mirror::mirror_out_fresh(Object::new_tuple(Vec::new()), ty);
+    unsafe { (*p).ob_refcnt = crate::object::IMMORTAL_REFCNT };
+    match EMPTY.compare_exchange(0, p as usize, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => p,
+        // Another thread's came first; this one is never handed out.
+        Err(theirs) => theirs as *mut PyObject,
+    }
 }
 
 /// Whether the tuple `p` is one of these and no one has asked for the VM's
@@ -342,7 +348,7 @@ unsafe fn end_list(p: *mut PyObject, emptied: bool) -> bool {
     unsafe { (*(p as *mut layout::PyVarObject)).ob_size = 0 };
     drop(unsafe { husk_of(p) });
     unsafe { (*pre).sheds = 0 };
-    if unsafe { (*pre).aux_size } <= SLOTS_KEPT * std::mem::size_of::<*mut PyObject>() {
+    if unsafe { (*lo).allocated } <= SLOTS_KEPT as PySsizeT {
         if SPARE_LISTS.push(p) {
             return true;
         }

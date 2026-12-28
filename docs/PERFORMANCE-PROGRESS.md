@@ -12370,6 +12370,37 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 167 (2026-12-27): packages compiled with mypyc, of which Black is
+    the best known. Its published wheel crashed, or gave wrong results;
+    its output is now the same as on CPython 3.14. Formatting a file in a
+    process that goes on took one to five seconds, longer each time, and
+    now takes about five times CPython's time (instructions 14 times
+    CPython's at first, 2.8 now).
+  - The time went into lists. An extension's macros write in a list without
+    telling anyone, so WeavePy compares what C holds with its own side
+    whenever a call changes sides, and a module that keeps several hundred
+    lists for good paid for all of them each time. The interpreter now
+    records which lists its own code wrote in, a list that no Python object
+    refers to is handed over to C, and only what changed is published, slot
+    by slot. A callback that appends to a list of some thousands of items
+    that C keeps takes 5 microseconds, from 120 or more.
+  - Calls from C that run no Python code skip the change of sides:
+    `PyObject_Hash`, `PyObject_RichCompare`, `PyIter_Next`,
+    `PySequence_Contains`, `PySet_New`, setters of extension types, and
+    calls of the built-in classes and of the methods of `str` with plain
+    arguments. A frozen set's hash uses the hashes that it has stored.
+  - The collector frees cycles that go through the objects of extension
+    types (Cython's, mypyc's, and others with `tp_traverse` and `tp_clear`),
+    which leaked before. One that goes through a class held in a C field is
+    still kept.
+  - Faults fixed. What Python code wrote in a list of more than 64 items,
+    or in one of more than eight, wasn't seen by C's macros until the call
+    into C was over. Classes that C uses before `PyType_Ready` failed;
+    slots that C reads didn't follow a method assigned to a class (a
+    dataclass's `__init__`); `PyIter_Send` took only generators;
+    `_PyTuple_Resize` always failed; a list whose buffer C resizes crashed;
+    a package whose `__init__` is an extension module wasn't found; and
+    `PySet_New` and `PyFrozenSet_New` hid the error of an iterable.
   - Batch 166 (2026-12-27): work that grows with the size of a container,
     where CPython's doesn't. A sweep of about 3,600 operations over small
     and large containers of every element type, compared with CPython

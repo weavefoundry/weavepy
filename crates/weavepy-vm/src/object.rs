@@ -6340,6 +6340,69 @@ fn leaf_instance_probe(
     Ok((hash, i))
 }
 
+/// [`leaf_instance_place`] of a set.
+pub(crate) fn leaf_instance_in_set(s: &SetData, key: &Object) -> Option<(i64, Option<usize>)> {
+    if !matches!(key, Object::Instance(_)) {
+        return None;
+    }
+    // SAFETY: as in `leaf_instance_probe`.
+    let interp = unsafe { &*crate::vm_singletons::current_interpreter_ptr()? };
+    let hash = interp.leaf_instance_hash(key)?;
+    let probe = LeafProbe::with_hash(key, hash);
+    if let Some(i) = s.index_hashed_by(hash, &probe) {
+        return Some((hash, Some(i)));
+    }
+    if probe.miss_is_exact() {
+        return Some((hash, None));
+    }
+    let declined = Cell::new(false);
+    let i = s.find_by_hash(hash, |k| {
+        !declined.get()
+            && (k.0.is_same(key)
+                || interp.leaf_instance_eq(&k.0, key).unwrap_or_else(|| {
+                    declined.set(true);
+                    false
+                }))
+    });
+    (!declined.get()).then_some((hash, i))
+}
+
+/// The hash of `key` where finding it runs no code that a caller could
+/// notice: a plain value's, that of an object hashed by identity or by a
+/// `__hash__` that only reads, or of a tuple of such.
+#[must_use]
+pub fn quiet_hash(key: &Object) -> Option<i64> {
+    if let Some(probe) = LeafProbe::new(key) {
+        return Some(crate::dictmap::Probe::probe_hash(&probe));
+    }
+    match key {
+        Object::Instance(_) => {
+            // SAFETY: as in `leaf_instance_probe`.
+            let interp = unsafe { &*crate::vm_singletons::current_interpreter_ptr()? };
+            interp.leaf_instance_hash(key)
+        }
+        Object::FrozenSet(_) => py_hash_value(key),
+        Object::Tuple(items) => {
+            if let Some(hash) = items.cached_hash() {
+                return Some(hash);
+            }
+            let mut hash = TupleHasher::new();
+            for item in items.iter() {
+                // (Not a tuple's in a tuple, which may go deep.)
+                if matches!(item, Object::Tuple(_)) {
+                    hash.push(LeafProbe::new(item).map(|p| p.hash)?);
+                } else {
+                    hash.push(quiet_hash(item)?);
+                }
+            }
+            let hash = hash.finish(items.len());
+            items.store_hash(hash);
+            Some(hash)
+        }
+        _ => None,
+    }
+}
+
 /// The position of `key` in `d`, honouring keys whose `__hash__`/`__eq__`
 /// run Python (the borrow-free probe, then an identity match on the stored
 /// key).
@@ -13782,6 +13845,10 @@ impl PyIterator {
                 odict: None,
                 ..
             } => Rc::strong_count(d) > 1,
+            PyIterator::Reversed {
+                items, owner: None, ..
+            } => Rc::strong_count(items) > 1,
+            PyIterator::Set { set, .. } => Rc::strong_count(set) > 1,
             PyIterator::Tuple { .. } | PyIterator::Range { .. } | PyIterator::Str { .. } => true,
             _ => false,
         }
@@ -19205,10 +19272,8 @@ pub(crate) fn py_hash_value(obj: &Object) -> Option<i64> {
             // CPython's `frozenset_hash` (Objects/setobject.c), bit-exact:
             // `collections.abc.Set._hash` reimplements the same algorithm
             // in Python and the two must agree (`hash(fs) == Set._hash(fs)`).
-            let v = frozenset_style_hash(
-                s.iter()
-                    .map(|k| py_hash_value(&k.0).unwrap_or_else(|| identity_hash(&k.0))),
-            );
+            // (The table has each item's hash, as CPython's does.)
+            let v = frozenset_style_hash((0..s.len()).filter_map(|i| s.hash_at(i)));
             s.store_hash(v);
             Some(v)
         }

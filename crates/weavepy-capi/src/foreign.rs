@@ -739,6 +739,7 @@ pub fn install() {
     weavepy_vm::types::TypeObject::install_metaclass_drift_hook(
         crate::types::metaclass_drift_probe,
     );
+    weavepy_vm::types::TypeObject::install_class_slots_hook(crate::types::class_slots_follow);
 }
 
 /// [`ForeignHooks::handled_exception`] — the C-API handled-exception slot

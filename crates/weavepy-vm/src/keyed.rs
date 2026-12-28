@@ -123,6 +123,45 @@ fn set_leaf_place(s: &SetData, key: &Object) -> Option<Option<usize>> {
     }
 }
 
+/// [`dict_place`] for a key that is hashed and compared without running any
+/// code but methods that only read; `None`, with nothing done, for others.
+#[must_use]
+pub fn dict_place_quiet(d: &RefCell<DictData>, key: &Object) -> Option<Option<usize>> {
+    if let Some((_, at)) = d.borrow().find_object_hashing(key) {
+        return Some(at.ok().map(|p| d.borrow().position_of(p)));
+    }
+    Some(crate::object::leaf_instance_place(d, key)?.1)
+}
+
+/// [`set_has`], likewise.
+#[must_use]
+pub fn set_has_quiet(s: &SetData, key: &Object) -> Option<bool> {
+    let at = match set_leaf_place(s, key) {
+        Some(at) => at,
+        None => crate::object::leaf_instance_in_set(s, key)?.1,
+    };
+    Some(at.is_some())
+}
+
+/// [`set_store`], likewise.
+pub fn set_store_quiet(s: &RefCell<SetData>, key: &Object) -> Option<bool> {
+    if let Some(probe) = LeafProbe::new(key) {
+        let added = s
+            .borrow_mut()
+            .insert_probe_if(&probe, LeafProbe::miss_is_exact, || DictKey(key.clone()));
+        if added.is_some() {
+            return added;
+        }
+    }
+    let place = crate::object::leaf_instance_in_set(&s.borrow(), key);
+    let (hash, at) = place?;
+    if at.is_none() {
+        s.borrow_mut()
+            .insert_unique_hashed(hash, DictKey(key.clone()));
+    }
+    Some(at.is_none())
+}
+
 /// Where `key`, which has a hash, is in the set, if anywhere.
 fn set_place(s: &RefCell<SetData>, key: &Object) -> Result<Option<usize>, RuntimeError> {
     if let Some(at) = set_leaf_place(&s.borrow(), key) {
@@ -141,13 +180,8 @@ fn set_place(s: &RefCell<SetData>, key: &Object) -> Result<Option<usize>, Runtim
 /// # Errors
 /// As [`dict_store`]'s.
 pub fn set_store(s: &RefCell<SetData>, key: &Object) -> Result<bool, RuntimeError> {
-    if let Some(probe) = LeafProbe::new(key) {
-        let added = s
-            .borrow_mut()
-            .insert_probe_if(&probe, LeafProbe::miss_is_exact, || DictKey(key.clone()));
-        if let Some(added) = added {
-            return Ok(added);
-        }
+    if let Some(added) = set_store_quiet(s, key) {
+        return Ok(added);
     }
     crate::builtins::ensure_set_element(key)?;
     let hash = reentrant_hash(key)?;

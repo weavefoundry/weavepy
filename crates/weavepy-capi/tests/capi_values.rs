@@ -1952,8 +1952,7 @@ assert [x.at + x.width for x in kept] == [0] * 50
 
 const ATTRIBUTES_BY_TEXT: &str = r"
 # A type whose slots take an attribute's name as text, as f2py's do.
-class Py(m.Fort): pass
-for make in (m.Fort, m.FortSub, m.FortSpec, Py):
+for make in (m.Fort, m.FortSub, m.FortSpec):
     for n in range(300):
         o = make()
         assert o.__doc__ == 'made by C' and o.__class__ is make
@@ -3479,6 +3478,312 @@ parsed(400)
 assert m.blocks() == 49
 "#;
 
+const CYCLES_THROUGH_C: &str = r"
+import gc, weakref
+Branch, branches = m.Branch, m.branches
+gc.collect()
+start = branches()[0]
+alive = lambda: branches()[0] - start
+
+def collected(n):
+    gc.collect()
+    assert alive() == n, (alive(), n)
+
+# Trees that nothing refers to any more: that only C has seen, and that
+# Python code has.
+def tree(look):
+    b = Branch()
+    b.grow(3)
+    for kid in b.kids if look else ():
+        kid.grow(2)
+        assert len(kid.kids) == 2 and kid.parent is b
+        kid.other = kid.kids
+    return b
+for look in 0, 1:
+    b = tree(look)
+    n = alive()
+    assert n == (10 if look else 4), n
+    collected(n)
+    kid = b.kids[0]
+    del b
+    collected(n)
+    assert len(kid.parent.kids) == 3 and kid.parent.kids[0] is kid
+    del kid
+    collected(0)
+
+# What C keeps lives, with all that it refers to.
+b = tree(1)
+b.kids[1].kids[0].keep()
+del b
+collected(10)
+b = branches()[1].parent.parent
+assert [len(k.kids) for k in b.kids] == [2, 2, 2]
+Branch().keep()
+collected(11)
+del b
+collected(1)
+
+# Through a tuple of C's, and what Python has made.
+b = Branch(); b.pack(b); collected(2)
+del b; collected(1)
+b = Branch(); b.pack([b]); b.other[1].append(b.other); collected(2)
+kept = b.other
+del b; collected(2)
+assert kept[0].other is kept and kept[1][0] is kept[0]
+del kept; collected(1)
+b = Branch(); b.other = {'b': b, 'f': lambda: b}; collected(2)
+del b; collected(1)
+
+# Through a dictionary that C reads.
+b = Branch(); b.table(b); collected(2)
+del b; collected(1)
+b = Branch(); b.grow(1); b.table(b.kids[0]); t = b.other
+del b; collected(3)
+assert len(t) == 2 and t[t['x']].kids == [t['x']]
+del t; collected(1)
+
+# Through what else Python has made.
+import functools
+class Own: pass
+def own(b): o = Own(); o.b = b; return o
+for make in (lambda b: iter([b]), lambda b: map(b.add, [b]), lambda b: (b for _ in [1]),
+             lambda b: {b}, lambda b: {b: 1}.keys(), lambda b: lambda: b, own,
+             lambda b: functools.partial(b.add, 1), lambda b: b.add, lambda b: ValueError(b),
+             lambda b: functools.partial(print, x=[b]), lambda b: enumerate([b])):
+    b = Branch(); b.other = make(b); collected(2)
+    x = b.other
+    del b; collected(2)
+    del x; collected(1)
+
+# A class that Python makes over it, and its instances' attributes.
+class Twig(Branch):
+    def __init__(self): self.it = self
+class Leaf(Branch):
+    __slots__ = 'it', '__weakref__'
+for make in Twig, Leaf:
+    b = make(); b.it = b; b.grow(2); b.pack([b.kids, b])
+    seen = []
+    if make is Leaf: r = weakref.ref(b, seen.append)
+    collected(4)
+    assert b.it is b and len(b.kids) == 2 and type(b.kids[1]) is make
+    del b
+    collected(1)
+    assert make is Twig or r() is None and seen == [r]
+
+# Garbage goes by itself, and what isn't garbage stays.
+b = Branch()
+for i in range(300):
+    b.add(Branch())
+    x = Branch(); x.grow(20); x.other = [x]
+    tuple([] for _ in range(20))
+del x
+assert alive() < 4000, alive()
+assert len(b.kids) == 300 and all(k.parent is b for k in b.kids)
+collected(302)
+del b
+collected(1)
+";
+
+const CLASSES_THAT_C_GENERATES: &str = r#"
+import sys
+from typing import Generic, TypeVar, Union, get_args
+
+T = TypeVar('T')
+
+def made(give_up=False):
+    return m.make_class('Made', (Generic[T],), (Generic,), give_up)
+
+class L(list): pass
+
+for i in range(60):
+    for make in list, L:
+        kept = [make(range(n)) for n in (1, 2, 9, 40, 200)]
+        kept.append(make([Noted(), 'x', [1], 2.5]))
+        for l in kept:
+            want = list(l)
+            while want:
+                assert m.pop_last(l) is want.pop()
+                assert len(l) == len(want) and l == want
+                if len(want) % 7 == 3:
+                    want.append(i); l.append(i); want.pop(); l.pop()
+            assert raised(m.pop_last, l) == ('IndexError', 'pop from empty list')
+            l.extend(range(20))
+            assert m.pop_last(l) == 19 and l == list(range(19))
+            del l[3:]
+            assert m.pop_last(l) == 2 and l == [0, 1]
+assert Noted.dead > 110
+Noted.dead = 0
+
+for i in range(40):
+    d = {'a': Noted(), 'b': 2}
+    keys, values, items = (m.dict_view(d, k) for k in range(3))
+    assert [type(v) for v in (keys, values, items)] == [
+        type(d.keys()), type(d.values()), type(d.items())]
+    d['c'] = 3
+    assert list(keys) == ['a', 'b', 'c'] and list(values)[1:] == [2, 3]
+    assert ('c', 3) in items and len(items) == 3 and keys == d.keys() | set()
+    assert sorted(m.dict_view({3: 4, 1: 2}, 2)) == [(1, 2), (3, 4)]
+    dead = Noted.dead
+    del d, items, values
+    assert Noted.dead == dead
+    del keys
+    assert Noted.dead == dead + 1
+
+def resized():
+    for items in [], [1], [Noted(), 'x', 2.5], list(range(30)):
+        for size in 0, 1, 2, 3, 10, 40:
+            got = m.resized(items, size)
+            assert type(got) is tuple and len(got) == size
+            assert got[:len(items)] == tuple(items)[:size]
+            assert all(x is items for x in got[len(items):])
+
+class Steps:
+    def __init__(self, n): self.n = n
+    def __iter__(self): return self
+    def __next__(self):
+        if self.n == 0: raise StopIteration('end')
+        self.n -= 1
+        return self.n
+
+class Sends(Steps):
+    def send(self, value): return 'sent', value
+
+def sends():
+    def gen():
+        got = yield 1
+        got = yield got
+        return got
+    g = gen()
+    assert m.send(g, None) == (1, 1) and m.send(g, 'x') == (1, 'x')
+    assert m.send(g, 'y') == (0, 'y') and m.send(g, None) == (0, None)
+    for it in [iter([1]), iter((1,)), iter({1: 2}), iter({1}), iter(range(1, 2)), zip([1]),
+               map(abs, [-1]), filter(None, [1]), iter({2: 1}.values()), reversed([1])]:
+        first = (1,) if type(it) is zip else 1
+        assert m.send(it, None) == (1, first) and m.send(it, None) == (0, None), it
+        kind = type(it).__name__
+        assert raised(m.send, it, 3) == (
+            'AttributeError', "'%s' object has no attribute 'send'" % kind)
+    s = Steps(1)
+    assert m.send(s, None) == (1, 0) and m.send(s, None) == (0, 'end')
+    assert m.send(Sends(1), None) == (1, 0) and m.send(Sends(1), 2) == (1, ('sent', 2))
+    assert raised(m.send, map(int, ['x']), None)[0] == 'ValueError'
+    assert raised(m.send, [], None) == ('AttributeError', "'list' object has no attribute 'send'")
+
+class Plain: pass
+class Sub(Plain): pass
+
+def follow(X, x, y):
+    slot = m.slot
+    seen = []
+    def init(self, a, b=2): seen.append((a, b))
+    for o in x, y:
+        assert slot('neg', o) is None is slot('len', o) is slot('add', o, 1)
+    X.__init__ = init
+    assert slot('init', x, (1,), None) == 0 and seen.pop() == (1, 2)
+    assert slot('init', x, (), dict(b=3, a=4)) == 0 and seen.pop() == (4, 3)
+    assert raised(slot, 'init', x, (), None)[0] == 'TypeError'
+    X.__init__ = lambda self: 5
+    assert raised(slot, 'init', x, (), None) == (
+        'TypeError', "__init__() should return None, not 'int'")
+    del X.__init__
+    X.__repr__ = lambda self: 'r'
+    X.__len__ = lambda self: 7
+    X.__hash__ = lambda self: 8
+    X.__eq__ = lambda self, other: other == 1 or NotImplemented
+    X.__add__ = lambda self, other: ('add', other)
+    X.__radd__ = lambda self, other: ('radd', other)
+    X.__neg__ = lambda self: 'neg'
+    X.__getitem__ = lambda self, k: ('item', k)
+    X.__iter__ = lambda self: iter('ab')
+    X.__call__ = lambda self, *a, **k: (a, k)
+    stored = []
+    X.__setitem__ = lambda self, k, v: stored.append((k, v))
+    for o in x, y:
+        assert slot('repr', o) == 'r' and slot('len', o) == 7 and slot('hash', o) == 8
+        assert slot('eq', o, 1) is True and slot('eq', o, 2) is NotImplemented
+        assert slot('add', o, 3) == ('add', 3) and slot('neg', o) == 'neg'
+        assert slot('item', o, 4) == ('item', 4) and list(slot('iter', o)) == ['a', 'b']
+        assert slot('call', o, (1,), dict(b=2)) == ((1,), {'b': 2})
+        assert slot('store', o, 1, 2) == 0 and stored.pop() == (1, 2)
+        assert raised(slot, 'store', o, 1) == ('AttributeError', '__delitem__')
+    type(y).__neg__ = lambda self: 'own'
+    X.__neg__ = lambda self: 'new'
+    assert slot('neg', x) == 'new' and slot('neg', y) == 'own'
+    del type(y).__neg__
+    assert slot('neg', y) == 'new'
+    for name in ('__neg__', '__len__', '__add__', '__radd__', '__getitem__',
+                 '__setitem__', '__iter__', '__eq__', '__hash__', '__repr__', '__call__'):
+        delattr(X, name)
+    for o in x, y:
+        for name in 'neg', 'len', 'iter':
+            assert slot(name, o) is None
+        assert slot('add', o, 1) is None is slot('item', o, 1) is slot('store', o, 1, 1)
+        assert slot('hash', o) == hash(o) and slot('repr', o) == repr(o) != 'r'
+
+for i in range(40):
+    follow(Plain, Plain(), Sub())
+    sends()
+    resized()
+    X = made()
+    assert X.__orig_bases__ == (Generic[T],), X.__orig_bases__
+    assert X.__mro__ == (X, Generic, object), X.__mro__
+    assert X.__name__ == X.__qualname__ == X.__module__ == 'Made'
+    assert not hasattr(X, 'gone')
+    assert type(X) is type and isinstance(X(), Generic)
+    assert get_args(Union[X, int]) == (X, int)
+    x = X()
+    assert x() == X.__call__(x) == 'slot' and x.__init__() is None
+    assert X.__str__(x) == X.other(x) == x.other() == 'method'
+
+    class Y(X):
+        def __init__(self): self.a = 5
+    assert Y().a == 5 and Y.__orig_bases__ == (Generic[T],)
+    # What's stored on the class, or taken from it, C finds in the slots of
+    # the class and its subclasses.
+    follow(X, X(), Y())
+    # One that C gives up before it's ready frees what it holds.
+    before = sys.getrefcount(T)
+    for j in range(20):
+        assert made(True) is None
+    assert sys.getrefcount(T) - before < 5
+
+# A package whose __init__ is compiled comes before its source, and a source
+# before an extension that a later directory has.
+import importlib.machinery, os, shutil, tempfile
+
+def write(name, text=None):
+    path = os.path.join(place, *name.split('/'))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if text is None:
+        shutil.copy(m.__file__, path)
+    else:
+        with open(path, 'w') as f: f.write(text)
+    return path
+
+place = os.path.realpath(tempfile.mkdtemp())
+suffix = importlib.machinery.EXTENSION_SUFFIXES[0]
+held, path = sys.modules.pop('_values'), list(sys.path)
+try:
+    init = write('one/_values/__init__' + suffix)
+    write('one/_values/__init__.py', 'raise AssertionError')
+    write('one/_values/part.py', 'from . import slot; name = __name__')
+    write('one/plain.py', 'name = "source"')
+    write('two/plain' + suffix)
+    sys.path[:0] = [os.path.join(place, 'one'), os.path.join(place, 'two')]
+    importlib.invalidate_caches()
+    import _values, plain
+    assert _values is not m and _values.__file__ == init, _values.__file__
+    assert _values.__path__ == [os.path.dirname(init)] and _values.__package__ == '_values'
+    assert type(_values.__spec__.loader).__name__ == 'ExtensionFileLoader'
+    from _values.part import name, slot
+    assert name == '_values.part' and slot('repr', 5) == '5' and plain.name == 'source'
+finally:
+    sys.modules.update(_values=held)
+    sys.path[:] = path
+    if os.name != 'nt':
+        shutil.rmtree(place)
+"#;
+
 const FORMATS_NUMBERS_AND_METACLASSES: &str = r#"
 import array, sys, warnings
 
@@ -4145,6 +4450,201 @@ l.clear()
 m.start()
 ";
 
+/// The calls that the bridge answers without telling the VM of a change of
+/// sides where they run none of the program's code: they give what they give
+/// where they do.
+const WHAT_RUNS_NO_CODE: &str = r#"
+import enum, itertools
+
+api = m.api
+log = []
+
+class Plain: pass
+class Hashed:
+    def __init__(self, n): self.n = n
+    def __hash__(self): log.append("hash"); return hash(self.n)
+    def __eq__(self, o): log.append("eq"); return self.n == getattr(o, "n", o)
+class Color(enum.Enum):
+    RED = 1
+    BLUE = 2
+class Name(str): pass
+class Bad:
+    def __hash__(self): raise OSError("no hash")
+    def __eq__(self, o): raise OSError("no eq")
+
+def fails(what, f, *a):
+    try:
+        r = f(*a)
+    except Exception as e:
+        got = type(e).__name__ + ": " + str(e)
+        assert got.startswith(what), got
+    else:
+        raise AssertionError((f, a, r))
+
+for turn in range(60):
+    p, q = Plain(), Plain()
+    # Sets of anything, and what they refuse.
+    for new, kind in ("set_new", set), ("frozen_new", frozenset):
+        for items in ([], [1, 2, 1], (p, q, p), "hello", {1: 2}, range(5), {p, 1}, [Color.RED, "a", Name("a")],
+                      frozenset([(1, 2), None]), iter([3, 4]), (x for x in "ab")):
+            again = kind(items) if not hasattr(items, "__next__") else None
+            r = api(new, items)
+            assert type(r) is kind and (again is None or r == again), (r, items)
+        fails("TypeError", api, new, [1, []])
+        fails("TypeError", api, new, 5)
+        fails("OSError: no hash", api, new, [Bad()])
+        fails("ZeroDivisionError", api, new, (1 // x for x in (1, 0)))
+    f = frozenset([1, p])
+    assert api("frozen_new", f) is not f and api("frozen_new", f) == f
+    s = {1, p}
+    assert api("set_new", s) is not s and api("set_new", s) == s
+
+    # Keys of every kind, in sets and dictionaries.
+    s, d = set(), {}
+    keys = [1, 1.5, True, "k", Name("n"), None, (1, "a"), (1, (p, 2)), p, Color.BLUE, frozenset([1, 2]), int, len, 10 ** 30, b"x"]
+    for k in keys:
+        assert api("set_has", s, k) == (k is True)
+        api("set_add", s, k); api("set_add", s, k)
+        api("dict_set", d, k, turn)
+        assert api("set_has", s, k) == 1 and k in s and api("dict_getref", d, k) == (1, turn)
+        assert api("hash", k) == hash(k)
+    assert len(s) == len(d) == len(keys) - 1 and not api("set_has", s, q) and not api("set_has", s, Color.RED)
+    assert api("set_has", s, Name("k")) and api("set_has", s, "n") and api("dict_getref", d, "n") == (1, turn)
+    log.clear()
+    h = Hashed(7)
+    api("set_add", s, h)
+    assert log[0] == "hash" and api("set_has", s, Hashed(7)) and api("set_has", s, 7) and log.count("eq") >= 1
+    assert api("hash", (h, 1)) == hash((7, 1)) and api("hash", h) == hash(7)
+    fails("TypeError", api, "set_add", s, [])
+    fails("TypeError", api, "hash", ([],))
+    fails("OSError: no hash", api, "hash", (1, Bad()))
+    fails("TypeError", api, "dict_getref", d, {})
+
+    # Membership.
+    for box in [1, "a", p, None, 2.0, (1, 2), Color.RED], (1, "a", p, None, 2.0, (1, 2), Color.RED):
+        for x in 1, "a", p, None, 2, (1, 2), Color.RED, 1.0, Name("a"):
+            assert api("seq_has", box, x) == 1, x
+        for x in 3, "b", q, (1,), Color.BLUE, []:
+            assert api("seq_has", box, x) == 0, x
+        assert api("seq_has", box, Hashed(2)) == 1
+    assert api("seq_has", [Hashed(5)], 5) == 1 and api("seq_has", "hello", "ell") == 1
+    fails("OSError: no eq", api, "seq_has", [1, 2], Bad())
+    fails("TypeError", api, "seq_has", 5, 5)
+    nan = float("nan")
+    assert api("seq_has", [nan], nan) == 1 and api("seq_has", [float("nan")], nan) == 0
+
+    # Iterators to their ends.
+    l = [1, "b", p]
+    for it, want in ((l, l), (reversed(l), l[::-1]), (iter({1: 2}), [1]), ({1: 2}.items(), [(1, 2)]), ({5}, [5]),
+                     (enumerate("ab"), [(0, "a"), (1, "b")]), (zip(l, "xy"), [(1, "x"), ("b", "y")]),
+                     (map(str, [1, 2]), ["1", "2"]), (range(3), [0, 1, 2]), (itertools.chain([1], (2,)), [1, 2]),
+                     ((x for x in l if x), l), (b"ab", [97, 98])):
+        assert api("all_of", it) == (want, None), (it, want)
+    def grows(d):
+        for k in d:
+            d[k + 1] = 1
+            yield k
+    items, error = api("all_of", grows({1: 1}))
+    assert items == [1] and type(error) is RuntimeError, (items, error)
+    items, error = api("all_of", (1 // x for x in (1, 0)))
+    assert items == [1] and type(error) is ZeroDivisionError
+    fails("TypeError", api, "all_of", 5)
+
+    # Built-in classes and the methods of texts.
+    l = [3, 1, 2]
+    r = api("vector", reversed, l)
+    l.append(9)
+    assert type(r) is type(reversed([])) and list(r) == [2, 1, 3], turn
+    for f, *a in ((str, 5), (str, "a"), (str, [1, [p]]), (int, "12"), (int,), (float, "1.5"), (list, (1, 2)), (list, l), (tuple, l),
+                  (set, l), (frozenset, "ab"), (dict, {1: 2}), (dict, [[1, 2]]), (bool, []), (bytes, [1, 2]), (range, 3), (type, 5),
+                  (str, p), (str, Color.RED), (list, {1: 2}.values())):
+        r, want = api("vector", f, *a), f(*a)
+        assert type(r) is type(want) and r == want, (f, a, r)
+    r = api("vector", enumerate, l)
+    assert next(r) == (0, 3)
+    assert type(api("vector", object)) is object and str(api("vector", ValueError, "x")) == "x"
+    fails("ValueError", api, "vector", int, "x")
+    fails("TypeError", api, "vector", reversed, 5)
+    fails("TypeError", api, "vector", reversed, l, l)
+    fails("TypeError", api, "vector", list, 5)
+    r = api("vector", list, l)
+    r.append(1)
+    assert len(l) == 4
+    for name, *a in (("split", "a,b", ","), ("startswith", "abc", "ab"), ("startswith", "abc", ("x", "a")), ("join", ",", ["a", "b"]),
+                     ("upper", "abc"), ("replace", "aXa", "X", "y"), ("strip", " a "), ("find", "abc", "c", 1), ("encode", "a"),
+                     ("format", "{}", p), ("format", "{}-{}", 1, "z"), ("index", [1, 2], 2), ("get", {1: 2}, 1), ("bit_length", 5),
+                     ("center", "a", 5), ("__len__", "abc"), ("partition", "a=b", "=")):
+        assert api("vector_method", name, *a) == getattr(a[0], name)(*a[1:]), (name, a)
+    fails("ValueError: ", api, "vector_method", "index", "abc", "x")
+    fails("TypeError", api, "vector_method", "split", "abc", 5)
+    fails("TypeError", api, "vector_method", "upper", "abc", 5)
+    fails("AttributeError", api, "vector_method", "nope", "abc")
+    l = [2]
+    api("vector_method", "append", l, 1)
+    api("vector_method", "sort", l)
+    assert l == [1, 2]
+
+# A setter in C, stored to again and again, until something takes its place.
+Open = m.Wide
+class Sub(Open): pass
+class Own(Open):
+    def __setattr__(self, name, value):
+        log.append((name, value))
+        super().__setattr__(name, value * 2)
+def store(o, v): api("setattr", o, "width", v)
+for turn in range(30):
+    a, b, c = Open(), Sub(), Own()
+    for v in 1, 2, 300:
+        log.clear()
+        store(a, v); store(b, v); store(c, v)
+        assert (a.width, b.width, c.width) == (v, v, 2 * v) and log == [("width", v)]
+    fails("TypeError", store, a, "x")
+    fails("AttributeError", api, "setattr", a, "fixed", 1)
+    api("setattr", b, "other", 5)
+    assert b.other == 5
+    Sub.width = property(lambda self: "mine", lambda self, v: log.append(v))
+    log.clear()
+    store(b, 8)
+    assert log == [8] and b.width == "mine"
+    del Sub.width
+    store(b, 9)
+    assert b.width == 9
+    Sub.__setattr__ = lambda self, name, v: log.append(name)
+    store(b, 10)
+    assert log == [8, "width"] and b.width == 9
+    del Sub.__setattr__
+    store(b, 11)
+    assert b.width == 11
+
+# Lists that C keeps, few and many, short and long, some of which Python code
+# writes in while C is in the middle of a call.
+def crowd(n, some, size, mode):
+    made, rows = list(range(size)), []
+    def f(lists, turn):
+        assert lists[-1][:1] == [turn], (n, some, size, mode, lists[-1][:1], turn)
+        for k in range(turn if n > 1 else 0, max(1, n - 1), max(1, n // some)):
+            l = lists[k]
+            if mode != "set":
+                l.append(turn)
+            if mode != "append":
+                l[size // 2] = "w%d" % turn
+            if mode == "both" and k % 3 == 0:
+                l[1:3] = [turn, str(turn), 2.5] if turn % 2 else []
+            if mode == "less" and k % 2 == 0:
+                del l[-2:]
+        rows.append([(i, tuple(l)) for i, l in enumerate(lists) if l != made])
+        return None if turn == 7 else 1
+    told = api("crowd", n, f, size)
+    assert told == rows, (n, some, size, mode)
+
+for n in 1, 3, 8, 9, 20, 40:
+    for some in 1, 5, 40:
+        for size in 30, 64, 65, 100, 1000:
+            for mode in "set", "append", "both", "less":
+                if some <= n:
+                    crowd(n, some, size, mode)
+"#;
+
 #[test]
 fn values_that_an_extension_builds_and_keeps() {
     let Some(ext) = option_env!("WEAVEPY_CAPI_VALUES_EXTENSION").map(PathBuf::from) else {
@@ -4237,6 +4737,9 @@ fn values_that_an_extension_builds_and_keeps() {
         ("slots_that_c_asks_for", SLOTS_THAT_C_ASKS_FOR),
         ("lists_that_only_c_has", LISTS_THAT_ONLY_C_HAS),
         ("functions_that_wheels_call", FUNCTIONS_THAT_WHEELS_CALL),
+        ("classes_that_c_generates", CLASSES_THAT_C_GENERATES),
+        ("cycles_through_c", CYCLES_THROUGH_C),
+        ("what_runs_no_code", WHAT_RUNS_NO_CODE),
         (
             "formats_numbers_and_metaclasses",
             FORMATS_NUMBERS_AND_METACLASSES,

@@ -1797,7 +1797,7 @@ fn note_slot(shim: &Rc<BuiltinFn>, slot: SlotPtr) {
     std::mem::forget(shim.clone());
 }
 
-fn slot_of(shim: &Rc<BuiltinFn>, name: &str) -> Option<SlotPtr> {
+pub(crate) fn slot_of(shim: &Rc<BuiltinFn>, name: &str) -> Option<SlotPtr> {
     if shim.name != name {
         return None;
     }

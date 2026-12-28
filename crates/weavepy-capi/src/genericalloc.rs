@@ -121,6 +121,7 @@ pub unsafe extern "C" fn PyType_GenericAlloc(
             (*raw).ob_type = ty;
             crate::object::Py_IncRef(ty as *mut PyObject);
         }
+        unready().push(raw as usize);
         return raw;
     }
 
@@ -250,12 +251,78 @@ fn inline_alloc(ty: *mut PyTypeObject, nitems: PySsizeT) -> *mut PyObject {
     body
 }
 
+/// `ht_name` and `ht_qualname`, in words of a `PyHeapTypeObject`.
+const NAMES: [usize; 2] = [856 / 8, 872 / 8];
+
+/// The classes that [`PyType_GenericAlloc`] allocated and nothing has
+/// readied yet: nearly always none, or the one that C is making.
+fn unready() -> std::sync::MutexGuard<'static, Vec<usize>> {
+    static UNREADY: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    UNREADY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Takes `ty` off the classes that wait to be readied; whether it was one.
+fn take_unready(ty: *mut PyTypeObject) -> bool {
+    let mut all = unready();
+    let at = all.iter().rposition(|&p| p == ty as usize);
+    at.map(|at| all.swap_remove(at)).is_some()
+}
+
+/// The `ht_name` and `ht_qualname` that C has given a class of its own
+/// allocation, which is being readied (`tp_name` may say more, or be the
+/// template's that the class was copied from).
+pub(crate) fn names_given(ty: *mut PyTypeObject) -> Option<[Option<String>; 2]> {
+    take_unready(ty).then(|| {
+        NAMES.map(|at| {
+            let name = unsafe { *ty.cast::<*mut PyObject>().add(at) };
+            if name.is_null() {
+                return None;
+            }
+            match unsafe { crate::object::clone_object(name) } {
+                Object::Str(s) => Some(s.to_string()),
+                _ => None,
+            }
+        })
+    })
+}
+
+/// Frees a class that [`PyType_GenericAlloc`] allocated and nothing readied
+/// (a module's start failed halfway), with what CPython's `type_dealloc`
+/// releases.
+///
+/// # Safety
+/// `ty` is a class whose last reference is gone.
+pub(crate) unsafe fn free_unready_class(ty: *mut PyTypeObject) {
+    // (Another's memory is the extension's.)
+    if !take_unready(ty) {
+        return;
+    }
+    unsafe {
+        let words = ty.cast::<*mut PyObject>();
+        for owned in [
+            (*ty).tp_base.cast::<PyObject>(),
+            (*ty).tp_dict,
+            (*ty).tp_bases,
+            *words.add(NAMES[0]),
+            *words.add(NAMES[1]),
+            (*ty.cast::<PyObject>()).ob_type.cast::<PyObject>(),
+        ] {
+            if !owned.is_null() {
+                crate::object::Py_DecRef(owned);
+            }
+        }
+        crate::memory::PyObject_Free(ty.cast());
+    }
+}
+
 /// True iff instances of `ty` are *type objects*: `ty` is `type` itself
 /// or a subclass of it (a metaclass). Decided by the fast-subclass flag
 /// CPython stamps in `inherit_special`, with a bounded `tp_base`-chain
 /// walk as fallback for a hand-rolled metaclass readied before its flags
 /// were flattened.
-fn is_type_metatype(ty: *mut PyTypeObject) -> bool {
+pub(crate) fn is_type_metatype(ty: *mut PyTypeObject) -> bool {
     let type_ty = crate::types::PyType_Type.as_ptr();
     if std::ptr::eq(ty, type_ty) {
         return true;

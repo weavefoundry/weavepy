@@ -1017,6 +1017,9 @@ const TEMP_BIT: u32 = 1 << 30;
 /// collection's duration, with its marking state.
 struct Temp {
     obj: Object,
+    /// The address of an object that is C's, with `None` for `obj`: see
+    /// [`CChild::C`].
+    c: usize,
     gc_refs: std::cell::Cell<i64>,
     reached: std::cell::Cell<bool>,
 }
@@ -2585,6 +2588,16 @@ impl GcState {
     /// `weakref_cb` without the destructive teardown of a full collection
     /// (RFC 0040: `test_shutdown`).
     fn collect_generation(&self, gen: usize, weakref_only: bool) -> usize {
+        let Some(hooks) = c_hooks() else {
+            return self.collect_candidates(gen, weakref_only);
+        };
+        let mut collected = 0;
+        (hooks.scope)(&mut || collected = self.collect_candidates(gen, weakref_only));
+        collected
+    }
+
+    /// [`Self::collect_generation`], with C's code able to run.
+    fn collect_candidates(&self, gen: usize, weakref_only: bool) -> usize {
         let gen = gen.min(N_GENERATIONS - 1);
         // Phase 1: the live entries of this generation and the younger ones
         // are the candidates. Entries whose object died are dropped on the
@@ -2622,52 +2635,86 @@ impl GcState {
         // walking every object a second time.
         let n_cands: usize = lists.iter().map(Vec::len).sum();
         debug_assert_eq!(nodes.refs.len(), n_cands);
-        let mut found: Vec<Object> = Vec::new();
+        let hooks = c_hooks();
+        let mut found: Vec<Found> = Vec::new();
         let mut edges: Vec<u32> = Vec::with_capacity(n_cands * 4);
         let mut starts: Vec<u32> = Vec::with_capacity(n_cands + n_cands / 2 + 1);
-        let tally =
-            |obj: &Object, temps: &mut Vec<Temp>, found: &mut Vec<Object>, edges: &mut Vec<u32>| {
-                let mut walk = Tally {
-                    reg: &reg,
-                    nodes: &nodes,
-                    finder: &finder,
-                    temps: &temps[..],
-                    found: &mut *found,
-                    edges: &mut *edges,
-                    parent_is_iter: matches!(obj, Object::Iter(_)),
-                    parent_is_frame: matches!(obj, Object::Frame(_)),
-                };
-                traverse_collected(obj, &mut walk);
-                if found.is_empty() {
-                    return;
-                }
-                // (One entry per edge: a node reached twice is promoted once and
-                // tallied twice.)
-                for child in found.drain(..) {
-                    let i = match finder.find(&child) {
-                        Some(i) if i & TEMP_BIT != 0 => (i & !TEMP_BIT) as usize,
-                        Some(s) => {
-                            let k = nodes.node(reg.entry(s));
-                            let r = nodes.refs_at(k);
-                            r.set(r.get().wrapping_sub(1));
-                            edges.push(k as u32);
-                            continue;
-                        }
-                        None => {
-                            finder.add_temp(&child, temps.len());
-                            temps.push(Temp {
-                                obj: child,
-                                gc_refs: std::cell::Cell::new(0),
-                                reached: std::cell::Cell::new(false),
-                            });
-                            temps.len() - 1
-                        }
-                    };
-                    let t = &temps[i];
-                    t.gc_refs.set(t.gc_refs.get() - 1);
-                    edges.push(i as u32 | TEMP_BIT);
-                }
+        // Walk `node`, whose references are those that C has over its strong
+        // count (what the walk returns) and that count.
+        let tally = |node: CChild<'_>,
+                     temps: &mut Vec<Temp>,
+                     found: &mut Vec<Found>,
+                     edges: &mut Vec<u32>|
+         -> i32 {
+            let mut walk = Tally {
+                reg: &reg,
+                nodes: &nodes,
+                finder: &finder,
+                temps: &temps[..],
+                found: &mut *found,
+                edges: &mut *edges,
+                parent_is_iter: matches!(node, CChild::Vm(Object::Iter(_))),
+                parent_is_frame: matches!(node, CChild::Vm(Object::Frame(_))),
+                hooks,
+                extra: 0,
             };
+            match (node, hooks) {
+                (CChild::Vm(obj), _) => traverse_collected(obj, &mut walk),
+                (CChild::C(p), Some(hooks)) => (hooks.children)(p, &mut |c| walk.c_edge(c)),
+                (CChild::C(_), None) => {}
+            }
+            let extra = walk.extra.min(1 << 20) as i32;
+            // (One entry per edge: a node reached twice is promoted once and
+            // tallied twice.)
+            for child in found.drain(..) {
+                let known = match &child {
+                    Found::Vm(child) => finder.find(child),
+                    Found::C(p) => {
+                        let structs = finder.structs.borrow();
+                        let at = structs.get(&(*p as ObjectId)).copied();
+                        at.map(|i| i as u32 | TEMP_BIT)
+                    }
+                };
+                let i = match known {
+                    Some(i) if i & TEMP_BIT != 0 => (i & !TEMP_BIT) as usize,
+                    Some(s) => {
+                        let k = nodes.node(reg.entry(s));
+                        let r = nodes.refs_at(k);
+                        r.set(r.get().wrapping_sub(1));
+                        edges.push(k as u32);
+                        continue;
+                    }
+                    None => {
+                        let (obj, c) = match child {
+                            Found::Vm(child) => {
+                                finder.add_temp(&child, temps.len());
+                                (child, 0)
+                            }
+                            Found::C(p) => {
+                                assert!(
+                                    temps.len() < TEMP_BIT as usize,
+                                    "collector registry overflow"
+                                );
+                                let mut structs = finder.structs.borrow_mut();
+                                structs.insert(p as ObjectId, temps.len());
+                                (Object::None, p)
+                            }
+                        };
+                        temps.push(Temp {
+                            obj,
+                            c,
+                            gc_refs: std::cell::Cell::new(0),
+                            reached: std::cell::Cell::new(false),
+                        });
+                        temps.len() - 1
+                    }
+                };
+                let t = &temps[i];
+                t.gc_refs.set(t.gc_refs.get() - 1);
+                edges.push(i as u32 | TEMP_BIT);
+            }
+            extra
+        };
         for &slot in lists.iter().flatten() {
             let e = reg.list_entry(slot);
             let k = starts.len();
@@ -2685,7 +2732,13 @@ impl GcState {
             // SAFETY: the object is alive (counted above), and the mark walk
             // runs no code that could release it (see `traverse_collected`).
             unsafe {
-                w.with_live(|obj| tally(obj, &mut temps, &mut found, &mut edges));
+                w.with_live(|obj| {
+                    let extra = tally(CChild::Vm(obj), &mut temps, &mut found, &mut edges);
+                    if extra != 0 {
+                        let r = nodes.refs_at(k);
+                        r.set(r.get().saturating_add(extra));
+                    }
+                });
             }
         }
         let n_real = starts.len();
@@ -2698,7 +2751,13 @@ impl GcState {
             let obj = std::mem::ManuallyDrop::new(unsafe {
                 std::ptr::read(&raw const temps[scanned].obj)
             });
-            tally(&obj, &mut temps, &mut found, &mut edges);
+            let node = match temps[scanned].c {
+                0 => CChild::Vm(&obj),
+                p => CChild::C(p),
+            };
+            let extra = tally(node, &mut temps, &mut found, &mut edges);
+            let t = &temps[scanned];
+            t.gc_refs.set(t.gc_refs.get() + i64::from(extra));
             scanned += 1;
         }
         starts.push(edges.len() as u32);
@@ -2730,27 +2789,41 @@ impl GcState {
             }
         }
         for (i, t) in temps.iter().enumerate() {
-            t.gc_refs
-                .set(strong_count_for(&t.obj) as i64 - 1 + t.gc_refs.get());
+            let refs = match (t.c, hooks) {
+                (0, _) => strong_count_for(&t.obj) as i64 - 1,
+                (p, Some(hooks)) => (hooks.refs)(p) as i64,
+                (_, None) => 1,
+            };
+            t.gc_refs.set(refs + t.gc_refs.get());
             if t.gc_refs.get() > 0 {
                 t.reached.set(true);
                 grey.push(i as u32 | TEMP_BIT);
             }
         }
         if root_debug() {
+            let slots: Vec<u32> = lists.iter().flatten().copied().collect();
             for &g in &grey {
                 if g & TEMP_BIT == 0 {
+                    let w = reg.list_entry(slots[g as usize]);
+                    let what = w.obj().and_then(|w| w.upgrade()).map(|o| (id_of(&o), o));
                     eprintln!(
-                        "[root] node={} gc_refs={}",
-                        g,
+                        "[root] node={g} gc_refs={} {}",
                         nodes.refs_at(g as usize).get(),
+                        what.map_or_else(String::new, |(id, o)| {
+                            format!("0x{id:x} {}", o.type_name_owned())
+                        }),
                     );
                 } else {
                     let t = &temps[(g & !TEMP_BIT) as usize];
                     eprintln!(
-                        "[root] temp gc_refs={} {}",
+                        "[root] temp gc_refs={} {} 0x{:x}",
                         t.gc_refs.get(),
-                        t.obj.type_name_owned()
+                        if t.c == 0 {
+                            t.obj.type_name_owned()
+                        } else {
+                            "(C)".to_owned()
+                        },
+                        if t.c == 0 { id_of(&t.obj) } else { t.c as u64 },
                     );
                 }
             }
@@ -3221,10 +3294,20 @@ struct Tally<'a> {
     nodes: &'a Nodes,
     finder: &'a Finder<'a>,
     temps: &'a [Temp],
-    found: &'a mut Vec<Object>,
+    found: &'a mut Vec<Found>,
     edges: &'a mut Vec<u32>,
     parent_is_iter: bool,
     parent_is_frame: bool,
+    hooks: Option<&'static CHooks>,
+    /// How many references C has to the walked object over those that its
+    /// strong count has.
+    extra: usize,
+}
+
+/// A child that isn't a candidate yet.
+enum Found {
+    Vm(Object),
+    C(usize),
 }
 
 impl Visit for Tally<'_> {
@@ -3257,7 +3340,8 @@ impl Visit for Tally<'_> {
             }
         } else {
             // Any other kind: its mark answers.
-            if let Some(v) = marked_as(child) {
+            let mark = marked_as(child);
+            if let Some(v) = mark {
                 if v & TEMP_BIT != 0 || (v < NEWBORN && self.nodes.holds(self.reg.entry(v))) {
                     self.tally(v);
                     return;
@@ -3266,8 +3350,8 @@ impl Visit for Tally<'_> {
             // Not a candidate: settled unless it is, or may become, a
             // temporary.
             let may_promote = match child {
-                Object::Dict(_) => self.parent_is_frame,
-                Object::List(_) => self.parent_is_iter,
+                Object::Dict(_) => self.parent_is_frame || self.parent_is_cs(mark),
+                Object::List(_) => self.parent_is_iter || self.parent_is_cs(mark),
                 _ => may_be_temporary(child),
             };
             if !may_promote && !self.finder.registered_temp.get() {
@@ -3276,9 +3360,43 @@ impl Visit for Tally<'_> {
         }
         self.edge(child);
     }
+
+    fn external(&mut self, obj: &Object, i: &crate::types::PyInstance) {
+        match self.hooks {
+            // (No other hook is for instances.)
+            Some(hooks) => {
+                if i.c_body.get() != 0 {
+                    self.extra = (hooks.instance)(i, &mut |c| self.c_edge(c));
+                }
+            }
+            None => run_external_traverse(obj, &mut |c: &Object| self.visit(c)),
+        }
+    }
 }
 
 impl Tally<'_> {
+    /// Whether a list or a dict with this [`mark`] may be one that the VM
+    /// has of C, which no one tracked: only collections with C's objects
+    /// about look for those.
+    #[inline(always)]
+    fn parent_is_cs(&self, mark: Option<u32>) -> bool {
+        mark.is_none() && self.hooks.is_some()
+    }
+
+    /// A reference that C holds.
+    fn c_edge(&mut self, child: CChild<'_>) {
+        match child {
+            CChild::Vm(child) => self.visit(child),
+            CChild::C(p) => {
+                let known = self.finder.structs.borrow().get(&(p as ObjectId)).copied();
+                match known {
+                    Some(i) => self.tally(i as u32 | TEMP_BIT),
+                    None => self.found.push(Found::C(p)),
+                }
+            }
+        }
+    }
+
     /// Tally an edge to the candidate `v`, a registered candidate's slot or
     /// a temporary's position tagged [`TEMP_BIT`] (as the recorded edges
     /// have it).
@@ -3302,13 +3420,16 @@ impl Tally<'_> {
         match self.finder.find(child) {
             Some(v) => self.tally(v),
             None => {
+                let from_c = matches!(child, Object::List(_) | Object::Dict(_))
+                    && self.parent_is_cs(marked_as(child));
                 if may_be_temporary(child)
-                    && promotes_temporarily(child, self.parent_is_iter, self.parent_is_frame)
+                    && (from_c
+                        || promotes_temporarily(child, self.parent_is_iter, self.parent_is_frame))
                 {
                     if self.inline_sole(child) {
                         return;
                     }
-                    self.found.push(child.clone());
+                    self.found.push(Found::Vm(child.clone()));
                 }
             }
         }
@@ -3369,6 +3490,8 @@ struct Finder<'a> {
     registered: std::cell::RefCell<GcIdMap>,
     /// There is such a temporary.
     registered_temp: std::cell::Cell<bool>,
+    /// The positions, by address, of the temporaries that are C's.
+    structs: std::cell::RefCell<GcIdMap>,
 }
 
 impl<'a> Finder<'a> {
@@ -3378,6 +3501,7 @@ impl<'a> Finder<'a> {
             nodes,
             registered: std::cell::RefCell::new(GcIdMap::default()),
             registered_temp: std::cell::Cell::new(false),
+            structs: std::cell::RefCell::new(GcIdMap::default()),
         }
     }
 
@@ -3654,6 +3778,50 @@ pub fn traverse_object(obj: &Object, visit: &mut dyn FnMut(&Object)) {
 /// calls are resolved (and inlined) statically.
 pub(crate) trait Visit {
     fn visit(&mut self, child: &Object);
+
+    /// Visit what `i`, an instance (`obj`), refers to that only a hook knows.
+    fn external(&mut self, obj: &Object, _i: &crate::types::PyInstance) {
+        run_external_traverse(obj, &mut |c: &Object| self.visit(c));
+    }
+}
+
+/// What an object of C's refers to.
+#[derive(Debug, Clone, Copy)]
+pub enum CChild<'a> {
+    /// A value of the VM's: a reference to the value itself, or to the struct
+    /// that an instance has for good.
+    Vm(&'a Object),
+    /// The struct at this address, which C holds by its own count: a list
+    /// that the VM hasn't seen, or what stands for one of the VM's values.
+    C(usize),
+}
+
+/// What the collector asks the C-API layer of the objects that C has. Their
+/// references aren't the VM's: each has a count of its own in its struct.
+#[allow(missing_debug_implementations)]
+pub struct CHooks {
+    /// Run a collection with an interpreter there for the C code it calls.
+    pub scope: fn(&mut dyn FnMut()),
+    /// Visit what the struct of an instance refers to; and how many
+    /// references C has to the instance over those that its `Rc` counts.
+    pub instance: fn(&crate::types::PyInstance, &mut dyn FnMut(CChild<'_>)) -> usize,
+    /// Visit what the struct at an address refers to, a [`CChild::C`].
+    pub children: fn(usize, &mut dyn FnMut(CChild<'_>)),
+    /// How many references there are to it.
+    pub refs: fn(usize) -> usize,
+}
+
+static C_HOOKS: std::sync::OnceLock<CHooks> = std::sync::OnceLock::new();
+
+/// Register the C-API layer's [`CHooks`]. Idempotent.
+pub fn register_c_hooks(hooks: CHooks) {
+    let _ = C_HOOKS.set(hooks);
+}
+
+/// The [`CHooks`], once C has had an object.
+#[inline]
+fn c_hooks() -> Option<&'static CHooks> {
+    C_HOOKS.get().filter(|_| crate::ext_loader::capi_used())
 }
 
 impl Visit for dyn FnMut(&Object) + '_ {
@@ -3855,7 +4023,7 @@ fn traverse_impl<const PEEK: bool, V: Visit + ?Sized>(obj: &Object, visit: &mut 
             // A C extension type (RFC 0044) may hold child references in
             // C-managed memory invisible to the dict walk above; give its
             // registered `tp_traverse` bridge a chance to surface them.
-            run_external_traverse(obj, &mut |c: &Object| visit.visit(c));
+            visit.external(obj, i);
         }
         Object::Module(m) => {
             // The module holds exactly one strong edge: its namespace
@@ -4936,6 +5104,12 @@ pub fn auto_collect_due() -> bool {
 /// ran; the caller should then drain pending finalizers.
 pub fn maybe_auto_collect() -> bool {
     with_state(GcState::maybe_auto_collect)
+}
+
+/// Whether the collector has `inst` on its books.
+#[inline]
+pub fn is_held(inst: &crate::types::PyInstance) -> bool {
+    inst.gc_slot.get() != NO_SLOT
 }
 
 /// Convenience: is `obj` currently tracked by the cycle GC?

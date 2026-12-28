@@ -289,7 +289,10 @@ type Entry = (usize, Object, Object);
 
 #[inline(never)]
 pub(crate) fn dict_find_slow(dict: &RefCell<DictData>, key: &Object) -> Result<Option<Entry>, ()> {
-    let at = keyed(key, || weavepy_vm::keyed::dict_place(dict, key)).ok_or(())?;
+    let at = match weavepy_vm::keyed::dict_place_quiet(dict, key) {
+        Some(at) => at,
+        None => keyed(key, || weavepy_vm::keyed::dict_place(dict, key)).ok_or(())?,
+    };
     Ok(at.and_then(|i| {
         let d = dict.borrow();
         d.get_index(i).map(|(k, v)| (i, k.0.clone(), v.clone()))

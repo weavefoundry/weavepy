@@ -12,6 +12,8 @@
 
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering::Relaxed};
 
+use weavepy_vm::sync::{take_written_cells, WRITTEN_KEPT};
+
 use crate::lock::GilMutex;
 use crate::mirror::{self, prefix_of};
 use crate::object::PyObject;
@@ -22,22 +24,72 @@ struct Rows {
     /// one.)
     new: Vec<usize>,
     returned: usize,
+    /// Those of them whose items aren't known to be the VM's: they have just
+    /// come, or the VM wrote in them. The others are watched.
+    /// ([`crate::mirror::MirrorPrefix::wait`] has where each stands.)
+    waiting: Vec<usize>,
 }
 
 static ROWS: GilMutex<Rows> = GilMutex::new(Rows {
     new: Vec::new(),
     returned: 0,
+    waiting: Vec::new(),
 });
 /// How many there are in all, and in `returned`.
 static NEW: AtomicUsize = AtomicUsize::new(0);
 static KEPT: AtomicUsize = AtomicUsize::new(0);
+/// How many there are in `waiting`.
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+
+/// How many there may be in the middle of a call before those that only C has
+/// are looked for: twice as many as were left the last time.
+static ROOM: AtomicUsize = AtomicUsize::new(SOME);
+const SOME: usize = 4;
+/// The longest list that is looked at for that.
+const SHORT: usize = 64;
+
+/// Whether there are more.
+#[inline(always)]
+pub(crate) fn many_new() -> bool {
+    NEW.load(Relaxed) > ROOM.load(Relaxed)
+}
+
+/// Let those that only C has be C's alone (see [`crate::bare::shed`]). Not
+/// while an operation of the VM's is under way.
+#[inline(never)]
+pub(crate) unsafe fn shed_new() {
+    if !mirror::no_watched_lists() || weavepy_vm::gil::free_threading_enabled() {
+        return;
+    }
+    let mut alone = match ROWS.lock() {
+        Ok(rows) => rows.new.clone(),
+        Err(()) => return,
+    };
+    // SAFETY: whatever is in the row is live, and stays so: letting one go
+    // frees nothing that C has.
+    alone.retain(|&p| unsafe {
+        let p = p as *mut PyObject;
+        mirror::list_len(p) <= SHORT && mirror::is_of_c_alone(p)
+    });
+    for p in alone {
+        let p = p as *mut PyObject;
+        unsafe {
+            forget(p);
+            crate::bare::shed(p);
+        }
+    }
+    ROOM.store((2 * NEW.load(Relaxed)).max(SOME), Relaxed);
+}
 
 /// How many seeded lists there may be for more to be seeded only because C
 /// keeps them.
 const MOST: usize = 1024;
-/// How many are looked at when Python code that C called returns: the first,
-/// which are the arguments of the call that is under way.
-const MOST_LOOKED_AT: usize = 8;
+/// How many are looked at each time that C calls Python code: the first, which
+/// are the arguments of the call that is under way, and the last, which are
+/// what C has just made.
+const MOST_LOOKED_AT: usize = 16;
+/// How many items' comparison looking at one more is worth.
+const EACH_LIST: usize = 8;
 
 impl Rows {
     /// Put what is last in place of the one at `i`.
@@ -47,6 +99,37 @@ impl Rows {
             // SAFETY: whatever is in the row is live.
             unsafe { (*prefix_of(p as *mut PyObject)).row = place(i) };
         }
+    }
+
+    /// The list `p` is to be compared before C goes on.
+    ///
+    /// # Safety
+    /// `p` must be in the row.
+    unsafe fn wait(&mut self, p: *mut PyObject) {
+        let pre = unsafe { &mut *prefix_of(p) };
+        if pre.wait == 0 {
+            self.waiting.push(p as usize);
+            pre.wait = place(self.waiting.len() - 1);
+            WAITING.store(self.waiting.len(), Relaxed);
+        }
+    }
+
+    /// The list `p` needn't be, or goes.
+    ///
+    /// # Safety
+    /// `p` must have a prefix, which is intact.
+    unsafe fn wait_no_more(&mut self, p: *mut PyObject) {
+        let at = std::mem::take(unsafe { &mut (*prefix_of(p)).wait });
+        if at == 0 {
+            return;
+        }
+        let i = at as usize - 1;
+        self.waiting.swap_remove(i);
+        if let Some(&p) = self.waiting.get(i) {
+            // SAFETY: whatever is in the row is live.
+            unsafe { (*prefix_of(p as *mut PyObject)).wait = place(i) };
+        }
+        WAITING.store(self.waiting.len(), Relaxed);
     }
 }
 
@@ -62,9 +145,11 @@ pub(crate) fn note(p: *mut PyObject) {
         // SAFETY: a struct of ours, just made.
         unsafe { (*prefix_of(p)).row = place(rows.new.len()) };
         let pre = unsafe { &mut *prefix_of(p) };
-        (pre.armed, pre.looks) = (false, 0);
+        (pre.wait, pre.looks) = (0, 0);
         rows.new.push(p as usize);
         NEW.store(rows.new.len(), Relaxed);
+        // SAFETY: as above.
+        unsafe { rows.wait(p) };
     }
 }
 
@@ -81,6 +166,7 @@ pub(crate) unsafe fn forget(p: *mut PyObject) {
     let Ok(mut rows) = ROWS.lock() else {
         return;
     };
+    unsafe { rows.wait_no_more(p) };
     let i = at as usize - 1;
     if i < rows.returned {
         // (The last of those that a call has returned since takes its place,
@@ -135,6 +221,10 @@ unsafe fn seed_kept() {
         for (i, &p) in rows.new.iter().enumerate() {
             unsafe { (*prefix_of(p as *mut PyObject)).row = place(i) };
         }
+        let kept: Vec<usize> = kept;
+        for &p in &kept {
+            unsafe { rows.wait_no_more(p as *mut PyObject) };
+        }
         KEPT.store(0, Relaxed);
         NEW.store(rows.new.len(), Relaxed);
         kept
@@ -181,6 +271,8 @@ const LONG: usize = 4096;
 /// for good would take time by its length each otherwise.
 static CREDIT: AtomicIsize = AtomicIsize::new(AT_MOST);
 const AT_MOST: isize = 8192;
+/// What may be asked for at once.
+pub(crate) const DEAREST: usize = AT_MOST as usize;
 const EACH_CALL: isize = 64;
 const EACH_TIME: isize = 16;
 
@@ -238,16 +330,25 @@ unsafe fn adopt_written() {
 #[inline(never)]
 unsafe fn adopt_new() {
     let mut looked_at = [0; MOST_LOOKED_AT];
-    let mut n = 0;
+    let mut all = Vec::new();
     let Ok(rows) = ROWS.lock() else {
         return;
     };
-    for &p in rows.new.iter().take(MOST_LOOKED_AT) {
-        looked_at[n] = p;
-        n += 1;
-    }
+    let new = &rows.new[..];
+    let some: &[usize] = if new.len() <= MOST_LOOKED_AT {
+        looked_at[..new.len()].copy_from_slice(new);
+        &looked_at[..new.len()]
+    } else if due((new.len() * EACH_LIST).min(DEAREST)) {
+        all.extend_from_slice(new);
+        &all
+    } else {
+        let half = MOST_LOOKED_AT / 2;
+        looked_at[..half].copy_from_slice(&new[..half]);
+        looked_at[half..].copy_from_slice(&new[new.len() - half..]);
+        &looked_at
+    };
     drop(rows);
-    for &p in &looked_at[..n] {
+    for &p in some {
         // (Adopting what is in one frees nothing before the call is over.)
         let p = p as *mut PyObject;
         let items = unsafe { mirror::list_len(p) };
@@ -262,41 +363,93 @@ unsafe fn adopt_new() {
 }
 
 /// Python code ran while C was calling it, or calls C itself: publish the
-/// lists that it changed. (Of the new ones that are longer than [`FEW`], only
-/// those that have another length by now, and [`crate::mirror`]'s watched
-/// lists: the rest are digested to tell.)
+/// lists that it changed.
 ///
 /// # Safety
 /// No C code is in the middle of reading one.
 #[inline]
 pub(crate) unsafe fn after_python() {
-    if NEW.load(Relaxed) != 0 {
-        unsafe { publish_grown() };
+    let new = NEW.load(Relaxed) != 0;
+    if !new && !mirror::any_seeded_lists() {
+        return;
+    }
+    hear();
+    if new && WAITING.load(Relaxed) != 0 {
+        unsafe { publish_changed() };
     }
     if mirror::any_seeded_lists() {
-        unsafe { mirror::flush_changed_in_call(FEW) };
+        unsafe { mirror::flush_changed_in_call() };
+    }
+}
+
+/// Which lists the VM wrote in, for the two tables of them.
+#[inline]
+pub(crate) fn hear() {
+    let mut cells = [0; WRITTEN_KEPT];
+    match take_written_cells(&mut cells) {
+        Some(0) => {}
+        some => told(some.map(|n| &mut cells[..n])),
     }
 }
 
 #[inline(never)]
-unsafe fn publish_grown() {
-    let mut grown = Vec::new();
+fn told(some: Option<&mut [usize]>) {
+    let some: Option<&[usize]> = some.map(|cells| {
+        mirror::boxes_at(cells);
+        &*cells
+    });
+    if NEW.load(Relaxed) != 0 {
+        if let Ok(mut rows) = ROWS.lock() {
+            // SAFETY: a list's box is live for as long as it's known by its
+            // list, and whatever is in the row is.
+            match some {
+                Some(some) => {
+                    for &p in some.iter().filter(|&&p| p != 0) {
+                        let p = p as *mut PyObject;
+                        if unsafe { (*prefix_of(p)).row } != 0 {
+                            unsafe { rows.wait(p) };
+                        }
+                    }
+                }
+                None => {
+                    for i in 0..rows.new.len() {
+                        let p = rows.new[i] as *mut PyObject;
+                        unsafe { rows.wait(p) };
+                    }
+                }
+            }
+        }
+    }
+    mirror::tell_seeded(some);
+}
+
+/// Publish the new lists that the VM changed: they are seeded.
+#[inline(never)]
+unsafe fn publish_changed() {
+    let mut changed = Vec::new();
     {
-        let Ok(rows) = ROWS.lock() else {
+        let Ok(mut rows) = ROWS.lock() else {
             return;
         };
-        for &p in rows.new.iter().take(MOST_LOOKED_AT) {
+        let mut i = 0;
+        while let Some(&p) = rows.waiting.get(i) {
             let p = p as *mut PyObject;
-            if unsafe { mirror::list_grew(p) || mirror::short_list_changed(p, FEW) } {
-                grown.push(p);
+            match unsafe { mirror::made_list_changed(p) } {
+                // (The last takes its place.)
+                Some(false) => unsafe { rows.wait_no_more(p) },
+                Some(true) => {
+                    changed.push(p);
+                    i += 1;
+                }
+                None => i += 1,
             }
         }
     }
     // (All held first: publishing one can end another.)
-    for &p in &grown {
+    for &p in &changed {
         unsafe { crate::object::Py_IncRef(p) };
     }
-    for p in grown {
+    for p in changed {
         unsafe {
             mirror::seed_list_as_made(p);
             mirror::sync_list_ob_item(p);

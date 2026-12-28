@@ -28,7 +28,9 @@
 
 use std::os::raw::{c_int, c_void};
 
-use weavepy_vm::object::Object;
+use weavepy_vm::gc_trace::{CChild, CHooks};
+use weavepy_vm::object::{DictViewKind, Object, PyDictView};
+use weavepy_vm::sync::Rc;
 
 use crate::object::{PyObject, PySsizeT};
 use crate::types::PyTypeObject;
@@ -105,25 +107,26 @@ fn traverse(obj: &Object, visit: &mut dyn FnMut(&Object)) {
 /// VM clear callback: invoke the C `tp_clear` so the extension drops the
 /// child references it owns, breaking cycles routed through C memory.
 fn clear(obj: &Object) {
-    let Some(ty) = instance_type_ptr(obj) else {
+    let Some(func) = clear_slot(obj) else {
         return;
     };
-    let slot = unsafe { (*ty).tp_clear };
-    if slot.is_null() {
-        return;
-    }
-    let func: InquiryProc = unsafe { std::mem::transmute::<*mut c_void, InquiryProc>(slot) };
-    // Fresh, uncached box (RFC 0046, wave 4): `tp_clear` decrefs the *child*
-    // edges it owns, so the cached cycle-child boxes must be at exactly the
-    // refcount the extension expects for the stock `Py_CLEAR` cascade to run
-    // each node's `tp_dealloc` once. Borrowing `self` through the cache would
-    // pin one of those children and skip its cleanup. See
-    // [`crate::object::into_owned_with_type_uncached`].
-    let self_box = crate::object::into_owned_with_type_uncached(obj.clone(), ty);
+    let func: InquiryProc = unsafe { std::mem::transmute::<*mut c_void, InquiryProc>(func) };
+    let lent = crate::instance::Lent::new(obj);
     crate::interp::ensure_active(|| unsafe {
-        func(self_box);
+        func(lent.ptr());
     });
-    unsafe { crate::object::Py_DecRef(self_box) };
+}
+
+/// The `tp_clear` of the instance `obj`, if C has a struct for it.
+fn clear_slot(obj: &Object) -> Option<*mut c_void> {
+    let Object::Instance(inst) = obj else {
+        return None;
+    };
+    let p = inst.c_body.get() as *mut PyObject;
+    if p.is_null() {
+        return None;
+    }
+    unsafe { slot_in_line((*p).ob_type, |ty| ty.tp_clear) }
 }
 
 /// True when `obj` is an instance whose C type carries a `tp_traverse`.
@@ -135,9 +138,7 @@ fn has_traverse(obj: &Object) -> bool {
 
 /// True when `obj` is an instance whose C type carries a `tp_clear`.
 fn has_clear(obj: &Object) -> bool {
-    instance_type_ptr(obj)
-        .map(|ty| !unsafe { (*ty).tp_clear }.is_null())
-        .unwrap_or(false)
+    clear_slot(obj).is_some()
 }
 
 /// Register the traverse/clear bridges with the VM collector. Called
@@ -148,6 +149,247 @@ pub fn install() {
     let kind = weavepy_vm::gc_trace::hook_kind::INSTANCE;
     weavepy_vm::gc_trace::register_traverse_for(kind, has_traverse, traverse);
     weavepy_vm::gc_trace::register_clear_for(kind, has_clear, clear);
+    weavepy_vm::gc_trace::register_c_hooks(CHooks {
+        scope: |body| crate::interp::ensure_active(body),
+        instance: |inst, visit| unsafe { instance_edges(inst, visit) },
+        children: |p, visit| unsafe { struct_edges(p as *mut PyObject, visit) },
+        refs: |p| unsafe { references(p as *mut PyObject) },
+    });
+}
+
+// ====================================================================
+// What the collector counts
+//
+// An object that C has is held by two counts: the VM's, and `ob_refcnt` in
+// its struct. While that isn't zero, the struct has one of the VM's
+// references for all of C's. So an instance has as many references as the
+// two say together, less that one; and any other struct (a list's, a
+// tuple's, a function's) is a node of its own, which refers to its value.
+// What isn't known of leaves an object with a reference too many, never one
+// too few: it is kept.
+// ====================================================================
+
+/// The visitor of [`CHooks`].
+type Edges<'a> = &'a mut dyn FnMut(CChild<'_>);
+
+/// How many references there are to the struct `p`.
+///
+/// # Safety
+/// `p` must be live.
+unsafe fn references(p: *mut PyObject) -> usize {
+    let n = unsafe { (*p).ob_refcnt };
+    if crate::object::is_immortal_refcnt(n) {
+        1 << 20
+    } else {
+        n.max(0) as usize
+    }
+}
+
+/// Visit the object `p`, which C has a reference to. (Not a class, which the
+/// VM's side visits by its instances, nor an extension's own object, whose
+/// memory only the extension knows.)
+///
+/// # Safety
+/// `p` must be null or live.
+unsafe fn visit_struct(p: *mut PyObject, visit: Edges<'_>) {
+    use crate::types::tyflag;
+    if !crate::object::is_weavepy_owned(p)
+        || crate::object::is_immortal_refcnt(unsafe { (*p).ob_refcnt })
+    {
+        return;
+    }
+    let ty = unsafe { (*p).ob_type };
+    let flags = crate::types::known_flags(ty);
+    if flags & tyflag::FAITHFUL != 0 {
+        if !crate::mirror::is_leaf_type(ty) {
+            visit(CChild::C(p as usize));
+        }
+    } else if flags & (tyflag::INLINE | tyflag::CONTAINER) != 0 {
+        let pre = unsafe { &*crate::mirror::prefix_of(p) };
+        if pre.magic == crate::mirror::MIRROR_MAGIC && matches!(pre.obj, Object::Instance(_)) {
+            visit(CChild::Vm(&pre.obj));
+        }
+    } else if unsafe {
+        flags & tyflag::HEAP != 0
+            || !(std::ptr::eq(ty, crate::types::PyGetSetDescr_Type.as_ptr())
+                || crate::capsule::is_capsule(p)
+                || crate::mirror::is_mirror(p))
+    } {
+        // (An iterator, a function, or a cell has a box too.)
+        let value = unsafe { &(*p.cast::<crate::object::PyObjectBox>()).payload.obj };
+        match value {
+            Object::Instance(inst) if inst.c_body.get() == p as usize => {
+                visit(CChild::Vm(value));
+            }
+            Object::None | Object::Type(_) => {}
+            _ => visit(CChild::C(p as usize)),
+        }
+    }
+}
+
+/// Visit what the struct `p`, one that [`visit_struct`] gave as C's, refers
+/// to.
+///
+/// # Safety
+/// `p` must be live.
+unsafe fn struct_edges(p: *mut PyObject, visit: Edges<'_>) {
+    use crate::types::tyflag;
+    let ty = unsafe { (*p).ob_type };
+    if crate::types::known_flags(ty) & tyflag::FAITHFUL == 0 {
+        let bx = unsafe { &*p.cast::<crate::object::PyObjectBox>() };
+        visit(CChild::Vm(&bx.payload.obj));
+        return;
+    }
+    let pre = unsafe { &*crate::mirror::prefix_of(p) };
+    if !matches!(pre.obj, Object::None) {
+        visit(CChild::Vm(&pre.obj));
+    }
+    unsafe { visit_slots(p, ty, visit) };
+    if std::ptr::eq(ty, crate::types::PyDict_Type.as_ptr()) {
+        visit_kept(p, visit);
+    } else if std::ptr::eq(ty, crate::types::PyTuple_Type.as_ptr()) {
+        // (What a tuple's items were when the VM's was made of them: a
+        // reference more to each.)
+        let n = pre.aux_size / std::mem::size_of::<*mut PyObject>();
+        for i in (0..n).filter(|_| !pre.aux_ptr.is_null()) {
+            let item = unsafe { *pre.aux_ptr.cast::<*mut PyObject>().add(i) };
+            unsafe { visit_struct(item, visit) };
+        }
+    } else if std::ptr::eq(ty, crate::types::PyMethod_Type.as_ptr()) {
+        let method = unsafe { &*p.cast::<crate::layout::PyMethodObject>() };
+        unsafe {
+            visit_struct(method.im_func, visit);
+            visit_struct(method.im_self, visit);
+        }
+    }
+}
+
+/// Visit what the dictionary `p` keeps for C, over what the VM's holds.
+fn visit_kept(p: *mut PyObject, visit: Edges<'_>) {
+    crate::dictbox::each_kept(p, &mut |item, of| {
+        unsafe { visit_struct(item, visit) };
+        if !crate::dictbox::is_plain(of) {
+            visit(CChild::Vm(of));
+        }
+    });
+}
+
+/// Visit the items that the list or tuple `p` has for C, `ty` being its type
+/// (nothing for any other object).
+///
+/// # Safety
+/// `p` must be live.
+unsafe fn visit_slots(p: *mut PyObject, ty: *mut PyTypeObject, visit: Edges<'_>) {
+    use crate::layout::tpflags;
+    let flags = unsafe { (*ty).tp_flags };
+    let slots = if flags & tpflags::LIST_SUBCLASS != 0 {
+        let list = unsafe { &*p.cast::<crate::layout::PyListObject>() };
+        if list.ob_item.is_null() {
+            return;
+        }
+        let n = list.ob_base.ob_size.max(0) as usize;
+        unsafe { std::slice::from_raw_parts(list.ob_item, n) }
+    } else if flags & tpflags::TUPLE_SUBCLASS != 0 {
+        unsafe { crate::bare::pointers(p) }
+    } else {
+        return;
+    };
+    for &item in slots {
+        unsafe { visit_struct(item, visit) };
+    }
+}
+
+/// [`CHooks::instance`].
+///
+/// # Safety
+/// The instance must be live, with a struct.
+unsafe fn instance_edges(inst: &weavepy_vm::types::PyInstance, visit: Edges<'_>) -> usize {
+    let p = inst.c_body.get() as *mut PyObject;
+    let ty = unsafe { (*p).ob_type };
+    let value = if unsafe { crate::mirror::is_instance_body(p) } {
+        unsafe { &(*crate::mirror::prefix_of(p)).obj }
+    } else {
+        unsafe { &(*p.cast::<crate::object::PyObjectBox>()).payload.obj }
+    };
+    let pinned = usize::from(matches!(value, Object::Instance(_)));
+    let extra = unsafe { references(p) }.saturating_sub(pinned);
+    if crate::types::known_flags(ty) & crate::types::tyflag::CONTAINER != 0 {
+        unsafe { visit_slots(p, ty, visit) };
+    }
+    if unsafe { (*ty).tp_flags } & crate::layout::tpflags::DICT_SUBCLASS != 0 {
+        visit_kept(p, visit);
+    }
+    if let Some(func) = unsafe { slot_in_line(ty, |ty| ty.tp_traverse) } {
+        let func: TraverseProc = unsafe { std::mem::transmute::<*mut c_void, TraverseProc>(func) };
+        // (With a reference for the call: a type may read its attributes.)
+        let live = unsafe { (*p).ob_refcnt };
+        if live <= 0 {
+            unsafe { (*p).ob_refcnt = 1 };
+        }
+        let mut visit = visit;
+        let arg = std::ptr::from_mut::<Edges<'_>>(&mut visit).cast::<c_void>();
+        unsafe { func(p, visit_edge, arg) };
+        if live <= 0 {
+            unsafe { (*p).ob_refcnt = live };
+        }
+    }
+    extra
+}
+
+/// What `tp_traverse` is given: `arg` is the address of an [`Edges`].
+unsafe extern "C" fn visit_edge(child: *mut PyObject, arg: *mut c_void) -> c_int {
+    let visit = unsafe { &mut *arg.cast::<Edges<'_>>() };
+    unsafe { visit_struct(child, visit) };
+    0
+}
+
+/// The slot of `ty` or, for a class that has none, of the nearest base that
+/// does: a class made in Python over an extension's has the fields of both.
+///
+/// # Safety
+/// `ty` must be a live type.
+unsafe fn slot_in_line(
+    ty: *mut PyTypeObject,
+    slot: impl Fn(&PyTypeObject) -> *mut c_void,
+) -> Option<*mut c_void> {
+    let mut at = ty;
+    while let Some(ty) = unsafe { at.as_ref() } {
+        let found = slot(ty);
+        if !found.is_null() {
+            return Some(found);
+        }
+        at = ty.tp_base;
+    }
+    None
+}
+
+/// Whether an instance of `ty` is tracked from its allocation, as CPython's
+/// `PyType_GenericAlloc` has it: what an extension's struct refers to only
+/// its `tp_traverse` tells. (An exception is found when it's met.)
+#[inline]
+pub(crate) fn tracked_when_made(ty: *mut PyTypeObject) -> bool {
+    use crate::types::{known_flags, note_type_flag, tyflag};
+    const KNOWN: usize = tyflag::TRAVERSE_KNOWN;
+    let flags = known_flags(ty);
+    if flags & KNOWN != 0 {
+        return flags & tyflag::TRAVERSE != 0;
+    }
+    // (The class that has it says so in its flags. One made in Python over
+    // it need not.)
+    let traverse = |ty: &PyTypeObject| {
+        if ty.tp_flags & u64::from(crate::types::PY_TPFLAGS_HAVE_GC) != 0 {
+            ty.tp_traverse
+        } else {
+            std::ptr::null_mut()
+        }
+    };
+    let traces = unsafe { slot_in_line(ty, traverse) }
+        .is_some_and(|slot| !crate::errors::is_exception_traverse(slot));
+    if traces {
+        note_type_flag(ty, tyflag::TRAVERSE);
+    }
+    note_type_flag(ty, KNOWN);
+    traces
 }
 
 // ====================================================================
@@ -175,6 +417,10 @@ pub fn install() {
 /// finalised through `PyType_Ready`).
 #[no_mangle]
 pub unsafe extern "C" fn _PyObject_GC_New(tp: *mut PyTypeObject) -> *mut PyObject {
+    if dict_view_kind(tp).is_some() {
+        // (Its value comes when it's tracked, see `finish_dict_view`.)
+        return crate::object::into_owned_with_type(Object::None, tp);
+    }
     unsafe { crate::genericalloc::PyType_GenericAlloc(tp, 0) }
 }
 
@@ -221,10 +467,60 @@ pub unsafe extern "C" fn PyObject_GC_Track(op: *mut c_void) {
             return;
         }
     }
+    if let Some(kind) = dict_view_kind(unsafe { (*op.cast::<PyObject>()).ob_type }) {
+        unsafe { finish_dict_view(op.cast(), kind) };
+        return;
+    }
     let obj = unsafe { crate::object::clone_object(op as *mut PyObject) };
     if matches!(obj, Object::Instance(_)) {
         weavepy_vm::gc_trace::track(&obj);
     }
+}
+
+/// The kind of dictionary view that `tp` is the type of.
+#[inline]
+fn dict_view_kind(tp: *mut PyTypeObject) -> Option<DictViewKind> {
+    if std::ptr::eq(tp, crate::types::PyDictItems_Type.as_ptr()) {
+        Some(DictViewKind::Items)
+    } else if std::ptr::eq(tp, crate::types::PyDictKeys_Type.as_ptr()) {
+        Some(DictViewKind::Keys)
+    } else if std::ptr::eq(tp, crate::types::PyDictValues_Type.as_ptr()) {
+        Some(DictViewKind::Values)
+    } else {
+        None
+    }
+}
+
+/// Gives a view that C has made its value. mypyc's `d.items()` is a copy of
+/// CPython's `_PyDictView_New`: it allocates an object of the view's type,
+/// stores the dictionary in its first field (`dv_dict`) and tracks it.
+///
+/// # Safety
+/// `op` is a live box of ours whose type is a dictionary view's.
+unsafe fn finish_dict_view(op: *mut PyObject, kind: DictViewKind) {
+    let bx = unsafe { &mut *op.cast::<crate::object::PyObjectBox>() };
+    // (The box's first field after the head, which only an exception's uses.)
+    let dict = bx.exc.dict;
+    if dict.is_null() || !matches!(bx.payload.obj, Object::None) {
+        return;
+    }
+    let of = unsafe { crate::object::clone_object(dict) };
+    let (cells, owner) = match &of {
+        Object::Dict(d) => (d.clone(), None),
+        Object::Instance(inst) => match inst.native.get() {
+            Some(Object::Dict(d)) => (d.clone(), Some(of.clone())),
+            _ => return,
+        },
+        _ => return,
+    };
+    bx.payload.obj = Object::DictView(Rc::new(PyDictView {
+        dict: cells,
+        kind,
+        owner,
+    }));
+    // (The reference that C gave the view is the value's now.)
+    bx.exc.dict = std::ptr::null_mut();
+    unsafe { crate::object::Py_DecRef(dict) };
 }
 
 /// `PyObject_GC_UnTrack(op)` — stop tracking `op` (the inverse of
@@ -250,8 +546,10 @@ pub unsafe extern "C" fn PyObject_GC_UnTrack(op: *mut c_void) {
             weavepy_vm::gc_trace::untrack(&pre.obj);
             return;
         }
-        // (The `tp_dealloc` of an instance that is gone.)
-        if pre.inst.as_ref().is_some_and(|w| w.strong_count() == 0) {
+        // (The `tp_dealloc` of an instance that is gone, or on its way.)
+        if pre.inst.as_ref().is_some_and(|w| {
+            w.strong_count() == 0 || !weavepy_vm::gc_trace::is_held(unsafe { &*w.as_ptr() })
+        }) {
             return;
         }
     }

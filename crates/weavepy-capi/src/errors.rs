@@ -844,6 +844,11 @@ unsafe extern "C" fn exception_tp_traverse(
     0
 }
 
+/// Whether `slot` is a built-in exception's `tp_traverse`.
+pub(crate) fn is_exception_traverse(slot: *mut std::ffi::c_void) -> bool {
+    std::ptr::eq(slot, exception_tp_traverse as *mut std::ffi::c_void)
+}
+
 /// `BaseException_clear`: drop the exception tail's references.
 unsafe extern "C" fn exception_tp_clear(slf: *mut PyObject) -> c_int {
     if slf.is_null() {

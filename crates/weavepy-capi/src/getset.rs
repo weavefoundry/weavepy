@@ -285,14 +285,95 @@ fn make_setter(
         }
         Ok(Object::None)
     };
-    let setter = Object::Builtin(Rc::new(BuiltinFn {
+    let setter = Rc::new(BuiltinFn {
         name,
         binds_instance: false,
         call: Box::new(body),
         call_kw: None,
-    }));
+    });
+    let known: &'static Setter = Box::leak(Box::new((s, closure)));
+    // (Kept, so that its address stays its own.)
+    let at = Rc::into_raw(setter.clone()) as usize;
+    SETTERS.add(at, 1, Some(std::ptr::from_ref(known) as usize));
+    let setter = Object::Builtin(setter);
     weavepy_vm::descr_registry::mark_native_descr_accessor(&setter);
     setter
+}
+
+/// A setter of C's, and the closure it's called with.
+type Setter = (
+    unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut std::ffi::c_void) -> c_int,
+    usize,
+);
+
+/// The [`Setter`] behind each function that [`make_setter`] made.
+static SETTERS: crate::ptrset::TypeTable = crate::ptrset::TypeTable::new();
+
+/// A store that a [`Setter`] made, to be made by it again.
+struct Known {
+    ty: usize,
+    /// The version of the class that this holds for.
+    version: u64,
+    /// (Kept, so that its address stays its own.)
+    name: Object,
+    setter: Option<&'static Setter>,
+}
+
+static KNOWN: crate::lock::GilMutex<Vec<Option<Known>>> = crate::lock::GilMutex::new(Vec::new());
+
+/// `o.name = value`, by the setter that the type of `o`, an extension's
+/// object, has for `name`: 0, or -1 with the error set. `None`, with nothing
+/// done, if it has none.
+///
+/// # Safety
+/// `o` and `value` must be live, under the GIL.
+pub(crate) unsafe fn store(o: *mut PyObject, name: &Object, value: *mut PyObject) -> Option<c_int> {
+    const PLACES: usize = 64;
+    let ty = unsafe { (*o).ob_type };
+    if crate::types::known_flags(ty) & crate::types::tyflag::INLINE == 0 {
+        return None;
+    }
+    let Object::Str(key) = name else {
+        return None;
+    };
+    let cls = unsafe { crate::types::bridge_ref(ty) }?;
+    let version = cls.attr_version.stamp();
+    let at = (ty as usize >> 4) ^ (key.as_ptr() as usize >> 3);
+    let at = (at ^ (at >> 7)) % PLACES;
+    let found = {
+        let known = KNOWN.lock().ok()?;
+        known.get(at).and_then(Option::as_ref).and_then(|k| {
+            (k.ty == ty as usize && k.version == version && k.name.is_same(name))
+                .then_some(k.setter)
+        })
+    };
+    let setter = found.unwrap_or_else(|| {
+        let setter = match weavepy_vm::Interpreter::native_setter(cls, name) {
+            Some(Object::Builtin(b)) => match SETTERS.get(Rc::as_ptr(&b) as usize) {
+                (0, _) => None,
+                // SAFETY: leaked by `make_setter`.
+                (_, known) => Some(unsafe { &*(known as *const Setter) }),
+            },
+            _ => None,
+        };
+        let new = Known {
+            ty: ty as usize,
+            version,
+            name: name.clone(),
+            setter,
+        };
+        let old = KNOWN.lock().ok().and_then(|mut known| {
+            if known.is_empty() {
+                known.resize_with(PLACES, || None);
+            }
+            known[at].replace(new)
+        });
+        drop(old);
+        setter
+    });
+    let (set, closure) = *setter?;
+    // SAFETY: as the interpreter calls it.
+    Some(unsafe { set(o, value, closure as *mut std::ffi::c_void) })
 }
 
 /// Deleter for a C getset: CPython's `getset_set` with `value == NULL`.

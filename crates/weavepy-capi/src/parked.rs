@@ -271,10 +271,11 @@ pub(crate) fn unpark_list(key: usize, obj: &Object) -> Option<*mut PyObject> {
         (*p).ob_refcnt = 1;
     }
     mirror::register_list_box(key, p);
-    crate::kept::note(p);
     if unsafe { (*pre).list_mint }.is_none_or(|(_, vm)| vm != now) {
         unsafe { mirror::republish_list(p) };
     }
+    // (Last: the list was seeded for that, and isn't any more.)
+    crate::kept::note(p);
     Some(p)
 }
 

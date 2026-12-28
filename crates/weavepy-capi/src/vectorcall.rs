@@ -242,7 +242,6 @@ pub unsafe extern "C" fn PyObject_Vectorcall(
     if kwnames.is_null() && !env_flag!("WEAVEPY_TRACE_CALL") {
         let nargs = nargsf & !PY_VECTORCALL_ARGUMENTS_OFFSET;
         if let Some(r) = unsafe { crate::types::call_class(callable, args, nargs) } {
-            unsafe { sync_sizes(args, nargs) };
             return r;
         }
         // (The tuple has the caller's own pointers.)
@@ -486,10 +485,27 @@ pub(crate) fn call_vm(
             return crate::abstract_::hand_result(result);
         }
     } else if names.is_empty() {
-        let ran = crate::interp::with_interp_mut(|interp| {
+        let body = |interp: &mut weavepy_vm::Interpreter| {
             let held = target.clone();
             interp.call_native_body(&held, recv, nargs, arg)
-        });
+        };
+        // (A method of a text's, given texts and numbers, runs no code and
+        // sees no list.)
+        let plain = |o: &Object| {
+            matches!(
+                o,
+                Object::Str(_) | Object::Int(_) | Object::Bool(_) | Object::None
+            )
+        };
+        let of_text = match (target, recv) {
+            (Object::BoundMethod(bm), None) => matches!(bm.receiver, Object::Str(_)),
+            (_, recv) => matches!(recv, Some(Object::Str(_))),
+        };
+        let ran = if of_text && nargs <= 3 && (0..nargs).all(|k| plain(&arg(k))) {
+            crate::interp::with_interp_quietly(body)
+        } else {
+            crate::interp::with_interp_mut(body)
+        };
         if let Some(Some(result)) = ran {
             return crate::abstract_::hand_result(result);
         }
@@ -557,6 +573,22 @@ pub(crate) unsafe fn call_unpacked(
         let target = unsafe { crate::peek::callee(callable) };
         return Some(call_vm(&target, None, items.len(), &[], item));
     }
+    let target = unsafe { crate::peek::callee(callable) };
+    unsafe { call_keywords(&target, None, items, kwargs) }
+}
+
+/// `target(*items, **kwargs)`, with `recv` ahead as [`call_vm`] has it.
+/// `None`, with nothing done, if `kwargs` isn't a dictionary with strings
+/// for its keys.
+///
+/// # Safety
+/// `items` must be live pointers, and `kwargs` live.
+unsafe fn call_keywords(
+    target: &Object,
+    recv: Option<&Object>,
+    items: &[*mut PyObject],
+    kwargs: *mut PyObject,
+) -> Option<*mut PyObject> {
     let given = unsafe { crate::peek::Arg::new(kwargs) };
     let Object::Dict(given) = &*given else {
         return None;
@@ -570,13 +602,42 @@ pub(crate) unsafe fn call_unpacked(
         let values: Vec<Object> = given.iter().map(|(_, v)| v.clone()).collect();
         (names, values)
     };
-    let target = unsafe { crate::peek::callee(callable) };
-    Some(call_vm(&target, None, items.len(), &names, |k| {
+    Some(call_vm(target, recv, items.len(), &names, |k| {
         match k.checked_sub(items.len()) {
             Some(k) => values[k].clone(),
-            None => item(k),
+            None => unsafe { crate::object::clone_object(items[k]) },
         }
     }))
+}
+
+/// `target(*args, **kwargs)`, `target` one of the VM's own callables, with
+/// `recv` ahead as [`call_vm`] has it. `None`, with nothing done, for
+/// arguments that aren't a tuple and a dictionary with strings for its keys.
+///
+/// # Safety
+/// `args` and `kwargs` must be null or live.
+pub(crate) unsafe fn call_spread(
+    target: &Object,
+    recv: Option<&Object>,
+    args: *mut PyObject,
+    kwargs: *mut PyObject,
+) -> Option<*mut PyObject> {
+    let tuple = crate::types::PyTuple_Type.as_ptr();
+    let items: &[*mut PyObject] = if args.is_null() {
+        &[]
+    } else if ptr::eq(unsafe { (*args).ob_type }, tuple) {
+        unsafe { crate::bare::pointers(args) }
+    } else {
+        return None;
+    };
+    if items.iter().any(|p| p.is_null()) {
+        return None;
+    }
+    if !kwargs.is_null() {
+        return unsafe { call_keywords(target, recv, items, kwargs) };
+    }
+    let item = |k: usize| unsafe { crate::object::clone_object(items[k]) };
+    Some(call_vm(target, recv, items.len(), &[], item))
 }
 
 /// Tell C the sizes of the containers among a call's arguments, which the
@@ -584,7 +645,7 @@ pub(crate) unsafe fn call_unpacked(
 ///
 /// # Safety
 /// `args` must hold `nargs` pointers, null or live.
-unsafe fn sync_sizes(args: *const *mut PyObject, nargs: usize) {
+pub(crate) unsafe fn sync_sizes(args: *const *mut PyObject, nargs: usize) {
     for i in 0..nargs {
         let arg = unsafe { *args.add(i) };
         if !arg.is_null()

@@ -1527,7 +1527,10 @@ pub unsafe extern "C" fn PyDict_Check(o: *mut PyObject) -> c_int {
 pub unsafe extern "C" fn PySet_New(iterable: *mut PyObject) -> *mut PyObject {
     let mut data = SetData::default();
     if !iterable.is_null() {
-        seed_set(&mut data, iterable);
+        let Some(filled) = seed_set(data, iterable) else {
+            return ptr::null_mut();
+        };
+        data = filled;
     }
     crate::object::into_owned(Object::Set(Rc::new(RefCell::new(data))))
 }
@@ -1536,33 +1539,48 @@ pub unsafe extern "C" fn PySet_New(iterable: *mut PyObject) -> *mut PyObject {
 pub unsafe extern "C" fn PyFrozenSet_New(iterable: *mut PyObject) -> *mut PyObject {
     let mut data = SetData::default();
     if !iterable.is_null() {
-        seed_set(&mut data, iterable);
+        // (A new one of a frozenset's items too: C may yet add to it.)
+        let Some(filled) = seed_set(data, iterable) else {
+            return ptr::null_mut();
+        };
+        data = filled;
     }
     crate::object::into_owned(Object::FrozenSet(Rc::new(
         weavepy_vm::object::FrozenSetObj::new(data),
     )))
 }
 
-fn seed_set(data: &mut SetData, iterable: *mut PyObject) {
+/// Fill `data` with the items of `iterable`: `None` with the error set.
+fn seed_set(data: SetData, iterable: *mut PyObject) -> Option<SetData> {
+    let data = RefCell::new(data);
+    let add = |key: &Object| {
+        if weavepy_vm::keyed::set_store_quiet(&data, key).is_some() {
+            return Some(());
+        }
+        keyed(key, || weavepy_vm::keyed::set_store(&data, key)).map(|_| ())
+    };
     match unsafe { crate::object::clone_object(iterable) } {
+        // (A set's items are known to differ.)
+        Object::Set(rc) => return Some(rc.borrow().clone()),
+        Object::FrozenSet(fs) => return Some(SetData::clone(&fs)),
         Object::List(rc) => {
-            for item in rc.borrow().iter() {
-                data.insert(DictKey(item.clone()));
+            // (Comparing two items may change the list.)
+            let mut i = 0;
+            loop {
+                let item = rc.borrow().get(i).cloned();
+                let Some(item) = item else { break };
+                add(&item)?;
+                i += 1;
             }
         }
         Object::Tuple(items) => {
             for item in items.iter() {
-                data.insert(DictKey(item.clone()));
+                add(item)?;
             }
         }
-        // Any other iterable — a `dict` (its *keys*), `set`/`frozenset`, `str`,
-        // `range`, a generator, or a foreign extension iterable — is drained
-        // through the iteration protocol, exactly as CPython's
-        // `set_update_internal` does for the non-list/tuple case. The prior
-        // `_ => {}` silently produced an *empty* set, so a Cython `set(x)`
-        // (which Cython compiles to `PySet_New(x)`) over anything but a
-        // list/tuple came back empty — e.g. pandas' `Timedelta(days=1)` kwarg
-        // validation does `set(kwargs)` over a dict.
+        // Any other iterable (a dict's keys, a string, a generator, an
+        // extension's own) by the iteration protocol, as CPython's
+        // `set_update_internal` has it.
         other => {
             if env_flag!("WEAVEPY_TRACE_SETSEED") {
                 eprintln!(
@@ -1572,19 +1590,23 @@ fn seed_set(data: &mut SetData, iterable: *mut PyObject) {
             }
             let it = unsafe { crate::abstract_::PyObject_GetIter(iterable) };
             if it.is_null() {
-                return;
+                return None;
             }
-            loop {
+            let done = loop {
                 let item = unsafe { crate::abstract_::PyIter_Next(it) };
                 if item.is_null() {
-                    break;
+                    break crate::errors::pending().is_none().then_some(());
                 }
-                data.insert(DictKey(unsafe { crate::object::clone_object(item) }));
-                unsafe { crate::object::Py_DecRef(item) };
-            }
+                let key = unsafe { crate::object::take_object(item) };
+                if add(&key).is_none() {
+                    break None;
+                }
+            };
             unsafe { crate::object::Py_DecRef(it) };
+            done?;
         }
     }
+    Some(data.into_inner())
 }
 
 /// The concrete set payload behind `o`: a plain `set`, or the native
@@ -1610,10 +1632,13 @@ pub unsafe extern "C" fn PySet_Add(s: *mut PyObject, item: *mut PyObject) -> c_i
     let set = unsafe { Arg::new(s) };
     let key = unsafe { Arg::new(item) };
     let add = |rc: &RefCell<SetData>| {
-        if keyed(&key, || weavepy_vm::keyed::set_store(rc, &key)).is_none() {
-            return -1;
+        let added = weavepy_vm::keyed::set_store_quiet(rc, &key)
+            .or_else(|| keyed(&key, || weavepy_vm::keyed::set_store(rc, &key)));
+        match added {
+            None => return -1,
+            Some(true) => unsafe { crate::mirror::sync_set_used(s) },
+            Some(false) => {}
         }
-        unsafe { crate::mirror::sync_set_used(s) };
         0
     };
     match &*set {
@@ -1624,7 +1649,9 @@ pub unsafe extern "C" fn PySet_Add(s: *mut PyObject, item: *mut PyObject) -> c_i
         // `PyFrozenSet_New(NULL)` + `PySet_Add` (RFC 0055 WS5). The
         // payload is immutable, so rewrite the box with an extended copy.
         Object::FrozenSet(fs) => {
-            match keyed(&key, || weavepy_vm::keyed::frozen_has(fs, &key)) {
+            let has = weavepy_vm::keyed::set_has_quiet(fs, &key)
+                .or_else(|| keyed(&key, || weavepy_vm::keyed::frozen_has(fs, &key)));
+            match has {
                 Some(false) => {}
                 Some(true) => return 0,
                 None => return -1,
@@ -1683,13 +1710,16 @@ pub unsafe extern "C" fn PySet_Contains(s: *mut PyObject, item: *mut PyObject) -
     let set = unsafe { Arg::new(s) };
     let key = unsafe { Arg::new(item) };
     let has = |rc: &RefCell<SetData>| {
-        keyed(&key, || weavepy_vm::keyed::set_has(rc, &key)).map_or(-1, c_int::from)
+        let quiet = weavepy_vm::keyed::set_has_quiet(&rc.borrow(), &key);
+        quiet
+            .or_else(|| keyed(&key, || weavepy_vm::keyed::set_has(rc, &key)))
+            .map_or(-1, c_int::from)
     };
     match &*set {
         Object::Set(rc) => has(rc),
-        Object::FrozenSet(fs) => {
-            keyed(&key, || weavepy_vm::keyed::frozen_has(fs, &key)).map_or(-1, c_int::from)
-        }
+        Object::FrozenSet(fs) => weavepy_vm::keyed::set_has_quiet(fs, &key)
+            .or_else(|| keyed(&key, || weavepy_vm::keyed::frozen_has(fs, &key)))
+            .map_or(-1, c_int::from),
         other => match as_set_rc(other) {
             Some(rc) => has(&rc),
             None => {
@@ -2001,12 +2031,52 @@ pub unsafe extern "C" fn _PyList_Extend(list: *mut PyObject, iterable: *mut PyOb
 // ----- PyTuple expanded -----
 
 #[no_mangle]
-pub unsafe extern "C" fn _PyTuple_Resize(_t: *mut *mut PyObject, _new_size: PySsizeT) -> c_int {
-    // Tuples are immutable; the only legal case is shrinking a
-    // tuple the caller still has a unique reference to. We
-    // approximate by allocating a fresh truncated tuple and
-    // letting the caller replace its pointer.
-    -1
+pub unsafe extern "C" fn _PyTuple_Resize(t: *mut *mut PyObject, new_size: PySsizeT) -> c_int {
+    let old = unsafe { *t };
+    let of_tuple = !old.is_null()
+        && ptr::eq(
+            unsafe { (*old).ob_type },
+            crate::types::PyTuple_Type.as_ptr(),
+        );
+    let size = if of_tuple {
+        unsafe { PyTuple_Size(old) }
+    } else {
+        0
+    };
+    // (Only a tuple that no one else has may change.)
+    if !of_tuple || new_size < 0 || (size != 0 && unsafe { (*old).ob_refcnt } != 1) {
+        unsafe {
+            *t = ptr::null_mut();
+            crate::object::Py_DecRef(old);
+        }
+        unsafe { crate::errors::PyErr_BadInternalCall() };
+        return -1;
+    }
+    if size == new_size {
+        return 0;
+    }
+    let new = unsafe { PyTuple_New(new_size) };
+    if !new.is_null() {
+        for i in 0..size.min(new_size) {
+            // (A slot that C hasn't filled yet is null.)
+            let item = unsafe { crate::bare::pointers(old) }[i as usize];
+            if !item.is_null() {
+                unsafe {
+                    crate::object::Py_IncRef(item);
+                    PyTuple_SetItem(new, i, item);
+                }
+            }
+        }
+    }
+    unsafe {
+        *t = new;
+        crate::object::Py_DecRef(old);
+    }
+    if new.is_null() {
+        -1
+    } else {
+        0
+    }
 }
 
 // ----- PySet expanded -----

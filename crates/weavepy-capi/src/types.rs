@@ -1215,8 +1215,12 @@ pub(crate) mod tyflag {
     pub const BUILDS_KNOWN: usize = 2048;
     /// said yes.
     pub const BUILDS: usize = 4096;
+    /// [`crate::gc_bridge::tracked_when_made`] has been asked, and
+    pub const TRAVERSE_KNOWN: usize = 8192;
+    /// said yes.
+    pub const TRAVERSE: usize = 16384;
 }
-const _: () = assert!(tyflag::BUILDS < 1 << 16);
+const _: () = assert!(tyflag::TRAVERSE < 1 << 16);
 
 /// Where a type keeps its [`tyflag`] bits for [`known_flags`]: the four
 /// bytes of padding after `tp_version_tag`, which no header names.
@@ -1608,7 +1612,7 @@ unsafe fn build(ty: *mut PyObject, args: *mut PyObject, kwds: *mut PyObject) -> 
 /// `callable` must be live, and `args` point at `n` live pointers.
 pub(crate) unsafe fn call_class(
     callable: *mut PyObject,
-    args: *const *mut PyObject,
+    args_at: *const *mut PyObject,
     n: usize,
 ) -> Option<*mut PyObject> {
     let meta = unsafe { (*callable).ob_type };
@@ -1619,26 +1623,37 @@ pub(crate) unsafe fn call_class(
     }
     if unsafe { builds_itself(callable.cast()) } {
         let tuple = unsafe {
-            crate::containers::_WeavePy_TuplePackFromArray(n as crate::object::PySsizeT, args)
+            crate::containers::_WeavePy_TuplePackFromArray(n as crate::object::PySsizeT, args_at)
         };
         let made = unsafe { build(callable, tuple, ptr::null_mut()) };
-        unsafe { crate::object::Py_DecRef(tuple) };
+        unsafe {
+            crate::object::Py_DecRef(tuple);
+            crate::vectorcall::sync_sizes(args_at, n);
+        }
         return Some(made);
     }
     let Object::Type(cls) = (unsafe { crate::object::clone_object(callable) }) else {
         return None;
     };
     let args = crate::vectorcall::Args::collect(n, |k| unsafe {
-        let p = *args.add(k);
+        let p = *args_at.add(k);
         if p.is_null() {
             Object::None
         } else {
             crate::object::clone_object(p)
         }
     });
+    if cls.flags.is_builtin {
+        let made = crate::interp::with_interp_quietly(|interp| interp.construct_quiet(&cls, &args));
+        if let Some(v) = made.flatten() {
+            return Some(crate::object::into_owned(v));
+        }
+    }
     let result = crate::interp::ensure_active(|| {
         crate::interp::with_interp_mut(|interp| interp.instantiate(cls, &args, &[]))
     })?;
+    // (What ran may have changed the arguments.)
+    unsafe { crate::vectorcall::sync_sizes(args_at, n) };
     Some(match result {
         Ok(v) => crate::object::into_owned(v),
         Err(err) => {
@@ -2066,6 +2081,9 @@ unsafe extern "C" fn synth_ass_subscript(
     k: *mut PyObject,
     v: *mut PyObject,
 ) -> c_int {
+    if v.is_null() {
+        return unsafe { crate::abstract_::PyObject_DelItem(o, k) };
+    }
     unsafe { crate::abstract_::PyObject_SetItem(o, k, v) }
 }
 
@@ -2398,6 +2416,9 @@ fn class_has_dunder(cls: &Rc<TypeObject>, name: &str) -> bool {
 /// mirror-minting path built it. Each `synth_*` bridge forwards back into the
 /// VM's dispatch.
 fn synth_protocol_slots(ty: &mut PyTypeObject, cls: &Rc<TypeObject>) {
+    if matches!(cls.lookup("__init__"), Some(Object::Function(_))) {
+        ty.tp_init = synth_tp_init as *mut c_void;
+    }
     if class_has_dunder(cls, "__iter__") {
         ty.tp_iter = synth_tp_iter as *mut c_void;
     }
@@ -2483,79 +2504,304 @@ fn synth_protocol_slots(ty: &mut PyTypeObject, cls: &Rc<TypeObject>) {
     {
         let mut nb: crate::layout::PyNumberMethods = unsafe { std::mem::zeroed() };
         let mut any = false;
-        macro_rules! wire {
-            ($field:ident, $tramp:ident, $($d:literal),+) => {
-                if $(class_has_dunder(cls, $d))||+ {
-                    nb.$field = $tramp as *mut c_void;
-                    any = true;
-                }
-            };
-        }
-        wire!(nb_add, synth_nb_add, "__add__", "__radd__");
-        wire!(nb_subtract, synth_nb_subtract, "__sub__", "__rsub__");
-        wire!(nb_multiply, synth_nb_multiply, "__mul__", "__rmul__");
-        wire!(nb_remainder, synth_nb_remainder, "__mod__", "__rmod__");
-        wire!(nb_divmod, synth_nb_divmod, "__divmod__", "__rdivmod__");
-        wire!(nb_power, synth_nb_power, "__pow__", "__rpow__");
-        wire!(nb_lshift, synth_nb_lshift, "__lshift__", "__rlshift__");
-        wire!(nb_rshift, synth_nb_rshift, "__rshift__", "__rrshift__");
-        wire!(nb_and, synth_nb_and, "__and__", "__rand__");
-        wire!(nb_xor, synth_nb_xor, "__xor__", "__rxor__");
-        wire!(nb_or, synth_nb_or, "__or__", "__ror__");
-        wire!(
-            nb_floor_divide,
-            synth_nb_floor_divide,
-            "__floordiv__",
-            "__rfloordiv__"
-        );
-        wire!(
-            nb_true_divide,
-            synth_nb_true_divide,
-            "__truediv__",
-            "__rtruediv__"
-        );
-        wire!(
-            nb_matrix_multiply,
-            synth_nb_matrix_multiply,
-            "__matmul__",
-            "__rmatmul__"
-        );
-        wire!(nb_inplace_add, synth_nb_inplace_add, "__iadd__");
-        wire!(nb_inplace_subtract, synth_nb_inplace_subtract, "__isub__");
-        wire!(nb_inplace_multiply, synth_nb_inplace_multiply, "__imul__");
-        wire!(nb_inplace_remainder, synth_nb_inplace_remainder, "__imod__");
-        wire!(nb_inplace_lshift, synth_nb_inplace_lshift, "__ilshift__");
-        wire!(nb_inplace_rshift, synth_nb_inplace_rshift, "__irshift__");
-        wire!(nb_inplace_and, synth_nb_inplace_and, "__iand__");
-        wire!(nb_inplace_xor, synth_nb_inplace_xor, "__ixor__");
-        wire!(nb_inplace_or, synth_nb_inplace_or, "__ior__");
-        wire!(
-            nb_inplace_floor_divide,
-            synth_nb_inplace_floor_divide,
-            "__ifloordiv__"
-        );
-        wire!(
-            nb_inplace_true_divide,
-            synth_nb_inplace_true_divide,
-            "__itruediv__"
-        );
-        wire!(
-            nb_inplace_matrix_multiply,
-            synth_nb_inplace_matrix_multiply,
-            "__imatmul__"
-        );
-        wire!(nb_negative, synth_nb_negative, "__neg__");
-        wire!(nb_positive, synth_nb_positive, "__pos__");
-        wire!(nb_absolute, synth_nb_absolute, "__abs__");
-        wire!(nb_invert, synth_nb_invert, "__invert__");
-        wire!(nb_int, synth_nb_int, "__int__");
-        wire!(nb_float, synth_nb_float, "__float__");
-        wire!(nb_index, synth_nb_index, "__index__");
-        wire!(nb_bool, synth_nb_bool, "__bool__");
+        each_number_slot(|at, bridge, names| {
+            if names.iter().any(|n| class_has_dunder(cls, n)) {
+                let word = std::ptr::from_mut(&mut nb).cast::<*mut c_void>();
+                // SAFETY: `at` is the place of one of the suite's words.
+                unsafe { *word.byte_add(at) = bridge };
+                any = true;
+            }
+        });
         if any {
             ty.tp_as_number = Box::into_raw(Box::new(nb)) as *mut c_void;
         }
     }
+}
+
+/// Every word of a number suite that a class made in Python can fill: its
+/// place, the function that asks the class, and the special methods that
+/// function calls.
+fn each_number_slot(mut f: impl FnMut(usize, *mut c_void, &'static [&'static str])) {
+    macro_rules! each {
+        ($($field:ident, $bridge:ident, $($name:literal)+;)+) => {
+            $(f(
+                std::mem::offset_of!(crate::layout::PyNumberMethods, $field),
+                $bridge as *mut c_void,
+                &[$($name),+],
+            );)+
+        };
+    }
+    each! {
+        nb_add, synth_nb_add, "__add__" "__radd__";
+        nb_subtract, synth_nb_subtract, "__sub__" "__rsub__";
+        nb_multiply, synth_nb_multiply, "__mul__" "__rmul__";
+        nb_remainder, synth_nb_remainder, "__mod__" "__rmod__";
+        nb_divmod, synth_nb_divmod, "__divmod__" "__rdivmod__";
+        nb_power, synth_nb_power, "__pow__" "__rpow__";
+        nb_lshift, synth_nb_lshift, "__lshift__" "__rlshift__";
+        nb_rshift, synth_nb_rshift, "__rshift__" "__rrshift__";
+        nb_and, synth_nb_and, "__and__" "__rand__";
+        nb_xor, synth_nb_xor, "__xor__" "__rxor__";
+        nb_or, synth_nb_or, "__or__" "__ror__";
+        nb_floor_divide, synth_nb_floor_divide, "__floordiv__" "__rfloordiv__";
+        nb_true_divide, synth_nb_true_divide, "__truediv__" "__rtruediv__";
+        nb_matrix_multiply, synth_nb_matrix_multiply, "__matmul__" "__rmatmul__";
+        nb_inplace_add, synth_nb_inplace_add, "__iadd__";
+        nb_inplace_subtract, synth_nb_inplace_subtract, "__isub__";
+        nb_inplace_multiply, synth_nb_inplace_multiply, "__imul__";
+        nb_inplace_remainder, synth_nb_inplace_remainder, "__imod__";
+        nb_inplace_lshift, synth_nb_inplace_lshift, "__ilshift__";
+        nb_inplace_rshift, synth_nb_inplace_rshift, "__irshift__";
+        nb_inplace_and, synth_nb_inplace_and, "__iand__";
+        nb_inplace_xor, synth_nb_inplace_xor, "__ixor__";
+        nb_inplace_or, synth_nb_inplace_or, "__ior__";
+        nb_inplace_floor_divide, synth_nb_inplace_floor_divide, "__ifloordiv__";
+        nb_inplace_true_divide, synth_nb_inplace_true_divide, "__itruediv__";
+        nb_inplace_matrix_multiply, synth_nb_inplace_matrix_multiply, "__imatmul__";
+        nb_negative, synth_nb_negative, "__neg__";
+        nb_positive, synth_nb_positive, "__pos__";
+        nb_absolute, synth_nb_absolute, "__abs__";
+        nb_invert, synth_nb_invert, "__invert__";
+        nb_int, synth_nb_int, "__int__";
+        nb_float, synth_nb_float, "__float__";
+        nb_index, synth_nb_index, "__index__";
+        nb_bool, synth_nb_bool, "__bool__";
+    }
+}
+
+/// `tp_init` of a class whose `__init__` is Python's: C that makes an
+/// instance itself calls it (mypyc does for a data class).
+unsafe extern "C" fn synth_tp_init(
+    o: *mut PyObject,
+    args: *mut PyObject,
+    kwds: *mut PyObject,
+) -> c_int {
+    let init = unsafe { bridge_ref((*o).ob_type) }.and_then(|cls| cls.lookup("__init__"));
+    let quick = match &init {
+        Some(f @ Object::Function(_)) => {
+            let recv = unsafe { crate::object::clone_object(o) };
+            unsafe { crate::vectorcall::call_spread(f, Some(&recv), args, kwds) }
+        }
+        _ => None,
+    };
+    let done = quick.unwrap_or_else(|| {
+        let init = unsafe { crate::abstract_::PyObject_GetAttrString(o, c"__init__".as_ptr()) };
+        if init.is_null() {
+            return init;
+        }
+        let done = unsafe { crate::abstract_::PyObject_Call(init, args, kwds) };
+        unsafe { crate::object::Py_DecRef(init) };
+        done
+    });
+    if done.is_null() {
+        return -1;
+    }
+    let none = std::ptr::eq(done, crate::singletons::none_ptr());
+    if !none {
+        let name = unsafe { crate::object::clone_object(done) }.type_name_owned();
+        crate::errors::set_type_error(format!("__init__() should return None, not '{name}'"));
+    }
+    unsafe { crate::object::Py_DecRef(done) };
+    if none {
+        0
+    } else {
+        -1
+    }
+}
+
+/// Where a slot is: in the type's struct, or in one of its suites, whose
+/// pointer is at the first number and which has the second's size.
+#[derive(Clone, Copy)]
+enum Place {
+    Type(usize),
+    Suite(usize, usize, usize),
+}
+
+/// A slot that a class made in Python can fill: its place, the function that
+/// asks the class, and the special methods that function calls.
+type ClassSlot = (Place, *mut c_void, &'static [&'static str]);
+
+/// The slots that the special method `name` fills.
+fn slots_named(name: &str) -> Vec<ClassSlot> {
+    use crate::layout::{PyMappingMethods, PyNumberMethods, PySequenceMethods};
+    macro_rules! direct {
+        ($field:ident, $bridge:ident, $names:expr) => {
+            vec![(
+                Place::Type(std::mem::offset_of!(PyTypeObject, $field)),
+                $bridge as *mut c_void,
+                $names,
+            )]
+        };
+    }
+    macro_rules! suite {
+        ($suite:ident, $of:ident, $field:ident, $bridge:ident, $names:expr) => {
+            (
+                Place::Suite(
+                    std::mem::offset_of!(PyTypeObject, $suite),
+                    std::mem::size_of::<$of>(),
+                    std::mem::offset_of!($of, $field),
+                ),
+                $bridge as *mut c_void,
+                $names,
+            )
+        };
+    }
+    match name {
+        "__init__" => direct!(tp_init, synth_tp_init, &["__init__"]),
+        "__repr__" => direct!(tp_repr, synth_tp_repr, &["__repr__"]),
+        "__str__" => direct!(tp_str, synth_tp_str, &["__str__"]),
+        "__hash__" => direct!(tp_hash, synth_tp_hash, &["__hash__"]),
+        "__call__" => direct!(tp_call, synth_tp_call, &["__call__"]),
+        "__iter__" => direct!(tp_iter, synth_tp_iter, &["__iter__"]),
+        "__next__" => direct!(tp_iternext, synth_tp_iternext, &["__next__"]),
+        "__eq__" | "__ne__" | "__lt__" | "__le__" | "__gt__" | "__ge__" => {
+            direct!(
+                tp_richcompare,
+                synth_tp_richcompare,
+                &["__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__"]
+            )
+        }
+        "__len__" => vec![
+            suite!(
+                tp_as_mapping,
+                PyMappingMethods,
+                mp_length,
+                synth_length,
+                &["__len__"]
+            ),
+            suite!(
+                tp_as_sequence,
+                PySequenceMethods,
+                sq_length,
+                synth_length,
+                &["__len__"]
+            ),
+        ],
+        "__getitem__" => vec![suite!(
+            tp_as_mapping,
+            PyMappingMethods,
+            mp_subscript,
+            synth_subscript,
+            &["__getitem__"]
+        )],
+        "__setitem__" | "__delitem__" => vec![suite!(
+            tp_as_mapping,
+            PyMappingMethods,
+            mp_ass_subscript,
+            synth_ass_subscript,
+            &["__setitem__", "__delitem__"]
+        )],
+        _ => {
+            let mut found = Vec::new();
+            each_number_slot(|at, bridge, names| {
+                if names.contains(&name) {
+                    found.push((
+                        Place::Suite(
+                            std::mem::offset_of!(PyTypeObject, tp_as_number),
+                            std::mem::size_of::<PyNumberMethods>(),
+                            at,
+                        ),
+                        bridge,
+                        names,
+                    ));
+                }
+            });
+            found
+        }
+    }
+}
+
+/// The special method `name` was stored on `cls` or deleted from it: C that
+/// reads the slots of the class's struct, or of its subclasses', finds it
+/// there (CPython's `update_slot`).
+pub(crate) fn class_slots_follow(cls: &Rc<TypeObject>, name: &str) {
+    fn follow(cls: &Rc<TypeObject>, name: &str, slots: &[ClassSlot]) {
+        if let Some(ty) = find_type_ptr(cls) {
+            for slot in slots {
+                // SAFETY: the pointer is of a readied type, which lives on.
+                unsafe { fill_slot(ty, cls, slot) };
+            }
+        }
+        for sub in cls.subclasses() {
+            let own = sub
+                .dict
+                .borrow()
+                .contains_key(&weavepy_vm::object::StrKey(name));
+            if !own {
+                follow(&sub, name, slots);
+            }
+        }
+    }
+    let slots = slots_named(name);
+    if !slots.is_empty() {
+        follow(cls, name, &slots);
+    }
+}
+
+/// Bring one slot of `ty`, the struct of `cls`, in line with the class.
+///
+/// # Safety
+/// `ty` must be a readied type, under the GIL.
+unsafe fn fill_slot(ty: *mut PyTypeObject, cls: &Rc<TypeObject>, slot: &ClassSlot) {
+    let (place, bridge, names) = *slot;
+    let object = &weavepy_vm::builtin_types::builtin_types().object_;
+    let found = names.iter().find_map(|n| {
+        let (value, owner) = cls.lookup_with_owner(n)?;
+        (!Rc::ptr_eq(&owner, object)).then_some((value, *n))
+    });
+    let mut base = unsafe { (*ty).tp_base };
+    if base.is_null() {
+        base = PyBaseObject_Type.as_ptr();
+    }
+    let word = |ty: *mut PyTypeObject, at: usize| unsafe { ty.byte_add(at).cast::<*mut c_void>() };
+    let hash = Place::Type(std::mem::offset_of!(PyTypeObject, tp_hash));
+    let value = match found {
+        // (`object`'s goes by the address, which C and the class don't share.)
+        None if matches!((hash, place), (Place::Type(a), Place::Type(b)) if a == b) => bridge,
+        // (The function of the extension's own that the method wraps.)
+        Some((Object::Builtin(f), name @ "__init__")) => {
+            crate::dunder_shim::slot_of(&f, name).map_or(bridge, |own| own.0)
+        }
+        Some(_) => bridge,
+        None => match place {
+            Place::Type(at) => unsafe { *word(base, at) },
+            Place::Suite(suite, _, at) => {
+                let suite = unsafe { *word(base, suite) };
+                if suite.is_null() {
+                    suite
+                } else {
+                    unsafe { *suite.byte_add(at).cast::<*mut c_void>() }
+                }
+            }
+        },
+    };
+    let at = match place {
+        Place::Type(at) => word(ty, at),
+        Place::Suite(suite, size, at) => {
+            let holder = word(ty, suite);
+            let had = unsafe { *holder };
+            let now = if had.is_null() {
+                ptr::null_mut()
+            } else {
+                unsafe { *had.byte_add(at).cast::<*mut c_void>() }
+            };
+            if std::ptr::eq(now, value) {
+                return;
+            }
+            if had.is_null() || std::ptr::eq(had, unsafe { *word(base, suite) }) {
+                // A suite of its own, which lives as long as the type.
+                let mut words = vec![0usize; size / std::mem::size_of::<usize>()];
+                if !had.is_null() {
+                    unsafe {
+                        ptr::copy_nonoverlapping(had.cast(), words.as_mut_ptr(), words.len());
+                    }
+                }
+                unsafe { *holder = Box::leak(words.into_boxed_slice()).as_mut_ptr().cast() };
+            }
+            unsafe { (*holder).byte_add(at).cast::<*mut c_void>() }
+        }
+    };
+    unsafe { *at = value };
 }
 
 /// Mint (or return the cached) faithful C type for a Python class whose
@@ -3278,14 +3524,15 @@ fn register_methods(ty: &Rc<TypeObject>, methods: &[crate::module::MethodEntry])
 
 /// Assemble a heap/readied type's `__dict__`: `__doc__` / `__module__`
 /// / `__qualname__`, the method/getset/member descriptors, and the
-/// synthesised dunder shims that forward to the C slots. Shared by
+/// synthesised dunder shims that forward to the C slots (`methods` keeps
+/// those that have a place in it). Shared by
 /// [`PyType_FromMetaclass`] and [`PyType_Ready`] (RFC 0044, WS2) so the
 /// two type-definition styles converge on identical dispatch.
 fn assemble_type_dict(
     qualified: &str,
     bare: &str,
     slot_table: &SlotTable,
-    methods: &[crate::module::MethodEntry],
+    methods: &mut Vec<crate::module::MethodEntry>,
     getset_pairs: Vec<(String, Object)>,
     member_pairs: Vec<(String, Object)>,
     doc: Option<&str>,
@@ -3308,41 +3555,37 @@ fn assemble_type_dict(
         DictKey(Object::from_static("__qualname__")),
         Object::from_str(bare),
     );
-    for entry in methods {
-        dict.insert(
-            DictKey(Object::from_str(entry.name.clone())),
-            entry.bind_unbound(defining_class.clone()),
-        );
-    }
-    for (name, obj) in getset_pairs {
-        dict.insert(DictKey(Object::from_str(name)), obj);
-    }
-    for (name, obj) in member_pairs {
-        dict.insert(DictKey(Object::from_str(name)), obj);
-    }
-    // CPython's `add_operators` (typeobject.c) skips a slot wrapper
-    // whose name is already in `tp_dict` — a `tp_methods` entry wins
-    // over the synthesized slot shim. numpy's ndarray defines
-    // `__matmul__` in its method table (FASTCALL|KEYWORDS, with the
-    // `out=` third argument) *and* fills `nb_matrix_multiply`;
-    // overwriting the method with the 2-arg shim broke every
-    // 3-arg `a.__matmul__(b, out)` call (scipy.linalg.interpolative's
-    // pythran backend — RFC 0076 WS2). Only names present *before*
-    // shim installation are protected: a later shim may still replace
-    // an earlier one (the `mp_subscript` `__getitem__` supersedes the
-    // `sq_item` one, matching CPython's slotdefs priority).
-    #[allow(clippy::mutable_key_type)]
-    let preexisting: std::collections::HashSet<DictKey> = dict.keys().cloned().collect();
-    let dunder_pairs = crate::dunder_shim::install_dunder_shims(
+    // As CPython's `type_ready_fill_dict`: the slots' wrappers first, then
+    // the methods, members and getsets, each of which leaves a name that's
+    // taken alone, except a method with `METH_COEXIST`. (mypyc lists
+    // `__init__` among a class's methods for the sake of its signature,
+    // with flags that its function doesn't go by. A later wrapper may still
+    // replace an earlier one: the `mp_subscript` `__getitem__` supersedes
+    // the `sq_item` one, matching the order of CPython's `slotdefs`.)
+    let mut taken = std::collections::HashSet::new();
+    for (name, obj) in crate::dunder_shim::install_dunder_shims(
         slot_table,
         qualified.to_owned(),
         defining_class.clone(),
         new_null_raises,
-    );
-    for (name, obj) in dunder_pairs {
-        let key = DictKey(Object::from_str(name));
-        if !preexisting.contains(&key) {
-            dict.insert(key, obj);
+    ) {
+        dict.insert(DictKey(Object::from_str(&*name)), obj);
+        taken.insert(name.clone());
+    }
+    methods.retain(|entry| {
+        let placed =
+            taken.insert(entry.name.clone()) || entry.flags & crate::module::METH_COEXIST != 0;
+        if placed {
+            dict.insert(
+                DictKey(Object::from_str(entry.name.clone())),
+                entry.bind_unbound(defining_class.clone()),
+            );
+        }
+        placed
+    });
+    for (name, obj) in member_pairs.into_iter().chain(getset_pairs) {
+        if taken.insert(name.clone()) {
+            dict.insert(DictKey(Object::from_str(name)), obj);
         }
     }
     dict
@@ -3868,7 +4111,7 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
         &qualified,
         &bare,
         &slot_table,
-        &methods,
+        &mut methods,
         getset_pairs,
         member_pairs,
         doc.as_deref(),
@@ -4630,11 +4873,16 @@ pub unsafe extern "C" fn PyType_Ready(t: *mut PyTypeObject) -> c_int {
             .to_string_lossy()
             .into_owned()
     };
-    let bare = qualified
+    let mut bare = qualified
         .rsplit('.')
         .next()
         .unwrap_or(&qualified)
         .to_owned();
+    // (A class of `tp_alloc`'s has names of its own.)
+    let [name, qualname] = crate::genericalloc::names_given(t).unwrap_or_default();
+    if let Some(name) = name {
+        bare = name;
+    }
 
     // MRO bases: prefer the full `tp_bases` when the type declares more
     // than one (numpy's dual-inherited scalars — `float64`, `complex128`,
@@ -4666,7 +4914,7 @@ pub unsafe extern "C" fn PyType_Ready(t: *mut PyTypeObject) -> c_int {
         &qualified,
         &bare,
         &h.slot_table,
-        &h.methods,
+        &mut h.methods,
         h.getset_pairs,
         h.member_pairs,
         h.doc.as_deref(),
@@ -4685,6 +4933,12 @@ pub unsafe extern "C" fn PyType_Ready(t: *mut PyTypeObject) -> c_int {
     // dotted prefix from `c_tp_name` below. Heap/FromSpec types keep
     // their dict entry (CPython plants one there too).
     dict.shift_remove(&DictKey(Object::from_static("__module__")));
+    if let Some(qualname) = qualname {
+        dict.insert(
+            DictKey(Object::from_static("__qualname__")),
+            Object::from_str(&qualname),
+        );
+    }
 
     let ty = if multi_bases.len() >= 2 {
         // Retry with only the primary `tp_base` if the full dual-inheritance
@@ -4786,6 +5040,13 @@ pub unsafe extern "C" fn PyType_Ready(t: *mut PyTypeObject) -> c_int {
     // carries the whole ancestor chain.
     let base_ptr = unsafe { (*t).tp_base };
     unsafe { crate::inherit::inherit_slots(t, &mut h.slot_table, base_ptr) };
+    // (A type that names no base is `object`'s, and C calls its `tp_init`
+    // without a look.)
+    unsafe {
+        if (*t).tp_init.is_null() {
+            (*t).tp_init = object_tp_init as *mut c_void;
+        }
+    }
 
     // An instance has a `__dict__` where the type gives it room for one, or
     // leaves that to the interpreter (`Py_TPFLAGS_MANAGED_DICT`).

@@ -128,14 +128,41 @@ pub fn with_interp_mut<R>(f: impl FnOnce(&mut Interpreter) -> R) -> Option<R> {
         return None;
     }
     unsafe { crate::kept::before_python() };
+    enter_python();
     let r = f(unsafe { &mut *p });
+    let under_way = leave_python();
     // The code that ran may have changed a list that C is reading through
     // macros (`PySequence_Fast`'s result).
     if !crate::mirror::no_watched_lists() {
         unsafe { crate::mirror::sync_watched_lists() };
     }
     unsafe { crate::kept::after_python() };
+    if under_way == 0 {
+        unsafe { crate::mirror::shed_in_call() };
+    }
     Some(r)
+}
+
+/// How many operations of the VM's are under way that C asked for, on any
+/// thread: each may be reading a value through C's struct of it. (Changed
+/// with the GIL held. One that unwinds is counted for good, which only keeps
+/// lists shared for longer.)
+static PYTHON_UNDER_WAY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[inline(always)]
+fn enter_python() {
+    PYTHON_UNDER_WAY.store(
+        PYTHON_UNDER_WAY.load(Ordering::Relaxed) + 1,
+        Ordering::Relaxed,
+    );
+}
+
+/// An operation is over: how many there still are.
+#[inline(always)]
+fn leave_python() -> usize {
+    let n = PYTHON_UNDER_WAY.load(Ordering::Relaxed) - 1;
+    PYTHON_UNDER_WAY.store(n, Ordering::Relaxed);
+    n
 }
 
 /// "Last known" interpreter pointer. Updated whenever an
@@ -173,6 +200,14 @@ pub fn effective_interpreter_mut() -> Option<*mut Interpreter> {
     } else {
         Some(last)
     }
+}
+
+/// [`with_interp_mut`] for an `f` that runs no Python code, and reads and
+/// changes no list but its operands (which the caller has read from their
+/// boxes): nothing has to be brought up to date for it.
+pub(crate) fn with_interp_quietly<R>(f: impl FnOnce(&mut Interpreter) -> R) -> Option<R> {
+    let p = effective_interpreter_mut()?;
+    (!p.is_null()).then(|| f(unsafe { &mut *p }))
 }
 
 /// If no active context is on the stack, push a temporary one
@@ -238,7 +273,10 @@ fn run_active<R>(
         // builtins' `tp_bases`/`tp_mro` (run-once; needs the allocator).
         crate::types::publish_static_type_hierarchy();
         unsafe { crate::kept::after_python() };
+        // (An operation that isn't counted may be what calls this.)
+        enter_python();
         let r = body();
+        leave_python();
         unsafe { crate::kept::before_python() };
         // A `PySequence_Fast` result is read through raw macros between the
         // extension's nested VM callbacks; republish just those watched

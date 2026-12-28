@@ -32,7 +32,7 @@ use std::cell::UnsafeCell;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -1164,9 +1164,13 @@ const WATCHED: i32 = 1 << 30;
 /// Whether a watched cell was borrowed to be written to.
 static WATCHED_WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The same, for whoever asks with [`take_watched_written_since`].
-static WATCHED_WRITTEN_SINCE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+/// The cells that were, for whoever asks with [`take_written_cells`], and how
+/// many: more than there are places for if not all of them are known.
+static WRITTEN_CELLS: [AtomicUsize; WRITTEN_KEPT] = [const { AtomicUsize::new(0) }; WRITTEN_KEPT];
+static WRITTEN_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// How many written cells are told apart.
+pub const WRITTEN_KEPT: usize = 64;
 
 /// Whether a watched cell was borrowed mutably since
 /// [`take_watched_written`] was last called.
@@ -1181,19 +1185,46 @@ pub fn take_watched_written() -> bool {
     WATCHED_WRITTEN.swap(false, Ordering::Relaxed)
 }
 
-/// Whether a watched cell was borrowed mutably since this was last called,
-/// which [`watched_written`] goes on saying.
+/// The addresses of the watched cells that were borrowed mutably since this
+/// was last called, of which [`watched_written`] goes on telling: how many of
+/// `cells` they fill, or `None` if any of all the cells may have been.
 #[inline]
-pub fn take_watched_written_since() -> bool {
-    WATCHED_WRITTEN_SINCE.load(Ordering::Relaxed)
-        && WATCHED_WRITTEN_SINCE.swap(false, Ordering::Relaxed)
+pub fn take_written_cells(cells: &mut [usize; WRITTEN_KEPT]) -> Option<usize> {
+    if WRITTEN_COUNT.load(Ordering::Relaxed) == 0 {
+        return Some(0);
+    }
+    let n = WRITTEN_COUNT.swap(0, Ordering::Relaxed);
+    if n > WRITTEN_KEPT {
+        return None;
+    }
+    for (to, cell) in cells.iter_mut().zip(&WRITTEN_CELLS[..n]) {
+        *to = cell.load(Ordering::Relaxed);
+    }
+    Some(n)
 }
 
-/// Have [`watched_written`] say yes.
+/// Have [`watched_written`] say yes, and [`take_written_cells`] that any may
+/// have been.
 #[inline]
 pub fn note_watched_written() {
+    WRITTEN_COUNT.store(WRITTEN_KEPT + 1, Ordering::Relaxed);
+    say_watched_written();
+}
+
+/// Have [`watched_written`] say yes: the caller knows which cells those are.
+#[inline]
+pub fn say_watched_written() {
     WATCHED_WRITTEN.store(true, Ordering::Relaxed);
-    WATCHED_WRITTEN_SINCE.store(true, Ordering::Relaxed);
+}
+
+/// The watched cell at `cell` is about to be written to.
+#[inline]
+fn note_written_cell(cell: usize) {
+    let n = WRITTEN_COUNT.fetch_add(1, Ordering::Relaxed);
+    if let Some(place) = WRITTEN_CELLS.get(n) {
+        place.store(cell, Ordering::Relaxed);
+    }
+    say_watched_written();
 }
 
 impl<T: ?Sized> GilCell<T> {
@@ -1240,7 +1271,7 @@ impl<T: ?Sized> GilCell<T> {
         if borrow != WATCHED {
             return false;
         }
-        note_watched_written();
+        note_written_cell(std::ptr::from_ref(self).cast::<()>() as usize);
         self.borrow.store(0, Ordering::Relaxed);
         true
     }

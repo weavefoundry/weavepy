@@ -1615,6 +1615,44 @@ static PyTypeObject Open_Type = {
     .tp_getset = open_getset,
 };
 
+/* One that Python classes derive from. */
+typedef struct {
+    PyObject_HEAD
+    long width;
+} Wide;
+
+static PyObject *
+wide_width(PyObject *o, void *unused)
+{
+    return PyLong_FromLong(((Wide *)o)->width);
+}
+
+static int
+wide_set_width(PyObject *o, PyObject *v, void *unused)
+{
+    long w = v == NULL ? 0 : PyLong_AsLong(v);
+    if (w == -1 && PyErr_Occurred()) {
+        return -1;
+    }
+    ((Wide *)o)->width = w;
+    return 0;
+}
+
+static PyGetSetDef wide_getset[] = {
+    {"width", wide_width, wide_set_width, NULL, NULL},
+    {"fixed", wide_width, NULL, NULL, NULL},
+    {NULL},
+};
+
+static PyTypeObject Wide_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "_values.Wide",
+    .tp_basicsize = sizeof(Wide),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_new = PyType_GenericNew,
+    .tp_getset = wide_getset,
+};
+
 /* `f(*args)`; a tuple that C has the only reference to gets 'mine' for its
  * first item. */
 static PyObject *
@@ -1632,6 +1670,64 @@ values_own(PyObject *m, PyObject *const *a, Py_ssize_t n)
 
 /* api(name, ...): one C API function on the arguments, as an extension would
  * use it. */
+/* `n` lists that C keeps, of the numbers from 0 to `size`, which it reads by
+ * macros after each `f(lists, turn)`, turn by turn until that gives None,
+ * having written the turn's number at the start of the last of them: what it
+ * read of those that aren't as they were made. */
+static PyObject *
+api_crowd(Py_ssize_t n, PyObject *f, Py_ssize_t size)
+{
+    PyObject *lists = PyTuple_New(n), *told = PyList_New(0);
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject *l = PyList_New(size);
+        for (Py_ssize_t k = 0; k < size; k++) {
+            PyList_SET_ITEM(l, k, PyLong_FromSsize_t(k));
+        }
+        PyTuple_SET_ITEM(lists, i, l);
+    }
+    for (long turn = 0;; turn++) {
+        PyObject *last = PyTuple_GET_ITEM(lists, n - 1);
+        if (PyList_GET_SIZE(last) > 0) {
+            PyObject *old = PyList_GET_ITEM(last, 0);
+            PyList_SET_ITEM(last, 0, PyLong_FromLong(turn));
+            Py_DECREF(old);
+        }
+        PyObject *r = PyObject_CallFunction(f, "Ol", lists, turn);
+        if (r == NULL) {
+            Py_CLEAR(told);
+            break;
+        }
+        PyObject *now = PyList_New(0);
+        for (Py_ssize_t i = 0; i < n; i++) {
+            PyObject *l = PyTuple_GET_ITEM(lists, i);
+            Py_ssize_t k = 0, len = PyList_GET_SIZE(l);
+            while (k < len && len == size && PyLong_Check(PyList_GET_ITEM(l, k)) &&
+                   PyLong_AsSsize_t(PyList_GET_ITEM(l, k)) == k) {
+                k++;
+            }
+            if (k == len && len == size) {
+                continue;
+            }
+            PyObject *items = PyTuple_New(len);
+            for (k = 0; k < len; k++) {
+                PyTuple_SET_ITEM(items, k, Py_NewRef(PyList_GET_ITEM(l, k)));
+            }
+            PyObject *one = Py_BuildValue("(nN)", i, items);
+            PyList_Append(now, one);
+            Py_DECREF(one);
+        }
+        PyList_Append(told, now);
+        Py_DECREF(now);
+        int done = r == Py_None;
+        Py_DECREF(r);
+        if (done) {
+            break;
+        }
+    }
+    Py_DECREF(lists);
+    return told;
+}
+
 /* A trace function that tells the list `log` of each event. */
 static int
 api_tracer(PyObject *log, PyFrameObject *frame, int what, PyObject *value)
@@ -2072,6 +2168,32 @@ values_api(PyObject *self, PyObject *const *args, Py_ssize_t n)
         if (PyErr_Occurred()) Py_CLEAR(t);
         return t;
     }
+    if (IS("set_new")) return PySet_New(a);
+    if (IS("frozen_new")) return PyFrozenSet_New(a);
+    if (IS("hash")) {
+        Py_hash_t h = PyObject_Hash(a);
+        return h == -1 ? NULL : PyLong_FromSsize_t(h);
+    }
+    if (IS("seq_has")) DONE(PySequence_Contains(a, b));
+    if (IS("setattr")) DONE(PyObject_SetAttr(a, b, c));
+    if (IS("vector")) return PyObject_Vectorcall(a, args + 2, n - 2, NULL);
+    if (IS("vector_method")) return PyObject_VectorcallMethod(a, args + 2, n - 2, NULL);
+    if (IS("all_of")) {
+        /* What an iterator over `a` gives, and the error that ends it. */
+        PyObject *it = PyObject_GetIter(a), *x;
+        if (it == NULL || (r = PyList_New(0)) == NULL) {
+            Py_XDECREF(it);
+            return NULL;
+        }
+        while ((x = PyIter_Next(it)) != NULL) {
+            i = PyList_Append(r, x);
+            Py_DECREF(x);
+        }
+        Py_DECREF(it);
+        x = PyErr_GetRaisedException();
+        return Py_BuildValue("(NN)", r, x != NULL ? x : Py_NewRef(Py_None));
+    }
+    if (IS("crowd")) return api_crowd(PyLong_AsSsize_t(a), b, PyLong_AsSsize_t(c));
     if (IS("set_has")) DONE(PySet_Contains(a, b));
     if (IS("set_add")) DONE(PySet_Add(a, b));
     if (IS("set_discard")) DONE(PySet_Discard(a, b));
@@ -3289,7 +3411,235 @@ add_spares(PyObject *m)
                : 0;
 }
 
+/* pop_last(l): `l.pop()` as mypyc has it, a copy of CPython's that resizes
+ * the list's items itself. */
+static PyObject *
+values_pop_last(PyObject *Py_UNUSED(m), PyObject *arg)
+{
+    PyListObject *l = (PyListObject *)arg;
+    if (!PyList_Check(arg) || Py_SIZE(l) == 0) {
+        PyErr_SetString(PyExc_IndexError, "pop from empty list");
+        return NULL;
+    }
+    Py_ssize_t left = Py_SIZE(l) - 1;
+    PyObject *v = l->ob_item[left];
+    if (left < l->allocated >> 1) {
+        Py_ssize_t room = left == 0 ? 0 : left + (left >> 3) + (left < 9 ? 3 : 6);
+        PyObject **items = PyMem_Realloc(l->ob_item, (size_t)room * sizeof(PyObject *));
+        if (items == NULL) {
+            return PyErr_NoMemory();
+        }
+        l->ob_item = items;
+        l->allocated = room;
+    }
+    Py_SET_SIZE(l, left);
+    return v;
+}
+
+/* dict_view(d, kind): a view as mypyc makes one, by hand. */
+static PyObject *
+values_dict_view(PyObject *Py_UNUSED(m), PyObject *args)
+{
+    typedef struct { PyObject_HEAD PyObject *dv_dict; } View;
+    PyObject *d;
+    int kind;
+    if (!PyArg_ParseTuple(args, "O!i", &PyDict_Type, &d, &kind)) {
+        return NULL;
+    }
+    View *view = PyObject_GC_New(View, kind == 0   ? &PyDictKeys_Type
+                                       : kind == 1 ? &PyDictValues_Type
+                                                   : &PyDictItems_Type);
+    if (view == NULL) {
+        return NULL;
+    }
+    view->dv_dict = Py_NewRef(d);
+    PyObject_GC_Track(view);
+    return (PyObject *)view;
+}
+
+/* A generated class lists its slots' functions among its methods too, some
+ * with flags that they don't go by: the slot's wrapper is what counts, except
+ * for a method with METH_COEXIST. */
+static int
+generated_init(PyObject *Py_UNUSED(self), PyObject *Py_UNUSED(args), PyObject *Py_UNUSED(kw))
+{
+    return 0;
+}
+
+static PyObject *
+generated_call(PyObject *Py_UNUSED(self), PyObject *Py_UNUSED(args), PyObject *Py_UNUSED(kw))
+{
+    return PyUnicode_FromString("slot");
+}
+
+static PyObject *
+generated_str(PyObject *Py_UNUSED(self))
+{
+    return PyUnicode_FromString("slot");
+}
+
+static PyObject *
+generated_method(PyObject *Py_UNUSED(self), PyObject *Py_UNUSED(arg))
+{
+    return PyUnicode_FromString("method");
+}
+
+static PyMethodDef generated_methods[] = {
+    {"__init__", FAST(generated_method), METH_FASTCALL | METH_KEYWORDS, NULL},
+    {"__call__", generated_method, METH_NOARGS, NULL},
+    {"__str__", generated_method, METH_NOARGS | METH_COEXIST, NULL},
+    {"other", generated_method, METH_NOARGS, NULL},
+    {NULL, NULL, 0, NULL},
+};
+
+/* make_class(name, orig_bases, bases, give_up): a class made as mypyc makes
+ * its generic ones: allocated, given __orig_bases__ and only then readied.
+ * With give_up it's released before that. */
+static PyObject *
+values_make_class(PyObject *Py_UNUSED(m), PyObject *args)
+{
+    PyObject *name, *orig_bases, *bases;
+    int give_up;
+    if (!PyArg_ParseTuple(args, "UO!O!p", &name, &PyTuple_Type, &orig_bases, &PyTuple_Type,
+                          &bases, &give_up)) {
+        return NULL;
+    }
+    PyHeapTypeObject *t = (PyHeapTypeObject *)PyType_GenericAlloc(&PyType_Type, 0);
+    if (t == NULL) {
+        return NULL;
+    }
+    PyTypeObject *type = &t->ht_type;
+    type->tp_name = "_values.Generated";
+    type->tp_init = generated_init;
+    type->tp_call = generated_call;
+    type->tp_str = generated_str;
+    type->tp_methods = generated_methods;
+    type->tp_basicsize = sizeof(PyObject) + 2 * sizeof(PyObject *);
+    type->tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HEAPTYPE | Py_TPFLAGS_BASETYPE;
+    if (PyObject_SetAttrString((PyObject *)t, "__orig_bases__", orig_bases) < 0 ||
+        PyObject_SetAttrString((PyObject *)t, "gone", Py_None) < 0 ||
+        PyObject_DelAttrString((PyObject *)t, "gone") < 0) {
+        Py_DECREF(t);
+        return NULL;
+    }
+    type->tp_base = (PyTypeObject *)Py_NewRef(PyTuple_GET_ITEM(bases, 0));
+    type->tp_bases = Py_NewRef(bases);
+    t->ht_name = Py_NewRef(name);
+    t->ht_qualname = Py_NewRef(name);
+    if (give_up) {
+        Py_DECREF(t);
+        Py_RETURN_NONE;
+    }
+    if (PyType_Ready(type) < 0 ||
+        PyObject_SetAttrString((PyObject *)t, "__module__", name) < 0) {
+        Py_DECREF(t);
+        return NULL;
+    }
+    return (PyObject *)t;
+}
+
+/* slot(name, o, *args): the slot of `o`'s type, read from its struct and
+ * called as generated C does; None for an empty one. */
+static PyObject *
+values_slot(PyObject *Py_UNUSED(m), PyObject *args)
+{
+    const char *name;
+    PyObject *o, *a = NULL, *b = NULL;
+    if (!PyArg_ParseTuple(args, "sO|OO", &name, &o, &a, &b)) {
+        return NULL;
+    }
+    PyTypeObject *t = Py_TYPE(o);
+    PyNumberMethods *nb = t->tp_as_number;
+    PyMappingMethods *mp = t->tp_as_mapping;
+    Py_ssize_t n = -1;
+    if (!strcmp(name, "init") && t->tp_init) {
+        n = t->tp_init(o, a, b == Py_None ? NULL : b);
+    }
+    else if (!strcmp(name, "len") && mp && mp->mp_length) {
+        n = mp->mp_length(o);
+    }
+    else if (!strcmp(name, "hash") && t->tp_hash) {
+        n = t->tp_hash(o);
+    }
+    else if (!strcmp(name, "store") && mp && mp->mp_ass_subscript) {
+        n = mp->mp_ass_subscript(o, a, b);
+    }
+    else if (!strcmp(name, "repr") && t->tp_repr) {
+        return t->tp_repr(o);
+    }
+    else if (!strcmp(name, "str") && t->tp_str) {
+        return t->tp_str(o);
+    }
+    else if (!strcmp(name, "iter") && t->tp_iter) {
+        return t->tp_iter(o);
+    }
+    else if (!strcmp(name, "call") && t->tp_call) {
+        return t->tp_call(o, a, b == Py_None ? NULL : b);
+    }
+    else if (!strcmp(name, "item") && mp && mp->mp_subscript) {
+        return mp->mp_subscript(o, a);
+    }
+    else if (!strcmp(name, "eq") && t->tp_richcompare) {
+        return t->tp_richcompare(o, a, Py_EQ);
+    }
+    else if (!strcmp(name, "add") && nb && nb->nb_add) {
+        return nb->nb_add(o, a);
+    }
+    else if (!strcmp(name, "neg") && nb && nb->nb_negative) {
+        return nb->nb_negative(o);
+    }
+    else {
+        Py_RETURN_NONE;
+    }
+    return n == -1 && PyErr_Occurred() ? NULL : PyLong_FromSsize_t(n);
+}
+
+/* send(it, value): (status, result) of PyIter_Send. */
+static PyObject *
+values_send(PyObject *Py_UNUSED(m), PyObject *args)
+{
+    PyObject *it, *value, *result = NULL;
+    if (!PyArg_ParseTuple(args, "OO", &it, &value)) {
+        return NULL;
+    }
+    PySendResult r = PyIter_Send(it, value, &result);
+    return r == PYGEN_ERROR ? NULL : Py_BuildValue("iN", (int)r, result);
+}
+
+/* resized(items, size): a tuple of the list's items, changed to `size` as
+ * C may until it hands the tuple on. The empty one lasts for ever: nobody
+ * needs a reference to it. */
+static PyObject *
+values_resized(PyObject *Py_UNUSED(m), PyObject *args)
+{
+    PyObject *items, *t, *none = PyTuple_New(0);
+    Py_ssize_t size;
+    if (!PyArg_ParseTuple(args, "O!n", &PyList_Type, &items, &size)) {
+        return NULL;
+    }
+    for (int i = 0; i < 10; i++) {
+        Py_DECREF(none);
+    }
+    if ((t = PyList_AsTuple(items)) == NULL || _PyTuple_Resize(&t, size) < 0) {
+        return NULL;
+    }
+    if (size == 0 && t != none) {
+        PyErr_SetString(PyExc_AssertionError, "another empty tuple");
+        return NULL;
+    }
+    for (Py_ssize_t i = PyList_GET_SIZE(items); i < size; i++) {
+        PyTuple_SET_ITEM(t, i, Py_NewRef(items));
+    }
+    return t;
+}
+
 static PyMethodDef values_methods[] = {
+    {"resized", values_resized, METH_VARARGS, NULL},
+    {"send", values_send, METH_VARARGS, NULL},
+    {"slot", values_slot, METH_VARARGS, NULL},
+    {"pop_last", values_pop_last, METH_O, NULL},
+    {"dict_view", values_dict_view, METH_VARARGS, NULL},
+    {"make_class", values_make_class, METH_VARARGS, NULL},
     {"vectored", values_vectored, METH_O, NULL},
     {"spare", values_spare, METH_VARARGS, NULL},
     {"gone", values_gone, METH_NOARGS, NULL},
@@ -3463,11 +3813,170 @@ add_forts(PyObject *m)
                : 0;
 }
 
+/* ---- Branch: objects of C that refer to one another, for the collector ---- */
+
+typedef struct {
+    PyObject_HEAD
+    PyObject *parent;
+    PyObject *kids; /* A list. */
+    PyObject *other;
+} branch;
+
+static long n_branches;
+static PyObject *kept_branch;
+
+static PyObject *
+branch_new(PyTypeObject *type, PyObject *Py_UNUSED(args), PyObject *Py_UNUSED(kwds))
+{
+    branch *b = (branch *)type->tp_alloc(type, 0);
+    if (b == NULL) {
+        return NULL;
+    }
+    n_branches++;
+    b->kids = PyList_New(0);
+    if (b->kids == NULL) {
+        Py_CLEAR(b);
+    }
+    return (PyObject *)b;
+}
+
+static int
+branch_traverse(PyObject *o, visitproc visit, void *arg)
+{
+    Py_VISIT(Py_TYPE(o));
+    Py_VISIT(((branch *)o)->parent);
+    Py_VISIT(((branch *)o)->kids);
+    Py_VISIT(((branch *)o)->other);
+    return 0;
+}
+
+static int
+branch_clear(PyObject *o)
+{
+    Py_CLEAR(((branch *)o)->parent);
+    Py_CLEAR(((branch *)o)->kids);
+    Py_CLEAR(((branch *)o)->other);
+    return 0;
+}
+
+static void
+branch_dealloc(PyObject *o)
+{
+    PyTypeObject *type = Py_TYPE(o);
+    PyObject_GC_UnTrack(o);
+    branch_clear(o);
+    n_branches--;
+    type->tp_free(o);
+    Py_DECREF(type);
+}
+
+/* b.add(kid): `kid` goes to the end of the list, and has b for its parent. */
+static PyObject *
+branch_add(PyObject *o, PyObject *kid)
+{
+    if (PyList_Append(((branch *)o)->kids, kid) < 0) {
+        return NULL;
+    }
+    Py_XSETREF(((branch *)kid)->parent, Py_NewRef(o));
+    return Py_NewRef(kid);
+}
+
+/* b.grow(n): `n` kids that only C has seen. */
+static PyObject *
+branch_grow(PyObject *o, PyObject *arg)
+{
+    for (long n = PyLong_AsLong(arg); n > 0; n--) {
+        PyObject *kid = branch_new(Py_TYPE(o), NULL, NULL);
+        PyObject *same = kid ? branch_add(o, kid) : NULL;
+        Py_XDECREF(kid);
+        if (same == NULL) {
+            return NULL;
+        }
+        Py_DECREF(same);
+    }
+    Py_RETURN_NONE;
+}
+
+/* b.pack(x): `other` is a tuple of C's with b and x in it. */
+static PyObject *
+branch_pack(PyObject *o, PyObject *x)
+{
+    PyObject *both = PyTuple_Pack(2, o, x);
+    if (both == NULL) {
+        return NULL;
+    }
+    Py_XSETREF(((branch *)o)->other, both);
+    Py_RETURN_NONE;
+}
+
+/* b.table(x): `other` is a dictionary of C's with x and b in it, from which C
+   has read. */
+static PyObject *
+branch_table(PyObject *o, PyObject *x)
+{
+    PyObject *table = PyDict_New(), *key, *value;
+    if (table == NULL || PyDict_SetItem(table, x, o) < 0 ||
+        PyDict_SetItemString(table, "x", x) < 0 || PyDict_GetItem(table, x) != o ||
+        PyDict_GetItemString(table, "x") != x) {
+        Py_XDECREF(table);
+        return PyErr_Occurred() ? NULL : PyErr_Format(PyExc_ValueError, "not found");
+    }
+    for (Py_ssize_t at = 0; PyDict_Next(table, &at, &key, &value);) {
+    }
+    Py_XSETREF(((branch *)o)->other, table);
+    Py_RETURN_NONE;
+}
+
+/* b.keep(): C has a reference of its own to b, instead of the last such. */
+static PyObject *
+branch_keep(PyObject *o, PyObject *Py_UNUSED(none))
+{
+    Py_XSETREF(kept_branch, Py_NewRef(o));
+    Py_RETURN_NONE;
+}
+
+static PyMethodDef branch_methods[] = {
+    {"add", branch_add, METH_O, NULL},
+    {"grow", branch_grow, METH_O, NULL},
+    {"pack", branch_pack, METH_O, NULL},
+    {"table", branch_table, METH_O, NULL},
+    {"keep", branch_keep, METH_NOARGS, NULL},
+    {NULL, NULL, 0, NULL},
+};
+
+static PyMemberDef branch_members[] = {
+    {"parent", Py_T_OBJECT_EX, offsetof(branch, parent), Py_READONLY, NULL},
+    {"kids", Py_T_OBJECT_EX, offsetof(branch, kids), Py_READONLY, NULL},
+    {"other", Py_T_OBJECT_EX, offsetof(branch, other), 0, NULL},
+    {NULL, 0, 0, 0, NULL},
+};
+
+static PyType_Slot branch_slots[] = {
+    {Py_tp_new, branch_new},         {Py_tp_dealloc, branch_dealloc},
+    {Py_tp_traverse, branch_traverse}, {Py_tp_clear, branch_clear},
+    {Py_tp_methods, branch_methods}, {Py_tp_members, branch_members},
+    {0, NULL},
+};
+
+static PyType_Spec branch_spec = {
+    "_values.Branch", sizeof(branch), 0,
+    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_BASETYPE, branch_slots,
+};
+
+/* branches(): how many there are; what `keep` kept, if anything. */
+static PyObject *
+values_branches(PyObject *Py_UNUSED(m), PyObject *Py_UNUSED(none))
+{
+    return Py_BuildValue("(lO)", n_branches, kept_branch ? kept_branch : Py_None);
+}
+
+static PyMethodDef branches_def = {"branches", values_branches, METH_NOARGS, NULL};
+
 PyMODINIT_FUNC
 PyInit__values(void)
 {
     if (PyType_Ready(&Num_Type) < 0 || PyType_Ready(&Row_Type) < 0 || PyType_Ready(&Echo_Type) < 0 ||
-        PyType_Ready(&Open_Type) < 0 ||
+        PyType_Ready(&Open_Type) < 0 || PyType_Ready(&Wide_Type) < 0 ||
         PyType_Ready(&Link_Type) < 0 || PyType_Ready(&Kind_Type) < 0 ||
         PyType_Ready(&Opts_Type) < 0 ||
         (Meta_Type.tp_base = &PyType_Type, PyType_Ready(&Meta_Type) < 0) ||
@@ -3486,6 +3995,7 @@ PyInit__values(void)
                       PyModule_AddObjectRef(m, "Row", (PyObject *)&Row_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Echo", (PyObject *)&Echo_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Open", (PyObject *)&Open_Type) < 0 ||
+                      PyModule_AddObjectRef(m, "Wide", (PyObject *)&Wide_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Link", (PyObject *)&Link_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Kind", (PyObject *)&Kind_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Opts", (PyObject *)&Opts_Type) < 0 ||
@@ -3500,6 +4010,8 @@ PyInit__values(void)
                       add_tagged(m) < 0 || add_owners(m) < 0 || add_forts(m) < 0 ||
                       add_spares(m) < 0 ||
                       PyModule_Add(m, "Func", PyType_FromSpec(&func_spec)) < 0 ||
+                      PyModule_Add(m, "Branch", PyType_FromSpec(&branch_spec)) < 0 ||
+                      PyModule_Add(m, "branches", PyCFunction_New(&branches_def, NULL)) < 0 ||
                       PyModule_Add(m, "Bare", PyType_FromSpec(&bare_spec)) < 0)) {
         Py_CLEAR(m);
     }

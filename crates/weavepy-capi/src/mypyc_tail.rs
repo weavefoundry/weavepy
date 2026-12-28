@@ -453,11 +453,11 @@ pub unsafe extern "C" fn _PyErr_ChainExceptions1(exc: *mut PyObject) {
 
 /// `_PyGen_FetchStopIterationValue(&pvalue)` — a pending `StopIteration`
 /// is consumed and its `.value` handed out (0); any other pending error is
-/// left in place (-1); no error means `*pvalue = NULL` (0).
+/// left in place (-1); no error means `None` (0).
 #[no_mangle]
 pub unsafe extern "C" fn _PyGen_FetchStopIterationValue(pvalue: *mut *mut PyObject) -> c_int {
     let Some(p) = crate::errors::pending() else {
-        unsafe { *pvalue = ptr::null_mut() };
+        unsafe { *pvalue = into_owned(Object::None) };
         return 0;
     };
     let is_stop = match &p.ty {
@@ -468,15 +468,7 @@ pub unsafe extern "C" fn _PyGen_FetchStopIterationValue(pvalue: *mut *mut PyObje
         return -1;
     }
     let taken = crate::errors::take_pending().map(|p| p.value);
-    let value = match taken {
-        Some(Object::Instance(inst)) => inst
-            .dict_cell()
-            .borrow()
-            .get(&DictKey(Object::from_static("value")))
-            .cloned()
-            .unwrap_or(Object::None),
-        _ => Object::None,
-    };
+    let value = taken.map_or(Object::None, |exc| crate::abstract_::stop_value(&exc));
     unsafe { *pvalue = into_owned(value) };
     0
 }

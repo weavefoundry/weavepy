@@ -543,52 +543,81 @@ pub fn try_load(
     Some(load_extension_module(interp, path, module_name))
 }
 
-/// Locate an extension on `sys.path` for the given module name.
-/// Mirrors CPython's `_bootstrap_external.ExtensionFileLoader`
-/// search: try `<dir>/<module-leaf>.<ext>` for each known extension.
+/// What [`find_extension_on_path`] finds.
+pub enum Found {
+    /// A module's file.
+    Module(std::path::PathBuf),
+    /// The file of a package's `__init__`.
+    Package(std::path::PathBuf),
+}
+
+/// Locate an extension for the given module name on `sys.path`, a dotted
+/// name's in its parent's directory there. As CPython's `FileFinder` does,
+/// a directory answers for the package `<leaf>/__init__` first and then for
+/// the module `<leaf>`, and for an extension before a source: one directory's
+/// source hides the extensions of those after it.
 pub fn find_extension_on_path(
     interp: &weavepy_vm::Interpreter,
     module_name: &str,
-) -> Option<std::path::PathBuf> {
-    let leaf = module_name.rsplit('.').next().unwrap_or(module_name);
+) -> Option<Found> {
+    use weavepy_vm::import::dir_listing;
+    let (parent, leaf) = match module_name.rsplit_once('.') {
+        Some((parent, leaf)) => (parent.replace('.', "/"), leaf),
+        None => (String::new(), module_name),
+    };
     let exts = extension_suffixes();
-    // The nested form (`<dir>/pkg/leaf.<ext>`) is a distinct probe only
-    // for a dotted name; candidates are checked against the cached
-    // directory listings (one `stat` per directory, not per candidate).
-    let nested_dir = module_name
-        .rsplit_once('.')
-        .map(|(parent, _)| std::path::PathBuf::from(parent.replace('.', "/")));
+    let files = |stem: &str| exts.iter().map(|ext| format!("{stem}{ext}")).collect();
+    let (inits, modules): (Vec<_>, Vec<_>) = (files("__init__"), files(leaf));
+    let sources = [format!("{leaf}.py"), format!("{leaf}.pyc")];
+    // The first of `files` that `dir`, which has `names`, holds. (Candidates
+    // are checked against the cached directory listings: one `stat` per
+    // directory, not one per candidate.)
+    type Names = std::collections::HashSet<std::ffi::OsString>;
+    let held = |dir: &Path, names: &Names, files: &[String]| {
+        files
+            .iter()
+            .filter(|f| names.contains(std::ffi::OsStr::new(f)))
+            .map(|f| dir.join(f))
+            .find(|p| p.is_file())
+    };
+    let mut nested = false;
     for dir in interp.module_cache().search_dirs() {
-        let top = weavepy_vm::import::dir_listing(&dir);
-        let nested = nested_dir
-            .as_ref()
-            .map(|p| dir.join(p))
-            .and_then(|d| weavepy_vm::import::dir_listing(&d).map(|names| (d, names)));
-        if top.is_none() && nested.is_none() {
+        let dir = if parent.is_empty() {
+            dir
+        } else {
+            dir.join(&parent)
+        };
+        let Some(names) = dir_listing(&dir) else {
             continue;
+        };
+        nested = true;
+        if names.contains(std::ffi::OsStr::new(leaf)) {
+            let package = dir.join(leaf);
+            if let Some(names) = dir_listing(&package) {
+                if let Some(p) = held(&package, &names, &inits) {
+                    return Some(Found::Package(p));
+                }
+                let source = ["__init__.py".to_owned(), "__init__.pyc".to_owned()];
+                if held(&package, &names, &source).is_some() {
+                    return None;
+                }
+            }
         }
-        for ext in exts {
-            let file = format!("{leaf}{ext}");
-            if top
-                .as_ref()
-                .is_some_and(|names| names.contains(std::ffi::OsStr::new(&file)))
-            {
-                let candidate = dir.join(&file);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-            if let Some((d, names)) = &nested {
-                if names.contains(std::ffi::OsStr::new(&file)) {
-                    let candidate = d.join(&file);
-                    if candidate.is_file() {
-                        return Some(candidate);
-                    }
-                }
-            }
+        if let Some(p) = held(&dir, &names, &modules) {
+            return Some(Found::Module(p));
+        }
+        if held(&dir, &names, &sources).is_some() {
+            return None;
         }
     }
-    None
+    if parent.is_empty() || nested {
+        return None;
+    }
+    // A name whose parent has no directory: the file itself, wherever it is.
+    interp.module_cache().search_dirs().iter().find_map(|dir| {
+        let names = dir_listing(dir)?;
+        held(dir, &names, &modules).map(Found::Module)
+    })
 }
 
 /// Extension-file suffixes the loader recognises, in priority order.
@@ -671,10 +700,17 @@ fn vm_load_extension(
     // origin may name a multi-init `.so` whose filename doesn't match
     // the module (CPython's `_testmultiphase` exports thirty-odd
     // `PyInit_<variant>` symbols from one file; RFC 0068 WS4).
-    let path = match weavepy_vm::ext_loader::take_explicit_path(full_name)
-        .or_else(|| find_extension_on_path(interp, full_name))
-    {
-        Some(p) => p,
+    let found = weavepy_vm::ext_loader::take_explicit_path(full_name)
+        .map(Found::Module)
+        .or_else(|| find_extension_on_path(interp, full_name));
+    let path = match found {
+        Some(Found::Module(p)) => p,
+        // (A package's `__path__` and the rest are `importlib`'s to set.)
+        // Its finders are there once it is imported.
+        Some(Found::Package(_)) => {
+            interp.import_path("importlib.machinery")?;
+            return interp.try_meta_path_import(full_name);
+        }
         None => return Ok(None),
     };
     let interp_ptr: *mut weavepy_vm::Interpreter = interp;

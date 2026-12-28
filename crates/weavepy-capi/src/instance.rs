@@ -254,10 +254,14 @@ pub fn make_inline_instance(ty: *mut PyTypeObject, nitems: PySsizeT) -> *mut PyO
             None => Rc::new(PyInstance::new(cls)),
         }
     };
-    if defers_tracking(ty) {
+    let traced = crate::gc_bridge::tracked_when_made(ty);
+    if !traced && defers_tracking(ty) {
         inst.defer_tracking();
     }
     let body = attach_body(&inst, ty, body_bytes);
+    if traced {
+        weavepy_vm::gc_trace::track(&Object::Instance(inst));
+    }
     // CPython's `PyType_GenericAlloc` initialises a var-sized instance with
     // `PyObject_InitVar`, which stamps `ob_size = nitems`. numpy's
     // `PyArray_Scalar` depends on this for STRING scalars: it calls
@@ -312,7 +316,7 @@ pub(crate) unsafe fn adopt(p: *mut PyObject) -> Option<Object> {
         let pre = crate::mirror::prefix_of(p);
         (*pre).inst = Some(Rc::downgrade(&inst));
         (*pre).renew(object.clone());
-        if !(*ty).tp_traverse.is_null() {
+        if crate::gc_bridge::tracked_when_made(ty) {
             weavepy_vm::gc_trace::track(&object);
         }
     }
@@ -777,10 +781,15 @@ fn unparked(
         std::ptr::write_bytes(p.cast::<u8>(), 0, size);
         (*p).ob_refcnt = 1;
         (*p).ob_type = ty;
-        if defers_tracking(ty) {
+        let traced = crate::gc_bridge::tracked_when_made(ty);
+        if !traced && defers_tracking(ty) {
             inst.defer_tracking();
         }
-        (*pre).renew(Object::Instance(inst));
+        let inst = Object::Instance(inst);
+        if traced {
+            weavepy_vm::gc_trace::track(&inst);
+        }
+        (*pre).renew(inst);
     }
     Some(p)
 }

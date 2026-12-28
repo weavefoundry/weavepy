@@ -2840,7 +2840,24 @@ impl Interpreter {
                         return self.call(&m, &[], &[], &globals);
                     }
                 }
-                let m = self.load_attr(&iter, "send")?;
+                let m = match self.load_attr(&iter, "send") {
+                    Ok(m) => m,
+                    // An iterator and no more: its next item.
+                    Err(e) if matches!(value, Object::None) => {
+                        let RuntimeError::PyException(pe) = &e else {
+                            return Err(e);
+                        };
+                        let plain = pe.type_name() == "AttributeError"
+                            && self.optional_attr(&iter, "__next__")?.is_some();
+                        if !plain {
+                            return Err(e);
+                        }
+                        return self
+                            .iter_next_object_preserving(iter)?
+                            .ok_or_else(crate::error::stop_iteration);
+                    }
+                    Err(e) => return Err(e),
+                };
                 self.call(&m, std::slice::from_ref(&value), &[], &globals)
             }
         }
@@ -64100,6 +64117,12 @@ impl Interpreter {
             }
             let mut hash = crate::object::TupleHasher::new();
             for x in items.iter() {
+                if !matches!(x, Object::Instance(_) | Object::Tuple(_)) {
+                    if let Some(h) = crate::object::quiet_hash(x) {
+                        hash.push(h);
+                        continue;
+                    }
+                }
                 // Same result-narrowing as `reentrant_py_hash`.
                 match self.do_hash_call(x, globals)? {
                     Object::Int(h) => hash.push(h),
@@ -76576,6 +76599,7 @@ impl Interpreter {
             ty.invalidate_finalizer_cache();
         }
         Self::descriptor_protocol_changed(name);
+        TypeObject::special_method_changed(ty, name);
         Ok(())
     }
 
@@ -76760,6 +76784,7 @@ impl Interpreter {
             ty.invalidate_finalizer_cache();
         }
         Self::descriptor_protocol_changed(name);
+        TypeObject::special_method_changed(ty, name);
         // PyType_Watch: attribute deletion is a type modification too.
         if crate::capi_watchers::types_active() {
             crate::capi_watchers::type_modified(ty);
@@ -79388,6 +79413,10 @@ impl Interpreter {
                 "list indices must be integers or slices, not {}",
                 other.type_name_owned()
             ))),
+            // (The two share a slot, which looks for its own method.)
+            _ if instance_method(container, "__delitem__").is_some() => {
+                Err(attribute_error("__setitem__"))
+            }
             _ => Err(type_error(format!(
                 "'{}' object does not support item assignment",
                 container.type_name_owned()
@@ -79484,6 +79513,10 @@ impl Interpreter {
                     data.drain(start as usize..stop as usize);
                 }
                 Ok(())
+            }
+            // (The two share a slot, which looks for its own method.)
+            _ if instance_method(container, "__setitem__").is_some() => {
+                Err(attribute_error("__delitem__"))
             }
             _ => Err(type_error(format!(
                 "'{}' object does not support item deletion",
@@ -87632,6 +87665,77 @@ impl Interpreter {
             || self.setattr_leaf_setter(obj, key, value)
     }
 
+    /// The setter of `cls`'s descriptor for `name`, a string, where a store in
+    /// an instance is that function's: the descriptor is a `property`, or one
+    /// made of C's functions, and no class has a `__setattr__`.
+    #[must_use]
+    pub fn native_setter(cls: &TypeObject, name: &Object) -> Option<Object> {
+        let Object::Str(key) = name else {
+            return None;
+        };
+        if !cls.setattr_is_default() {
+            return None;
+        }
+        match cls.lookup(key)? {
+            Object::Property(p) => Some(p.fset()),
+            _ => None,
+        }
+    }
+
+    /// `ty(*args)` of a built-in class where that takes no code but built-in
+    /// types' own, reads no other object than `args`, and changes none.
+    #[must_use]
+    pub fn construct_quiet(&self, ty: &Rc<TypeObject>, args: &[Object]) -> Option<Object> {
+        let deep = |o: &Object| match o {
+            Object::None
+            | Object::Bool(_)
+            | Object::Int(_)
+            | Object::Long(_)
+            | Object::Float(_)
+            | Object::Str(_)
+            | Object::Bytes(_)
+            | Object::Range(_) => Some(false),
+            Object::List(_)
+            | Object::Tuple(_)
+            | Object::Dict(_)
+            | Object::Set(_)
+            | Object::FrozenSet(_)
+            | Object::DictView(_) => Some(true),
+            _ => None,
+        };
+        let mut containers = false;
+        for o in args {
+            containers |= deep(o)?;
+        }
+        // (A container's text and a dictionary of pairs take what is in what
+        // it holds.)
+        if !ty.flags.is_builtin
+            || containers && (ty.flags.is_exception || matches!(ty.name.as_str(), "str" | "dict"))
+        {
+            return None;
+        }
+        self.leaf_type_call(ty, args)
+    }
+
+    /// `a op b` where the answer takes no code but built-in types' own: two
+    /// plain values, or containers of them; and `==` and `!=` of objects
+    /// that are compared by identity.
+    #[must_use]
+    pub fn compare_quiet(a: &Object, b: &Object, op: CompareKind) -> Option<bool> {
+        if let Some(r) = plain_compare(a, b, op) {
+            return Some(r);
+        }
+        let ne = op == CompareKind::NotEq;
+        if !(ne || op == CompareKind::Eq) || !crate::object::eq_is_identity(a, b) {
+            return None;
+        }
+        let kept = |o: &Object| match o {
+            Object::Instance(i) => i.class_dunder(crate::types::Dunder::Ne).object_owner(),
+            _ => true,
+        };
+        (!ne || (kept(a) && kept(b))).then(|| a.is_same(b) != ne)
+    }
+
     /// A call from C of the native function `callable`, on `recv` if that is a
     /// method found on a class, or of a bound method of one, with `nargs`
     /// arguments made by `arg`: its body run directly, where the dispatch
@@ -94903,7 +95007,7 @@ impl Interpreter {
     /// propagate. The parent package is already imported and bound by
     /// [`Self::import_path`] before the child reaches here, so the helper can
     /// scope the search to `sys.modules[parent].__path__`.
-    fn try_meta_path_import(&mut self, full: &str) -> Result<Option<Object>, RuntimeError> {
+    pub fn try_meta_path_import(&mut self, full: &str) -> Result<Option<Object>, RuntimeError> {
         // Re-entrancy guard. The fallback itself imports its dependency
         // closure (`importlib.machinery`, `zipimport`, `zipfile`, …); those
         // resolve natively, but guard against a pathological cycle in which

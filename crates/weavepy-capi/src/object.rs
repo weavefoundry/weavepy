@@ -925,6 +925,15 @@ pub(crate) unsafe fn free_instance_box(p: *mut PyObject) {
     }
 }
 
+/// Whether an instance had a box not long ago: one that comes to C again and
+/// again (a member of an enumeration, a constant) keeps the next.
+fn minted_recently(inst: &weavepy_vm::sync::Rc<weavepy_vm::types::PyInstance>) -> bool {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static RECENT: [AtomicUsize; 256] = [const { AtomicUsize::new(0) }; 256];
+    let at = weavepy_vm::sync::Rc::as_ptr(inst) as usize;
+    RECENT[((at >> 4) ^ (at >> 12)) & 255].swap(at, Relaxed) == at
+}
+
 /// Mint the single identity box for a non-inline `inst`, record it in
 /// `inst.c_body`, and return it with one C reference (RFC 0046, wave 4).
 /// The payload holds a strong clone of the instance, so the box pins the
@@ -951,7 +960,7 @@ fn mint_instance_box(
         inst.c_body.set_box(raw as usize);
     }
     fill_exception_tail(raw, inst);
-    if crate::mirror::arg_pin_active() {
+    if crate::mirror::arg_pin_active() || minted_recently(inst) {
         give_box_to_instance(raw, inst);
     }
     if ibox_trace_enabled() {
@@ -1294,6 +1303,17 @@ pub(crate) unsafe fn own_iterator_next(p: *mut PyObject) -> Option<*mut PyObject
     let Object::Iter(c) = &bx.payload.obj else {
         return None;
     };
+    unsafe { step_quietly(c) }
+}
+
+/// The next item of the iterator `c`, a new reference, or null at its end or
+/// with the error set; `None` where finding out may run code.
+///
+/// # Safety
+/// Under the GIL.
+pub(crate) unsafe fn step_quietly(
+    c: &weavepy_vm::sync::RefCell<weavepy_vm::object::PyIterator>,
+) -> Option<*mut PyObject> {
     // SAFETY: the view ends with a step that runs no code.
     let it = unsafe { c.peek_mut() }?;
     let item = |v: Object| match v {
@@ -2022,6 +2042,15 @@ unsafe fn free_box_rest(p: *mut PyObject) {
         let ty = unsafe { (*p).ob_type };
         if !ty.is_null() {
             if let Some(dealloc) = unsafe { (*ty).tp_dealloc } {
+                // (Ours would come back here. What reaches it is a class
+                // that C allocated and gives up before it's ready, and
+                // otherwise a block of unknown origin, which stays.)
+                if dealloc as usize == _PyWeavePy_Dealloc as *const () as usize {
+                    if crate::genericalloc::is_type_metatype(ty) {
+                        unsafe { crate::genericalloc::free_unready_class(p.cast()) };
+                    }
+                    return;
+                }
                 let _g = FreeBoxDepthGuard::enter();
                 unsafe { crate::memory::dealloc_own(p, dealloc) };
             }

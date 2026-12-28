@@ -897,6 +897,9 @@ fn setattr_named(o: *mut PyObject, name: &Object, value: *mut PyObject) -> c_int
         return -1;
     };
     if !value.is_null() {
+        if let Some(done) = unsafe { crate::getset::store(o, name, value) } {
+            return done;
+        }
         let obj = unsafe { crate::object::clone_object(o) };
         if matches!(obj, Object::Instance(_)) {
             let v = unsafe { crate::peek::Arg::new(value) };
@@ -922,8 +925,46 @@ pub unsafe extern "C" fn PyObject_SetAttrString(
     setattr_named(o, &name, value)
 }
 
+/// Stores `key` in (or, with a null `value`, deletes it from) the dictionary
+/// of a class that C has allocated and hasn't readied: mypyc sets
+/// `__orig_bases__` between `tp_alloc` and `PyType_Ready`, which keeps what
+/// is there.
+#[cold]
+fn set_on_unready_class(
+    ty: *mut crate::types::PyTypeObject,
+    key: &str,
+    value: *mut PyObject,
+) -> c_int {
+    unsafe {
+        if (*ty).tp_dict.is_null() {
+            (*ty).tp_dict = crate::containers::PyDict_New();
+        }
+        let dict = (*ty).tp_dict;
+        let name = crate::object::into_owned(Object::from_str(key));
+        let done = if value.is_null() {
+            crate::containers::PyDict_DelItem(dict, name)
+        } else {
+            crate::containers::PyDict_SetItem(dict, name, value)
+        };
+        crate::object::Py_DecRef(name);
+        if done != 0 && value.is_null() {
+            crate::errors::PyErr_Clear();
+            crate::errors::set_attribute_error(format!(
+                "type object '{}' has no attribute '{key}'",
+                crate::types::ctor_trace_name(ty)
+            ));
+        }
+        done
+    }
+}
+
 fn do_setattr(o: *mut PyObject, key: &str, value: *mut PyObject) -> c_int {
     let obj = unsafe { crate::object::clone_object(o) };
+    if matches!(obj, Object::Foreign(_))
+        && crate::genericalloc::is_type_metatype(unsafe { (*o).ob_type })
+    {
+        return set_on_unready_class(o.cast(), key, value);
+    }
     // RFC 0029 (wave 5): route through the VM's full `STORE_ATTR`/`DELETE_ATTR`
     // dispatch — the same logic bytecode runs — so a metaclass `__setattr__`,
     // a data descriptor (`property` setter), and most importantly *class*
@@ -1835,6 +1876,26 @@ pub(crate) unsafe fn richcompare_via_vm(
     })
 }
 
+/// `a op b` of two of the VM's own objects, where the answer runs no code
+/// (see `Interpreter::compare_quiet`).
+///
+/// # Safety
+/// `a` and `b` must be live, non-null `PyObject*`.
+unsafe fn compare_quietly(a: *mut PyObject, b: *mut PyObject, op: c_int) -> Option<bool> {
+    let ours = |p: *mut PyObject| {
+        crate::object::is_weavepy_owned(p)
+            && crate::types::known_flags(unsafe { (*p).ob_type }) & crate::types::tyflag::INLINE
+                == 0
+    };
+    if !ours(a) || !ours(b) {
+        return None;
+    }
+    let kind = weavepy_compiler::CompareKind::from_arg(op as u32)?;
+    let oa = unsafe { crate::object::clone_object(a) };
+    let ob = unsafe { crate::object::clone_object(b) };
+    weavepy_vm::Interpreter::compare_quiet(&oa, &ob, kind)
+}
+
 /// Slot-semantics variant of [`richcompare_via_vm`] backing the
 /// synthesized `tp_richcompare` bridge: dispatch only `a`'s own dunder for
 /// `op` (CPython's `slot_tp_richcompare`), returning `NotImplemented` when
@@ -1895,6 +1956,13 @@ pub unsafe extern "C" fn PyObject_RichCompare(
                 std::backtrace::Backtrace::force_capture()
             );
         }
+    }
+    if let Some(r) = unsafe { compare_quietly(a, b, op) } {
+        return if r {
+            crate::singletons::true_ptr()
+        } else {
+            crate::singletons::false_ptr()
+        };
     }
     let _wpg = WpDepthGuard::enter("PyObject_RichCompare", a, b);
     // RFC 0047 (wave 5): CPython's `do_richcompare` dispatches through the
@@ -2217,6 +2285,9 @@ pub unsafe extern "C" fn PyObject_RichCompareBool(
     if let Some(r) = unsafe { crate::scalars::compare(a, b, op) } {
         return c_int::from(r);
     }
+    if let Some(r) = unsafe { compare_quietly(a, b, op) } {
+        return c_int::from(r);
+    }
     let _wpg = WpDepthGuard::enter("PyObject_RichCompareBool", a, b);
     let oa = unsafe { crate::object::clone_object(a) };
     let ob = unsafe { crate::object::clone_object(b) };
@@ -2345,6 +2416,9 @@ pub unsafe extern "C" fn PyObject_Hash(o: *mut PyObject) -> PyHashT {
     }
     let _wpg = WpDepthGuard::enter("PyObject_Hash", o, ptr::null_mut());
     let obj = unsafe { crate::object::clone_object(o) };
+    if let Some(h) = weavepy_vm::object::quiet_hash(&obj) {
+        return h as PyHashT;
+    }
     // RFC 0047 (wave 5): route through the VM's `do_hash_call` (the same
     // path the `hash()` builtin uses) so a value hashed from inside a C
     // extension matches the VM's CPython-faithful hash bit-for-bit. Cython's
@@ -3067,7 +3141,22 @@ pub unsafe extern "C" fn PyObject_GetIter(o: *mut PyObject) -> *mut PyObject {
         return it;
     }
     let obj = unsafe { crate::object::clone_object(o) };
-    let r = crate::interp::with_interp_mut(|interp| interp.iter_object(obj));
+    let r = match obj {
+        // (An iterator is its own.)
+        Object::Iter(_) | Object::Generator(_) => {
+            unsafe { crate::object::Py_IncRef(o) };
+            return o;
+        }
+        Object::List(_)
+        | Object::Tuple(_)
+        | Object::Dict(_)
+        | Object::Str(_)
+        | Object::Set(_)
+        | Object::FrozenSet(_)
+        | Object::Range(_)
+        | Object::Bytes(_) => crate::interp::with_interp_quietly(|i| i.iter_object(obj)),
+        obj => crate::interp::with_interp_mut(|i| i.iter_object(obj)),
+    };
     match r {
         Some(Ok(it)) => crate::object::into_owned(it),
         Some(Err(err)) => {
@@ -3093,6 +3182,11 @@ pub unsafe extern "C" fn PyIter_Next(it: *mut PyObject) -> *mut PyObject {
         return item;
     }
     let obj = unsafe { crate::object::clone_object(it) };
+    if let Object::Iter(c) = &obj {
+        if let Some(item) = unsafe { crate::object::step_quietly(c) } {
+            return item;
+        }
+    }
     let r = crate::interp::with_interp_mut(|interp| interp.iter_next_object(obj));
     match r {
         Some(Ok(Some(v))) => crate::object::into_owned(v),
@@ -3129,6 +3223,43 @@ pub unsafe extern "C" fn PyIter_Send(
         crate::errors::set_runtime_error("PyIter_Send: NULL iterator");
         return -1;
     }
+    let next = arg.is_null() || ptr::eq(arg, crate::singletons::none_ptr());
+    let ty = unsafe { (*iter).ob_type };
+    let stepped = if !crate::object::is_weavepy_owned(iter)
+        || crate::types::known_flags(ty) & crate::types::tyflag::INLINE != 0
+    {
+        // An extension's: its own function.
+        type Send = unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut *mut PyObject) -> c_int;
+        type Next = unsafe extern "C" fn(*mut PyObject) -> *mut PyObject;
+        let full = unsafe { &*ty.cast::<crate::layout::PyTypeObjectFull>() };
+        let send = unsafe { full.tp_as_async.as_ref() }.map_or(ptr::null_mut(), |m| m.am_send);
+        if !send.is_null() {
+            let arg = if arg.is_null() {
+                crate::singletons::none_ptr()
+            } else {
+                arg
+            };
+            // SAFETY: `am_send` is a `sendfunc`.
+            let send: Send = unsafe { std::mem::transmute(send) };
+            return unsafe { send(iter, arg, presult) };
+        }
+        (next && !full.tp_iternext.is_null()).then(|| {
+            // SAFETY: `tp_iternext` is an `iternextfunc`.
+            let step: Next = unsafe { std::mem::transmute(full.tp_iternext) };
+            unsafe { step(iter) }
+        })
+    } else if next {
+        unsafe { crate::object::own_iterator_next(iter) }
+    } else {
+        None
+    };
+    if let Some(item) = stepped {
+        if !item.is_null() {
+            unsafe { *presult = item };
+            return 1;
+        }
+        return unsafe { crate::mypyc_tail::_PyGen_FetchStopIterationValue(presult) };
+    }
     let obj = unsafe { crate::object::clone_object(iter) };
     let sent = if arg.is_null() {
         Object::None
@@ -3144,17 +3275,7 @@ pub unsafe extern "C" fn PyIter_Send(
         Some(Err(weavepy_vm::error::RuntimeError::PyException(pe)))
             if pe.type_name() == "StopIteration" =>
         {
-            let value = match &pe.instance {
-                Object::Instance(inst) => inst
-                    .slot_get("value")
-                    .filter(|v| !matches!(v, Object::None))
-                    .or_else(|| match inst.slot_get("args") {
-                        Some(Object::Tuple(t)) => t.first().cloned(),
-                        _ => None,
-                    })
-                    .unwrap_or(Object::None),
-                _ => Object::None,
-            };
+            let value = stop_value(&pe.instance);
             unsafe { *presult = crate::object::into_owned(value) };
             0 // PYGEN_RETURN
         }
@@ -3166,6 +3287,21 @@ pub unsafe extern "C" fn PyIter_Send(
             crate::errors::set_runtime_error("PyIter_Send: no active interpreter");
             -1
         }
+    }
+}
+
+/// The value that `exc`, a `StopIteration`, brings.
+pub(crate) fn stop_value(exc: &Object) -> Object {
+    match exc {
+        Object::Instance(inst) => inst
+            .slot_get("value")
+            .filter(|v| !matches!(v, Object::None))
+            .or_else(|| match inst.slot_get("args") {
+                Some(Object::Tuple(t)) => t.first().cloned(),
+                _ => None,
+            })
+            .unwrap_or(Object::None),
+        _ => Object::None,
     }
 }
 
@@ -4416,6 +4552,27 @@ pub unsafe extern "C" fn PySequence_SetItem(
     result
 }
 
+/// Whether the list or tuple `items` has `needle`, where finding out runs no
+/// code.
+fn contains_quietly(items: &Object, needle: &Object) -> Option<bool> {
+    use weavepy_compiler::CompareKind;
+    let has = |items: &[Object]| {
+        for x in items {
+            if x.is_same(needle)
+                || weavepy_vm::Interpreter::compare_quiet(x, needle, CompareKind::Eq)?
+            {
+                return Some(true);
+            }
+        }
+        Some(false)
+    };
+    match items {
+        Object::List(rc) => has(&rc.borrow()),
+        Object::Tuple(t) => has(t),
+        _ => None,
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn PySequence_Contains(o: *mut PyObject, v: *mut PyObject) -> c_int {
     if o.is_null() || v.is_null() {
@@ -4426,6 +4583,9 @@ pub unsafe extern "C" fn PySequence_Contains(o: *mut PyObject, v: *mut PyObject)
     }
     let obj = unsafe { crate::object::clone_object(o) };
     let needle = unsafe { crate::object::clone_object(v) };
+    if let Some(found) = contains_quietly(&obj, &needle) {
+        return c_int::from(found);
+    }
     // A `list`/`tuple` haystack: a shallow `eq_value` hit is definitive, but a
     // *miss* is not — instance elements compare by `__eq__` through the VM
     // (CPython's `PySequence_Contains` calls `PyObject_RichCompare`). Cython's
@@ -5592,7 +5752,20 @@ pub unsafe extern "C" fn PySequence_Repeat(o: *mut PyObject, n: PySsizeT) -> *mu
         return ptr::null_mut();
     }
     let count = n.max(0) as usize;
+    if count == 1
+        && ptr::eq(
+            unsafe { (*o).ob_type },
+            crate::types::PyUnicode_Type.as_ptr(),
+        )
+    {
+        unsafe { crate::object::Py_IncRef(o) };
+        return o;
+    }
     match unsafe { crate::object::clone_object(o) } {
+        // (A longer one may not fit, which the general way reports.)
+        Object::Str(s) if count.saturating_mul(s.len()) < 1 << 20 => {
+            crate::object::into_owned(Object::from_str(s.repeat(count)))
+        }
         Object::List(rc) => {
             let mut out = Vec::with_capacity(rc.borrow().len() * count);
             for _ in 0..count {
