@@ -5379,15 +5379,18 @@ pub(crate) unsafe fn list_item_box(p: *mut PyObject, i: usize) -> Option<*mut Py
     let Object::List(rc) = (unsafe { &(*prefix_of(p)).obj }) else {
         return None;
     };
-    let value = rc.try_borrow().ok()?.get(i)?.clone();
+    let items = rc.try_borrow().ok()?;
+    let value = items.get(i)?;
     if !matches!(
         value,
         Object::List(_) | Object::Tuple(_) | Object::Dict(_) | Object::Set(_)
-    ) || !unsafe { &(*prefix_of(q)).obj }.is_same(&value)
+    ) || !unsafe { &(*prefix_of(q)).obj }.is_same(value)
     {
         return None;
     }
-    if matches!(value, Object::List(_)) {
+    let of_list = matches!(value, Object::List(_));
+    drop(items);
+    if of_list {
         return Some(crate::containers::reuse_box(q));
     }
     Some(q)
@@ -5720,12 +5723,26 @@ pub(crate) unsafe fn settle_slots(p: *mut PyObject) {
 /// # Safety
 /// `aux` and `size` are the mirror's own, and `of_list` says whether it's a
 /// list's, settled.
-unsafe fn free_aux(aux: *mut u8, size: usize, of_list: bool) {
+pub(crate) unsafe fn free_aux(aux: *mut u8, size: usize, of_list: bool) {
     if of_list {
         unsafe { crate::memory::PyMem_Free(aux.cast()) };
     } else if !aux.is_null() && size > 0 {
         let layout = Layout::from_size_align(size, BODY_ALIGN).expect("aux layout");
         unsafe { dealloc(aux, layout) };
+    }
+}
+
+/// Free the buffer of the list `p`, which nothing is in.
+///
+/// # Safety
+/// `p` must satisfy [`is_faithful_list`].
+pub(crate) unsafe fn drop_slots(p: *mut PyObject) {
+    unsafe {
+        let lo = p.cast::<layout::PyListObject>();
+        let slots = std::mem::replace(&mut (*lo).ob_item, ptr::null_mut());
+        (*lo).allocated = 0;
+        settle_slots(p);
+        crate::memory::PyMem_Free(slots.cast());
     }
 }
 

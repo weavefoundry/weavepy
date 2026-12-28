@@ -97,7 +97,7 @@ impl Pins {
 }
 
 /// Blocks that no one refers to.
-static SPARES: Stock = Stock::new(SPARES_KEPT);
+static SPARES: Stock<SPARES_KEPT> = Stock::new();
 
 struct Numbers {
     ints: Pins,
@@ -384,9 +384,7 @@ pub(crate) unsafe fn compare_tuples(
             }
             false
         } else {
-            let either =
-                |op| unsafe { compare(p, q, op).or_else(|| compare_tuples(p, q, op, depth - 1)) };
-            either(2)?
+            unsafe { compare_items(p, q, 2, depth - 1) }?
         };
         if same {
             continue;
@@ -394,7 +392,7 @@ pub(crate) unsafe fn compare_tuples(
         return match op {
             2 => Some(false),
             3 => Some(true),
-            _ => unsafe { compare(p, q, op).or_else(|| compare_tuples(p, q, op, depth - 1)) },
+            _ => unsafe { compare_items(p, q, op, depth - 1) },
         };
     }
     let (x, y) = (x.len(), y.len());
@@ -416,12 +414,23 @@ unsafe fn is_plain(p: *mut PyObject) -> bool {
     std::ptr::eq(ty, types::PyUnicode_Type.as_ptr()) || is_number_type(ty)
 }
 
+/// [`compare`] or [`compare_tuples`] of two items.
+#[inline(never)]
+unsafe fn compare_items(
+    p: *mut PyObject,
+    q: *mut PyObject,
+    op: c_int,
+    depth: usize,
+) -> Option<bool> {
+    unsafe { compare(p, q, op).or_else(|| compare_tuples(p, q, op, depth)) }
+}
+
 /// The answer of the comparison `op` (`Py_LT` and so on) of two small
 /// integers or floats, or of two strings. `None` for anything else.
 ///
 /// # Safety
 /// `a` and `b` must be live objects.
-#[inline]
+#[inline(always)]
 pub(crate) unsafe fn compare(a: *mut PyObject, b: *mut PyObject, op: c_int) -> Option<bool> {
     use std::cmp::Ordering;
     let string =
@@ -439,6 +448,13 @@ pub(crate) unsafe fn compare(a: *mut PyObject, b: *mut PyObject, op: c_int) -> O
             // (UTF-8 sorts as its characters do.)
             _ => x.cmp(y),
         }
+    } else if string(a) || string(b) {
+        // (A string and a number are never equal.)
+        let (kind, other) = unsafe { ((*a).ob_type, (*b).ob_type) };
+        return match op {
+            2 | 3 if is_number_type(kind) || is_number_type(other) => Some(op == 3),
+            _ => None,
+        };
     } else {
         match unsafe { (number_of(a)?, number_of(b)?) } {
             (Number::Int(x), Number::Int(y)) => x.cmp(&y),

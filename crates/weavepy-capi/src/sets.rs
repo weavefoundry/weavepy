@@ -15,7 +15,7 @@ const BODY: usize = std::mem::size_of::<PySetObject>();
 /// How many blocks wait for their next set.
 const SPARES_KEPT: usize = 256;
 
-static SPARES: Stock = Stock::new(SPARES_KEPT);
+static SPARES: Stock<SPARES_KEPT> = Stock::new();
 
 /// Whether `ty` is `set` or `frozenset` itself.
 #[inline]

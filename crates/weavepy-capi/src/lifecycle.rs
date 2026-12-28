@@ -132,7 +132,7 @@ pub unsafe extern "C" fn Py_GetBuildInfo() -> *const c_char {
 // The per-thread "do I currently hold the GIL?" flag and the
 // stashed `GilGuard` live in `THREAD_GIL` below.
 
-use weavepy_vm::gil::{current_thread_holds_gil, global_gil, pop_gil_guard, push_gil_guard};
+use weavepy_vm::gil::{current_thread_holds_gil, global_gil_ref, pop_gil_guard, push_gil_guard};
 
 fn currently_holding() -> bool {
     current_thread_holds_gil()
@@ -157,7 +157,7 @@ pub unsafe extern "C" fn PyGILState_Ensure() -> c_int {
         // Already hold it (reentrant); release will be a no-op.
         return 0;
     }
-    push_gil_guard(global_gil().acquire());
+    push_gil_guard(global_gil_ref().acquire());
     1
 }
 
@@ -253,7 +253,7 @@ pub unsafe extern "C" fn PyEval_RestoreThread(t: *mut PyThreadState) {
     if t.is_null() {
         return;
     }
-    push_gil_guard(global_gil().acquire());
+    push_gil_guard(global_gil_ref().acquire());
 }
 
 #[no_mangle]
@@ -263,7 +263,7 @@ pub unsafe extern "C" fn PyEval_AcquireThread(_state: *mut PyThreadState) {
     // these for sub-interpreter symmetry; we route both through
     // the same global GIL.
     if !currently_holding() {
-        push_gil_guard(global_gil().acquire());
+        push_gil_guard(global_gil_ref().acquire());
     }
 }
 

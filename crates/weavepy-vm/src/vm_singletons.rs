@@ -1142,14 +1142,17 @@ pub fn queue_cext_dropped(obj: &Object) {
     queue_parked_drop(obj);
 }
 
-/// Whether `obj`, a list or a dictionary, goes on living without the reference
-/// that is about to go. (Not looked at in the free-threaded lane.)
+/// Whether `obj`, a container, goes on living without the reference that is
+/// about to go. (Not looked at in the free-threaded lane.)
 #[inline]
 fn held_elsewhere(obj: &Object) -> bool {
     !crate::gil::free_threading_enabled()
         && match obj {
             Object::List(rc) => Rc::strong_count(rc) > 1,
             Object::Dict(rc) => Rc::strong_count(rc) > 1,
+            Object::Set(rc) => Rc::strong_count(rc) > 1,
+            Object::FrozenSet(rc) => Rc::strong_count(rc) > 1,
+            Object::Tuple(t) => crate::object::SharedTuple::strong_count(t) > 1,
             _ => false,
         }
 }
@@ -1202,6 +1205,20 @@ pub fn drop_shows_nothing(obj: &Object) -> bool {
                 (text || stays(&k.0, n)) && (stays(v, n) || (text && n <= 16 && stays(v, same(v))))
             })
         }),
+        // (No two items are the same object. A weak reference can be to
+        // these.)
+        Object::Set(s) => {
+            !crate::weakref_registry::may_have_weakrefs(
+                Rc::as_ptr(s) as crate::weakref_registry::ObjectId
+            ) && s
+                .try_borrow()
+                .is_ok_and(|s| s.iter().all(|k| stays(&k.0, 1)))
+        }
+        Object::FrozenSet(s) => {
+            !crate::weakref_registry::may_have_weakrefs(
+                Rc::as_ptr(s) as crate::weakref_registry::ObjectId
+            ) && s.iter().all(|k| stays(&k.0, 1))
+        }
         _ => false,
     }
 }

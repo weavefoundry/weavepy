@@ -976,6 +976,10 @@ pub(crate) fn note_vm_worker() {
 /// foreign (see [`FOREIGN_SEEN`]).
 #[inline]
 pub(crate) fn note_gil_thread(thread_id: u64) {
+    // (The first thread is known, and stays the first.)
+    if FIRST.load(Ordering::Relaxed) == thread_id {
+        return;
+    }
     let _ = KNOWN_THREAD.try_with(|k| {
         if k.get() == 0 {
             k.set(1);

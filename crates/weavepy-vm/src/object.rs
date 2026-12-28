@@ -3747,6 +3747,12 @@ impl FrozenSetObj {
     }
 }
 
+impl Drop for FrozenSetObj {
+    fn drop(&mut self) {
+        crate::weakref_registry::on_death(std::ptr::from_ref(self) as usize as u64);
+    }
+}
+
 impl std::ops::Deref for FrozenSetObj {
     type Target = SetData;
     fn deref(&self) -> &SetData {

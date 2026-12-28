@@ -544,6 +544,27 @@ pub unsafe fn release_c_ownership(p: *mut PyObject) {
     drop(pinned);
 }
 
+/// [`release_c_ownership`] of an instance that may have no other owner: one
+/// that hasn't goes to its class's spare ones, or is freed, from here.
+///
+/// # Safety
+/// As [`release_c_ownership`]'s.
+#[inline]
+pub(crate) unsafe fn end_body(p: *mut PyObject) {
+    let pinned = unsafe { &mut (*crate::mirror::prefix_of(p)).obj };
+    if matches!(&*pinned, Object::Instance(inst) if Rc::strong_count(inst) == 1)
+        && weavepy_vm::rc::enter_shallow_release()
+    {
+        if let Object::Instance(inst) = std::mem::replace(pinned, Object::None) {
+            // (One given back dies as any other does.)
+            drop(park_dead(p, inst));
+        }
+        weavepy_vm::rc::leave_release();
+        return;
+    }
+    unsafe { release_c_ownership(p) };
+}
+
 thread_local! {
     /// Bodies whose deferred dealloc ([`dealloc_and_free_body`]) is
     /// currently on the stack (RFC 0075 WS9). A Cython `tp_dealloc`

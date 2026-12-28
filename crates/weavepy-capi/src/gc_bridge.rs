@@ -483,17 +483,19 @@ pub unsafe extern "C" fn PyObject_GC_Track(op: *mut c_void) {
     // `tp_dealloc` calls this at refcount 0, that transient toggle re-enters
     // `free_box` → `tp_dealloc` (infinite recursion, seen in pandas' Cython
     // `IndexEngine` dealloc). Skip foreign pointers entirely.
-    if !crate::object::is_weavepy_owned(op as *mut PyObject) {
-        return;
-    }
     if let Some(pre) = unsafe { crate::object::inline_prefix(op as *mut PyObject) } {
-        if matches!(pre.obj, Object::Instance(_)) {
-            weavepy_vm::gc_trace::track(&pre.obj);
+        if let Object::Instance(inst) = &pre.obj {
+            // (As a rule it was tracked when it was allocated.)
+            if !weavepy_vm::gc_trace::is_held(inst) {
+                weavepy_vm::gc_trace::track(&pre.obj);
+            }
             return;
         }
         if unsafe { crate::object::is_orphan(op as *mut PyObject) } {
             return;
         }
+    } else if !crate::object::is_weavepy_owned(op as *mut PyObject) {
+        return;
     }
     if let Some(kind) = dict_view_kind(unsafe { (*op.cast::<PyObject>()).ob_type }) {
         unsafe { finish_dict_view(op.cast(), kind) };
@@ -566,9 +568,6 @@ pub unsafe extern "C" fn PyObject_GC_UnTrack(op: *mut c_void) {
     // `clone_object`-ing one here takes/drops an owning reference — fatal when
     // a foreign `tp_dealloc` calls this at refcount 0 (re-entrant free →
     // infinite recursion). Untracking a foreign pointer is a guaranteed no-op.
-    if !crate::object::is_weavepy_owned(op as *mut PyObject) {
-        return;
-    }
     if let Some(pre) = unsafe { crate::object::inline_prefix(op as *mut PyObject) } {
         if matches!(pre.obj, Object::Instance(_)) {
             weavepy_vm::gc_trace::untrack(&pre.obj);
@@ -580,6 +579,8 @@ pub unsafe extern "C" fn PyObject_GC_UnTrack(op: *mut c_void) {
         }) {
             return;
         }
+    } else if !crate::object::is_weavepy_owned(op as *mut PyObject) {
+        return;
     }
     let obj = unsafe { crate::object::clone_object(op as *mut PyObject) };
     // (`None`: an instance that is being dropped, whose own drop leaves the

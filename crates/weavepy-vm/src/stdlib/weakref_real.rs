@@ -2100,10 +2100,11 @@ pub(crate) fn supports_weakref(target: &Object) -> bool {
     let inst = match target {
         Object::Instance(inst) => inst,
         // Built-ins that carry a `tp_weaklistoffset` in CPython and so can
-        // be the target of a `weakref.ref`: `set`, `bytearray`, functions,
+        // be the target of a `weakref.ref`: the sets, `bytearray`, functions,
         // bound methods, classes, modules, generators/coroutines/
         // async-generators, file objects and `types.SimpleNamespace`.
         Object::Set(_)
+        | Object::FrozenSet(_)
         | Object::ByteArray(_)
         | Object::Function(_)
         | Object::BoundMethod(_)
@@ -2122,7 +2123,7 @@ pub(crate) fn supports_weakref(target: &Object) -> bool {
         | Object::Code(_)
         | Object::SimpleNamespace(_) => return true,
         // Everything else — numbers, `str`/`bytes`, `tuple`/`list`/`dict`/
-        // `frozenset`/`range`, slices, the descriptor and internal frame/
+        // `range`, slices, the descriptor and internal frame/
         // code/iterator types — has no weak-reference support, exactly like
         // CPython, so `weakref.ref([])` / `ref({})` / `ref(1)` raise
         // `TypeError` (`test_weakset` passes `[[]]` to assert this).

@@ -364,7 +364,7 @@ pub unsafe extern "C" fn PyList_SetItem(
         if !item.is_null() {
             unsafe { crate::object::Py_DecRef(item) };
         }
-        crate::errors::set_value_error("list assignment index out of range");
+        crate::errors::set_index_error("list assignment index out of range");
         return -1;
     }
     let result = match unsafe { crate::object::clone_object(list) } {
@@ -375,7 +375,7 @@ pub unsafe extern "C" fn PyList_SetItem(
                 if !item.is_null() {
                     unsafe { crate::object::Py_DecRef(item) };
                 }
-                crate::errors::set_value_error("list assignment index out of range");
+                crate::errors::set_index_error("list assignment index out of range");
                 return -1;
             }
             v[index as usize] = unsafe { crate::object::clone_object(item) };
@@ -404,7 +404,7 @@ pub unsafe extern "C" fn PyList_GetItem(list: *mut PyObject, index: PySsizeT) ->
     if unsafe { crate::mirror::is_faithful_list(list) } {
         let n = unsafe { crate::mirror::list_size(list) };
         if index < 0 || index >= n {
-            crate::errors::set_value_error("list index out of range");
+            crate::errors::set_index_error("list index out of range");
             return ptr::null_mut();
         }
         return match unsafe { crate::mirror::list_slot(list, index) } {
@@ -418,7 +418,7 @@ pub unsafe extern "C" fn PyList_GetItem(list: *mut PyObject, index: PySsizeT) ->
         Object::List(rc) => {
             let v = rc.borrow();
             if index < 0 || index >= v.len() as PySsizeT {
-                crate::errors::set_value_error("list index out of range");
+                crate::errors::set_index_error("list index out of range");
                 ptr::null_mut()
             } else {
                 // Borrowed reference: intern a stable pointer keyed
@@ -606,7 +606,7 @@ pub unsafe extern "C" fn PyTuple_SetItem(
         if !item.is_null() {
             unsafe { crate::object::Py_DecRef(item) };
         }
-        crate::errors::set_value_error("tuple assignment index out of range");
+        crate::errors::set_index_error("tuple assignment index out of range");
         return -1;
     }
     // Use the raw payload here (not `clone_object`) so the
@@ -623,7 +623,7 @@ pub unsafe extern "C" fn PyTuple_SetItem(
                 if !item.is_null() {
                     unsafe { crate::object::Py_DecRef(item) };
                 }
-                crate::errors::set_value_error("tuple assignment index out of range");
+                crate::errors::set_index_error("tuple assignment index out of range");
                 return -1;
             }
             v[pos as usize] = unsafe { crate::object::clone_object(item) };
@@ -637,7 +637,7 @@ pub unsafe extern "C" fn PyTuple_SetItem(
                 if !item.is_null() {
                     unsafe { crate::object::Py_DecRef(item) };
                 }
-                crate::errors::set_value_error("tuple assignment index out of range");
+                crate::errors::set_index_error("tuple assignment index out of range");
                 return -1;
             }
             v[pos as usize] = unsafe { crate::object::clone_object(item) };
@@ -672,7 +672,7 @@ pub unsafe extern "C" fn PyTuple_GetItem(tuple: *mut PyObject, pos: PySsizeT) ->
         return match unsafe { crate::mirror::tuple_slot(tuple, pos) } {
             Some(p) => p,
             None => {
-                crate::errors::set_value_error("tuple index out of range");
+                crate::errors::set_index_error("tuple index out of range");
                 ptr::null_mut()
             }
         };
@@ -702,7 +702,7 @@ pub unsafe extern "C" fn PyTuple_GetItem(tuple: *mut PyObject, pos: PySsizeT) ->
         _ => None,
     };
     let Some(item) = item else {
-        crate::errors::set_value_error("tuple index out of range");
+        crate::errors::set_index_error("tuple index out of range");
         return ptr::null_mut();
     };
     // CPython's `PyTuple_GetItem` returns a *borrowed* reference. We
@@ -842,6 +842,20 @@ pub unsafe extern "C" fn PyDict_SetItem(
 ) -> c_int {
     if d.is_null() || k.is_null() || v.is_null() {
         return -1;
+    }
+    if let (Some(dict), Some(key)) =
+        unsafe { (crate::peek::dict_value(d), crate::peek::value_of(k)) }
+    {
+        if crate::peek::plain_key(key) {
+            let val = unsafe { Arg::new(v) }.take();
+            let Some(at) = dict_store(dict, key, val.clone()) else {
+                return -1;
+            };
+            let n = dict.borrow().len() as PySsizeT;
+            unsafe { (*d.cast::<crate::layout::PyDictObject>()).ma_used = n };
+            dict_pin_value(d, at, key, v, val);
+            return 0;
+        }
     }
     let Some(dict) = (unsafe { DictArg::new(d) }) else {
         crate::errors::set_type_error("expected dict");
@@ -1027,6 +1041,15 @@ pub(crate) unsafe fn dict_item_as<const OWNED: bool>(
         unsafe { crate::errors::PyErr_BadInternalCall() };
         return None;
     }
+    // A string or an integer, by far the most common keys.
+    if let Some(key) = unsafe { crate::peek::value_of(k) } {
+        if crate::peek::plain_key(key) {
+            if let Some(dict) = unsafe { crate::peek::dict_value(d) } {
+                let found = in_dict::<OWNED>(d, dict, key).ok()?;
+                return Some(handed_out::<OWNED>(d, key, found));
+            }
+        }
+    }
     if let Some(p) = unsafe { crate::dictbox::known_by_type(d, k) } {
         if OWNED && !p.is_null() {
             unsafe { crate::object::Py_IncRef(p) };
@@ -1070,6 +1093,12 @@ pub(crate) unsafe fn dict_item_as<const OWNED: bool>(
     }
     let key = unsafe { Arg::new(k) };
     let found = in_dict::<OWNED>(d, &dict, &key).ok()?;
+    Some(handed_out::<OWNED>(d, &key, found))
+}
+
+/// What C gets for `found`, which `d` holds under `key`.
+#[inline]
+fn handed_out<const OWNED: bool>(d: *mut PyObject, key: &Object, found: InDict) -> *mut PyObject {
     let p = match found {
         InDict::Missing => ptr::null_mut(),
         InDict::Owned(p) => p,
@@ -1082,15 +1111,15 @@ pub(crate) unsafe fn dict_item_as<const OWNED: bool>(
             crate::object::into_owned(value)
         }
         InDict::Value(at, own, value) => {
-            let p = dict_new_value(d, at, own.as_ref().unwrap_or(&key), value);
+            let p = dict_new_value(d, at, own.as_ref().unwrap_or(key), value);
             if OWNED {
                 unsafe { crate::object::Py_IncRef(p) };
             }
             p
         }
     };
-    engine_dict_trace("GET", d, &key, !p.is_null(), p);
-    Some(p)
+    engine_dict_trace("GET", d, key, !p.is_null(), p);
+    p
 }
 
 /// Where the key `k`, which C hashes, is in the dictionary (see [`ckeys`]):
@@ -1734,6 +1763,18 @@ pub unsafe extern "C" fn PySet_Add(s: *mut PyObject, item: *mut PyObject) -> c_i
     if s.is_null() || item.is_null() {
         return -1;
     }
+    if let Some(rc) = unsafe { crate::peek::set_value(s) } {
+        match unsafe { crate::ckeys::add(rc, item) } {
+            None => return -1,
+            Some(true) => {
+                let n = rc.borrow().len() as PySsizeT;
+                let so = s.cast::<crate::layout::PySetObject>();
+                unsafe { ((*so).fill, (*so).used) = (n, n) };
+            }
+            Some(false) => {}
+        }
+        return 0;
+    }
     let set = unsafe { Arg::new(s) };
     let add = |rc: &RefCell<SetData>| {
         match unsafe { crate::ckeys::add(rc, item) } {
@@ -1755,6 +1796,13 @@ pub unsafe extern "C" fn PySet_Add(s: *mut PyObject, item: *mut PyObject) -> c_i
                 Some(false) => {}
                 Some(true) => return 0,
                 None => return -1,
+            }
+            // (One that others have stays as it is. All that are empty share
+            // the VM's.)
+            let others = !fs.is_empty() && Rc::strong_count(fs) > 1;
+            if others || unsafe { (*s).ob_refcnt } != 1 {
+                unsafe { crate::errors::PyErr_BadInternalCall() };
+                return -1;
             }
             drop(set);
             let key = unsafe { Arg::new(item) }.take();
@@ -1813,11 +1861,14 @@ pub unsafe extern "C" fn PySet_Contains(s: *mut PyObject, item: *mut PyObject) -
     if s.is_null() || item.is_null() {
         return -1;
     }
-    let set = unsafe { Arg::new(s) };
     let has = |rc: &RefCell<SetData>| {
         unsafe { crate::ckeys::has(rc, item, |key| weavepy_vm::keyed::set_has(rc, key)) }
             .map_or(-1, c_int::from)
     };
+    if let Some(rc) = unsafe { crate::peek::set_value(s) } {
+        return has(rc);
+    }
+    let set = unsafe { Arg::new(s) };
     match &*set {
         Object::Set(rc) => has(rc),
         Object::FrozenSet(fs) => frozen_has(fs, item).map_or(-1, c_int::from),
@@ -2104,8 +2155,12 @@ pub unsafe extern "C" fn PyList_Extend(list: *mut PyObject, iterable: *mut PyObj
         // Any other iterable drains through the iterator protocol, exactly
         // like CPython's `list_extend` (Cython's fused-signature dispatch
         // extends a list with a `dict_keys` view, generators appear in
-        // `list.extend` fast paths, …). `collect_iterable` leaves the
-        // TypeError pending when the object isn't iterable at all.
+        // `list.extend` fast paths, …), item by item and by the pointers.
+        // `collect_iterable` leaves the TypeError pending when the object
+        // isn't iterable at all.
+        _ if unsafe { crate::mirror::is_faithful_list(list) } => {
+            return unsafe { extend_from_iterable(list, iterable) };
+        }
         _ => match unsafe { crate::abstract_::collect_iterable(iterable) } {
             Some(items) => items,
             None => return -1,
@@ -2129,6 +2184,27 @@ pub unsafe extern "C" fn PyList_Extend(list: *mut PyObject, iterable: *mut PyObj
         }
         _ => -1,
     }
+}
+
+/// Append what `iterable` gives to `list`, a list of ours: 0, or -1 with the
+/// error set, and what came before it appended.
+unsafe fn extend_from_iterable(list: *mut PyObject, iterable: *mut PyObject) -> c_int {
+    let it = unsafe { crate::abstract_::PyObject_GetIter(iterable) };
+    if it.is_null() {
+        return -1;
+    }
+    loop {
+        let item = unsafe { crate::abstract_::PyIter_Next(it) };
+        if item.is_null() {
+            break;
+        }
+        unsafe {
+            crate::mirror::list_append(list, item);
+            crate::object::Py_DecRef(item);
+        }
+    }
+    unsafe { crate::object::Py_DecRef(it) };
+    -c_int::from(crate::errors::has_pending())
 }
 
 /// [`PyList_Extend`] as CPython has it inside: `None`, or null with the error

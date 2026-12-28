@@ -13,7 +13,7 @@ use crate::stock::Stock;
 use crate::types;
 
 const SPARES_KEPT: usize = 64;
-static SPARES: Stock = Stock::new(SPARES_KEPT);
+static SPARES: Stock<SPARES_KEPT> = Stock::new();
 
 /// Whether `obj` crosses in one of these: it has no block or pointer of its
 /// own on the C side.

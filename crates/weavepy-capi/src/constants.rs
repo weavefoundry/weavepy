@@ -26,6 +26,26 @@ const LONGEST: usize = 8;
 static KEYS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
 static COPIES: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
 
+/// Built-in functions that C read from a module, each with a reference.
+static FUNCTIONS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
+
+/// Keep `p`, a built-in function that C has just read from a module: code
+/// that calls `next(it)` in a loop reads it each time, and lets go of it.
+/// (The module has the function; only its struct lasts for this.)
+#[inline]
+pub(crate) fn keep_function(p: *mut PyObject) {
+    let slot = &FUNCTIONS[slot_of(p as usize)];
+    if slot.load(Relaxed) == p as usize || weavepy_vm::gil::free_threading_enabled() {
+        return;
+    }
+    // SAFETY: the caller's reference keeps `p`; the slot had one to the other.
+    unsafe {
+        crate::object::Py_IncRef(p);
+        let had = slot.swap(p as usize, Relaxed) as *mut PyObject;
+        crate::object::Py_DecRef(had);
+    }
+}
+
 /// The address of the tuple or the slice `obj`, which names it here.
 #[inline]
 pub(crate) fn key_of(obj: &Object) -> Option<usize> {

@@ -921,6 +921,30 @@ fn unnest() {
     }
 }
 
+/// Count in a release that the C-API layer makes itself, which
+/// [`leave_release`] ends: false, with nothing to end, where releases are
+/// nested too deep, and the value is to go as any other does.
+#[inline]
+#[must_use]
+pub fn enter_shallow_release() -> bool {
+    TRASHCAN
+        .try_with(|t| {
+            let depth = t.depth.get();
+            let shallow = depth < TRASHCAN_DEPTH;
+            if shallow {
+                t.depth.set(depth + 1);
+            }
+            shallow
+        })
+        .unwrap_or(false)
+}
+
+/// End a release that [`enter_shallow_release`] counted in.
+#[inline]
+pub fn leave_release() {
+    unnest();
+}
+
 /// Drop what nested releases parked, as the outermost one.
 #[cold]
 #[inline(never)]

@@ -4,32 +4,45 @@
 //! lists have one size each. One that C has let go of goes on a stack here,
 //! and the next value of its kind takes it from there.
 
-use weavepy_vm::sync::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::object::PyObject;
 
-pub(crate) struct Stock {
-    blocks: RefCell<Vec<usize>>,
-    most: usize,
+/// A stack of `MOST` blocks at the most.
+///
+/// Under the GIL its holder has the stack to itself. In the free-threaded
+/// lane a thread that finds another at it does without.
+pub(crate) struct Stock<const MOST: usize> {
+    len: AtomicUsize,
+    in_use: AtomicBool,
+    blocks: [AtomicUsize; MOST],
 }
 
-impl Stock {
-    /// A stack of `most` blocks at the most.
-    pub(crate) const fn new(most: usize) -> Self {
+impl<const MOST: usize> Stock<MOST> {
+    // (For a static: the stack is never on a stack.)
+    #[allow(clippy::large_stack_arrays)]
+    pub(crate) const fn new() -> Self {
         Self {
-            blocks: RefCell::new(Vec::new()),
-            most,
+            len: AtomicUsize::new(0),
+            in_use: AtomicBool::new(false),
+            blocks: [const { AtomicUsize::new(0) }; MOST],
         }
     }
 
     #[inline]
     pub(crate) fn pop(&self) -> Option<*mut PyObject> {
-        // SAFETY: nothing runs while the view is held.
-        let p = match unsafe { self.blocks.peek_mut() } {
-            Some(blocks) => blocks.pop(),
-            None => self.blocks.try_borrow_mut().ok()?.pop(),
-        };
-        p.map(|p| p as *mut PyObject)
+        if weavepy_vm::gil::free_threading_enabled() {
+            return self.alone(Self::taken).flatten();
+        }
+        self.taken()
+    }
+
+    #[inline(always)]
+    fn taken(&self) -> Option<*mut PyObject> {
+        let at = self.len.load(Ordering::Relaxed).checked_sub(1)?;
+        let p = self.blocks.get(at)?.load(Ordering::Relaxed);
+        self.len.store(at, Ordering::Relaxed);
+        Some(p as *mut PyObject)
     }
 
     /// Whether there's room for one more.
@@ -37,17 +50,13 @@ impl Stock {
     pub(crate) fn has_room(&self) -> bool {
         // (Memcheck sees a use of a block that was let go of only if it was
         // freed.)
-        if cfg!(weavepy_memcheck) {
-            return false;
-        }
-        // SAFETY: as in `pop`.
-        match unsafe { self.blocks.peek() } {
-            Some(blocks) => blocks.len() < self.most,
-            None => self
-                .blocks
-                .try_borrow()
-                .is_ok_and(|blocks| blocks.len() < self.most),
-        }
+        !cfg!(weavepy_memcheck) && self.len() < MOST
+    }
+
+    /// How many there are.
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len.load(Ordering::Relaxed)
     }
 
     /// Put `p` by: false if there's no room, and it has to be freed.
@@ -56,17 +65,32 @@ impl Stock {
         if cfg!(weavepy_memcheck) {
             return false;
         }
-        let put = |blocks: &mut Vec<usize>| {
-            let room = blocks.len() < self.most;
-            if room {
-                blocks.push(p as usize);
-            }
-            room
-        };
-        // SAFETY: as in `pop`; a stack that grows runs the allocator alone.
-        match unsafe { self.blocks.peek_mut() } {
-            Some(blocks) => put(blocks),
-            None => self.blocks.try_borrow_mut().is_ok_and(|mut b| put(&mut b)),
+        if weavepy_vm::gil::free_threading_enabled() {
+            return self.alone(|s| s.put(p)) == Some(true);
         }
+        self.put(p)
+    }
+
+    #[inline(always)]
+    fn put(&self, p: *mut PyObject) -> bool {
+        let at = self.len.load(Ordering::Relaxed);
+        let Some(slot) = self.blocks.get(at) else {
+            return false;
+        };
+        slot.store(p as usize, Ordering::Relaxed);
+        self.len.store(at + 1, Ordering::Relaxed);
+        true
+    }
+
+    /// What `f` gives, if no other thread is at the stack.
+    #[cold]
+    #[inline(never)]
+    fn alone<R>(&self, f: impl FnOnce(&Self) -> R) -> Option<R> {
+        if self.in_use.swap(true, Ordering::Acquire) {
+            return None;
+        }
+        let r = f(self);
+        self.in_use.store(false, Ordering::Release);
+        Some(r)
     }
 }

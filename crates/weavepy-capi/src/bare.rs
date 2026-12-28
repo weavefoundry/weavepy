@@ -28,9 +28,11 @@ const BODY: usize = layout::TUPLE_HEAD_BYTES + FEW * std::mem::size_of::<*mut Py
 const SPARES_KEPT: usize = 256;
 /// The longest buffer that a list's block waits with.
 const SLOTS_KEPT: usize = 64;
+/// So many spare lists, of which the first [`SPARES_KEPT`] keep their buffers.
+const LISTS_KEPT: usize = 1 << 11;
 
-static SPARES: Stock = Stock::new(SPARES_KEPT);
-static SPARE_LISTS: Stock = Stock::new(SPARES_KEPT);
+static SPARES: Stock<SPARES_KEPT> = Stock::new();
+static SPARE_LISTS: Stock<LISTS_KEPT> = Stock::new();
 
 /// Where the pointers of the tuple `p` are.
 #[inline]
@@ -209,9 +211,14 @@ unsafe fn put_by(p: *mut PyObject) {
 /// `p` must be one of the bridge's tuples, and not be used after this has
 /// returned true.
 pub(crate) unsafe fn release(p: *mut PyObject) -> bool {
-    if !unsafe { is_bare(p) } {
-        return false;
-    }
+    let crossed = if unsafe { is_bare(p) } {
+        None
+    } else {
+        match unsafe { uncross(p) } {
+            None => return false,
+            crossed => crossed,
+        }
+    };
     let n = unsafe { (*(p as *mut layout::PyVarObject)).ob_size }.max(0) as usize;
     for i in (0..n).rev() {
         let item = unsafe { *items(p).add(i) };
@@ -219,8 +226,68 @@ pub(crate) unsafe fn release(p: *mut PyObject) -> bool {
             unsafe { crate::object::Py_DecRef(item) };
         }
     }
+    if let Some((value, seen)) = crossed {
+        for item in seen.pointers() {
+            if !item.is_null() {
+                unsafe { crate::object::Py_DecRef(item) };
+            }
+        }
+        // (As in `free_mirror`.)
+        weavepy_vm::vm_singletons::queue_cext_dropped(&value);
+        drop(value);
+    }
     unsafe { put_by(p) };
     true
+}
+
+/// The pointers that a tuple had when the VM's was made of it, each with a
+/// reference, in a buffer that goes with this.
+struct Seen(*mut u8, usize);
+
+impl Seen {
+    fn pointers(&self) -> impl Iterator<Item = *mut PyObject> + '_ {
+        let n = if self.0.is_null() {
+            0
+        } else {
+            self.1 / std::mem::size_of::<*mut PyObject>()
+        };
+        // SAFETY: the buffer has as many.
+        (0..n).map(|i| unsafe { *self.0.cast::<*mut PyObject>().add(i) })
+    }
+}
+
+impl Drop for Seen {
+    fn drop(&mut self) {
+        // SAFETY: the prefix's buffer, taken from it.
+        unsafe { mirror::free_aux(self.0, self.1, false) };
+    }
+}
+
+/// Make the tuple `p`, which no one refers to, a bare one again: the VM's
+/// tuple that it had, and what was seen of it. `None`, with nothing done, for
+/// one that has to be freed.
+unsafe fn uncross(p: *mut PyObject) -> Option<(Object, Seen)> {
+    let pre = unsafe { &mut *prefix_of(p) };
+    if !matches!(&pre.obj, Object::Tuple(t) if !t.is_empty())
+        || pre.alloc_size != mirror::PREFIX_SIZE + BODY
+        || pre.inst.is_some()
+        || pre.destructor.is_some()
+        || !pre.user_data.is_null()
+        || pre.scalar_pinned
+        || pre.plain_pinned
+        || pre.kept_by_dicts != 0
+        || mirror::watch_enabled()
+    {
+        return None;
+    }
+    crate::idents::forget(&pre.obj, p);
+    let value = std::mem::replace(&mut pre.obj, Object::None);
+    pre.plain = None;
+    let seen = Seen(
+        std::mem::replace(&mut pre.aux_ptr, std::ptr::null_mut()),
+        std::mem::take(&mut pre.aux_size),
+    );
+    Some((value, seen))
 }
 
 /// The value of the tuple `p`, whose only reference is the caller's and goes
@@ -375,7 +442,11 @@ unsafe fn end_list(p: *mut PyObject, emptied: bool) -> bool {
     unsafe { (*(p as *mut layout::PyVarObject)).ob_size = 0 };
     drop(unsafe { husk_of(p) });
     unsafe { (*pre).sheds = 0 };
-    if unsafe { (*lo).allocated } <= SLOTS_KEPT as PySsizeT {
+    if SPARE_LISTS.has_room() {
+        let n = unsafe { (*lo).allocated };
+        if n > SLOTS_KEPT as PySsizeT || (n > 0 && SPARE_LISTS.len() >= SPARES_KEPT) {
+            unsafe { mirror::drop_slots(p) };
+        }
         if SPARE_LISTS.push(p) {
             return true;
         }

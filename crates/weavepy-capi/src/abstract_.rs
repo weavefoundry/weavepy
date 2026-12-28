@@ -381,6 +381,15 @@ pub(crate) fn getattr_named(o: *mut PyObject, name: &Object) -> *mut PyObject {
         if let Some(v) = class_reads::get(o, name) {
             return v;
         }
+    } else if let (Object::Str(text), Some(Object::Instance(inst))) =
+        (name, unsafe { crate::peek::instance_of(o) })
+    {
+        if let Some(v) = weavepy_vm::Interpreter::attr_in_place(inst, text) {
+            return match crate::object::out_again(v) {
+                Some(p) => p,
+                None => crate::object::into_owned(v.clone()),
+            };
+        }
     }
     // RFC 0069 WS5 — attribute dispatch can recurse through extension
     // `tp_getattro` chains that never charge `Py_EnterRecursiveCall`.
@@ -400,7 +409,13 @@ pub(crate) fn getattr_named(o: *mut PyObject, name: &Object) -> *mut PyObject {
                 if of_class {
                     class_reads::note(o, &obj, name, &v);
                 }
-                return crate::object::into_owned(v);
+                let of_module =
+                    matches!(v, Object::Builtin(_)) && matches!(*obj, Object::Module(_));
+                let p = crate::object::into_owned(v);
+                if of_module {
+                    crate::constants::keep_function(p);
+                }
+                return p;
             }
             Some(None) if matches!(*obj, Object::Instance(_)) => {
                 crate::errors::raise_missing(&obj, name, key);
@@ -1620,6 +1635,14 @@ pub unsafe extern "C" fn PyObject_IsTrue(o: *mut PyObject) -> c_int {
     if o.is_null() {
         return -1;
     }
+    if std::ptr::eq(o, crate::singletons::true_ptr()) {
+        return 1;
+    }
+    if std::ptr::eq(o, crate::singletons::false_ptr())
+        || std::ptr::eq(o, crate::singletons::none_ptr())
+    {
+        return 0;
+    }
     if let Some(n) = unsafe { builtin_len(o) } {
         return c_int::from(n != 0);
     }
@@ -2127,6 +2150,13 @@ pub unsafe extern "C" fn PyObject_RichCompare(
         }
     }
     if crate::types::is_list_or_tuple(unsafe { (*a).ob_type }) {
+        if let Some(r) = unsafe { crate::scalars::compare_tuples(a, b, op, 4) } {
+            return if r {
+                crate::singletons::true_ptr()
+            } else {
+                crate::singletons::false_ptr()
+            };
+        }
         if let Some(r) = unsafe { crate::seqs::compare(a, b, op) } {
             return r;
         }
@@ -2460,6 +2490,9 @@ pub unsafe extern "C" fn PyObject_RichCompareBool(
         return c_int::from(r);
     }
     if crate::types::is_list_or_tuple(unsafe { (*a).ob_type }) {
+        if let Some(r) = unsafe { crate::scalars::compare_tuples(a, b, op, 4) } {
+            return c_int::from(r);
+        }
         if let Some(r) = unsafe { crate::seqs::compare(a, b, op) } {
             return unsafe { truth_of_new(r) };
         }
@@ -2589,6 +2622,22 @@ fn compare_objects(a: &Object, b: &Object) -> Option<std::cmp::Ordering> {
     }
 }
 
+/// The hash of `None`, `True`, or `False`, if `o` is one.
+#[inline]
+unsafe fn hash_of_constant(o: *mut PyObject) -> Option<PyHashT> {
+    use std::sync::OnceLock;
+    static OF_NONE: OnceLock<i64> = OnceLock::new();
+    if std::ptr::eq(o, crate::singletons::true_ptr()) {
+        return Some(1);
+    }
+    if std::ptr::eq(o, crate::singletons::false_ptr()) {
+        return Some(0);
+    }
+    std::ptr::eq(o, crate::singletons::none_ptr()).then(|| {
+        *OF_NONE.get_or_init(|| weavepy_vm::object::key_hash(&Object::None).unwrap_or(0)) as PyHashT
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_Hash(o: *mut PyObject) -> PyHashT {
     // (A string's, an integer's: no call can come of it.)
@@ -2604,6 +2653,9 @@ pub unsafe extern "C" fn PyObject_Hash(o: *mut PyObject) -> PyHashT {
     }
     if o.is_null() {
         return -1;
+    }
+    if let Some(h) = unsafe { hash_of_constant(o) } {
+        return h;
     }
     if let Some(h) = unsafe { crate::ckeys::hash(o) } {
         return h.map_or(-1, |h| h as PyHashT);
@@ -3210,7 +3262,7 @@ pub unsafe extern "C" fn PyObject_SetItem(
                     unsafe { crate::mirror::sync_list_ob_item(o) };
                     0
                 } else {
-                    crate::errors::set_value_error("list assignment index out of range");
+                    crate::errors::set_index_error("list assignment index out of range");
                     -1
                 }
             }

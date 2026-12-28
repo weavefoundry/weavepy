@@ -5662,6 +5662,216 @@ for i in range(20):
 /// The calls that the bridge answers without telling the VM of a change of
 /// sides where they run none of the program's code: they give what they give
 /// where they do.
+const ANSWERS_WITHOUT_A_DETOUR: &str = r#"
+import gc, sys, weakref
+api = m.api
+
+# What is out of range is an `IndexError`.
+xs, t = [1, 'b', None], (1, 'b', None)
+for i in range(3):
+    assert api('list_at', xs, i) == api('tuple_at', t, i) == api('list_ref', xs, i) == xs[i]
+for i in -1, 3, 10 ** 9:
+    assert raised(api, 'list_at', xs, i) == ('IndexError', 'list index out of range'), i
+    assert raised(api, 'list_ref', xs, i) == ('IndexError', 'list index out of range'), i
+    assert raised(api, 'tuple_at', t, i) == ('IndexError', 'tuple index out of range'), i
+    assert raised(api, 'list_put', xs, i, 0) == ('IndexError', 'list assignment index out of range'), i
+for s in 'abc', '\xe9\u20ac\U0001f600':
+    assert [api('char_at', s, i) for i in range(3)] == [ord(c) for c in s]
+    for i in -1, 3, 10 ** 9:
+        assert raised(api, 'char_at', s, i) == ('IndexError', 'string index out of range'), i
+assert raised(api, 'char_at', b'abc', 0)[0] == 'TypeError'
+
+# The constants, and what is equal to them.
+class Falsy:
+    def __bool__(self): return False
+class Odd:
+    def __bool__(self): raise ValueError('odd')
+for v in None, True, False, 0, 1, 1.0, '', 'a', (), (0,), Falsy(), Num(0.0):
+    assert m.truth(v) == bool(v), v
+assert raised(m.truth, Odd()) == ('ValueError', 'odd')
+for v in None, True, False, 0, 1, (None, True), (False, (None, 1.5)), ('a', None):
+    assert api('hash', v) == hash(v), v
+for v in (True, 1, 1.0), (False, 0, 0.0):
+    assert len({api('hash', x) for x in v}) == 1
+
+# Tuples of plain values, in tuples, and with others among them.
+class Loud:
+    def __init__(self, v): self.v = v
+    def __eq__(self, o): log.append(self.v); return isinstance(o, Loud) and self.v == o.v
+    def __lt__(self, o): log.append(-self.v); return self.v < o.v
+    __hash__ = None
+nan = float('nan')
+values = [
+    (), (1,), (1.0,), ('1',), (1, 2), (1, 2.5), (1, 'a'), ('a', 1), ((1, 2), 3), ((1, 'b'), 3),
+    (None,), (True,), (nan,), (nan, 1), (2 ** 70,), (2 ** 70, 1), ((((((1,),),),),),), ((((((2,),),),),),),
+    ([1],), (b'1',), [1], [1, 2], 1, '1', 'b',
+]
+for a in values:
+    for b in values:
+        for k, op in enumerate(('<', '<=', '==', '!=', '>', '>=')):
+            want = raised(eval, f'a {op} b', {'a': a, 'b': b})
+            if want is None:
+                got = eval(f'a {op} b', {'a': a, 'b': b})
+                assert api('compare', k, a, b) is got, (a, op, b)
+            else:
+                assert raised(api, 'compare', k, a, b) == want, (a, op, b)
+        for k in 2, 3:
+            assert api('compare_bool', k, a, b) == (a == b or a is b) ^ (k == 3), (a, b, k)
+log = []
+assert api('compare', 0, (1, Loud(1), Loud(2), Loud(5)), (1, Loud(1), Loud(3), Loud(4))) is True
+assert log == [1, 2, -2], log
+
+# An attribute that is the object's own, after what comes before it.
+class Point:
+    kind = 'point'
+    def __init__(self, x, y): self.x, self.y = x, y
+    def area(self): return self.x * self.y
+class Asked(Point):
+    def __getattr__(self, name): return 'asked', name
+class First(Point):
+    def __getattribute__(self, name): return 'first', name
+get = lambda o, name: api('getattr', o, name)
+text = 'some text that is long enough'
+for cls in Point, Asked:
+    for i in range(40):
+        p = cls(i, text)
+        other = cls([i], p)
+        assert get(p, 'x') == i and get(p, 'y') is text and get(other, 'y') is p
+        assert get(other, 'x') is other.x and get(p, 'kind') == 'point'
+        assert get(cls(3, 4), 'area')() == 12
+        if i % 3 == 0:
+            p.kind = i
+            assert get(p, 'kind') == i
+        if i % 4 == 0:
+            del p.x
+            if cls is Point:
+                assert raised(get, p, 'x')[0] == 'AttributeError'
+            else:
+                assert get(p, 'x') == ('asked', 'x')
+            p.z, p.x = 1, 2
+            assert (get(p, 'x'), get(p, 'z'), get(p, 'y')) == (2, 1, text)
+        if i % 5 == 0:
+            p.__dict__ = {'y': 7}
+            assert get(p, 'y') == 7
+            p.__dict__['x'] = 8
+            assert get(p, 'x') == 8
+assert get(First(1, 2), 'x') == ('first', 'x')
+p = Point(1, 2)
+assert get(p, 'x') == 1
+Point.x = property(lambda self: 'property')
+assert get(p, 'x') == 'property'
+del Point.x
+assert get(p, 'x') == 1
+Point.y = 5
+assert get(p, 'y') == 2 and get(Point, 'y') == 5
+del Point.y
+assert raised(get, p, 'gone') == ('AttributeError', "'Point' object has no attribute 'gone'")
+
+# A function that is read from a module again and again, and replaced.
+import builtins, types
+mod = types.ModuleType('mod')
+for i in range(300):
+    assert get(builtins, 'len') is len and get(builtins, 'next') is next
+    mod.f = (len, min, max)[i % 3]
+    assert get(mod, 'f') is mod.f
+mod = None
+
+# Sets and tuples that go take what only they have along, at once.
+class Item:
+    pass
+gone = []
+def fresh():
+    it = Item()
+    weakref.finalize(it, gone.append, 1)
+    return it
+def one():
+    yield fresh()
+    yield 'text'
+counts = []
+for i in range(20):
+    api('steps', list(range(5)), lambda: counts.append(len(gone)))
+    for how in 'set_new', 'frozen_new', 'tuple':
+        before = len(gone)
+        api(how, one())
+        assert len(gone) == before + 1, (how, len(gone), before)
+seen = []
+def step():
+    it = Item()
+    seen.append(weakref.ref(it, lambda r: seen.append('dead')))
+    yield it
+s = api('set_new', step())
+assert len(seen) == 1
+r = weakref.ref(s)
+del s
+assert r() is None and seen[1:] == ['dead'], seen
+f = api('frozen_new', (1, 2, 3))
+r = weakref.ref(f)
+assert r() == {1, 2, 3}
+del f
+assert r() is None
+
+# What an iterator gives goes to the end of a list as it comes.
+def three(then=None):
+    yield 1
+    yield [2]
+    if then: raise then
+    yield 'three'
+for start in [], [0], list(range(100)):
+    xs = list(start)
+    m.seq('list_extend', xs, three())
+    assert xs == start + [1, [2], 'three']
+    xs = list(start)
+    assert raised(m.seq, 'list_extend', xs, three(ValueError('stop'))) == ('ValueError', 'stop')
+    assert xs == start + [1, [2]], xs
+    m.seq('list_extend', xs, map(str, range(3)))
+    m.seq('list_extend', xs, {'k': 1})
+    m.seq('list_extend', xs, 'ab')
+    assert xs[len(start):] == [1, [2], '0', '1', '2', 'k', 'a', 'b']
+assert raised(m.seq, 'list_extend', [], 5) == ('TypeError', "'int' object is not iterable")
+xs = [1, 2, 3]
+def longer():
+    for i in range(3):
+        xs.append(i)
+        yield 'y', i, len(xs)
+m.seq('list_extend', xs, longer())
+assert xs == [1, 2, 3, 0, ('y', 0, 4), 1, ('y', 1, 6), 2, ('y', 2, 8)], xs
+inner = [5]
+xs = [inner]
+m.seq('list_extend', xs, (inner for _ in range(3)))
+inner.append(6)
+assert xs == [[5, 6]] * 4 and all(x is inner for x in xs)
+
+# Members of a set, strings and numbers among them, added and asked for.
+s = set()
+for i in range(200):
+    for k in i, str(i), i + 0.5, (i, 'a'), -i:
+        new = k not in s
+        assert api('set_has', s, k) == (not new)
+        api('set_add', s, k)
+        assert api('set_has', s, k) == 1 and k in s
+n = len(s)
+assert n == len(set(s)) == 999 and api('size', s) == n
+for k in 5, 5.0, '5', True, (5, 'a'):
+    api('set_add', s, k)
+assert len(s) == n
+class Str(str): pass
+assert api('set_has', s, Str('7')) == 1 and api('set_has', s, Str('x')) == 0
+api('set_add', s, Str('x'))
+assert api('set_has', s, 'x') == 1 and len(s) == n + 1
+assert raised(api, 'set_add', s, []) == raised(s.add, [])
+f = frozenset([9])
+two = [f, f]
+assert raised(api, 'set_add', f, 1)[0] == 'SystemError' and f == {9}
+
+# Many lists at once, long ones among them, and more after they went.
+for n in 3000, 10, 3000:
+    many = [api('list', range(i % 90)) for i in range(n)]
+    assert all(x == list(range(i % 90)) for i, x in enumerate(many))
+    for x in many: api('append', x, 'end')
+    assert all(x[-1] == 'end' and len(x) == i % 90 + 1 for i, x in enumerate(many))
+    del many, x
+"#;
+
 const WHAT_RUNS_NO_CODE: &str = r#"
 import enum, itertools
 
@@ -5957,6 +6167,7 @@ fn values_that_an_extension_builds_and_keeps() {
         ("classes_that_c_generates", CLASSES_THAT_C_GENERATES),
         ("cycles_through_c", CYCLES_THROUGH_C),
         ("what_runs_no_code", WHAT_RUNS_NO_CODE),
+        ("answers_without_a_detour", ANSWERS_WITHOUT_A_DETOUR),
         ("attributes_of_classes", ATTRIBUTES_OF_CLASSES),
         (
             "formats_numbers_and_metaclasses",

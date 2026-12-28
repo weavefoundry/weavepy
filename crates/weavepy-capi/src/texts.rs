@@ -21,7 +21,7 @@ const LONGEST: usize = 55;
 /// How many blocks wait for their next string.
 const SPARES_KEPT: usize = 1 << 12;
 
-static SPARES: Stock = Stock::new(SPARES_KEPT);
+static SPARES: Stock<SPARES_KEPT> = Stock::new();
 
 /// The bytes `text` as a string's, if they are UTF-8.
 #[inline]

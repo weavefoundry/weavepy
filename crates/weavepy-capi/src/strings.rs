@@ -1160,11 +1160,11 @@ pub unsafe extern "C" fn PyUnicode_ReadChar(o: *mut PyObject, idx: PySsizeT) -> 
     }
     match unsafe { crate::object::clone_object_value(o) } {
         Object::Str(s) => {
-            let i = idx.max(0) as usize;
-            match s.chars().nth(i) {
+            let i = usize::try_from(idx).ok();
+            match i.and_then(|i| s.chars().nth(i)) {
                 Some(c) => c as u32,
                 None => {
-                    crate::errors::set_value_error("string index out of range");
+                    crate::errors::set_index_error("string index out of range");
                     u32::MAX
                 }
             }

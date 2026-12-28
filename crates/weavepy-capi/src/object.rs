@@ -1753,7 +1753,12 @@ pub unsafe extern "C" fn _PyWeavePy_Dealloc(op: *mut PyObject) {
 /// `op` must be a live heap object whose refcount has reached zero.
 #[no_mangle]
 pub unsafe extern "C" fn _Py_Dealloc(op: *mut PyObject) {
-    if op.is_null() || unsafe { end_builtin(op) } {
+    if op.is_null() {
+        return;
+    }
+    let ty = unsafe { (*op).ob_type };
+    let owned = is_weavepy_owned(op);
+    if owned && unsafe { end_ours(op, ty, false) } {
         return;
     }
     // RFC 0046 (wave 4): a faithful *instance body*'s lifetime is owned by
@@ -1778,12 +1783,10 @@ pub unsafe extern "C" fn _Py_Dealloc(op: *mut PyObject) {
     // foreign numpy pointer it would interpret numpy's bytes as our prefix.
     // A foreign object is never one of our bodies; let its own `tp_dealloc`
     // (below) run.
-    let owned = is_weavepy_owned(op);
     if owned && unsafe { crate::mirror::is_instance_body(op) } {
         unsafe { free_box(op) };
         return;
     }
-    let ty = unsafe { (*op).ob_type };
     if !ty.is_null() {
         if let Some(dealloc) = unsafe { (*ty).tp_dealloc } {
             if owned {
@@ -1816,62 +1819,67 @@ pub unsafe fn free_owned_storage(p: *mut PyObject) {
 /// helpers. Static singletons short-circuit through the immortal
 /// check in [`Py_DecRef`].
 pub(crate) unsafe fn free_box(p: *mut PyObject) {
-    if unsafe { end_builtin(p) } {
-        return;
-    }
-    let owned = is_weavepy_owned(p);
-    // An extension's own object goes to its type's `tp_dealloc`.
-    if !owned && !weavepy_vm::foreign::debugging() {
-        let ty = unsafe { (*p).ob_type };
-        if unsafe { is_plain_instance(ty) } {
-            unsafe { end_own(p, ty) };
+    let ty = unsafe { (*p).ob_type };
+    if is_weavepy_owned(p) {
+        if unsafe { end_ours(p, ty, true) } {
             return;
         }
-    }
-    if owned && !crate::mirror::watch_enabled() {
-        use crate::types::tyflag;
-        let ty = unsafe { (*p).ob_type };
-        if crate::boxes::is_type(ty) {
-            crate::containers::invalidate_borrowed_cache(p);
-            crate::argparse::drop_tethered(p);
-            if unsafe { crate::boxes::release(p) } {
-                return;
-            }
-        }
-        let flags = crate::types::known_flags(ty);
-        if flags & (tyflag::INLINE | tyflag::CONTAINER) != 0 {
-            let pre = unsafe { &*crate::mirror::prefix_of(p) };
-            if pre.magic == crate::mirror::MIRROR_MAGIC && pre.inst.is_some() {
-                crate::containers::invalidate_borrowed_cache(p);
-                crate::argparse::drop_tethered(p);
-                unsafe { crate::instance::release_c_ownership(p) };
-                return;
-            }
-        } else if flags & tyflag::HEAP != 0 {
-            crate::containers::invalidate_borrowed_cache(p);
-            crate::argparse::drop_tethered(p);
-            if unsafe { unpin_instance_box(p) } {
-                return;
-            }
-        }
+    } else if !weavepy_vm::foreign::debugging() && unsafe { is_plain_instance(ty) } {
+        // An extension's own object goes to its type's `tp_dealloc`.
+        unsafe { end_own(p, ty) };
+        return;
     }
     unsafe { free_box_rest(p) }
 }
 
-/// [`free_box`] of an object of ours whose type is a built-in one with
-/// mirrors: a number, a string, a container. False, with nothing done, for
-/// any other.
-#[inline]
-unsafe fn end_builtin(p: *mut PyObject) -> bool {
-    use crate::types::{known_flags, tyflag};
-    let ty = unsafe { (*p).ob_type };
-    let ours = known_flags(ty) & tyflag::FAITHFUL != 0
-        && is_weavepy_owned(p)
-        && !crate::mirror::watch_enabled();
-    if ours {
-        unsafe { end_mirror(p, ty) };
+/// The end of `p`, an object of ours of the type `ty` whose last reference is
+/// gone, for the kinds that there are many of. False, with nothing done, for
+/// any other, and for one whose type has a `tp_dealloc` of its own unless
+/// `freed`: whether that has run, or isn't to.
+#[inline(always)]
+unsafe fn end_ours(p: *mut PyObject, ty: *mut crate::types::PyTypeObject, freed: bool) -> bool {
+    use crate::types::tyflag;
+    if crate::mirror::watch_enabled() {
+        return false;
     }
-    ours
+    let flags = crate::types::known_flags(ty);
+    // SAFETY (of all this): the count is zero, so that the object is ours
+    // alone.
+    unsafe {
+        if flags & tyflag::FAITHFUL != 0 {
+            end_mirror(p, ty);
+            return true;
+        }
+        if flags & (tyflag::INLINE | tyflag::CONTAINER) != 0 {
+            let pre = &*crate::mirror::prefix_of(p);
+            if pre.magic != crate::mirror::MIRROR_MAGIC || pre.inst.is_none() {
+                return false;
+            }
+            crate::containers::invalidate_borrowed_cache(p);
+            crate::argparse::drop_tethered(p);
+            crate::instance::end_body(p);
+            return true;
+        }
+        let is_box = crate::boxes::is_type(ty);
+        if !is_box && flags & tyflag::HEAP == 0 {
+            return false;
+        }
+        let default: unsafe extern "C" fn(*mut PyObject) = _PyWeavePy_Dealloc;
+        if !freed
+            && (*ty)
+                .tp_dealloc
+                .is_some_and(|d| d as usize != default as usize)
+        {
+            return false;
+        }
+        crate::containers::invalidate_borrowed_cache(p);
+        crate::argparse::drop_tethered(p);
+        if is_box {
+            crate::boxes::release(p)
+        } else {
+            unpin_instance_box(p)
+        }
+    }
 }
 
 /// The end of `p`, a mirror of the built-in type `ty`: a pinned one stays as
@@ -1908,10 +1916,8 @@ unsafe fn end_mirror(p: *mut PyObject, ty: *mut crate::types::PyTypeObject) {
                     || crate::parked::park_list(p)
             } else if crate::sets::is_type(ty) {
                 crate::sets::release(p)
-            } else if is(types::PyMethod_Type.as_ptr()) {
-                crate::methods::release(p)
             } else {
-                false
+                is(types::PyMethod_Type.as_ptr()) && crate::methods::release(p)
             }) || crate::mirror::is_scalar_pinned(p)
                 || (is(types::PyBytes_Type.as_ptr()) && crate::mirror::pin_shared_bytes(p))
         };

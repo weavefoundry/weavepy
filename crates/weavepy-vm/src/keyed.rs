@@ -301,6 +301,12 @@ pub fn set_has_quiet(s: &SetData, key: &Object) -> Option<bool> {
 
 /// [`set_store`], likewise.
 pub fn set_store_quiet(s: &RefCell<SetData>, key: &Object) -> Option<bool> {
+    if matches!(key, Object::Str(_) | Object::Int(_)) {
+        let added = s.borrow_mut().insert_native(key);
+        if added.is_some() {
+            return added;
+        }
+    }
     if let Some(probe) = LeafProbe::new(key) {
         let added = s
             .borrow_mut()

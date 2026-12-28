@@ -12370,6 +12370,29 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 169 (2026-12-28): what a program in C does most costs less again.
+    Compiled mypy 2.4 checks a file in 2.49 times CPython's instructions
+    (2.55 before), and compiled Black formats one in 2.04 times (2.27).
+  - Letting go of the interpreter's lock and taking it back, which nearly
+    every call between C and Python does, is a pair of plain stores while no
+    other thread waits. An object of an extension type that dies in C code
+    is freed there and then, without a detour through the interpreter's
+    queue, and so are its parts; sets and tuples that C lets go of are freed
+    as promptly as its other objects.
+  - The commonest calls answer without leaving the C side: `PySet_Add`,
+    `PySet_Contains`, `PyDict_SetItem`, and `PyList_Extend`, attributes of
+    instances and of extension objects, comparisons of tuples item by item,
+    and hashes. In instructions, CPython's in parentheses: an iterator made
+    and walked 3,518 to 3,262 (387), an object of an extension type made
+    and freed 1,365 to 1,231, a set asked for an item 336 to 263 and given
+    one 265 to 206, a dictionary item set 692 to 626, and a tuple of a few
+    items made 403 to 360.
+  - Faults fixed. `PyList_GetItem`, `PyList_SetItem`, `PyTuple_GetItem`,
+    `PyTuple_SetItem`, and `PyUnicode_ReadChar` raised `ValueError` for an
+    index out of range, not `IndexError`; `PySet_Add` changed a frozenset
+    that others hold, and raises `SystemError` now; `PyList_Extend` lost
+    the items that came before an error; and `weakref.ref` refused a
+    frozenset.
   - Batch 168 (2026-12-28): what goes back and forth between C and Python
     costs far less, which compiled programs do all day. Compiled mypy 2.4
     checks a file with CPython's output in 2.55 times CPython's

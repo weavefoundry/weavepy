@@ -17,7 +17,7 @@ const BODY: usize = std::mem::size_of::<PyMethodObject>();
 /// How many blocks wait for their next method.
 const SPARES_KEPT: usize = 64;
 
-static SPARES: Stock = Stock::new(SPARES_KEPT);
+static SPARES: Stock<SPARES_KEPT> = Stock::new();
 
 /// The mirror of `bound`, with a reference for the caller, whose function and
 /// receiver C knows as `func` and `this`: a reference to each goes to the

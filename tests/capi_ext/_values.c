@@ -2073,6 +2073,30 @@ values_api(PyObject *self, PyObject *const *args, Py_ssize_t n)
     if (IS("page_keep")) return api_page(2, a, b, NULL);
     if (IS("page_write")) return api_page(3, a, b, c);
     if (IS("page_drop")) return api_page(4, a, b, NULL);
+    if (IS("list_at")) LENT(PyList_GetItem(a, PyLong_AsSsize_t(b)));
+    if (IS("list_ref")) return PyList_GetItemRef(a, PyLong_AsSsize_t(b));
+    if (IS("list_put")) DONE(PyList_SetItem(a, PyLong_AsSsize_t(b), Py_NewRef(c)));
+    if (IS("list_pop")) {
+        /* The item at `b`, taken out by a slice, that only the list had. */
+        DONE(PyList_SetSlice(a, PyLong_AsSsize_t(b), PyLong_AsSsize_t(b) + 1, NULL));
+    }
+    if (IS("tuple_at")) LENT(PyTuple_GetItem(a, PyLong_AsSsize_t(b)));
+    if (IS("char_at")) {
+        Py_UCS4 u = PyUnicode_ReadChar(a, PyLong_AsSsize_t(b));
+        return u == (Py_UCS4)-1 && PyErr_Occurred() ? NULL : PyLong_FromUnsignedLong(u);
+    }
+    if (IS("steps")) {
+        /* A set, a frozen one, and a tuple of the items of `a`, each let go
+         * of, with a call of `b` after each. */
+        for (i = 0; i < 3; i++) {
+            r = i == 0 ? PySet_New(a) : i == 1 ? PyFrozenSet_New(a) : PySequence_Tuple(a);
+            if (r == NULL) return NULL;
+            Py_DECREF(r);
+            if ((r = PyObject_CallNoArgs(b)) == NULL) return NULL;
+            Py_DECREF(r);
+        }
+        Py_RETURN_NONE;
+    }
     if (IS("index")) return PyNumber_Index(a);
     if (IS("import")) {
         /* `a` is (name, globals, fromlist), `b` the level. */

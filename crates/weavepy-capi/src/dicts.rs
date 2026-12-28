@@ -17,7 +17,7 @@ const BODY: usize = std::mem::size_of::<PyDictObject>();
 /// How many blocks wait for their next dictionary.
 const SPARES_KEPT: usize = 1 << 10;
 
-static SPARES: Stock = Stock::new(SPARES_KEPT);
+static SPARES: Stock<SPARES_KEPT> = Stock::new();
 
 /// A mirror of the dictionary `obj`, with a reference for the caller.
 pub(crate) fn mint(obj: Object) -> *mut PyObject {

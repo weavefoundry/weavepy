@@ -64506,6 +64506,31 @@ impl Interpreter {
         }
     }
 
+    /// The value that `inst`, an instance of a class that Python code made,
+    /// holds itself as its attribute `name`, where an earlier read has
+    /// remembered the place (see [`Self::leaf_getattr_parts`]) and no
+    /// descriptor of the class comes first. Runs no code.
+    #[inline]
+    pub fn attr_in_place<'a>(inst: &'a PyInstance, name: &str) -> Option<&'a Object> {
+        if name.starts_with("__")
+            || inst.c_body.is_struct()
+            || inst.native.get().is_some()
+            || crate::object::exotic_str_keys_possible()
+        {
+            return None;
+        }
+        let (kind, place) = instance_getattr_entry(inst.cls_raw(), name)?;
+        if !matches!(kind, InstGetattrClass::Nothing | InstGetattrClass::Shadowed)
+            || place == 0
+            || place == PLACE_NONE
+        {
+            return None;
+        }
+        // SAFETY: a read that runs no code; the caller's reference to the
+        // instance lasts, and no code runs before the value is cloned.
+        unsafe { inst.split_field((place & !PLACE_STORES) as usize - 1) }
+    }
+
     /// Whether the metaclass of `cls`, one that Python code made, has a part in
     /// what `cls.name` is ahead of the class itself: a `__getattribute__` of
     /// its own, or a data descriptor (a property) of that name.

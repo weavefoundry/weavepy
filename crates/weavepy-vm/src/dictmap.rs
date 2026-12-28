@@ -3093,6 +3093,19 @@ impl SetMap {
         }
     }
 
+    /// Add `key`, a string or an int, where its place is found natively (see
+    /// [`Table::find_native`]): whether it was new.
+    #[inline]
+    pub fn insert_native(&mut self, key: &Object) -> Option<bool> {
+        let (hash, found) = self.0.find_object_hashing(key)?;
+        let Err(pos) = found else {
+            return Some(false);
+        };
+        self.0
+            .push_native_growing(pos, hash, || DictKey(key.clone()), || ());
+        Some(true)
+    }
+
     /// [`Table::stamp`] of the set's.
     pub fn stamp(&self) -> (usize, usize, u32, i64) {
         self.0.stamp()

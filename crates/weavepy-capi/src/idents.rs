@@ -42,11 +42,12 @@ impl Slots {
         let last = self.slots.len() - 1;
         let mut at = self.home(key);
         loop {
-            let there = self.slots[at & last].0;
+            // SAFETY: `last` is the last slot there is, and all ones.
+            let there = unsafe { self.slots.get_unchecked(at) }.0;
             if there == key || there == 0 {
-                return at & last;
+                return at;
             }
-            at += 1;
+            at = (at + 1) & last;
         }
     }
 
@@ -55,7 +56,8 @@ impl Slots {
         if self.used == 0 {
             return 0;
         }
-        self.slots[self.find(key)].1
+        // SAFETY: a slot, as `find` has it.
+        unsafe { self.slots.get_unchecked(self.find(key)) }.1
     }
 
     #[inline]
@@ -64,8 +66,10 @@ impl Slots {
             self.resize((self.slots.len() * 2).max(LEAST));
         }
         let at = self.find(key);
-        self.used += usize::from(self.slots[at].0 == 0);
-        self.slots[at] = (key, p);
+        // SAFETY: as in `get`.
+        let slot = unsafe { self.slots.get_unchecked_mut(at) };
+        self.used += usize::from(slot.0 == 0);
+        *slot = (key, p);
     }
 
     #[cold]
@@ -87,7 +91,9 @@ impl Slots {
             return;
         }
         let mut free = self.find(key);
-        if self.slots[free] != (key, p) {
+        // SAFETY (here and below): `find` answers with a slot, and `last` is
+        // the last one there is, and all ones.
+        if unsafe { *self.slots.get_unchecked(free) } != (key, p) {
             return;
         }
         // Whoever is further from home than from here moves up.
@@ -95,17 +101,17 @@ impl Slots {
         let mut at = free;
         loop {
             at = (at + 1) & last;
-            let next = self.slots[at];
+            let next = unsafe { *self.slots.get_unchecked(at) };
             if next.0 == 0 {
                 break;
             }
             let from_home = at.wrapping_sub(self.home(next.0)) & last;
             if from_home >= at.wrapping_sub(free) & last {
-                self.slots[free] = next;
+                unsafe { *self.slots.get_unchecked_mut(free) = next };
                 free = at;
             }
         }
-        self.slots[free] = (0, 0);
+        unsafe { *self.slots.get_unchecked_mut(free) = (0, 0) };
         self.used -= 1;
         if self.slots.len() > LEAST && self.used * 16 < self.slots.len() {
             self.resize((self.slots.len() / 4).max(LEAST));
@@ -121,10 +127,21 @@ impl Table {
         }))
     }
 
+    /// Call `f`, which runs nothing but its own few lines, with the slots.
+    #[inline(always)]
+    fn with<R>(&self, f: impl FnOnce(&mut Slots) -> R) -> Option<R> {
+        if let Some(slots) = self.0.alone() {
+            // SAFETY: only the thread with the GIL is here, and `f` doesn't
+            // come back.
+            return Some(f(unsafe { &mut *slots }));
+        }
+        self.0.lock().ok().map(|mut t| f(&mut t))
+    }
+
     /// The struct of the value at `key`, or 0.
     #[inline]
     pub(crate) fn get(&self, key: usize) -> usize {
-        self.0.lock().map_or(0, |t| t.get(key))
+        self.with(|t| t.get(key)).unwrap_or(0)
     }
 
     /// A new reference to the struct of the value at `key`.
@@ -142,17 +159,13 @@ impl Table {
     /// The value at `key` has the struct `p` from now on.
     #[inline]
     pub(crate) fn put(&self, key: usize, p: *mut PyObject) {
-        if let Ok(mut t) = self.0.lock() {
-            t.put(key, p as usize);
-        }
+        self.with(|t| t.put(key, p as usize));
     }
 
     /// The struct `p` goes: the value at `key`, if it was that one's, has none.
     #[inline]
     pub(crate) fn take(&self, key: usize, p: *mut PyObject) {
-        if let Ok(mut t) = self.0.lock() {
-            t.take(key, p as usize);
-        }
+        self.with(|t| t.take(key, p as usize));
     }
 
     /// Whether there's nothing in it.

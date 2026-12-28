@@ -9,7 +9,7 @@
 use std::mem::ManuallyDrop;
 use std::ops::Deref;
 
-use weavepy_vm::object::{DictData, Object};
+use weavepy_vm::object::{DictData, Object, SetData};
 use weavepy_vm::sync::{Rc, RefCell};
 use weavepy_vm::types::TypeObject;
 
@@ -20,7 +20,7 @@ use crate::object::PyObject;
 ///
 /// # Safety
 /// `p` must be null or live, and stay so for `'a`.
-#[inline]
+#[inline(always)]
 pub(crate) unsafe fn value_of<'a>(p: *mut PyObject) -> Option<&'a Object> {
     if p.is_null() {
         return None;
@@ -37,13 +37,16 @@ pub(crate) unsafe fn value_of<'a>(p: *mut PyObject) -> Option<&'a Object> {
     unsafe { other_value(p, ty) }
 }
 
-/// [`value_of`] of anything but a string.
+/// [`value_of`] of anything but a string, `ty` its type.
+#[inline(never)]
 unsafe fn other_value<'a>(
     p: *mut PyObject,
     ty: *mut crate::types::PyTypeObject,
 ) -> Option<&'a Object> {
-    use crate::types::{known_flags, tyflag};
-    if known_flags(ty) & tyflag::FAITHFUL == 0 || !crate::object::is_weavepy_owned(p) {
+    // (Most of what is asked for and isn't a string is an instance.)
+    if crate::types::known_flags(ty) & crate::types::tyflag::FAITHFUL == 0
+        || !crate::object::is_weavepy_owned(p)
+    {
         return None;
     }
     let pre = unsafe { &*crate::mirror::prefix_of(p) };
@@ -117,6 +120,21 @@ pub(crate) unsafe fn dict_value<'a>(p: *mut PyObject) -> Option<&'a Rc<RefCell<D
     }
     match unsafe { &(*crate::mirror::prefix_of(p)).obj } {
         Object::Dict(rc) => Some(rc),
+        _ => None,
+    }
+}
+
+/// The set of `p`, if that is a `set` itself. (As in [`dict_value`].)
+///
+/// # Safety
+/// As [`value_of`]'s, for a `p` that isn't null.
+#[inline]
+pub(crate) unsafe fn set_value<'a>(p: *mut PyObject) -> Option<&'a Rc<RefCell<SetData>>> {
+    if !std::ptr::eq(unsafe { (*p).ob_type }, crate::types::PySet_Type.as_ptr()) {
+        return None;
+    }
+    match unsafe { &(*crate::mirror::prefix_of(p)).obj } {
+        Object::Set(rc) => Some(rc),
         _ => None,
     }
 }

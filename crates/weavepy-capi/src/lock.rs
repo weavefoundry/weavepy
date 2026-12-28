@@ -22,4 +22,11 @@ impl<T> GilMutex<T> {
     pub(crate) fn lock(&self) -> Result<RefMut<'_, T>, ()> {
         self.0.try_borrow_mut().map_err(|_| ())
     }
+
+    /// The table, if the GIL is all that keeps threads apart: for a few lines
+    /// that call nothing and that nothing holds the table around.
+    #[inline(always)]
+    pub(crate) fn alone(&self) -> Option<*mut T> {
+        (!weavepy_vm::gil::free_threading_enabled()).then(|| self.0.as_ptr())
+    }
 }

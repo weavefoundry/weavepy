@@ -209,6 +209,9 @@ pub struct GilState {
     /// burning CPU in a `sched_yield` spin.
     pub switch_mutex: Box<Mutex<()>>,
     pub switch_cond: Box<Condvar>,
+    /// How many threads wait on [`Self::switch_cond`]: counted before they
+    /// give the lock up, so that whoever takes it next knows to wake them.
+    pub yielders: AtomicU32,
     /// Pending-call queue. `EvalBreaker::pending_calls` mirrors
     /// the size for the hot-path probe.
     pub pending: Box<Mutex<Vec<PendingCall>>>,
@@ -230,20 +233,87 @@ impl GilState {
             switch_number: AtomicU64::new(0),
             switch_mutex: Box::new(Mutex::new(())),
             switch_cond: Box::new(Condvar::new()),
+            yielders: AtomicU32::new(0),
             pending: Box::new(Mutex::new(Vec::new())),
         }
     }
 
-    /// Bump `switch_number` and wake any thread parked in
-    /// [`maybe_yield_gil`] waiting to confirm the hand-off. Called
-    /// from both `acquire` paths right after the lock is taken.
+    /// The books that the thread that just took the lock keeps. It alone
+    /// writes them while it has the lock, so that none of the updates needs
+    /// an atomic read and write: C code that gives the GIL up around a short
+    /// call does this each time.
     #[inline]
-    fn note_acquired(&self) {
-        self.switch_number.fetch_add(1, Ordering::AcqRel);
-        // notify_all on a parking_lot Condvar doesn't require holding
-        // `switch_mutex`; the yielder re-checks `switch_number` under
-        // the mutex so this can't lose a wakeup.
-        self.switch_cond.notify_all();
+    fn guard(self: &Arc<Self>, lock: parking_lot::ReentrantMutexGuard<'_, ()>) -> GilGuard {
+        let turn = self.switch_number.load(Ordering::Relaxed).wrapping_add(1);
+        // (A thread in [`maybe_yield_gil`] that waits to see its lock taken
+        // counted itself before it gave the lock up.)
+        if self.yielders.load(Ordering::Relaxed) == 0 {
+            self.switch_number.store(turn, Ordering::Release);
+        } else {
+            let _parked = self.switch_mutex.lock();
+            self.switch_number.store(turn, Ordering::Release);
+            self.switch_cond.notify_all();
+        }
+        let me = current_thread_id();
+        crate::sync::note_vm_thread(me);
+        crate::sync::note_gil_thread(me);
+        self.holder.store(me, Ordering::Release);
+        let depth = self.depth.load(Ordering::Relaxed);
+        self.depth.store(depth + 1, Ordering::Release);
+        if depth == 0 {
+            crate::sync::gil_taken();
+        }
+        // We must hold the parking_lot guard for the lifetime
+        // of the GilGuard. Stash a transmuted-lifetime guard
+        // inside the result, paired with the state that has the lock.
+        // SAFETY: extending the guard's lifetime to 'static is
+        // sound because (a) the state is the process's own, which lives
+        // on, or is stored in the returned guard, so that its lock
+        // outlives every guard, and (b) the guard's Drop releases before
+        // the Arc is.
+        let lock: parking_lot::ReentrantMutexGuard<'static, ()> =
+            unsafe { std::mem::transmute(lock) };
+        GilGuard {
+            own: self.unless_global(),
+            _lock_guard: Some(lock),
+            lock_free: false,
+        }
+    }
+
+    /// Take the lock, however long that takes.
+    #[inline]
+    fn lock_long(&self) -> parking_lot::ReentrantMutexGuard<'_, ()> {
+        // (Most of the time nobody else has it.)
+        match self.lock.try_lock() {
+            Some(g) => g,
+            None => self.lock_waiting(),
+        }
+    }
+
+    #[cold]
+    fn lock_waiting(&self) -> parking_lot::ReentrantMutexGuard<'_, ()> {
+        self.breaker.add_waiter();
+        // Timed parked waits in a loop rather than a single untimed
+        // `lock()`, mirroring CPython's `take_gil` (`COND_TIMED_WAIT` on
+        // `gil->cond`). Untimed parking is not robust in a `fork(2)`
+        // child: a wakeup lost to the inherited parking-table state
+        // would wedge the waiter forever, whereas a timed wait re-checks
+        // the lock word each interval and self-heals
+        // (`test_threading.test_3_join_in_forked_from_thread`).
+        let guard = loop {
+            if let Some(g) = self.lock.try_lock_for(Duration::from_millis(50)) {
+                break g;
+            }
+        };
+        self.breaker.remove_waiter();
+        guard
+    }
+
+    /// A handle for a guard to keep, but for the process's own state, which
+    /// lives on: its count needn't move with each guard.
+    #[inline]
+    fn unless_global(self: &Arc<Self>) -> Option<Arc<Self>> {
+        (!Arc::ptr_eq(self, global_gil_ref())).then(|| Arc::clone(self))
     }
 
     /// Acquire the GIL on behalf of the calling thread. Returns
@@ -257,48 +327,13 @@ impl GilState {
         if free_threading_enabled() {
             crate::sync::mark_cells_shared();
             return GilGuard {
-                state: Arc::clone(self),
+                own: self.unless_global(),
                 _lock_guard: None,
                 lock_free: true,
             };
         }
-        self.breaker.add_waiter();
-        // Timed parked waits in a loop rather than a single untimed
-        // `lock()`, mirroring CPython's `take_gil` (`COND_TIMED_WAIT` on
-        // `gil->cond`). Untimed parking is not robust in a `fork(2)`
-        // child: a wakeup lost to the inherited parking-table state
-        // would wedge the waiter forever, whereas a timed wait re-checks
-        // the lock word each interval and self-heals
-        // (`test_threading.test_3_join_in_forked_from_thread`).
-        let lock_guard = loop {
-            if let Some(g) = self.lock.try_lock_for(Duration::from_millis(50)) {
-                break g;
-            }
-        };
-        self.breaker.remove_waiter();
-        self.note_acquired();
-        let me = current_thread_id();
-        crate::sync::note_vm_thread(me);
-        crate::sync::note_gil_thread(me);
-        self.holder.store(me, Ordering::Release);
-        if self.depth.fetch_add(1, Ordering::AcqRel) == 0 {
-            crate::sync::gil_taken();
-        }
-        // We must hold the parking_lot guard for the lifetime
-        // of the GilGuard. Stash a transmuted-lifetime guard
-        // inside the result, paired with a clone of the Arc to
-        // keep the lock alive.
-        // SAFETY: extending the guard's lifetime to 'static is
-        // sound because (a) `self: Arc<Self>` is stored in the
-        // returned guard and `self.lock` outlives every guard,
-        // and (b) the guard's Drop releases before the Arc is.
-        let static_guard: parking_lot::ReentrantMutexGuard<'static, ()> =
-            unsafe { std::mem::transmute(lock_guard) };
-        GilGuard {
-            state: Arc::clone(self),
-            _lock_guard: Some(static_guard),
-            lock_free: false,
-        }
+        let lock = self.lock_long();
+        self.guard(lock)
     }
 
     /// [`Self::acquire`], giving up after `timeout`.
@@ -306,53 +341,29 @@ impl GilState {
         if free_threading_enabled() {
             return Some(self.acquire());
         }
-        self.breaker.add_waiter();
-        let lock_guard = self.lock.try_lock_for(timeout);
-        self.breaker.remove_waiter();
-        let lock_guard = lock_guard?;
-        self.note_acquired();
-        let me = current_thread_id();
-        crate::sync::note_vm_thread(me);
-        crate::sync::note_gil_thread(me);
-        self.holder.store(me, Ordering::Release);
-        if self.depth.fetch_add(1, Ordering::AcqRel) == 0 {
-            crate::sync::gil_taken();
-        }
-        // SAFETY: as in `acquire`.
-        let static_guard: parking_lot::ReentrantMutexGuard<'static, ()> =
-            unsafe { std::mem::transmute(lock_guard) };
-        Some(GilGuard {
-            state: Arc::clone(self),
-            _lock_guard: Some(static_guard),
-            lock_free: false,
-        })
+        let lock = match self.lock.try_lock() {
+            Some(g) => g,
+            None => {
+                self.breaker.add_waiter();
+                let lock = self.lock.try_lock_for(timeout);
+                self.breaker.remove_waiter();
+                lock?
+            }
+        };
+        Some(self.guard(lock))
     }
 
     /// Try to acquire without blocking.
     pub fn try_acquire(self: &Arc<Self>) -> Option<GilGuard> {
         if free_threading_enabled() {
             return Some(GilGuard {
-                state: Arc::clone(self),
+                own: self.unless_global(),
                 _lock_guard: None,
                 lock_free: true,
             });
         }
-        let lock_guard = self.lock.try_lock()?;
-        self.note_acquired();
-        let me = current_thread_id();
-        crate::sync::note_vm_thread(me);
-        crate::sync::note_gil_thread(me);
-        self.holder.store(me, Ordering::Release);
-        if self.depth.fetch_add(1, Ordering::AcqRel) == 0 {
-            crate::sync::gil_taken();
-        }
-        let static_guard: parking_lot::ReentrantMutexGuard<'static, ()> =
-            unsafe { std::mem::transmute(lock_guard) };
-        Some(GilGuard {
-            state: Arc::clone(self),
-            _lock_guard: Some(static_guard),
-            lock_free: false,
-        })
+        let lock = self.lock.try_lock()?;
+        Some(self.guard(lock))
     }
 
     /// Whether the calling thread currently holds the GIL.
@@ -403,7 +414,9 @@ impl GilState {
 /// RAII guard returned by [`GilState::acquire`].
 #[allow(missing_debug_implementations)]
 pub struct GilGuard {
-    state: Arc<GilState>,
+    /// The state that has the lock, if it isn't the process's own (see
+    /// [`global_gil`]).
+    own: Option<Arc<GilState>>,
     /// Holds the underlying parking_lot guard. `None` only
     /// briefly while `allow_threads` is borrowing it out —
     /// or permanently for a free-threaded (`lock_free`) guard.
@@ -415,7 +428,7 @@ pub struct GilGuard {
 
 impl GilGuard {
     pub fn state(&self) -> &Arc<GilState> {
-        &self.state
+        self.own.as_ref().unwrap_or_else(|| global_gil_ref())
     }
 
     /// Run a closure with the GIL released. Restores the GIL
@@ -428,20 +441,17 @@ impl GilGuard {
             // Free-threaded guard: nothing to release or re-take.
             return f();
         }
-        let saved = self.state.depth.load(Ordering::Acquire);
+        let saved = self.state().depth.load(Ordering::Acquire);
         // Drop the lock guard, run the closure, then re-acquire.
         let guard = self._lock_guard.take();
         drop(guard);
-        self.state.holder.store(0, Ordering::Release);
+        self.state().holder.store(0, Ordering::Release);
         let result = f();
-        // Timed-wait loop for fork-child robustness — see `GilState::acquire`.
-        let new_guard = loop {
-            if let Some(g) = self.state.lock.try_lock_for(Duration::from_millis(50)) {
-                break g;
-            }
-        };
-        let me = current_thread_id();
-        self.state.holder.store(me, Ordering::Release);
+        let new_guard = self.state().lock_long();
+        self.state()
+            .holder
+            .store(current_thread_id(), Ordering::Release);
+        // SAFETY: as in `GilState::guard`.
         let static_guard: parking_lot::ReentrantMutexGuard<'static, ()> =
             unsafe { std::mem::transmute(new_guard) };
         self._lock_guard = Some(static_guard);
@@ -449,7 +459,7 @@ impl GilGuard {
         // restart the switch-interval clock (CPython gives a thread that
         // just took the GIL the full interval before the next hand-off).
         note_gil_acquired();
-        debug_assert_eq!(saved, self.state.depth.load(Ordering::Acquire));
+        debug_assert_eq!(saved, self.state().depth.load(Ordering::Acquire));
         result
     }
 }
@@ -461,10 +471,13 @@ impl Drop for GilGuard {
             return;
         }
         // (Still under the lock: the field that releases it drops after
-        // this body.)
-        if self.state.depth.fetch_sub(1, Ordering::AcqRel) == 1 {
+        // this body, and only a thread that has it writes these.)
+        let state = self.state();
+        let depth = state.depth.load(Ordering::Relaxed) - 1;
+        state.depth.store(depth, Ordering::Release);
+        if depth == 0 {
             crate::sync::gil_given_up();
-            self.state.holder.store(0, Ordering::Release);
+            state.holder.store(0, Ordering::Release);
         }
     }
 }
@@ -631,6 +644,7 @@ pub fn reinit_after_fork_in_child() {
     gil.holder.store(0, Ordering::Release);
     gil.depth.store(0, Ordering::Release);
     gil.switch_number.store(0, Ordering::Release);
+    gil.yielders.store(0, Ordering::Release);
     // 4. The forking thread is now this process's only — and therefore
     //    main — thread, so signal handling must run here (CPython resets
     //    the runtime's main thread in the child).
@@ -891,6 +905,18 @@ pub fn before_gil_release() {
 /// (`PyEval_SaveThread()` / `PyEval_RestoreThread()`) lands here.
 pub fn allow_threads_then<R>(f: impl FnOnce() -> R) -> R {
     before_gil_release();
+    // (As good as always it's one guard, whose place is used again.)
+    let one = GIL_GUARD_STACK.with(|cell| {
+        let mut held = cell.borrow_mut();
+        (held.len() == 1).then(|| held.pop()).flatten()
+    });
+    if let Some(one) = one {
+        drop(one);
+        let result = f();
+        push_gil_guard(global_gil_ref().acquire());
+        note_gil_acquired();
+        return result;
+    }
     // Pop every guard we currently hold (a worker calls
     // `start_new_thread` -> builtin -> `allow_threads_then` with
     // exactly one guard; nested cases pop them all).
@@ -928,13 +954,12 @@ pub fn allow_threads_then<R>(f: impl FnOnce() -> R) -> R {
 pub const GIL_CHECK_INTERVAL: u32 = 128;
 
 std::thread_local! {
-
-    /// Wall-clock instant at which this thread last (re)acquired the GIL
-    /// for a contiguous run. [`maybe_yield_gil`] reads it to enforce
-    /// CPython's *time-based* switch interval: a thread that has held the
-    /// GIL for less than `sys.setswitchinterval()` (default 5ms) keeps it
-    /// even when another thread is waiting, instead of handing off every
-    /// [`GIL_CHECK_INTERVAL`] opcodes.
+    /// When this holder first *noticed* a waiter at a checkpoint (RFC
+    /// 0077 Phase II), for CPython's *time-based* switch interval: a thread
+    /// keeps the GIL for `sys.setswitchinterval()` (default 5ms) from then,
+    /// instead of handing off every [`GIL_CHECK_INTERVAL`] opcodes. The
+    /// clock is cleared on every (re)acquire, so that a holder that has let
+    /// a waiter wait that long has held the GIL that long too.
     ///
     /// Without this gate WeavePy switched threads ~1000× more often than
     /// CPython (every 128 opcodes vs every 5ms), which widened the window
@@ -945,11 +970,8 @@ std::thread_local! {
     /// result-handler thread and the main thread) lost an update ~1 run in
     /// 3. CPython's GIL holds for the full interval between switches, so the
     /// two bytecode triples never interleave in practice; this matches that.
-    static GIL_HELD_SINCE: std::cell::Cell<Option<std::time::Instant>> =
-        const { std::cell::Cell::new(None) };
-
-    /// When this holder first *noticed* a waiter at a checkpoint (RFC
-    /// 0077 Phase II). CPython's `take_gil` measures the switch interval
+    ///
+    /// CPython's `take_gil` measures the switch interval
     /// from the waiter's side: a waiter parks for `switchinterval`, and
     /// only then raises `gil_drop_request`. Measuring from the holder's
     /// acquisition instead let a long-running holder yield the moment a
@@ -1001,13 +1023,12 @@ fn no_yield_active() -> bool {
 }
 
 /// Record that the calling thread has just (re)acquired the GIL for a
-/// fresh contiguous run, resetting the [`GIL_HELD_SINCE`] switch-interval
+/// fresh contiguous run, resetting the [`WAITER_SEEN_SINCE`] switch-interval
 /// clock. Called from the paths that retake the GIL after a release: the
 /// cooperative hand-off re-acquire in [`maybe_yield_gil`] and the
 /// blocking-release re-acquire in [`GilGuard::allow_threads`].
 #[inline]
 pub fn note_gil_acquired() {
-    let _ = GIL_HELD_SINCE.try_with(|c| c.set(Some(std::time::Instant::now())));
     let _ = WAITER_SEEN_SINCE.try_with(|c| c.set(None));
 }
 
@@ -1033,20 +1054,6 @@ fn waiter_interval_elapsed() -> bool {
 /// reset whenever it re-acquires the GIL, see [`note_gil_acquired`].)
 static WAITER_CLOCK_ARMED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-
-/// Whether this thread has held the GIL long enough (≥ the configured
-/// `sys.setswitchinterval`) that a cooperative hand-off to a waiter is due.
-/// A thread holding for less than the interval keeps the GIL — CPython's
-/// timer-driven `gil_drop_request` semantics. The first checkpoint after a
-/// thread starts (no recorded acquire instant) is treated as "due" so a
-/// brand-new holder doesn't starve an already-waiting thread.
-#[inline]
-fn switch_interval_elapsed() -> bool {
-    GIL_HELD_SINCE.with(|c| match c.get() {
-        Some(since) => since.elapsed() >= global_gil().breaker.switch_interval(),
-        None => true,
-    })
-}
 
 /// RAII guard returned by [`no_gil_handoff`]. Decrements the
 /// thread-local critical-section depth on drop.
@@ -1135,16 +1142,10 @@ fn maybe_yield_gil() {
     // a short burst of bytecode between checkpoints — e.g. a finalizer's
     // `n_instances -= 1` or an unpickle's `__new__` increment — completes
     // without another thread slipping in mid-`LOAD`/`STORE` and clobbering a
-    // shared counter (the `test_release_task_refs` race). Both clocks must
-    // have run out: the holder has held for the interval *and* the waiter
-    // has waited for it (`WAITER_SEEN_SINCE`), which is what CPython's
-    // waiter-timed drop request amounts to. The two run side by side:
-    // the waiter's clock starts at the first checkpoint that sees it,
-    // whatever the holder's says (started only once the holder's had run
-    // out, it made a thread back from a blocking call wait two intervals
-    // for a busy one, 10 ms where CPython waits 5).
-    let waited = waiter_interval_elapsed();
-    if !switch_interval_elapsed() || !waited {
+    // shared counter (the `test_release_task_refs` race). The waiter's
+    // clock starts at the first checkpoint that sees it since this thread
+    // took the GIL, so that the holder has held it for the interval too.
+    if !waiter_interval_elapsed() {
         return;
     }
     // The next holder may look at this thread's frames (see
@@ -1159,6 +1160,7 @@ fn maybe_yield_gil() {
     }
     let count = popped.len();
     let gen = gil.switch_number.load(Ordering::Acquire);
+    gil.yielders.fetch_add(1, Ordering::AcqRel);
     drop(popped); // releases the GIL
                   // Park on `switch_cond` until a waiter actually takes the lock
                   // (`switch_number` advances) rather than spinning on `sched_yield`.
@@ -1177,6 +1179,7 @@ fn maybe_yield_gil() {
             }
         }
     }
+    gil.yielders.fetch_sub(1, Ordering::AcqRel);
     let mut fresh = Vec::with_capacity(count);
     for _ in 0..count {
         fresh.push(gil.acquire());

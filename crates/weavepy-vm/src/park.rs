@@ -286,7 +286,7 @@ pub(crate) unsafe fn park(inst: *const PyInstance) -> bool {
 }
 
 /// How many dead instances an extension's type keeps.
-const PAIRS: usize = 32;
+const PAIRS: usize = 128;
 
 /// What frees the struct of a kept instance whose class is going.
 static PAIR_FREE: std::sync::OnceLock<fn(usize)> = std::sync::OnceLock::new();
@@ -310,8 +310,7 @@ unsafe fn bare_pair(i: &PyInstance) -> bool {
         let ty = Rc::as_ptr(&*i.class.as_ptr());
         let relaxed = std::sync::atomic::Ordering::Relaxed;
         let owners = crate::rc::strong_word(std::ptr::from_ref(i));
-        (*(*ty).park.pairs.get()).len() < PAIRS
-            && (*crate::rc::strong_word(ty)).load(relaxed) >= 2
+        (*crate::rc::strong_word(ty)).load(relaxed) >= 2
             && (*owners).load(relaxed) == 1
             // (The struct's weak reference, and `Arc`'s own implicit one.)
             && (*owners.add(1)).load(relaxed) == 2
@@ -356,12 +355,16 @@ pub fn pair_may_park(inst: &Rc<PyInstance>) -> bool {
 pub fn park_pair(inst: Rc<PyInstance>) -> Result<(), Rc<PyInstance>> {
     // SAFETY: as in `pair_may_park`.
     unsafe {
-        if !open() || !bare_pair(&inst) || inst.gc_slot.get() != crate::gc_trace::NO_SLOT {
+        let ty = Rc::as_ptr(&*inst.class.as_ptr());
+        if (*(*ty).park.pairs.get()).len() >= PAIRS
+            || !open()
+            || !bare_pair(&inst)
+            || inst.gc_slot.get() != crate::gc_trace::NO_SLOT
+        {
             return Err(inst);
         }
         inst.hash_cache.clear();
         inst.deferred.set(false);
-        let ty = Rc::as_ptr(&*inst.class.as_ptr());
         // (Not the last: `bare_pair` counted another.)
         if !crate::rc::plain_release(crate::rc::strong_word(ty)) {
             return Err(inst);
