@@ -372,6 +372,8 @@ pub fn into_owned(obj: Object) -> *mut PyObject {
             return recross_instance(inst);
         }
     }
+    let builtin_instance = matches!(&obj, Object::Instance(inst)
+        if inst.with_cls(|c| c.flags.is_builtin));
     // RFC 0046 (wave 4): `Ellipsis` and `NotImplemented` are likewise
     // pointer-identity singletons on the C side. numpy's index parser
     // (`prepare_index` in `mapping.c`) recognises the ellipsis with a bare
@@ -379,10 +381,10 @@ pub fn into_owned(obj: Object) -> *mut PyObject {
     // so `arr[-1, ...] = x` (numpy's own `linspace`) would raise "only
     // integers, slices (`:`), ellipsis (`...`) … are valid indices". Hand C
     // the static singletons (immortal, never freed) instead.
-    if weavepy_vm::vm_singletons::is_ellipsis(&obj) {
+    if builtin_instance && weavepy_vm::vm_singletons::is_ellipsis(&obj) {
         return crate::singletons::ellipsis_ptr();
     }
-    if weavepy_vm::vm_singletons::is_not_implemented(&obj) {
+    if builtin_instance && weavepy_vm::vm_singletons::is_not_implemented(&obj) {
         return crate::singletons::not_implemented_ptr();
     }
     // RFC 0076 WS5: a VM code object crosses as a faithful `PyCodeObject`
@@ -954,7 +956,7 @@ fn mint_instance_box(
     register_minted(raw);
     // (An ordinary object stays one: the box is only the pointer C knows it
     // by.)
-    if inst.cls().shaped_by_c() {
+    if inst.with_cls(|c| c.shaped_by_c()) {
         inst.c_body.set(raw as usize);
     } else {
         inst.c_body.set_box(raw as usize);
@@ -1034,11 +1036,11 @@ fn fill_exception_tail(
     raw: *mut PyObject,
     inst: &weavepy_vm::sync::Rc<weavepy_vm::types::PyInstance>,
 ) {
-    let bt = weavepy_vm::builtin_types::builtin_types();
-    let cls = inst.cls();
-    if !cls.is_subclass_of(&bt.base_exception) {
+    if !inst.with_cls(|c| c.flags.is_exception) {
         return;
     }
+    let bt = weavepy_vm::builtin_types::builtin_types();
+    let cls = inst.cls();
     let bx = raw as *mut PyObjectBox;
     if let Some(args @ Object::Tuple(_)) = inst.slot_get("args") {
         unsafe { (*bx).exc.args = into_owned(args) };
@@ -1489,7 +1491,7 @@ pub unsafe fn clone_object(p: *mut PyObject) -> Object {
                 // (Its contents are the C body's alone.)
                 if flags & (tyflag::VALUE_BASE_KNOWN | tyflag::VALUE_BASE)
                     == tyflag::VALUE_BASE_KNOWN
-                    && !pre.list_synced
+                    && !pre.list_synced()
                 {
                     return Object::Instance(inst.clone());
                 }

@@ -260,10 +260,9 @@ pub(crate) fn float_out(value: f64) -> *mut PyObject {
 #[inline]
 pub(crate) unsafe fn keep(p: *mut PyObject) -> bool {
     let pre = unsafe { &*prefix_of(p) };
-    if pre.alloc_size != mirror::PREFIX_SIZE + BODY
+    if pre.body_size != BODY
         || !matches!(pre.obj, Object::Int(_) | Object::Float(_))
-        || pre.destructor.is_some()
-        || !pre.user_data.is_null()
+        || !pre.link.is_null()
     {
         return false;
     }

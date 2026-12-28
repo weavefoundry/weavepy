@@ -377,13 +377,16 @@ pub unsafe extern "C" fn PyObject_GetAttr(o: *mut PyObject, attr: *mut PyObject)
 /// The attribute `name` of `o`, null with the exception set.
 pub(crate) fn getattr_named(o: *mut PyObject, name: &Object) -> *mut PyObject {
     let of_class = is_class(o);
+    let lent = if of_class {
+        None
+    } else {
+        unsafe { crate::peek::instance_of(o) }
+    };
     if of_class {
         if let Some(v) = class_reads::get(o, name) {
             return v;
         }
-    } else if let (Object::Str(text), Some(Object::Instance(inst))) =
-        (name, unsafe { crate::peek::instance_of(o) })
-    {
+    } else if let (Object::Str(text), Some(Object::Instance(inst))) = (name, lent) {
         if let Some(v) = weavepy_vm::Interpreter::attr_in_place(inst, text) {
             return match crate::object::out_again(v) {
                 Some(p) => p,
@@ -402,23 +405,29 @@ pub(crate) fn getattr_named(o: *mut PyObject, name: &Object) -> *mut PyObject {
     let Object::Str(key) = name else {
         return ptr::null_mut();
     };
-    let obj = unsafe { crate::peek::Arg::new(o) };
-    if !matches!(*obj, Object::Foreign(_)) {
-        match weavepy_vm::Interpreter::optional_attr_quick(&obj, name) {
+    let own;
+    let obj = match lent {
+        Some(obj) => obj,
+        None => {
+            own = unsafe { crate::peek::Arg::new(o) };
+            &*own
+        }
+    };
+    if !matches!(obj, Object::Foreign(_)) {
+        match weavepy_vm::Interpreter::optional_attr_quick(obj, name) {
             Some(Some(v)) => {
                 if of_class {
-                    class_reads::note(o, &obj, name, &v);
+                    class_reads::note(o, obj, name, &v);
                 }
-                let of_module =
-                    matches!(v, Object::Builtin(_)) && matches!(*obj, Object::Module(_));
+                let of_module = matches!(v, Object::Builtin(_)) && matches!(obj, Object::Module(_));
                 let p = crate::object::into_owned(v);
                 if of_module {
                     crate::constants::keep_function(p);
                 }
                 return p;
             }
-            Some(None) if matches!(*obj, Object::Instance(_)) => {
-                crate::errors::raise_missing(&obj, name, key);
+            Some(None) if matches!(obj, Object::Instance(_)) => {
+                crate::errors::raise_missing(obj, name, key);
                 return ptr::null_mut();
             }
             _ => {}

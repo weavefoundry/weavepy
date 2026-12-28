@@ -70,13 +70,10 @@ pub(crate) fn out(bound: Rc<BoundMethod>) -> *mut PyObject {
 pub(crate) unsafe fn release(p: *mut PyObject) -> bool {
     let pre = unsafe { &mut *prefix_of(p) };
     let mo = unsafe { &mut *p.cast::<PyMethodObject>() };
-    if pre.alloc_size != mirror::PREFIX_SIZE + BODY
+    if pre.body_size != BODY
         || pre.inst.is_some()
-        || pre.destructor.is_some()
-        || !pre.user_data.is_null()
-        || !pre.aux_ptr.is_null()
+        || !pre.link.is_null()
         || pre.scalar_pinned
-        || pre.plain_pinned
         || !matches!(pre.obj, Object::BoundMethod(_))
         || !mo.im_weakreflist.is_null()
         || !mo.vectorcall.is_null()
@@ -86,7 +83,6 @@ pub(crate) unsafe fn release(p: *mut PyObject) -> bool {
     }
     let obj = std::mem::replace(&mut pre.obj, Object::None);
     crate::idents::forget(&obj, p);
-    pre.plain = None;
     let func = std::mem::replace(&mut mo.im_func, std::ptr::null_mut());
     let this = std::mem::replace(&mut mo.im_self, std::ptr::null_mut());
     drop(obj);

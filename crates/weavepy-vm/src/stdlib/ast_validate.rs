@@ -11,6 +11,7 @@ use std::hash::BuildHasherDefault;
 use crate::builtin_types::builtin_types;
 use crate::error::RuntimeError;
 use crate::fasthash::ObjectIdHasher;
+use crate::inst_dict::Attrs;
 use crate::object::{DictData, LeafNameProbe, Object};
 use crate::sync::Rc;
 use crate::types::{PyInstance, TypeObject};
@@ -29,11 +30,7 @@ struct Shape {
 
 /// A name probe which cannot invoke an exotic key's equality method.
 fn field(dict: &DictData, name: &str) -> Option<Option<Object>> {
-    hashed_field(dict, name, crate::object::py_str_hash(name))
-}
-
-fn hashed_field(dict: &DictData, name: &str, hash: i64) -> Option<Option<Object>> {
-    let probe = LeafNameProbe::new(name, hash);
+    let probe = LeafNameProbe::new(name, crate::object::py_str_hash(name));
     let value = dict.get(&probe).cloned();
     (!probe.saw_exotic()).then_some(value)
 }
@@ -168,14 +165,15 @@ fn integer(value: Option<Object>) -> Option<i64> {
     }
 }
 
-fn valid_positions(dict: &DictData) -> Option<bool> {
-    let line = integer(field(dict, "lineno")?)?;
-    let col = integer(field(dict, "col_offset")?)?;
-    let end_line = match field(dict, "end_lineno")? {
+fn valid_positions(node: &Attrs<'_>) -> Option<bool> {
+    let field = |name: &str| Some(node.get(name, crate::object::py_str_hash(name))?.cloned());
+    let line = integer(field("lineno")?)?;
+    let col = integer(field("col_offset")?)?;
+    let end_line = match field("end_lineno")? {
         None | Some(Object::None) => line,
         value => integer(value)?,
     };
-    let end_col = match field(dict, "end_col_offset")? {
+    let end_col = match field("end_col_offset")? {
         None | Some(Object::None) => col,
         value => integer(value)?,
     };
@@ -257,16 +255,13 @@ fn check(tree: &Object, ast: &Rc<TypeObject>, sums: &[Rc<TypeObject>]) -> Option
             entry.insert(shape(&cls, sums)?);
         }
         let info = shapes.get(&cls_ptr)?;
-        // Don't materialize a dictionary for empty context/operator nodes.
-        let dict = inst.dict.get().map(|dict| dict.borrow());
-        if info.positions && !valid_positions(dict.as_deref()?)? {
+        // (No node gets a dictionary for this.)
+        let attrs = inst.attrs();
+        if info.positions && !valid_positions(&attrs)? {
             return None;
         }
         for item in &info.fields {
-            let value = match dict.as_deref() {
-                Some(dict) => hashed_field(dict, &item.name, item.hash)?,
-                None => None,
-            };
+            let value = attrs.get(&item.name, item.hash)?.cloned();
             let Some(value) = value.filter(|value| !matches!(value, Object::None)) else {
                 if item.required {
                     return None;
@@ -321,12 +316,11 @@ fn plain_children(node: &PyInstance, ast: &TypeObject) -> Option<Vec<Object>> {
         return None;
     };
     let mut found = Vec::new();
-    let Some(dict) = node.dict.get() else {
-        // (A context or an operator has neither fields nor a dictionary.)
-        return names.is_empty().then_some(found);
-    };
-    let dict = dict.borrow();
-    if field(&dict, "_fields")?.is_some() {
+    let attrs = node.attrs();
+    if attrs
+        .get("_fields", crate::object::py_str_hash("_fields"))?
+        .is_some()
+    {
         return None;
     }
     // None: a value whose `__class__` could answer.
@@ -357,8 +351,7 @@ fn plain_children(node: &PyInstance, ast: &TypeObject) -> Option<Vec<Object>> {
         let Object::Str(name) = name else {
             return None;
         };
-        let probe = LeafNameProbe::new(name, crate::object::py_str_hash(name));
-        match dict.get(&probe) {
+        match attrs.get(name, crate::shared_value::SharedStr::hash_cached(name))? {
             Some(Object::List(items)) => {
                 for item in items.borrow().iter() {
                     match item {
@@ -375,7 +368,7 @@ fn plain_children(node: &PyInstance, ast: &TypeObject) -> Option<Vec<Object>> {
             }
             None => {
                 // Only a None default, or nothing at all, reads as no node.
-                if probe.saw_exotic() || !matches!(cls.lookup(name), None | Some(Object::None)) {
+                if !matches!(cls.lookup(name), None | Some(Object::None)) {
                     return None;
                 }
             }

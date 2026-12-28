@@ -263,7 +263,7 @@ fn with_table<R>(dict: *mut PyObject, f: impl FnOnce(&mut DictBoxes) -> R) -> Op
     // SAFETY: a live container of the caller's. Its table is this module's
     // alone, under the lock.
     if unsafe { has_own(dict) } {
-        let table = unsafe { (*crate::mirror::prefix_of(dict)).user_data }.cast::<DictBoxes>();
+        let table = unsafe { (*crate::mirror::prefix_of(dict)).link }.cast::<DictBoxes>();
         if table.is_null() {
             return None;
         }
@@ -282,7 +282,7 @@ fn with_new_table<R>(dict: *mut PyObject, f: impl FnOnce(&mut DictBoxes) -> R) -
     let mut g = TABLES.lock().ok()?;
     // SAFETY: as in `with_table`.
     if unsafe { has_own(dict) } {
-        let slot = unsafe { &raw mut (*crate::mirror::prefix_of(dict)).user_data };
+        let slot = unsafe { &raw mut (*crate::mirror::prefix_of(dict)).link };
         unsafe {
             if (*slot).is_null() {
                 crate::containers::note_borrowed(dict);
@@ -401,7 +401,7 @@ unsafe fn let_go(p: usize, of: &Object) {
 #[inline]
 pub(crate) fn forget_value(dict: *mut PyObject, at: usize, key: &Object) {
     // SAFETY: the caller's live container.
-    if unsafe { has_own(dict) && (*crate::mirror::prefix_of(dict)).user_data.is_null() } {
+    if unsafe { has_own(dict) && (*crate::mirror::prefix_of(dict)).link.is_null() } {
         return;
     }
     let id = LentKeyId::of(key);
@@ -425,7 +425,7 @@ pub(crate) fn forget_value(dict: *mut PyObject, at: usize, key: &Object) {
 pub(crate) fn forget_all(dict: *mut PyObject) {
     // SAFETY: a container on its way out, whose block still stands.
     let boxes = if unsafe { has_own(dict) } {
-        let slot = unsafe { &raw mut (*crate::mirror::prefix_of(dict)).user_data };
+        let slot = unsafe { &raw mut (*crate::mirror::prefix_of(dict)).link };
         let table = std::mem::replace(unsafe { &mut *slot }, std::ptr::null_mut());
         if table.is_null() {
             return;

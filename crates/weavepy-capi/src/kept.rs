@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering::Relaxed}
 use weavepy_vm::sync::{any_written_cells, take_written_cells, WRITTEN_KEPT};
 
 use crate::lock::GilMutex;
-use crate::mirror::{self, prefix_of};
+use crate::mirror::{self, list_part, prefix_of};
 use crate::object::PyObject;
 
 struct Rows {
@@ -119,7 +119,7 @@ impl Rows {
         self.new.swap_remove(i);
         if let Some(&p) = self.new.get(i) {
             // SAFETY: whatever is in the row is live.
-            unsafe { (*prefix_of(p as *mut PyObject)).row = place(i) };
+            unsafe { (*list_part(prefix_of(p as *mut PyObject))).row = place(i) };
         }
     }
 
@@ -129,9 +129,9 @@ impl Rows {
     /// `p` must be in the row.
     unsafe fn wait(&mut self, p: *mut PyObject) {
         let pre = unsafe { &mut *prefix_of(p) };
-        if pre.wait == 0 {
+        if unsafe { (*list_part(pre)).wait } == 0 {
             self.waiting.push(p as usize);
-            pre.wait = place(self.waiting.len() - 1);
+            unsafe { (*list_part(pre)).wait = place(self.waiting.len() - 1) };
             WAITING.store(self.waiting.len(), Relaxed);
         }
     }
@@ -141,7 +141,7 @@ impl Rows {
     /// # Safety
     /// `p` must have a prefix, which is intact.
     unsafe fn wait_no_more(&mut self, p: *mut PyObject) {
-        let at = std::mem::take(unsafe { &mut (*prefix_of(p)).wait });
+        let at = std::mem::take(unsafe { &mut (*list_part(prefix_of(p))).wait });
         if at == 0 {
             return;
         }
@@ -149,7 +149,7 @@ impl Rows {
         self.waiting.swap_remove(i);
         if let Some(&p) = self.waiting.get(i) {
             // SAFETY: whatever is in the row is live.
-            unsafe { (*prefix_of(p as *mut PyObject)).wait = place(i) };
+            unsafe { (*list_part(prefix_of(p as *mut PyObject))).wait = place(i) };
         }
         WAITING.store(self.waiting.len(), Relaxed);
     }
@@ -159,7 +159,7 @@ impl Rows {
     /// # Safety
     /// `p` must be in the row.
     unsafe fn be_here(&mut self, p: *mut PyObject) {
-        if !std::mem::replace(unsafe { &mut (*prefix_of(p)).here }, true) {
+        if !std::mem::replace(unsafe { &mut (*list_part(prefix_of(p))).here }, true) {
             self.here.push(p as usize);
             NEW_HERE.store(self.here.len(), Relaxed);
         }
@@ -170,7 +170,7 @@ impl Rows {
     /// # Safety
     /// `p` must have a prefix, which is intact.
     unsafe fn not_here(&mut self, p: *mut PyObject) {
-        if std::mem::take(unsafe { &mut (*prefix_of(p)).here }) {
+        if std::mem::take(unsafe { &mut (*list_part(prefix_of(p))).here }) {
             if let Some(i) = self.here.iter().rposition(|&q| q == p as usize) {
                 self.here.swap_remove(i);
                 NEW_HERE.store(self.here.len(), Relaxed);
@@ -185,7 +185,7 @@ impl Rows {
 /// # Safety
 /// `p` must be a list's mirror.
 pub(crate) unsafe fn be_here(p: *mut PyObject) {
-    if unsafe { (*prefix_of(p)).row } != 0 {
+    if unsafe { (*list_part(prefix_of(p))).row } != 0 {
         if let Ok(mut rows) = ROWS.lock() {
             unsafe { rows.be_here(p) };
         }
@@ -202,9 +202,12 @@ fn place(i: usize) -> u32 {
 pub(crate) fn note(p: *mut PyObject) {
     if let Ok(mut rows) = ROWS.lock() {
         // SAFETY: a struct of ours, just made.
-        unsafe { (*prefix_of(p)).row = place(rows.new.len()) };
+        unsafe { (*list_part(prefix_of(p))).row = place(rows.new.len()) };
         let pre = unsafe { &mut *prefix_of(p) };
-        (pre.wait, pre.looks, pre.here) = (0, 0, false);
+        unsafe {
+            let part = &mut *list_part(pre);
+            (part.wait, part.looks, part.here) = (0, 0, false);
+        }
         rows.new.push(p as usize);
         NEW.store(rows.new.len(), Relaxed);
         // SAFETY: as above.
@@ -221,7 +224,7 @@ pub(crate) fn note(p: *mut PyObject) {
 /// `p` must have a prefix, which is intact.
 #[inline]
 pub(crate) unsafe fn forget(p: *mut PyObject) {
-    let at = std::mem::take(unsafe { &mut (*prefix_of(p)).row });
+    let at = std::mem::take(unsafe { &mut (*list_part(prefix_of(p))).row });
     if at == 0 {
         return;
     }
@@ -243,7 +246,7 @@ pub(crate) unsafe fn forget(p: *mut PyObject) {
         rows.new[i] = moved;
         if i != last {
             // SAFETY: as in `fill`.
-            unsafe { (*prefix_of(moved as *mut PyObject)).row = place(i) };
+            unsafe { (*list_part(prefix_of(moved as *mut PyObject))).row = place(i) };
         }
         rows.fill(last);
     } else {
@@ -306,7 +309,7 @@ unsafe fn seed_kept() {
         let n = std::mem::take(&mut rows.returned);
         let kept = rows.new.drain(..n).collect();
         for (i, &p) in rows.new.iter().enumerate() {
-            unsafe { (*prefix_of(p as *mut PyObject)).row = place(i) };
+            unsafe { (*list_part(prefix_of(p as *mut PyObject))).row = place(i) };
         }
         let kept: Vec<usize> = kept;
         for &p in &kept {
@@ -323,7 +326,7 @@ unsafe fn seed_kept() {
         let p = p as *mut PyObject;
         // (Seeding one frees nothing.)
         unsafe {
-            (*prefix_of(p)).row = 0;
+            (*list_part(prefix_of(p))).row = 0;
             if mirror::seeded_lists() < MOST {
                 mirror::seed_list_as_made(p);
             } else {
@@ -390,8 +393,8 @@ pub(crate) unsafe fn worth_a_look(p: *mut PyObject, items: usize) -> bool {
         return true;
     }
     let pre = unsafe { &mut *prefix_of(p) };
-    if pre.looks < LOOKS {
-        pre.looks += 1;
+    if unsafe { (*list_part(pre)).looks } < LOOKS {
+        unsafe { (*list_part(pre)).looks += 1 };
         return true;
     }
     due(items)
@@ -404,7 +407,7 @@ pub(crate) unsafe fn worth_a_look(p: *mut PyObject, items: usize) -> bool {
 /// `p` must be a mirror.
 pub(crate) unsafe fn found_written(p: *mut PyObject, items: usize) {
     if items <= LONG {
-        unsafe { (*prefix_of(p)).looks = 0 };
+        unsafe { (*list_part(prefix_of(p))).looks = 0 };
     } else {
         CREDIT.fetch_sub(3 * items as isize, Relaxed);
     }
@@ -431,9 +434,11 @@ unsafe fn adopt_new() {
             let p = p as *mut PyObject;
             // SAFETY: whatever is in the row is live.
             unsafe {
-                (*prefix_of(p)).here = false;
+                (*list_part(prefix_of(p))).here = false;
                 // (One that has just come isn't watched yet.)
-                if (*prefix_of(p)).wait != 0 && mirror::made_list_changed(p) == Some(false) {
+                if (*list_part(prefix_of(p))).wait != 0
+                    && mirror::made_list_changed(p) == Some(false)
+                {
                     rows.wait_no_more(p);
                 }
                 if !mirror::send_list_away(p) {
@@ -510,7 +515,7 @@ fn told(some: Option<&mut [usize]>) {
                 Some(some) => {
                     for &p in some.iter().filter(|&&p| p != 0) {
                         let p = p as *mut PyObject;
-                        if unsafe { (*prefix_of(p)).row } != 0 {
+                        if unsafe { (*list_part(prefix_of(p))).row } != 0 {
                             unsafe { rows.wait(p) };
                         }
                     }

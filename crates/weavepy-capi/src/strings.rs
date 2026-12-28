@@ -396,7 +396,7 @@ pub unsafe extern "C" fn PyBytes_FromStringAndSize(s: *const c_char, n: PySsizeT
         let rc: SharedSlice<u8> = vec![0u8; len].into();
         let p = crate::mirror::mirror_out_unpinned(Object::Bytes(rc));
         if !p.is_null() && unsafe { crate::mirror::is_mirror(p) } {
-            unsafe { (*crate::mirror::prefix_of(p)).bytes_buffer = true };
+            unsafe { (*crate::mirror::prefix_of(p)).kind = crate::mirror::Kind::Bytes };
         }
         return p;
     }

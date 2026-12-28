@@ -278,9 +278,10 @@ unsafe fn struct_edges(p: *mut PyObject, visit: Edges<'_>) {
     } else if std::ptr::eq(ty, crate::types::PyTuple_Type.as_ptr()) {
         // (What a tuple's items were when the VM's was made of them: a
         // reference more to each.)
-        let n = pre.aux_size / std::mem::size_of::<*mut PyObject>();
-        for i in (0..n).filter(|_| !pre.aux_ptr.is_null()) {
-            let item = unsafe { *pre.aux_ptr.cast::<*mut PyObject>().add(i) };
+        let n =
+            unsafe { crate::mirror::link_size(pre.link) } / std::mem::size_of::<*mut PyObject>();
+        for i in 0..n {
+            let item = unsafe { *pre.link.cast::<*mut PyObject>().add(i) };
             unsafe { visit_struct(item, visit) };
         }
     } else if std::ptr::eq(ty, crate::types::PyMethod_Type.as_ptr()) {

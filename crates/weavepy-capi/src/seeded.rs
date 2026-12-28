@@ -35,7 +35,7 @@ use weavepy_vm::object::Object;
 use weavepy_vm::sync::{say_watched_written, take_watched_written, watched_written};
 
 use crate::layout::PyListObject;
-use crate::mirror::prefix_of;
+use crate::mirror::{list_part, prefix_of};
 use crate::object::{PyObject, PySsizeT};
 
 /// The hash of a list's elements, and how many there are.
@@ -228,7 +228,7 @@ impl Settled {
     #[inline]
     unsafe fn out_of_reach(&self) -> bool {
         let p = self.p as *mut PyObject;
-        let dicts = unsafe { (*prefix_of(p)).kept_by_dicts };
+        let dicts = unsafe { (*list_part(prefix_of(p))).kept_by_dicts };
         let kept = PySsizeT::from(dicts) + self.times as PySsizeT;
         kept != 0 && dicts != u8::MAX && unsafe { (*p).ob_refcnt } == kept
     }
@@ -450,7 +450,7 @@ impl Seeded {
             self.unwatched -= usize::from(!gone.watched);
             if gone.asleep {
                 // SAFETY: a list is forgotten before its struct goes.
-                unsafe { (*prefix_of(gone.p as *mut PyObject)).asleep = false };
+                unsafe { (*list_part(prefix_of(gone.p as *mut PyObject))).asleep = false };
             }
             orphans = std::mem::take(&mut gone.kids);
             left = gone.p;
@@ -614,7 +614,7 @@ impl Seeded {
         let s = &mut self.settled[place];
         s.asleep = true;
         self.awake_items -= s.len;
-        unsafe { (*prefix_of(p as *mut PyObject)).asleep = true };
+        unsafe { (*list_part(prefix_of(p as *mut PyObject))).asleep = true };
         self.awake -= 1;
         self.trade(place, self.awake);
     }
@@ -1065,11 +1065,9 @@ impl Seeded {
         let alone = |p: usize| {
             let p = p as *mut PyObject;
             let pre = unsafe { &*prefix_of(p) };
-            pre.kept_by_dicts == 0
+            (unsafe { (*list_part(pre)).kept_by_dicts }) == 0
                 && unsafe { (*p).ob_refcnt } > 0
-                && pre.destructor.is_none()
-                && pre.user_data.is_null()
-                && (naps.trailing_zeros() >= u32::from(pre.sheds.min(6))
+                && (naps.trailing_zeros() >= u32::from(unsafe { (*list_part(pre)).sheds }.min(6))
                     || in_call && unsafe { crate::mirror::list_len(p) } <= MANY)
                 && matches!(&pre.obj, Object::List(rc)
                     if weavepy_vm::sync::Rc::strong_count(rc) == 1)
@@ -1099,7 +1097,7 @@ impl Seeded {
     /// # Safety
     /// `p` must be live, with its prefix intact.
     pub(crate) unsafe fn wake(&mut self, p: *mut PyObject) {
-        unsafe { (*prefix_of(p)).asleep = false };
+        unsafe { (*list_part(prefix_of(p))).asleep = false };
         let Some(st) = self.lists.get(&(p as usize)).filter(|st| st.settled) else {
             return;
         };
@@ -1347,12 +1345,12 @@ impl Seeded {
                 s.p,
                 s.len,
                 unsafe { (*p).ob_refcnt },
-                pre.kept_by_dicts,
+                unsafe { (*list_part(pre)).kept_by_dicts },
                 match &pre.obj {
                     Object::List(rc) => weavepy_vm::sync::Rc::strong_count(rc),
                     _ => 0,
                 },
-                pre.sheds,
+                unsafe { (*list_part(pre)).sheds },
                 pre.obj.repr()
             );
         }

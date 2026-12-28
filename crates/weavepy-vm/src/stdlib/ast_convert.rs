@@ -27,7 +27,7 @@ use weavepy_lexer::token::Span;
 use weavepy_parser::ast as past;
 
 use crate::error::{type_error, value_error, RuntimeError};
-use crate::object::{Object, StrKey};
+use crate::object::Object;
 use crate::types::PyInstance;
 
 /// Which root node a `compile()` mode requires.
@@ -177,15 +177,11 @@ impl PosCollector {
         }
         match obj {
             Object::Instance(inst) => {
-                // (A context or an operator node has no dictionary yet.)
-                let Some(d) = inst.dict.get() else {
-                    return Ok(());
-                };
-                let d = d.borrow();
+                let attrs = inst.attrs();
                 let int_of = |name: &str| -> Option<i64> {
-                    match d.get(&StrKey(name)) {
-                        Some(Object::Int(i)) => Some(*i),
-                        Some(Object::Bool(b)) => Some(i64::from(*b)),
+                    match attrs.get(name, crate::object::py_str_hash(name))?? {
+                        Object::Int(i) => Some(*i),
+                        Object::Bool(b) => Some(i64::from(*b)),
                         _ => None,
                     }
                 };
@@ -197,11 +193,10 @@ impl PosCollector {
                 }
                 // Recurse into attribute values (fields hold the child
                 // nodes; unrelated attributes are harmless to scan).
-                for (_, child) in d.iter() {
-                    if matches!(child, Object::Instance(_) | Object::List(_)) {
-                        self.walk(child, depth + 1)?;
-                    }
-                }
+                attrs.try_each(|child| match child {
+                    Object::Instance(_) | Object::List(_) => self.walk(child, depth + 1),
+                    _ => Ok(()),
+                })?;
             }
             Object::List(items) => {
                 for item in items.borrow().iter() {
@@ -283,8 +278,8 @@ impl PosMap {
 // ---------------------------------------------------------------------------
 
 fn field(inst: &Rc<PyInstance>, name: &str) -> Option<Object> {
-    if let Some(v) = inst.dict_cell().borrow().get(&StrKey(name)) {
-        return Some(v.clone());
+    if let Some(v) = inst.attr_get_str(name) {
+        return Some(v);
     }
     // Class-level defaults (CPython's obj2ast reads through
     // `PyObject_GetAttr`, which sees class attributes too).

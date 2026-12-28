@@ -5456,16 +5456,30 @@ pub unsafe extern "C" fn PyType_IsSubtype(a: *mut PyTypeObject, b: *mut PyTypeOb
     if std::ptr::eq(a, b) {
         return 1;
     }
-    // (Asked of each item of a list that becomes an array: a list's class,
-    // and a tuple's, has `object` alone above it too.)
+    match subtype_answer(a, b) {
+        Some(answer) => c_int::from(answer),
+        None => unsafe { find_subtype_answer(a, b) },
+    }
+}
+
+/// [`PyType_IsSubtype`] of two types that aren't one, with no answer kept.
+///
+/// # Safety
+/// As `PyType_IsSubtype`'s.
+#[inline(never)]
+unsafe fn find_subtype_answer(a: *mut PyTypeObject, b: *mut PyTypeObject) -> c_int {
+    // (A scalar's class, a list's, and a tuple's, have `object` alone above
+    // them.)
     if is_flat_scalar(a)
         || std::ptr::eq(a, PyList_Type.as_ptr())
         || std::ptr::eq(a, PyTuple_Type.as_ptr())
     {
         return c_int::from(std::ptr::eq(b, PyBaseObject_Type.as_ptr()));
     }
-    if let Some(answer) = subtype_answer(a, b) {
-        return c_int::from(answer);
+    if SUBTYPES_FOR.load(std::sync::atomic::Ordering::Relaxed)
+        != weavepy_vm::rare_events::lineage_changes()
+    {
+        forget_subtype_answers();
     }
     let answer = unsafe { is_subtype(a, b) };
     keep_subtype_answer(a, b, answer != 0);
@@ -5497,7 +5511,6 @@ fn subtype_place(
 fn subtype_answer(a: *mut PyTypeObject, b: *mut PyTypeObject) -> Option<bool> {
     use std::sync::atomic::Ordering::Relaxed;
     if SUBTYPES_FOR.load(Relaxed) != weavepy_vm::rare_events::lineage_changes() {
-        forget_subtype_answers();
         return None;
     }
     let [both, second] = subtype_place(a, b);

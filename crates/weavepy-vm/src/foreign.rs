@@ -217,6 +217,9 @@ pub struct ForeignHooks {
     /// Whether an attribute read of an instance of the type at this address
     /// is the generic one, on a type whose instances have no dictionary.
     pub plain_getattr: fn(usize) -> bool,
+    /// Whether attribute reads of the objects of the extension type are the
+    /// generic ones, which ask the object's own dictionary too.
+    pub generic_getattr: fn(usize) -> bool,
     /// See [`set_in_dict`].
     pub set_in_dict: fn(usize, &str, Option<&Object>) -> Result<bool, RuntimeError>,
     /// `PyObject_GetItem(ptr, key)`.
@@ -510,6 +513,15 @@ pub(crate) fn ext_class(obj: &Object) -> Option<&TypeObject> {
 pub(crate) fn plain_class(obj: &Object) -> Option<&TypeObject> {
     let cls = ext_class(obj)?;
     reads_plainly(cls).then_some(cls)
+}
+
+/// The class of `obj`, [`ext_class`]'s, when it and the dictionary that `obj`
+/// keeps with the VM decide what an attribute read of `obj` finds.
+pub(crate) fn generic_class(obj: &Object) -> Option<&TypeObject> {
+    let cls = ext_class(obj)?;
+    (hooks().is_ok_and(|h| (h.generic_getattr)(cls.c_ext_ptr.get()))
+        && !cls.dunder(crate::types::Dunder::GetAttr).present())
+    .then_some(cls)
 }
 
 /// Whether the extension type `cls` alone decides what an attribute read of

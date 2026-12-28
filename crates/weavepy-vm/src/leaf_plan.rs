@@ -2680,7 +2680,7 @@ impl Interpreter {
                                     self.leaf_pure_builtin(code, usize::from(pc), b, rc, args)?
                                 }
                                 Callee::Ctor(t) if t.flags.is_builtin => {
-                                    if crate::seqiter::leaf_ctor_steps_iterator(t, args) {
+                                    if crate::seqiter::leaf_ctor_leaves_traces(t, args) {
                                         return None;
                                     }
                                     crate::seqiter::builtin_ctor_pure(t, args)?

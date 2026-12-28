@@ -6911,6 +6911,12 @@ impl PyInstance {
         self.class.borrow().clone()
     }
 
+    /// `f` of the instance's current class, which is lent for that.
+    #[inline]
+    pub fn with_cls<R>(&self, f: impl FnOnce(&Rc<TypeObject>) -> R) -> R {
+        f(&self.class.borrow())
+    }
+
     /// [`Self::cls`] without the cell's borrow bookkeeping, under
     /// [`Self::cls_raw`]'s conditions.
     #[inline]

@@ -25,7 +25,7 @@ use weavepy_vm::fasthash::FxHashMap;
 use weavepy_vm::object::{DictData, Object};
 use weavepy_vm::sync::{Rc, RefCell, Weak};
 
-use crate::mirror::{self, prefix_of};
+use crate::mirror::{self, list_part, prefix_of};
 use crate::object::{is_weavepy_owned, PyObject};
 
 /// How many mirrors are kept.
@@ -154,7 +154,9 @@ fn take(key: usize) -> Option<Parked> {
 /// `old` was taken out of the lot, and C has no reference to its mirror.
 unsafe fn free(old: Parked) {
     let p = old.mirror as *mut PyObject;
-    unsafe { (*prefix_of(p)).list_mint = None };
+    if matches!(old.of, Of::List(_)) {
+        unsafe { (*list_part(prefix_of(p))).list_mint = None };
+    }
     crate::containers::invalidate_borrowed_cache(p);
     unsafe { mirror::free_mirror(p) };
 }
@@ -166,10 +168,7 @@ unsafe fn free(old: Parked) {
 /// `p` must be a mirror of ours.
 unsafe fn keepable(p: *mut PyObject, holders: usize) -> bool {
     let pre = unsafe { &*prefix_of(p) };
-    pre.shared
-        && holders > 1
-        && pre.destructor.is_none()
-        && !weavepy_vm::gil::free_threading_enabled()
+    pre.shared && holders > 1 && !weavepy_vm::gil::free_threading_enabled()
 }
 
 /// Whether every element of the list mirror `p` is a plain value, and
@@ -212,10 +211,10 @@ pub(crate) unsafe fn park_list(p: *mut PyObject) -> bool {
         return false;
     }
     let rc = rc.clone();
-    if unsafe { (*pre).list_synced } {
+    if unsafe { (*pre).list_synced() } {
         unsafe { mirror::adopt_c_list_writes(p) };
     }
-    let Some((made_for, vm)) = (unsafe { (*pre).list_mint }) else {
+    let Some((made_for, vm)) = (unsafe { (*list_part(pre)).list_mint }) else {
         return false;
     };
     // A buffer C wrote to is the general path's, which adopts the writes.
@@ -224,7 +223,7 @@ pub(crate) unsafe fn park_list(p: *mut PyObject) -> bool {
         return false;
     }
     let key = Rc::as_ptr(&rc) as usize;
-    let known = unsafe { (*pre).plain };
+    let known = unsafe { (*list_part(pre)).plain };
     if known != Some(digest) {
         if known.is_none() && !seen_recently(key, vm.0) {
             return false;
@@ -233,8 +232,8 @@ pub(crate) unsafe fn park_list(p: *mut PyObject) -> bool {
             return false;
         };
         unsafe {
-            (*pre).plain = Some(digest);
-            (*pre).plain_pinned = pinned;
+            (*list_part(pre)).plain = Some(digest);
+            (*list_part(pre)).plain_pinned = pinned;
         }
     }
     unsafe {
@@ -261,7 +260,7 @@ pub(crate) fn unpark_list(key: usize, obj: &Object) -> Option<*mut PyObject> {
     let p = found.mirror as *mut PyObject;
     let pre = unsafe { prefix_of(p) };
     // An argument's boxes have to outlive the call, which only pinned ones do.
-    if mirror::arg_pin_active() && !unsafe { (*pre).plain_pinned } {
+    if mirror::arg_pin_active() && !unsafe { (*list_part(pre)).plain_pinned } {
         unsafe { free(found) };
         return None;
     }
@@ -271,7 +270,7 @@ pub(crate) fn unpark_list(key: usize, obj: &Object) -> Option<*mut PyObject> {
         (*p).ob_refcnt = 1;
     }
     mirror::register_list_box(key, p);
-    if unsafe { (*pre).list_mint }.is_none_or(|(_, vm)| vm != now) {
+    if unsafe { (*list_part(pre)).list_mint }.is_none_or(|(_, vm)| vm != now) {
         unsafe { mirror::republish_list(p) };
     }
     // (Last: the list was seeded for that, and isn't any more.)
@@ -300,11 +299,11 @@ pub(crate) unsafe fn park_dict(p: *mut PyObject) -> bool {
         return false;
     }
     let key = Rc::as_ptr(rc) as usize;
-    if unsafe { (*pre).plain.is_none() } {
+    if unsafe { !(*pre).kept_before } {
         if !seen_recently(key, len as u64) {
             return false;
         }
-        unsafe { (*pre).plain = Some(0) };
+        unsafe { (*pre).kept_before = true };
     }
     let of = Of::Dict(Rc::downgrade(rc));
     unsafe {

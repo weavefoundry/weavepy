@@ -1769,11 +1769,11 @@ unsafe extern "C" fn h_call<const EFFECT: bool>(
                     }
                     Some(r)
                 }),
-            // (An iterator something else sees is never stepped: the
-            // evaluation could still decline, and the ordinary call would
-            // find it stepped.)
+            // (Nothing that would leave something behind, such as a stepped
+            // iterator: the evaluation could still decline, and the ordinary
+            // call would then construct again.)
             (None, Some(t)) if t.flags.is_builtin => {
-                (!crate::seqiter::leaf_ctor_steps_iterator(t, args))
+                (!crate::seqiter::leaf_ctor_leaves_traces(t, args))
                     .then(|| crate::seqiter::builtin_ctor_pure(t, args))
                     .flatten()
             }

@@ -184,92 +184,33 @@ fn check_body_reuse(addr: usize, new_ty: &str) {
 
 /// WeavePy bookkeeping placed immediately before the faithful body. The
 /// public `*mut PyObject` is `prefix as *mut u8 + PREFIX_SIZE`, so the
-/// prefix is recovered by subtracting [`PREFIX_SIZE`]. The fields that a
-/// crossing of a number or a string reads come last, next to the body.
+/// prefix is recovered by subtracting [`PREFIX_SIZE`]. Every object that C
+/// has of ours carries one, so that it's kept small: what only a list needs
+/// is in a [`ListPart`] before it, and the size of a buffer in the buffer
+/// ([`new_link`]).
 #[repr(C)]
 pub struct MirrorPrefix {
-    /// For a faithful **list** mirror minted VM→C ([`mirror_out`]):
-    /// the `(ob_item digest, prefix-`Rc` fingerprint)` pair captured at
-    /// mint, when buffer and `Rc` agree by construction (RFC 0076 WS3).
-    /// A mirror that is only ever *macro*-mutated by the extension —
-    /// Cython's inlined `list.pop()` decrements `ob_size` with no C-API
-    /// call — and then freed without a C→VM read-back never enters
-    /// `SEEDED_LISTS`, so [`reconcile_list_from_c`] has no snapshot to
-    /// compare against and the mutation dies with the box (lxml.sax's
-    /// `_element_stack.pop()` "un-popped" on the next crossing). This
-    /// mint-time pair lets the free-path reconcile adopt the C write iff
-    /// C moved and the VM side did not. `None` for non-list mirrors.
-    pub list_mint: Option<ListAgreement>,
-    /// The digest of the `ob_item` whose elements were found to be plain
-    /// values, or for a dict that it was kept before.
-    pub(crate) plain: Option<u64>,
     /// For a faithful **instance body** (RFC 0045, wave 3) this is a
     /// `Weak` back-reference to the owning native [`PyInstance`]; `None`
     /// for every built-in mirror (which carries its value in
     /// [`obj`](Self::obj)). A `Weak` rather than the strong
-    /// `Object::Instance` is what breaks the body↔instance ownership
+    /// `Object::Instance` is what breaks the body-instance ownership
     /// cycle: the *instance* owns the body (and frees it on drop, via the
     /// `register_instance_body_free` hook), while the body only borrows
     /// back so [`native_of`] can resolve the pointer to its instance.
     pub inst: Option<weavepy_vm::sync::Weak<weavepy_vm::types::PyInstance>>,
-    /// Extra C-side state (capsule pointer, module-state, …). Mirrors
-    /// do not use this today but the slot keeps parity with the legacy
-    /// box so shared accessors are uniform.
-    pub user_data: *mut c_void,
-    /// Optional destructor, run before the block is freed.
-    pub destructor: Option<unsafe extern "C" fn(*mut PyObject)>,
-    /// Out-of-line buffer owned by this mirror (a list's `ob_item`
-    /// array), or null.
-    pub aux_ptr: *mut u8,
-    /// Byte length of [`aux_ptr`]'s allocation.
-    pub aux_size: usize,
-    /// Total bytes of the body allocation (`PREFIX_SIZE + body`), for
-    /// [`dealloc`].
-    pub alloc_size: usize,
+    /// What more this mirror has, or null: for a dictionary, the boxes it
+    /// lends ([`crate::dictbox`]); for anything else, a buffer that
+    /// [`new_link`] made, which goes with it. (A list's items are in a buffer
+    /// that only the list's struct has.)
+    pub(crate) link: *mut c_void,
+    /// The bytes of the body.
+    pub(crate) body_size: usize,
     /// A small magic so debugging tools (and assertions) can recognise
     /// a mirror prefix.
-    pub magic: u64,
-    /// Where a **list** mirror stands in [`crate::kept`]'s row; zero for one
-    /// that doesn't.
-    pub(crate) row: u32,
-    /// And where among those of them that are to be compared.
-    pub(crate) wait: u32,
-    /// True iff this mirror is a faithful, **buffer-authoritative** unicode
-    /// string built by [`new_unicode_mirror`] (the target of
-    /// `PyUnicode_New`/`PyUnicode_Resize`, RFC 0047, wave 5). A stock
-    /// extension writes such a string's character buffer *directly* — the
-    /// inlined `PyUnicode_WRITE` macro after `PyUnicode_New`, or
-    /// `PyUnicode_CopyCharacters` after `PyUnicode_Resize` — so the C body,
-    /// not the prefix's staged [`obj`](Self::obj), is authoritative on
-    /// read-back ([`native_of`] reconstructs via [`read_str`]). A normal
-    /// str mirror (minted by [`mirror_out`]) leaves this `false` and stays
-    /// prefix-authoritative: its bytes are never mutated in place.
-    pub str_buffer: bool,
-    /// Whether nothing writes to a string with [`str_buffer`](Self::str_buffer)
-    /// any more: what is read of it the first time is its value for good.
-    pub(crate) str_done: bool,
-    /// True iff this mirror is a faithful, **buffer-authoritative** bytes
-    /// object: the result of `PyBytes_FromStringAndSize(NULL, n)`, whose
-    /// contract is "caller fills the uninitialised buffer before exposing
-    /// the object". A stock extension writes through the inlined
-    /// `PyBytes_AS_STRING` macro (`ob_sval` directly) — orjson's `dumps`
-    /// builds its output exactly this way — so the C body, not the staged
-    /// prefix [`obj`](Self::obj), is authoritative on the first read-back
-    /// ([`native_of`] adopts `ob_sval` and clears the flag; bytes are
-    /// immutable once exposed, so later crossings reuse the adopted value).
-    pub bytes_buffer: bool,
-    /// True once a faithful **list** mirror's prefix [`obj`](Self::obj) has
-    /// been seeded from the authoritative inline `ob_item` buffer (RFC 0047,
-    /// wave 5). A list mints with `false`; the first [`native_of`] read-back
-    /// reconstructs the prefix list from `ob_item` — capturing a C-built list
-    /// (`PyList_New` + the `PyList_SET_ITEM` macro, e.g. numpy's
-    /// `__cpu_dispatch__`) — and flips this `true`. Thereafter the prefix list
-    /// is the shared, identity-stable source of truth, so a Python-side
-    /// mutation of a C-resident `cdef public list` (pandas'
-    /// `BlockManager.axes[0] = new_axis`) persists across crossings instead of
-    /// landing on a throwaway per-read reconstruction. (Always `false` for
-    /// non-list mirrors.)
-    pub list_synced: bool,
+    pub(crate) magic: u32,
+    /// What there is to know before the value is read.
+    pub(crate) kind: Kind,
     /// True iff this mirror is a **canonical pinned scalar box** (RFC 0047,
     /// wave 5): a Float/Int/Str/Bytes/Long/Complex/Tuple minted while
     /// marshaling VM arguments into a C call and registered in
@@ -277,62 +218,289 @@ pub struct MirrorPrefix {
     /// pointer *borrowed* (pandas' khash `PyObjectHashTable.set_item` keeps
     /// the raw `PyObject*` with no incref, relying on the caller's reference
     /// to keep it alive). WeavePy's VM references don't pin C boxes, so a
-    /// pinned box is **not freed when its C refcount reaches zero** — it
+    /// pinned box is **not freed when its C refcount reaches zero**: it
     /// stays alive (and identity-stable for later crossings of the same
     /// value) until evicted by [`sweep_scalar_pins`].
-    pub scalar_pinned: bool,
+    pub(crate) scalar_pinned: bool,
     /// For a **list** or **dict** mirror: something besides the mirror had
     /// the value when this was made, so it may cross again (see
     /// [`crate::parked`]).
     pub(crate) shared: bool,
-    /// Every one of those elements' boxes is immortal or pinned.
-    pub(crate) plain_pinned: bool,
-    /// For a **list** mirror: how many of its references are those of
-    /// [`crate::dictbox`]'s tables (the largest number for any more).
-    pub(crate) kept_by_dicts: u8,
-    /// Nothing of C's has it: see [`crate::seeded::Seeded::doze`].
-    pub(crate) asleep: bool,
-    /// For a **list** mirror in [`crate::kept`]'s row: whether it stands
-    /// among those that aren't away.
-    pub(crate) here: bool,
-    /// For a **list** mirror: the VM's list it had is by, empty, for the
-    /// next time that the VM asks (see [`crate::bare::shed`]).
-    pub(crate) husk: bool,
-    /// For a **list** mirror: see [`crate::kept::worth_a_look`].
-    pub(crate) looks: u8,
-    /// How many times that was so.
-    pub(crate) sheds: u8,
+    /// For a **dict** mirror: whether it was kept before.
+    pub(crate) kept_before: bool,
     /// The owning native object. Holding it here pins the value (its
     /// `Rc`s) for as long as C holds a reference; dropped when the
     /// mirror's refcount reaches zero. For a wave-3 **instance body**
-    /// (see [`inst`](Self::inst)) this is [`Object::None`] — the body
+    /// (see [`inst`](Self::inst)) this is [`Object::None`]: the body
     /// only *borrows* its instance, so it must not own a strong `Rc`.
     pub obj: Object,
 }
 
+/// See [`MirrorPrefix::kind`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum Kind {
+    /// The value is the prefix's, and nothing writes to the body.
+    Plain,
+    /// A faithful, **buffer-authoritative** unicode string built by
+    /// [`new_unicode_mirror`] (the target of
+    /// `PyUnicode_New`/`PyUnicode_Resize`, RFC 0047, wave 5). A stock
+    /// extension writes such a string's character buffer *directly* (the
+    /// inlined `PyUnicode_WRITE` macro after `PyUnicode_New`, or
+    /// `PyUnicode_CopyCharacters` after `PyUnicode_Resize`), so the C body,
+    /// not the prefix's staged [`MirrorPrefix::obj`], is authoritative on
+    /// read-back ([`native_of`] reconstructs via [`read_str`]). A normal
+    /// str mirror (minted by [`mirror_out`]) is prefix-authoritative: its
+    /// bytes are never mutated in place.
+    Str,
+    /// Such a string that nothing writes to any more: what is read of it the
+    /// first time is its value for good.
+    StrDone,
+    /// A faithful, **buffer-authoritative** bytes object: the result of
+    /// `PyBytes_FromStringAndSize(NULL, n)`, whose contract is "caller fills
+    /// the uninitialised buffer before exposing the object". A stock
+    /// extension writes through the inlined `PyBytes_AS_STRING` macro
+    /// (`ob_sval` directly; orjson's `dumps` builds its output exactly this
+    /// way), so the C body, not the staged [`MirrorPrefix::obj`], is
+    /// authoritative on the first read-back ([`native_of`] adopts `ob_sval`
+    /// and makes it plain; bytes are immutable once exposed, so later
+    /// crossings reuse the adopted value).
+    Bytes,
+    /// A list, whose prefix has a [`ListPart`] before it.
+    List,
+    /// A **list** whose prefix [`MirrorPrefix::obj`] has been seeded from the
+    /// authoritative inline `ob_item` buffer (RFC 0047, wave 5). The first
+    /// [`native_of`] read-back of a [`Self::List`] reconstructs the prefix
+    /// list from `ob_item`, capturing a C-built list (`PyList_New` + the
+    /// `PyList_SET_ITEM` macro, e.g. numpy's `__cpu_dispatch__`), and makes
+    /// it one of these. Thereafter the prefix list is the shared,
+    /// identity-stable source of truth, so a Python-side mutation of a
+    /// C-resident `cdef public list` (pandas'
+    /// `BlockManager.axes[0] = new_axis`) persists across crossings instead
+    /// of landing on a throwaway per-read reconstruction.
+    ListSynced,
+}
+
+/// What only a list's mirror keeps, right before its [`MirrorPrefix`]
+/// ([`list_part`]).
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct ListPart {
+    /// The `(ob_item digest, prefix-`Rc` fingerprint)` pair captured at
+    /// mint, when buffer and `Rc` agree by construction (RFC 0076 WS3).
+    /// A mirror that is only ever *macro*-mutated by the extension (Cython's
+    /// inlined `list.pop()` decrements `ob_size` with no C-API call) and then
+    /// freed without a C-to-VM read-back never enters `SEEDED_LISTS`, so
+    /// [`reconcile_list_from_c`] has no snapshot to compare against and the
+    /// mutation dies with the box (lxml.sax's `_element_stack.pop()`
+    /// "un-popped" on the next crossing). This mint-time pair lets the
+    /// free-path reconcile adopt the C write iff C moved and the VM side did
+    /// not.
+    pub(crate) list_mint: Option<ListAgreement>,
+    /// The digest of the `ob_item` whose elements were found to be plain
+    /// values.
+    pub(crate) plain: Option<u64>,
+    /// Where it stands in [`crate::kept`]'s row; zero for one that doesn't.
+    pub(crate) row: u32,
+    /// And where among those of them that are to be compared.
+    pub(crate) wait: u32,
+    /// Every one of the [`Self::plain`] elements' boxes is immortal or
+    /// pinned.
+    pub(crate) plain_pinned: bool,
+    /// How many of its references are those of [`crate::dictbox`]'s tables
+    /// (the largest number for any more).
+    pub(crate) kept_by_dicts: u8,
+    /// Nothing of C's has it: see [`crate::seeded::Seeded::doze`].
+    pub(crate) asleep: bool,
+    /// For one in [`crate::kept`]'s row: whether it stands among those that
+    /// aren't away.
+    pub(crate) here: bool,
+    /// The VM's list it had is by, empty, for the next time that the VM asks
+    /// (see [`crate::bare::shed`]).
+    pub(crate) husk: bool,
+    /// See [`crate::kept::worth_a_look`].
+    pub(crate) looks: u8,
+    /// How many times that was so.
+    pub(crate) sheds: u8,
+}
+
 impl MirrorPrefix {
     /// The prefix of an instance body made anew, over that of a dead one
-    /// with nothing of its own left (no buffer and no destructor): `obj` is
-    /// the instance, which the `Weak` still names.
+    /// with nothing of its own left (no buffer): `obj` is the instance, which
+    /// the `Weak` still names.
     #[inline]
     pub(crate) fn renew(&mut self, obj: Object) {
         let dead = std::mem::replace(&mut self.obj, obj);
-        debug_assert!(matches!(dead, Object::None));
-        self.list_mint = None;
-        self.plain = None;
-        self.user_data = ptr::null_mut();
-        self.str_buffer = false;
-        self.str_done = false;
-        self.bytes_buffer = false;
-        self.list_synced = false;
+        debug_assert!(matches!(dead, Object::None) && self.link.is_null());
+        self.kind = Kind::Plain;
         self.scalar_pinned = false;
         self.shared = false;
-        self.plain_pinned = false;
+    }
+
+    /// See [`Kind::Str`].
+    #[inline]
+    pub(crate) fn str_buffer(&self) -> bool {
+        matches!(self.kind, Kind::Str | Kind::StrDone)
+    }
+
+    /// See [`Kind::Bytes`].
+    #[inline]
+    pub(crate) fn bytes_buffer(&self) -> bool {
+        self.kind == Kind::Bytes
+    }
+
+    /// See [`Kind::ListSynced`]. (False for what isn't a list.)
+    #[inline]
+    pub(crate) fn list_synced(&self) -> bool {
+        self.kind == Kind::ListSynced
+    }
+
+    /// Whether there is a [`ListPart`] before this.
+    #[inline]
+    pub(crate) fn of_list(&self) -> bool {
+        matches!(self.kind, Kind::List | Kind::ListSynced)
+    }
+
+    /// Make a list's one that is or isn't [`Kind::ListSynced`].
+    #[inline]
+    pub(crate) fn set_list_synced(&mut self, synced: bool) {
+        debug_assert!(self.of_list());
+        self.kind = if synced { Kind::ListSynced } else { Kind::List };
+    }
+}
+
+/// The bytes before a list's prefix.
+const LIST_PART: usize = round_up(std::mem::size_of::<ListPart>(), BODY_ALIGN);
+
+/// The part before the prefix `pre`, which has to be a list's.
+///
+/// # Safety
+/// `pre` must be the prefix of a live mirror whose kind is a list's
+/// ([`is_faithful_list`]).
+#[inline]
+pub(crate) unsafe fn list_part(pre: *const MirrorPrefix) -> *mut ListPart {
+    debug_assert!(unsafe { (*pre).of_list() });
+    unsafe { pre.cast::<u8>().cast_mut().sub(LIST_PART).cast() }
+}
+
+/// The bytes before a [`MirrorPrefix::link`] buffer, which say how long it is.
+const LINK_HEAD: usize = BODY_ALIGN;
+
+fn link_layout(size: usize) -> Layout {
+    Layout::from_size_align(LINK_HEAD + size, BODY_ALIGN).expect("mirror buffer layout")
+}
+
+/// A buffer of `size` bytes, not filled, for a mirror's
+/// [`MirrorPrefix::link`].
+fn new_link(size: usize) -> *mut u8 {
+    // SAFETY: the layout isn't empty, and the head has room for the size.
+    unsafe {
+        let raw = alloc(link_layout(size));
+        assert!(!raw.is_null(), "mirror buffer allocation failed");
+        raw.cast::<usize>().write(size);
+        raw.add(LINK_HEAD)
+    }
+}
+
+/// How many bytes `link` has.
+///
+/// # Safety
+/// `link` must be null or [`new_link`]'s.
+#[inline]
+pub(crate) unsafe fn link_size(link: *mut c_void) -> usize {
+    if link.is_null() {
+        return 0;
+    }
+    unsafe { link.cast::<u8>().sub(LINK_HEAD).cast::<usize>().read() }
+}
+
+/// Free `link`.
+///
+/// # Safety
+/// `link` must be null or [`new_link`]'s, and not be used afterwards.
+pub(crate) unsafe fn free_link(link: *mut c_void) {
+    if !link.is_null() {
+        unsafe {
+            let layout = link_layout(link_size(link));
+            dealloc(link.cast::<u8>().sub(LINK_HEAD), layout);
+        }
+    }
+}
+
+/// The layout of a mirror whose body has `body_size` bytes, and what comes
+/// before its prefix. `None` for one that no address space has room for.
+#[inline]
+fn block_layout(body_size: usize, of_list: bool) -> Option<(Layout, usize)> {
+    let front = if of_list { LIST_PART } else { 0 };
+    let total = body_size.checked_add(front + PREFIX_SIZE)?;
+    Some((Layout::from_size_align(total, BODY_ALIGN).ok()?, front))
+}
+
+/// Memory for a mirror: its prefix, with no value yet, and a body of
+/// `body_size` bytes, whose first `zeroed` are, and whose head says that it's
+/// one reference to an object of `ty`. Null if there is none.
+fn new_block(body_size: usize, zeroed: usize, ty: *mut PyTypeObject, kind: Kind) -> *mut PyObject {
+    let of_list = matches!(kind, Kind::List | Kind::ListSynced);
+    let Some((layout, front)) = block_layout(body_size, of_list) else {
+        return ptr::null_mut();
+    };
+    let raw = unsafe { alloc(layout) };
+    if raw.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: the block is as long as its layout says.
+    unsafe {
+        if of_list {
+            raw.cast::<ListPart>().write(ListPart::default());
+        }
+        let pre = raw.add(front).cast::<MirrorPrefix>();
+        pre.write(MirrorPrefix {
+            inst: None,
+            link: ptr::null_mut(),
+            body_size,
+            magic: MIRROR_MAGIC,
+            kind,
+            scalar_pinned: false,
+            shared: false,
+            kept_before: false,
+            obj: Object::None,
+        });
+        let body = raw.add(front + PREFIX_SIZE);
+        ptr::write_bytes(body, 0, zeroed.min(body_size));
+        let body = body.cast::<PyObject>();
+        (*body).ob_refcnt = 1;
+        (*body).ob_type = ty;
+        body
+    }
+}
+
+/// Give back the memory of the mirror that has the prefix `pre`, in which
+/// nothing is left to drop.
+///
+/// # Safety
+/// `pre` must be from [`new_block`], and not be used afterwards.
+unsafe fn free_block(pre: *mut MirrorPrefix) {
+    unsafe {
+        let (layout, front) =
+            block_layout((*pre).body_size, (*pre).of_list()).expect("mirror layout");
+        dealloc(pre.cast::<u8>().sub(front), layout);
+    }
+}
+
+/// The kind that a new mirror of an object of `ty` is.
+#[inline]
+fn kind_for(ty: *mut PyTypeObject) -> Kind {
+    if std::ptr::eq(ty, types::PyList_Type.as_ptr())
+        || unsafe { (*ty).tp_flags } & layout::tpflags::LIST_SUBCLASS != 0
+    {
+        Kind::List
+    } else {
+        Kind::Plain
     }
 }
 
 /// Sentinel stamped into every [`MirrorPrefix::magic`].
-pub const MIRROR_MAGIC: u64 = 0x5742_504d_5252_5230; // "WBPMRR0"
+pub(crate) const MIRROR_MAGIC: u32 = 0xB5E7_4D21;
 
 /// Body alignment. 16 is ≥ the alignment of every faithful struct
 /// (`f64`, pointers, `Py_complex`) and keeps SIMD-friendly buffers sane.
@@ -347,6 +515,7 @@ pub const PREFIX_SIZE: usize = {
 };
 
 const _: () = {
+    assert!(PREFIX_SIZE == 48);
     // The prefix must not be larger than the reserved region, and the
     // reserved region must be a multiple of the body alignment.
     assert!(std::mem::align_of::<MirrorPrefix>() <= BODY_ALIGN);
@@ -817,7 +986,7 @@ pub(crate) unsafe fn pin_shared_bytes(p: *mut PyObject) -> bool {
     let Object::Bytes(bytes) = &pre.obj else {
         return false;
     };
-    if pre.bytes_buffer || ThinArc::strong_count(bytes) == 1 {
+    if pre.bytes_buffer() || ThinArc::strong_count(bytes) == 1 {
         return false;
     }
     let Some(key) = scalar_pin_key(&pre.obj) else {
@@ -904,48 +1073,10 @@ fn drop_dead_pin(key: Option<ScalarPinKey>) {
 /// A registered block with a zeroed body of `body_size` bytes and no value of
 /// the VM's in its prefix. The caller fills in the rest of the body.
 pub(crate) fn alloc_bare(body_size: usize, ty: *mut PyTypeObject) -> *mut PyObject {
-    let total = PREFIX_SIZE + body_size;
-    let layout = Layout::from_size_align(total, BODY_ALIGN).expect("mirror layout");
-    let raw = unsafe { alloc(layout) };
-    assert!(!raw.is_null(), "mirror allocation failed");
-    unsafe {
-        ptr::write_bytes(raw, 0, total);
-        let body = raw.add(PREFIX_SIZE) as *mut PyObject;
-        (*body).ob_refcnt = 1;
-        (*body).ob_type = ty;
-        ptr::write(
-            raw as *mut MirrorPrefix,
-            MirrorPrefix {
-                obj: Object::None,
-                inst: None,
-                user_data: ptr::null_mut(),
-                destructor: None,
-                alloc_size: total,
-                aux_ptr: ptr::null_mut(),
-                aux_size: 0,
-                str_buffer: false,
-                str_done: false,
-                bytes_buffer: false,
-                list_synced: false,
-                row: 0,
-                wait: 0,
-                scalar_pinned: false,
-                list_mint: None,
-                shared: false,
-                plain: None,
-                plain_pinned: false,
-                kept_by_dicts: 0,
-                asleep: false,
-                here: false,
-                husk: false,
-                looks: 0,
-                sheds: 0,
-                magic: MIRROR_MAGIC,
-            },
-        );
-        crate::object::register_minted(body);
-        body
-    }
+    let body = new_block(body_size, body_size, ty, kind_for(ty));
+    assert!(!body.is_null(), "mirror allocation failed");
+    crate::object::register_minted(body);
+    body
 }
 
 /// Mint a fresh faithful mirror block for `obj` (no canonical-box cache
@@ -990,67 +1121,26 @@ fn mirror_out_fresh_inner(
         _ => false,
     };
     let plan = BodyPlan::for_object(&obj);
-    let total = PREFIX_SIZE + plan.body_size;
-    let layout = Layout::from_size_align(total, BODY_ALIGN).expect("mirror layout");
-    let raw = unsafe { alloc(layout) };
-    assert!(!raw.is_null(), "mirror allocation failed");
-    unsafe { ptr::write_bytes(raw, 0, total) };
-
-    let body = unsafe { raw.add(PREFIX_SIZE) } as *mut PyObject;
-
-    // Head — written *before* the body fill so a re-entrant crossing of a
-    // self-referential list (which hands back a fresh reference to this
-    // box mid-fill) increments a live refcount instead of being clobbered.
-    // No `fill_body` lane touches `ob_refcnt`/`ob_type`.
-    unsafe {
-        (*body).ob_refcnt = 1;
-        (*body).ob_type = ty;
-    }
+    // (Its head is written *before* the body fill, so a re-entrant crossing
+    // of a self-referential list, which hands back a fresh reference to this
+    // box mid-fill, increments a live refcount instead of being clobbered.
+    // No `fill_body` lane touches `ob_refcnt`/`ob_type`.)
+    let body = new_block(plan.body_size, plan.body_size, ty, kind_for(ty));
+    assert!(!body.is_null(), "mirror allocation failed");
     if let Some(key) = list_precache_key {
         register_list_box(key, body);
     }
 
     // Allocate any out-of-line buffer (list `ob_item`) before we move
     // `obj` into the prefix, so we can still read it.
-    let mut aux_ptr: *mut u8 = ptr::null_mut();
-    let mut aux_size: usize = 0;
-    unsafe {
-        fill_body(body, ty, &obj, &plan, &mut aux_ptr, &mut aux_size);
-    }
+    let link = unsafe { fill_body(body, ty, &obj, &plan) };
 
     // Prefix (owns the native object).
-    let pre = raw as *mut MirrorPrefix;
+    let pre = unsafe { prefix_of(body) };
     unsafe {
-        ptr::write(
-            pre,
-            MirrorPrefix {
-                obj,
-                inst: None,
-                user_data: ptr::null_mut(),
-                destructor: None,
-                alloc_size: total,
-                aux_ptr,
-                aux_size,
-                str_buffer: false,
-                str_done: false,
-                bytes_buffer: false,
-                list_synced: false,
-                row: 0,
-                wait: 0,
-                scalar_pinned: false,
-                list_mint: None,
-                shared,
-                plain: None,
-                plain_pinned: false,
-                kept_by_dicts: 0,
-                asleep: false,
-                here: false,
-                husk: false,
-                looks: 0,
-                sheds: 0,
-                magic: MIRROR_MAGIC,
-            },
-        );
+        (*pre).link = link;
+        (*pre).shared = shared;
+        ptr::write(&raw mut (*pre).obj, obj);
     }
     // Capture the mint-time agreement for a VM-shared list (buffer was
     // just built *from* the `Rc`, so the two agree by construction) —
@@ -1059,7 +1149,7 @@ fn mirror_out_fresh_inner(
     if let Object::List(rc) = unsafe { &(*pre).obj } {
         let c = unsafe { list_ptr_snapshot(body) };
         let fp = digest_objects(rc.borrow().iter());
-        unsafe { (*pre).list_mint = Some((c, fp)) };
+        unsafe { (*list_part(pre)).list_mint = Some((c, fp)) };
     }
     crate::object::register_minted(body);
     if list_precache_key.is_some() {
@@ -1085,13 +1175,8 @@ pub fn alloc_instance_body(
     weak: weavepy_vm::sync::Weak<weavepy_vm::types::PyInstance>,
 ) -> *mut PyObject {
     let body_bytes = body_bytes.max(std::mem::size_of::<PyObject>());
-    let total = PREFIX_SIZE + body_bytes;
-    let layout = Layout::from_size_align(total, BODY_ALIGN).expect("instance body layout");
-    let raw = unsafe { alloc(layout) };
-    assert!(!raw.is_null(), "instance body allocation failed");
-    unsafe { ptr::write_bytes(raw, 0, total) };
-
-    let body = unsafe { raw.add(PREFIX_SIZE) } as *mut PyObject;
+    let body = new_block(body_bytes, body_bytes, ty, kind_for(ty));
+    assert!(!body.is_null(), "instance body allocation failed");
     if body_trace_enabled() && crate::object::is_weavepy_owned(body) {
         let tn = unsafe { crate::object::debug_type_name(body) };
         eprintln!(
@@ -1099,43 +1184,8 @@ pub fn alloc_instance_body(
             body as usize, tn
         );
     }
-    unsafe {
-        (*body).ob_refcnt = 1;
-        (*body).ob_type = ty;
-    }
-    let pre = raw as *mut MirrorPrefix;
-    unsafe {
-        ptr::write(
-            pre,
-            MirrorPrefix {
-                obj: Object::None,
-                inst: Some(weak),
-                user_data: ptr::null_mut(),
-                destructor: None,
-                alloc_size: total,
-                aux_ptr: ptr::null_mut(),
-                aux_size: 0,
-                str_buffer: false,
-                str_done: false,
-                bytes_buffer: false,
-                list_synced: false,
-                row: 0,
-                wait: 0,
-                scalar_pinned: false,
-                list_mint: None,
-                shared: false,
-                plain: None,
-                plain_pinned: false,
-                kept_by_dicts: 0,
-                asleep: false,
-                here: false,
-                husk: false,
-                looks: 0,
-                sheds: 0,
-                magic: MIRROR_MAGIC,
-            },
-        );
-    }
+    let pre = unsafe { prefix_of(body) };
+    unsafe { (*pre).inst = Some(weak) };
     crate::object::register_minted(body);
     if body_trace_enabled() {
         let tn = unsafe { crate::object::debug_type_name(body) };
@@ -1228,17 +1278,6 @@ pub unsafe fn free_instance_body(p: *mut PyObject) {
     }
     crate::object::unregister_minted(p);
     let pre = unsafe { prefix_of(p) };
-    if let Some(d) = unsafe { (*pre).destructor } {
-        unsafe { d(p) };
-    }
-    let alloc_size = unsafe { (*pre).alloc_size };
-    let of_list = unsafe { (*(*p).ob_type).tp_flags } & layout::tpflags::LIST_SUBCLASS != 0
-        && unsafe { is_faithful_list(p) };
-    if of_list {
-        unsafe { settle_slots(p) };
-    }
-    let aux_ptr = unsafe { (*pre).aux_ptr };
-    let aux_size = unsafe { (*pre).aux_size };
     // RFC 0047 (wave 5): a **container body** (list/tuple-subclass
     // instance) owns one reference per element — a list body's occupants
     // live in the out-of-line aux `ob_item` buffer, a tuple body's in the
@@ -1252,21 +1291,7 @@ pub unsafe fn free_instance_body(p: *mut PyObject) {
         // matching reconcile in [`free_mirror`] (RFC 0076 WS3).
         unsafe { reconcile_list_from_c(p) };
         unregister_seeded_list(p);
-        if !aux_ptr.is_null() && aux_size > 0 {
-            // Live prefix only (`ob_size`), like CPython's `list_dealloc`:
-            // the allocated tail can hold stale pointers a shrinking
-            // mutation (Cython's inlined `pop()`) left behind — see the
-            // matching sweep in [`free_mirror`].
-            let cap = (aux_size / std::mem::size_of::<*mut PyObject>()) as isize;
-            let live = unsafe { (*(p as *const layout::PyVarObject)).ob_size }.clamp(0, cap);
-            let slots = aux_ptr as *mut *mut PyObject;
-            for i in 0..live {
-                let elem = unsafe { *slots.offset(i) };
-                if !elem.is_null() {
-                    unsafe { crate::object::Py_DecRef(elem) };
-                }
-            }
-        }
+        unsafe { release_list_items(p) };
     } else if unsafe { is_faithful_tuple(p) } {
         let vo = p as *const layout::PyVarObject;
         let n = unsafe { (*vo).ob_size };
@@ -1284,9 +1309,10 @@ pub unsafe fn free_instance_body(p: *mut PyObject) {
     // Drop the prefix in place (`obj` is None; the `Weak` back-reference
     // decrements the instance's weak count) before releasing the block.
     unsafe { ptr::drop_in_place(pre) };
-    unsafe { free_aux(aux_ptr, aux_size, of_list) };
-    let layout = Layout::from_size_align(alloc_size, BODY_ALIGN).expect("instance body layout");
-    unsafe { dealloc(pre as *mut u8, layout) };
+    unsafe {
+        free_link((*pre).link);
+        free_block(pre);
+    }
 }
 
 /// Pack a faithful `PyListObject` layout into a freshly-allocated
@@ -1330,11 +1356,10 @@ pub(crate) unsafe fn pack_list_subclass_body(body: *mut PyObject) {
         unsafe {
             (*lo).ob_item = slots;
             (*lo).allocated = n as PySsizeT;
-            settle_slots(body);
         }
     }
     let pre = unsafe { prefix_of(body) };
-    unsafe { (*pre).list_synced = true };
+    unsafe { (*pre).set_list_synced(true) };
     register_seeded_list(body);
 }
 
@@ -1409,7 +1434,7 @@ pub unsafe fn native_of(p: *mut PyObject) -> Object {
         // list payload before handing the instance back. `list_synced` is
         // only ever set on a packed list body, so ordinary instance bodies
         // skip this entirely.
-        if unsafe { (*pre).list_synced } {
+        if unsafe { (*pre).list_synced() } {
             unsafe { reconcile_list_from_c(p) };
         }
         return Object::Instance(inst);
@@ -1451,7 +1476,7 @@ pub unsafe fn native_of(p: *mut PyObject) -> Object {
     // dropped the column (`KeyError: 'c'`).
     if std::ptr::eq(ty, types::PyList_Type.as_ptr()) {
         let pre = unsafe { prefix_of(p) };
-        if !unsafe { (*pre).list_synced } {
+        if !unsafe { (*pre).list_synced() } {
             // (As a rule, neither is needed: see `list_in_row`.)
             if unsafe { list_in_row(p) } {
                 return unsafe { (*pre).obj.clone() };
@@ -1478,7 +1503,7 @@ pub unsafe fn native_of(p: *mut PyObject) -> Object {
             // `SEEDED_LISTS`) and resolves to the shared prefix `Rc`, which
             // is exactly the identity `l[0] is l` requires.
             unsafe {
-                (*pre).list_synced = true;
+                (*pre).set_list_synced(true);
             }
             unsafe { own_vm_list(p) };
             // C hasn't written to the mirror of a VM's list: there's nothing
@@ -1525,7 +1550,7 @@ pub unsafe fn native_of(p: *mut PyObject) -> Object {
     // rather than the staged prefix object, which would be stale. A normal
     // str mirror (`str_buffer == false`) is never mutated in place, so its
     // prefix object stays authoritative (and avoids a per-crossing rebuild).
-    if unsafe { (*pre).str_buffer } {
+    if unsafe { (*pre).str_buffer() } {
         return unsafe { read_str_again(p) };
     }
     // A buffer-authoritative bytes mirror (`PyBytes_FromStringAndSize(NULL,
@@ -1533,12 +1558,12 @@ pub unsafe fn native_of(p: *mut PyObject) -> Object {
     // minting (orjson's `dumps`), so adopt `ob_sval` into the prefix on the
     // first crossing. Bytes are immutable once exposed to Python, so the
     // adopted value stays authoritative afterwards.
-    if unsafe { (*pre).bytes_buffer } {
+    if unsafe { (*pre).bytes_buffer() } {
         if let Some(v) = unsafe { read_bytes_value(p) } {
             let rc: SharedSlice<u8> = v.into();
             unsafe {
                 (*pre).obj = Object::Bytes(rc);
-                (*pre).bytes_buffer = false;
+                (*pre).kind = Kind::Plain;
             }
         }
     }
@@ -1791,7 +1816,7 @@ unsafe fn sync_container(p: *mut PyObject) {
         // [`flush_seeded_lists`] before the extension's next inlined
         // `PyList_GET_ITEM`/`Py_SIZE` macro read — so re-publish this one
         // list here, if it was written in.
-        let agrees = !unsafe { (*prefix_of(p)).list_synced }
+        let agrees = !unsafe { (*prefix_of(p)).list_synced() }
             || SEEDED_LISTS.lock().is_ok_and(|g| {
                 // SAFETY: a list's mirror.
                 g.as_ref()
@@ -1865,9 +1890,9 @@ unsafe fn tuple_native_shared(p: *mut PyObject) -> Object {
     let to = p as *const layout::PyTupleObject;
     let base = ptr::addr_of!((*to).ob_item) as *const *mut PyObject;
     let want = n * std::mem::size_of::<*mut PyObject>();
-    let snap = unsafe { (*pre).aux_ptr } as *const *mut PyObject;
+    let snap = unsafe { (*pre).link } as *const *mut PyObject;
     if !snap.is_null()
-        && unsafe { (*pre).aux_size } == want
+        && unsafe { link_size((*pre).link) } == want
         && matches!(unsafe { &(*pre).obj }, Object::Tuple(_))
         && unsafe { std::slice::from_raw_parts(base, n) == std::slice::from_raw_parts(snap, n) }
     {
@@ -1888,30 +1913,20 @@ unsafe fn tuple_native_shared(p: *mut PyObject) -> Object {
         // and replayed the stale converted tuple (ABA), silently packing
         // every item at the first offset. Owning the pointers pins them, so
         // a recycled address can never masquerade as an unchanged slot.
-        if !(*pre).aux_ptr.is_null() && (*pre).aux_size > 0 {
-            let old_n = (*pre).aux_size / std::mem::size_of::<*mut PyObject>();
-            let old_slots = (*pre).aux_ptr as *mut *mut PyObject;
-            for i in 0..old_n {
-                let e = *old_slots.add(i);
-                if !e.is_null() {
-                    crate::object::Py_DecRef(e);
-                }
+        let old_n = link_size((*pre).link) / std::mem::size_of::<*mut PyObject>();
+        let old_slots = (*pre).link as *mut *mut PyObject;
+        for i in 0..old_n {
+            let e = *old_slots.add(i);
+            if !e.is_null() {
+                crate::object::Py_DecRef(e);
             }
         }
-        if (*pre).aux_ptr.is_null() || (*pre).aux_size != want {
-            if !(*pre).aux_ptr.is_null() && (*pre).aux_size > 0 {
-                let old_layout =
-                    Layout::from_size_align((*pre).aux_size, BODY_ALIGN).expect("aux layout");
-                dealloc((*pre).aux_ptr, old_layout);
-            }
-            let buf_layout = Layout::from_size_align(want, BODY_ALIGN).expect("tuple seed layout");
-            let buf = alloc(buf_layout);
-            assert!(!buf.is_null(), "tuple seed allocation failed");
-            (*pre).aux_ptr = buf;
-            (*pre).aux_size = want;
+        if link_size((*pre).link) != want {
+            free_link((*pre).link);
+            (*pre).link = new_link(want).cast();
         }
-        ptr::copy_nonoverlapping(base as *const u8, (*pre).aux_ptr, want);
-        let slots = (*pre).aux_ptr as *mut *mut PyObject;
+        ptr::copy_nonoverlapping(base as *const u8, (*pre).link.cast(), want);
+        let slots = (*pre).link as *mut *mut PyObject;
         for i in 0..n {
             let e = *slots.add(i);
             if !e.is_null() {
@@ -2292,7 +2307,7 @@ fn cached_list_box(key: usize) -> Option<*mut PyObject> {
 /// `p` must be a list's mirror, with its prefix intact.
 #[inline]
 pub(crate) unsafe fn wake_list(p: *mut PyObject) {
-    if unsafe { (*prefix_of(p)).asleep } {
+    if unsafe { (*list_part(prefix_of(p))).asleep } {
         if let Ok(mut g) = SEEDED_LISTS.lock() {
             if let Some(lists) = g.as_mut() {
                 unsafe { lists.wake(p) };
@@ -2325,7 +2340,7 @@ pub(crate) unsafe fn count_dict_reference(p: *mut PyObject, of: &Object, takes: 
     {
         return;
     }
-    let n = unsafe { &mut (*prefix_of(p)).kept_by_dicts };
+    let n = unsafe { &mut (*list_part(prefix_of(p))).kept_by_dicts };
     // (One that got to the top stays there.)
     if *n != u8::MAX {
         *n = if takes { *n + 1 } else { n.saturating_sub(1) };
@@ -2870,8 +2885,8 @@ pub(crate) fn dead_pin_c_refs_to(bp: *mut PyObject) -> usize {
                 n += 1;
             }
         }
-        let snap = unsafe { (*pre).aux_ptr } as *const *mut PyObject;
-        let snap_n = unsafe { (*pre).aux_size } / std::mem::size_of::<*mut PyObject>();
+        let snap = unsafe { (*pre).link } as *const *mut PyObject;
+        let snap_n = unsafe { link_size((*pre).link) } / std::mem::size_of::<*mut PyObject>();
         if !snap.is_null() {
             for i in 0..snap_n {
                 if unsafe { *snap.add(i) } == bp {
@@ -2915,7 +2930,7 @@ type ListAgreement = ((u64, usize), (u64, usize));
 /// # Safety
 /// `p` must satisfy [`is_faithful_list`].
 unsafe fn unwritten_list(p: *mut PyObject) -> Option<ListAgreement> {
-    let agreed = unsafe { (*prefix_of(p)).list_mint }?;
+    let agreed = unsafe { (*list_part(prefix_of(p))).list_mint }?;
     (unsafe { list_ptr_snapshot(p) } == agreed.0).then_some(agreed)
 }
 
@@ -2970,9 +2985,9 @@ unsafe fn note_c_agreement(p: *mut PyObject) {
     }
     // Keep the never-registered baseline current too (see `list_mint`).
     let pre = unsafe { prefix_of(p) };
-    if unsafe { (*pre).list_mint.is_some() } {
+    if unsafe { (*list_part(pre)).list_mint.is_some() } {
         if let Some(fp) = fp {
-            unsafe { (*pre).list_mint = Some((cur, fp)) };
+            unsafe { (*list_part(pre)).list_mint = Some((cur, fp)) };
         }
     }
 }
@@ -2994,14 +3009,14 @@ unsafe fn amend_item(p: *mut PyObject, n: usize, c: u64, vm: u64) -> bool {
             if let Some(fp) = &mut st.rc_fp {
                 fp.0 = fp.0.wrapping_add(vm);
             }
-            if let Some((c_mint, vm_mint)) = unsafe { &mut (*prefix_of(p)).list_mint } {
+            if let Some((c_mint, vm_mint)) = unsafe { &mut (*list_part(prefix_of(p))).list_mint } {
                 c_mint.0 = c_mint.0.wrapping_add(c);
                 vm_mint.0 = vm_mint.0.wrapping_add(vm);
             }
             return true;
         }
     }
-    let Some((c_mint, vm_mint)) = (unsafe { &mut (*prefix_of(p)).list_mint }) else {
+    let Some((c_mint, vm_mint)) = (unsafe { &mut (*list_part(prefix_of(p))).list_mint }) else {
         return false;
     };
     if c_mint.1 != n || vm_mint.1 != n {
@@ -3024,7 +3039,7 @@ unsafe fn agreed_length(p: *mut PyObject) -> Option<usize> {
                 .then_some(st.c_ptrs.1);
         }
     }
-    let (c, vm) = unsafe { (*prefix_of(p)).list_mint }?;
+    let (c, vm) = unsafe { (*list_part(prefix_of(p))).list_mint }?;
     (c.1 == vm.1).then_some(c.1)
 }
 
@@ -3045,7 +3060,7 @@ unsafe fn amend_agreement(p: *mut PyObject, longer: usize, c_adds: u64, vm_adds:
             }
         }
     }
-    if let Some((c, vm)) = unsafe { &mut (*prefix_of(p)).list_mint } {
+    if let Some((c, vm)) = unsafe { &mut (*list_part(prefix_of(p))).list_mint } {
         amend(c, c_adds);
         amend(vm, vm_adds);
     }
@@ -3118,11 +3133,11 @@ unsafe fn list_rc_of(
 /// `p` must satisfy [`is_faithful_list`].
 unsafe fn reconcile_list_from_c(p: *mut PyObject) -> bool {
     if SEEDED_LIST_COUNT.load(Ordering::Relaxed) == 0
-        && unsafe { (*prefix_of(p)).list_mint.is_none() }
+        && unsafe { (*list_part(prefix_of(p))).list_mint.is_none() }
     {
         return false;
     }
-    if unsafe { (*prefix_of(p)).list_synced } {
+    if unsafe { (*prefix_of(p)).list_synced() } {
         let agrees = match SEEDED_LISTS.lock() {
             Ok(mut g) => g.as_mut().and_then(|m| unsafe { m.asked_for(p) }),
             Err(()) => return false,
@@ -3143,7 +3158,9 @@ unsafe fn reconcile_list_from_c(p: *mut PyObject) -> bool {
     let cur = unsafe { list_ptr_snapshot(p) };
     // (One that stands in `kept`'s row isn't registered.)
     let pre = unsafe { &*prefix_of(p) };
-    if pre.row != 0 && pre.list_mint.is_some_and(|(c, _)| c == cur) {
+    if unsafe { (*list_part(pre)).row } != 0
+        && unsafe { (*list_part(pre)).list_mint }.is_some_and(|(c, _)| c == cur)
+    {
         return false;
     }
     // Cheap gate: an unchanged buffer means C wrote nothing; the `Rc`
@@ -3165,7 +3182,7 @@ unsafe fn reconcile_list_from_c(p: *mut PyObject) -> bool {
         // per-event `_element_stack` crossing) is this exact shape
         // (RFC 0076 WS3).
         let pre = unsafe { prefix_of(p) };
-        if let Some((mint_c, mint_fp)) = unsafe { (*pre).list_mint } {
+        if let Some((mint_c, mint_fp)) = unsafe { (*list_part(pre)).list_mint } {
             if cur != mint_c {
                 if let Some(rc) = unsafe { list_rc_of(p) } {
                     let rc_now = digest_objects(rc.borrow().iter());
@@ -3176,7 +3193,7 @@ unsafe fn reconcile_list_from_c(p: *mut PyObject) -> bool {
                         // (As in `adopt_appended`.)
                         let watched = rc.unwatch();
                         let old = std::mem::replace(&mut *rc.borrow_mut(), adopted);
-                        unsafe { (*pre).list_mint = Some((cur, now)) };
+                        unsafe { (*list_part(pre)).list_mint = Some((cur, now)) };
                         if watched {
                             rc.watch();
                         }
@@ -3297,7 +3314,7 @@ pub(crate) unsafe fn adopt_appended(p: *mut PyObject, alone: bool) -> bool {
         Err(()) => return false,
     };
     let seeded = noted.is_some();
-    let Some((c, vm)) = noted.unwrap_or(unsafe { (*prefix_of(p)).list_mint }) else {
+    let Some((c, vm)) = noted.unwrap_or(unsafe { (*list_part(prefix_of(p))).list_mint }) else {
         return false;
     };
     let had = c.1;
@@ -3339,7 +3356,7 @@ pub(crate) unsafe fn adopt_appended(p: *mut PyObject, alone: bool) -> bool {
     let (c, vm) = ((h, now), (fp, now));
     let (mut known, mut loose) = (false, false);
     if done && !seeded {
-        unsafe { (*prefix_of(p)).list_mint = Some((c, vm)) };
+        unsafe { (*list_part(prefix_of(p))).list_mint = Some((c, vm)) };
     } else if done {
         if let (Ok(mut g), Ok(items)) = (SEEDED_LISTS.lock(), rc.try_borrow()) {
             if let Some(map) = g.as_mut() {
@@ -3662,16 +3679,15 @@ pub(crate) unsafe fn shed_in_call() {
 /// it, which it was made of, is as it was then.
 ///
 /// # Safety
-/// `p` must be a mirror.
+/// `p` must be a list's mirror.
 pub(crate) unsafe fn is_of_c_alone(p: *mut PyObject) -> bool {
     let pre = unsafe { &*prefix_of(p) };
-    let (Object::List(rc), Some((c, vm))) = (&pre.obj, pre.list_mint) else {
+    let (Object::List(rc), Some((c, vm))) = (&pre.obj, unsafe { (*list_part(pre)).list_mint })
+    else {
         return false;
     };
-    pre.kept_by_dicts == 0
-        && !pre.list_synced
-        && pre.destructor.is_none()
-        && pre.user_data.is_null()
+    (unsafe { (*list_part(pre)).kept_by_dicts }) == 0
+        && !pre.list_synced()
         && unsafe { (*p).ob_refcnt } > 0
         && weavepy_vm::sync::Rc::strong_count(rc) == 1
         && std::ptr::eq(unsafe { (*p).ob_type }, types::PyList_Type.as_ptr())
@@ -3761,7 +3777,7 @@ unsafe fn sync_held_list(p: *mut PyObject) {
 /// # Safety
 /// As [`sync_list_ob_item`]'s.
 unsafe fn patch_list(p: *mut PyObject) -> bool {
-    if !unsafe { is_faithful_list(p) } || !unsafe { (*prefix_of(p)).list_synced } {
+    if !unsafe { is_faithful_list(p) } || !unsafe { (*prefix_of(p)).list_synced() } {
         return false;
     }
     let Some(rc) = (unsafe { list_rc_of(p) }) else {
@@ -3817,7 +3833,7 @@ unsafe fn patch_list(p: *mut PyObject) -> bool {
     if let Ok(mut g) = SEEDED_LISTS.lock() {
         if let Some(lists) = g.as_mut() {
             if let Some(agreed) = unsafe { lists.patched(p, n, &changed, c) } {
-                let mint = unsafe { &mut (*prefix_of(p)).list_mint };
+                let mint = unsafe { &mut (*list_part(prefix_of(p))).list_mint };
                 if mint.is_some() {
                     *mint = Some(agreed);
                 }
@@ -3844,7 +3860,7 @@ unsafe fn sync_whole_list(p: *mut PyObject) {
     let pre = unsafe { prefix_of(p) };
     // Never seeded ⇒ the C buffer is authoritative (a `PyList_New` +
     // `PyList_SET_ITEM` build the VM has not yet read back); leave it.
-    if !unsafe { (*pre).list_synced } {
+    if !unsafe { (*pre).list_synced() } {
         return;
     }
     // RFC 0069 WS5: publishing the elements below crosses each of them
@@ -3977,8 +3993,8 @@ unsafe fn sync_whole_list(p: *mut PyObject) {
     // leaving the stale pre-publish snapshot there would make the *next*
     // C macro write look like a two-sided divergence (both `cur != mint_c`
     // and `rc != mint_fp`) and be skipped.
-    if unsafe { (*pre).list_mint.is_some() } {
-        unsafe { (*pre).list_mint = Some((c_ptrs, fp)) };
+    if unsafe { (*list_part(pre)).list_mint.is_some() } {
+        unsafe { (*list_part(pre)).list_mint = Some((c_ptrs, fp)) };
     }
 }
 
@@ -3999,8 +4015,8 @@ unsafe fn box_holds(q: *mut PyObject, value: &Object) -> bool {
     }
     let pre = unsafe { &*prefix_of(q) };
     (pre.scalar_pinned || !arg_pin_active())
-        && !pre.str_buffer
-        && !pre.bytes_buffer
+        && !pre.str_buffer()
+        && !pre.bytes_buffer()
         && pre.obj.is_same(value)
 }
 
@@ -4022,9 +4038,9 @@ pub(crate) fn is_leaf_type(ty: *mut PyTypeObject) -> bool {
 /// `p` must satisfy [`is_faithful_list`], with its prefix intact.
 pub(crate) unsafe fn detach_list(p: *mut PyObject) {
     let pre = unsafe { prefix_of(p) };
-    if unsafe { (*pre).list_synced } {
+    if unsafe { (*pre).list_synced() } {
         unregister_seeded_list(p);
-        unsafe { (*pre).list_synced = false };
+        unsafe { (*pre).set_list_synced(false) };
     }
     unsafe { unregister_list_box(p) };
     unwatch_list(p);
@@ -4037,11 +4053,11 @@ pub(crate) unsafe fn detach_list(p: *mut PyObject) {
 /// `p` must satisfy [`is_faithful_list`], with its prefix intact.
 pub(crate) unsafe fn republish_list(p: *mut PyObject) {
     let pre = unsafe { prefix_of(p) };
-    unsafe { (*pre).list_synced = true };
+    unsafe { (*pre).set_list_synced(true) };
     register_seeded_list(p);
     unsafe { sync_list_ob_item(p) };
     unregister_seeded_list(p);
-    unsafe { (*pre).list_synced = false };
+    unsafe { (*pre).set_list_synced(false) };
 }
 
 /// Re-sync every seeded faithful list mirror's `ob_item` from its prefix
@@ -4066,10 +4082,11 @@ pub(crate) fn seeded_lists() -> usize {
 /// struct. The VM's list is watched if not, which `None` says can't be done.
 ///
 /// # Safety
-/// `p` must be a mirror.
+/// `p` must be a list's mirror.
 pub(crate) unsafe fn made_list_changed(p: *mut PyObject) -> Option<bool> {
     let pre = unsafe { &*prefix_of(p) };
-    let (Object::List(rc), Some((_, agreed))) = (&pre.obj, pre.list_mint) else {
+    let (Object::List(rc), Some((_, agreed))) = (&pre.obj, unsafe { (*list_part(pre)).list_mint })
+    else {
         return Some(false);
     };
     if !unsafe { is_faithful_list(p) } {
@@ -4128,7 +4145,8 @@ pub(crate) unsafe fn adopt_if_written(p: *mut PyObject) {
 /// # Safety
 /// `p` must be a mirror.
 pub(crate) unsafe fn made_longer(p: *mut PyObject) -> bool {
-    unsafe { (*prefix_of(p)).list_mint }.is_some_and(|(c, _)| unsafe { list_len(p) } > c.1)
+    unsafe { (*list_part(prefix_of(p))).list_mint }
+        .is_some_and(|(c, _)| unsafe { list_len(p) } > c.1)
 }
 
 /// Adopt what C wrote in the seeded lists, but for those that are away from
@@ -4313,7 +4331,7 @@ unsafe fn flush_changed_lists(c: usize) {
 /// its list, since the two were last made to agree. One that they still
 /// agree on is settled.
 unsafe fn list_changed(lists: &mut Seeded, p: *mut PyObject) -> bool {
-    if !unsafe { is_faithful_list(p) } || !unsafe { (*prefix_of(p)).list_synced } {
+    if !unsafe { is_faithful_list(p) } || !unsafe { (*prefix_of(p)).list_synced() } {
         return false;
     }
     let Some((c_ptrs, rc_fp)) = lists.get(p as usize).map(|st| (st.c_ptrs, st.rc_fp)) else {
@@ -4494,10 +4512,10 @@ pub fn watch_list_for_macro_reads(p: *mut PyObject) {
 /// `p` must satisfy [`is_faithful_list`].
 pub(crate) unsafe fn watch_list_if_agreed(p: *mut PyObject) -> bool {
     let pre = unsafe { prefix_of(p) };
-    if unsafe { (*pre).list_synced } {
+    if unsafe { (*pre).list_synced() } {
         return list_watched(p);
     }
-    if unsafe { (*pre).list_mint.is_none() } {
+    if unsafe { (*list_part(pre)).list_mint.is_none() } {
         return false;
     }
     watch_list_for_macro_reads(p);
@@ -4508,12 +4526,12 @@ pub(crate) unsafe fn watch_list_if_agreed(p: *mut PyObject) -> bool {
 /// is adopted, and what the VM did to it is the next sync's to publish.
 pub(crate) unsafe fn seed_list_as_made(p: *mut PyObject) {
     let pre = unsafe { prefix_of(p) };
-    if unsafe { (*pre).list_synced } {
+    if unsafe { (*pre).list_synced() } {
         return;
     }
     unsafe { reconcile_list_from_c(p) };
-    if let Some(agreed) = unsafe { (*pre).list_mint } {
-        unsafe { (*pre).list_synced = true };
+    if let Some(agreed) = unsafe { (*list_part(pre)).list_mint } {
+        unsafe { (*pre).set_list_synced(true) };
         note_seeded_list(p, agreed);
     }
 }
@@ -4754,7 +4772,7 @@ unsafe fn reconcile_within_rest(p: *mut PyObject) {
 /// `p` must be an exact `list`'s mirror.
 unsafe fn list_in_row(p: *mut PyObject) -> bool {
     let pre = unsafe { prefix_of(p) };
-    if unsafe { (*pre).row != 0 && (*pre).list_mint.is_some() } {
+    if unsafe { (*list_part(pre)).row != 0 && (*list_part(pre)).list_mint.is_some() } {
         if !unsafe { is_away(p) } {
             unsafe { reconcile_list_from_c(p) };
         }
@@ -4765,7 +4783,7 @@ unsafe fn list_in_row(p: *mut PyObject) -> bool {
         return false;
     }
     // (It may have itself in it: see below.)
-    unsafe { (*pre).list_synced = true };
+    unsafe { (*pre).set_list_synced(true) };
     unsafe { own_vm_list(p) };
     let items = unsafe { read_list_vec(p) };
     let vm = digest_objects(items.iter());
@@ -4773,9 +4791,9 @@ unsafe fn list_in_row(p: *mut PyObject) -> bool {
     if let Object::List(rc) = unsafe { &(*pre).obj } {
         *rc.borrow_mut() = items;
     }
-    unsafe { (*pre).list_synced = false };
-    unsafe { (*pre).list_mint = Some((c, vm)) };
-    if unsafe { (*pre).row } == 0 {
+    unsafe { (*pre).set_list_synced(false) };
+    unsafe { (*list_part(pre)).list_mint = Some((c, vm)) };
+    if unsafe { (*list_part(pre)).row } == 0 {
         return false;
     }
     if matches!(unsafe { &(*pre).obj }, Object::List(rc) if rc.watch()) {
@@ -4886,7 +4904,7 @@ pub unsafe fn is_str_buffer(p: *mut PyObject) -> bool {
     if head.ob_type.is_null() || !std::ptr::eq(head.ob_type, types::PyUnicode_Type.as_ptr()) {
         return false;
     }
-    unsafe { (*prefix_of(p)).str_buffer }
+    unsafe { (*prefix_of(p)).str_buffer() }
 }
 
 /// `(kind, ascii, length, data)` for a unicode mirror that carries a
@@ -4933,10 +4951,10 @@ unsafe fn read_str_again(p: *mut PyObject) -> Object {
         }
     }
     let now = unsafe { read_str(p) };
-    if unsafe { (*pre).str_done } {
+    if unsafe { (*pre).kind == Kind::StrDone } {
         unsafe {
             (*pre).obj = now.clone();
-            (*pre).str_buffer = false;
+            (*pre).kind = Kind::Plain;
         }
         return now;
     }
@@ -5110,29 +5128,15 @@ fn unicode_mirror(len: usize, maxchar: u32, done: bool) -> *mut PyObject {
         }
     };
     let body_size = round_up(raw_body, 8);
-    let total = match body_size.checked_add(PREFIX_SIZE) {
-        Some(t) if t <= isize::MAX as usize => t,
-        _ => return ptr::null_mut(),
-    };
-    let layout = match Layout::from_size_align(total, BODY_ALIGN) {
-        Ok(l) => l,
-        Err(_) => return ptr::null_mut(),
-    };
-    let raw = unsafe { alloc(layout) };
-    if raw.is_null() {
+    let ty = types::PyUnicode_Type.as_ptr();
+    let whose = if done { Kind::StrDone } else { Kind::Str };
+    let body = new_block(body_size, data_off, ty, whose);
+    if body.is_null() {
         return ptr::null_mut();
     }
-    // SAFETY: the head, and the null at the end, of a block with both.
+    // SAFETY: the null at the end, of a block with one.
+    unsafe { ptr::write_bytes(body.cast::<u8>().add(data_off + len * width), 0, width) };
     unsafe {
-        ptr::write_bytes(raw, 0, PREFIX_SIZE + data_off);
-        ptr::write_bytes(raw.add(PREFIX_SIZE + data_off + len * width), 0, width);
-    }
-
-    let body = unsafe { raw.add(PREFIX_SIZE) } as *mut PyObject;
-    let ty = types::PyUnicode_Type.as_ptr();
-    unsafe {
-        (*body).ob_refcnt = 1;
-        (*body).ob_type = ty;
         let ao = body as *mut layout::PyASCIIObject;
         (*ao).length = len as PySsizeT;
         (*ao).hash = -1;
@@ -5140,39 +5144,6 @@ fn unicode_mirror(len: usize, maxchar: u32, done: bool) -> *mut PyObject {
         // utf8/utf8_length (compact non-ASCII) stay zeroed by the wipe.
     }
 
-    let pre = raw as *mut MirrorPrefix;
-    unsafe {
-        ptr::write(
-            pre,
-            MirrorPrefix {
-                obj: Object::None,
-                inst: None,
-                user_data: ptr::null_mut(),
-                destructor: None,
-                alloc_size: total,
-                aux_ptr: ptr::null_mut(),
-                aux_size: 0,
-                str_buffer: true,
-                str_done: done,
-                bytes_buffer: false,
-                list_synced: false,
-                row: 0,
-                wait: 0,
-                scalar_pinned: false,
-                list_mint: None,
-                shared: false,
-                plain: None,
-                plain_pinned: false,
-                kept_by_dicts: 0,
-                asleep: false,
-                here: false,
-                husk: false,
-                looks: 0,
-                sheds: 0,
-                magic: MIRROR_MAGIC,
-            },
-        );
-    }
     crate::object::register_minted(body);
     body
 }
@@ -5356,7 +5327,7 @@ pub(crate) unsafe fn list_item_now(p: *mut PyObject, i: usize) -> Option<*mut Py
                 && crate::object::is_weavepy_owned(q)
                 && unsafe {
                     let pre = &*prefix_of(q);
-                    !pre.str_buffer && !pre.bytes_buffer && pre.obj.is_same(value)
+                    !pre.str_buffer() && !pre.bytes_buffer() && pre.obj.is_same(value)
                 }
         }
     };
@@ -5487,7 +5458,7 @@ pub(crate) unsafe fn list_splice(
                 }
             }
         }
-        if let Some((c_mint, vm_mint)) = unsafe { &mut (*prefix_of(p)).list_mint } {
+        if let Some((c_mint, vm_mint)) = unsafe { &mut (*list_part(prefix_of(p))).list_mint } {
             shift(c_mint, c);
             shift(vm_mint, vm);
         }
@@ -5575,13 +5546,13 @@ pub(crate) unsafe fn append_unicode(
         return None;
     }
     let room = |p: *mut PyObject, off: usize, width: usize| {
-        (unsafe { (*prefix_of(p)).alloc_size } - PREFIX_SIZE - off) / width
+        (unsafe { (*prefix_of(p)).body_size } - off) / width
     };
     let whole = n.checked_add(more)?.checked_add(1)?;
     let fits = (rkind, rascii) == (kind, ascii)
         || kind_maxchar(rkind, rascii) <= kind_maxchar(kind, ascii);
     let ours = unsafe {
-        (*prefix_of(left)).str_buffer
+        (*prefix_of(left)).str_buffer()
             && (*left).ob_refcnt == 1
             && (*(left as *mut layout::PyASCIIObject)).hash == -1
     };
@@ -5660,10 +5631,10 @@ pub(crate) unsafe fn append_bytes(
     let whole = n.checked_add(more)?.checked_add(1)?;
     let ours = unsafe {
         let pre = &*prefix_of(left);
-        pre.bytes_buffer
+        pre.bytes_buffer()
             && !pre.scalar_pinned
             && (*left).ob_refcnt == 1
-            && whole <= pre.alloc_size - PREFIX_SIZE - off
+            && whole <= pre.body_size - off
     };
     let to = if ours {
         left
@@ -5677,7 +5648,7 @@ pub(crate) unsafe fn append_bytes(
         }
         unsafe {
             (*to).ob_refcnt = 1;
-            (*prefix_of(to)).bytes_buffer = true;
+            (*prefix_of(to)).kind = Kind::Bytes;
             ptr::copy_nonoverlapping(data(left), data(to), n);
         }
         to
@@ -5703,35 +5674,6 @@ fn new_slots(cap: usize) -> *mut *mut PyObject {
     slots.cast()
 }
 
-/// Bring the prefix's account of a list's slots up to date with the list,
-/// whose `ob_item` and `allocated` C may have changed (see [`new_slots`]).
-///
-/// # Safety
-/// `p` must satisfy [`is_faithful_list`].
-#[inline]
-pub(crate) unsafe fn settle_slots(p: *mut PyObject) {
-    unsafe {
-        let lo = &*(p as *const layout::PyListObject);
-        let pre = &mut *prefix_of(p);
-        pre.aux_ptr = lo.ob_item.cast();
-        pre.aux_size = lo.allocated.max(0) as usize * std::mem::size_of::<*mut PyObject>();
-    }
-}
-
-/// Free a mirror's out-of-line buffer.
-///
-/// # Safety
-/// `aux` and `size` are the mirror's own, and `of_list` says whether it's a
-/// list's, settled.
-pub(crate) unsafe fn free_aux(aux: *mut u8, size: usize, of_list: bool) {
-    if of_list {
-        unsafe { crate::memory::PyMem_Free(aux.cast()) };
-    } else if !aux.is_null() && size > 0 {
-        let layout = Layout::from_size_align(size, BODY_ALIGN).expect("aux layout");
-        unsafe { dealloc(aux, layout) };
-    }
-}
-
 /// Free the buffer of the list `p`, which nothing is in.
 ///
 /// # Safety
@@ -5741,16 +5683,12 @@ pub(crate) unsafe fn drop_slots(p: *mut PyObject) {
         let lo = p.cast::<layout::PyListObject>();
         let slots = std::mem::replace(&mut (*lo).ob_item, ptr::null_mut());
         (*lo).allocated = 0;
-        settle_slots(p);
         crate::memory::PyMem_Free(slots.cast());
     }
 }
 
 /// Ensure the faithful list `p` can hold at least `min_cap` slots,
-/// (re)allocating its out-of-line `ob_item` buffer and syncing both the
-/// `PyListObject` (`ob_item` / `allocated`) and the mirror prefix's aux
-/// tracking (`aux_ptr` / `aux_size`, which [`free_mirror`] uses to
-/// release the buffer and decref its occupants). New slots are NULL.
+/// (re)allocating its out-of-line `ob_item` buffer. New slots are NULL.
 /// Returns the (possibly new) base pointer.
 ///
 /// # Safety
@@ -5780,7 +5718,6 @@ pub(crate) unsafe fn list_reserve(p: *mut PyObject, min_cap: usize) -> *mut *mut
     unsafe {
         (*lo).ob_item = new_buf;
         (*lo).allocated = new_cap as PySsizeT;
-        settle_slots(p);
     }
     new_buf
 }
@@ -5809,7 +5746,7 @@ pub(crate) unsafe fn list_reserve(p: *mut PyObject, min_cap: usize) -> *mut *mut
 /// `p` must satisfy [`is_faithful_list`].
 pub(crate) unsafe fn list_prefix_seed_once(p: *mut PyObject) {
     let pre = unsafe { prefix_of(p) };
-    if unsafe { (*pre).list_synced } {
+    if unsafe { (*pre).list_synced() } {
         return;
     }
     let rc = match unsafe { list_rc_of(p) } {
@@ -5818,14 +5755,14 @@ pub(crate) unsafe fn list_prefix_seed_once(p: *mut PyObject) {
     };
     if let Some(agreed) = unsafe { unwritten_list(p) } {
         // (What the VM did to its list since goes to the buffer first.)
-        unsafe { (*pre).list_synced = true };
+        unsafe { (*pre).set_list_synced(true) };
         note_seeded_list(p, agreed);
         unsafe { sync_list_ob_item(p) };
         return;
     }
     let cur = unsafe { read_list_vec(p) };
     *rc.borrow_mut() = cur;
-    unsafe { (*pre).list_synced = true };
+    unsafe { (*pre).set_list_synced(true) };
     register_seeded_list(p);
 }
 
@@ -5920,14 +5857,14 @@ unsafe fn append_to_both(p: *mut PyObject, item: *mut PyObject) -> bool {
         // SAFETY: a read that runs no code.
         rc.is_watched() && unsafe { rc.peek_as_it_is() }.is_some_and(|items| items.len() == n)
     };
-    let in_row = unsafe { (*pre).row != 0 && !(*pre).list_synced };
+    let in_row = unsafe { (*list_part(pre)).row != 0 && !(*pre).list_synced() };
     if !as_long(&rc) || !(in_row || crate::seeded::settles(n)) {
         return false;
     }
     let value = unsafe { crate::object::clone_object(item) };
     // (That may have run code, or asked for this very list.)
     let same = unsafe { list_size(p) }.max(0) as usize == n
-        && in_row == unsafe { (*pre).row != 0 && !(*pre).list_synced };
+        && in_row == unsafe { (*list_part(pre)).row != 0 && !(*pre).list_synced() };
     if !same || !as_long(&rc) || unsafe { agreed_length(p) } != Some(n) {
         return false;
     }
@@ -5959,7 +5896,7 @@ unsafe fn append_to_both(p: *mut PyObject, item: *mut PyObject) -> bool {
             weavepy_vm::sync::say_watched_written();
             return true;
         }
-        if let Some((c_mint, vm_mint)) = unsafe { &mut (*prefix_of(p)).list_mint } {
+        if let Some((c_mint, vm_mint)) = unsafe { &mut (*list_part(prefix_of(p))).list_mint } {
             *c_mint = (c_mint.0.wrapping_add(c), n + 1);
             *vm_mint = (vm_mint.0.wrapping_add(vm), n + 1);
         }
@@ -6153,25 +6090,16 @@ pub unsafe fn list_permute(p: *mut PyObject, ptrs: &[*mut PyObject]) {
     if let Some(rc) = unsafe { list_rc_of(p) } {
         let cur = unsafe { read_list_vec(p) };
         *rc.borrow_mut() = cur;
-        if !unsafe { (*pre).list_synced } {
-            unsafe { (*pre).list_synced = true };
+        if !unsafe { (*pre).list_synced() } {
+            unsafe { (*pre).set_list_synced(true) };
             register_seeded_list(p);
         }
     }
     unsafe { note_c_agreement(p) };
 }
 
-/// Borrow the C-side state pointer stored in the prefix.
-///
-/// # Safety
-/// `p` must satisfy [`is_mirror`].
-pub unsafe fn user_data(p: *mut PyObject) -> *mut c_void {
-    let pre = unsafe { prefix_of(p) };
-    unsafe { (*pre).user_data }
-}
-
-/// Free a mirror: run its destructor, drop the owning native object and
-/// any out-of-line buffer, then release the block.
+/// Free a mirror: drop the owning native object and any out-of-line buffer,
+/// then release the block.
 ///
 /// # Safety
 /// `p` must satisfy [`is_mirror`] and have a zero (or about-to-be-zero)
@@ -6195,19 +6123,6 @@ pub unsafe fn free_mirror(p: *mut PyObject) {
         unsafe { release_container_mirror(p) };
     }
     let pre = unsafe { prefix_of(p) };
-    if leaf {
-        if let Some(d) = unsafe { (*pre).destructor } {
-            unsafe { d(p) };
-        }
-    }
-    let alloc_size = unsafe { (*pre).alloc_size };
-    let of_list = !leaf && unsafe { is_faithful_list(p) };
-    if of_list {
-        unsafe { settle_slots(p) };
-    }
-    let aux_ptr = unsafe { (*pre).aux_ptr };
-    let aux_size = unsafe { (*pre).aux_size };
-
     // RFC 0047 (wave 5): C is dropping what may be the native object's
     // last program-visible reference (a faithful tuple/list mirror
     // decref'd inside a Cython setter — pandas' `self.blocks = new`
@@ -6223,18 +6138,25 @@ pub unsafe fn free_mirror(p: *mut PyObject) {
     // Drop the owning native object (releasing its Rc clones).
     unsafe { ptr::drop_in_place(ptr::addr_of_mut!((*pre).obj)) };
 
-    unsafe { free_aux(aux_ptr, aux_size, of_list) };
-
-    let layout = Layout::from_size_align(alloc_size, BODY_ALIGN).expect("mirror layout");
-    unsafe { dealloc(pre as *mut u8, layout) };
+    unsafe {
+        if std::ptr::eq(ty, types::PyList_Type.as_ptr()) {
+            // (As in CPython, C may have made it: see [`new_slots`].)
+            crate::memory::PyMem_Free((*p.cast::<layout::PyListObject>()).ob_item.cast());
+        } else if !std::ptr::eq(ty, types::PyDict_Type.as_ptr()) {
+            // (What a dictionary lends went before it: see
+            // `dictbox::forget_all`.)
+            free_link((*pre).link);
+        }
+        free_block(pre);
+    }
 }
 
 /// Let go of the items of the tuple's mirror `p`, whose block goes away, and of
 /// those that its snapshot holds.
 ///
 /// # Safety
-/// As [`free_mirror`]'s; `aux_ptr` and `aux_size` are the prefix's.
-unsafe fn release_tuple_items(p: *mut PyObject, aux_ptr: *mut u8, aux_size: usize) {
+/// As [`free_mirror`]'s.
+unsafe fn release_tuple_items(p: *mut PyObject) {
     // RFC 0046 (wave 4): a faithful tuple owns one reference to each inline
     // `ob_item` element (materialised on creation or stored by a stock
     // `PyTuple_SET_ITEM`), so release them before the block goes away.
@@ -6250,19 +6172,49 @@ unsafe fn release_tuple_items(p: *mut PyObject, aux_ptr: *mut u8, aux_size: usiz
     let n = unsafe { (*(p as *const layout::PyVarObject)).ob_size };
     let items = unsafe { ptr::addr_of_mut!((*(p as *mut layout::PyTupleObject)).ob_item) };
     release(items.cast(), n.max(0) as usize);
-    // The aux slot-pointer snapshot owns one reference per recorded
-    // pointer (ABA guard, see `tuple_native_shared`); release those too.
-    if !aux_ptr.is_null() {
-        release(
-            aux_ptr.cast(),
-            aux_size / std::mem::size_of::<*mut PyObject>(),
-        );
+    // The slot-pointer snapshot owns one reference per recorded pointer (ABA
+    // guard, see `tuple_native_shared`); release those too.
+    let seen = unsafe { (*prefix_of(p)).link };
+    release(
+        seen.cast(),
+        unsafe { link_size(seen) } / std::mem::size_of::<*mut PyObject>(),
+    );
+}
+
+/// Let go of the items of the list's mirror `p`, whose block goes away.
+///
+/// Only the **live prefix** (`ob_size` slots) owns references, exactly like
+/// CPython's `list_dealloc` (which walks `Py_SIZE(op)` items). The allocated
+/// tail beyond `ob_size` can hold *stale* pointers: Cython's inlined
+/// `list.pop()` fast path takes the item and shrinks `ob_size` via
+/// `__Pyx_SET_SIZE` without nulling the vacated slot (CPython never reads
+/// past `ob_size`, so it doesn't need to). Sweeping the whole buffer
+/// decref'd those popped elements a second time: uvloop's
+/// `UVProcess._init` pops the errpipe fds off `fds_to_close` while
+/// `self._errpipe_read/_write` still own them, so the double decref freed
+/// live int boxes and the transport's later `tp_traverse` visited freed
+/// memory (SIGSEGV on Linux; masked by macOS's allocator).
+///
+/// # Safety
+/// `p` must satisfy [`is_faithful_list`], and be as [`free_mirror`] says.
+unsafe fn release_list_items(p: *mut PyObject) {
+    let lo = p.cast::<layout::PyListObject>();
+    let slots = unsafe { (*lo).ob_item };
+    if slots.is_null() {
+        return;
+    }
+    let n = unsafe { (*lo).ob_base.ob_size.clamp(0, (*lo).allocated.max(0)) };
+    for i in 0..n {
+        let item = unsafe { *slots.offset(i) };
+        if !item.is_null() {
+            unsafe { crate::object::Py_DecRef(item) };
+        }
     }
 }
 
 /// The part of [`free_mirror`] that a mirror with references of its own, or
 /// with an entry in one of the canonical-box caches, needs: take it out of
-/// the caches, run its destructor and release what it refers to.
+/// the caches and release what it refers to.
 ///
 /// # Safety
 /// As [`free_mirror`]'s.
@@ -6281,9 +6233,6 @@ unsafe fn release_container_mirror(p: *mut PyObject) {
         None
     };
     if let Some(fields) = fields {
-        if let Some(d) = unsafe { (*prefix_of(p)).destructor } {
-            unsafe { d(p) };
-        }
         for field in fields {
             if !field.is_null() {
                 unsafe { crate::object::Py_DecRef(field) };
@@ -6297,12 +6246,8 @@ unsafe fn release_container_mirror(p: *mut PyObject) {
         if set && !SET_BOX_CACHE.is_empty() {
             unsafe { unregister_set_box(p) };
         }
-        let pre = unsafe { prefix_of(p) };
-        if let Some(d) = unsafe { (*pre).destructor } {
-            unsafe { d(p) };
-        }
         if !set {
-            unsafe { release_tuple_items(p, (*pre).aux_ptr, (*pre).aux_size) };
+            unsafe { release_tuple_items(p) };
         }
         return;
     }
@@ -6344,51 +6289,16 @@ unsafe fn release_container_mirror(p: *mut PyObject) {
     if !BUILTIN_BOX_CACHE.is_empty() && unsafe { is_faithful_builtin(p) } {
         unsafe { unregister_builtin_box(p) };
     }
-    let pre = unsafe { prefix_of(p) };
-    let destructor = unsafe { (*pre).destructor };
-    if let Some(d) = destructor {
-        unsafe { d(p) };
-    }
-    let of_list = unsafe { is_faithful_list(p) };
-    if of_list {
-        unsafe { settle_slots(p) };
-    }
-    let aux_ptr = unsafe { (*pre).aux_ptr };
-    let aux_size = unsafe { (*pre).aux_size };
-
     // A list's out-of-line `ob_item` (RFC 0046, wave 4) holds one owned
     // reference per element (including any a stock `PyList_SET_ITEM` stored
     // directly), so release them before freeing the buffer. Immortal
-    // singletons (None/bool) no-op. Gated on `is_faithful_list`: a faithful
-    // **memoryview** mirror (RFC 0047, wave 5) also carries an aux buffer,
-    // but its bytes are packed `shape`/`strides`/data/format — *not*
-    // `PyObject*` slots — and must never be decref'd here.
-    //
-    // Only the **live prefix** (`ob_size` slots) owns references, exactly
-    // like CPython's `list_dealloc` (which walks `Py_SIZE(op)` items). The
-    // allocated tail beyond `ob_size` can hold *stale* pointers: Cython's
-    // inlined `list.pop()` fast path takes the item and shrinks `ob_size`
-    // via `__Pyx_SET_SIZE` without nulling the vacated slot (CPython never
-    // reads past `ob_size`, so it doesn't need to). Sweeping the whole
-    // buffer by `aux_size` decref'd those popped elements a second time —
-    // uvloop's `UVProcess._init` pops the errpipe fds off `fds_to_close`
-    // while `self._errpipe_read/_write` still own them, so the double
-    // decref freed live int boxes and the transport's later `tp_traverse`
-    // visited freed memory (SIGSEGV on Linux; masked by macOS's allocator).
-    if !aux_ptr.is_null() && aux_size > 0 && of_list {
-        let cap = (aux_size / std::mem::size_of::<*mut PyObject>()) as isize;
-        let live = unsafe { (*(p as *const layout::PyVarObject)).ob_size }.clamp(0, cap);
-        let slots = aux_ptr as *mut *mut PyObject;
-        for i in 0..live {
-            let elem = unsafe { *slots.offset(i) };
-            if !elem.is_null() {
-                unsafe { crate::object::Py_DecRef(elem) };
-            }
-        }
+    // singletons (None/bool) no-op.
+    if unsafe { is_faithful_list(p) } {
+        unsafe { release_list_items(p) };
     }
 
     if unsafe { is_faithful_tuple(p) } {
-        unsafe { release_tuple_items(p, aux_ptr, aux_size) };
+        unsafe { release_tuple_items(p) };
     }
 
     // RFC 0047 (wave 5): a faithful bound method owns one reference to each
@@ -6646,8 +6556,8 @@ impl BodyPlan {
     }
 }
 
-/// Fill the faithful fields of `body` from `obj`. The head is written by
-/// the caller afterward (so `fill_body` must not depend on it).
+/// Fill the faithful fields of `body` from `obj`: the buffer that goes with
+/// it, if there is one ([`MirrorPrefix::link`]).
 ///
 /// # Safety
 /// `body` points at a zeroed block of at least `plan.body_size` bytes.
@@ -6656,9 +6566,7 @@ unsafe fn fill_body(
     _ty: *mut PyTypeObject,
     obj: &Object,
     plan: &BodyPlan,
-    aux_ptr: &mut *mut u8,
-    aux_size: &mut usize,
-) {
+) -> *mut c_void {
     match plan.kind {
         BodyKind::Float => {
             if let Object::Float(f) = obj {
@@ -6752,10 +6660,7 @@ unsafe fn fill_body(
                 // tuple pass and re-snapshots release them.
                 if !t.is_empty() {
                     let bytes = t.len() * std::mem::size_of::<*mut PyObject>();
-                    let buf_layout =
-                        Layout::from_size_align(bytes, BODY_ALIGN).expect("tuple seed layout");
-                    let buf = unsafe { alloc(buf_layout) };
-                    assert!(!buf.is_null(), "tuple seed allocation failed");
+                    let buf = new_link(bytes);
                     unsafe {
                         ptr::copy_nonoverlapping(base as *const u8, buf, bytes);
                         let slots = buf as *mut *mut PyObject;
@@ -6766,8 +6671,7 @@ unsafe fn fill_body(
                             }
                         }
                     }
-                    *aux_ptr = buf;
-                    *aux_size = bytes;
+                    return buf.cast();
                 }
             }
         }
@@ -6804,8 +6708,6 @@ unsafe fn fill_body(
                         (*lo).ob_item = slots;
                         (*lo).allocated = n as PySsizeT;
                     }
-                    *aux_ptr = slots.cast();
-                    *aux_size = n * std::mem::size_of::<*mut PyObject>();
                 }
             }
         }
@@ -6860,7 +6762,6 @@ unsafe fn fill_body(
                 // `free_mirror`'s decref a no-op.
                 unsafe { (*cf).m_self = crate::singletons::none_ptr() };
             }
-            let _ = (aux_ptr, aux_size);
         }
         BodyKind::Method => {
             // Lay a faithful `PyMethodObject` over the body and populate
@@ -6889,7 +6790,6 @@ unsafe fn fill_body(
                     (*mo).vectorcall = ptr::null_mut();
                 }
             }
-            let _ = (aux_ptr, aux_size);
         }
         BodyKind::Dict => {
             // Faithful `PyDictObject` header. Only `ma_used` (the item
@@ -6905,7 +6805,6 @@ unsafe fn fill_body(
                     (*d).ma_values = ptr::null_mut();
                 }
             }
-            let _ = (aux_ptr, aux_size);
         }
         BodyKind::Set => {
             // Faithful `PySetObject` header. `fill`/`used` are the element
@@ -6929,7 +6828,6 @@ unsafe fn fill_body(
                 (*so).finger = 0;
                 (*so).weakreflist = ptr::null_mut();
             }
-            let _ = (aux_ptr, aux_size);
         }
         BodyKind::Slice => {
             // Lay a faithful `PySliceObject` over the body and populate
@@ -6954,7 +6852,6 @@ unsafe fn fill_body(
                     (*so).step = materialise(&s.step);
                 }
             }
-            let _ = (aux_ptr, aux_size);
         }
         BodyKind::MemoryView => {
             // Lay a faithful `PyMemoryViewObject` over the body and populate
@@ -6994,10 +6891,7 @@ unsafe fn fill_body(
                 let sub_off = strides_off + ndim * ssz;
                 let fmt_off = sub_off + suboffsets.len() * ssz;
                 let total_aux = round_up(fmt_off + fmt_bytes.len() + 1, 8).max(8);
-                let aux_layout =
-                    Layout::from_size_align(total_aux, BODY_ALIGN).expect("mv aux layout");
-                let aux = unsafe { alloc(aux_layout) };
-                assert!(!aux.is_null(), "mv aux allocation failed");
+                let aux = new_link(total_aux);
                 unsafe { ptr::write_bytes(aux, 0, total_aux) };
 
                 let shape_ptr = unsafe { aux.add(shape_off) } as *mut PySsizeT;
@@ -7067,16 +6961,14 @@ unsafe fn fill_body(
                     };
                     (*mo).view.internal = ptr::null_mut();
                 }
-                *aux_ptr = aux;
-                *aux_size = total_aux;
+                return aux.cast();
             }
         }
         BodyKind::Generic => {
-            // Head-only: nothing to fill. Suppress "unused" on a list's
-            // would-be aux buffer.
-            let _ = (aux_ptr, aux_size);
+            // Head-only: nothing to fill.
         }
     }
+    ptr::null_mut()
 }
 
 /// Encode an integer's faithful `PyLongObject` body.

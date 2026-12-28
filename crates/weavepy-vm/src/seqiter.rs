@@ -8033,13 +8033,21 @@ fn map_type_cursor_pure(l: &Rc<PyLazyIter>, tuple: bool) -> Option<Object> {
     })
 }
 
-/// Whether a leaf evaluation's construction of `cls` over `args` could
-/// step an iterator (`list(z)` of a `zip`): an evaluation may still
-/// decline after the construction, and the ordinary call that then runs
-/// would find the iterator stepped. (Reference counts can't tell a fresh
-/// one: an evaluation borrows what it loads.) An adapter's construction
-/// (`zip(it, ys)`, `map(f, it)`) only holds its sources.
-pub(crate) fn leaf_ctor_steps_iterator(cls: &Rc<TypeObject>, args: &[Object]) -> bool {
+/// Whether a leaf evaluation's construction of `cls` over `args` could leave
+/// something behind: an evaluation may still decline after the construction,
+/// and the ordinary call that then runs constructs again.
+///
+/// - It could step an iterator (`list(z)` of a `zip`), which that call would
+///   find stepped. (Reference counts can't tell a fresh one: an evaluation
+///   borrows what it loads.) An adapter's construction (`zip(it, ys)`,
+///   `map(f, it)`) only holds its sources.
+/// - A weak reference with a callback is one that its referent's death calls:
+///   in an `__init__` that keeps `weakref.ref(obj, self)`, the abandoned
+///   object would be called too, as far as it was made.
+pub(crate) fn leaf_ctor_leaves_traces(cls: &Rc<TypeObject>, args: &[Object]) -> bool {
+    if args.len() > 1 && crate::stdlib::weakref_real::is_ref_type(cls) {
+        return !matches!(args[1], Object::None);
+    }
     // (`struct.iter_unpack`'s iterator is an instance `list(it)` drains.)
     args.iter().any(|a| {
         matches!(

@@ -12,6 +12,7 @@ use std::hash::BuildHasherDefault;
 
 use crate::error::RuntimeError;
 use crate::fasthash::ObjectIdHasher;
+use crate::inst_dict::Attrs;
 use crate::object::{DictData, LeafNameProbe, Object};
 use crate::sync::{Rc, RefCell};
 use crate::types::{PyInstance, TypeObject};
@@ -61,20 +62,14 @@ struct Checker<'a> {
 /// One node with its attributes borrowed.
 struct Node<'n> {
     inst: &'n PyInstance,
-    dict: Option<crate::sync::Ref<'n, DictData>>,
+    attrs: Attrs<'n>,
 }
 
 impl Node<'_> {
     /// An attribute; None when only the class's None default answers.
     fn get(&self, name: &str) -> Option<&Object> {
-        if let Some(dict) = &self.dict {
-            let probe = LeafNameProbe::new(name, crate::object::py_str_hash(name));
-            if let Some(value) = dict.get(&probe) {
-                return Some(value);
-            }
-            if probe.saw_exotic() {
-                return None;
-            }
+        if let Some(value) = self.attrs.get(name, crate::object::py_str_hash(name))? {
+            return Some(value);
         }
         matches!(self.inst.cls().lookup(name), Some(Object::None)).then_some(NONE)
     }
@@ -159,8 +154,8 @@ impl Checker<'_> {
             return None;
         };
         let kind = self.kind(inst)?;
-        let dict = inst.dict.get().map(|dict| dict.borrow());
-        Some((kind, Node { inst, dict }))
+        let attrs = inst.attrs();
+        Some((kind, Node { inst, attrs }))
     }
 
     fn kind_of(&mut self, value: &Object) -> Option<Kind> {
@@ -594,8 +589,8 @@ fn fields(value: &Object) -> Option<Node<'_>> {
     let Object::Instance(inst) = value else {
         return None;
     };
-    let dict = inst.dict.get().map(|dict| dict.borrow());
-    Some(Node { inst, dict })
+    let attrs = inst.attrs();
+    Some(Node { inst, attrs })
 }
 
 /// `_ast._validate_nodes(tree, node_types)`: whether the tree passes. Asked

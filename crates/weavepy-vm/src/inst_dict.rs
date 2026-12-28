@@ -1494,6 +1494,41 @@ fn note_materialize(at: &'static std::panic::Location<'static>, owner: &crate::t
     }
 }
 
+/// An instance's attributes, borrowed (see `PyInstance::attrs`).
+pub(crate) enum Attrs<'a> {
+    Dict(crate::sync::Ref<'a, DictData>),
+    Split(crate::sync::Ref<'a, SplitValues>),
+}
+
+impl Attrs<'_> {
+    /// The attribute `name`, whose Python hash is `hash`: `Some(None)` where
+    /// there's none, `None` where a key that isn't a plain string keeps that
+    /// from being told without running code.
+    #[allow(clippy::option_option)]
+    pub(crate) fn get(&self, name: &str, hash: i64) -> Option<Option<&Object>> {
+        match self {
+            Self::Dict(d) => {
+                let probe = crate::object::LeafNameProbe::new(name, hash);
+                let value = d.get(&probe);
+                (!probe.saw_exotic()).then_some(value)
+            }
+            Self::Split(s) => Some(
+                s.position_hashed(name, hash)
+                    .and_then(|i| s.get_index(i))
+                    .map(|(_, v)| v),
+            ),
+        }
+    }
+
+    /// `f` of every value, up to its first error.
+    pub(crate) fn try_each<E>(&self, mut f: impl FnMut(&Object) -> Result<(), E>) -> Result<(), E> {
+        match self {
+            Self::Dict(d) => d.values().try_for_each(f),
+            Self::Split(s) => s.iter().try_for_each(|(_, v)| f(v)),
+        }
+    }
+}
+
 impl crate::types::PyInstance {
     /// The value at position `i` of the instance's published dictionary
     /// (one its `__dict__` made), when the key there is still `name`.
@@ -1949,6 +1984,15 @@ impl crate::types::PyInstance {
         match self.dict.published() {
             Some(d) => d.try_borrow().map_or(0, |d| d.len()),
             None => self.dict.split_cell().try_borrow().map_or(0, |s| s.len()),
+        }
+    }
+
+    /// The attributes, borrowed from whichever layout holds them: reads that
+    /// run no code, and make no dictionary of a split layout.
+    pub(crate) fn attrs(&self) -> Attrs<'_> {
+        match self.dict.published() {
+            Some(d) => Attrs::Dict(d.borrow()),
+            None => Attrs::Split(self.dict.split_cell().borrow()),
         }
     }
 

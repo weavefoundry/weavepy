@@ -696,7 +696,7 @@ pub(crate) unsafe fn take_pinned(p: *mut PyObject, ty: *mut PyTypeObject) -> Opt
         return None;
     }
     let pre = unsafe { &mut *crate::mirror::prefix_of(p) };
-    if pre.list_synced
+    if pre.list_synced()
         || !matches!(pre.obj, Object::Instance(_))
         || crate::mirror::watch_enabled()
         || crate::mirror::body_trace_enabled()
@@ -747,9 +747,8 @@ pub(crate) fn park_dead(p: *mut PyObject, inst: Rc<PyInstance>) -> Result<(), Rc
         return Err(inst);
     }
     let pre = unsafe { &*crate::mirror::prefix_of(p) };
-    if fixed_size(ty).is_none_or(|n| pre.alloc_size != crate::mirror::PREFIX_SIZE + n)
-        || pre.destructor.is_some()
-        || !pre.aux_ptr.is_null()
+    if fixed_size(ty).is_none_or(|n| pre.body_size != n)
+        || !pre.link.is_null()
         || !matches!(pre.obj, Object::None)
         || crate::mirror::body_trace_enabled()
         || tls_dead()
@@ -812,7 +811,7 @@ fn unparked(
     let p = inst.c_body.get() as *mut PyObject;
     unsafe {
         let pre = crate::mirror::prefix_of(p);
-        if (*pre).alloc_size != crate::mirror::PREFIX_SIZE + size {
+        if (*pre).body_size != size {
             // (The type's size has changed.)
             inst.c_body.set(0);
             crate::mirror::free_instance_body(p);

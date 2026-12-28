@@ -32,7 +32,7 @@ pub(crate) unsafe fn value_of<'a>(p: *mut PyObject) -> Option<&'a Object> {
             return None;
         }
         let pre = unsafe { &*crate::mirror::prefix_of(p) };
-        return (!pre.str_buffer).then_some(&pre.obj);
+        return (!pre.str_buffer()).then_some(&pre.obj);
     }
     unsafe { other_value(p, ty) }
 }
@@ -51,7 +51,7 @@ unsafe fn other_value<'a>(
     }
     let pre = unsafe { &*crate::mirror::prefix_of(p) };
     match &pre.obj {
-        Object::Bytes(_) if !pre.bytes_buffer => Some(&pre.obj),
+        Object::Bytes(_) if !pre.bytes_buffer() => Some(&pre.obj),
         Object::Int(_)
         | Object::Float(_)
         | Object::Long(_)
@@ -95,7 +95,7 @@ pub(crate) unsafe fn instance_of<'a>(p: *mut PyObject) -> Option<&'a Object> {
     let obj = if flags & tyflag::INLINE != 0 {
         let pre = unsafe { &*crate::mirror::prefix_of(p) };
         if flags & (tyflag::VALUE_BASE_KNOWN | tyflag::VALUE_BASE) != tyflag::VALUE_BASE_KNOWN
-            || pre.list_synced
+            || pre.list_synced()
         {
             return None;
         }

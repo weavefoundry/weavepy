@@ -89,11 +89,9 @@ fn out(s: SharedStr, hash: i64) -> *mut PyObject {
 #[inline]
 pub(crate) unsafe fn keep(p: *mut PyObject) -> bool {
     let pre = unsafe { &mut *prefix_of(p) };
-    if pre.alloc_size != mirror::PREFIX_SIZE + BODY
-        || pre.str_buffer
-        || pre.destructor.is_some()
-        || !pre.user_data.is_null()
-        || !pre.aux_ptr.is_null()
+    if pre.body_size != BODY
+        || pre.str_buffer()
+        || !pre.link.is_null()
         || !matches!(pre.obj, Object::Str(_))
     {
         return false;

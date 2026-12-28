@@ -587,7 +587,7 @@ pub unsafe extern "C" fn _PyBytes_Resize(pv: *mut *mut PyObject, newsize: PySsiz
     // whose `ob_sval` is adopted on read-back.
     let fresh = crate::mirror::mirror_out_unpinned(Object::Bytes(v.into()));
     if !fresh.is_null() && unsafe { crate::mirror::is_mirror(fresh) } {
-        unsafe { (*crate::mirror::prefix_of(fresh)).bytes_buffer = true };
+        unsafe { (*crate::mirror::prefix_of(fresh)).kind = crate::mirror::Kind::Bytes };
     }
     unsafe {
         crate::object::Py_DecRef(old);

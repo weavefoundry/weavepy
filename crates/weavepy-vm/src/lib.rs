@@ -45236,6 +45236,15 @@ impl Interpreter {
                 if let Some(v) = ext_method_named(c, recv, name, probe) {
                     return Some(v);
                 }
+            } else if let (Some(c), Object::Instance(inst)) =
+                (crate::foreign::generic_class(recv), recv)
+            {
+                // (With a dictionary, as most of mypyc's have.)
+                if let Some(v) = ext_method_named(c, recv, name, probe) {
+                    if inst_dict_misses(inst, name) {
+                        return Some(v);
+                    }
+                }
             }
         }
         let inst = match recv {

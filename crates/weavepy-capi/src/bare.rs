@@ -15,7 +15,7 @@ use weavepy_vm::fasthash::FxHashMap;
 
 use crate::layout;
 use crate::lock::GilMutex;
-use crate::mirror::{self, prefix_of};
+use crate::mirror::{self, list_part, prefix_of};
 use crate::object::{PyObject, PySsizeT};
 use crate::stock::Stock;
 use crate::types;
@@ -188,17 +188,15 @@ pub(crate) fn no_items() -> *mut PyObject {
 unsafe fn is_bare(p: *mut PyObject) -> bool {
     let pre = unsafe { &*prefix_of(p) };
     matches!(pre.obj, Object::None)
-        && pre.aux_ptr.is_null()
-        && pre.alloc_size >= mirror::PREFIX_SIZE + BODY
-        && pre.destructor.is_none()
-        && pre.user_data.is_null()
+        && pre.link.is_null()
+        && pre.body_size >= BODY
         && !pre.scalar_pinned
 }
 
 /// Put the block of `p`, whose items are gone, by for the next tuple.
 unsafe fn put_by(p: *mut PyObject) {
     unsafe { (*(p as *mut layout::PyVarObject)).ob_size = 0 };
-    let long = unsafe { (*prefix_of(p)).alloc_size } != mirror::PREFIX_SIZE + BODY;
+    let long = unsafe { (*prefix_of(p)).body_size } != BODY;
     if long || !SPARES.push(p) {
         unsafe { mirror::free_mirror(p) };
     }
@@ -242,15 +240,12 @@ pub(crate) unsafe fn release(p: *mut PyObject) -> bool {
 
 /// The pointers that a tuple had when the VM's was made of it, each with a
 /// reference, in a buffer that goes with this.
-struct Seen(*mut u8, usize);
+struct Seen(*mut std::ffi::c_void);
 
 impl Seen {
     fn pointers(&self) -> impl Iterator<Item = *mut PyObject> + '_ {
-        let n = if self.0.is_null() {
-            0
-        } else {
-            self.1 / std::mem::size_of::<*mut PyObject>()
-        };
+        // SAFETY: the prefix's buffer, taken from it.
+        let n = unsafe { mirror::link_size(self.0) } / std::mem::size_of::<*mut PyObject>();
         // SAFETY: the buffer has as many.
         (0..n).map(|i| unsafe { *self.0.cast::<*mut PyObject>().add(i) })
     }
@@ -259,7 +254,7 @@ impl Seen {
 impl Drop for Seen {
     fn drop(&mut self) {
         // SAFETY: the prefix's buffer, taken from it.
-        unsafe { mirror::free_aux(self.0, self.1, false) };
+        unsafe { mirror::free_link(self.0) };
     }
 }
 
@@ -269,24 +264,17 @@ impl Drop for Seen {
 unsafe fn uncross(p: *mut PyObject) -> Option<(Object, Seen)> {
     let pre = unsafe { &mut *prefix_of(p) };
     if !matches!(&pre.obj, Object::Tuple(t) if !t.is_empty())
-        || pre.alloc_size != mirror::PREFIX_SIZE + BODY
+        || pre.body_size != BODY
         || pre.inst.is_some()
-        || pre.destructor.is_some()
-        || !pre.user_data.is_null()
+        || !pre.link.is_null()
         || pre.scalar_pinned
-        || pre.plain_pinned
-        || pre.kept_by_dicts != 0
         || mirror::watch_enabled()
     {
         return None;
     }
     crate::idents::forget(&pre.obj, p);
     let value = std::mem::replace(&mut pre.obj, Object::None);
-    pre.plain = None;
-    let seen = Seen(
-        std::mem::replace(&mut pre.aux_ptr, std::ptr::null_mut()),
-        std::mem::take(&mut pre.aux_size),
-    );
+    let seen = Seen(std::mem::replace(&mut pre.link, std::ptr::null_mut()));
     Some((value, seen))
 }
 
@@ -382,13 +370,13 @@ pub(crate) unsafe fn shed(p: *mut PyObject) {
     };
     unsafe {
         mirror::detach_list(p);
-        (*pre).list_mint = None;
-        (*pre).plain = None;
-        (*pre).asleep = false;
-        (*pre).here = false;
+        (*list_part(pre)).list_mint = None;
+        (*list_part(pre)).plain = None;
+        (*list_part(pre)).asleep = false;
+        (*list_part(pre)).here = false;
         (*pre).shared = false;
-        (*pre).husk = true;
-        (*pre).sheds = (*pre).sheds.saturating_add(1);
+        (*list_part(pre)).husk = true;
+        (*list_part(pre)).sheds = (*list_part(pre)).sheds.saturating_add(1);
         let list = std::mem::replace(&mut (*pre).obj, Object::None);
         if let Ok(mut g) = HUSKS.lock() {
             g.get_or_insert_with(FxHashMap::default)
@@ -405,7 +393,7 @@ pub(crate) unsafe fn shed(p: *mut PyObject) {
 /// `p` must have a prefix, which is intact.
 #[inline]
 pub(crate) unsafe fn husk_of(p: *mut PyObject) -> Option<Object> {
-    if !std::mem::take(unsafe { &mut (*prefix_of(p)).husk }) {
+    if !std::mem::take(unsafe { &mut (*list_part(prefix_of(p))).husk }) {
         return None;
     }
     HUSKS.lock().ok()?.as_mut()?.remove(&(p as usize))
@@ -416,9 +404,7 @@ pub(crate) unsafe fn husk_of(p: *mut PyObject) -> Option<Object> {
 /// one.
 unsafe fn end_list(p: *mut PyObject, emptied: bool) -> bool {
     let pre = unsafe { prefix_of(p) };
-    if !unsafe { is_bare_list(p) }
-        || unsafe { (*pre).destructor.is_some() || !(*pre).user_data.is_null() }
-    {
+    if !unsafe { is_bare_list(p) } {
         return false;
     }
     let lo = p as *mut layout::PyListObject;
@@ -441,7 +427,7 @@ unsafe fn end_list(p: *mut PyObject, emptied: bool) -> bool {
     }
     unsafe { (*(p as *mut layout::PyVarObject)).ob_size = 0 };
     drop(unsafe { husk_of(p) });
-    unsafe { (*pre).sheds = 0 };
+    unsafe { (*list_part(pre)).sheds = 0 };
     if SPARE_LISTS.has_room() {
         let n = unsafe { (*lo).allocated };
         if n > SLOTS_KEPT as PySsizeT || (n > 0 && SPARE_LISTS.len() >= SPARES_KEPT) {
@@ -473,13 +459,12 @@ pub(crate) unsafe fn release_crossed_list(p: *mut PyObject) -> bool {
     let alone = matches!(&pre.obj, Object::List(rc)
         if weavepy_vm::sync::Rc::strong_count(rc) == 1);
     if !alone
-        || pre.row == 0
-        || pre.list_synced
+        || unsafe { (*list_part(pre)).row } == 0
+        || pre.list_synced()
         || pre.scalar_pinned
-        || pre.kept_by_dicts != 0
+        || unsafe { (*list_part(pre)).kept_by_dicts } != 0
         || pre.inst.is_some()
-        || pre.destructor.is_some()
-        || !pre.user_data.is_null()
+        || !pre.link.is_null()
         || !mirror::no_watched_lists()
         || !std::ptr::eq(unsafe { (*p).ob_type }, types::PyList_Type.as_ptr())
     {
@@ -487,9 +472,10 @@ pub(crate) unsafe fn release_crossed_list(p: *mut PyObject) -> bool {
     }
     unsafe { mirror::unregister_list_box(p) };
     let list = std::mem::replace(&mut pre.obj, Object::None);
-    pre.list_mint = None;
-    pre.plain = None;
-    (pre.asleep, pre.shared) = (false, false);
+    unsafe { (*list_part(pre)).list_mint = None };
+    unsafe { (*list_part(pre)).plain = None };
+    unsafe { (*list_part(pre)).asleep = false };
+    pre.shared = false;
     unsafe { end_list(p, false) };
     // (As in `free_mirror`.)
     weavepy_vm::vm_singletons::queue_cext_dropped(&list);
@@ -501,7 +487,7 @@ pub(crate) unsafe fn release_crossed_list(p: *mut PyObject) -> bool {
 /// # Safety
 /// As for [`release`].
 pub(crate) unsafe fn take_list(p: *mut PyObject) -> Option<Object> {
-    if !unsafe { is_bare_list(p) && !(*prefix_of(p)).husk } {
+    if !unsafe { is_bare_list(p) && !(*list_part(prefix_of(p))).husk } {
         return None;
     }
     let n = unsafe { (*(p as *mut layout::PyVarObject)).ob_size }.max(0) as usize;

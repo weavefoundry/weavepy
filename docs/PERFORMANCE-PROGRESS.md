@@ -12370,6 +12370,22 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 170 (2026-12-28): objects that C sees take less memory, and
+    compiled mypy 2.4 checks a file in 2.35 times CPython's instructions
+    (2.49 before), with a peak of 207 MB (246 before; CPython: 86).
+  - What stands before each object that C holds shrank from 160 bytes to 48;
+    what only a list needs is before lists alone. An object of an extension
+    type takes 23 to 38 percent less, in bytes with CPython's in
+    parentheses: one with a number 342 to 211 (34), and one of a compiled
+    class 1,382 to 1,046 (291).
+  - Methods of extension types bind in place on objects that have a
+    `__dict__` too, and `PyType_IsSubtype` answers the usual questions at
+    once.
+  - `ast.walk`, `compile` of a tree, and the like no longer make a
+    dictionary for every node that they read.
+  - A fault fixed: a constructor that keeps `weakref.ref(obj, self.f)` could
+    leave a second, half-made object behind, whose callback ran later with
+    attributes missing (as process pools showed when they shut down).
   - Batch 169 (2026-12-28): what a program in C does most costs less again.
     Compiled mypy 2.4 checks a file in 2.49 times CPython's instructions
     (2.55 before), and compiled Black formats one in 2.04 times (2.27).

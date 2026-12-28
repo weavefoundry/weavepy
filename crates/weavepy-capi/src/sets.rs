@@ -62,13 +62,10 @@ pub(crate) fn mint(obj: Object, ty: *mut types::PyTypeObject) -> *mut PyObject {
 /// used afterwards if this returns true.
 pub(crate) unsafe fn release(p: *mut PyObject) -> bool {
     let pre = unsafe { &mut *prefix_of(p) };
-    if pre.alloc_size != mirror::PREFIX_SIZE + BODY
+    if pre.body_size != BODY
         || pre.inst.is_some()
-        || pre.destructor.is_some()
-        || !pre.user_data.is_null()
-        || !pre.aux_ptr.is_null()
+        || !pre.link.is_null()
         || pre.scalar_pinned
-        || pre.plain_pinned
         || !matches!(pre.obj, Object::Set(_) | Object::FrozenSet(_))
         || !unsafe { (*p.cast::<PySetObject>()).weakreflist }.is_null()
         || !SPARES.has_room()
@@ -77,7 +74,6 @@ pub(crate) unsafe fn release(p: *mut PyObject) -> bool {
     }
     unsafe { mirror::unregister_set_box(p) };
     let obj = std::mem::replace(&mut pre.obj, Object::None);
-    pre.plain = None;
     // (See `mirror::free_mirror`.)
     weavepy_vm::vm_singletons::queue_cext_dropped(&obj);
     drop(obj);

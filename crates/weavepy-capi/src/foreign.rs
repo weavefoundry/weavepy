@@ -339,6 +339,13 @@ fn fwd_plain_getattr(ty: usize) -> bool {
 
 /// See [`weavepy_vm::foreign::ForeignHooks::plain_getattr`].
 pub(crate) fn plain_getattr(ty: usize) -> bool {
+    // SAFETY: the type of a live object.
+    let t = unsafe { &*(ty as *const crate::types::PyTypeObject) };
+    generic_getattr(ty) && t.tp_flags & (1 << 4) == 0
+}
+
+/// See [`weavepy_vm::foreign::ForeignHooks::generic_getattr`].
+fn generic_getattr(ty: usize) -> bool {
     let generic = crate::genericalloc::PyObject_GenericGetAttr
         as unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject
         as usize;
@@ -347,7 +354,6 @@ pub(crate) fn plain_getattr(ty: usize) -> bool {
     t.tp_dictoffset == 0
         && t.tp_getattr.is_null()
         && (t.tp_getattro.is_null() || t.tp_getattro as usize == generic)
-        && t.tp_flags & (1 << 4) == 0
 }
 
 /// Where the type of the live object at `p` gives it room for a dictionary.
@@ -710,6 +716,7 @@ pub fn install() {
         call: fwd_call,
         getattr: fwd_getattr,
         plain_getattr: fwd_plain_getattr,
+        generic_getattr,
         set_in_dict: fwd_set_in_dict,
         getitem: fwd_getitem,
         setitem: fwd_setitem,
