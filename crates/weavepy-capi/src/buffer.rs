@@ -1204,12 +1204,13 @@ pub unsafe extern "C" fn PyBuffer_FillContiguousStrides(
     ndim: c_int,
     shape: *mut PySsizeT,
     strides: *mut PySsizeT,
-    itemsize: PySsizeT,
+    itemsize: c_int,
     order: c_char,
 ) {
     if ndim <= 0 || shape.is_null() || strides.is_null() {
         return;
     }
+    let itemsize = itemsize as PySsizeT;
     let n = ndim as usize;
     let shape_slice = unsafe { std::slice::from_raw_parts(shape, n) };
     let strides_slice = unsafe { std::slice::from_raw_parts_mut(strides, n) };

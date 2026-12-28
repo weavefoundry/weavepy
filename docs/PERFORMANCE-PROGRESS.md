@@ -12370,6 +12370,22 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - After batch 167 (2026-12-28): a repair. That batch taught the collector
+    to go through the objects of extension types, and packages made with
+    PyO3 0.29 for CPython 3.14's stable ABI (cryptography, polars) crashed
+    in it, with a stack overflow. PyO3 asks `PyType_GetSlot` for a type's
+    base, to call the base's `tp_traverse`; WeavePy answered with null, and
+    PyO3 then called its own again. The function now gives the base, the
+    bases, the methods, the members, and the text of a type, and fails for
+    a number that is no slot's.
+  - `PyIter_NextItem` took its arguments in another way than CPython 3.14's,
+    so that such a package failed wherever it went through an iterable
+    (cryptography, in signing a certificate). `PyUnicode_Tailmatch`,
+    `PyBuffer_FillContiguousStrides`, `PyDict_Clear`, `_PyList_Extend`,
+    `_PyLong_AsByteArray`, `PyCode_Addr2Line`, and
+    `PyUnstable_Eval_RequestCodeExtraIndex` had another result or parameter
+    than CPython's, too. `tools/check_capi_signatures.py` compares all the C
+    functions that WeavePy exports with CPython's headers, and runs in CI.
   - Batch 167 (2026-12-27): packages compiled with mypyc, of which Black is
     the best known. Its published wheel crashed, or gave wrong results;
     its output is now the same as on CPython 3.14. Formatting a file in a

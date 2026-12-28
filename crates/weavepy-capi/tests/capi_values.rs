@@ -4372,6 +4372,96 @@ for kind in (0, 1):
     for t in threads: t.join()
     check(m.count(kind, 0), before + 12000)
     before += 12000
+
+# What isn't a function in a type's struct, asked for by its slot's number.
+class Under(m.Full):
+    __slots__ = ()
+class Plain:
+    pass
+for cls in (m.Full, Under, Plain, object, type, int, dict, list, ValueError, type(m), m.Row):
+    assert m.api("own_slots", cls), cls
+    assert m.api("up", cls) in [c.__name__ for c in cls.__mro__], cls
+up = m.api("spec_type", m.Full)
+assert m.api("up", up) == "Plain" and m.api("own_slots", up)
+
+def some():
+    yield 1
+    yield "b"
+def fails():
+    yield 1
+    raise ValueError("no more")
+class Steps:
+    n = 0
+    def __iter__(self):
+        return self
+    def __next__(self):
+        self.n += 1
+        if self.n > 3:
+            raise StopIteration
+        return self.n
+for make, items in (
+    (lambda: iter([1, 2]), [1, 2]), (some, [1, "b"]), (Steps, [1, 2, 3]),
+    (lambda: iter(()), []), (lambda: map(str, (1, 2)), ["1", "2"]),
+    (lambda: iter({"a": 1}.items()), [("a", 1)]), (lambda: iter(m.Full(4)), [4, 5]),
+):
+    assert m.api("next_items", make()) == items
+for what, make, text in (
+    (ValueError, fails, "no more"),
+    (TypeError, lambda: [1], "expected an iterator, got 'list'"),
+    (TypeError, lambda: 5, "expected an iterator, got 'int'"),
+):
+    try:
+        m.api("next_items", make())
+    except what as e:
+        assert str(e) == text
+    else:
+        raise AssertionError(text)
+
+big = sys.maxsize
+class Text(str):
+    pass
+texts = "abcabc", "", "a", "h\u00e9llo \u4e16\u754c \U0001f600", "x\ud800y", Text("abc")
+parts = "", "abc", "a", "c", "h\u00e9", "\U0001f600", "\u4e16\u754c \U0001f600", "\ud800y", "llo", "x", "abcabcd"
+for text in texts:
+    for part in parts:
+        for at in (0, big), (1, big), (0, 3), (-3, big), (2, 1), (0, -1), (9, big), (1, 4), (3, 3), (-99, 99):
+            assert m.api("tail", (text, part), at, -1) == str(text).startswith(part, *at), (text, part, at)
+            assert m.api("tail", (text, part), at, 1) == str(text).endswith(part, *at), (text, part, at)
+for pair in (("a", 1), (b"a", "a"), (None, "a")):
+    try:
+        m.api("tail", pair, (0, 1), 1)
+    except TypeError as e:
+        assert str(e).startswith("must be str, not ")
+    else:
+        raise AssertionError(pair)
+
+for n in 0, 1, 127, 128, 255, 256, -1, -128, -129, 2**63, -2**63, 2**64 - 1, 2**70, -2**70:
+    for size in 0, 1, 2, 8, 9, 16:
+        for little in 0, 1:
+            for signed in 0, 1:
+                order = "little" if little else "big"
+                try:
+                    want, text = n.to_bytes(size, order, signed=bool(signed)), None
+                except OverflowError as e:
+                    want, text = None, str(e)
+                how = little, signed
+                done, got = m.api("to_bytes", n, size, how + (0,))
+                assert (done, got) == (0, want) if want is not None else done == -1, (n, size, how)
+                try:
+                    assert m.api("to_bytes", n, size, how + (1,)) == (0, want)
+                except OverflowError as e:
+                    assert str(e) == text, (str(e), text)
+assert m.api("strides", 8, ord("C")) == (120, 40, 8)
+assert m.api("strides", 8, ord("F")) == (8, 16, 48)
+assert m.api("clear", {1: 2}) == {}
+items = [1]
+assert m.api("extend_inside", items, (2, 3)) is None and items == [1, 2, 3]
+try:
+    m.api("extend_inside", items, 5)
+except TypeError as e:
+    assert str(e) == "'int' object is not iterable"
+else:
+    raise AssertionError(items)
 "#;
 
 /// What only C has is C's alone, with no copy to compare; asked for again it

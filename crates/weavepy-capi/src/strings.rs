@@ -14,6 +14,7 @@ use weavepy_vm::sync::Rc;
 use weavepy_vm::object::Object;
 
 use crate::object::{PyObject, PySsizeT};
+use crate::peek::Arg;
 
 // ----------------------------------------------------------------
 // PyUnicode (str).
@@ -1568,6 +1569,15 @@ pub unsafe extern "C" fn PyUnicode_IsIdentifier(o: *mut PyObject) -> c_int {
 /// from the end (numpy's `fix_name_if_typeerror` calls
 /// `PyUnicode_Tailmatch(msg, name, 0, -1, -1)` and expects a prefix
 /// match against `msg[:-1]`, not an empty window).
+/// The code points of a string.
+fn points(text: &Object) -> Option<Vec<u32>> {
+    match text {
+        Object::Str(s) => Some(s.chars().map(u32::from).collect()),
+        Object::WStr(points) => Some(points.to_vec()),
+        _ => None,
+    }
+}
+
 fn adjust_indices(start: PySsizeT, end: PySsizeT, len: usize) -> (usize, usize) {
     let len = len as PySsizeT;
     let end = if end > len {
@@ -1652,27 +1662,56 @@ pub unsafe extern "C" fn PyUnicode_Tailmatch(
     start: PySsizeT,
     end: PySsizeT,
     direction: c_int,
-) -> c_int {
+) -> PySsizeT {
     if o.is_null() || substr.is_null() {
         return -1;
     }
-    let (o_s, sub_s) = match (unsafe { crate::object::clone_object_value(o) }, unsafe {
-        crate::object::clone_object_value(substr)
-    }) {
-        (Object::Str(o_s), Object::Str(s_s)) => (o_s.to_string(), s_s.to_string()),
-        _ => return -1,
+    let (text, part) = unsafe { (Arg::value(o), Arg::value(substr)) };
+    let (Object::Str(text), Object::Str(part)) = (&*text, &*part) else {
+        // (One of them has half of a surrogate pair.)
+        if let (Some(text), Some(part)) = (points(&text), points(&part)) {
+            let (start, end) = adjust_indices(start, end, text.len());
+            let window = text.get(start..end);
+            return PySsizeT::from(window.is_some_and(|window| {
+                if direction > 0 {
+                    window.ends_with(&part)
+                } else {
+                    window.starts_with(&part)
+                }
+            }));
+        }
+        let other = [&text, &part]
+            .into_iter()
+            .find(|v| !matches!(***v, Object::Str(_) | Object::WStr(_)));
+        let name = other.map_or_else(String::new, |v| v.type_name_owned());
+        crate::errors::set_type_error(format!("must be str, not {name}"));
+        return -1;
     };
-    let chars: Vec<char> = o_s.chars().collect();
-    let (start, end) = adjust_indices(start, end, chars.len());
-    if start > end {
-        return 0;
-    }
-    let window: String = chars[start..end].iter().collect();
-    if direction >= 0 {
-        i32::from(window.ends_with(&sub_s))
+    let window = if start == 0 && end == PySsizeT::MAX {
+        &**text
     } else {
-        i32::from(window.starts_with(&sub_s))
-    }
+        let (start, end) = adjust_indices(start, end, SharedStr::char_count(text));
+        if start > end {
+            return 0;
+        }
+        if SharedStr::is_ascii(text) {
+            &text[start..end]
+        } else {
+            let mut at = text.char_indices().map(|(i, _)| i).chain([text.len()]);
+            let from = at.nth(start).unwrap_or(text.len());
+            let to = if end == start {
+                from
+            } else {
+                at.nth(end - start - 1).unwrap_or(text.len())
+            };
+            &text[from..to]
+        }
+    };
+    PySsizeT::from(if direction > 0 {
+        window.ends_with(&**part)
+    } else {
+        window.starts_with(&**part)
+    })
 }
 
 #[no_mangle]

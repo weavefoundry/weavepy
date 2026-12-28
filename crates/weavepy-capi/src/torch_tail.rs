@@ -144,7 +144,7 @@ pub unsafe extern "C" fn PyFunction_GetKwDefaults(func: *mut PyObject) -> *mut P
 /// VM's per-instruction line table (instruction = 2 bytes in CPython's
 /// addressing, which torch's profiler uses only for display).
 #[no_mangle]
-pub unsafe extern "C" fn PyCode_Addr2Line(code: *mut PyObject, addr: PySsizeT) -> c_int {
+pub unsafe extern "C" fn PyCode_Addr2Line(code: *mut PyObject, addr: c_int) -> c_int {
     let Object::Code(c) = (unsafe { clone_object(code) }) else {
         crate::errors::set_type_error("PyCode_Addr2Line: not a code object");
         return -1;
@@ -232,8 +232,8 @@ static CODE_EXTRA: Mutex<Option<HashMap<(usize, usize), usize>>> = Mutex::new(No
 /// `PyUnstable_Eval_RequestCodeExtraIndex(free)` — allocate an extra slot
 /// index on code objects.
 #[no_mangle]
-pub extern "C" fn PyUnstable_Eval_RequestCodeExtraIndex(_free: *mut c_void) -> c_int {
-    CODE_EXTRA_NEXT.fetch_add(1, Ordering::Relaxed) as c_int
+pub extern "C" fn PyUnstable_Eval_RequestCodeExtraIndex(_free: *mut c_void) -> PySsizeT {
+    CODE_EXTRA_NEXT.fetch_add(1, Ordering::Relaxed) as PySsizeT
 }
 
 /// `PyUnstable_Code_GetExtra(code, index, &extra)` — read an extra slot

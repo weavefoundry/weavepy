@@ -1495,19 +1495,15 @@ pub unsafe extern "C" fn PyDict_Merge(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn PyDict_Clear(d: *mut PyObject) -> c_int {
+pub unsafe extern "C" fn PyDict_Clear(d: *mut PyObject) {
     if d.is_null() {
-        return -1;
+        return;
     }
-    match unsafe { dict_of(d) } {
-        Some(rc) => {
-            // (What was in it goes when it is no longer borrowed.)
-            let old = std::mem::take(&mut **rc.borrow_mut());
-            unsafe { crate::mirror::sync_dict_ma_used(d) };
-            drop(old);
-            0
-        }
-        None => -1,
+    if let Some(rc) = unsafe { dict_of(d) } {
+        // (What was in it goes when it is no longer borrowed.)
+        let old = std::mem::take(&mut **rc.borrow_mut());
+        unsafe { crate::mirror::sync_dict_ma_used(d) };
+        drop(old);
     }
 }
 
@@ -2023,9 +2019,17 @@ pub unsafe extern "C" fn PyList_Extend(list: *mut PyObject, iterable: *mut PyObj
     }
 }
 
+/// [`PyList_Extend`] as CPython has it inside: `None`, or null with the error
+/// set.
 #[no_mangle]
-pub unsafe extern "C" fn _PyList_Extend(list: *mut PyObject, iterable: *mut PyObject) -> c_int {
-    unsafe { PyList_Extend(list, iterable) }
+pub unsafe extern "C" fn _PyList_Extend(
+    list: *mut PyObject,
+    iterable: *mut PyObject,
+) -> *mut PyObject {
+    if unsafe { PyList_Extend(list, iterable) } < 0 {
+        return ptr::null_mut();
+    }
+    crate::singletons::none_ptr()
 }
 
 // ----- PyTuple expanded -----

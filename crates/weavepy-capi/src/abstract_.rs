@@ -3305,22 +3305,25 @@ pub(crate) fn stop_value(exc: &Object) -> Object {
     }
 }
 
+/// The next item of `it`, in `*item`: 1 with one, 0 at the end, and -1 with
+/// the error set.
 #[no_mangle]
-pub unsafe extern "C" fn PyIter_NextItem(it: *mut PyObject, finished: *mut c_int) -> *mut PyObject {
-    if !finished.is_null() {
-        unsafe {
-            *finished = 0;
-        }
+pub unsafe extern "C" fn PyIter_NextItem(it: *mut PyObject, item: *mut *mut PyObject) -> c_int {
+    let next = unsafe { PyIter_Next(it) };
+    if !item.is_null() {
+        unsafe { *item = next };
     }
-    let r = unsafe { PyIter_Next(it) };
-    if r.is_null() && !finished.is_null() {
-        if crate::errors::pending().is_none() {
-            unsafe {
-                *finished = 1;
-            }
-        }
+    if !next.is_null() {
+        return 1;
     }
-    r
+    if it.is_null() || crate::errors::pending().is_none() {
+        return 0;
+    }
+    if unsafe { crate::wave4::PyIter_Check(it) } == 0 {
+        let name = unsafe { crate::object::clone_object(it) }.type_name_owned();
+        crate::errors::set_type_error(format!("expected an iterator, got '{name}'"));
+    }
+    -1
 }
 
 // ----------------------------------------------------------------

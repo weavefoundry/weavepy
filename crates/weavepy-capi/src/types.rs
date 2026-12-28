@@ -4485,6 +4485,33 @@ pub unsafe extern "C" fn PyType_GetSlot(ty: *mut PyTypeObject, slot: c_int) -> *
     if ty.is_null() {
         return ptr::null_mut();
     }
+    // What isn't a function is the struct's own, and isn't inherited. (PyO3
+    // walks up `Py_tp_base` for the `Py_tp_traverse` that comes after its
+    // own, and takes its own again where the first of them ends too soon.)
+    let own = unsafe { &*ty };
+    match slot {
+        crate::slottable::Py_tp_base => {
+            let object = PyBaseObject_Type.as_ptr();
+            if !own.tp_base.is_null() || std::ptr::eq(ty, object) {
+                return own.tp_base.cast();
+            }
+            // (A built-in type's struct doesn't have it.)
+            let base = unsafe { bridge_ref(ty) }
+                .and_then(|cls| cls.bases.borrow().first().cloned())
+                .and_then(|base| type_ptr_for_class(&base));
+            return base.unwrap_or(object).cast();
+        }
+        crate::slottable::Py_tp_bases => return own.tp_bases.cast(),
+        crate::slottable::Py_tp_doc => return own.tp_doc.cast_mut().cast(),
+        crate::slottable::Py_tp_methods => return own.tp_methods.cast(),
+        crate::slottable::Py_tp_members => return own.tp_members.cast(),
+        crate::slottable::Py_tp_getset => return own.tp_getset.cast(),
+        crate::slottable::Py_bf_getbuffer..=crate::slottable::Py_tp_token => {}
+        _ => {
+            unsafe { crate::errors::PyErr_BadInternalCall() };
+            return ptr::null_mut();
+        }
+    }
     if let Some(table) = unsafe { crate::slottable::slot_table_for(ty) } {
         let p = table.get(slot).as_void();
         if !p.is_null() {

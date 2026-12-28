@@ -17,6 +17,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* (Its header is one of the internal ones.) */
+extern PyObject *_PyList_Extend(PyListObject *, PyObject *);
+
 #define FAST(f) ((PyCFunction)(void (*)(void))(f))
 
 /* ---- Num ---- */
@@ -2082,6 +2085,88 @@ values_api(PyObject *self, PyObject *const *args, Py_ssize_t n)
         }
         void *g = PyType_GetSlot((PyTypeObject *)c, (int)PyLong_AsLong(b));
         return Py_BuildValue("(ii)", f != NULL, f == g);
+    }
+    if (IS("up")) {
+        /* As PyO3 looks for the traversal that comes after a type's own: up
+         * the bases to it, and on to the first that differs. */
+        PyTypeObject *t = (PyTypeObject *)a;
+        void *own = PyType_GetSlot(t, Py_tp_traverse), *next = own;
+        while (own != NULL && next == own) {
+            if (t == &PyBaseObject_Type) {
+                break;
+            }
+            t = (PyTypeObject *)PyType_GetSlot(t, Py_tp_base);
+            if (t == NULL) {
+                PyErr_SetString(PyExc_SystemError, "a type with no base");
+                return NULL;
+            }
+            next = PyType_GetSlot(t, Py_tp_traverse);
+        }
+        return PyType_GetName(t);
+    }
+    if (IS("own_slots")) {
+        PyTypeObject *t = (PyTypeObject *)a;
+#define SAME(slot, field) (PyType_GetSlot(t, slot) == (void *)t->field)
+        int same = (t->tp_base == NULL || SAME(Py_tp_base, tp_base)) && SAME(Py_tp_bases, tp_bases)
+                   && SAME(Py_tp_doc, tp_doc) && SAME(Py_tp_methods, tp_methods)
+                   && SAME(Py_tp_members, tp_members)
+                   && SAME(Py_tp_getset, tp_getset);
+#undef SAME
+        return PyBool_FromLong(same);
+    }
+    if (IS("next_items")) {
+        /* The items of the iterator `a`, or its error. */
+        PyObject *all = PyList_New(0), *item;
+        int more;
+        while ((more = PyIter_NextItem(a, &item)) == 1) {
+            if (PyList_Append(all, item) < 0) {
+                return NULL;
+            }
+            Py_DECREF(item);
+        }
+        if (item != NULL || (more == 0) != (PyErr_Occurred() == NULL)) {
+            PyErr_SetString(PyExc_SystemError, "an answer that isn't one");
+        }
+        if (PyErr_Occurred()) {
+            Py_CLEAR(all);
+        }
+        return all;
+    }
+    if (IS("tail")) {
+        /* `a` is (text, part), `b` (start, end), and `c` the direction. */
+        Py_ssize_t n = PyUnicode_Tailmatch(
+            PyTuple_GET_ITEM(a, 0), PyTuple_GET_ITEM(a, 1),
+            PyLong_AsSsize_t(PyTuple_GET_ITEM(b, 0)),
+            PyLong_AsSsize_t(PyTuple_GET_ITEM(b, 1)), (int)PyLong_AsLong(c));
+        return n == -1 ? NULL : PyLong_FromSsize_t(n);
+    }
+    if (IS("to_bytes")) {
+        /* The integer `a` in `b` bytes; `c` is (little, signed, raise). */
+        unsigned char to[32];
+        memset(to, 0x55, sizeof to);
+        long n = PyLong_AsLong(b);
+        int done = _PyLong_AsByteArray(
+            (PyLongObject *)a, to, (size_t)n,
+            (int)PyLong_AsLong(PyTuple_GET_ITEM(c, 0)),
+            (int)PyLong_AsLong(PyTuple_GET_ITEM(c, 1)),
+            (int)PyLong_AsLong(PyTuple_GET_ITEM(c, 2)));
+        if (PyErr_Occurred()) {
+            return NULL;
+        }
+        return Py_BuildValue("(iy#)", done, to, (Py_ssize_t)n);
+    }
+    if (IS("strides")) {
+        Py_ssize_t shape[3] = {2, 3, 5}, at[3] = {0, 0, 0};
+        PyBuffer_FillContiguousStrides(3, shape, at, (int)PyLong_AsLong(a),
+                                       (char)PyLong_AsLong(b));
+        return Py_BuildValue("(nnn)", at[0], at[1], at[2]);
+    }
+    if (IS("extend_inside")) {
+        return _PyList_Extend((PyListObject *)a, b);
+    }
+    if (IS("clear")) {
+        PyDict_Clear(a);
+        return PyErr_Occurred() ? NULL : Py_NewRef(a);
     }
     if (IS("spec_type")) {
         /* A type with no slots of its own over the class `a`, as protobuf

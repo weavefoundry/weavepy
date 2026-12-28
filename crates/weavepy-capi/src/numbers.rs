@@ -604,8 +604,9 @@ pub unsafe extern "C" fn PyLong_AsLongLongAndOverflow(
     })
 }
 
-/// `PyLong_AsByteArray` — write the int's two's-complement
-/// representation into a byte buffer.
+/// `_PyLong_AsByteArray` — write the int's two's-complement
+/// representation into a byte buffer: `-1`, with an error only if
+/// `with_exceptions`, for one that doesn't fit, whose low bytes are written.
 #[no_mangle]
 pub unsafe extern "C" fn _PyLong_AsByteArray(
     o: *mut PyObject,
@@ -613,6 +614,7 @@ pub unsafe extern "C" fn _PyLong_AsByteArray(
     n: usize,
     little_endian: c_int,
     is_signed: c_int,
+    with_exceptions: c_int,
 ) -> c_int {
     if o.is_null() || bytes.is_null() {
         crate::errors::set_type_error("_PyLong_AsByteArray: NULL");
@@ -629,22 +631,28 @@ pub unsafe extern "C" fn _PyLong_AsByteArray(
             _ => return -1,
         },
     };
-    let mut buf: Vec<u8> = if is_signed != 0 {
+    let failed = |text: &str| {
+        if with_exceptions != 0 {
+            crate::errors::set_overflow_error(text);
+        }
+        -1
+    };
+    let negative = big.sign() == num_bigint::Sign::Minus;
+    if negative && is_signed == 0 {
+        return failed("can't convert negative int to unsigned");
+    }
+    let mut buf: Vec<u8> = if big.sign() == num_bigint::Sign::NoSign {
+        Vec::new()
+    } else if is_signed != 0 {
         big.to_signed_bytes_le()
     } else {
         big.to_bytes_le().1
     };
     // Sign-extend or zero-extend to fit `n` bytes.
     let target = n;
-    if buf.len() > target {
-        crate::errors::set_overflow_error("int too big to convert");
-        return -1;
-    }
-    let pad_byte = if is_signed != 0 && buf.last().copied().unwrap_or(0) & 0x80 != 0 {
-        0xff
-    } else {
-        0x00
-    };
+    let fits = buf.len() <= target;
+    buf.truncate(target);
+    let pad_byte = if negative { 0xff } else { 0x00 };
     while buf.len() < target {
         buf.push(pad_byte);
     }
@@ -652,6 +660,9 @@ pub unsafe extern "C" fn _PyLong_AsByteArray(
         buf.reverse();
     }
     unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), bytes, target) };
+    if !fits {
+        return failed("int too big to convert");
+    }
     0
 }
 

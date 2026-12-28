@@ -144,6 +144,23 @@ impl Arg {
         }
     }
 
+    /// The value of `p`, which is that of its base for an instance of a
+    /// subclass of a built-in type.
+    ///
+    /// # Safety
+    /// As [`Self::new`]'s.
+    #[inline]
+    pub(crate) unsafe fn value(p: *mut PyObject) -> Self {
+        match unsafe { value_of(p) } {
+            Some(o) => Self {
+                // SAFETY: as in `Self::new`.
+                obj: ManuallyDrop::new(unsafe { std::ptr::read(o) }),
+                own: false,
+            },
+            None => Self::own(unsafe { crate::object::clone_object_value(p) }),
+        }
+    }
+
     /// An object with a reference of its own.
     #[inline]
     pub(crate) fn own(obj: Object) -> Self {
