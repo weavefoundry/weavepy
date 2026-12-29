@@ -592,7 +592,11 @@ fn map_to_cpython(ins: Instruction, slots: &DerefSlots) -> MappedOp {
         | O::PopBlock
         | O::StoreFastMaybeNull
         // (Nor does this: the encoder reads the plain stream.)
-        | O::Instrumented => {
+        | O::Instrumented
+        | O::HalfJumpIfFalse
+        | O::HalfJumpIfTrue
+        | O::HalfJumpIfNone
+        | O::HalfJumpIfNotNone => {
             unreachable!("flowgraph pseudo-op {:?} reached the wire encoder", ins.op)
         }
     };
@@ -665,11 +669,6 @@ pub struct CpythonCode {
     pub firstlineno: u32,
     /// One [`Position`] per code unit.
     pub positions: Vec<Position>,
-    /// Code-unit offset of each WeavePy instruction's *opcode* unit (i.e.
-    /// past any `EXTENDED_ARG` prefix), indexed by WeavePy instruction
-    /// index. Multiply by 2 for the `co_code` byte offset CPython's
-    /// `f_lasti`/`tb_lasti` expose. Length equals the instruction count.
-    pub inst_offsets: Vec<u32>,
 }
 
 /// Memoised [`CodeObject::to_cpython`] output. The encoding is pure —
@@ -679,10 +678,24 @@ pub struct CpythonCode {
 /// milliseconds. Interior-mutable under the same GIL invariant as
 /// [`crate::bytecode::CacheSlot`] so the fill can happen through a
 /// shared `&CodeObject` (`Arc<CodeObject>` crosses thread boundaries).
+///
+/// Most code objects are only ever asked where an instruction is
+/// ([`CodeObject::cpython_lasti`]: every traceback, and every event of a
+/// `sys.monitoring` tool), so that is kept by itself.
 #[derive(Default)]
 pub struct CpCache {
-    inner: std::cell::UnsafeCell<Option<std::sync::Arc<CpythonCode>>>,
+    inner: std::cell::UnsafeCell<Option<Box<Cached>>>,
 }
+
+#[derive(Default)]
+struct Cached {
+    whole: Option<std::sync::Arc<CpythonCode>>,
+    /// Per instruction the code unit of its opcode, above the number of
+    /// `EXTENDED_ARG`s before it ([`EXT_BITS`]); then the number of units.
+    places: Option<Box<[u32]>>,
+}
+
+const EXT_BITS: u32 = 2;
 
 // SAFETY: all reads/writes happen under the VM's GIL invariant — see
 // `CacheSlot` in bytecode.rs for the full justification.
@@ -693,8 +706,20 @@ impl CpCache {
     fn get_or_init(&self, init: impl FnOnce() -> CpythonCode) -> std::sync::Arc<CpythonCode> {
         // SAFETY: the GIL invariant guarantees no concurrent access.
         let slot = unsafe { &mut *self.inner.get() };
-        slot.get_or_insert_with(|| std::sync::Arc::new(init()))
+        slot.get_or_insert_default()
+            .whole
+            .get_or_insert_with(|| std::sync::Arc::new(init()))
             .clone()
+    }
+
+    /// The places of `code`'s instructions (see [`Cached::places`]).
+    fn places(&self, code: &CodeObject) -> &[u32] {
+        // SAFETY: as in `get_or_init`; once made, they stay as they are
+        // while `self` is shared.
+        let slot = unsafe { &mut *self.inner.get() };
+        slot.get_or_insert_default()
+            .places
+            .get_or_insert_with(|| layout(code).places())
     }
 }
 
@@ -800,6 +825,88 @@ fn build_localsplus(code: &CodeObject) -> (Vec<crate::Name>, Vec<u8>) {
 #[allow(clippy::needless_range_loop)]
 #[must_use]
 pub fn encode(code: &CodeObject) -> CpythonCode {
+    let n = code.instructions.plain().len();
+    let Layout {
+        mapped,
+        zero_width,
+        ext,
+        starts,
+        args,
+    } = layout(code);
+
+    // Emit code units + per-unit positions.
+    let mut co_code: Vec<u8> = Vec::with_capacity(starts[n] * 2);
+    let mut positions: Vec<Position> = Vec::with_capacity(starts[n]);
+    let firstlineno = code_firstlineno(code);
+    for i in 0..n {
+        if zero_width[i] {
+            // A fusion tail: the head's superinstruction stands for it.
+            continue;
+        }
+        let pos = position_at(code, i, firstlineno);
+        let arg = args[i];
+        // EXTENDED_ARG units carry the high base-256 digits, MSB first.
+        for k in (1..=ext[i]).rev() {
+            let byte = ((arg >> (8 * k)) & 0xFF) as u8;
+            co_code.push(op::EXTENDED_ARG);
+            co_code.push(byte);
+            positions.push(pos);
+        }
+        co_code.push(mapped[i].cp_op);
+        co_code.push((arg & 0xFF) as u8);
+        positions.push(pos);
+        for _ in 0..cache_entries(mapped[i].cp_op) {
+            co_code.push(op::CACHE);
+            co_code.push(0);
+            positions.push(pos);
+        }
+    }
+
+    let (localsplusnames, localspluskinds) = build_localsplus(code);
+    CpythonCode {
+        co_linetable: encode_linetable(code, &ext, &mapped, &zero_width, firstlineno),
+        co_exceptiontable: encode_exception_table(code, &starts),
+        co_code,
+        localsplusnames: localsplusnames.into_iter().map(String::from).collect(),
+        localspluskinds,
+        stacksize: code.stacksize.unwrap_or_else(|| compute_stacksize(code)),
+        firstlineno,
+        positions,
+    }
+}
+
+/// Which code units each instruction of a code object gets.
+struct Layout {
+    mapped: Vec<MappedOp>,
+    /// The tails of superinstructions, which get none.
+    zero_width: Vec<bool>,
+    /// The number of `EXTENDED_ARG`s.
+    ext: Vec<usize>,
+    /// The first unit, and at last the number of units.
+    starts: Vec<usize>,
+    args: Vec<u32>,
+}
+
+impl Layout {
+    /// See [`Cached::places`].
+    fn places(&self) -> Box<[u32]> {
+        let mut last = 0;
+        let mut out: Vec<u32> = (0..self.mapped.len())
+            .map(|i| {
+                if !self.zero_width[i] {
+                    let unit = (self.starts[i] + self.ext[i]) as u32;
+                    last = unit << EXT_BITS | self.ext[i] as u32;
+                }
+                last
+            })
+            .collect();
+        out.push((self.starts.last().copied().unwrap_or(0) as u32) << EXT_BITS);
+        out.into()
+    }
+}
+
+#[allow(clippy::needless_range_loop)]
+fn layout(code: &CodeObject) -> Layout {
     let slots = DerefSlots::from_code(code);
     let n = code.instructions.plain().len();
     let mut mapped: Vec<MappedOp> = code
@@ -1017,52 +1124,12 @@ pub fn encode(code: &CodeObject) -> CpythonCode {
         }
     }
 
-    // Emit code units + per-unit positions.
-    let mut co_code: Vec<u8> = Vec::with_capacity(starts[n] * 2);
-    let mut positions: Vec<Position> = Vec::with_capacity(starts[n]);
-    let mut inst_offsets: Vec<u32> = Vec::with_capacity(n);
-    let firstlineno = code_firstlineno(code);
-    for i in 0..n {
-        if zero_width[i] {
-            // A fusion tail: the head's superinstruction stands for it
-            // (same `f_lasti`).
-            let prev = inst_offsets.last().copied().unwrap_or(0);
-            inst_offsets.push(prev);
-            continue;
-        }
-        let pos = position_at(code, i, firstlineno);
-        let arg = args[i];
-        // EXTENDED_ARG units carry the high base-256 digits, MSB first.
-        for k in (1..=ext[i]).rev() {
-            let byte = ((arg >> (8 * k)) & 0xFF) as u8;
-            co_code.push(op::EXTENDED_ARG);
-            co_code.push(byte);
-            positions.push(pos);
-        }
-        // The opcode unit lands here, past any EXTENDED_ARG prefix — this is
-        // the code-unit offset CPython's `f_lasti`/`tb_lasti` point at.
-        inst_offsets.push((co_code.len() / 2) as u32);
-        co_code.push(mapped[i].cp_op);
-        co_code.push((arg & 0xFF) as u8);
-        positions.push(pos);
-        for _ in 0..cache_entries(mapped[i].cp_op) {
-            co_code.push(op::CACHE);
-            co_code.push(0);
-            positions.push(pos);
-        }
-    }
-
-    let (localsplusnames, localspluskinds) = build_localsplus(code);
-    CpythonCode {
-        co_linetable: encode_linetable(code, &ext, &mapped, &zero_width, firstlineno),
-        co_exceptiontable: encode_exception_table(code, &starts),
-        co_code,
-        localsplusnames: localsplusnames.into_iter().map(String::from).collect(),
-        localspluskinds,
-        stacksize: code.stacksize.unwrap_or_else(|| compute_stacksize(code)),
-        firstlineno,
-        positions,
-        inst_offsets,
+    Layout {
+        mapped,
+        zero_width,
+        ext,
+        starts,
+        args,
     }
 }
 
@@ -1077,6 +1144,17 @@ fn code_firstlineno(code: &CodeObject) -> u32 {
         1
     } else {
         code.linetable.iter().copied().find(|&l| l > 0).unwrap_or(1)
+    }
+}
+
+/// The `lineno` of [`position_at`].
+fn line_at(code: &CodeObject, i: usize, firstlineno: u32) -> i32 {
+    if module_resume_at(code, i) {
+        return 0;
+    }
+    match code.linetable.get(i).copied().unwrap_or(firstlineno) {
+        0 => -1,
+        line => line as i32,
     }
 }
 
@@ -1097,8 +1175,7 @@ fn position_at(code: &CodeObject, i: usize, firstlineno: u32) -> Position {
             end_col: Some(0),
         };
     }
-    let raw = code.linetable.get(i).copied().unwrap_or(firstlineno) as i32;
-    let line = if raw == 0 { -1 } else { raw };
+    let line = line_at(code, i, firstlineno);
     // `col`/`end_col` are byte offsets (`-1` = unknown); `end_lineno`
     // is `0` when unknown (fall back to the start line).
     let cs = code.coltable.get(i).copied().unwrap_or_default();
@@ -2798,23 +2875,47 @@ impl CodeObject {
     /// consistent across the cache- and extended-arg-inflated encoding.
     #[must_use]
     pub fn cpython_lasti(&self, weavepy_index: u32) -> u32 {
-        let cp = self.to_cpython();
-        cp.inst_offsets
-            .get(weavepy_index as usize)
-            .map(|&unit| unit * 2)
-            .unwrap_or(weavepy_index * 2)
+        self.place(weavepy_index)
+            .map_or(weavepy_index * 2, |at| (at >> EXT_BITS) * 2)
+    }
+
+    fn place(&self, weavepy_index: u32) -> Option<u32> {
+        let places = self.cp_cache.places(self);
+        // (The last one is no instruction's.)
+        let n = places.len() - 1;
+        places[..n].get(weavepy_index as usize).copied()
+    }
+
+    /// The line of each code unit, `-1` for none (the `lineno`s of
+    /// [`CpythonCode::positions`]).
+    #[must_use]
+    pub fn cpython_lines(&self) -> Vec<i32> {
+        let places = self.cp_cache.places(self);
+        let start = |at: u32| ((at >> EXT_BITS) - (at & ((1 << EXT_BITS) - 1))) as usize;
+        let units = places.last().map_or(0, |&at| start(at));
+        let firstlineno = code_firstlineno(self);
+        let mut out = Vec::with_capacity(units);
+        for i in 0..places.len() - 1 {
+            // (A superinstruction's tail has its head's place and no units.)
+            if i > 0 && places[i] == places[i - 1] {
+                continue;
+            }
+            let end = places[i + 1..]
+                .iter()
+                .find(|&&at| at != places[i])
+                .map_or(units, |&at| start(at));
+            out.resize(end, line_at(self, i, firstlineno));
+        }
+        out
     }
 
     /// As [`Self::cpython_lasti`], of the first code unit of the
     /// instruction, which may be an `EXTENDED_ARG`: where a jump to it goes.
     #[must_use]
     pub fn cpython_start(&self, weavepy_index: u32) -> u32 {
-        let cp = self.to_cpython();
-        let mut at = self.cpython_lasti(weavepy_index) as usize;
-        while at >= 2 && cp.co_code.get(at - 2) == Some(&op::EXTENDED_ARG) {
-            at -= 2;
-        }
-        at as u32
+        self.place(weavepy_index).map_or(weavepy_index * 2, |at| {
+            ((at >> EXT_BITS) - (at & ((1 << EXT_BITS) - 1))) * 2
+        })
     }
 }
 
@@ -3082,6 +3183,55 @@ mod tests {
         .unwrap();
         assert!(plain.wire_marks.is_empty());
         assert_eq!(plain.wire_marks.capacity(), 0);
+    }
+
+    /// What's kept for an instruction's place by itself says what the whole
+    /// encoding does.
+    #[test]
+    fn places_match_the_encoding() {
+        fn check(code: &CodeObject) -> usize {
+            let cp = encode(code);
+            let lines: Vec<i32> = cp.positions.iter().map(|p| p.lineno).collect();
+            assert_eq!(code.cpython_lines(), lines, "{}", code.name);
+            let units: Vec<u8> = cp.co_code.iter().copied().step_by(2).collect();
+            let mut at = 0;
+            let mut seen = None;
+            for pc in 0..code.instructions.len() as u32 {
+                let (start, lasti) = (code.cpython_start(pc), code.cpython_lasti(pc));
+                if seen == Some(lasti) {
+                    continue; // A superinstruction's tail.
+                }
+                seen = Some(lasti);
+                assert_eq!(start as usize, at * 2, "{} {pc}", code.name);
+                while units[at] == op::EXTENDED_ARG {
+                    at += 1;
+                }
+                assert_eq!(lasti as usize, at * 2, "{} {pc}", code.name);
+                at += 1;
+                while units.get(at) == Some(&op::CACHE) {
+                    at += 1;
+                }
+            }
+            assert_eq!(at, units.len());
+            let nested = code.constants.iter().filter_map(|c| match c {
+                Constant::Code(c) => Some(check(c)),
+                _ => None,
+            });
+            at + nested.sum::<usize>()
+        }
+        let mut source = String::from(
+            "def f(a, b, *c):\n    x = a; y = x\n    for i in c:\n        if i > a:\n\
+             \x20           yield i, b\n    async def g(z):\n        async for q in z:\n\
+             \x20           print(q, a,\n                  b)\n    return [x, y, g]\n\
+             while f:\n",
+        );
+        for i in 0..400 {
+            source.push_str(&format!("    v{i} = f(v{}, {i})\n", i / 2));
+        }
+        source.push_str("    if v1 is None: break\nelse:\n    v2 = 1\n");
+        let module = weavepy_parser::parse_module(&source).unwrap();
+        let code = crate::compile_module(&module).unwrap();
+        assert!(check(&code) > 3000);
     }
 
     #[test]

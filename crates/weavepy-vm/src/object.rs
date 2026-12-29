@@ -1086,6 +1086,12 @@ impl PyFrame {
         self.lasti.get()
     }
 
+    /// The offset of the current instruction as CPython counts it:
+    /// `f_lasti`.
+    pub fn c_lasti(&self) -> u32 {
+        self.code.cpython_lasti(self.lasti_now())
+    }
+
     /// Set the current instruction index, in the live shell's mirror too.
     pub fn set_lasti(&self, at: u32) {
         self.lasti.set(at);

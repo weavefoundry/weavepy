@@ -769,6 +769,10 @@ fn inline_op(op: OpCode) -> bool {
             | OpCode::PopJumpIfTrue
             | OpCode::PopJumpIfNone
             | OpCode::PopJumpIfNotNone
+            | OpCode::HalfJumpIfFalse
+            | OpCode::HalfJumpIfTrue
+            | OpCode::HalfJumpIfNone
+            | OpCode::HalfJumpIfNotNone
             | OpCode::JumpForward
             | OpCode::LoadAttr
             | OpCode::IsOp
@@ -1528,7 +1532,7 @@ fn admit_part(
     if crate::tier2_takes_calls(code) {
         return Err("tier 2 loops");
     }
-    let depths = weavepy_compiler::cpython_code::compute_startdepths(code);
+    let depths = super::start_depths(code);
     if depths.len() != n {
         return Err("depths");
     }

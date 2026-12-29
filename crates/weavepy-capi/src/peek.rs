@@ -252,6 +252,15 @@ impl Arg {
         }
     }
 
+    /// The object, which is to be dropped if the flag says that it has a
+    /// reference of its own, and else isn't.
+    #[inline(always)]
+    pub(crate) fn into_parts(self) -> (ManuallyDrop<Object>, bool) {
+        let this = ManuallyDrop::new(self);
+        // SAFETY: `this`, which isn't dropped, gives its handle away.
+        (unsafe { std::ptr::read(&this.obj) }, this.own)
+    }
+
     /// The object, with a reference of its own.
     #[inline]
     pub(crate) fn take(mut self) -> Object {

@@ -29,8 +29,9 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
+use crate::error::RuntimeError;
 use crate::object::Object;
-use crate::sync::RefCell;
+use crate::sync::{Rc, RefCell};
 
 /// Process-wide count of registered observers (per-thread trace/profile
 /// hooks, the all-threads fallbacks, and monitoring tools whose events the
@@ -220,8 +221,8 @@ impl Default for ObserverSnapshot {
 }
 
 thread_local! {
-    static TRACE_HOOK: crate::gil::ReleaseUnderGil<RefCell<Option<Object>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
-    static PROFILE_HOOK: crate::gil::ReleaseUnderGil<RefCell<Option<Object>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
+    static TRACE_HOOK: crate::gil::ReleaseUnderGil<RefCell<Option<Hook>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
+    static PROFILE_HOOK: crate::gil::ReleaseUnderGil<RefCell<Option<Hook>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
     /// Re-entrance guard. Set while inside any hook callout so a
     /// hook calling Python code (which itself triggers more events)
     /// doesn't infinitely recurse.
@@ -321,8 +322,8 @@ impl Drop for TracingAllowGuard {
 // fallback: a thread with no explicit per-thread hook observes the
 // all-threads hook instead. The `*_SET` gates keep the common
 // (no-global-hook) path a single relaxed bool load.
-static ALL_TRACE_HOOK: Mutex<Option<Object>> = Mutex::new(None);
-static ALL_PROFILE_HOOK: Mutex<Option<Object>> = Mutex::new(None);
+static ALL_TRACE_HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+static ALL_PROFILE_HOOK: Mutex<Option<Hook>> = Mutex::new(None);
 static ALL_TRACE_SET: AtomicBool = AtomicBool::new(false);
 static ALL_PROFILE_SET: AtomicBool = AtomicBool::new(false);
 
@@ -352,6 +353,8 @@ pub struct MonitoringTools {
     /// half then also disables the other half at the same branch
     /// (CPython's `_PyLegacyBranchEventHandler`).
     pub legacy_branch: [bool; 6],
+    /// See [`Self::union_mask`].
+    union: u32,
 }
 
 impl MonitoringTools {
@@ -370,6 +373,7 @@ impl MonitoringTools {
             events: [0; 6],
             local_events: std::collections::HashMap::default(),
             disabled: std::collections::HashSet::default(),
+            union: 0,
         }
     }
 
@@ -385,21 +389,35 @@ impl MonitoringTools {
     /// whether any tool wants this event before paying for the
     /// callback walk.
     pub fn union_mask(&self) -> u32 {
+        self.union
+    }
+
+    fn reckon_union(&mut self) {
         let global = self.events.iter().fold(0, |acc, m| acc | *m);
-        self.local_events
+        self.union = self
+            .local_events
             .values()
             .flatten()
-            .fold(global, |acc, m| acc | *m)
+            .fold(global, |acc, m| acc | *m);
+    }
+
+    /// The events that any tool wants of the code object `code_id` alone.
+    fn local_union(&self, code_id: u64) -> u32 {
+        self.local_events
+            .get(&code_id)
+            .map_or(0, |per_tool| per_tool.iter().fold(0, |acc, m| acc | *m))
     }
 
     /// Per-tool effective mask for a code object: global events plus
     /// that code's local events.
-    pub fn effective_events(&self, tool: usize, code_id: u64) -> u32 {
-        self.events[tool]
-            | self
-                .local_events
-                .get(&code_id)
-                .map_or(0, |per_tool| per_tool[tool])
+    pub fn effective_events(&self, code_id: u64) -> [u32; 6] {
+        let mut masks = self.events;
+        if let Some(per_tool) = self.local_events.get(&code_id) {
+            for (mask, local) in masks.iter_mut().zip(per_tool) {
+                *mask |= local;
+            }
+        }
+        masks
     }
 }
 
@@ -413,19 +431,99 @@ pub enum HookKind {
     Profile,
 }
 
-pub fn set_trace_hook(hook: Object) {
-    TRACE_HOOK.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let was = slot.is_some();
-        *slot = match hook {
-            Object::None => None,
-            other => Some(other),
-        };
-        observer_transition(was, slot.is_some());
-    });
+/// The events of trace and profile functions, numbered as `PyTrace_…`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HookEvent {
+    Call = 0,
+    Exception = 1,
+    Line = 2,
+    Return = 3,
+    CCall = 4,
+    CException = 5,
+    CReturn = 6,
+    Opcode = 7,
 }
 
-pub fn trace_hook() -> Option<Object> {
+impl HookEvent {
+    /// The name that a function in Python gets.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Call => "call",
+            Self::Exception => "exception",
+            Self::Line => "line",
+            Self::Return => "return",
+            Self::CCall => "c_call",
+            Self::CException => "c_exception",
+            Self::CReturn => "c_return",
+            Self::Opcode => "opcode",
+        }
+    }
+}
+
+/// What [`NativeHook::call`] is: it gets a frame, the event, and its value,
+/// which there's none of where an exception ends the frame.
+pub type NativeCall =
+    Box<dyn Fn(&Object, HookEvent, Option<&Object>) -> Result<(), RuntimeError> + Send + Sync>;
+
+/// A trace or profile function in C (`PyEval_SetTrace`): it gets the events
+/// of every frame, whatever the frame's `f_trace` is.
+#[allow(missing_debug_implementations)]
+pub struct NativeHook {
+    pub call: NativeCall,
+    /// What `sys.gettrace()` says: the object that goes with the function.
+    pub shown: Object,
+}
+
+/// A trace or profile function.
+#[derive(Clone)]
+#[allow(missing_debug_implementations)]
+pub enum Hook {
+    Python(Object),
+    Native(Rc<NativeHook>),
+}
+
+impl Hook {
+    fn of(function: Object) -> Option<Self> {
+        match function {
+            Object::None => None,
+            other => Some(Self::Python(other)),
+        }
+    }
+
+    /// `sys.gettrace()`'s or `sys.getprofile()`'s answer.
+    pub fn shown(&self) -> Object {
+        match self {
+            Self::Python(function) => function.clone(),
+            Self::Native(hook) => hook.shown.clone(),
+        }
+    }
+}
+
+/// Install `hook` on this thread.
+fn install(
+    slot: &'static std::thread::LocalKey<crate::gil::ReleaseUnderGil<RefCell<Option<Hook>>>>,
+    hook: Option<Hook>,
+) {
+    let old = slot.with(|cell| {
+        let is = hook.is_some();
+        let old = std::mem::replace(&mut *cell.borrow_mut(), hook);
+        observer_transition(old.is_some(), is);
+        old
+    });
+    // (Last: the end of what goes with it may run code.)
+    drop(old);
+}
+
+pub fn set_trace_hook(hook: Object) {
+    install(&TRACE_HOOK, Hook::of(hook));
+}
+
+/// `PyEval_SetTrace`.
+pub fn set_native_trace(hook: Option<NativeHook>) {
+    install(&TRACE_HOOK, hook.map(|h| Hook::Native(Rc::new(h))));
+}
+
+pub fn trace_hook() -> Option<Hook> {
     // While an audit hook runs (CPython `EnterTracing`), events are
     // suppressed — dispatch sees no hook. `sys.gettrace` uses
     // [`trace_hook_raw`] so introspection still works.
@@ -435,7 +533,7 @@ pub fn trace_hook() -> Option<Object> {
     trace_hook_raw()
 }
 
-pub fn trace_hook_raw() -> Option<Object> {
+pub fn trace_hook_raw() -> Option<Hook> {
     if let Some(h) = TRACE_HOOK.with(|cell| cell.borrow().clone()) {
         return Some(h);
     }
@@ -450,41 +548,45 @@ pub fn trace_hook_raw() -> Option<Object> {
 /// fallback, so threads already running (which we can't reach through
 /// their thread-locals) observe it via [`trace_hook`].
 pub fn set_trace_all_threads(hook: Object) {
-    let opt = match hook {
-        Object::None => None,
-        other => Some(other),
-    };
-    let was = ALL_TRACE_SET.swap(opt.is_some(), Ordering::AcqRel);
-    observer_transition(was, opt.is_some());
-    *ALL_TRACE_HOOK.lock().unwrap() = opt.clone();
-    TRACE_HOOK.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let was = slot.is_some();
-        observer_transition(was, opt.is_some());
-        *slot = opt;
-    });
+    install_all(&TRACE_HOOK, &ALL_TRACE_SET, &ALL_TRACE_HOOK, Hook::of(hook));
+}
+
+/// `PyEval_SetTraceAllThreads`.
+pub fn set_native_trace_all_threads(hook: Option<NativeHook>) {
+    let hook = hook.map(|h| Hook::Native(Rc::new(h)));
+    install_all(&TRACE_HOOK, &ALL_TRACE_SET, &ALL_TRACE_HOOK, hook);
+}
+
+fn install_all(
+    slot: &'static std::thread::LocalKey<crate::gil::ReleaseUnderGil<RefCell<Option<Hook>>>>,
+    set: &AtomicBool,
+    all: &Mutex<Option<Hook>>,
+    hook: Option<Hook>,
+) {
+    let was = set.swap(hook.is_some(), Ordering::AcqRel);
+    observer_transition(was, hook.is_some());
+    let old = std::mem::replace(&mut *all.lock().unwrap(), hook.clone());
+    install(slot, hook);
+    drop(old);
 }
 
 pub fn set_profile_hook(hook: Object) {
-    PROFILE_HOOK.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let was = slot.is_some();
-        *slot = match hook {
-            Object::None => None,
-            other => Some(other),
-        };
-        observer_transition(was, slot.is_some());
-    });
+    install(&PROFILE_HOOK, Hook::of(hook));
 }
 
-pub fn profile_hook() -> Option<Object> {
+/// `PyEval_SetProfile`.
+pub fn set_native_profile(hook: Option<NativeHook>) {
+    install(&PROFILE_HOOK, hook.map(|h| Hook::Native(Rc::new(h))));
+}
+
+pub fn profile_hook() -> Option<Hook> {
     if tracing_suppressed() {
         return None;
     }
     profile_hook_raw()
 }
 
-pub fn profile_hook_raw() -> Option<Object> {
+pub fn profile_hook_raw() -> Option<Hook> {
     if let Some(h) = PROFILE_HOOK.with(|cell| cell.borrow().clone()) {
         return Some(h);
     }
@@ -496,19 +598,14 @@ pub fn profile_hook_raw() -> Option<Object> {
 
 /// `threading.setprofile_all_threads` — see [`set_trace_all_threads`].
 pub fn set_profile_all_threads(hook: Object) {
-    let opt = match hook {
-        Object::None => None,
-        other => Some(other),
-    };
-    let was = ALL_PROFILE_SET.swap(opt.is_some(), Ordering::AcqRel);
-    observer_transition(was, opt.is_some());
-    *ALL_PROFILE_HOOK.lock().unwrap() = opt.clone();
-    PROFILE_HOOK.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let was = slot.is_some();
-        observer_transition(was, opt.is_some());
-        *slot = opt;
-    });
+    let hook = Hook::of(hook);
+    install_all(&PROFILE_HOOK, &ALL_PROFILE_SET, &ALL_PROFILE_HOOK, hook);
+}
+
+/// `PyEval_SetProfileAllThreads`.
+pub fn set_native_profile_all_threads(hook: Option<NativeHook>) {
+    let hook = hook.map(|h| Hook::Native(Rc::new(h)));
+    install_all(&PROFILE_HOOK, &ALL_PROFILE_SET, &ALL_PROFILE_HOOK, hook);
 }
 
 /// For an OS thread that goes on to run another Python thread (see
@@ -542,7 +639,18 @@ pub fn change_events<R>(
     code: Option<&weavepy_compiler::CodeObject>,
     f: impl FnOnce(&mut MonitoringTools) -> R,
 ) -> R {
-    let r = edit_monitoring(f);
+    let r = edit_monitoring(|m| {
+        let id = code.map(|c| std::ptr::from_ref(c) as u64);
+        let was = id.map(|id| m.local_union(id));
+        let r = f(m);
+        // (A tool like `coverage` asks for the events of each code object by
+        // itself.)
+        match (id.map(|id| m.local_union(id)), was) {
+            (Some(now), Some(was)) if was & !now == 0 => m.union |= now,
+            _ => m.reckon_union(),
+        }
+        r
+    });
     settle_mode(code);
     r
 }

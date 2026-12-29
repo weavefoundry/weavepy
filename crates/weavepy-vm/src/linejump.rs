@@ -467,7 +467,11 @@ fn plain_effect(code: &CodeObject, i: usize, ins: Instruction) -> Option<(u32, u
         | O::SetupWith
         | O::PopBlock
         | O::StoreFastMaybeNull
-        | O::Instrumented => return None,
+        | O::Instrumented
+        | O::HalfJumpIfFalse
+        | O::HalfJumpIfTrue
+        | O::HalfJumpIfNone
+        | O::HalfJumpIfNotNone => return None,
     })
 }
 

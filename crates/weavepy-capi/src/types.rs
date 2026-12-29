@@ -3728,7 +3728,7 @@ fn register_methods(ty: &Rc<TypeObject>, methods: &[crate::module::MethodEntry])
         .get(&weavepy_vm::object::StrKey("__new__"))
         .cloned();
     if let Some(new @ Object::Builtin(_)) = new {
-        let own = matches!(&new, Object::Builtin(b) if crate::dunder_shim::is_new_shim(b));
+        let own = matches!(&new, Object::Builtin(b) if b.name == "__new__");
         if own {
             register(&new, DescrKind::StaticBuiltin, ty.clone(), "__new__", None);
             weavepy_vm::descr_registry::set_builtin_module(&new, Object::None);

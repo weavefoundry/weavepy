@@ -1374,6 +1374,9 @@ pub unsafe extern "C" fn PyContextVar_Reset(var: *mut PyObject, token: *mut PyOb
 #[no_mangle]
 pub unsafe extern "C" fn PyContext_CopyCurrent() -> *mut PyObject {
     use weavepy_vm::stdlib::contextvars_native::copy_current;
+    if let Some(p) = crate::parked::context() {
+        return p;
+    }
     if let Ok(ctx) = copy_current() {
         return crate::object::into_owned(ctx);
     }
@@ -1423,6 +1426,13 @@ fn context_switched(done: Option<Result<(), weavepy_vm::RuntimeError>>) -> c_int
 
 #[no_mangle]
 pub unsafe extern "C" fn PyContext_Enter(ctx: *mut PyObject) -> c_int {
+    use weavepy_vm::stdlib::contextvars_native::enter_here;
+    if !ctx.is_null() {
+        crate::interp::release_held();
+        if unsafe { crate::peek::instance_of(ctx) }.is_some_and(enter_here) {
+            return 0;
+        }
+    }
     let ctx = unsafe { crate::peek::Arg::new(ctx) };
     context_switched(crate::interp::with_interp_mut(|_| {
         weavepy_vm::stdlib::contextvars_native::enter_for_c(&ctx)
@@ -1431,6 +1441,10 @@ pub unsafe extern "C" fn PyContext_Enter(ctx: *mut PyObject) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn PyContext_Exit(ctx: *mut PyObject) -> c_int {
+    use weavepy_vm::stdlib::contextvars_native::exit_here;
+    if !ctx.is_null() && unsafe { crate::peek::instance_of(ctx) }.is_some_and(exit_here) {
+        return 0;
+    }
     let ctx = unsafe { crate::peek::Arg::new(ctx) };
     context_switched(crate::interp::with_interp_mut(|_| {
         weavepy_vm::stdlib::contextvars_native::exit_for_c(&ctx)

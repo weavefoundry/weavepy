@@ -3165,6 +3165,9 @@ pub unsafe extern "C" fn PyObject_Length(o: *mut PyObject) -> PySsizeT {
     if let Some(n) = unsafe { crate::own_slots::length(o) } {
         return n;
     }
+    if let Some(n) = unsafe { crate::leaves::length(o) } {
+        return n;
+    }
     let obj = unsafe { crate::object::clone_object(o) };
     if let Some(n) = sequence_len(&obj) {
         return n;

@@ -26,10 +26,10 @@
 use core::ffi::{c_char, c_int};
 use std::alloc::{self, Layout};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use weavepy_vm::object::Object;
-use weavepy_vm::sync::Rc;
 
 use crate::lifecycle::PyThreadState;
 use crate::object::{PyObject, IMMORTAL_REFCNT};
@@ -96,18 +96,28 @@ pub static PyFrame_Type: StaticType = StaticType::new();
 #[no_mangle]
 pub static PyTraceBack_Type: StaticType = StaticType::new();
 
-static INIT_LOCK: Mutex<bool> = Mutex::new(false);
+static INIT_LOCK: Mutex<()> = Mutex::new(());
+static TYPES_WIRED: AtomicBool = AtomicBool::new(false);
 
 /// Lazily wire the three facade type objects (idempotent). Runs before any
 /// code object is created, so `ob_type`/`tp_dealloc`/`tp_basicsize` are
 /// valid by the time one exists. Requires `PyType_Type` to be initialised,
 /// which it always is by the time an extension's `PyInit_*` runs.
+#[inline]
 fn ensure_types() {
-    let mut done = INIT_LOCK.lock().unwrap();
-    if *done {
+    if !TYPES_WIRED.load(Ordering::Acquire) {
+        wire_types();
+    }
+}
+
+#[cold]
+fn wire_types() {
+    let _lock = INIT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if TYPES_WIRED.load(Ordering::Acquire) {
         return;
     }
-    *done = true;
     let meta = crate::types::PyType_Type.as_ptr();
     unsafe {
         let code = &mut *PyCode_Type.as_ptr();
@@ -132,6 +142,7 @@ fn ensure_types() {
         (*PyFrame_Type.as_ptr()).tp_dealloc = Some(frame_dealloc);
         (*PyFrame_Type.as_ptr()).tp_basicsize = FRAME_BODY_SIZE as crate::object::PySsizeT;
     }
+    TYPES_WIRED.store(true, Ordering::Release);
 }
 
 /// `&PyTraceBack_Type`, wired. Used by `type_for_object` so a VM
@@ -282,6 +293,11 @@ static VM_CODE_PAYLOAD: crate::lock::GilMutex<
     Option<std::collections::HashMap<usize, weavepy_vm::object::Object>>,
 > = crate::lock::GilMutex::new(None);
 
+/// The facades fetched last, by the code object's address: a tracer asks for
+/// the code of each event's frame. (Neither of a pair ever goes.)
+static RECENT_FACADES: crate::lock::GilMutex<[(usize, usize); 256]> =
+    crate::lock::GilMutex::new([(0, 0); 256]);
+
 /// Mint (or fetch) the faithful facade for a VM code object crossing
 /// into C. Returns a borrowed pointer; the caller increfs per its
 /// ownership contract.
@@ -289,9 +305,21 @@ pub(crate) fn facade_for_vm_code(obj: &weavepy_vm::object::Object) -> Option<*mu
     use weavepy_vm::object::Object;
     let Object::Code(c) = obj else { return None };
     let key = weavepy_vm::sync::Rc::as_ptr(c) as usize;
+    let recent = ((key >> 4) ^ (key >> 12)) % 256;
+    if let Some(table) = RECENT_FACADES.alone() {
+        // SAFETY: the GIL is held, and nothing runs while the pair is read.
+        let (code, p) = unsafe { (*table)[recent] };
+        if code == key {
+            return Some(p as *mut PyObject);
+        }
+    }
     if let Ok(g) = VM_CODE_FACADES.lock() {
         if let Some(m) = g.as_ref() {
             if let Some(&p) = m.get(&key) {
+                if let Some(table) = RECENT_FACADES.alone() {
+                    // SAFETY: as above.
+                    unsafe { (*table)[recent] = (key, p) };
+                }
                 return Some(p as *mut PyObject);
             }
         }
@@ -583,50 +611,26 @@ pub unsafe extern "C" fn PyTraceBack_Here(_frame: *mut PyObject) -> c_int {
 
 /// The frame that `frame` is of the VM's, if it's one: what
 /// [`PyFrame_New`] makes has no position, and no code.
-unsafe fn vm_frame(frame: *mut PyObject) -> Option<Rc<weavepy_vm::object::PyFrame>> {
-    if frame.is_null() || !crate::object::is_weavepy_owned(frame) {
+#[inline]
+unsafe fn vm_frame<'a>(frame: *mut PyObject) -> Option<&'a weavepy_vm::object::PyFrame> {
+    if frame.is_null()
+        || !ptr::eq(unsafe { (*frame).ob_type }, frame_type_ptr())
+        || !crate::object::is_weavepy_owned(frame)
+    {
         return None;
     }
-    match unsafe { crate::object::clone_object(frame) } {
+    match unsafe { &(*frame.cast::<crate::object::PyObjectBox>()).payload.obj } {
         Object::Frame(f) => Some(f),
         _ => None,
     }
-}
-
-/// The attribute `name` of a frame of the VM's: a new reference, or NULL with
-/// no error set.
-unsafe fn frame_attr(frame: *mut PyObject, name: &core::ffi::CStr) -> *mut PyObject {
-    if unsafe { vm_frame(frame) }.is_none() {
-        return ptr::null_mut();
-    }
-    let got = unsafe { crate::abstract_::PyObject_GetAttrString(frame, name.as_ptr()) };
-    if got.is_null() {
-        crate::errors::take_pending();
-    }
-    got
-}
-
-unsafe fn frame_number(frame: *mut PyObject, name: &core::ffi::CStr, other: c_int) -> c_int {
-    let got = unsafe { frame_attr(frame, name) };
-    if got.is_null() {
-        return other;
-    }
-    let n = match unsafe { crate::object::clone_object(got) } {
-        Object::Int(n) => c_int::try_from(n).unwrap_or(other),
-        // (A line that isn't known is None.)
-        _ => other,
-    };
-    unsafe { crate::object::Py_DecRef(got) };
-    n
 }
 
 /// The code of the frame, a new reference and never NULL: an empty one for
 /// what [`PyFrame_New`] made.
 #[no_mangle]
 pub unsafe extern "C" fn PyFrame_GetCode(frame: *mut PyObject) -> *mut PyObject {
-    let code = unsafe { frame_attr(frame, c"f_code") };
-    if !code.is_null() {
-        return code;
+    if let Some(f) = unsafe { vm_frame(frame) } {
+        return crate::object::into_owned(Object::Code(f.code.clone()));
     }
     unsafe { PyCode_NewEmpty(c"<weavepy>".as_ptr(), c"<frame>".as_ptr(), 0) }
 }
@@ -634,7 +638,13 @@ pub unsafe extern "C" fn PyFrame_GetCode(frame: *mut PyObject) -> *mut PyObject 
 /// The frame's caller, a new reference; NULL for the outermost.
 #[no_mangle]
 pub unsafe extern "C" fn PyFrame_GetBack(frame: *mut PyObject) -> *mut PyObject {
-    let back = unsafe { frame_attr(frame, c"f_back") };
+    if unsafe { vm_frame(frame) }.is_none() {
+        return ptr::null_mut();
+    }
+    let back = unsafe { crate::abstract_::PyObject_GetAttrString(frame, c"f_back".as_ptr()) };
+    if back.is_null() {
+        crate::errors::take_pending();
+    }
     if !back.is_null() && ptr::eq(back, crate::singletons::none_ptr()) {
         unsafe { crate::object::Py_DecRef(back) };
         return ptr::null_mut();
@@ -644,11 +654,12 @@ pub unsafe extern "C" fn PyFrame_GetBack(frame: *mut PyObject) -> *mut PyObject 
 
 #[no_mangle]
 pub unsafe extern "C" fn PyFrame_GetLineNumber(frame: *mut PyObject) -> c_int {
-    unsafe { frame_number(frame, c"f_lineno", 0) }
+    // (A line that isn't known is 0 here, and None to Python code.)
+    unsafe { vm_frame(frame) }.map_or(0, |f| c_int::try_from(f.current_lineno()).unwrap_or(0))
 }
 
 /// The offset of the frame's last instruction, `-1` before the first.
 #[no_mangle]
 pub unsafe extern "C" fn PyFrame_GetLasti(frame: *mut PyObject) -> c_int {
-    unsafe { frame_number(frame, c"f_lasti", -1) }
+    unsafe { vm_frame(frame) }.map_or(-1, |f| c_int::try_from(f.c_lasti()).unwrap_or(-1))
 }

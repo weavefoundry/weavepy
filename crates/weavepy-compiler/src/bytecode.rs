@@ -810,9 +810,48 @@ pub enum OpCode {
     /// writes it over the instruction (whose argument stays), fires the
     /// events, and runs what [`Instructions::plain`] has there.
     Instrumented,
+    /// A conditional jump of which a tool waits for the taken side alone
+    /// (see [`OpCode::half`]): it runs as the plain one where it goes on to
+    /// the next instruction, and is an [`OpCode::Instrumented`] otherwise.
+    HalfJumpIfFalse,
+    HalfJumpIfTrue,
+    HalfJumpIfNone,
+    HalfJumpIfNotNone,
 }
 
 impl OpCode {
+    /// What stands for this conditional jump while a tool waits for its
+    /// taken side alone.
+    #[inline]
+    pub fn half(self) -> Option<OpCode> {
+        Some(match self {
+            OpCode::PopJumpIfFalse => OpCode::HalfJumpIfFalse,
+            OpCode::PopJumpIfTrue => OpCode::HalfJumpIfTrue,
+            OpCode::PopJumpIfNone => OpCode::HalfJumpIfNone,
+            OpCode::PopJumpIfNotNone => OpCode::HalfJumpIfNotNone,
+            _ => return None,
+        })
+    }
+
+    /// The conditional jump that this is the [`Self::half`] of.
+    #[inline]
+    pub fn whole(self) -> Option<OpCode> {
+        Some(match self {
+            OpCode::HalfJumpIfFalse => OpCode::PopJumpIfFalse,
+            OpCode::HalfJumpIfTrue => OpCode::PopJumpIfTrue,
+            OpCode::HalfJumpIfNone => OpCode::PopJumpIfNone,
+            OpCode::HalfJumpIfNotNone => OpCode::PopJumpIfNotNone,
+            _ => return None,
+        })
+    }
+
+    /// Whether the VM wrote this over an instruction whose events a tool
+    /// waits for.
+    #[inline]
+    pub fn is_watched(self) -> bool {
+        self == OpCode::Instrumented || self.whole().is_some()
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             OpCode::Nop => "NOP",
@@ -948,6 +987,10 @@ impl OpCode {
             OpCode::BinarySlice => "BINARY_SLICE",
             OpCode::StoreSlice => "STORE_SLICE",
             OpCode::Instrumented => "INSTRUMENTED",
+            OpCode::HalfJumpIfFalse => "HALF_JUMP_IF_FALSE",
+            OpCode::HalfJumpIfTrue => "HALF_JUMP_IF_TRUE",
+            OpCode::HalfJumpIfNone => "HALF_JUMP_IF_NONE",
+            OpCode::HalfJumpIfNotNone => "HALF_JUMP_IF_NOT_NONE",
         }
     }
 }
@@ -985,49 +1028,60 @@ impl Instructions {
             .is_null()
     }
 
-    /// Put [`OpCode::Instrumented`] at every index that `at` says and the
-    /// compiled instruction at the others; whether that armed one that
-    /// wasn't, and whether any is.
+    /// Put what `at` says (an [`OpCode::is_watched`] operation) at every
+    /// index and the compiled instruction where it says nothing; whether
+    /// that armed one that wasn't, or a side of one, and whether any is.
     ///
     /// The caller holds the GIL, and has the running loops read the stream
     /// again before they go on.
-    pub fn instrument(&self, at: impl Fn(usize) -> bool) -> (bool, bool) {
-        use std::sync::atomic::{AtomicU8, Ordering};
+    pub fn instrument(&self, at: impl Fn(usize) -> Option<OpCode>) -> (bool, bool) {
+        use std::sync::atomic::Ordering;
         let (mut more, mut any) = (false, false);
         for pc in 0..self.live.len() {
             let want = at(pc);
-            any |= want;
-            if want && !self.was_instrumented() {
+            any |= want.is_some();
+            if want.is_some() && !self.was_instrumented() {
                 let copy = Box::into_raw(Box::new(self.live.clone()));
                 self.plain.store(copy, Ordering::Release);
             }
-            let is = self.live[pc].op == OpCode::Instrumented;
-            if is == want {
+            let is = self.live[pc].op;
+            let op = want.unwrap_or_else(|| self.plain()[pc].op);
+            if is == op {
                 continue;
             }
-            more |= want;
-            let op = if want {
-                OpCode::Instrumented
-            } else {
-                self.plain()[pc].op
-            };
-            // SAFETY: the operation is one byte of a live instruction
-            // (`OpCode` is `repr(u8)`), which only this and `disarm` write, and
-            // only with the GIL.
-            unsafe {
-                let place = std::ptr::addr_of!((*self.live.as_ptr().add(pc)).op);
-                (*place.cast::<AtomicU8>()).store(op as u8, Ordering::Relaxed);
-            }
+            more |= want.is_some() && is != OpCode::Instrumented;
+            self.set(pc, op);
         }
         (more, any)
     }
 
-    /// Put the compiled instruction at `pc` back. The caller holds the GIL.
-    pub fn disarm(&self, pc: usize) {
+    /// [`Self::instrument`] for one instruction, `op` or the compiled one:
+    /// whether that armed it.
+    pub fn put(&self, pc: usize, op: Option<OpCode>) -> bool {
+        use std::sync::atomic::Ordering;
+        if op.is_some() && !self.was_instrumented() {
+            let copy = Box::into_raw(Box::new(self.live.clone()));
+            self.plain.store(copy, Ordering::Release);
+        }
+        let is = self.live[pc].op;
+        let to = op.unwrap_or_else(|| self.plain()[pc].op);
+        if is != to {
+            self.set(pc, to);
+        }
+        is != to && op.is_some() && is != OpCode::Instrumented
+    }
+
+    /// Put `op` at `pc`, one that [`Self::instrument`] changed: what it
+    /// says of `at`. The caller holds the GIL.
+    pub fn ease(&self, pc: usize, op: Option<OpCode>) {
+        self.set(pc, op.unwrap_or_else(|| self.plain()[pc].op));
+    }
+
+    fn set(&self, pc: usize, op: OpCode) {
         use std::sync::atomic::{AtomicU8, Ordering};
-        let op = self.plain()[pc].op;
         assert!(pc < self.live.len());
-        // SAFETY: as in `instrument`.
+        // SAFETY: the operation is one byte of a live instruction (`OpCode`
+        // is `repr(u8)`), which only this writes, and only with the GIL.
         unsafe {
             let place = std::ptr::addr_of!((*self.live.as_ptr().add(pc)).op);
             (*place.cast::<AtomicU8>()).store(op as u8, Ordering::Relaxed);

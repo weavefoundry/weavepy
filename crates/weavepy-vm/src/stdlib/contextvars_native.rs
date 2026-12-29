@@ -470,10 +470,7 @@ pub(crate) fn run_in_snapshot(
 /// `Context` itself (a later `ContextVar.set` copies a shared mapping
 /// before writing, so the snapshot never changes).
 pub(crate) fn current_data() -> Result<Rc<RefCell<DictData>>, RuntimeError> {
-    if let Some(d) = CURRENT.with(|c| match &*c.borrow() {
-        Object::Dict(d) => Some(d.clone()),
-        _ => None,
-    }) {
+    if let Some(d) = peek_current_data() {
         return Ok(d);
     }
     let st = state()?;
@@ -1140,6 +1137,122 @@ pub fn reset_for_c(var: &Object, token: &Object) -> Result<(), RuntimeError> {
     var_reset(&[var.clone(), token.clone()]).map(|_| ())
 }
 
+/// The state on the class of `ctx`, if that is an installed `Context`.
+#[inline]
+fn context_state(ctx: &PyInstance) -> Option<&State> {
+    let cls = ctx.cls_raw();
+    let st = cls.native_ext.get()?.downcast_ref::<State>()?;
+    std::ptr::eq(cls, Rc::as_ptr(&st.context_cls)).then_some(st)
+}
+
+/// [`enter_for_c`] of a natively laid out context that isn't entered, with
+/// no hook to tell: whether it was one, and is entered.
+#[inline]
+pub fn enter_here(ctx_obj: &Object) -> bool {
+    let Object::Instance(ctx) = ctx_obj else {
+        return false;
+    };
+    if HOOK_SET.load(Ordering::Relaxed) || crate::gil::free_threading_enabled() {
+        return false;
+    }
+    let (Some(st), Ok(mut slots)) = (context_state(ctx), ctx.slots.try_borrow_mut()) else {
+        return false;
+    };
+    let Some([_, entered @ Object::Bool(false), prev @ Object::None]) =
+        slots.own_layout_mut::<3>(&st.context_layout)
+    else {
+        return false;
+    };
+    *entered = Object::Bool(true);
+    bump();
+    *prev = CURRENT.with(|c| std::mem::replace(&mut *c.borrow_mut(), ctx_obj.clone()));
+    true
+}
+
+/// [`exit_for_c`] of what [`enter_here`] entered, while that is the current
+/// context: whether it was so, and is done.
+#[inline]
+pub fn exit_here(ctx_obj: &Object) -> bool {
+    let Object::Instance(ctx) = ctx_obj else {
+        return false;
+    };
+    if HOOK_SET.load(Ordering::Relaxed) || crate::gil::free_threading_enabled() {
+        return false;
+    }
+    let (Some(st), Ok(mut slots)) = (context_state(ctx), ctx.slots.try_borrow_mut()) else {
+        return false;
+    };
+    let Some([_, entered @ Object::Bool(true), prev]) =
+        slots.own_layout_mut::<3>(&st.context_layout)
+    else {
+        return false;
+    };
+    let me = CURRENT.with(|c| {
+        let mut c = c.borrow_mut();
+        c.is_same(ctx_obj)
+            .then(|| std::mem::replace(&mut *c, std::mem::replace(prev, Object::None)))
+    });
+    if me.is_none() {
+        return false;
+    }
+    *entered = Object::Bool(false);
+    bump();
+    // (The caller has another reference to it.)
+    drop(slots);
+    drop(me);
+    true
+}
+
+/// The mapping of `ctx`, a context whose one reference is going, which can
+/// then be [renewed](renew_for_c): natively laid out, in no use, and nothing
+/// that a weak reference (but for the `weak` of the caller's own), a
+/// finalizer, or the collector's registry would know. `None`, with nothing
+/// done, for any other instance.
+#[inline]
+pub fn spend_for_c(ctx: &Rc<PyInstance>, weak: usize) -> Option<Object> {
+    let st = context_state(ctx)?;
+    let mut slots = ctx.slots.try_borrow_mut().ok()?;
+    let Some([data @ Object::Dict(_), Object::Bool(false), Object::None]) =
+        slots.own_layout_mut::<3>(&st.context_layout)
+    else {
+        return None;
+    };
+    // (Last: it takes the context from the collector.)
+    crate::park::spent_alone(ctx, weak).then(|| std::mem::replace(data, Object::None))
+}
+
+/// Make `ctx`, which [`spend_for_c`] took the mapping of, a copy of the
+/// current context. `false`, with nothing done, if `contextvars` has been
+/// imported anew since.
+#[inline]
+pub fn renew_for_c(ctx: &Object) -> bool {
+    let Object::Instance(inst) = ctx else {
+        return false;
+    };
+    let is_current = |st: &State| {
+        STATE
+            .read()
+            .as_ref()
+            .is_some_and(|now| Rc::ptr_eq(&now.context_cls, &st.context_cls))
+    };
+    let (Some(st), Ok(now)) = (context_state(inst), current_data()) else {
+        return false;
+    };
+    if !is_current(st) {
+        return false;
+    }
+    {
+        let mut slots = inst.slots.borrow_mut();
+        // (The mapping's place, which holds `None` until then.)
+        let Some([data]) = slots.own_layout_mut::<1>(&st.context_layout) else {
+            return false;
+        };
+        *data = Object::Dict(now);
+    }
+    crate::gc_trace::track(ctx);
+    true
+}
+
 /// `PyContext_Copy`.
 ///
 /// # Errors
@@ -1152,7 +1265,7 @@ pub fn copy_for_c(ctx_obj: &Object) -> Result<Object, RuntimeError> {
 /// The context that C names.
 fn c_context(ctx_obj: &Object) -> Result<&Rc<PyInstance>, RuntimeError> {
     match ctx_obj {
-        Object::Instance(ctx) if is_context(ctx_obj) => Ok(ctx),
+        Object::Instance(ctx) if context_state(ctx).is_some() => Ok(ctx),
         _ => Err(type_error(format!(
             "a Context was expected, got {}",
             repr(ctx_obj)

@@ -198,6 +198,12 @@ pub unsafe extern "C" fn PyObject_Vectorcall(
         let nargs = nargsf & !PY_VECTORCALL_ARGUMENTS_OFFSET;
         return unsafe { call_with(target, args, nargs, kwnames) };
     }
+    if kwnames.is_null() {
+        let nargs = nargsf & !PY_VECTORCALL_ARGUMENTS_OFFSET;
+        if let Some(r) = unsafe { crate::leaves::call(callable, args, nargs) } {
+            return r;
+        }
+    }
 
     // 1) Try the type's vectorcall slot.
     let slot = unsafe { PyVectorcall_Function(callable) };
@@ -729,6 +735,13 @@ unsafe fn call_method(
     kwnames: *mut PyObject,
 ) -> *mut PyObject {
     let receiver = unsafe { *args };
+    if kwnames.is_null() {
+        if let Some(r) =
+            unsafe { crate::leaves::call_method(receiver, name, args.add(1), nargs - 1) }
+        {
+            return r;
+        }
+    }
     if let Some(r) = unsafe { call_ext_method(receiver, name, args, nargs, kwnames) } {
         return r;
     }

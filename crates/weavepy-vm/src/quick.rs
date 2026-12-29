@@ -82,8 +82,10 @@ mod q {
     pub(super) const STORE_ATTR_LOCAL: u8 = 42;
     /// A loop's step and its variable's store.
     pub(super) const FOR_STORE: u8 = 43;
+    /// A branch whose taken side a monitoring tool waits for.
+    pub(super) const HALF: u8 = 44;
     /// One past the last.
-    pub(super) const ARMS: u8 = 44;
+    pub(super) const ARMS: u8 = 45;
 }
 
 /// `LOAD_GLOBAL`'s operand: the site's rank, then what follows it.
@@ -147,6 +149,10 @@ static PLANS: [u16; 256] = {
         OpCode::PopJumpIfTrue,
         OpCode::PopJumpIfNone,
         OpCode::PopJumpIfNotNone,
+        OpCode::HalfJumpIfFalse,
+        OpCode::HalfJumpIfTrue,
+        OpCode::HalfJumpIfNone,
+        OpCode::HalfJumpIfNotNone,
         OpCode::LoadGlobal,
         OpCode::LoadAttr,
         OpCode::StoreAttr,
@@ -303,6 +309,11 @@ pub(crate) struct QuickSlot {
 }
 
 impl QuickSlot {
+    /// Whether the quick form was asked for.
+    pub(crate) fn tried(&self) -> bool {
+        self.made.get().is_some()
+    }
+
     /// The quick form for an activation of `code` (`ext`'s) with `nlocals`
     /// locals, if it is made and fits them.
     #[inline(always)]
@@ -458,6 +469,11 @@ impl QuickCode {
             OpCode::PopJumpIfTrue => (q::JUMP_TRUE, branch),
             OpCode::PopJumpIfNone => (q::JUMP_NONE, branch),
             OpCode::PopJumpIfNotNone => (q::JUMP_NOT_NONE, branch),
+            // (Which one, then whether a `NOT_TAKEN` follows.)
+            OpCode::HalfJumpIfFalse => (q::HALF, branch & 1),
+            OpCode::HalfJumpIfTrue => (q::HALF, 2 | branch & 1),
+            OpCode::HalfJumpIfNone => (q::HALF, 4 | branch & 1),
+            OpCode::HalfJumpIfNotNone => (q::HALF, 6 | branch & 1),
             OpCode::LoadGlobal => {
                 let more = match next {
                     OpCode::PushNull if crate::simple_args_prefix(ins, pc + 2) => GLOBAL_CALL,
@@ -1252,6 +1268,18 @@ arms! {
         shed(v);
         s.branch(0, !matches!(&*v, Object::None), v)
     }
+    half(s) {
+        let v = s.sp.sub(1);
+        let goes_on = match s.arg() >> 1 {
+            0 => matches!(&*v, Object::Bool(true)),
+            1 => matches!(&*v, Object::Bool(false)),
+            2 => !matches!(&*v, Object::None),
+            _ => matches!(&*v, Object::None),
+        };
+        want!(s, goes_on && sheds(v));
+        shed(v);
+        s.next(1 + (s.arg() & 1) as usize, v)
+    }
     to_bool(s) {
         let v = s.sp.sub(1);
         bind!(s, Some(t) = truth(v));
@@ -1545,6 +1573,7 @@ static ARMS: Arms = {
     a[q::JUMP_TRUE as usize] = jump_true;
     a[q::JUMP_NONE as usize] = jump_none;
     a[q::JUMP_NOT_NONE as usize] = jump_not_none;
+    a[q::HALF as usize] = half;
     a[q::TO_BOOL as usize] = to_bool;
     a[q::NOT as usize] = not;
     a[q::IS as usize] = is;

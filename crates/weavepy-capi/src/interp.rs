@@ -144,6 +144,22 @@ pub fn with_interp_mut<R>(f: impl FnOnce(&mut Interpreter) -> R) -> Option<R> {
     Some(r)
 }
 
+/// [`with_interp_mut`] for a native function's body, which runs no Python code
+/// but may read any value, and change some.
+#[inline]
+pub(crate) fn with_native_body<R>(f: impl FnOnce() -> R) -> R {
+    release_held();
+    unsafe { crate::kept::before_python() };
+    enter_python();
+    let r = f();
+    leave_python();
+    if !crate::mirror::no_watched_lists() {
+        unsafe { crate::mirror::sync_watched_lists() };
+    }
+    unsafe { crate::kept::after_python() };
+    r
+}
+
 /// How many operations of the VM's are under way that C asked for, on any
 /// thread: each may be reading a value through C's struct of it. (Changed
 /// with the GIL held. One that unwinds is counted for good, which only keeps

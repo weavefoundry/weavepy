@@ -1798,9 +1798,9 @@ static int
 api_tracer(PyObject *log, PyFrameObject *frame, int what, PyObject *value)
 {
     PyCodeObject *code = PyFrame_GetCode(frame);
-    PyObject *told = Py_BuildValue("(iOiO)", what, code->co_name,
-                                   PyFrame_GetLineNumber(frame),
-                                   value ? value : Py_None);
+    PyObject *told = value == NULL
+        ? Py_BuildValue("(iOis)", what, code->co_name, PyFrame_GetLineNumber(frame), "NULL")
+        : Py_BuildValue("(iOiO)", what, code->co_name, PyFrame_GetLineNumber(frame), value);
     int failed = told == NULL || PyList_Append(log, told) < 0;
     Py_XDECREF(told);
     Py_DECREF(code);
@@ -2109,6 +2109,24 @@ values_api(PyObject *self, PyObject *const *args, Py_ssize_t n)
         return all;
     }
     if (IS("context_copy")) return PyContext_Copy(a);
+    if (IS("context_run")) {
+        /* `a` called in a copy of the current context, which is given back
+         * if `b` is true. */
+        PyObject *context = PyContext_CopyCurrent();
+        if (context == NULL) return NULL;
+        if (PyContext_Enter(context) < 0) {
+            Py_DECREF(context);
+            return NULL;
+        }
+        r = PyObject_CallNoArgs(a);
+        PyObject *error = PyErr_GetRaisedException();
+        int left = PyContext_Exit(context);
+        if (error != NULL) PyErr_SetRaisedException(error);
+        if (r != NULL && left < 0) Py_CLEAR(r);
+        if (r != NULL && PyObject_IsTrue(b)) Py_SETREF(r, Py_NewRef(context));
+        Py_DECREF(context);
+        return r;
+    }
     if (IS("context_set")) return PyContextVar_Set(a, b);
     if (IS("context_reset")) DONE(PyContextVar_Reset(a, b));
     if (IS("append_and_del")) {

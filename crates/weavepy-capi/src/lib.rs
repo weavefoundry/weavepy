@@ -137,6 +137,7 @@ mod kept;
 mod kwds;
 pub mod late_names;
 pub mod layout;
+mod leaves;
 pub mod lifecycle;
 pub mod loader;
 mod lock;

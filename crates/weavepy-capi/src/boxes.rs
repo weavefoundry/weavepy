@@ -21,7 +21,11 @@ static SPARES: Stock<SPARES_KEPT> = Stock::new();
 pub(crate) fn takes(obj: &Object) -> bool {
     matches!(
         obj,
-        Object::Function(_) | Object::Iter(_) | Object::LazyIter(_) | Object::Generator(_)
+        Object::Function(_)
+            | Object::Iter(_)
+            | Object::LazyIter(_)
+            | Object::Generator(_)
+            | Object::Frame(_)
     )
 }
 
@@ -31,6 +35,7 @@ pub(crate) fn is_type(ty: *mut types::PyTypeObject) -> bool {
     std::ptr::eq(ty, types::PyFunction_Type.as_ptr())
         || std::ptr::eq(ty, types::PySeqIter_Type.as_ptr())
         || std::ptr::eq(ty, types::PyGen_Type.as_ptr())
+        || std::ptr::eq(ty, crate::code_obj::frame_type_ptr())
 }
 
 /// The box of `obj`, which [`takes`] says yes to, with a reference of the
@@ -42,6 +47,7 @@ pub(crate) fn out(obj: Object) -> *mut PyObject {
     let ty = match &obj {
         Object::Function(_) => types::PyFunction_Type.as_ptr(),
         Object::Generator(_) => types::PyGen_Type.as_ptr(),
+        Object::Frame(_) => crate::code_obj::frame_type_ptr(),
         _ => types::PySeqIter_Type.as_ptr(),
     };
     if let Some(p) = SPARES.pop() {

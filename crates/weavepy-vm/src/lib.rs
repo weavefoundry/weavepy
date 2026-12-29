@@ -130,6 +130,7 @@ use crate::object::{
     BoundMethod, BuiltinFn, DictData, DictKey, FileBackend, GeneratorState, MethodWrapper, Object,
     PyFrame, PyFunction, PyGenerator, PyModule, PySlice, PyTraceback,
 };
+use crate::trace::HookEvent;
 use crate::types::{PyInstance, TypeObject};
 
 // ---------- frame ----------
@@ -489,6 +490,10 @@ impl Frame {
                 .map(|i| i.op)
         };
         if at(self.pc) == Some(OpCode::EndFor) {
+            // (Where a tool waits for the loop's end: see `monitor`.)
+            if self.code.instructions[self.pc as usize].op != OpCode::EndFor {
+                return;
+            }
             self.pc += 1;
             if matches!(at(self.pc), Some(OpCode::PopIter | OpCode::PopTop)) {
                 self.pc += 1;
@@ -5628,6 +5633,23 @@ impl Interpreter {
                         self.step_hot(frame)
                     }
                 }
+            } else if let Some((stepped, at)) = (obs.any && !is_gen_bootstrap)
+                .then(|| {
+                    let py_frame = self.ensure_top_py_frame(&mut py_frame_slot);
+                    self.eventless_run(
+                        frame,
+                        &shell,
+                        &py_frame,
+                        obs.mon_mask,
+                        loop_snap_gen,
+                        &mut prev_pc,
+                    )
+                })
+                .flatten()
+            {
+                cur_pc = at;
+                instruction_ran = true;
+                stepped
             } else {
                 // RFC 0059 (WS2): the unified eval-breaker word. One relaxed
                 // load answers "is *any* deferred work pending?" for the six
@@ -6633,6 +6655,55 @@ impl Interpreter {
         crate::object::materialize_stack_at(&self.frame_stack, idx)
     }
 
+    /// While something watches, run the instructions from `frame.pc` on that
+    /// no event can fire at, those within a line: until one that begins a
+    /// line, or that the loop must look at for another reason. What the last
+    /// one came to, with its place, if the loop has to go on from it.
+    fn eventless_run(
+        &mut self,
+        frame: &mut Frame,
+        shell: &crate::object::FrameShell,
+        py_frame: &PyFrame,
+        mon_mask: u32,
+        gen: u64,
+        prev_pc: &mut Option<usize>,
+    ) -> Option<(Result<StepOutcome, RuntimeError>, usize)> {
+        use crate::trace::{self, event_mask};
+        const EACH: u32 = event_mask(trace::EVENT_INSTRUCTION)
+            | event_mask(trace::EVENT_BRANCH_LEFT)
+            | event_mask(trace::EVENT_BRANCH_RIGHT)
+            | event_mask(trace::EVENT_JUMP);
+        if mon_mask & EACH != 0 || py_frame.trace_opcodes.get() {
+            return None;
+        }
+        self.fuse_off = true;
+        let code = frame.code.clone();
+        let starts = code_line_starts(&code);
+        loop {
+            let pc = frame.pc as usize;
+            if starts.get(pc) != Some(&false)
+                || prev_pc.is_some_and(|p| p >= pc)
+                || self.gil_countdown <= 1
+                || crate::hot_gates::load() != 0
+                || crate::hot_gates::loop_gen() != gen
+                || py_frame.trace_opcodes.get()
+            {
+                return None;
+            }
+            self.gil_countdown -= 1;
+            shell
+                .lasti
+                .store(frame.pc, std::sync::atomic::Ordering::Relaxed);
+            py_frame.lasti.set(frame.pc);
+            self.monitor_prev = prev_pc.unwrap_or(usize::MAX);
+            let stepped = self.step(frame);
+            if !matches!(stepped, Ok(StepOutcome::Continue)) {
+                return Some((stepped, pc));
+            }
+            *prev_pc = Some(pc);
+        }
+    }
+
     /// Dispatch-loop helper: materialise the current activation's
     /// `PyFrame` once and cache it in the loop-local slot.
     fn ensure_top_py_frame(&self, slot: &mut Option<Rc<PyFrame>>) -> Rc<PyFrame> {
@@ -7371,10 +7442,10 @@ impl Interpreter {
     /// that itself triggers events won't infinitely recurse.
     fn invoke_observe_hook(
         &mut self,
-        hook: &Object,
+        hook: &crate::trace::Hook,
         py_frame: &Rc<PyFrame>,
-        event: &'static str,
-        arg: Object,
+        event: HookEvent,
+        arg: Option<&Object>,
         kind: crate::trace::HookKind,
     ) -> Result<Object, RuntimeError> {
         // Frames running WeavePy's Python stand-ins for CPython C code
@@ -7384,19 +7455,27 @@ impl Interpreter {
         // events inside a C function. pdb's skip-module test steps over
         // `string.capwords` and must land on the caller's `--Return--`,
         // not inside a `_seqtools` helper (test_pdb_skip_modules).
-        if matches!(kind, crate::trace::HookKind::Trace)
-            && code_hidden_from_trace(&py_frame.code.filename)
-        {
+        if matches!(kind, crate::trace::HookKind::Trace) && code_hidden(&py_frame.code) {
             return Ok(Object::None);
         }
         let _guard = match crate::trace::ReentryGuard::acquire() {
             Some(g) => g,
             None => return Ok(Object::None),
         };
+        let hook = match hook {
+            crate::trace::Hook::Python(hook) => hook,
+            crate::trace::Hook::Native(hook) => {
+                // (One that fails stays installed.)
+                let _interp =
+                    crate::vm_singletons::publish_interpreter_ptr(std::ptr::from_mut::<Self>(self));
+                (hook.call)(&Object::Frame(py_frame.clone()), event, arg)?;
+                return Ok(Object::None);
+            }
+        };
         let args = [
             Object::Frame(py_frame.clone()),
-            Object::from_static(event),
-            arg,
+            Object::from_static(event.name()),
+            arg.cloned().unwrap_or(Object::None),
         ];
         // CPython's trace/profile contract for a raised exception: the
         // exception propagates into the traced program *and* tracing is
@@ -7446,8 +7525,8 @@ impl Interpreter {
             let result = self.invoke_observe_hook(
                 &trace,
                 py_frame,
-                "call",
-                Object::None,
+                HookEvent::Call,
+                Some(&Object::None),
                 crate::trace::HookKind::Trace,
             )?;
             // CPython's `trace_trampoline`: only a non-None result replaces
@@ -7465,8 +7544,8 @@ impl Interpreter {
             let _ = self.invoke_observe_hook(
                 &profile,
                 py_frame,
-                "call",
-                Object::None,
+                HookEvent::Call,
+                Some(&Object::None),
                 crate::trace::HookKind::Profile,
             )?;
         }
@@ -7586,11 +7665,16 @@ impl Interpreter {
     /// `breakpoint()`) can park its `trace_dispatch` in `frame.f_trace`
     /// for its own callbacks to call without the VM also invoking it and
     /// double-dispatching every line/return (test_pdb `test_issue13183`).
-    fn legacy_frame_trace(py_frame: &Rc<PyFrame>) -> Object {
-        if crate::trace::trace_hook().is_none() {
-            return Object::None;
+    ///
+    /// A function in C gets every frame's events (`PyEval_SetTrace`).
+    fn legacy_frame_trace(py_frame: &Rc<PyFrame>) -> Option<crate::trace::Hook> {
+        match crate::trace::trace_hook()? {
+            crate::trace::Hook::Python(_) => match &*py_frame.trace.borrow() {
+                Object::None => None,
+                local => Some(crate::trace::Hook::Python(local.clone())),
+            },
+            native => Some(native),
         }
-        py_frame.trace.borrow().clone()
     }
 
     /// Fire the `'line'` event when the source line changes, for monitoring
@@ -7602,17 +7686,17 @@ impl Interpreter {
     ) -> Result<(), RuntimeError> {
         let _event = TraceEventGuard::new(py_frame, crate::linejump::TraceEvent::Line);
         // `f_trace_lines = False` keeps the trace function's away.
-        let frame_trace = if py_frame.trace_lines.get() {
-            Self::legacy_frame_trace(py_frame)
-        } else {
-            Object::None
-        };
-        if !matches!(frame_trace, Object::None) {
+        let frame_trace = py_frame
+            .trace_lines
+            .get()
+            .then(|| Self::legacy_frame_trace(py_frame))
+            .flatten();
+        if let Some(frame_trace) = frame_trace {
             let result = self.invoke_observe_hook(
                 &frame_trace,
                 py_frame,
-                "line",
-                Object::None,
+                HookEvent::Line,
+                Some(&Object::None),
                 crate::trace::HookKind::Trace,
             )?;
             // Per CPython's `trace_trampoline`: a non-None result becomes
@@ -7637,13 +7721,12 @@ impl Interpreter {
     /// trace; `sys.monitoring` observes INSTRUCTION.
     fn fire_opcode_event(&mut self, py_frame: &Rc<PyFrame>) -> Result<(), RuntimeError> {
         let _event = TraceEventGuard::new(py_frame, crate::linejump::TraceEvent::Opcode);
-        let frame_trace = Self::legacy_frame_trace(py_frame);
-        if !matches!(frame_trace, Object::None) {
+        if let Some(frame_trace) = Self::legacy_frame_trace(py_frame) {
             let result = self.invoke_observe_hook(
                 &frame_trace,
                 py_frame,
-                "opcode",
-                Object::None,
+                HookEvent::Opcode,
+                Some(&Object::None),
                 crate::trace::HookKind::Trace,
             )?;
             // Non-None replaces, None keeps — see the 'line' event note.
@@ -7662,13 +7745,12 @@ impl Interpreter {
         value: &Object,
     ) -> Result<(), RuntimeError> {
         let _event = TraceEventGuard::new(py_frame, crate::linejump::TraceEvent::Return);
-        let frame_trace = Self::legacy_frame_trace(py_frame);
-        if !matches!(frame_trace, Object::None) {
+        if let Some(frame_trace) = Self::legacy_frame_trace(py_frame) {
             let _ = self.invoke_observe_hook(
                 &frame_trace,
                 py_frame,
-                "return",
-                value.clone(),
+                HookEvent::Return,
+                Some(value),
                 crate::trace::HookKind::Trace,
             )?;
         }
@@ -7676,8 +7758,8 @@ impl Interpreter {
             let _ = self.invoke_observe_hook(
                 &profile,
                 py_frame,
-                "return",
-                value.clone(),
+                HookEvent::Return,
+                Some(value),
                 crate::trace::HookKind::Profile,
             )?;
         }
@@ -7694,8 +7776,7 @@ impl Interpreter {
         value: &Object,
     ) -> Result<(), RuntimeError> {
         let _event = TraceEventGuard::new(py_frame, crate::linejump::TraceEvent::Yield);
-        let frame_trace = Self::legacy_frame_trace(py_frame);
-        if !matches!(frame_trace, Object::None) {
+        if let Some(frame_trace) = Self::legacy_frame_trace(py_frame) {
             // CPython's `sys_trace_return` subscribes to PY_YIELD too: the
             // `'return'` event a yield fires carries the *yielded value* —
             // pdb stashes it as `__return__` and prints `->2` after
@@ -7703,8 +7784,8 @@ impl Interpreter {
             let _ = self.invoke_observe_hook(
                 &frame_trace,
                 py_frame,
-                "return",
-                value.clone(),
+                HookEvent::Return,
+                Some(value),
                 crate::trace::HookKind::Trace,
             )?;
         }
@@ -7718,8 +7799,8 @@ impl Interpreter {
             let _ = self.invoke_observe_hook(
                 &profile,
                 py_frame,
-                "return",
-                value.clone(),
+                HookEvent::Return,
+                Some(value),
                 crate::trace::HookKind::Profile,
             )?;
         }
@@ -7861,10 +7942,9 @@ impl Interpreter {
         tb: &Object,
     ) -> Result<(), RuntimeError> {
         let _event = TraceEventGuard::new(py_frame, crate::linejump::TraceEvent::Exception);
-        let frame_trace = Self::legacy_frame_trace(py_frame);
-        if matches!(frame_trace, Object::None) {
+        let Some(frame_trace) = Self::legacy_frame_trace(py_frame) else {
             return Ok(());
-        }
+        };
         // CPython passes a 3-tuple (type, value, traceback).
         let exc_type = match &exc.instance {
             Object::Instance(inst) => Object::Type(inst.cls()),
@@ -7874,8 +7954,8 @@ impl Interpreter {
         self.invoke_observe_hook(
             &frame_trace,
             py_frame,
-            "exception",
-            arg,
+            HookEvent::Exception,
+            Some(&arg),
             crate::trace::HookKind::Trace,
         )?;
         Ok(())
@@ -7893,13 +7973,12 @@ impl Interpreter {
         exc: Object,
     ) -> Result<(), RuntimeError> {
         let _event = TraceEventGuard::new(py_frame, crate::linejump::TraceEvent::Return);
-        let frame_trace = Self::legacy_frame_trace(py_frame);
-        if !matches!(frame_trace, Object::None) {
+        if let Some(frame_trace) = Self::legacy_frame_trace(py_frame) {
             let _ = self.invoke_observe_hook(
                 &frame_trace,
                 py_frame,
-                "return",
-                Object::None,
+                HookEvent::Return,
+                None,
                 crate::trace::HookKind::Trace,
             )?;
         }
@@ -7907,8 +7986,8 @@ impl Interpreter {
             let _ = self.invoke_observe_hook(
                 &profile,
                 py_frame,
-                "return",
-                Object::None,
+                HookEvent::Return,
+                None,
                 crate::trace::HookKind::Profile,
             )?;
         }
@@ -7977,9 +8056,10 @@ impl Interpreter {
         let mask_bit = crate::trace::event_mask(mask_idx);
         use crate::stdlib::lsprof_native as lsprof;
         let tools = crate::trace::read_monitoring(|m| {
+            let wants = m.effective_events(code_id);
             (0..6usize)
                 .filter(|&tool| {
-                    m.effective_events(tool, code_id) & mask_bit != 0
+                    wants[tool] & mask_bit != 0
                         && !m.is_disabled(code_id, pc, tool, event_idx)
                         && m.callbacks[tool][event_idx].is_some()
                 })
@@ -9497,7 +9577,7 @@ impl Interpreter {
                 live_shell
                     .lasti
                     .store(frame.pc, std::sync::atomic::Ordering::Relaxed);
-                if op_before == Some(OpCode::Instrumented) {
+                if op_before.is_some_and(OpCode::is_watched) {
                     self.monitor_prev = if *last != usize::MAX {
                         *last
                     } else {
@@ -17227,6 +17307,28 @@ impl Interpreter {
                         unsafe { base.add(len - 1).write(bool_hot(r)) };
                         last = pc;
                         pc += 1;
+                    }
+                    // (Not taken, or for the general loop.)
+                    OpCode::HalfJumpIfFalse
+                    | OpCode::HalfJumpIfTrue
+                    | OpCode::HalfJumpIfNone
+                    | OpCode::HalfJumpIfNotNone => {
+                        if len == 0 {
+                            break None;
+                        }
+                        // SAFETY: `len > 0`; a value left to the drop hook
+                        // leaves the stack with it.
+                        unsafe {
+                            let v = base.add(len - 1);
+                            if !half_goes_on(ins.op, &*v) || !Self::core_droppable(&*v) {
+                                break None;
+                            }
+                            len -= 1;
+                            last = pc;
+                            pc += 1;
+                            drop_hot(v.read());
+                        }
+                        after_release!();
                     }
                     OpCode::PopJumpIfFalse | OpCode::PopJumpIfTrue => {
                         if len == 0 {
@@ -50136,7 +50238,11 @@ impl Interpreter {
         frame.pc += 1;
         match ins.op {
             OpCode::Nop | OpCode::Resume => {}
-            OpCode::Instrumented => {
+            OpCode::Instrumented
+            | OpCode::HalfJumpIfFalse
+            | OpCode::HalfJumpIfTrue
+            | OpCode::HalfJumpIfNone
+            | OpCode::HalfJumpIfNotNone => {
                 frame.pc = raised_at;
                 return self.instrumented_step(frame);
             }
@@ -51835,7 +51941,18 @@ impl Interpreter {
             }
             OpCode::EndFor => {
                 // Iterator was already popped by the exhausted
-                // branch of FOR_ITER. Nothing to do.
+                // branch of FOR_ITER, so the POP_ITER has nothing to pop.
+                // (What runs a loop to its end stops here where a tool
+                // waited for that when it was compiled.)
+                if frame
+                    .code
+                    .instructions
+                    .plain()
+                    .get(frame.pc as usize)
+                    .is_some_and(|i| matches!(i.op, OpCode::PopIter | OpCode::PopTop))
+                {
+                    frame.pc += 1;
+                }
             }
             OpCode::BuildList => {
                 let n = ins.arg as usize;
@@ -56495,9 +56612,7 @@ impl Interpreter {
                         Ok(Object::Int(i64::from(line)))
                     }
                 }
-                "f_lasti" => Ok(Object::Int(i64::from(
-                    fr.code.cpython_lasti(fr.lasti_now()),
-                ))),
+                "f_lasti" => Ok(Object::Int(i64::from(fr.c_lasti()))),
                 "f_back" => {
                     // A generator-family frame drops its resumer link when
                     // it suspends (see `pop_frame_shell`); a later resume
@@ -88625,6 +88740,17 @@ impl Interpreter {
         })
     }
 
+    /// Whether `inst` has nothing of its own under `name`, of a method that
+    /// [`Self::method_quick`] found on its class as it is.
+    #[inline]
+    #[must_use]
+    pub fn method_unhidden(inst: &crate::types::PyInstance, name: &SharedStr) -> bool {
+        inst.native.get().is_none()
+            && !crate::object::exotic_str_keys_possible()
+            // SAFETY: a read that runs no code.
+            && unsafe { inst.attr_peek_has(name, SharedStr::hash_cached(name)) } == Some(false)
+    }
+
     /// `obj.name(*args)`, with the values of the keywords `names` (a tuple)
     /// after those, where the method is a function object of an extension's:
     /// its C slot called directly. `None`, nothing having happened, where it
@@ -91946,8 +92072,8 @@ impl Interpreter {
                     self.invoke_observe_hook(
                         &profile,
                         &py_frame,
-                        "c_call",
-                        reported.clone(),
+                        HookEvent::CCall,
+                        Some(&reported),
                         crate::trace::HookKind::Profile,
                     )?;
                     let result = self.call(callable, args, kwargs, globals);
@@ -91955,15 +92081,15 @@ impl Interpreter {
                     // (e.g. `profiler.disable()`) — re-read it.
                     if let Some(profile) = crate::trace::profile_hook() {
                         let event = if result.is_ok() {
-                            "c_return"
+                            HookEvent::CReturn
                         } else {
-                            "c_exception"
+                            HookEvent::CException
                         };
                         self.invoke_observe_hook(
                             &profile,
                             &py_frame,
                             event,
-                            reported,
+                            Some(&reported),
                             crate::trace::HookKind::Profile,
                         )?;
                     }
@@ -103124,6 +103250,50 @@ pub(crate) mod leaf_builtins {
     >;
 }
 
+/// A native function's body, or the half of it, that runs no Python code: what
+/// C may run in place of a call.
+#[derive(Clone, Copy)]
+#[allow(missing_debug_implementations)]
+pub struct LeafBody(leaf_builtins::Entry);
+
+impl LeafBody {
+    /// Of `b`, a function that is bound to `recv` if to anything, where the
+    /// dispatch would end up running the body itself.
+    #[must_use]
+    pub fn of(b: &Rc<crate::object::BuiltinFn>, recv: Option<&Object>) -> Option<Self> {
+        let direct = match recv {
+            None if b.binds_instance => native_call_ic_safe(b.name),
+            recv => Interpreter::builtin_lane_of(b, recv) == Some(false),
+        };
+        if !direct {
+            return None;
+        }
+        leaf_builtins::lookup(b).map(|(_, entry)| Self(entry))
+    }
+
+    /// The call's result: `None`, nothing having happened, where these
+    /// arguments need more than the leaf.
+    #[inline]
+    #[must_use]
+    pub fn run(
+        self,
+        b: &crate::object::BuiltinFn,
+        args: &[Object],
+    ) -> Option<Result<Object, RuntimeError>> {
+        if crate::trace::any_observers_active() {
+            return None;
+        }
+        match self.0 {
+            leaf_builtins::Entry::Opaque => Some((b.call)(args)),
+            leaf_builtins::Entry::Fast(half) => half(args),
+            leaf_builtins::Entry::Scalar => args
+                .iter()
+                .all(|a| matches!(a, Object::Int(_) | Object::Float(_) | Object::Bool(_)))
+                .then(|| (b.call)(args)),
+        }
+    }
+}
+
 /// Builtins found unregistered as leaves, by address (see
 /// [`Interpreter::leaf_call_kind`]).
 type LeafMisses = std::collections::HashSet<usize, crate::fasthash::FxBuildHasher>;
@@ -113494,7 +113664,9 @@ impl Drop for CodeDropMark {
 struct CodeConstObjects {
     /// (First, so that it drops before the constants do.)
     mark: CodeDropMark,
-    objects: Box<[Object]>,
+    /// (Shared, as the next, with the state that takes over when this one
+    /// starts over.)
+    objects: std::sync::Arc<[Object]>,
     /// The local slot of each `co_cellvars` entry that is an argument, whose
     /// value moves into its cell as a call starts, `u32::MAX` for the others
     /// (a call's cells are made and released by these slots).
@@ -113507,13 +113679,13 @@ struct CodeConstObjects {
     /// attribute-name dict probes the eval loop issues per execution of a
     /// site (inline-cache shadow guards, generic lookups) hash the
     /// interned name once per process instead of once per probe.
-    name_hashes: Box<[i64]>,
+    name_hashes: std::sync::Arc<[i64]>,
     /// RFC 0077 WS4: each `co_names` entry as the *interned* `Object::Str`
     /// (`sys.intern` pool). Instance-dict keys are interned on insert, so
     /// a cached-slot name check can usually settle on `Rc` identity
     /// before falling back to a byte compare, and `STORE_ATTR` inserts
     /// the pooled key without a per-store pool lookup.
-    name_objs: Box<[Object]>,
+    name_objs: std::sync::Arc<[Object]>,
     /// For each name, where the last `STORE_GLOBAL` of it in compiled code
     /// found its binding in the globals (see `frame_jit::h_store_global`);
     /// made when code that has one compiles.
@@ -113528,6 +113700,8 @@ struct CodeConstObjects {
     /// Which instructions begin a line for a line event (see
     /// [`linejump::line_event_starts`]).
     line_starts: std::sync::OnceLock<Box<[bool]>>,
+    /// See [`code_hidden_from_trace`].
+    hidden: std::sync::OnceLock<bool>,
     /// What each of the code's handlers does first (see [`handling`]), by
     /// exception-table entry.
     clauses: std::sync::OnceLock<Box<[Handling]>>,
@@ -113953,6 +114127,19 @@ impl CodeConstObjects {
     #[cfg(feature = "jit")]
     pub(crate) fn alloc_field_sites(&self, code: &CodeObject) -> Sites<'_, FieldSlot> {
         self.alloc_sites(code, &self.field_slots, FieldSlot::empty)
+    }
+}
+
+/// Whether the conditional jump whose taken side a tool waits for alone
+/// (`op`, see `OpCode::half`) goes on to the next instruction for `v`, by a
+/// look at it. (Any other value is the general loop's to tell.)
+#[inline(always)]
+fn half_goes_on(op: OpCode, v: &Object) -> bool {
+    match op {
+        OpCode::HalfJumpIfFalse => matches!(v, Object::Bool(true)),
+        OpCode::HalfJumpIfTrue => matches!(v, Object::Bool(false)),
+        OpCode::HalfJumpIfNone => !matches!(v, Object::None),
+        _ => matches!(v, Object::None),
     }
 }
 
@@ -119097,6 +119284,11 @@ fn code_pure_leaf_decide(code: &CodeObject, ext: &CodeConstObjects) -> bool {
                 | OpCode::PopJumpIfTrue
                 | OpCode::PopJumpIfNone
                 | OpCode::PopJumpIfNotNone
+                // (Taken, it declines.)
+                | OpCode::HalfJumpIfFalse
+                | OpCode::HalfJumpIfTrue
+                | OpCode::HalfJumpIfNone
+                | OpCode::HalfJumpIfNotNone
                 | OpCode::JumpForward
                 | OpCode::BinaryOp
                 | OpCode::BinarySubscr
@@ -120301,6 +120493,12 @@ fn code_vm_ext(code: &CodeObject) -> Option<&CodeConstObjects> {
     Some(code_vm_ext_build(code))
 }
 
+/// [`code_hidden_from_trace`] of `code`'s file.
+fn code_hidden(code: &CodeObject) -> bool {
+    let hidden = || code_hidden_from_trace(&code.filename);
+    code_vm_ext(code).map_or_else(hidden, |ext| *ext.hidden.get_or_init(hidden))
+}
+
 /// Which of `code`'s instructions begin a line for a line event, worked out
 /// once.
 fn code_line_starts(code: &CodeObject) -> &[bool] {
@@ -120598,11 +120796,11 @@ pub(crate) fn part_value(shape: &PartShape, item: &Object) -> Option<Object> {
 struct KeptState {
     /// The code object's address.
     code: usize,
-    objects: Box<[Object]>,
+    objects: std::sync::Arc<[Object]>,
     cell_args: Box<[u32]>,
     cell_of_slot: Box<[u32]>,
-    name_hashes: Box<[i64]>,
-    name_objs: Box<[Object]>,
+    name_hashes: std::sync::Arc<[i64]>,
+    name_objs: std::sync::Arc<[Object]>,
     dispatch_len: usize,
 }
 
@@ -120618,6 +120816,7 @@ impl CodeConstObjects {
             site_ranks: std::sync::OnceLock::new(),
             blind: std::sync::OnceLock::new(),
             line_starts: std::sync::OnceLock::new(),
+            hidden: std::sync::OnceLock::new(),
             clauses: std::sync::OnceLock::new(),
             method_slots: SiteSlots::new(),
             stamp_slots: SiteSlots::new(),
@@ -120673,6 +120872,58 @@ impl CodeConstObjects {
             armed: std::sync::atomic::AtomicU32::new(0),
             disarmed: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Take back what was decided about the code while its start was armed and
+    /// no other instruction was, where nothing else can hold any of it:
+    /// whether that's so. (Most code that runs under a tool like
+    /// `coverage` has its start disarmed as it first runs. What doesn't look
+    /// at a `RESUME`, as [`Self::fast_pairs`], stands.)
+    fn undecide(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        #[cfg(feature = "jit")]
+        let untried = self.frame_jit.untried();
+        #[cfg(not(feature = "jit"))]
+        let untried = true;
+        if !untried
+            || self.quick.tried()
+            || self.leaf_plan.get().is_some()
+            || self.part_shape.get().is_some()
+            || self.forwards.get().is_some()
+            || self.store_init.get().is_some()
+        {
+            return false;
+        }
+        for verdict in [
+            &self.pure_leaf,
+            &self.vector_misses,
+            &self.keeps_params,
+            &self.gen_fast,
+            &self.gen_fresh,
+            &self.varkw_local,
+            &self.gen_drain_short,
+            &self.returns_none,
+            &self.calls,
+            &self.keep_wait,
+        ] {
+            verdict.store(0, Relaxed);
+        }
+        for verdict in [
+            &self.part_misses,
+            &self.gen_stalls,
+            &self.gen_relay_miss,
+            &self.gen_walk,
+            &self.gen_start,
+            &self.wrap_shape,
+        ] {
+            verdict.store(0, Relaxed);
+        }
+        for verdict in [&self.leaf_tries, &self.gen_lean, &self.gen_relay] {
+            verdict.store(0, Relaxed);
+        }
+        self.calls_out.store(false, Relaxed);
+        self.disarmed.store(false, Relaxed);
+        true
     }
 
     /// The state as it was before the code first ran, but for its objects,

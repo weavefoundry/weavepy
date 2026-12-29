@@ -1342,6 +1342,11 @@ fn pruned_blocks(code: &CodeObject, starts: &[bool], prune: Prune<'_>) -> Vec<bo
 }
 
 impl Slot {
+    /// Whether no compile of the code was tried yet.
+    pub(crate) fn untried(&self) -> bool {
+        self.native.get().is_none() && !self.pending.busy()
+    }
+
     /// The native code for an activation with `nlocals` locals, if
     /// compiled.
     #[inline(always)]
@@ -1931,10 +1936,7 @@ impl Slot {
         let t0 = stats::enabled().then(std::time::Instant::now);
         let prune = self.prune_for(code, at);
         if stats::enabled() && prune.rewarms() {
-            let starts = block_starts(
-                code,
-                &weavepy_compiler::cpython_code::compute_startdepths(code),
-            );
+            let starts = block_starts(code, &start_depths(code));
             let cold: Vec<usize> = pruned_blocks(code, &starts, prune)
                 .iter()
                 .enumerate()
@@ -2115,10 +2117,26 @@ fn never_ran_blocks(code: &CodeObject, starts: &[bool]) -> Vec<bool> {
                 || (unresolved_global && !(start..end).any(resolved))
                 || code.instructions[start..end]
                     .iter()
-                    .any(|i| i.op == OpCode::Instrumented);
+                    .any(|i| i.op == OpCode::Instrumented)
+                    && !(start..end).any(|pc| armed_start(code, pc));
         }
     }
     out
+}
+
+/// Whether a tool waits for the start of `code`'s activations at `pc`: the
+/// native code asks whether it still does, and whether the activation is a
+/// callback's, in which nothing fires (see [`Lower::armed_start`]). What a
+/// tool's callbacks run never disarms its own start.
+fn armed_start(code: &CodeObject, pc: usize) -> bool {
+    code.instructions[pc].op == OpCode::Instrumented
+        && code.instructions.plain()[pc].op == OpCode::Resume
+        && code.instructions[pc].arg.is_multiple_of(4)
+}
+
+/// Whether the activation is a trace, profile, or monitoring callback's.
+extern "C" fn h_in_hook() -> u32 {
+    u32::from(crate::trace::in_hook())
 }
 
 /// What warmed a code object.
@@ -23981,6 +23999,23 @@ unsafe fn run_callee_directly(st: &mut State, start: usize) -> bool {
     unsafe { run_switched_directly(st) && (*st.frame).stack.len() == start + 1 }
 }
 
+/// The stack depth at each instruction of `code`. A loop that ended has
+/// dropped its iterator by its `END_FOR`, where activations stop only for a
+/// tool that waits for the loop's end (see `crate::monitor`).
+fn start_depths(code: &CodeObject) -> Vec<i64> {
+    let mut depths = weavepy_compiler::cpython_code::compute_startdepths(code);
+    let ins = code.instructions.plain();
+    for (pc, i) in ins.iter().enumerate() {
+        if i.op == OpCode::EndFor {
+            let to = crate::monitor::past_end_for(ins, pc);
+            if let (Some(&d), true) = (depths.get(to), pc < depths.len()) {
+                depths[pc] = d;
+            }
+        }
+    }
+    depths
+}
+
 /// The pc a `FOR_ITER` at `pc` of `code` goes on at once its iterator is
 /// exhausted and gone: past the loop's `END_FOR` / `POP_ITER` pair.
 pub(crate) fn for_iter_exit(code: &CodeObject, pc: usize) -> usize {
@@ -38897,7 +38932,7 @@ fn compile(
         return None;
     }
     crate::tier2::ensure_obj_layout();
-    let depths = weavepy_compiler::cpython_code::compute_startdepths(code);
+    let depths = start_depths(code);
     let mut guard = ENGINE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -40088,6 +40123,10 @@ fn native_op(op: OpCode) -> bool {
             | OpCode::PopJumpIfTrue
             | OpCode::PopJumpIfNone
             | OpCode::PopJumpIfNotNone
+            | OpCode::HalfJumpIfFalse
+            | OpCode::HalfJumpIfTrue
+            | OpCode::HalfJumpIfNone
+            | OpCode::HalfJumpIfNotNone
             | OpCode::JumpForward
             | OpCode::JumpBackward
             | OpCode::ForIter
@@ -40177,6 +40216,7 @@ fn native_at(code: &CodeObject, pc: usize) -> bool {
         OpCode::LoadFastAndClear => {
             Interpreter::shared_cell_index(code, ins.arg as usize).is_none()
         }
+        OpCode::Instrumented => armed_start(code, pc),
         op => native_op(op),
     }
 }
@@ -41695,6 +41735,14 @@ impl<'a> Lower<'a> {
             | OpCode::Resume
             | OpCode::CopyFreeVars
             | OpCode::AsyncGenWrap => true,
+            OpCode::HalfJumpIfFalse
+            | OpCode::HalfJumpIfTrue
+            | OpCode::HalfJumpIfNone
+            | OpCode::HalfJumpIfNotNone => return self.half_jump(pc, ins.op),
+            OpCode::Instrumented if armed_start(self.code, pc) => {
+                self.armed_start(pc);
+                true
+            }
             OpCode::MakeCell if prologue_cell(self.code, pc) => true,
             OpCode::LoadFast | OpCode::LoadFastBorrow => self.load_fast(pc, ins.arg),
             OpCode::LoadConst if (ins.arg as usize) < self.ext.objects.len() => {
@@ -42773,6 +42821,113 @@ impl<'a> Lower<'a> {
             self.set_last(pc);
         }
         cont
+    }
+
+    /// The armed `RESUME` at `pc`: leave for the core loop to fire its event
+    /// if the place is still armed, outside of callbacks.
+    fn armed_start(&mut self, pc: usize) {
+        let live = std::ptr::addr_of!(self.code.instructions[pc].op) as i64;
+        let out = self.exit_with(pc, &[], INTERP);
+        self.b.set_cold_block(out);
+        let armed = self.b.create_block();
+        self.b.set_cold_block(armed);
+        let ok = self.b.create_block();
+        let at = self.b.ins().iconst(types::I64, live);
+        let op = self.b.ins().load(types::I8, MemFlags::trusted(), at, 0);
+        let waits = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::Equal, op, i64::from(OpCode::Instrumented as u8));
+        self.b.ins().brif(waits, armed, &[], ok, &[]);
+        self.b.switch_to_block(armed);
+        let hook = self
+            .call(h_in_hook as *const () as usize, &[], true)
+            .expect("returns");
+        self.b.ins().brif(hook, ok, &[], out, &[]);
+        self.b.switch_to_block(ok);
+    }
+
+    /// The conditional jump at `pc` whose taken side a monitoring tool waits
+    /// for (`op`, see `OpCode::half`): taken, it leaves for the core loop
+    /// with its operand; otherwise the operand goes and the next
+    /// instruction runs.
+    fn half_jump(&mut self, pc: usize, op: OpCode) -> bool {
+        let next = pc + 1;
+        let item = self.pop();
+        if matches!(op, OpCode::HalfJumpIfFalse | OpCode::HalfJumpIfTrue) {
+            let Some(o) = self.operand(item) else {
+                self.push(item);
+                self.exit(INTERP, pc);
+                return false;
+            };
+            let other = self.exit_with(pc, &[item], INTERP);
+            let t = self.truth(o, false, other);
+            let taken = if op == OpCode::HalfJumpIfTrue {
+                t
+            } else {
+                self.b.ins().icmp_imm(IntCC::Equal, t, 0)
+            };
+            self.branch_out(taken, other);
+            self.set_last(pc);
+            self.flush();
+            self.goto(next);
+            return false;
+        }
+        let tag = match item {
+            Item::Mem(s) => {
+                let at = self.slot_addr(s);
+                Some(self.tag_at(at))
+            }
+            Item::Local(i) => {
+                let at = self.local_addr(i);
+                Some(self.tag_at(at))
+            }
+            Item::Dyn(tag, ..) => Some(tag),
+            Item::Const(_) | Item::Int(_) | Item::Float(_) | Item::Bool(_) => None,
+        };
+        let known = match item {
+            Item::Const(k) => matches!(self.ext.objects[k as usize], Object::None),
+            _ => false,
+        };
+        let on_none = op == OpCode::HalfJumpIfNone;
+        let Some(tag) = tag else {
+            if known == on_none {
+                self.push(item);
+                self.exit(INTERP, pc);
+                return false;
+            }
+            self.set_last(pc);
+            self.flush();
+            self.goto(next);
+            return false;
+        };
+        let other = self.exit_with(pc, &[item], INTERP);
+        let cc = if on_none {
+            IntCC::Equal
+        } else {
+            IntCC::NotEqual
+        };
+        let taken = self.b.ins().icmp_imm(cc, tag, i64::from(self.tags.none));
+        self.branch_out(taken, other);
+        // (`None` itself has nothing to release.)
+        if let (true, Item::Mem(s)) = (on_none, item) {
+            let scalar = self.is_scalar(tag);
+            let heap = self.b.create_block();
+            let done = self.b.create_block();
+            self.b.ins().brif(scalar, done, &[], heap, &[]);
+            self.b.switch_to_block(heap);
+            let site = SlotWord::new(next as u32, s, pc, self.last_pc);
+            let w = self.b.ins().iconst(types::I64, site.0 as i64);
+            let r = self
+                .call(h_pop_jump as *const () as usize, &[self.st, w], true)
+                .expect("returns");
+            self.after_helper_to(r, done);
+            self.b.switch_to_block(done);
+        }
+        self.set_last(pc);
+        self.flush();
+        self.goto(next);
+        false
     }
 
     /// Branch to `taken` when `cond` (an `i8` truth) is `want`.

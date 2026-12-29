@@ -26,7 +26,7 @@ use weavepy_vm::object::{DictData, Object};
 use weavepy_vm::sync::{Rc, RefCell, Weak};
 
 use crate::mirror::{self, list_part, prefix_of};
-use crate::object::{is_weavepy_owned, PyObject};
+use crate::object::{is_weavepy_owned, PyObject, PyObjectBox};
 
 /// How many mirrors are kept.
 const SLOTS: usize = 256;
@@ -343,6 +343,64 @@ pub(crate) fn unpark_dict(obj: &Object) -> Option<*mut PyObject> {
         mirror::sync_dict_ma_used(p);
     }
     Some(p)
+}
+
+/// How many dead contexts are kept.
+const CONTEXTS: usize = 256;
+
+/// Contexts that C made and let go of, each with its box, which holds the
+/// only reference to it, and no mapping. (An event loop in C copies the
+/// current context for each callback, and lets go of it after the call.)
+static SPARE_CONTEXTS: GilMutex<Vec<usize>> = GilMutex::new(Vec::new());
+
+/// `PyContext_CopyCurrent`'s result, made of a context that C has let go of.
+#[inline]
+pub(crate) fn context() -> Option<*mut PyObject> {
+    let spares = SPARE_CONTEXTS.alone()?;
+    // SAFETY: the GIL is held, and a kept box is live.
+    unsafe {
+        let p = (*spares).pop()? as *mut PyObject;
+        (*p).ob_refcnt = 1;
+        let ctx = &(*p.cast::<PyObjectBox>()).payload.obj;
+        if weavepy_vm::stdlib::contextvars_native::renew_for_c(ctx) {
+            return Some(p);
+        }
+        // (Of a class that isn't `contextvars.Context` any more.)
+        crate::object::Py_DecRef(p);
+        None
+    }
+}
+
+/// Keep the instance of the box `p`, which C has no reference to any more, if
+/// it's a context that nothing else knows.
+///
+/// # Safety
+/// `p` must be a live [`PyObjectBox`] with no C references.
+#[inline]
+pub(crate) unsafe fn park_context(p: *mut PyObject) -> bool {
+    let payload = unsafe { &(*p.cast::<PyObjectBox>()).payload };
+    let Object::Instance(ctx) = &payload.obj else {
+        return false;
+    };
+    let Some(spares) = SPARE_CONTEXTS.alone() else {
+        return false;
+    };
+    // SAFETY: as above.
+    if unsafe { (*spares).len() } >= CONTEXTS {
+        return false;
+    }
+    let weak = usize::from(payload.home.is_some());
+    let Some(mapping) = weavepy_vm::stdlib::contextvars_native::spend_for_c(ctx, weak) else {
+        return false;
+    };
+    // SAFETY: as above.
+    unsafe {
+        (*p).ob_refcnt = 0;
+        (*spares).push(p as usize);
+    }
+    // (Last: the end of what is in it may run code.)
+    crate::object::drop_from_c(mapping);
+    true
 }
 
 #[cfg(test)]

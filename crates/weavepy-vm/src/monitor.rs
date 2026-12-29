@@ -185,10 +185,11 @@ fn places(code: &CodeObject) -> Box<[Place]> {
     }
     let lines = crate::linejump::line_event_starts(code);
     let ways = ways_in(code);
+    let ends = loop_ends(ins);
     for (pc, i) in ins.iter().enumerate() {
         let not_taken = ins.get(pc + 1).is_some_and(|i| i.op == OpCode::NotTaken);
         let mut events = match i.op {
-            OpCode::Resume if i.arg % 4 == 0 => START,
+            OpCode::Resume if i.arg.is_multiple_of(4) => START,
             OpCode::Resume => RESUME,
             OpCode::ReturnValue => RETURN,
             OpCode::YieldValue => YIELD,
@@ -209,8 +210,20 @@ fn places(code: &CodeObject) -> Box<[Place]> {
             OpCode::PopJumpIfFalse
             | OpCode::PopJumpIfTrue
             | OpCode::PopJumpIfNone
-            | OpCode::PopJumpIfNotNone
-            | OpCode::ForIter => LEFT | RIGHT,
+            | OpCode::PopJumpIfNotNone => LEFT | RIGHT,
+            // (Told where only this loop's end goes, so that the loop
+            // itself waits for nothing once it has gone round.)
+            OpCode::ForIter if ends[pc].is_some() => {
+                if let Some(end) = ends[pc] {
+                    out[end] = Place {
+                        events: RIGHT,
+                        from: pc as u32,
+                        ..Place::default()
+                    };
+                }
+                LEFT
+            }
+            OpCode::ForIter => LEFT | RIGHT,
             // (It calls `super`.)
             OpCode::LoadSuperAttr => CALL,
             OpCode::EndSend if not_taken => {
@@ -239,10 +252,45 @@ fn places(code: &CodeObject) -> Box<[Place]> {
         out[pc].keeps = i.op == OpCode::Resume;
         out[pc].loads = i.op == OpCode::LoadMethodAttr;
     }
-    for pc in 0..ins.len() {
+    for pc in (0..ins.len()).filter(|&pc| ends[pc].is_none()) {
         out[pc].relays = jumps_to(ins, pc).is_some_and(|to| out.get(to).is_some_and(|p| p.mixed));
     }
     out.into()
+}
+
+/// For each `FOR_ITER` the `END_FOR` that its end goes to, where nothing
+/// else does.
+fn loop_ends(ins: &[weavepy_compiler::Instruction]) -> Vec<Option<usize>> {
+    let end = |pc: usize| {
+        let to = pc + 1 + ins[pc].arg as usize;
+        (ins[pc].op == OpCode::ForIter
+            && ins.get(to).is_some_and(|i| i.op == OpCode::EndFor)
+            && !falls(ins[to - 1].op))
+        .then_some(to)
+    };
+    let mut out: Vec<Option<usize>> = (0..ins.len()).map(end).collect();
+    if out.iter().all(Option::is_none) {
+        return out;
+    }
+    let mut ways = vec![0u8; ins.len()];
+    for (pc, i) in ins.iter().enumerate() {
+        let next = pc + 1;
+        let to = match i.op {
+            OpCode::ForIter | OpCode::Send => Some(next + i.arg as usize),
+            // (Its own way on isn't one in.)
+            OpCode::EndFor => None,
+            _ => jumps_to(ins, pc),
+        };
+        if let Some(w) = to.and_then(|to| ways.get_mut(to)) {
+            *w = w.saturating_add(1);
+        }
+    }
+    for end in &mut out {
+        if end.is_some_and(|to| ways[to] != 1) {
+            *end = None;
+        }
+    }
+    out
 }
 
 /// The `END_SEND` that an `END_ASYNC_FOR` at `pc` reports its branch from
@@ -357,46 +405,97 @@ fn jumps_to(ins: &[weavepy_compiler::Instruction], pc: usize) -> Option<usize> {
             }
             Some(to)
         }
+        OpCode::EndFor => Some(past_end_for(ins, pc)),
         _ => None,
     }
 }
 
-/// Whether something waits at `pc`: an event there, or the line event of
-/// the place it jumps to.
-fn wanted(tools: &trace::MonitoringTools, code: &CodeObject, places: &[Place], pc: usize) -> bool {
-    let id = std::ptr::from_ref(code) as u64;
-    let any = |events: u32| {
-        (0..tools.events.len()).any(|tool| tools.effective_events(tool, id) & events != 0)
-    };
-    if trace::profiler_alone() && code.instructions.plain()[pc].op == OpCode::LoadSuperAttr {
-        return false;
-    }
-    waits(tools, id, places[pc]) != 0
-        || (places[pc].keeps && any(ODD))
-        || (places[pc].loads && !trace::profiler_alone() && any(CALL))
-        || (places[pc].relays
-            && jumps_to(code.instructions.plain(), pc)
-                .is_some_and(|to| waits(tools, id, places[to]) & LINE != 0))
+/// Where a loop that ends at the `END_FOR` at `pc` goes on: past the
+/// `POP_ITER` too, whose iterator is gone.
+pub(crate) fn past_end_for(ins: &[weavepy_compiler::Instruction], pc: usize) -> usize {
+    let pops = ins
+        .get(pc + 1)
+        .is_some_and(|i| matches!(i.op, OpCode::PopIter | OpCode::PopTop));
+    pc + 1 + usize::from(pops)
 }
 
-/// The events that can fire at `place` of the code object `id`.
-fn waits(tools: &trace::MonitoringTools, id: u64, place: Place) -> u32 {
-    let events = place.events;
-    let mut out = 0;
-    if events == 0 {
-        return 0;
-    }
-    for tool in 0..tools.events.len() {
-        let mut wants = tools.effective_events(tool, id) & events;
-        while wants != 0 {
-            let event = wants.trailing_zeros();
-            wants &= wants - 1;
-            if !tools.is_disabled(id, place.from, tool, event as usize) {
-                out |= 1 << event;
-            }
+/// What the tools want of one code object.
+struct Asks<'a> {
+    tools: &'a trace::MonitoringTools,
+    id: u64,
+    /// The events of each tool, and of any.
+    of: [u32; 6],
+    any: u32,
+    /// See [`trace::profiler_alone`].
+    alone: bool,
+}
+
+impl<'a> Asks<'a> {
+    fn new(tools: &'a trace::MonitoringTools, code: &CodeObject) -> Self {
+        let id = std::ptr::from_ref(code) as u64;
+        let of = tools.effective_events(id);
+        Asks {
+            tools,
+            id,
+            of,
+            any: of.iter().fold(0, |any, of| any | of),
+            alone: trace::profiler_alone(),
         }
     }
-    out
+
+    /// Whether something waits at `pc`: an event there, or the line event
+    /// of the place it jumps to.
+    fn wanted(&self, code: &CodeObject, places: &[Place], pc: usize) -> bool {
+        let place = places[pc];
+        if place.events & self.any == 0 && !place.keeps && !place.loads && !place.relays {
+            return false;
+        }
+        if self.alone && code.instructions.plain()[pc].op == OpCode::LoadSuperAttr {
+            return false;
+        }
+        self.waits(place) != 0
+            || (place.keeps && self.any & ODD != 0)
+            || (place.loads && !self.alone && self.any & CALL != 0)
+            || (place.relays
+                && jumps_to(code.instructions.plain(), pc)
+                    .is_some_and(|to| self.waits(places[to]) & LINE != 0))
+    }
+
+    /// What stands at `pc` while something waits there (see
+    /// [`Self::wanted`]): where that is a conditional jump's taken side
+    /// alone, what runs as the jump does otherwise.
+    fn watch(&self, code: &CodeObject, places: &[Place], pc: usize) -> Option<OpCode> {
+        if !self.wanted(code, places, pc) {
+            return None;
+        }
+        code.instructions.plain()[pc]
+            .op
+            .half()
+            .filter(|_| self.waits(places[pc]) & !RIGHT == 0)
+            .or(Some(OpCode::Instrumented))
+    }
+
+    /// The events that can fire at `place`.
+    fn waits(&self, place: Place) -> u32 {
+        let mut out = 0;
+        if place.events & self.any == 0 {
+            return 0;
+        }
+        for (tool, of) in self.of.iter().enumerate() {
+            let mut wants = of & place.events;
+            while wants != 0 {
+                let event = wants.trailing_zeros();
+                wants &= wants - 1;
+                if !self
+                    .tools
+                    .is_disabled(self.id, place.from, tool, event as usize)
+                {
+                    out |= 1 << event;
+                }
+            }
+        }
+        out
+    }
 }
 
 /// Whether some tool gets `event`, the start or the resumption that the
@@ -407,28 +506,60 @@ pub(crate) fn watched(code: &CodeObject, pc: usize, event: usize) -> bool {
         from: pc as u32,
         ..Place::default()
     };
-    let id = std::ptr::from_ref(code) as u64;
-    trace::read_monitoring(|tools| waits(tools, id, place) != 0)
+    trace::read_monitoring(|tools| Asks::new(tools, code).waits(place) != 0)
+}
+
+/// The place of the instruction at `pc` of `code`, whose derived state is
+/// `ext`. (While tools want no more than the starts of a code object's
+/// activations, as of most code under `coverage`, no table is made.)
+fn place_at(code: &CodeObject, ext: &CodeConstObjects, pc: usize) -> Place {
+    match ext.places.get() {
+        Some(places) => places.get(pc).copied().unwrap_or_default(),
+        None if starts(code, pc) => Place {
+            events: START,
+            keeps: true,
+            from: pc as u32,
+            ..Place::default()
+        },
+        None => Place::default(),
+    }
+}
+
+/// Whether an activation of `code` starts at `pc`.
+fn starts(code: &CodeObject, pc: usize) -> bool {
+    code.instructions
+        .plain()
+        .get(pc)
+        .is_some_and(|i| i.op == OpCode::Resume && i.arg.is_multiple_of(4))
 }
 
 /// Arm the places of `code` where an event can fire and disarm the others;
 /// whether that armed one more.
 fn arm(code: &CodeObject, ext: &CodeConstObjects) -> bool {
-    let places = ext.places.get_or_init(|| places(code));
     let on = trace::located();
-    let (more, armed) = trace::read_monitoring(|tools| {
-        let mut armed = 0u32;
-        let at: Vec<bool> = (0..places.len())
-            .map(|pc| {
-                let is = on && wanted(tools, code, places, pc);
-                armed += u32::from(is);
-                is
-            })
-            .collect();
-        (code.instructions.instrument(|pc| at[pc]).0, armed)
-    });
-    ext.armed.store(armed, Ordering::Relaxed);
-    more
+    trace::read_monitoring(|tools| {
+        let asks = Asks::new(tools, code);
+        if ext.places.get().is_none() && (!on || asks.any & !START == 0) {
+            let Some(pc) = (0..code.instructions.len()).find(|&pc| starts(code, pc)) else {
+                return false;
+            };
+            let op = (on
+                && asks.waits(place_at(code, ext, pc)) != 0
+                && !crate::code_hidden_from_trace(&code.filename))
+            .then_some(OpCode::Instrumented);
+            ext.armed.store(u32::from(op.is_some()), Ordering::Relaxed);
+            return code.instructions.put(pc, op);
+        }
+        let places = ext.places.get_or_init(|| places(code));
+        let armed = std::cell::Cell::new(0u32);
+        let (more, _) = code.instructions.instrument(|pc| {
+            let op = asks.watch(code, places, pc).filter(|_| on);
+            armed.set(armed.get() + u32::from(op.is_some()));
+            op
+        });
+        ext.armed.store(armed.get(), Ordering::Relaxed);
+        more
+    })
 }
 
 /// How many times a code object's derived state starts over.
@@ -441,6 +572,22 @@ fn reset(code: &CodeObject) {
         code.vm_ext
             .replace::<CodeConstObjects>(CodeConstObjects::started_over);
     }
+    moved(code);
+}
+
+/// What was decided about `code`, whose derived state is `ext`, goes: with
+/// that state, unless no instruction but its start was armed (`started`)
+/// and nothing much was decided.
+fn settled(code: &CodeObject, ext: &CodeConstObjects, started: bool) {
+    if started && ext.undecide() {
+        moved(code);
+    } else {
+        reset(code);
+    }
+}
+
+/// What was decided about `code` is gone.
+fn moved(code: &CodeObject) {
     code.jit_hint.instructions_changed();
     EPOCH.fetch_add(1, Ordering::Relaxed);
     // (What is remembered by a code object's address.)
@@ -481,10 +628,13 @@ fn rearm(code: &CodeObject) {
         .zip(code.instructions.iter())
         .find(|(p, _)| p.op == OpCode::Resume)
         .is_some_and(|(_, live)| live.op == OpCode::Instrumented);
+    // (The pairs that run as one hold over a start, but not over the places
+    // that are armed now.)
+    let started = ext.places.get().is_none() && ext.fast_pairs.get().is_none();
     if arm(code, ext) {
         if unseen {
             code.caches.clear();
-            reset(code);
+            settled(code, ext, started);
         } else {
             reset_all();
         }
@@ -523,7 +673,7 @@ pub(crate) fn all_changed() {
             }
             more |= arm(code, ext);
             if was != 0 && ext.armed.load(Ordering::Relaxed) == 0 {
-                reset(code);
+                settled(code, ext, ext.places.get().is_none());
             }
         }
     });
@@ -546,41 +696,61 @@ pub(crate) fn disabled(code: &CodeObject, from: u32) {
     let Some(ext) = crate::code_vm_ext_existing(code) else {
         return;
     };
-    let Some(places) = ext.places.get() else {
-        return;
-    };
     let from = from as usize;
-    // The places that tell of `from`: itself, the `NOT_TAKEN` after it, and
-    // for the `END_SEND` of an `async for` the `END_ASYNC_FOR`.
-    let ends = code.instructions.plain().get(from).map(|i| i.op) == Some(OpCode::EndSend);
-    let last = if ends { places.len() } else { from + 2 };
-    let relayed = places.get(from).is_some_and(|p| p.mixed);
-    let mut freed = 0;
+    let (mut freed, mut eased) = (0, false);
     trace::read_monitoring(|tools| {
+        let asks = Asks::new(tools, code);
         let mut look = |pc: usize| {
-            if code.instructions[pc].op == OpCode::Instrumented && !wanted(tools, code, places, pc)
-            {
-                code.instructions.disarm(pc);
-                freed += 1;
+            let is = code.instructions[pc].op;
+            if !is.is_watched() {
+                return;
             }
+            let op = match ext.places.get() {
+                Some(places) => asks.watch(code, places, pc),
+                None => (asks.waits(place_at(code, ext, pc)) != 0).then_some(is),
+            };
+            if op == Some(is) {
+                return;
+            }
+            code.instructions.ease(pc, op);
+            eased = true;
+            freed += u32::from(op.is_none());
         };
+        let Some(places) = ext.places.get() else {
+            if from < code.instructions.len() {
+                look(from);
+            }
+            return;
+        };
+        // The places that tell of `from`: itself, the `NOT_TAKEN` after it,
+        // for the `END_SEND` of an `async for` the `END_ASYNC_FOR`, and for a
+        // loop its `END_FOR`.
+        let op = code.instructions.plain().get(from).map(|i| i.op);
+        let ends = op == Some(OpCode::EndSend);
+        let last = if ends { places.len() } else { from + 2 };
         (from..last.min(places.len()))
             .filter(|&pc| places[pc].from as usize == from)
             .for_each(&mut look);
+        if op == Some(OpCode::ForIter) {
+            let end = from + 1 + code.instructions[from].arg as usize;
+            if places.get(end).is_some_and(|p| p.from as usize == from) {
+                look(end);
+            }
+        }
         // (And the jumps that told of coming to it.)
-        if relayed {
+        if places.get(from).is_some_and(|p| p.mixed) {
             (0..places.len())
                 .filter(|&pc| places[pc].relays)
                 .for_each(&mut look);
         }
     });
-    if freed == 0 {
+    if !eased {
         return;
     }
     let left = ext.armed.load(Ordering::Relaxed).saturating_sub(freed);
     ext.armed.store(left, Ordering::Relaxed);
     if left == 0 {
-        reset(code);
+        settled(code, ext, ext.places.get().is_none());
     } else {
         ext.disarmed.store(true, Ordering::Relaxed);
     }
@@ -623,10 +793,9 @@ pub(crate) fn tells_calls() -> bool {
 fn calls_wanted(code: &Rc<CodeObject>, pc: u32) -> bool {
     let id = Rc::as_ptr(code) as u64;
     trace::read_monitoring(|m| {
-        (0..6).any(|tool| {
-            m.effective_events(tool, id) & CALL != 0
-                && !m.is_disabled(id, pc, tool, trace::EVENT_CALL)
-        })
+        let wants = m.effective_events(id);
+        (0..6)
+            .any(|tool| wants[tool] & CALL != 0 && !m.is_disabled(id, pc, tool, trace::EVENT_CALL))
     })
 }
 
@@ -709,6 +878,10 @@ impl Interpreter {
             }
             return self.step_instruction(frame, plain);
         }
+        // (In a callback nothing fires.)
+        if plain.op == OpCode::Resume && trace::in_hook() {
+            return self.step_instruction(frame, plain);
+        }
         if prev == usize::MAX
             && from_code == Rc::as_ptr(&code) as usize
             && (pc == from + 1 || jumps_to(code.instructions.plain(), from) == Some(pc))
@@ -716,13 +889,13 @@ impl Interpreter {
             prev = from;
         }
         let place = crate::code_vm_ext(&code)
-            .and_then(|e| e.places.get()?.get(pc).copied())
+            .map(|ext| place_at(&code, ext, pc))
             .unwrap_or_default();
         // (In a callback nothing fires.)
         let events = if trace::in_hook() {
             0
         } else {
-            trace::read_monitoring(|t| waits(t, Rc::as_ptr(&code) as u64, place))
+            trace::read_monitoring(|t| Asks::new(t, &code).waits(place))
         };
         for event in [
             trace::EVENT_PY_START,
@@ -770,6 +943,18 @@ impl Interpreter {
         }
         if place.relays {
             self.monitor_from = (Rc::as_ptr(&code) as usize, pc);
+        }
+        // A loop's end, told at its `END_FOR`.
+        if plain.op == OpCode::EndFor {
+            let to = past_end_for(code.instructions.plain(), pc);
+            if events & RIGHT != 0 {
+                self.fire_branch(&code, trace::EVENT_BRANCH_RIGHT, place.from, to, frame)?;
+                if self.monitor_jumped(frame) {
+                    return Ok(StepOutcome::Continue);
+                }
+            }
+            frame.pc = to as u32;
+            return Ok(StepOutcome::Continue);
         }
         if events & (START | RESUME) != 0 {
             self.monitor_resumed = Rc::as_ptr(&code) as usize;

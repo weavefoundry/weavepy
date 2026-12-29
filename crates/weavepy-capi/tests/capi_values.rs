@@ -2257,7 +2257,7 @@ for _ in range(60):
     result, log = traced('profiled', outer)
     assert result == 3
     assert [(w, name, v) for w, name, line, v in log] == [
-        (0, 'outer', None), (0, 'fails', None), (3, 'fails', None),
+        (0, 'outer', None), (0, 'fails', None), (3, 'fails', 'NULL'),
         (0, 'add', None), (3, 'add', 3), (3, 'outer', 3)], log
 
 def inside(n):
@@ -7237,6 +7237,158 @@ for i in range(300):
     assert m.api('is', False, True) == (0, 0, 0, 1)
 "#;
 
+const WHAT_AN_EVENT_LOOP_CALLS: &str = r#"
+import collections, gc, sys, weakref
+
+api = m.api
+deque = collections.deque
+
+# Methods and functions that run no Python code, called by C.
+class Quiet(deque): pass
+class Own(deque):
+    def append(self, x): deque.append(self, ("own", x))
+    def __len__(self): return 100 + deque.__len__(self)
+class Changes(deque): pass
+
+for turn in range(80):
+    for cls in deque, Quiet:
+        d = cls()
+        for i in range(5):
+            assert api("vector_method", "append", d, i) is None
+            assert api("vector_method", "appendleft", d, -i) is None
+            assert m.op("len", d) == len(d) == 2 * i + 2
+        assert list(d) == [-4, -3, -2, -1, 0, 0, 1, 2, 3, 4]
+        assert api("vector_method", "popleft", d) == -4 and api("vector_method", "pop", d) == 4
+        first, last, put = d.popleft, d.pop, d.append
+        assert api("vector", first) == -3 and api("vector", last) == 3 and api("vector", put, "x") is None
+        assert api("vector_method", "clear", d) is None and m.op("len", d) == 0
+        assert raised(api, "vector_method", "popleft", d) == raised(deque().popleft) == ("IndexError", "pop from an empty deque")
+        assert raised(api, "vector", first) == ("IndexError", "pop from an empty deque")
+        assert raised(api, "vector_method", "append", d)[0] == "TypeError"
+        assert raised(api, "vector_method", "append", d, 1, 2)[0] == "TypeError"
+        assert raised(api, "vector", put)[0] == "TypeError"
+        assert raised(api, "vector_method", "nothing", d)[0] == "AttributeError"
+        assert api("vector_method", "extend", d, (x * 2 for x in range(3))) is None and list(d) == [0, 2, 4]
+        assert api("vector_method", "index", d, 2) == 1 and api("vector_method", "count", d, 4) == 1
+    d = Own()
+    api("vector_method", "append", d, 1)
+    assert list(d) == [("own", 1)] and m.op("len", d) == 101
+    # An attribute of the object's own, and a class that changes.
+    d = Quiet()
+    d.append = lambda x: ("shadow", x)
+    assert api("vector_method", "append", d, 1) == ("shadow", 1) and not d
+    d = Changes()
+    api("vector_method", "append", d, 1)
+    assert m.op("len", d) == 1
+    Changes.append = lambda self, x: ("changed", x)
+    Changes.__len__ = lambda self: 7
+    assert api("vector_method", "append", d, 1) == ("changed", 1) and m.op("len", d) == 7
+    del Changes.append, Changes.__len__
+    api("vector_method", "append", d, 1)
+    assert list(d) == [1, 1] and m.op("len", d) == 2
+    d = deque(maxlen=2)
+    for i in range(4): api("vector_method", "append", d, i)
+    assert list(d) == [2, 3]
+    # What goes with a call runs its finalizer.
+    before = Noted.dead
+    d = deque(maxlen=1)
+    api("vector_method", "append", d, Noted())
+    assert Noted.dead == before
+    api("vector_method", "append", d, Noted())
+    assert Noted.dead == before + 1
+    api("vector_method", "popleft", d)
+    assert Noted.dead == before + 2
+    # The built-in containers' own.
+    xs, seen, e = [], set(), {}
+    api("vector_method", "append", xs, turn); api("vector", xs.append, 2)
+    api("vector_method", "add", seen, turn); api("vector", seen.add, 2)
+    assert xs == [turn, 2] and seen == {turn, 2} and api("vector_method", "get", e, 1, "no") == "no"
+
+# Contexts that C makes for each callback, and lets go of.
+var = contextvars.ContextVar("var", default="none")
+other = contextvars.ContextVar("other")
+def put(value):
+    def f():
+        before = var.get()
+        var.set(value)
+        return before, var.get(), other.get("unset")
+    return f
+kept = []
+for turn in range(300):
+    assert api("context_run", put(turn), False) == ("none", turn, "unset")
+    assert var.get() == "none"
+    if turn % 50 == 0:
+        kept.append((turn, api("context_run", put(turn), True)))
+    for value, c in kept:
+        assert type(c) is contextvars.Context and c[var] == value and len(c) == 1 and list(c) == [var]
+    assert len({id(c) for value, c in kept}) == len(kept)
+token = other.set("outer")
+assert api("context_run", put(1), False) == ("none", 1, "outer")
+other.reset(token)
+assert api("context_run", put(1), False) == ("none", 1, "unset")
+assert raised(api, "context_run", lambda: 1 // 0, False)[0] == "ZeroDivisionError"
+assert var.get() == "none"
+
+# What a context has goes with it, or stays with who has the context.
+for turn in range(60):
+    before = Noted.dead
+    api("context_run", lambda: var.set(Noted()) and None, False)
+    assert Noted.dead == before + 1, (turn, Noted.dead - before)
+    c = api("context_run", lambda: var.set(Noted()) and None, True)
+    w = weakref.ref(c)
+    assert Noted.dead == before + 1 and type(c[var]) is Noted and w() is c
+    del c
+    assert Noted.dead == before + 2 and w() is None
+    # (One that the caller keeps from inside, and one in a cycle.)
+    inside = []
+    api("context_run", lambda: inside.append(contextvars.copy_context()), False)
+    assert len(inside[0]) == 0 and inside[0].run(put(5)) == ("none", 5, "unset")
+    api("context_run", lambda: var.set(put) and None, True).run(lambda: var.set(var))
+gc.collect()
+def nested(n):
+    if n == 0: return var.get()
+    def f():
+        assert var.get() == (n + 1 if n < 20 else "none")
+        var.set(n)
+        r = nested(n - 1)
+        assert var.get() == n
+        return r
+    return api("context_run", f, False)
+for turn in range(20): assert nested(20) == 1
+
+# A trace function in C hears of every frame, whatever its `f_trace` is, and
+# `sys.gettrace` tells of the object that goes with it.
+def work(n):
+    t = 0
+    for i in range(n):
+        t += i
+    return t
+def sets(own):
+    sys._getframe().f_trace = own
+    assert sys.gettrace() is log
+    x = 1
+    return x
+heard = []
+for turn in range(40):
+    log = []
+    m.api("traced", log, lambda: work(3))
+    first = work.__code__.co_firstlineno
+    assert [(w, line - first, v) for w, name, line, v in log if name == "work"] == [
+        (0, 0, None), (2, 1, None), (2, 2, None), (2, 3, None), (2, 2, None), (2, 3, None), (2, 2, None),
+        (2, 3, None), (2, 2, None), (2, 4, None), (3, 4, 3)], log
+    for own in (lambda *a: heard.append(a)), None:
+        log = []
+        m.api("traced", log, lambda: sets(own))
+        first = sets.__code__.co_firstlineno
+        assert [(w, line - first) for w, name, line, v in log if name == "sets"] == [
+            (0, 0), (2, 1), (2, 2), (2, 3), (2, 4), (3, 4)], log
+    log = []
+    m.api("profiled", log, lambda: [sys.getprofile() is log, len("abc")])
+    assert log[0][:2] == (0, "<lambda>") and log[-1][0] == 3 and log[-1][3] == [True, 3], log
+    assert [w for w, name, line, v in log if w > 3] == [4, 6, 4, 6], log
+assert not heard and sys.gettrace() is None and sys.getprofile() is None
+"#;
+
 #[test]
 fn values_that_an_extension_builds_and_keeps() {
     let Some(ext) = option_env!("WEAVEPY_CAPI_VALUES_EXTENSION").map(PathBuf::from) else {
@@ -7349,6 +7501,7 @@ fn values_that_an_extension_builds_and_keeps() {
         ("attributes_of_a_subclass", ATTRIBUTES_OF_A_SUBCLASS),
         ("what_a_constructor_is_given", WHAT_A_CONSTRUCTOR_IS_GIVEN),
         ("text_that_both_sides_have", TEXT_THAT_BOTH_SIDES_HAVE),
+        ("what_an_event_loop_calls", WHAT_AN_EVENT_LOOP_CALLS),
         (
             "formats_numbers_and_metaclasses",
             FORMATS_NUMBERS_AND_METACLASSES,

@@ -747,6 +747,8 @@ struct Builder<'a> {
     targets: std::collections::HashMap<usize, (usize, u32)>,
     /// `(op index, bytecode target)` of every emitted jump.
     fixups: Vec<(usize, usize)>,
+    /// The branches that decline when taken.
+    declines: Vec<usize>,
     /// The op index each bytecode instruction starts at.
     starts: Vec<u16>,
     /// The last attribute store on this straight line of code, while its
@@ -1516,6 +1518,28 @@ impl Builder<'_> {
                 });
                 self.edge(target)?;
             }
+            // (Taken, a monitoring tool waits for it: the evaluation
+            // declines.)
+            OpCode::HalfJumpIfFalse
+            | OpCode::HalfJumpIfTrue
+            | OpCode::HalfJumpIfNone
+            | OpCode::HalfJumpIfNotNone => {
+                let src = self.pop()?;
+                self.canonicalize()?;
+                self.declines.push(self.ops.len());
+                self.ops.push(match ins.op {
+                    OpCode::HalfJumpIfFalse | OpCode::HalfJumpIfTrue => Op::BranchIf {
+                        src,
+                        when: ins.op == OpCode::HalfJumpIfTrue,
+                        target: 0,
+                    },
+                    _ => Op::BranchNone {
+                        src,
+                        when: ins.op == OpCode::HalfJumpIfNone,
+                        target: 0,
+                    },
+                });
+            }
             OpCode::JumpForward => {
                 self.canonicalize()?;
                 self.ops.push(Op::Jump { target: 0 });
@@ -1627,7 +1651,7 @@ impl Builder<'_> {
                 // Unreachable code: nothing jumps here.
                 continue;
             }
-            let mark = (self.ops.len(), self.fixups.len());
+            let mark = (self.ops.len(), self.fixups.len(), self.declines.len());
             match self.step(pc, instrs[pc]) {
                 Some(next) => live = next,
                 None => {
@@ -1636,6 +1660,7 @@ impl Builder<'_> {
                     // runs an unsupported instruction abandons).
                     self.ops.truncate(mark.0);
                     self.fixups.truncate(mark.1);
+                    self.declines.truncate(mark.2);
                     self.forget();
                     self.ops.push(Op::Decline);
                     live = false;
@@ -1646,6 +1671,17 @@ impl Builder<'_> {
         // past the last op.
         if live || self.ops.is_empty() {
             return None;
+        }
+        if !self.declines.is_empty() {
+            let to = u16::try_from(self.ops.len()).ok()?;
+            self.ops.push(Op::Decline);
+            for &at in &self.declines {
+                if let Op::BranchIf { target, .. } | Op::BranchNone { target, .. } =
+                    &mut self.ops[at]
+                {
+                    *target = to;
+                }
+            }
         }
         for &(at, target) in &self.fixups {
             let to = *self.starts.get(target)?;
@@ -1706,6 +1742,7 @@ pub(crate) fn build(code: &CodeObject, ext: &CodeConstObjects) -> Option<LeafPla
         assigned: (1u32 << nargs) - 1,
         targets: std::collections::HashMap::new(),
         fixups: Vec::new(),
+        declines: Vec::new(),
         fresh: None,
         read: 0,
         copies: std::array::from_fn(|r| r as u8),

@@ -9,6 +9,7 @@ use std::ptr;
 
 use weavepy_vm::object::{BuiltinFn, Object};
 use weavepy_vm::sync::Rc;
+use weavepy_vm::trace::{HookEvent, NativeHook};
 use weavepy_vm::RuntimeError;
 
 use crate::object::{into_owned, PyObject, PySsizeT, Py_DecRef, Py_IncRef};
@@ -113,95 +114,54 @@ impl Drop for Held {
     }
 }
 
-/// The hook that calls `func(arg, frame, what, value)` for each event, and
-/// asks for the events of every frame; `None` for no function.
-unsafe fn tracer(func: Option<TraceFunc>, arg: *mut PyObject) -> Object {
-    let Some(func) = func else {
-        return Object::None;
-    };
+/// The hook that calls `func(arg, frame, what, value)` for each event of
+/// every frame; `None` for no function.
+unsafe fn tracer(func: Option<TraceFunc>, arg: *mut PyObject) -> Option<NativeHook> {
+    let func = func?;
     unsafe { Py_IncRef(arg) };
+    let shown = if arg.is_null() {
+        Object::None
+    } else {
+        unsafe { crate::object::clone_object(arg) }
+    };
     let arg = Held(arg as usize);
-    let me: Rc<std::sync::OnceLock<weavepy_vm::sync::Weak<BuiltinFn>>> = Rc::default();
-    let own = me.clone();
-    let call = move |args: &[Object]| {
-        let [frame, event, value] = args else {
-            return Err(weavepy_vm::error::type_error(
-                "trace function takes 3 arguments",
-            ));
-        };
-        let what = match event {
-            Object::Str(s) => what(s),
-            _ => None,
-        };
-        let Some(what) = what else {
-            return Ok(Object::None);
-        };
-        // (A plain event's value is NULL, and not None.)
-        let value = match value {
-            Object::None if what != RETURN => ptr::null_mut(),
-            v => into_owned(v.clone()),
-        };
+    let call = move |frame: &Object, event: HookEvent, value: Option<&Object>| {
+        let value = value.map_or(ptr::null_mut(), |v| into_owned(v.clone()));
         let frame = into_owned(frame.clone());
         // SAFETY: the tracer's function, its object, and references of ours.
-        let failed = crate::interp::ensure_active(|| unsafe {
-            let done = func(arg.0 as *mut PyObject, frame, what, value);
+        let failed = crate::interp::call_released(|| unsafe {
+            let done = func(arg.0 as *mut PyObject, frame, event as c_int, value);
             Py_DecRef(frame);
             Py_DecRef(value);
             done
         }) != 0;
-        raised(failed)?;
-        // The frame's own trace function is this one as well.
-        Ok(own
-            .get()
-            .and_then(weavepy_vm::sync::Weak::upgrade)
-            .map_or(Object::None, Object::Builtin))
+        crate::interp::release_drops();
+        raised(failed).map(drop)
     };
-    let hook = Rc::new(BuiltinFn {
-        name: "trace",
-        binds_instance: false,
+    Some(NativeHook {
         call: Box::new(call),
-        call_kw: None,
-    });
-    let _ = me.set(Rc::downgrade(&hook));
-    Object::Builtin(hook)
-}
-
-/// `PyTrace_RETURN`.
-const RETURN: c_int = 3;
-
-/// The `PyTrace_…` number of an event.
-fn what(event: &str) -> Option<c_int> {
-    Some(match event {
-        "call" => 0,
-        "exception" => 1,
-        "line" => 2,
-        "return" => RETURN,
-        "c_call" => 4,
-        "c_exception" => 5,
-        "c_return" => 6,
-        "opcode" => 7,
-        _ => return None,
+        shown,
     })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn PyEval_SetTrace(func: Option<TraceFunc>, arg: *mut PyObject) {
-    weavepy_vm::trace::set_trace_hook(unsafe { tracer(func, arg) });
+    weavepy_vm::trace::set_native_trace(unsafe { tracer(func, arg) });
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn PyEval_SetProfile(func: Option<TraceFunc>, arg: *mut PyObject) {
-    weavepy_vm::trace::set_profile_hook(unsafe { tracer(func, arg) });
+    weavepy_vm::trace::set_native_profile(unsafe { tracer(func, arg) });
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn PyEval_SetTraceAllThreads(func: Option<TraceFunc>, arg: *mut PyObject) {
-    weavepy_vm::trace::set_trace_all_threads(unsafe { tracer(func, arg) });
+    weavepy_vm::trace::set_native_trace_all_threads(unsafe { tracer(func, arg) });
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn PyEval_SetProfileAllThreads(func: Option<TraceFunc>, arg: *mut PyObject) {
-    weavepy_vm::trace::set_profile_all_threads(unsafe { tracer(func, arg) });
+    weavepy_vm::trace::set_native_profile_all_threads(unsafe { tracer(func, arg) });
 }
 
 // ---------------------------------------------------------------------------

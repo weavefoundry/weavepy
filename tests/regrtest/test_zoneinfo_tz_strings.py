@@ -78,7 +78,6 @@ class TZStringTests(unittest.TestCase):
                     zone(text)
 
     @unittest.skipUnless(sys.implementation.name == "weavepy", "WeavePy's own module")
-    @unittest.skipIf(sys.platform == "darwin", "sysconfig brings it in there")
     def test_what_a_zone_brings_in(self):
         code = (
             "import sys; before = set(sys.modules); import zoneinfo\n"

@@ -437,9 +437,12 @@ const LEAN_ARENA: libc::size_t = 128 << 20;
 const LEAN_ARENA_SMALL: libc::size_t = 16 << 20;
 
 /// The anonymous resident memory at which the rest of the first arena on
-/// Linux takes huge pages (see [`lean_verdict`]).
+/// Linux takes huge pages (see [`lean_verdict`]). A program that gets there
+/// slowly has many kinds of objects, few of each, in as many places: with
+/// this at 16 MiB, pytest over 400 tests peaked at 111 MB, not 85, and was
+/// 2% faster.
 #[cfg(any(target_os = "linux", test))]
-const LEAN_HEAP: usize = 16 << 20;
+const LEAN_HEAP: usize = 48 << 20;
 
 /// Growth that counts as fast for [`lean_verdict`]: this much anonymous
 /// resident memory, at no less than this much every [`LEAN_WINDOW`]

@@ -331,6 +331,45 @@ unsafe fn bare_pair(i: &PyInstance) -> bool {
     }
 }
 
+/// Whether `inst`, an instance with a box of C's whose last reference is
+/// going, was never more than its class makes it, but for its slots: nothing
+/// but `weak` references of the caller's knows it. One that
+/// is so leaves the collector's young set.
+#[inline]
+#[must_use]
+pub fn spent_alone(inst: &Rc<PyInstance>, weak: usize) -> bool {
+    if cfg!(weavepy_memcheck) || !open() {
+        return false;
+    }
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
+    // SAFETY: the bias that `open` asks for is only ever held with the GIL;
+    // the reads run no code.
+    let alone = unsafe {
+        let owners = crate::rc::strong_word(Rc::as_ptr(inst));
+        (*owners).load(relaxed) == 1
+            // (`Arc`'s own implicit one.)
+            && (*owners.add(1)).load(relaxed) == 1 + weak
+            && !inst.c_body.is_struct()
+            && !inst.finalize_ran.get()
+            && inst.native.get().is_none()
+            && inst.dict.published().is_none()
+            && !inst.cls_raw().instances_need_finalize()
+            && !crate::weakref_registry::may_have_weakrefs(Rc::as_ptr(inst) as usize as u64)
+    };
+    if !alone {
+        return false;
+    }
+    let slot = inst.gc_slot.get();
+    if slot != crate::gc_trace::NO_SLOT {
+        if !inst.gc_slot.is_young() {
+            return false;
+        }
+        crate::gc_trace::forget_instance(inst, slot);
+    }
+    inst.hash_cache.clear();
+    true
+}
+
 /// Whether `inst`, whose last reference is going and which has a C struct,
 /// can be kept with it ([`park_pair`]) once the struct's own deallocation
 /// has run. An instance that may leaves the collector's young set, and its

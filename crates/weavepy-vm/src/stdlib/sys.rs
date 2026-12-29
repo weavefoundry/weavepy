@@ -2077,11 +2077,11 @@ fn build_jit_module() -> Object {
 }
 
 fn sys_gettrace(_args: &[Object]) -> Result<Object, RuntimeError> {
-    Ok(crate::trace::trace_hook_raw().unwrap_or(Object::None))
+    Ok(crate::trace::trace_hook_raw().map_or(Object::None, |h| h.shown()))
 }
 
 fn sys_getprofile(_args: &[Object]) -> Result<Object, RuntimeError> {
-    Ok(crate::trace::profile_hook_raw().unwrap_or(Object::None))
+    Ok(crate::trace::profile_hook_raw().map_or(Object::None, |h| h.shown()))
 }
 
 /// Best-effort CPython-shaped `sys.getsizeof` estimate. Shared with

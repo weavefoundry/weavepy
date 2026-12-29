@@ -858,6 +858,9 @@ fn boxed_instance(bx: &mut PyObjectBox) -> Object {
 /// # Safety
 /// `p` must be a live [`PyObjectBox`] with no C references.
 unsafe fn unpin_instance_box(p: *mut PyObject) -> bool {
+    if unsafe { crate::parked::park_context(p) } {
+        return true;
+    }
     let bx = unsafe { &mut *(p as *mut PyObjectBox) };
     let Some(home) = &bx.payload.home else {
         return false;
@@ -874,7 +877,7 @@ unsafe fn unpin_instance_box(p: *mut PyObject) -> bool {
 /// Release a value C held. One that dies here, inside an extension's call,
 /// waits until C calls Python or makes an object, or its call ends: this may
 /// be in the middle of anything, and its end may run code.
-fn drop_from_c(obj: Object) {
+pub(crate) fn drop_from_c(obj: Object) {
     let last = match &obj {
         Object::Instance(i) => weavepy_vm::sync::Rc::strong_count(i) == 1,
         _ => true,

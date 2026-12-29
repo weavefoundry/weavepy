@@ -5775,7 +5775,7 @@ fn code_co_lines(args: &[Object]) -> Result<Object, RuntimeError> {
             });
     let lines: Vec<i32> = match pinned {
         Some(v) => v,
-        None => c.to_cpython().positions.iter().map(|p| p.lineno).collect(),
+        None => c.cpython_lines(),
     };
     let n = lines.len();
     let mut out = Vec::new();

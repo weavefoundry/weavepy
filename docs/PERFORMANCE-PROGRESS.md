@@ -12370,6 +12370,41 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 175 (2026-12-29): the work of `coverage` costs less, in its tracer
+    written in C and through `sys.monitoring`, as do event loops written in C
+    (instructions, before and after, with CPython 3.14's in parentheses).
+  - Compiled code keeps running through branches that a coverage tool still
+    waits to see taken. It used to leave for the interpreter at each until
+    both ways had been seen, so that one that always goes the same way cost
+    that every time. The tokenizer under a branch tool went from 2.24 times
+    CPython's instructions to 1.39.
+  - What a tool's own callbacks run is compiled as well, though the tool
+    waits for the start of every function: nothing fires in a callback.
+  - A code object that such a tool sees only start keeps no table of its
+    instructions' events, and what was decided about it stays instead of
+    being replaced.
+  - A run of 400 tests by pytest: under line coverage 4,532 million to 4,276
+    (2,455), its peak memory 160 MB to 135 (56), and under branch coverage
+    10,300 to 9,077 (5,498), 171 MB to 152 (71). On the Mac that's 1.8 seconds
+    to 1.7 (0.9), and 3.0 to 2.5 (1.4).
+  - Tracers and profilers written in C, as coverage's `ctrace` core is, get
+    their events with no Python call built for each, and code that such a
+    tracer has turned down runs as if none was there: a function's calls under
+    one 37,489 to 15,056 (2,642), a loop's lines 49,703 to 14,311 (1,964), and
+    coverage of a small program with it 28 microseconds a turn to 17 (2.3).
+  - A callback that uvloop runs, with its context entered and left, 9,394 to
+    5,250 (1,259). Calls from C of what the VM implements itself, such as
+    `deque.popleft` and `ContextVar.get`, run at once: 2,953 to 1,120 (282)
+    for `deque.append`. With uvloop, a task costs 14 percent less and
+    `call_soon` 35 percent.
+  - On Linux, a program whose heap grows slowly takes huge pages from 48 MB on
+    and not from 16: pytest over 400 tests peaked at 108 MB and peaks at 93.
+    `sysconfig` on the Mac no longer brings in `re`.
+  - Faults fixed: tracers in C got `NULL` where CPython passes `None` for a
+    plain call or line, and `None` where it passes `NULL`, when an exception
+    ends a frame, so that they couldn't tell that from `return None`. They got
+    no events of a frame whose `f_trace` said otherwise, and `sys.gettrace()`
+    didn't give the object that was set with one.
   - Batch 174 (2026-12-29): pytest's own work for each test costs less, as
     do syntax trees that programs build and generators that are called with
     keywords (instructions in the container, before and after, with CPython
