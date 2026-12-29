@@ -12370,6 +12370,28 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 176 (2026-12-29): a call made under cProfile costs from a fifth to
+    three quarters of what it used to, and about half of the kinds measured
+    cost less than under CPython (instructions for each turn of a loop that
+    makes the call, before and after, with CPython 3.14's in parentheses).
+  - Compiled code, and the interpreter's core loop, tell the profiler
+    themselves that a function starts, returns, yields, or calls one written
+    in C. Each used to go through the general loop, and the function's frame
+    with it. A call of a small function 5,233 to 1,019 (2,289), of a method
+    5,284 to 1,091 (1,999), of `len` 3,027 to 1,372 (1,648), with keywords
+    6,237 to 2,148 (2,125), and a recursive `fib(6)` 146,350 to 26,519
+    (51,498).
+  - A generator's resume 4,861 to 1,055 (1,384), a property read 11,211 to
+    1,752 (1,465), `==` and `[]` of a Python class 14,130 to 3,200 (3,137), a
+    `with` block 10,429 to 2,698 (4,218), `sorted` with a key 17,270 to 8,248
+    (7,662), and an exception through a function 8,017 to 6,009 (3,935).
+  - Faults fixed: where the VM looked for events everywhere, as it does once
+    tools have come and gone eight times, an exception thrown through a
+    `yield from` was told as a resume, too, so that cProfile counted
+    recursion; `RAISE`, `RERAISE`, and `PY_UNWIND` came with other offsets
+    than CPython's, and `RAISE` where the exception was raised again; and a
+    tool that watched only the outer of two generators joined by
+    `yield from` missed half of its events in hot code.
   - Batch 175 (2026-12-29): the work of `coverage` costs less, in its tracer
     written in C and through `sys.monitoring`, as do event loops written in C
     (instructions, before and after, with CPython 3.14's in parentheses).

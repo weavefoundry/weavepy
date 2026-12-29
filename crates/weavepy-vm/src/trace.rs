@@ -226,7 +226,7 @@ thread_local! {
     /// Re-entrance guard. Set while inside any hook callout so a
     /// hook calling Python code (which itself triggers more events)
     /// doesn't infinitely recurse.
-    static HOOK_REENTRY: RefCell<u32> = const { RefCell::new(0) };
+    static HOOK_REENTRY: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// CPython's `PyThreadState_EnterTracing` depth: while > 0, trace
     /// and profile callbacks are suppressed. Raised around audit-hook
     /// invocations (PEP 578: hooks run untraced unless the hook object
@@ -293,12 +293,7 @@ impl TracingAllowGuard {
             *d = 0;
             saved
         });
-        let reentry_restore = HOOK_REENTRY.with(|c| {
-            let mut d = c.borrow_mut();
-            let saved = *d;
-            *d = 0;
-            saved
-        });
+        let reentry_restore = HOOK_REENTRY.take();
         Self {
             suppress_restore,
             reentry_restore,
@@ -311,7 +306,7 @@ impl Drop for TracingAllowGuard {
         let suppress = self.suppress_restore;
         let reentry = self.reentry_restore;
         TRACING_SUPPRESS.with(|c| *c.borrow_mut() = suppress);
-        HOOK_REENTRY.with(|c| *c.borrow_mut() = reentry);
+        HOOK_REENTRY.set(reentry);
     }
 }
 
@@ -705,8 +700,9 @@ pub fn any_watchers_active() -> bool {
 
 /// Whether a trace, profile, or monitoring callback runs on this thread, in
 /// which no event fires.
+#[inline]
 pub(crate) fn in_hook() -> bool {
-    HOOK_REENTRY.with(|cell| *cell.borrow() > 0)
+    HOOK_REENTRY.get() > 0
 }
 
 #[cold]
@@ -783,29 +779,17 @@ impl ReentryGuard {
     /// the stack — the caller should silently skip its event in
     /// that case.
     pub fn acquire() -> Option<Self> {
-        let entered = HOOK_REENTRY.with(|cell| {
-            let mut depth = cell.borrow_mut();
-            if *depth > 0 {
-                false
-            } else {
-                *depth = 1;
-                true
-            }
-        });
-        if entered {
-            Some(Self { _private: () })
-        } else {
-            None
+        if in_hook() {
+            return None;
         }
+        HOOK_REENTRY.set(1);
+        Some(Self { _private: () })
     }
 }
 
 impl Drop for ReentryGuard {
     fn drop(&mut self) {
-        HOOK_REENTRY.with(|cell| {
-            let mut depth = cell.borrow_mut();
-            *depth = depth.saturating_sub(1);
-        });
+        HOOK_REENTRY.set(HOOK_REENTRY.get().saturating_sub(1));
     }
 }
 
@@ -833,7 +817,7 @@ impl Default for TracingReenabled {
 
 impl TracingReenabled {
     pub fn new() -> Self {
-        let saved = HOOK_REENTRY.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        let saved = HOOK_REENTRY.take();
         Self { saved }
     }
 }
@@ -841,7 +825,7 @@ impl TracingReenabled {
 impl Drop for TracingReenabled {
     fn drop(&mut self) {
         let saved = self.saved;
-        HOOK_REENTRY.with(|cell| *cell.borrow_mut() = saved);
+        HOOK_REENTRY.set(saved);
     }
 }
 

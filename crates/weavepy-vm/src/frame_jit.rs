@@ -2118,6 +2118,7 @@ fn never_ran_blocks(code: &CodeObject, starts: &[bool]) -> Vec<bool> {
                 || code.instructions[start..end]
                     .iter()
                     .any(|i| i.op == OpCode::Instrumented)
+                    && !crate::trace::profiler_alone()
                     && !(start..end).any(|pc| armed_start(code, pc));
         }
     }
@@ -2134,9 +2135,192 @@ fn armed_start(code: &CodeObject, pc: usize) -> bool {
         && code.instructions[pc].arg.is_multiple_of(4)
 }
 
-/// Whether the activation is a trace, profile, or monitoring callback's.
-extern "C" fn h_in_hook() -> u32 {
-    u32::from(crate::trace::in_hook())
+/// The armed instruction at `pc` of `code` whose event the native code
+/// tells `cProfile`'s profiler itself, while it is the only tool: a start, a
+/// resumption, a return, a yield, or a call.
+fn profiled(code: &CodeObject, pc: usize) -> Option<OpCode> {
+    if code.instructions[pc].op != OpCode::Instrumented || !crate::trace::profiler_alone() {
+        return None;
+    }
+    let op = code.instructions.plain()[pc].op;
+    matches!(
+        op,
+        OpCode::Resume
+            | OpCode::ReturnValue
+            | OpCode::YieldValue
+            | OpCode::Call
+            | OpCode::CallKw
+            | OpCode::CallEx
+    )
+    .then_some(op)
+}
+
+/// The armed `RESUME` of `st`'s activation: whether the native code goes on,
+/// as nothing fires in a trace, profile, or monitoring callback's
+/// activation, and a profiler that is alone gets the event here.
+unsafe extern "C" fn h_told_start(st: *mut State) -> u32 {
+    if crate::trace::in_hook() {
+        return 1;
+    }
+    if !crate::trace::profiler_alone() {
+        return 0;
+    }
+    // SAFETY: the code passes its live state.
+    crate::stdlib::lsprof_native::enter(unsafe { &(*(*st).frame).code });
+    1
+}
+
+/// The armed `RETURN_VALUE` or `YIELD_VALUE` at `pc` of `st`'s activation:
+/// as [`h_told_start`]. (The core loop may yet run the instruction: see
+/// `Interpreter::profile_end`.)
+unsafe extern "C" fn h_told_end(st: *mut State, pc: u64) -> u32 {
+    if crate::trace::in_hook() {
+        return 1;
+    }
+    if !crate::trace::profiler_alone() {
+        return 0;
+    }
+    // SAFETY: the code passes its live state.
+    unsafe {
+        let frame = (*st).frame;
+        crate::stdlib::lsprof_native::leave(&(*frame).code);
+        (*(*st).interp.cast_mut()).told_end = (frame as usize, pc as u32);
+    }
+    1
+}
+
+/// [`h_told_call`]: the call has no event of its own, and runs as if it
+/// weren't armed.
+const TOLD_PLAIN: u32 = 0x1_0000;
+
+/// [`h_told_call`]: the core loop makes the call.
+const TOLD_OUT: u32 = 0x1_0001;
+
+/// The armed call at `pc` of `code`, its operands atop a `len`-deep stack:
+/// one of a Python function or a class has no event of its own
+/// ([`TOLD_PLAIN`]); a `CALL` of a C function's runs here, if it runs in
+/// place and `native` says so, the profiler told of both ends, with
+/// [`h_call`]'s results; any other is the core loop's ([`TOLD_OUT`]),
+/// nothing done or told.
+///
+/// # Safety
+///
+/// As [`h_call`]'s.
+unsafe extern "C" fn h_told_call(
+    st: *mut State,
+    code: *const CodeObject,
+    ext: *const CodeConstObjects,
+    pc: u64,
+    len: u64,
+    native: u64,
+) -> u32 {
+    use crate::stdlib::lsprof_native::{self as lsprof, Begun};
+    if crate::trace::in_hook() {
+        return TOLD_PLAIN;
+    }
+    if !crate::trace::profiler_alone() {
+        return TOLD_OUT;
+    }
+    // SAFETY: the caller's contract.
+    unsafe {
+        let s = &mut *st;
+        let (pcu, lenu) = (pc as usize, len as usize);
+        let code_ref = &*code;
+        let ins = code_ref.instructions.plain()[pcu];
+        let argc = ins.arg as usize;
+        let below = match ins.op {
+            OpCode::Call => argc + 2,
+            OpCode::CallKw => match (lenu > 0).then(|| &*s.stack.add(lenu - 1)) {
+                Some(Object::Tuple(names)) => names.len() + argc + 3,
+                _ => return TOLD_OUT,
+            },
+            _ => 4,
+        };
+        let Some(start) = lenu.checked_sub(below) else {
+            return TOLD_OUT;
+        };
+        let base = s.stack;
+        let callee = &*base.add(start);
+        if !lsprof::counts(callee) {
+            return TOLD_PLAIN;
+        }
+        if native == 0 || ins.op != OpCode::Call || s.sw.is_null() {
+            return TOLD_OUT;
+        }
+        let slot = &*base.add(start + 1);
+        let first = if !matches!(slot, Object::Unbound) {
+            Some(slot)
+        } else if argc > 0 {
+            Some(&*base.add(start + 2))
+        } else {
+            None
+        };
+        // (What runs a generator may switch to it, but for its own body.)
+        let generator = |o: &Object| {
+            matches!(
+                o,
+                Object::Generator(_) | Object::Coroutine(_) | Object::AsyncGenerator(_)
+            )
+        };
+        let runs_one = (start + 1..lenu).any(|k| generator(&*base.add(k)))
+            || matches!(callee, Object::BoundMethod(bm) if generator(&bm.receiver));
+        let key = match lsprof::begin_native(callee, first) {
+            Begun::Uncounted => return TOLD_PLAIN,
+            Begun::First => return TOLD_OUT,
+            Begun::Running(key) => key,
+        };
+        let mut r = CALL_DECLINED;
+        if !runs_one {
+            r = h_call(st, code, ext, pc, len);
+        }
+        if r == CALL_DECLINED {
+            r = told_body(s, pcu, start, lenu);
+        }
+        if r == CALL_DECLINED {
+            lsprof::retract_native(key);
+            return TOLD_OUT;
+        }
+        lsprof::end_native(key);
+        r
+    }
+}
+
+/// The body of the C function that the call at `pc` calls, if the core
+/// loop's lane takes it: [`h_call_native`]'s results.
+///
+/// # Safety
+///
+/// As [`h_call`]'s, the operands from `start` up a `len`-deep stack.
+unsafe fn told_body(s: &mut State, pc: usize, start: usize, len: usize) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let at = |k: usize| &*s.stack.add(start + k).cast_const();
+        let (b, recv) = match (at(0), at(1)) {
+            (Object::Builtin(b), Object::Unbound) if b.binds_instance => {
+                if len < start + 3 {
+                    return CALL_DECLINED;
+                }
+                (b, Some(at(2)))
+            }
+            (Object::Builtin(b), Object::Unbound) => (b, None),
+            (Object::Builtin(b), recv) => (b, Some(recv)),
+            (Object::BoundMethod(bm), Object::Unbound) if !bm.redispatch_descriptor => {
+                match &bm.function {
+                    Object::Builtin(b) => (b, Some(&bm.receiver)),
+                    _ => return CALL_DECLINED,
+                }
+            }
+            _ => return CALL_DECLINED,
+        };
+        let Some(via_call) = Interpreter::builtin_lane_of(b, recv) else {
+            return CALL_DECLINED;
+        };
+        if recv.is_some_and(|recv| !crate::lane_recv_ok(b, recv, via_call)) {
+            return CALL_DECLINED;
+        }
+        let b = Rc::as_ptr(b);
+        native_body_here(s, pc, start, len, b, via_call)
+    }
 }
 
 /// What warmed a code object.
@@ -2262,8 +2446,9 @@ fn worth_compiling(code: &CodeObject, ext: &CodeConstObjects, at: Heat) -> bool 
     // operand traffic, one run through a helper (as the core loop's arm
     // runs it) about half of that, and one handed to the core loop costs
     // a round trip.
+    let op_at = |k: usize| profiled(code, k).unwrap_or(ins[k].op);
     let gain = |k: usize| -> Option<usize> {
-        let op = ins[k].op;
+        let op = op_at(k);
         // A call runs through its helpers (`call_op`), as the core loop's
         // arm runs it: a compiled callee is called directly, any other
         // activation switched to without a round trip through the loop.
@@ -2352,7 +2537,7 @@ fn worth_compiling(code: &CodeObject, ext: &CodeConstObjects, at: Heat) -> bool 
             match gain(k) {
                 Some(g) => n += g,
                 None => {
-                    cost += match ins[k].op {
+                    cost += match op_at(k) {
                         // Every activation leaves at one; the core loop
                         // would dispatch it too. A resume ends at its yield
                         // whether or not the body runs natively.
@@ -2370,7 +2555,12 @@ fn worth_compiling(code: &CodeObject, ext: &CodeConstObjects, at: Heat) -> bool 
                 code.qualname
             );
         }
-        return n >= 2 * (cost + t.body_min);
+        // (A body of any size, if a profiler counts its calls: no plan
+        // evaluates it where it's called then, so that each call of one that
+        // isn't compiled leaves its caller's native code.)
+        let told = (0..ins.len()).any(|k| profiled(code, k) == Some(OpCode::Resume));
+        let least = if told { 0 } else { t.body_min };
+        return n >= 2 * (cost + least);
     }
     let at_loop = match at {
         Heat::BackEdge(pc) => {
@@ -2384,24 +2574,19 @@ fn worth_compiling(code: &CodeObject, ext: &CodeConstObjects, at: Heat) -> bool 
         }
         let top = (pc + 1).saturating_sub(i.arg as usize);
         let (mut n, mut exits) = (0usize, 0usize);
-        for (k, ins_k) in ins.iter().enumerate().take(pc + 1).skip(top) {
-            if cold[k] {
-                continue;
-            }
+        for k in (top..=pc).filter(|&k| !cold[k]) {
+            let op = op_at(k);
             match gain(k) {
                 Some(g) => n += g,
                 // (A loop's epilogue inside a region a handler's back edge
                 // spans: `FOR_ITER`'s exit skips the first two, and a
                 // return leaves anyway.)
-                None if matches!(
-                    ins_k.op,
-                    OpCode::EndFor | OpCode::PopIter | OpCode::ReturnValue
-                ) => {}
+                None if matches!(op, OpCode::EndFor | OpCode::PopIter | OpCode::ReturnValue) => {}
                 // (Only a `throw()` into a suspended `await` reaches it.)
-                None if ins_k.op == OpCode::CleanupThrow => {}
+                None if op == OpCode::CleanupThrow => {}
                 // A resume ends at its yield whether or not the body runs
                 // natively: no round trip to pay for.
-                None if ins_k.op == OpCode::YieldValue
+                None if op == OpCode::YieldValue
                     && (matches!(at, Heat::Step)
                         || code.is_generator
                         || code.is_coroutine
@@ -7893,7 +8078,11 @@ unsafe fn fresh_delegate(
         };
         let rec = &*LazyGenRec::untag(st.lazy)?;
         let interp = &*st.interp;
-        if (&*st.frame).code.instructions[pc].arg & crate::GEN_SEND != 0
+        let instrs = &(&*st.frame).code.instructions;
+        if instrs[pc].arg & crate::GEN_SEND != 0
+            // (A level's own yields and resumes are none: a tool that waits
+            // for them has none of its generators in a chain.)
+            || crate::yield_from_resend(instrs, pc + 2) != Some(pc)
             || !st.inl_call.is_null()
             // (A handler's exception is saved with its frame.)
             || interp.exc_info_len() != rec.exc_depth
@@ -36252,7 +36441,8 @@ const SEND_YIELDED: u32 = 2;
 const SEND_FOLD_RUN: u32 = 256;
 
 /// The sink of the draining consumer driving `st`'s frame, where its
-/// yields fold (see [`h_gen_yield`]).
+/// yields fold (see [`h_gen_yield`]), for its `SEND` at `pc`; none where a
+/// tool waits for the yields.
 ///
 /// The frame must be the switch's running one *and* this code's own: a
 /// generator resumed lazily from the drained one (`for x in inner` in its
@@ -36263,14 +36453,17 @@ const SEND_FOLD_RUN: u32 = 256;
 ///
 /// `st` is the live state of compiled code.
 #[inline]
-unsafe fn send_fold_sink(st: &State) -> Option<crate::FoldSink> {
+unsafe fn send_fold_sink(st: &State, pc: usize) -> Option<crate::FoldSink> {
     // SAFETY: the caller's contract.
     unsafe {
         if st.sw.is_null() || st.gen_lazy || !(*(*st.sw).inl).is_empty() {
             return None;
         }
         let (ff, sink) = (*st.interp).sum_fold?;
-        (ff == (*st.sw).cur as usize && ff == st.frame as usize).then_some(sink)
+        (ff == (*st.sw).cur as usize
+            && ff == st.frame as usize
+            && crate::yield_from_resend(&(&*st.frame).code.instructions, pc + 2) == Some(pc))
+        .then_some(sink)
     }
 }
 
@@ -36293,7 +36486,7 @@ unsafe extern "C" fn h_send(st: *mut State, pc: u64, len: u64) -> u32 {
                 // fold into it here, as the `YIELD_VALUE` after this would
                 // fold each, with no yield and resume between them. The
                 // run is bounded so the resume's checkpoint still comes.)
-                let mut fold = send_fold_sink(st).map(|sink| (sink, SEND_FOLD_RUN));
+                let mut fold = send_fold_sink(st, pc as usize).map(|sink| (sink, SEND_FOLD_RUN));
                 while let Some(cur) = rc.peek_mut() {
                     let Some(v) = cur.pure_next().or_else(|| {
                         let v = cur.pure_peek()?;
@@ -36603,7 +36796,7 @@ unsafe fn h_send_lazy(st: &mut State, pc: usize, len: usize) -> Option<u32> {
             arg | crate::GEN_SEND,
             len - 1,
             pc + 1,
-            LazyAux::folding(send_fold_sink(st)).as_ref(),
+            LazyAux::folding(send_fold_sink(st, pc as usize)).as_ref(),
         ) {
             LazyGen::No => None,
             LazyGen::Yielded(v) => {
@@ -40216,7 +40409,7 @@ fn native_at(code: &CodeObject, pc: usize) -> bool {
         OpCode::LoadFastAndClear => {
             Interpreter::shared_cell_index(code, ins.arg as usize).is_none()
         }
-        OpCode::Instrumented => armed_start(code, pc),
+        OpCode::Instrumented => armed_start(code, pc) || profiled(code, pc) == Some(OpCode::Resume),
         op => native_op(op),
     }
 }
@@ -41710,7 +41903,7 @@ impl<'a> Lower<'a> {
     /// the block continues with the next instruction, `false` when it ended
     /// (a jump, an exit).
     fn instruction(&mut self, pc: usize) -> bool {
-        let ins = self.code.instructions[pc];
+        let mut ins = self.code.instructions[pc];
         self.hot = in_loop(self.code, pc);
         let next = pc + 1;
         if op_disabled(ins.op) {
@@ -41721,6 +41914,15 @@ impl<'a> Lower<'a> {
             return r;
         }
         self.end_stored_proofs(pc);
+        // An armed instruction whose event the profiler gets here.
+        let mut told = false;
+        if let Some(op) = profiled(self.code, pc) {
+            told = true;
+            ins.op = op;
+            if matches!(op, OpCode::ReturnValue | OpCode::YieldValue) {
+                self.tell(pc, h_told_end as *const () as usize);
+            }
+        }
         // A generator expression lowered in line at its `CALL 0`: its code
         // stands in for its function until then.
         if let Some((code, last)) = self.genexp_region(pc) {
@@ -41730,6 +41932,13 @@ impl<'a> Lower<'a> {
             return true;
         }
         let cont = match ins.op {
+            OpCode::Resume if told => {
+                self.tell(pc, h_told_start as *const () as usize);
+                true
+            }
+            OpCode::Call | OpCode::CallKw | OpCode::CallEx if told => {
+                return self.told_call(pc, ins.op, ins.arg as usize);
+            }
             OpCode::Nop
             | OpCode::NotTaken
             | OpCode::Resume
@@ -41740,7 +41949,7 @@ impl<'a> Lower<'a> {
             | OpCode::HalfJumpIfNone
             | OpCode::HalfJumpIfNotNone => return self.half_jump(pc, ins.op),
             OpCode::Instrumented if armed_start(self.code, pc) => {
-                self.armed_start(pc);
+                self.tell(pc, h_told_start as *const () as usize);
                 true
             }
             OpCode::MakeCell if prologue_cell(self.code, pc) => true,
@@ -42823,28 +43032,105 @@ impl<'a> Lower<'a> {
         cont
     }
 
-    /// The armed `RESUME` at `pc`: leave for the core loop to fire its event
-    /// if the place is still armed, outside of callbacks.
-    fn armed_start(&mut self, pc: usize) {
-        let live = std::ptr::addr_of!(self.code.instructions[pc].op) as i64;
+    /// The armed instruction at `pc`, a start, a return, or a yield: if it is
+    /// armed still, `helper` tells its event, or says that the core loop is
+    /// to run it.
+    fn tell(&mut self, pc: usize, helper: usize) {
         let out = self.exit_with(pc, &[], INTERP);
         self.b.set_cold_block(out);
-        let armed = self.b.create_block();
-        self.b.set_cold_block(armed);
         let ok = self.b.create_block();
+        let armed = self.if_armed(pc, ok);
+        self.b.switch_to_block(armed);
+        let pcv = self.b.ins().iconst(types::I64, pc as i64);
+        let args = [self.st, pcv];
+        let args = if helper == h_told_start as *const () as usize {
+            &args[..1]
+        } else {
+            &args[..]
+        };
+        let goes_on = self.call(helper, args, true).expect("returns");
+        self.b.ins().brif(goes_on, ok, &[], out, &[]);
+        self.b.switch_to_block(ok);
+    }
+
+    /// Go on at `plain` if the instruction at `pc` is no longer armed, else
+    /// in the block that this returns.
+    fn if_armed(&mut self, pc: usize, plain: Block) -> Block {
+        let live = std::ptr::addr_of!(self.code.instructions[pc].op) as i64;
+        let armed = self.b.create_block();
         let at = self.b.ins().iconst(types::I64, live);
         let op = self.b.ins().load(types::I8, MemFlags::trusted(), at, 0);
         let waits = self
             .b
             .ins()
             .icmp_imm(IntCC::Equal, op, i64::from(OpCode::Instrumented as u8));
-        self.b.ins().brif(waits, armed, &[], ok, &[]);
+        self.b.ins().brif(waits, armed, &[], plain, &[]);
+        armed
+    }
+
+    /// The armed call at `pc`, of `op` and `argc` arguments: through
+    /// [`h_told_call`] first.
+    fn told_call(&mut self, pc: usize, op: OpCode, argc: usize) -> bool {
+        self.flush();
+        // (An `await` of the call goes on in its own way.)
+        let native = op == OpCode::Call
+            && self.depth >= argc + 2
+            && crate::await_send_after(self.code, pc).is_none();
+        let plain = self.b.create_block();
+        let out = self.exit_with(pc, &[], INTERP);
+        let done = native.then(|| {
+            let done = self.b.create_block();
+            self.b.append_block_param(done, types::I32);
+            done
+        });
+        let armed = self.if_armed(pc, plain);
         self.b.switch_to_block(armed);
-        let hook = self
-            .call(h_in_hook as *const () as usize, &[], true)
+        let code = self
+            .b
+            .ins()
+            .iconst(self.ptr, std::ptr::from_ref(self.code) as i64);
+        let ext = self
+            .b
+            .ins()
+            .iconst(self.ptr, std::ptr::from_ref(self.ext) as i64);
+        let pcv = self.b.ins().iconst(types::I64, pc as i64);
+        let len = self.b.ins().iconst(types::I64, self.depth as i64);
+        let nat = self.b.ins().iconst(types::I64, i64::from(native));
+        if native {
+            // (What the helper of any other call has.)
+            self.store_last();
+        }
+        let r = self
+            .call(
+                h_told_call as *const () as usize,
+                &[self.st, code, ext, pcv, len, nat],
+                true,
+            )
             .expect("returns");
-        self.b.ins().brif(hook, ok, &[], out, &[]);
-        self.b.switch_to_block(ok);
+        let other = match done {
+            Some(_) => self.b.create_block(),
+            None => out,
+        };
+        let as_ever = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::Equal, r, i64::from(TOLD_PLAIN));
+        self.b.ins().brif(as_ever, plain, &[], other, &[]);
+        if let Some(done) = done {
+            self.b.switch_to_block(other);
+            let leaves = self.b.ins().icmp_imm(IntCC::Equal, r, i64::from(TOLD_OUT));
+            self.b.ins().brif(leaves, out, &[], done, &[r.into()]);
+        }
+        self.b.switch_to_block(plain);
+        match op {
+            OpCode::Call if self.depth < argc + 2 => {
+                self.exit(INTERP, pc);
+                false
+            }
+            OpCode::Call => self.call_site(pc, argc, done),
+            OpCode::CallKw => self.call_kw(pc),
+            _ => self.call_ex(pc),
+        }
     }
 
     /// The conditional jump at `pc` whose taken side a monitoring tool waits
@@ -48428,11 +48714,13 @@ impl<'a> Lower<'a> {
         if self.inlining() {
             return self.inline_builtin_call(pc, argc);
         }
-        self.call_site(pc, argc)
+        self.call_site(pc, argc, None)
     }
 
     /// `CALL` at `pc` through its helper, as [`Self::call_op`].
-    pub(crate) fn call_site(&mut self, pc: usize, argc: usize) -> bool {
+    /// (With `done`, a call made elsewhere goes on from there with its
+    /// helper's status, as this one's.)
+    pub(crate) fn call_site(&mut self, pc: usize, argc: usize, done: Option<Block>) -> bool {
         self.flush();
         // A site settled on a builtin calls it through its own helper,
         // which checks the callee against the site's builtin by address
@@ -48488,6 +48776,14 @@ impl<'a> Lower<'a> {
                 self.b.ins().jump(joined, &[r.into()]);
                 self.b.switch_to_block(joined);
                 self.b.block_params(joined)[0]
+            }
+            None => r,
+        };
+        let r = match done {
+            Some(done) => {
+                self.b.ins().jump(done, &[r.into()]);
+                self.b.switch_to_block(done);
+                self.b.block_params(done)[0]
             }
             None => r,
         };

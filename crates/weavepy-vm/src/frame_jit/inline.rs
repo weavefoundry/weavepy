@@ -2536,7 +2536,7 @@ impl<'a> Lower<'a> {
             self.inline_python_call(pc, argc);
             return;
         }
-        self.call_site(pc, argc);
+        self.call_site(pc, argc, None);
     }
 
     /// `LOAD_ATTR` of a method at `attr_pc` whose `CALL`, past plain loads of

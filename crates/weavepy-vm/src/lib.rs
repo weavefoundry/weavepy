@@ -1155,6 +1155,10 @@ pub struct Interpreter {
     /// Whether the armed instruction about to run has call events to fire
     /// (see `Self::calls_watched`).
     monitor_call: bool,
+    /// The activation (its frame's address) and the instruction whose end or
+    /// pause compiled code has told `cProfile`'s profiler (see
+    /// `Self::profile_end`).
+    told_end: (usize, u32),
     /// The back edge the core loop stopped at asks tier 2 for its loop on
     /// behalf of the frame JIT's code (see `frame_jit::LoopHand`).
     #[cfg(feature = "jit")]
@@ -1548,6 +1552,7 @@ impl Default for Interpreter {
             monitor_from: (0, 0),
             monitor_told: false,
             monitor_call: false,
+            told_end: (0, 0),
             #[cfg(feature = "jit")]
             loop_asked: false,
             sum_fold: None,
@@ -1822,6 +1827,7 @@ impl Interpreter {
             monitor_from: (0, 0),
             monitor_told: false,
             monitor_call: false,
+            told_end: (0, 0),
             #[cfg(feature = "jit")]
             loop_asked: false,
             sum_fold: None,
@@ -6180,7 +6186,8 @@ impl Interpreter {
                                 .plain()
                                 .get(cur_pc)
                                 .map(|i| (i.op, i.arg)),
-                            Some((OpCode::Reraise, _)) | Some((OpCode::RaiseVarargs, 0))
+                            Some((OpCode::Reraise | OpCode::CleanupThrow, _))
+                                | Some((OpCode::RaiseVarargs, 0))
                         );
                         if crate::trace::any_observers_active() {
                             let py_frame = self.ensure_top_py_frame(&mut py_frame_slot);
@@ -6198,10 +6205,11 @@ impl Interpreter {
                                         other => break Err(other),
                                     }
                                 }
-                            } else if let Err(mon_e) = self.fire_monitoring_event(
-                                &py_frame,
+                            } else if let Err(mon_e) = self.fire_odd(
                                 crate::trace::EVENT_RERAISE,
-                                exc.instance.clone(),
+                                &py_frame.code.clone(),
+                                cur_pc as u32,
+                                &exc.instance,
                             ) {
                                 // PEP 669 RERAISE (sys.settrace stays
                                 // silent for re-raises). A raising
@@ -6257,7 +6265,9 @@ impl Interpreter {
                                         RuntimeError::PyException(pe) => pe.instance.clone(),
                                         _ => Object::None,
                                     };
-                                    if let Err(e) = self.fire_unwind_event(&py_frame, exc_obj) {
+                                    if let Err(e) =
+                                        self.fire_unwind_event(&py_frame, cur_pc as u32, &exc_obj)
+                                    {
                                         break 'activation Err(e);
                                     }
                                 }
@@ -7966,11 +7976,13 @@ impl Interpreter {
     /// propagating out of it. CPython delivers a `PyTrace_RETURN` /
     /// `None` to both the `settrace` and `setprofile` callbacks on this
     /// unwind path, while `sys.monitoring` observes `PY_UNWIND` rather
-    /// than `PY_RETURN`. Fires nothing on the fast no-observer path.
+    /// than `PY_RETURN`, at the instruction at `pc`. Fires nothing on the
+    /// fast no-observer path.
     fn fire_unwind_event(
         &mut self,
         py_frame: &Rc<PyFrame>,
-        exc: Object,
+        pc: u32,
+        exc: &Object,
     ) -> Result<(), RuntimeError> {
         let _event = TraceEventGuard::new(py_frame, crate::linejump::TraceEvent::Return);
         if let Some(frame_trace) = Self::legacy_frame_trace(py_frame) {
@@ -7991,7 +8003,8 @@ impl Interpreter {
                 crate::trace::HookKind::Profile,
             )?;
         }
-        self.fire_monitoring_event(py_frame, crate::trace::EVENT_PY_UNWIND, exc)?;
+        let code = py_frame.code.clone();
+        self.fire_odd(crate::trace::EVENT_PY_UNWIND, &code, pc, exc)?;
         Ok(())
     }
 
@@ -18258,6 +18271,27 @@ impl Interpreter {
                         }
                         break Some(CoreExit::Reload);
                     }
+                    // An armed instruction whose event `cProfile`'s profiler,
+                    // the only tool, gets here (see `core_told`).
+                    OpCode::Instrumented if crate::trace::profiler_alone() => {
+                        let plain = code.instructions.plain()[pc].op;
+                        if plain == OpCode::Resume {
+                            if !crate::trace::in_hook() {
+                                crate::stdlib::lsprof_native::enter(&frame.code);
+                            }
+                            last = pc;
+                            pc += 1;
+                            continue;
+                        }
+                        // SAFETY: `len <= cap`, every slot initialized.
+                        unsafe { frame.stack.set_len(len) };
+                        frame.pc = pc as u32;
+                        *last_pc = last;
+                        if !self.core_told(sw, pc, plain, snap_gen) && sw.pending.is_none() {
+                            sw.pending = Some(CoreExit::Stop(LeafStop::Step));
+                        }
+                        break Some(CoreExit::Reload);
+                    }
                     // An inline activation's return switches back to its caller
                     // in place; the root's leaves through the quiet loop.
                     OpCode::ReturnValue => {
@@ -20969,6 +21003,72 @@ impl Interpreter {
         sw.scratch = usize::MAX;
         sw.last = &raw mut sw.scratch;
         true
+    }
+
+    /// The armed instruction at `pc` of `sw`'s synced running activation,
+    /// `op` in the code as compiled, while `cProfile`'s profiler is the only
+    /// tool: an inline activation's return or yield, told and made, or the
+    /// call of a Python function or a class, which has no event of its own.
+    /// `false`, with nothing done or told, leaves it to the full handler.
+    #[inline(never)]
+    fn core_told(&mut self, sw: &mut CoreSwitch, pc: usize, op: OpCode, snap_gen: u64) -> bool {
+        use crate::stdlib::lsprof_native as lsprof;
+        // SAFETY: see `CoreSwitch`: the running activation is synced and
+        // unborrowed here.
+        let frame = unsafe { &*sw.cur };
+        // SAFETY: see `CoreSwitch`.
+        let root = unsafe { (*sw.inl).is_empty() };
+        let len = frame.stack.len();
+        let argc = frame.code.instructions[pc].arg as usize;
+        let below = match op {
+            OpCode::ReturnValue | OpCode::YieldValue => {
+                if root {
+                    return false;
+                }
+                if !crate::trace::in_hook() {
+                    self.profile_end(frame);
+                }
+                let done = if op == OpCode::ReturnValue {
+                    self.core_return(sw, snap_gen)
+                } else {
+                    self.core_gen_yield(sw, snap_gen)
+                };
+                if !done {
+                    // (The full handler doesn't tell it again.)
+                    self.told_end = (sw.cur as usize, pc as u32);
+                }
+                return done;
+            }
+            OpCode::Call => argc + 2,
+            OpCode::CallKw => match frame.stack.last() {
+                Some(Object::Tuple(names)) => names.len() + argc + 3,
+                _ => return false,
+            },
+            OpCode::CallEx => 4,
+            _ => return false,
+        };
+        let Some(callee) = len.checked_sub(below).map(|k| &frame.stack[k]) else {
+            return false;
+        };
+        if lsprof::counts(callee) && !crate::trace::in_hook() {
+            return false;
+        }
+        let class = matches!(callee, Object::Type(t) if !t.flags.is_builtin);
+        match op {
+            OpCode::Call if class => self.core_new(sw, pc, snap_gen),
+            OpCode::Call => self.core_call(sw, pc) || self.core_gen_call(sw, pc),
+            OpCode::CallKw if class => {
+                self.core_new_kw(sw, pc, snap_gen)
+                    || (sw.pending.is_none() && self.core_call_lane(sw))
+            }
+            OpCode::CallKw => {
+                self.core_call_kw(sw, pc) || (sw.pending.is_none() && self.core_call_lane(sw))
+            }
+            _ => {
+                self.core_call_ex(sw, pc, snap_gen)
+                    || (sw.pending.is_none() && self.core_call_lane(sw))
+            }
+        }
     }
 
     /// Whether the core loop may run the non-leaf builtin `b`, called on
@@ -51289,7 +51389,9 @@ impl Interpreter {
                     ));
                 };
                 let kwc = name_items.len();
-                let mon_call = self.calls_watched(&frame.code, cache_pc);
+                let callee = frame.stack.len().checked_sub(kwc + argc + 2);
+                let callee = callee.map_or(&Object::None, |at| &frame.stack[at]);
+                let mon_call = self.call_watched(&frame.code, cache_pc, callee);
                 // RFC 0069 WS3 — the CallPyKwNames fast path: the cached
                 // permutation turns the whole keyword bind into slot
                 // moves, skipping the name conversion, the pair zip, and
@@ -70800,43 +70902,9 @@ impl Interpreter {
         // the upcoming `run_until_yield_or_return` skips its own
         // frame-entry call event (it would see the handler's no-line
         // `PUSH_EXC_INFO` and report `f_lineno = None`).
-        if crate::trace::any_observers_active() {
-            let py = frame.py_frame.clone().unwrap_or_else(|| {
-                // Tracing needs the real frame object; build and cache
-                // it so `gi_frame` keeps a stable identity (RFC 0058).
-                let py = self.build_py_frame(&frame, None);
-                frame.py_frame = Some(py.clone());
-                py
-            });
-            py.set_lasti(frame.pc);
-            let line = frame
-                .code
-                .linetable
-                .get(frame.pc as usize)
-                .copied()
-                .unwrap_or(0);
-            if line != 0 {
-                py.last_line.set(Some(line));
-            }
-            py.set_back(self.materialize_top_py_frame());
-            self.push_materialized_frame(&py);
-            let hook_result = self
-                .fire_call_event(&py, crate::trace::EVENT_PY_THROW, exc.instance.clone())
-                .and_then(|()| self.fire_exception_event(&py, &exc, true));
-            self.pop_frame_shell();
-            if let Err(err) = hook_result {
-                *gen.state().borrow_mut() = GeneratorState::Finished;
-                return Err(err);
-            }
-            frame.suppress_call_event = true;
-        } else if monitor::unwinds() {
-            let code = frame.code.clone();
-            let thrown =
-                self.fire_odd(crate::trace::EVENT_PY_THROW, &code, frame.pc, &exc.instance);
-            if let Err(err) = thrown {
-                *gen.state().borrow_mut() = GeneratorState::Finished;
-                return Err(err);
-            }
+        if let Err(err) = self.tell_thrown(&mut frame, &exc) {
+            *gen.state().borrow_mut() = GeneratorState::Finished;
+            return Err(err);
         }
 
         // Let the suspended frame handle the exception via its own
@@ -70909,7 +70977,7 @@ impl Interpreter {
                         RuntimeError::PyException(pe) => pe.instance.clone(),
                         _ => Object::None,
                     };
-                    let hook_result = self.fire_unwind_event(&py, exc_obj);
+                    let hook_result = self.fire_unwind_event(&py, py.lasti_now(), &exc_obj);
                     self.pop_frame_shell();
                     hook_result?;
                 }
@@ -71327,6 +71395,50 @@ impl Interpreter {
         hook_result
     }
 
+    /// `exc` is thrown into the suspended `frame`: the tools' `PY_THROW`
+    /// (a legacy tracer's or profiler's `'call'`), at the place where the
+    /// frame waits, then `RAISE` (`'exception'`). The frame's run that
+    /// follows tells of no resume.
+    fn tell_thrown(&mut self, frame: &mut Frame, exc: &PyException) -> Result<(), RuntimeError> {
+        if !crate::trace::any_observers_active() {
+            if monitor::unwinds() {
+                let code = frame.code.clone();
+                self.fire_odd(crate::trace::EVENT_PY_THROW, &code, frame.pc, &exc.instance)?;
+            }
+            return Ok(());
+        }
+        let py = frame.py_frame.clone().unwrap_or_else(|| {
+            // Tracing needs the real frame object; build and cache
+            // it so `gi_frame` keeps a stable identity (RFC 0058).
+            let py = self.build_py_frame(frame, None);
+            frame.py_frame = Some(py.clone());
+            py
+        });
+        py.set_lasti(frame.pc);
+        let line = frame
+            .code
+            .linetable
+            .get(frame.pc as usize)
+            .copied()
+            .unwrap_or(0);
+        if line != 0 {
+            py.last_line.set(Some(line));
+        }
+        py.set_back(self.materialize_top_py_frame());
+        self.push_materialized_frame(&py);
+        let mut told =
+            self.fire_call_event(&py, crate::trace::EVENT_PY_THROW, exc.instance.clone());
+        if told.is_ok() {
+            // (Raised by the instruction that waits.)
+            py.set_lasti(frame.pc.saturating_sub(1));
+            told = self.fire_exception_event(&py, exc, true);
+        }
+        self.pop_frame_shell();
+        told?;
+        frame.suppress_call_event = true;
+        Ok(())
+    }
+
     fn resume_outer_with_exc(
         &mut self,
         gen: &Rc<PyGenerator>,
@@ -71342,14 +71454,9 @@ impl Interpreter {
         // at the CLEANUP_THROW offset). The subiterator's own close
         // above fires nothing, matching CPython's no-resume close fast
         // path.
-        if crate::trace::any_observers_active() || monitor::unwinds() {
-            let code = frame.code.clone();
-            let thrown =
-                self.fire_odd(crate::trace::EVENT_PY_THROW, &code, frame.pc, &exc.instance);
-            if let Err(err) = thrown {
-                *gen.state().borrow_mut() = GeneratorState::Finished;
-                return Err(err);
-            }
+        if let Err(err) = self.tell_thrown(&mut frame, &exc) {
+            *gen.state().borrow_mut() = GeneratorState::Finished;
+            return Err(err);
         }
         let handled_arg = Self::monitored_handled_arg(&exc);
         match self.handle_exception(&mut frame, exc) {

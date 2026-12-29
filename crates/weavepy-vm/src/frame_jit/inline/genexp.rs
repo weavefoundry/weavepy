@@ -615,7 +615,7 @@ impl<'a> Lower<'a> {
         self.vs.clear();
         self.depth = start + 2;
         self.last_pc = call_last;
-        self.call_site(pc, 0);
+        self.call_site(pc, 0, None);
         self.b.ins().jump(join, &[]);
         self.b.switch_to_block(join);
         self.vs.clear();

@@ -7,7 +7,7 @@
 //! hand to the tool's callbacks come here instead: a call entered, or left,
 //! by its code object or its C function, with no arguments built.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -76,6 +76,9 @@ type Core = Arc<Mutex<State>>;
 
 /// The profiler that counts.
 static ACTIVE: Mutex<Option<Core>> = Mutex::new(None);
+
+/// [`ACTIVE`]'s, for the events to find (null if there is none).
+static COUNTING: AtomicPtr<Mutex<State>> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Whether there is one.
 static ON: AtomicBool = AtomicBool::new(false);
@@ -212,6 +215,25 @@ impl State {
         }
     }
 
+    /// The innermost call, of `key`, hadn't begun after all.
+    fn retract(&mut self, key: Key) {
+        let running = self.running();
+        if running.last().is_none_or(|c| c.key != key) {
+            return;
+        }
+        let Some(gone) = running.pop() else {
+            return;
+        };
+        let caller = running.last().map(|c| c.entry);
+        self.entries[gone.entry as usize].level -= 1;
+        if let (true, Some(caller)) = (self.subcalls, caller) {
+            let callees = &mut self.entries[caller as usize].callees;
+            if let Some(c) = callees.iter_mut().find(|c| c.entry == gone.entry) {
+                c.level = c.level.saturating_sub(1);
+            }
+        }
+    }
+
     /// End every call that runs (CPython's `flush_unmatched`).
     fn stop_all(&mut self) {
         let now = now();
@@ -229,8 +251,11 @@ impl State {
 
 /// `f` on the profiler that counts.
 fn active(f: impl FnOnce(&mut State)) {
-    if let Some(core) = lock(&ACTIVE).as_ref() {
-        f(&mut lock(core));
+    let core = COUNTING.load(Ordering::Acquire);
+    if !core.is_null() {
+        // SAFETY: `ACTIVE` holds what this points at; events come, and
+        // `switch` runs, with the GIL held (see `trace::profiler_alone`).
+        f(&mut lock(unsafe { &*core }));
     }
 }
 
@@ -374,6 +399,48 @@ pub(crate) fn enter_native(interp: &mut Interpreter, callable: &Object, first: O
     });
 }
 
+/// What [`begin_native`] made of a call.
+pub(crate) enum Begun {
+    /// Profilers don't count it.
+    Uncounted,
+    /// It's counted, but this is its function's first call, which
+    /// [`enter_native`] begins.
+    First,
+    /// Begun: [`end_native`] or [`retract_native`] takes the key.
+    Running((usize, usize)),
+}
+
+/// As [`enter_native`], for a call that compiled code makes.
+pub(crate) fn begin_native(callable: &Object, first: Option<&Object>) -> Begun {
+    let Some((f, bound)) = counted(callable, first) else {
+        return Begun::Uncounted;
+    };
+    let key = key_of(f, bound);
+    let mut begun = Begun::Uncounted;
+    active(|s| {
+        if s.builtins {
+            begun = match s.known.get(&key) {
+                Some(&e) => {
+                    s.enter(key, e);
+                    Begun::Running(key)
+                }
+                None => Begun::First,
+            };
+        }
+    });
+    begun
+}
+
+/// The call that [`begin_native`] gave `key` for has returned or raised.
+pub(crate) fn end_native(key: (usize, usize)) {
+    active(|s| s.leave(key));
+}
+
+/// That call wasn't made: another path makes it, and begins it again.
+pub(crate) fn retract_native(key: (usize, usize)) {
+    active(|s| s.retract(key));
+}
+
 /// That call has returned or raised.
 pub(crate) fn leave_native(callable: &Object, first: Option<&Object>) {
     if let Some((f, bound)) = counted(callable, first) {
@@ -426,6 +493,8 @@ fn describe(interp: &mut Interpreter, f: &Rc<BuiltinFn>, bound: Option<&Object>)
 
 /// The profiler that counts, on (`begin`) or off.
 fn switch(core: Option<&Core>) {
+    let at = core.map_or(std::ptr::null_mut(), |c| Arc::as_ptr(c).cast_mut());
+    COUNTING.store(at, Ordering::Release);
     let old = std::mem::replace(&mut *lock(&ACTIVE), core.cloned());
     ON.store(core.is_some(), Ordering::Release);
     drop(old);

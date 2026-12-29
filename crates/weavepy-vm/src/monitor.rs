@@ -852,6 +852,17 @@ impl Interpreter {
         self.monitoring_dispatch(event, event, code, pc, &args)
     }
 
+    /// `cProfile`'s profiler, alone, gets the end of `frame`'s activation,
+    /// or its pause, at the instruction at `frame.pc`, unless the code that
+    /// left that instruction to its caller has told it.
+    #[inline]
+    pub(crate) fn profile_end(&mut self, frame: &Frame) {
+        let here = (std::ptr::from_ref(frame) as usize, frame.pc);
+        if std::mem::take(&mut self.told_end) != here {
+            lsprof::leave(&frame.code);
+        }
+    }
+
     /// Fire the events of the armed instruction at `frame.pc`, and run it.
     #[cold]
     #[inline(never)]
@@ -872,7 +883,7 @@ impl Interpreter {
             if !trace::in_hook() {
                 match plain.op {
                     OpCode::Resume => lsprof::enter(&code),
-                    OpCode::ReturnValue | OpCode::YieldValue => lsprof::leave(&code),
+                    OpCode::ReturnValue | OpCode::YieldValue => self.profile_end(frame),
                     _ => self.monitor_call = true,
                 }
             }

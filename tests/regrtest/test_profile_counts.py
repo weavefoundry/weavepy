@@ -272,6 +272,119 @@ class Odd(unittest.TestCase):
         self.assertEqual(log[300:], [('in', 'numbers', 'IndexError'),
                                      ('out', 'numbers', 'IndexError')])
 
+    def test_thrown_through_yield_from(self):
+        # (Where each event is told, and in which order: the exception goes
+        # in, is raised where the generator waits, and is raised again where
+        # `yield from` cleans up.)
+        def bare():
+            yield 1
+            yield 2
+
+        def catches():
+            try:
+                yield from bare()
+            except KeyError:
+                yield 5
+
+        def relays():
+            yield from bare()
+
+        def drive():
+            g = catches()
+            next(g)
+            g.throw(KeyError)
+            g.close()
+            for x in relays():
+                break
+
+        mon = sys.monitoring
+        E = mon.events
+        names = ('PY_START', 'PY_RESUME', 'PY_YIELD', 'PY_THROW', 'PY_UNWIND', 'RAISE',
+                 'RERAISE', 'EXCEPTION_HANDLED')
+        want = [
+            'PY_START catches', 'PY_START bare', 'PY_YIELD bare', 'PY_YIELD catches',
+            'PY_THROW bare', 'RAISE bare', 'EXCEPTION_HANDLED bare', 'RERAISE bare',
+            'PY_UNWIND bare', 'PY_THROW catches', 'RAISE catches',
+            'EXCEPTION_HANDLED catches', 'RERAISE catches', 'EXCEPTION_HANDLED catches',
+            'PY_YIELD catches', 'PY_THROW catches', 'RAISE catches',
+            'EXCEPTION_HANDLED catches', 'RERAISE catches', 'EXCEPTION_HANDLED catches',
+            'RERAISE catches', 'PY_UNWIND catches',
+            'PY_START relays', 'PY_START bare', 'PY_YIELD bare', 'PY_YIELD relays',
+            'PY_THROW bare', 'RAISE bare', 'EXCEPTION_HANDLED bare', 'RERAISE bare',
+            'PY_UNWIND bare', 'PY_THROW relays', 'RAISE relays',
+            'EXCEPTION_HANDLED relays', 'RERAISE relays', 'EXCEPTION_HANDLED relays',
+            'RERAISE relays', 'PY_UNWIND relays']
+        log = []
+
+        def callback(name):
+            def told(code, *args):
+                if code.co_name in ('bare', 'catches', 'relays'):
+                    log.append(name + ' ' + code.co_name)
+            return told
+
+        mon.use_tool_id(1, 'throws')
+        try:
+            every = 0
+            for name in names:
+                mon.register_callback(1, getattr(E, name), callback(name))
+                every |= getattr(E, name)
+            # (Again and again: the last times by the loop that looks for
+            # events everywhere.)
+            for i in range(20):
+                mon.set_events(1, every)
+                drive()
+                mon.set_events(1, 0)
+                self.assertEqual(log, want)
+                log.clear()
+        finally:
+            for name in names:
+                mon.register_callback(1, getattr(E, name), None)
+            mon.free_tool_id(1)
+
+        def tracer(frame, event, arg):
+            if frame.f_code.co_name == 'relays':
+                log.append(event)
+            return tracer
+
+        sys.settrace(tracer)
+        try:
+            drive()
+        finally:
+            sys.settrace(None)
+        self.assertEqual(log, ['call', 'line', 'return', 'call', 'exception', 'line', 'return'])
+
+    def test_only_the_outer_generator_watched(self):
+        def bare():
+            yield 1
+            yield 2
+            yield 3
+
+        def relays():
+            yield from bare()
+
+        def drive(n):
+            for i in range(n):
+                for x in relays():
+                    pass
+                sum(relays())
+
+        mon = sys.monitoring
+        E = mon.events
+        told = []
+        drive(3000)
+        mon.use_tool_id(1, 'outer')
+        try:
+            for event in (E.PY_YIELD, E.PY_RESUME):
+                mon.register_callback(1, event, lambda code, *args: told.append(code))
+                mon.set_local_events(1, relays.__code__, event)
+                drive(2000)
+                mon.set_local_events(1, relays.__code__, 0)
+                mon.register_callback(1, event, None)
+                self.assertEqual(told, [relays.__code__] * 12000)
+                told.clear()
+        finally:
+            mon.free_tool_id(1)
+
     def test_calls_with_their_ends_or_without(self):
         mon = sys.monitoring
         E = mon.events
@@ -284,6 +397,212 @@ class Odd(unittest.TestCase):
             mon.set_events(1, 0)
         finally:
             mon.free_tool_id(1)
+
+
+def ident(x):
+    return x
+
+
+def named(a, *, b=2):
+    return a
+
+
+def rest(a, *others, **named):
+    return a
+
+
+def fib(n):
+    return n if n < 2 else fib(n - 1) + fib(n - 2)
+
+
+def three():
+    yield 1
+    yield 2
+    yield 3
+
+
+def relays():
+    yield from three()
+
+
+def items():
+    yield from [1, 2, 3]
+
+
+def through(x):
+    return boom(x)
+
+
+class Kinds:
+    @property
+    def value(self):
+        return 1
+
+    def __getitem__(self, i):
+        return i
+
+    def __eq__(self, other):
+        return True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return True
+
+
+class Child(Point):
+    def __init__(self, x):
+        super().__init__(x)
+
+
+def calls(n):
+    pair = (1,)
+    for i in range(n):
+        ident(i)
+        ident(*pair)
+        named(i)
+        named(i, b=3)
+        rest(i, 1, k=2)
+
+
+def recurs(n):
+    for i in range(n):
+        fib(5)
+
+
+def steps(n):
+    for i in range(n):
+        for x in three():
+            pass
+        for x in relays():
+            break
+        sum(three())
+        list(relays())
+        list(items())
+        for x in items():
+            pass
+        g = three()
+        next(g)
+        g.send(None)
+        g.close()
+
+
+def escapes(n):
+    for i in range(n):
+        try:
+            through(1)
+        except KeyError:
+            pass
+        try:
+            int('x')
+        except ValueError:
+            pass
+        try:
+            [].pop()
+        except IndexError:
+            pass
+
+
+def kinds(n):
+    k = Kinds()
+    for i in range(n):
+        k.value
+        k[i]
+        k == k
+        with k:
+            raise KeyError
+        Child(i).norm()
+
+
+def natives(n):
+    xs = []
+    for i in range(n):
+        xs.append(i)
+        xs.pop()
+        sorted((2, 1), key=ident)
+        list(map(ident, (1, 2)))
+        'a b'.split()
+        divmod(i, 3)
+
+
+async def inner(x):
+    return x
+
+
+async def outer(x):
+    return await inner(x)
+
+
+def awaits(n):
+    for i in range(n):
+        c = outer(i)
+        try:
+            c.send(None)
+        except StopIteration as e:
+            e.value
+
+
+class Shapes(unittest.TestCase):
+    """Calls of every kind, in loops that get hot under the profiler: what
+    each function counts, and what its callers do."""
+
+    def check(self, f, **counts):
+        n = 1500
+        for turn in range(2):
+            s = profiled(f, n)
+            got = {name.replace('.', '_'): s[name][:2] for name in s
+                   if name.replace('.', '_') in counts}
+            self.assertEqual(got, {name: (a * n, b * n) for name, (a, b) in counts.items()})
+            self.assertEqual(s[f.__name__][:2], (1, 0))
+
+    def test_calls(self):
+        self.check(calls, ident=(2, 0), named=(2, 0), rest=(1, 0))
+
+    def test_recursion(self):
+        self.check(recurs, fib=(15, 14))
+
+    def test_generators(self):
+        self.check(steps, three=(17, 0), relays=(6, 0), items=(8, 0))
+        s = profiled(steps, 1500)
+        self.assertEqual(s['relays'][2], {'three': (7500, 0)})
+        self.assertEqual(s['<built-in method builtins.sum>'], (1500, 0, {'three': (6000, 0)}))
+        self.assertEqual(s['<built-in method builtins.next>'], (1500, 0, {'three': (1500, 0)}))
+
+    def test_exceptions(self):
+        self.check(escapes, through=(1, 0), boom=(1, 0))
+        s = profiled(escapes, 1500)
+        self.assertEqual(s['through'], (1500, 0, {'boom': (1500, 0)}))
+        self.assertEqual(s["<method 'pop' of 'list' objects>"], (1500, 0, {}))
+
+    def test_what_operators_call(self):
+        self.check(kinds, Kinds_value=(1, 0), Kinds___getitem__=(1, 0), Kinds___eq__=(1, 0),
+                   Kinds___enter__=(1, 0), Kinds___exit__=(1, 0), Child___init__=(1, 0),
+                   Point___init__=(1, 0), Point_norm=(1, 0))
+        s = profiled(kinds, 1500)
+        self.assertEqual(s['Child.__init__'][2], {'Point.__init__': (1500, 0)})
+
+    def test_natives(self):
+        self.check(natives, ident=(4, 0))
+        s = profiled(natives, 1500)
+        self.assertEqual(s['<built-in method builtins.sorted>'], (1500, 0, {'ident': (3000, 0)}))
+        for name in ("<method 'append' of 'list' objects>", "<method 'pop' of 'list' objects>",
+                     "<method 'split' of 'str' objects>", '<built-in method builtins.divmod>'):
+            self.assertEqual(s[name], (1500, 0, {}), name)
+
+    def test_coroutines(self):
+        self.check(awaits, outer=(1, 0), inner=(1, 0))
+        s = profiled(awaits, 1500)
+        self.assertEqual(s["<method 'send' of 'coroutine' objects>"],
+                         (1500, 0, {'outer': (1500, 0)}))
+
+    def test_hot_before_and_after(self):
+        for f, name in ((calls, 'ident'), (recurs, 'fib'), (steps, 'three'), (escapes, 'boom')):
+            f(3000)
+            first = profiled(f, 700)[name]
+            f(3000)
+            self.assertEqual(profiled(f, 700)[name], first)
+            total(3000)
 
 
 if __name__ == '__main__':
