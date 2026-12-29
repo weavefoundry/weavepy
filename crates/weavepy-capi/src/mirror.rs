@@ -680,7 +680,10 @@ pub fn mirror_out(obj: Object) -> *mut PyObject {
         }
         // (The operand it was made from and this one are two.)
         let lasts = crate::constants::lasts(&obj, 2);
-        let p = mirror_out_with_type(obj, ty);
+        let p = match obj {
+            Object::Slice(slice) => crate::slices::out(slice),
+            obj => mirror_out_with_type(obj, ty),
+        };
         crate::idents::note(unsafe { &(*prefix_of(p)).obj }, p);
         if lasts {
             crate::constants::keep(key, p);
@@ -1569,8 +1572,8 @@ pub(crate) unsafe fn seed_native_value(
         && !std::ptr::eq(ty, types::PyUnicode_Type.as_ptr())
         && unsafe { crate::types::PyType_IsSubtype(ty, types::PyUnicode_Type.as_ptr()) } != 0
     {
-        if let Some(s) = unsafe { read_unicode_value(p) } {
-            let _ = inst.native.set(Object::from_str(s));
+        if let Some(text) = unsafe { read_unicode_object(p) } {
+            let _ = inst.native.set(text);
         }
     }
     // Same for a faithful **bytes-subtype** body (numpy's `bytes_`):
@@ -5026,6 +5029,26 @@ pub(crate) unsafe fn unicode_data(p: *mut PyObject) -> (*mut u8, usize) {
 /// `size_of::<PyASCIIObject>()` (compact) or `size_of::<PyUnicodeObject>()`
 /// (non-compact) bytes.
 pub unsafe fn read_unicode_value(p: *mut PyObject) -> Option<String> {
+    let cps = unsafe { read_unicode_points(p) }?;
+    let char_of = |&cp: &u32| char::from_u32(cp).unwrap_or('\u{fffd}');
+    Some(cps.iter().map(char_of).collect())
+}
+
+/// The string that such a body holds, halves of surrogate pairs included.
+///
+/// # Safety
+/// As for [`read_unicode_value`].
+unsafe fn read_unicode_object(p: *mut PyObject) -> Option<Object> {
+    Some(Object::str_from_codepoints(unsafe {
+        read_unicode_points(p)
+    }?))
+}
+
+/// The code points of such a body.
+///
+/// # Safety
+/// As for [`read_unicode_value`].
+unsafe fn read_unicode_points(p: *mut PyObject) -> Option<Vec<u32>> {
     let ao = p as *const layout::PyASCIIObject;
     let length = {
         let l = unsafe { (*ao).length };
@@ -5055,12 +5078,11 @@ pub unsafe fn read_unicode_value(p: *mut PyObject) -> Option<String> {
     if data.is_null() {
         return None;
     }
-    let mut s = String::with_capacity(length);
-    for i in 0..length {
-        let cp = unsafe { read_codepoint(data, kind, i) };
-        s.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
-    }
-    Some(s)
+    Some(
+        (0..length)
+            .map(|i| unsafe { read_codepoint(data, kind, i) })
+            .collect(),
+    )
 }
 
 /// Read the value of a faithful **bytes-subtype** body (numpy's `bytes_`)

@@ -101,6 +101,9 @@ pub fn try_push_pending_finalizer(obj: Object) {
             Object::Generator(g) | Object::Coroutine(g) | Object::AsyncGenerator(g) => {
                 g.finalize_ran.set(true);
             }
+            Object::MemoryView(owed) => {
+                owed.release_inner.take();
+            }
             _ => {}
         }
     }

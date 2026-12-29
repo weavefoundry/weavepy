@@ -2794,8 +2794,9 @@ pub struct PyMemoryView {
     /// `def __buffer__`). Kept so releasing this view can hand the *same
     /// object* to the exporter's `__release_buffer__`
     /// (test_buffer.test_same_buffer_returned asserts identity). `None`
-    /// for views over native buffers.
-    pub release_inner: RefCell<Option<Object>>,
+    /// for views over native buffers. Views of this view share it: the last
+    /// one to be released gives it back.
+    pub release_inner: RefCell<Option<std::sync::Arc<Object>>>,
     /// CPython's `_Py_MEMORYVIEW_RESTRICTED` (PEP 688): set on the view
     /// passed to `__release_buffer__` — further exports (`memoryview(mv)`,
     /// `cast`, `toreadonly`, slicing, `__buffer__`) raise ValueError,
@@ -2949,7 +2950,7 @@ impl PyMemoryView {
             // per-view state, not shared with the source.
             hash: Cell::new(-1),
             exports: Cell::new(0),
-            release_inner: RefCell::new(None),
+            release_inner: RefCell::new(read(&self.release_inner)),
             restricted: Cell::new(false),
         }
     }
@@ -2995,7 +2996,7 @@ impl PyMemoryView {
             zero_dim: Cell::new(false),
             hash: Cell::new(-1),
             exports: Cell::new(0),
-            release_inner: RefCell::new(None),
+            release_inner: RefCell::new(self.release_inner.borrow().clone()),
             restricted: Cell::new(false),
         }
     }
@@ -3021,7 +3022,14 @@ impl PyMemoryView {
             // decrefs `view.obj` immediately, and test_buffer's chained
             // release test relies on the exporter deallocating (and thus
             // releasing *its* consumed buffers) before outer views exit.
-            *self.exporter.borrow_mut() = None;
+            let exporter = self.exporter.borrow_mut().take();
+            let lent = self.release_inner.borrow_mut().take();
+            if let (Some(lent), Some(exporter)) = (lent, &exporter) {
+                if let Some(lent) = std::sync::Arc::into_inner(lent) {
+                    give_back(lent, exporter);
+                }
+            }
+            drop(exporter);
             match &self.buffer {
                 MemoryViewBuffer::ByteArray(b) => bytearray_export_release(b),
                 // Notify the shared region so it can release its underlying
@@ -3379,6 +3387,31 @@ pub fn c_contiguous_strides(shape: &[usize], itemsize: usize) -> Vec<isize> {
         acc *= shape[d] as isize;
     }
     strides
+}
+
+/// The last view of the memory that `exporter`'s `__buffer__` lent as the
+/// memoryview `lent` is gone: its `__release_buffer__`, if a class made in
+/// Python has one, runs at the next point where code can run.
+#[cold]
+#[inline(never)]
+fn give_back(lent: Object, exporter: &Object) {
+    let Object::Instance(inst) = exporter else {
+        return;
+    };
+    match inst.cls().lookup("__release_buffer__") {
+        None => {}
+        Some(Object::Builtin(_)) => {
+            if let Object::MemoryView(view) = &lent {
+                view.release();
+            }
+        }
+        Some(_) => {
+            let owed = PyMemoryView::from_bytes(SharedSlice::from(Vec::new()));
+            owed.exporter.replace(Some(exporter.clone()));
+            owed.release_inner.replace(Some(std::sync::Arc::new(lent)));
+            crate::vm_singletons::try_push_pending_finalizer(Object::MemoryView(Rc::new(owed)));
+        }
+    }
 }
 
 impl Drop for PyMemoryView {

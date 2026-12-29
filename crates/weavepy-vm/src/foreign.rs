@@ -341,6 +341,8 @@ pub struct ForeignHooks {
     /// `PyUnicodeWriter_WriteChar(w, 0x110000)` reaches Python as the
     /// `ValueError` it set (RFC 0077 WS12).
     pub take_pending_error: fn() -> Option<RuntimeError>,
+    /// See [`class_changed`].
+    pub class_changed: fn(&Object),
 }
 
 static HOOKS: OnceLock<ForeignHooks> = OnceLock::new();
@@ -348,6 +350,16 @@ static HOOKS: OnceLock<ForeignHooks> = OnceLock::new();
 /// Install the cpyext bridge. Idempotent; a second call is ignored.
 pub fn install(hooks: ForeignHooks) {
     let _ = HOOKS.set(hooks);
+}
+
+/// The instance `obj` has another class now (`obj.__class__ = C`): the struct
+/// that C knows it by, if any, gets that one's type.
+pub(crate) fn class_changed(obj: &Object) {
+    if let (Object::Instance(inst), Some(hooks)) = (obj, HOOKS.get()) {
+        if inst.c_body.is_set() {
+            (hooks.class_changed)(obj);
+        }
+    }
 }
 
 /// True once the binary-ABI layer has installed its bridge.

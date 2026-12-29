@@ -1293,6 +1293,10 @@ class PathFinder:
         """
         if path is None:
             path = sys.path
+            if fullname in _STAND_INS:
+                # One that is installed comes before WeavePy's own.
+                own = getattr(sys, '_stdlib_dir', None)
+                path = sorted(path, key=lambda entry: entry == own)
         spec = cls._get_spec(fullname, path, target)
         if spec is None:
             return None
@@ -1321,6 +1325,12 @@ class PathFinder:
         """
         from importlib.metadata import MetadataPathFinder
         return MetadataPathFinder.find_distributions(*args, **kwargs)
+
+
+# What WeavePy has a small version of in its library, for where the package
+# itself isn't installed.
+_STAND_INS = {'packaging', 'numpy', 'pytest', 'pluggy', 'iniconfig',
+              'exceptiongroup', 'pip'}
 
 
 class FileFinder:

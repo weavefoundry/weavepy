@@ -1260,6 +1260,8 @@ pub(crate) mod vm_key {
     /// A data descriptor's Python `__set__`, for compiled stores' direct
     /// calls.
     pub(crate) const SET_FN: u32 = 158;
+    /// A descriptor's Python `__get__`, for `getattr`'s calls of one.
+    pub(crate) const GET_FN: u32 = 159;
     /// A class's Python in-place operator methods (`__iadd__`, …), one per
     /// `BinOpKind` from here, for compiled augmented assignments' direct
     /// calls (`IBINOP`'s keys cache whether the class lacks one).
@@ -1334,6 +1336,8 @@ pub(crate) mod vm_key {
     pub(crate) const EXT_ITER: u32 = 306;
     pub(crate) const EXT_HASH: u32 = 307;
     pub(crate) const EXT_REPR: u32 = 308;
+    pub(crate) const EXT_INDEX: u32 = 309;
+    pub(crate) const EXT_ABS: u32 = 310;
 }
 
 /// A special method that C code asks an object for, by the C slot of its
@@ -1351,6 +1355,10 @@ pub enum CSlot {
     Repr,
     Float,
     Int,
+    Index,
+    Abs,
+    /// `-`, `+`, or `~`.
+    Unary(weavepy_compiler::UnaryKind),
     /// A binary operator's, whose left operand the object is.
     Binary(weavepy_compiler::BinOpKind),
 }
@@ -1370,6 +1378,9 @@ impl CSlot {
             Self::Repr => vm_key::EXT_REPR,
             Self::Float => vm_key::EXT_FLOAT,
             Self::Int => vm_key::EXT_INT,
+            Self::Index => vm_key::EXT_INDEX,
+            Self::Abs => vm_key::EXT_ABS,
+            Self::Unary(op) => vm_key::EXT_UNARY + op as u32,
             Self::Binary(op) => vm_key::EXT_BINOP + op as u32,
         }
     }
@@ -1387,6 +1398,14 @@ impl CSlot {
             Self::Repr => "__repr__",
             Self::Float => "__float__",
             Self::Int => "__int__",
+            Self::Index => "__index__",
+            Self::Abs => "__abs__",
+            Self::Unary(op) => match op {
+                weavepy_compiler::UnaryKind::Pos => "__pos__",
+                weavepy_compiler::UnaryKind::Neg => "__neg__",
+                weavepy_compiler::UnaryKind::Not => "__bool__",
+                weavepy_compiler::UnaryKind::Invert => "__invert__",
+            },
             Self::Binary(op) => crate::binop_dunders(op).0,
         }
     }
@@ -4409,6 +4428,75 @@ pub(crate) fn is_ext_new(b: &Rc<crate::object::BuiltinFn>) -> bool {
     EXT_NEW.get().is_some_and(|f| f(b))
 }
 
+/// The base that the instances of `cls` get their layout from (CPython's
+/// `tp_base`): the one whose built-in layout is the most derived.
+fn layout_base(cls: &TypeObject) -> Option<Rc<TypeObject>> {
+    let bases = cls.bases.borrow();
+    let mut best = bases.iter().find(|b| b.name != "object")?.clone();
+    for b in bases.iter() {
+        match (b.solid_base(), best.solid_base()) {
+            (Some(x), Some(y)) if x.is_subclass_of(&y) && !Rc::ptr_eq(&x, &y) => best = b.clone(),
+            (Some(_), None) => best = b.clone(),
+            _ => {}
+        }
+    }
+    Some(best)
+}
+
+/// The built-in type that makes the instances of `cls`, a class made in Python
+/// over it and an extension's type, where the class's `__new__` is the
+/// extension type's and its own objects have no struct of their own: `type`
+/// goes by `tp_new`, which a class inherits from the base with its layout
+/// (`class C(Mixin, int)`).
+pub(crate) fn made_by_layout(cls: &Rc<TypeObject>) -> Option<Rc<TypeObject>> {
+    if cls.flags.is_builtin || cls.solid_base().is_none() {
+        return None;
+    }
+    let (Object::Builtin(new), owner) = cls.lookup_with_owner("__new__")? else {
+        return None;
+    };
+    if !is_ext_new(&new) || struct_sizes(&owner).basic > 16 {
+        return None;
+    }
+    let mut at = cls.clone();
+    while !at.flags.is_builtin {
+        if at
+            .dict
+            .borrow()
+            .contains_key(&crate::object::StrKey("__new__"))
+        {
+            return None;
+        }
+        at = layout_base(&at)?;
+    }
+    Some(at)
+}
+
+/// The class whose `__new__` has to be called for an instance of `cls` rather
+/// than that of `of`, an extension's type: `of`'s would make an object
+/// without the value that `cls` has from a built-in type (`tp_new_wrapper`).
+pub fn new_is_unsafe(of: &Rc<TypeObject>, cls: &Rc<TypeObject>) -> Option<Rc<TypeObject>> {
+    if cls.flags.is_builtin || cls.solid_base().is_none() || struct_sizes(of).basic > 16 {
+        return None;
+    }
+    let (mut at, mut named) = (cls.clone(), cls.clone());
+    while !at.flags.is_builtin {
+        let own = at
+            .dict
+            .borrow()
+            .get(&crate::object::StrKey("__new__"))
+            .cloned();
+        let base = layout_base(&at)?;
+        match own {
+            None => {}
+            Some(Object::Builtin(b)) if is_ext_new(&b) => return None,
+            Some(_) => named = base.clone(),
+        }
+        at = base;
+    }
+    (!of.is_subclass_of(&at)).then_some(named)
+}
+
 pub(crate) fn ext_construct() -> Option<ExtConstruct> {
     EXT_CONSTRUCT.get().copied()
 }
@@ -4509,7 +4597,7 @@ pub fn forbid_dict(ty: &Rc<TypeObject>) {
 }
 
 /// The keys of [`vm_key`]'s `EXT_` block, from its first.
-const EXT_KEYS: usize = (vm_key::EXT_REPR - vm_key::EXT_BINOP + 1) as usize;
+const EXT_KEYS: usize = (vm_key::EXT_ABS - vm_key::EXT_BINOP + 1) as usize;
 
 /// The C slots found behind an extension type's special methods, by their
 /// `vm_key`, for the version of the class they were found in.

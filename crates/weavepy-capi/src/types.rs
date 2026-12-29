@@ -2703,6 +2703,12 @@ fn synth_protocol_slots(ty: &mut PyTypeObject, cls: &Rc<TypeObject>) {
             ty.tp_as_sequence = Box::into_raw(Box::new(sm)) as *mut c_void;
         }
     }
+    if class_has_dunder(cls, "__buffer__") {
+        // (`array.array` is written in Python here, without the method.)
+        let gives_back = class_has_dunder(cls, "__release_buffer__")
+            || cls.mro.borrow().iter().any(|t| t.name == "array");
+        ty.tp_as_buffer = crate::buffer::own_procs(gives_back);
+    }
     // Number suite — CPython's `fixup_slot_dispatchers` wires class-dict
     // numeric dunders into `tp_as_number` `slot_nb_*` trampolines; without
     // them a slot-protocol dispatch (`binary_op1` with a foreign partner,
@@ -5113,9 +5119,12 @@ unsafe fn slots_of_struct(ty: *mut PyTypeObject) -> SlotTable {
     // Buffer suite.
     if !tref.tp_as_buffer.is_null() {
         let b = unsafe { &*(tref.tp_as_buffer as *const crate::layout::PyBufferProcs) };
-        unsafe {
-            put(&mut t, ids::Py_bf_getbuffer, b.bf_getbuffer);
-            put(&mut t, ids::Py_bf_releasebuffer, b.bf_releasebuffer);
+        // (What a built-in base lends would ask the type that is asked.)
+        if !crate::buffer::are_own(b) {
+            unsafe {
+                put(&mut t, ids::Py_bf_getbuffer, b.bf_getbuffer);
+                put(&mut t, ids::Py_bf_releasebuffer, b.bf_releasebuffer);
+            }
         }
     }
     t

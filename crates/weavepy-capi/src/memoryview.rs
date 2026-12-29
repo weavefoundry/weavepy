@@ -377,7 +377,7 @@ fn clone_memoryview(other: &PyMemoryView) -> PyMemoryView {
         zero_dim: Cell::new(other.zero_dim.get()),
         hash: Cell::new(-1),
         exports: Cell::new(0),
-        release_inner: RefCell::new(None),
+        release_inner: RefCell::new(other.release_inner.borrow().clone()),
         restricted: Cell::new(false),
     }
 }

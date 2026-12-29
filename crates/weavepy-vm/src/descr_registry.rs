@@ -592,7 +592,17 @@ pub fn descr_type(obj: &Object) -> Option<Rc<TypeObject>> {
 /// entry is a `wrapper_descriptor`, not a `method_descriptor`). The set
 /// mirrors CPython's slotdefs — operator/protocol dunders are slots, while
 /// `tp_methods` dunders (`__reduce__`, `__sizeof__`, …) are plain methods.
-pub fn is_slot_wrapper_name(name: &str) -> bool {
+pub fn is_slot_wrapper_of(owner: &str, name: &str) -> bool {
+    // (These have a method of the name too, which the type's dictionary holds
+    // instead: `METH_COEXIST`.)
+    if matches!(
+        (owner, name),
+        ("dict", "__getitem__" | "__contains__")
+            | ("list", "__getitem__")
+            | ("set" | "frozenset", "__contains__")
+    ) {
+        return false;
+    }
     matches!(
         name,
         "__add__"
@@ -631,7 +641,6 @@ pub fn is_slot_wrapper_name(name: &str) -> bool {
             | "__int__"
             | "__float__"
             | "__index__"
-            | "__round__"
             | "__iadd__"
             | "__isub__"
             | "__imul__"
@@ -652,7 +661,6 @@ pub fn is_slot_wrapper_name(name: &str) -> bool {
             | "__contains__"
             | "__iter__"
             | "__next__"
-            | "__reversed__"
             | "__repr__"
             | "__str__"
             | "__hash__"
@@ -672,5 +680,7 @@ pub fn is_slot_wrapper_name(name: &str) -> bool {
             | "__delete__"
             | "__init__"
             | "__del__"
+            | "__buffer__"
+            | "__release_buffer__"
     )
 }

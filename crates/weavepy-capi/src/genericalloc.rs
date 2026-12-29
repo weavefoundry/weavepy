@@ -523,6 +523,12 @@ pub unsafe extern "C" fn PyObject_GenericGetAttr(
     if o.is_null() || name.is_null() {
         return ptr::null_mut();
     }
+    if !crate::abstract_::is_class(o) {
+        let name = unsafe { crate::peek::Arg::new(name) };
+        if let Some(v) = crate::abstract_::accessor_read(o, &name, true) {
+            return v;
+        }
+    }
     let obj = unsafe { crate::object::clone_object(o) };
     // Only a bridged *instance* can route attribute access back through its
     // type's `tp_getattro`; every other shape keeps the historical full

@@ -195,6 +195,8 @@ fn mmap_type() -> Rc<TypeObject> {
         ("__repr__", mm_repr),
         ("__getitem__", mm_getitem),
         ("__setitem__", mm_setitem),
+        ("__buffer__", mm_buffer),
+        ("__release_buffer__", mm_release_buffer),
     ] {
         td.insert(DictKey(Object::from_static(name)), m(name, fn_));
     }
@@ -425,6 +427,36 @@ pub fn shared_buffer(inst: &Rc<PyInstance>) -> Option<Rc<dyn SharedMemBuffer>> {
     let cell = state_cell(inst).ok()?;
     let region = crate::rc_unsize!(cell.borrow().region.clone() => dyn SharedMemBuffer);
     Some(region)
+}
+
+/// `mm.__buffer__(flags)`: a view of the mapping.
+fn mm_buffer(args: &[Object]) -> Result<Object, RuntimeError> {
+    const WRITABLE: i64 = 1;
+    let region = shared_buffer(&self_arg(args)?).ok_or_else(closed_error)?;
+    let flags = args.get(1).and_then(Object::as_i64).unwrap_or(0);
+    if flags & WRITABLE != 0 && region.is_readonly() {
+        return Err(buffer_error("Object is not writable."));
+    }
+    let view = crate::object::PyMemoryView::from_shared(region);
+    view.exporter.replace(Some(args[0].clone()));
+    Ok(Object::MemoryView(Rc::new(view)))
+}
+
+/// `mm.__release_buffer__(view)`.
+fn mm_release_buffer(args: &[Object]) -> Result<Object, RuntimeError> {
+    let inst = self_arg(args)?;
+    let Some(Object::MemoryView(view)) = args.get(1) else {
+        return Err(type_error("expected a memoryview object"));
+    };
+    let ours = match (&view.buffer, shared_buffer(&inst)) {
+        (crate::object::MemoryViewBuffer::Shared(r), Some(own)) => r.data_ptr() == own.data_ptr(),
+        _ => false,
+    };
+    if !ours {
+        return Err(value_error("memoryview's buffer is not this object"));
+    }
+    view.release();
+    Ok(Object::None)
 }
 
 fn self_arg(args: &[Object]) -> Result<Rc<PyInstance>, RuntimeError> {

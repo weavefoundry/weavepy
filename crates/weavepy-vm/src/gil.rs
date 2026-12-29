@@ -293,6 +293,14 @@ impl GilState {
     #[cold]
     fn lock_waiting(&self) -> parking_lot::ReentrantMutexGuard<'_, ()> {
         self.breaker.add_waiter();
+        // (A thread that lets another go on, by a lock's release or a
+        // queue's item, as a rule waits itself soon after.)
+        if let Some(g) =
+            crate::sync::watch_briefly(crate::sync::Watch::Gil, || self.lock.try_lock())
+        {
+            self.breaker.remove_waiter();
+            return g;
+        }
         // Timed parked waits in a loop rather than a single untimed
         // `lock()`, mirroring CPython's `take_gil` (`COND_TIMED_WAIT` on
         // `gil->cond`). Untimed parking is not robust in a `fork(2)`

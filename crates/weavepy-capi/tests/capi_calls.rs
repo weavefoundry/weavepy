@@ -237,6 +237,13 @@ for n in range(120):
 def through(it):
     got = yield from it
     return got
+class Waits:
+    def __init__(self, it):
+        self.it = it
+    def __await__(self):
+        return self.it
+async def wait(it):
+    return await Waits(it)
 def result(g):
     try:
         g.send(None)
@@ -245,10 +252,10 @@ def result(g):
 for n in range(200):
     want = [1000 + i for i in range(n % 5)]
     assert list(through(m.count(n % 5))) == want
-    g = through(m.count(n % 5, 1))
-    for w in want:
-        assert g.send(None) == w
-    assert result(g) == n % 5
+    for g in through(m.count(n % 5, 1)), wait(m.count(n % 5, 1)):
+        for w in want:
+            assert g.send(None) == w
+        assert result(g) == n % 5
     g = through(m.count(3))
     next(g)
     assert raised(g.send, 5) == 'AttributeError'

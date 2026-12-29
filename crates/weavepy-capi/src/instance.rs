@@ -1102,3 +1102,29 @@ unsafe fn run_dealloc(p: *mut PyObject) -> bool {
     }
     true
 }
+
+/// The instance `obj`, which has a struct, has another class now: its type is
+/// that one's, as `Py_TYPE` and what the bridge keeps by the type read it.
+pub(crate) fn class_changed(obj: &Object) {
+    let Object::Instance(inst) = obj else {
+        return;
+    };
+    let p = inst.c_body.get() as *mut PyObject;
+    let ty = crate::types::type_for_object(obj);
+    let old = unsafe { (*p).ob_type };
+    let shape = |ty| {
+        use crate::types::{known_flags, tyflag};
+        known_flags(ty) & (tyflag::INLINE | tyflag::CONTAINER)
+    };
+    if ty.is_null() || ty == old || shape(ty) != shape(old) {
+        return;
+    }
+    unsafe { (*p).ob_type = ty };
+    // (A struct with a body of its own holds a reference to its type.)
+    if shape(ty) & crate::types::tyflag::INLINE != 0 {
+        unsafe {
+            crate::object::Py_IncRef(ty.cast());
+            crate::object::Py_DecRef(old.cast());
+        }
+    }
+}

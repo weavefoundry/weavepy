@@ -4301,20 +4301,78 @@ for v, e in (10 ** 400, 'int too large to convert to float'), ('1', 'must be rea
         assert str(got) == e and (type(got) is OverflowError) == (type(v) is int), got
     else:
         raise AssertionError(v)
+names = 'long', 'index', 'float', 'negative', 'positive', 'invert', 'absolute'
+class Turned(m.Dial):
+    def __int__(self):
+        return 1
+    def __neg__(self):
+        return 'back'
+class Same(m.Dial):
+    pass
+def answers(x):
+    out = []
+    for name in names:
+        try:
+            out.append(m.api(name, x, None))
+        except (TypeError, ValueError) as e:
+            out.append(f'{type(e).__name__}: {e}')
+    return out
+for _ in range(100):
+    for v in 5, -5, 0:
+        plain = [v, v + 100, v / 2, -v, v + 1, ~v, abs(v)]
+        assert answers(m.Dial(v)) == plain == answers(Same(v)), answers(m.Dial(v))
+        assert (int(m.Dial(v)), float(m.Dial(v)), -m.Dial(v), +m.Dial(v), ~m.Dial(v), abs(m.Dial(v))) == (v, v / 2, *plain[3:])
+        assert answers(Turned(v)) == [1, v + 100, v / 2, 'back', *plain[4:]]
+    assert answers(m.Dial(13)) == ['ValueError: unlucky'] * 7 == answers(Same(13))
+    assert answers(m.Dial(14))[3:] == ['14'] * 4
+    assert answers(m.Dial(14))[:3] == [f'TypeError: {t}' for t in (
+        '__int__ returned non-int (type str)', '__index__ returned non-int (type str)',
+        '_values.Dial.__float__ returned non-float (type str)')], answers(m.Dial(14))
+Same.__index__ = lambda self: 7
+Same.__pos__ = lambda self: 'plus'
+assert answers(Same(5)) == [5, 7, 2.5, -5, 'plus', ~5, 5]
+del Same.__index__, Same.__pos__
+assert answers(Same(5)) == [5, 105, 2.5, -5, 6, ~5, 5]
 class Text(str, m.Lend):
     pass
 class Both(m.Lend, str):
     pass
 for t in m.Lend(), Text('abc'), Both('abc'):
-    if type(t) is not Both:
-        try:
-            memoryview(t)
-        except TypeError as e:
-            assert str(e) == repr(t) + ' lends no format'
-        else:
-            raise AssertionError(t)
+    try:
+        memoryview(t)
+    except TypeError as e:
+        assert str(e) == repr(t) + ' lends no format'
+    else:
+        raise AssertionError(t)
     assert b'x' + t == b'xlent' and b'-'.join([t, t]) == b'lent-lent' and bytes(t.__buffer__(0)) == b'lent'
     assert b'lent.'.startswith(t)
+kinds = {b.__name__: type('Mixed', (m.Lend, b), {}) for b in (int, float, complex, str, bytes, tuple, list, dict, set, ValueError)}
+for _ in range(300):
+    assert kinds['int'](3) + 1 == 4 and repr(kinds['int'](3)) == '3' == str(kinds['int']('3')) and kinds['int']() == 0
+    assert kinds['float'](2.5) * 2 == 5.0 and kinds['complex'](1, 2).imag == 2.0 and hash(kinds['str']('at')) == hash('at')
+    assert kinds['str']('abc').upper() == 'ABC' and f'{kinds[\"str\"](7)!r:>4}' == \" '7'\" and kinds['bytes'](b'ab')[1] == 98
+    assert kinds['tuple']('ab') == ('a', 'b') and kinds['list']('ab') == ['a', 'b'] and kinds['dict'](a=1) == {'a': 1}
+    assert kinds['set']('aa') == {'a'} and kinds['ValueError']('x', 1).args == ('x', 1)
+class Next(int):
+    def __new__(cls, x):
+        return int.__new__(cls, x + 1)
+class Far(kinds['int']):
+    pass
+class NextFar(m.Lend, Next):
+    pass
+class Own(m.Lend, int):
+    def __new__(cls, x):
+        return super().__new__(cls, x)
+assert Far(3) + 1 == 4 and type(Far(3)) is Far and int.__new__(Far, 3) == 3
+for make, cls, by in (m.Lend.__new__, Far, 'Far'), (NextFar, NextFar, 'int'), (Own, Own, 'int'):
+    for args in (3,), ():
+        if make is not Own or args:
+            try:
+                make(cls, 3) if make is m.Lend.__new__ else make(3)
+            except TypeError as e:
+                assert str(e) == f'_values.Lend.__new__({cls.__name__}) is not safe, use {by}.__new__()', e
+            else:
+                raise AssertionError(cls)
 class First(bytes, m.Lend):
     pass
 class Later(m.Lend, bytes):
@@ -5804,6 +5862,349 @@ for i in range(20):
                 assert str(e) == "'super' object has no attribute '%s'" % name, e
 "#;
 
+/// What C reads of an extension's objects, whose getters and fields the
+/// bridge remembers by the type: every change to a class shows at once.
+const ATTRIBUTES_OF_OBJECTS: &str = r#"
+import gc, sys, weakref
+
+api = m.api
+
+def get(o, name, of='getattr getattrs generic'):
+    out = []
+    for _ in range(3):
+        for how in of.split():
+            out.append(api(how, o, name))
+    assert all(same(a, out[0]) for a in out), (o, name, out)
+    return out[0]
+
+def same(a, b): return a is b or a == b or type(a) is type(b) is m.Num
+
+def fails(o, name, kind=AttributeError, of='getattr getattrs generic'):
+    said = []
+    for _ in range(3):
+        for how in of.split():
+            try:
+                raise SystemExit((how, api(how, o, name)))
+            except kind as e:
+                said.append(str(e))
+    assert len(set(said)) == 1, said
+    return said[0]
+
+row, empty = m.Row(2), m.Row(0)
+for _ in range(5):
+    assert get(row, 'shape') == (2, None) and get(empty, 'shape') == (0, None)
+    assert get(row, 'kind') is get(empty, 'kind')
+    assert get(row, 'first').item() == 0.0
+    assert fails(empty, 'first') == 'empty'
+assert "no attribute 'none'" in fails(row, 'none')
+
+# (Fields, one of them null.)
+vat, kind = m.Vat(1), m.Kind(m.Num)
+assert get(vat, 'inits') == vat.inits and get(vat, 'given') == vat.given
+assert get(kind, 'type') is m.Num and get(kind, 'size') == kind.size
+none = m.Kind()
+assert "'type'" in fails(none, 'type') or none.type is None
+
+# A subclass, which has a value of its own for the name, an override, and
+# hooks, each of them for some time.
+class Kid(m.Wide): pass
+class Grandkid(Kid): pass
+wide, kid, last = m.Wide(), Kid(), Grandkid()
+for i, o in enumerate((wide, kid, last)):
+    o.width = i + 3
+def all_plain():
+    for i, o in enumerate((wide, kid, last)):
+        assert get(o, 'width') == i + 3 == get(o, 'fixed')
+all_plain()
+Kid.width = property(lambda self: 'property')
+assert get(kid, 'width') == 'property' == get(last, 'width') and get(wide, 'width') == 3
+del Kid.width
+all_plain()
+Kid.width = 'text'
+assert get(kid, 'width') == 'text' == get(last, 'width')
+last.__dict__['width'] = 'own'
+assert get(last, 'width') == 'own' and get(kid, 'width') == 'text'
+del Kid.width
+all_plain()
+del last.__dict__['width']
+Grandkid.__getattribute__ = lambda self, name: 'hook'
+assert get(last, 'width', 'getattr getattrs') == 'hook' and get(last, 'width', 'generic') == 5
+assert get(kid, 'width') == 4
+del Grandkid.__getattribute__
+all_plain()
+Kid.__getattr__ = lambda self, name: 'else ' + name
+assert get(kid, 'none', 'getattr getattrs') == 'else none' and get(kid, 'width') == 4
+assert "'none'" in fails(last, 'none', of='generic')
+del Kid.__getattr__
+all_plain()
+fails(kid, 'none')
+kid.none = 7
+assert get(kid, 'none') == 7
+fails(last, 'none')
+class Other(m.Wide):
+    width = 1
+kid.__class__ = Other
+assert get(kid, 'width') == 1 and get(kid, 'fixed') == 4
+kid.__class__ = Kid
+all_plain()
+class Fails(m.Wide):
+    @property
+    def width(self): return 1 // 0
+fails(Fails(), 'width', ZeroDivisionError)
+
+# Many types and names, more than there are places.
+many = [type('K%d' % i, (m.Wide,), {'n%d' % k: (i, k) for k in range(20)}) for i in range(40)]
+made = [c() for c in many]
+for i, o in enumerate(made):
+    o.width = i
+for _ in range(3):
+    for i, o in enumerate(made):
+        assert api('getattr', o, 'width') == i == api('getattr', o, 'fixed')
+        for k in range(20):
+            assert api('getattr', o, 'n%d' % k) == (i, k)
+
+# Methods of classes that Python code made, as C asks for them: bound to the
+# object, for as long as the class and the object are as they were.
+def reads(o, name):
+    out = []
+    for _ in range(3):
+        out += [api('getattr', o, name), api('getattrs', o, name)]
+        has, has_text, (r, found), (r_text, found_text) = m.probe(o, name)
+        assert has == has_text == r == r_text == 1
+        out += [found, found_text]
+    assert all(v == out[0] and type(v) is type(out[0]) for v in out), out
+    return out[0]
+def lacks(o, name):
+    for _ in range(3):
+        assert m.probe(o, name) == [0, 0, 0, 0] or m.probe(o, name)[:2] == [0, 0]
+        fails(o, name, of='getattr getattrs')
+class Plain:
+    def hello(self, *args): return self.n, args
+    @staticmethod
+    def alone(*args): return args
+    @classmethod
+    def ours(cls): return cls
+    def __init__(self, n): self.n = n
+class Derived(Plain): pass
+class Text(str):
+    def hello(self): return self + '!'
+class Slotted:
+    __slots__ = 'n', '__weakref__'
+    hello, __init__ = Plain.hello, Plain.__init__
+one, two, text, small = Plain(1), Derived(2), Text('three'), Slotted(4)
+for o, n in (one, 1), (two, 2), (small, 4):
+    bound = reads(o, 'hello')
+    assert bound.__self__ is o and bound.__func__ is Plain.hello
+    assert bound('x') == (n, ('x',)) and reads(o, 'n') == n
+assert reads(text, 'hello')() == 'three!' and reads(text, 'upper')() == 'THREE'
+assert reads(two, 'alone')(5) == (5,) and reads(two, 'ours')() is Derived
+lacks(one, 'none'); lacks(two, 'none'); lacks(small, 'none')
+two.hello = 'own'
+assert reads(two, 'hello') == 'own' and reads(one, 'hello')() == (1, ())
+del two.hello
+assert reads(two, 'hello')() == (2, ())
+two.__dict__['hello'] = 'own too'
+assert reads(two, 'hello') == 'own too'
+two.__dict__.clear(); two.n = 2
+def other(self): return 'other', self.n
+Derived.hello = other
+assert reads(two, 'hello')() == ('other', 2) and reads(one, 'hello')() == (1, ())
+Derived.hello = property(other)
+assert reads(two, 'hello') == ('other', 2)
+del Derived.hello
+assert reads(two, 'hello')() == (2, ())
+Plain.hello = other
+assert reads(two, 'hello')() == ('other', 2) and reads(one, 'hello')() == ('other', 1)
+del Plain.hello
+lacks(one, 'hello'); lacks(two, 'hello')
+Plain.hello = other
+Derived.__getattribute__ = lambda self, name: 'hook ' + name
+assert reads(two, 'hello') == 'hook hello' and reads(one, 'hello')() == ('other', 1)
+del Derived.__getattribute__
+Derived.__getattr__ = lambda self, name: 'else ' + name
+assert reads(two, 'hello')() == ('other', 2) and reads(two, 'none') == 'else none'
+class Later:
+    def hello(self): return 'later'
+two.__class__ = Later
+assert reads(two, 'hello')() == 'later'
+# (Neither the object nor the class's function stays behind.)
+seen = weakref.ref(one), weakref.ref(small)
+counts = sys.getrefcount(other)
+for _ in range(100):
+    api('getattr', one, 'hello'); m.probe(one, 'hello')
+assert abs(sys.getrefcount(other) - counts) <= 1, (sys.getrefcount(other), counts)
+del one, small, bound, o
+gc.collect()
+assert [r() for r in seen] == [None, None]
+f = weakref.ref(other)
+del other, Plain.hello
+gc.collect()
+assert f() is None
+
+# Slices, whose parts are integers, or say that they are.
+class Index:
+    def __init__(self, n): self.n = n
+    def __index__(self):
+        if isinstance(self.n, int): return self.n
+        raise self.n
+big = sys.maxsize
+for parts, first in [
+    ((None, None, None), (0, big, 1)),
+    ((1, 5, 2), (1, 5, 2)),
+    ((None, None, -1), (big, -big - 1, -1)),
+    ((True, 1 << 80, 1 << 80), (1, big, big)),
+    ((-1 << 80, 3, -1 << 80), (-big - 1, 3, -big)),
+    ((Index(2), Index(7), Index(3)), (2, 7, 3)),
+    ((Index(-1 << 70), Index(1 << 70), None), (-big - 1, big, 1)),
+]:
+    for _ in range(3):
+        assert api('unpack', slice(*parts)) == first * 2, (parts, api('unpack', slice(*parts)))
+for parts, kind, text in [
+    ((1, 2, 0), ValueError, 'slice step cannot be zero'),
+    (('a', 2, 1), TypeError, 'slice indices must be integers or None or have an __index__ method'),
+    ((1, 2.5, 1), TypeError, 'slice indices must be integers or None or have an __index__ method'),
+    ((1, Index(KeyError('mine')), 1), KeyError, "'mine'"),
+    ((Index(OSError('it')), 2, 1), OSError, 'it'),
+]:
+    for _ in range(3):
+        try:
+            raise SystemExit(api('unpack', slice(*parts)))
+        except kind as e:
+            assert str(e) == text, (parts, e)
+
+# A slice that C has is what it was for as long as it's kept, and its parts
+# go with it.
+class Part(Index): pass
+kept, refs = [], []
+for i in range(100):
+    part = Part(i)
+    refs.append(weakref.ref(part))
+    s = slice(part, i, [i])
+    api('getattr', s, 'stop')
+    if i % 7 == 0:
+        kept.append(s)
+        api('getattr', s, 'start')
+    del part, s
+gc.collect()
+assert [r() is not None for r in refs] == [i % 7 == 0 for i in range(100)]
+for i, s in zip(range(0, 100, 7), kept):
+    assert get(s, 'start', 'getattr') is refs[i]() and get(s, 'stop', 'getattr') == i
+    assert get(s, 'step', 'getattr') == [i]
+kept.clear(); del s
+gc.collect()
+assert not any(r() for r in refs)
+
+# Sequences of the extension's, which C goes through: to the first
+# IndexError, or a StopIteration, and no further.
+hows = 'fast', 'fast_list', 'fast_tuple'
+for _ in range(3):
+    for how in hows:
+        assert [x.item() for x in api(how, row)] == [0.0, 1.0] and list(api(how, empty)) == []
+        assert type(api(how, row)) is (tuple if how == 'fast_tuple' else list)
+class ByIndex:
+    def __init__(self, end): self.end = end
+    def __getitem__(self, i):
+        if i < 3: return [i]
+        raise self.end
+class Rows(m.Table): pass
+for how in hows:
+    for end in IndexError(), StopIteration():
+        assert list(api(how, ByIndex(end))) == [[0], [1], [2]]
+    try:
+        raise SystemExit(api(how, ByIndex(KeyError('end'))))
+    except KeyError:
+        pass
+    try:
+        raise SystemExit(api(how, m.Row(20)))
+    except ValueError as e:
+        assert str(e) == 'unlucky'
+    for n in 1, None:
+        try:
+            raise SystemExit(api(how, n))
+        except TypeError as e:
+            assert str(e) == ('no sequence' if how == 'fast' else
+                              "'%s' object is not iterable" % type(n).__name__), e
+"#;
+
+/// Types whose instances export their memory say so in their structs, and
+/// whether they want to hear when it's no longer used.
+const BUFFERS_BY_THE_TYPE: &str = r"
+import array, gc, mmap, sys
+
+api = m.api
+
+class Mine(bytearray): pass
+class Map(mmap.mmap): pass
+class Text(bytes): pass
+class Only:
+    def __init__(self): self.b = bytearray(b'12345678')
+    def __buffer__(self, flags): return memoryview(self.b)
+class Both(Only):
+    gone = 0
+    def __release_buffer__(self, view):
+        self.gone += 1
+        view.release()
+def mapped(kind):
+    made = kind(-1, 8)
+    made[:] = b'12345678'
+    return made
+
+data = b'12345678'
+for _ in range(3):
+    for o, viewed in [
+        (bytearray(data), True), (Mine(data), True), (array.array('b', data), True),
+        (mapped(mmap.mmap), True), (mapped(Map), True), (memoryview(data), True),
+        (data, False), (Text(data), False), (Only(), False), (Both(), True),
+    ]:
+        before = sys.getrefcount(o)
+        held = api('holder', o)
+        assert (type(held) is memoryview and held is not o) is viewed, o
+        assert held is o or viewed
+        assert bytes(held) == data == bytes(memoryview(o)) == b''.join([memoryview(o)])
+        if not isinstance(o, Only):
+            assert api('by_slot', o) == data, type(o)
+        del held
+        assert sys.getrefcount(o) == before, type(o)
+    for o in 5, 'text', [1], object(), None:
+        assert api('holder', o) == 'no buffer'
+both = Both()
+api('holder', both)
+assert both.gone == 1, both.gone
+
+# What is held can't be resized or closed.
+for o, change in [
+    (bytearray(data), lambda o: o.extend(b'more')),
+    (Mine(data), lambda o: o.append(1)),
+    (array.array('b', data), lambda o: o.append(1)),
+    (mapped(mmap.mmap), lambda o: o.close()),
+    (mapped(Map), lambda o: o.close()),
+]:
+    held = api('holder', o)
+    try:
+        change(o)
+    except BufferError:
+        pass
+    else:
+        raise AssertionError(type(o))
+    assert bytes(held) == data
+    del held
+    gc.collect()
+    change(o)
+
+# Subclasses of a mapping.
+mine = mapped(Map)
+assert bytes(mine) == data and bytearray(mine) == data and b''.join([mine, mine]) == data * 2
+view = memoryview(mine)
+assert view.obj is mine and view[0] == 49
+view[0] = 50
+assert mine[0] == 50
+view.release()
+mine.close()
+
+for t, gives in [(bytes, False), (bytearray, True), (memoryview, True), (mmap.mmap, True)]:
+    assert hasattr(t, '__buffer__') and hasattr(t, '__release_buffer__') is gives, t
+";
+
 /// The calls that the bridge answers without telling the VM of a change of
 /// sides where they run none of the program's code: they give what they give
 /// where they do.
@@ -6937,6 +7338,8 @@ fn values_that_an_extension_builds_and_keeps() {
         ("what_runs_no_code", WHAT_RUNS_NO_CODE),
         ("answers_without_a_detour", ANSWERS_WITHOUT_A_DETOUR),
         ("attributes_of_classes", ATTRIBUTES_OF_CLASSES),
+        ("attributes_of_objects", ATTRIBUTES_OF_OBJECTS),
+        ("buffers_by_the_type", BUFFERS_BY_THE_TYPE),
         ("attributes_of_a_subclass", ATTRIBUTES_OF_A_SUBCLASS),
         ("what_a_constructor_is_given", WHAT_A_CONSTRUCTOR_IS_GIVEN),
         ("text_that_both_sides_have", TEXT_THAT_BOTH_SIDES_HAVE),

@@ -923,7 +923,7 @@ fn lock_acquire_blocking(lock: &RealLock, me: u64) {
     let _ = acquire_contended(
         || lock.try_acquire(me),
         |w| lock.wait_free(w),
-        |w| take_lock(lock, me, w),
+        |w| lock.take_turn(me, w),
         None,
         false,
     );
@@ -941,7 +941,9 @@ fn lock_acquire_blocking(lock: &RealLock, me: u64) {
 /// released), as CPython's lock hands itself to a waiter of over a
 /// millisecond: a holder that always has the lock when it yields the GIL
 /// can't starve it, because a release with such a waiter keeps the lock
-/// for it (see `RealLock::release`). `deadline` bounds the whole acquire (`false` when it
+/// for it (see `RealLock::release`), once in a while: between those
+/// `take_waiting` says `false` when the lock comes free, and the waiter tries
+/// with the GIL again. `deadline` bounds the whole acquire (`false` when it
 /// passes); `signals` waits in slices on the main thread, running pending
 /// signal handlers between them (CPython's `EINTR` retry loop), and a
 /// handler that raises abandons the acquire.
@@ -953,6 +955,7 @@ fn acquire_contended(
     signals: bool,
 ) -> Result<bool, RuntimeError> {
     let start = Instant::now();
+    let mut first = true;
     loop {
         let mut wait = match deadline {
             Some(dl) => {
@@ -967,8 +970,10 @@ fn acquire_contended(
         if signals {
             wait = Some(wait.map_or(SIGNAL_POLL_SLICE, |w| w.min(SIGNAL_POLL_SLICE)));
         }
-        if start.elapsed() >= HANDOFF_AFTER {
-            if crate::gil::allow_threads_then(|| take_waiting(wait)) {
+        let late = !first && start.elapsed() >= HANDOFF_AFTER;
+        first = false;
+        if late {
+            if crate::gil::allow_threads_then(|| take_waiting(wait)) || try_take() {
                 return Ok(true);
             }
         } else {
@@ -1000,29 +1005,6 @@ fn acquire_contended(
 /// How long a contended acquire waits for its turn before it takes the
 /// lock as soon as it comes free (see [`acquire_contended`]).
 const HANDOFF_AFTER: Duration = Duration::from_millis(5);
-
-/// `lock`'s blocking acquire for `me`, bounded by `wait` (the waiting half
-/// of a contended acquire past its hand-off point).
-fn take_lock(lock: &RealLock, me: u64, wait: Option<Duration>) -> bool {
-    match wait {
-        Some(d) => lock.acquire_timeout(me, d),
-        None => {
-            lock.acquire(me);
-            true
-        }
-    }
-}
-
-/// [`take_lock`] for a reentrant lock.
-fn take_rlock(lock: &RealRLock, me: u64, wait: Option<Duration>) -> bool {
-    match wait {
-        Some(d) => lock.acquire_timeout(me, d),
-        None => {
-            lock.acquire(me);
-            true
-        }
-    }
-}
 
 /// Slice length for the main thread's signal-interruptible wait. Short
 /// enough that a tripped signal is serviced promptly (CPython relies on
@@ -1062,7 +1044,7 @@ fn lock_acquire_interruptible(
     acquire_contended(
         || lock.try_acquire(me),
         |w| lock.wait_free(w),
-        |w| take_lock(lock, me, w),
+        |w| lock.take_turn(me, w),
         timeout.map(|d| Instant::now() + d),
         crate::gil::is_main_thread(),
     )
@@ -1080,7 +1062,7 @@ fn rlock_acquire_interruptible(
     acquire_contended(
         || lock.try_acquire(me),
         |w| lock.wait_free(me, w),
-        |w| take_rlock(lock, me, w),
+        |w| lock.take_turn(me, w),
         timeout.map(|d| Instant::now() + d),
         crate::gil::is_main_thread(),
     )
@@ -1189,7 +1171,7 @@ fn rlock_acquire_blocking(lock: &RealRLock, me: u64) {
     let _ = acquire_contended(
         || lock.try_acquire(me),
         |w| lock.wait_free(me, w),
-        |w| take_rlock(lock, me, w),
+        |w| lock.take_turn(me, w),
         None,
         false,
     );

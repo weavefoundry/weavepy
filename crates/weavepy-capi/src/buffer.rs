@@ -159,6 +159,44 @@ const PYBUF_F_CONTIGUOUS: c_int = 0x0040 | PYBUF_STRIDES;
 const PYBUF_ANY_CONTIGUOUS: c_int = 0x0080 | PYBUF_STRIDES;
 const PYBUF_INDIRECT: c_int = 0x0100 | PYBUF_STRIDES;
 
+/// `PyBuffer_FillInfo` for `exporter`, a `bytes` or an instance of a class over
+/// it whose value is `b`: the value's own bytes, which it has for as long as
+/// the view has the exporter, so that nothing else has to be let go of.
+///
+/// # Safety
+/// `exporter` must be live and `view` writable.
+unsafe fn fill_from_bytes(
+    exporter: *mut PyObject,
+    b: &[u8],
+    view: *mut Py_buffer,
+    flags: c_int,
+) -> c_int {
+    if flags & PYBUF_WRITABLE != 0 {
+        crate::errors::set_buffer_error("Object is not writable.");
+        return -1;
+    }
+    unsafe {
+        let v = &mut *view;
+        crate::object::Py_IncRef(exporter);
+        v.buf = b.as_ptr().cast_mut().cast();
+        v.obj = exporter;
+        v.len = b.len() as PySsizeT;
+        v.readonly = 1;
+        v.itemsize = 1;
+        v.ndim = 1;
+        if flags & PYBUF_FORMAT != 0 {
+            v.format = c"B".as_ptr().cast_mut();
+        }
+        if flags & PYBUF_ND == PYBUF_ND {
+            v.shape = &raw mut v.len;
+        }
+        if flags & PYBUF_STRIDES == PYBUF_STRIDES {
+            v.strides = &raw mut v.itemsize;
+        }
+    }
+    0
+}
+
 /// `PyObject_GetBuffer(exporter, view, flags)` — entry point for
 /// consumers. Returns 0 on success, -1 on error (with a pending
 /// exception installed).
@@ -181,32 +219,7 @@ pub unsafe extern "C" fn PyObject_GetBuffer(
         )
     {
         if let Some(Object::Bytes(b)) = unsafe { crate::peek::value_of(exporter) }.as_deref() {
-            if flags & PYBUF_WRITABLE != 0 {
-                crate::errors::set_buffer_error("Object is not writable.");
-                return -1;
-            }
-            // (`PyBuffer_FillInfo`. The bytes are the exporter's value's,
-            // which has them for as long as the view has the exporter.)
-            unsafe {
-                let v = &mut *view;
-                crate::object::Py_IncRef(exporter);
-                v.buf = b.as_ptr().cast_mut().cast();
-                v.obj = exporter;
-                v.len = b.len() as PySsizeT;
-                v.readonly = 1;
-                v.itemsize = 1;
-                v.ndim = 1;
-                if flags & PYBUF_FORMAT != 0 {
-                    v.format = c"B".as_ptr().cast_mut();
-                }
-                if flags & PYBUF_ND == PYBUF_ND {
-                    v.shape = &raw mut v.len;
-                }
-                if flags & PYBUF_STRIDES == PYBUF_STRIDES {
-                    v.strides = &raw mut v.itemsize;
-                }
-            }
-            return 0;
+            return unsafe { fill_from_bytes(exporter, b, view, flags) };
         }
     }
     if trace {
@@ -296,6 +309,14 @@ pub unsafe extern "C" fn PyObject_GetBuffer(
 
     // 3) Native fallback for built-in bytes-like types.
     let obj = unsafe { crate::object::clone_object(exporter) };
+    if let Object::Instance(inst) = &obj {
+        // (Unless its class has a `__buffer__` of its own.)
+        if let (Some(Object::Bytes(b)), Some(Object::Builtin(_))) =
+            (inst.native.get(), inst.cls().lookup("__buffer__"))
+        {
+            return unsafe { fill_from_bytes(exporter, b, view, flags) };
+        }
+    }
     let rc = fill_native_buffer(exporter, &obj, view, flags);
     if trace {
         let fmt = unsafe {
@@ -316,6 +337,54 @@ pub unsafe extern "C" fn PyObject_GetBuffer(
     rc
 }
 
+/// `bf_getbuffer` of the VM's own types and of classes made in Python.
+#[inline(never)]
+unsafe extern "C" fn own_getbuffer(
+    exporter: *mut PyObject,
+    view: *mut Py_buffer,
+    flags: c_int,
+) -> c_int {
+    unsafe { PyObject_GetBuffer(exporter, view, flags) }
+}
+
+/// Their `bf_releasebuffer`: `PyBuffer_Release` without the exporter, whose
+/// reference the caller lets go of.
+#[inline(never)]
+unsafe extern "C" fn own_releasebuffer(exporter: *mut PyObject, view: *mut Py_buffer) {
+    if view.is_null() || unsafe { (*view).obj }.is_null() {
+        return;
+    }
+    unsafe {
+        crate::object::Py_IncRef(exporter);
+        PyBuffer_Release(view);
+        (*view).obj = exporter;
+    }
+}
+
+/// The `tp_as_buffer` of a type of the VM's, or of a class made in Python,
+/// whose instances export their memory: C code looks there for whether they
+/// do, and whether a view has to be held for as long as the memory is used
+/// (NumPy's `frombuffer`). Nothing here asks these functions, which would ask
+/// back.
+pub(crate) fn own_procs(gives_back: bool) -> *mut std::ffi::c_void {
+    use crate::layout::PyBufferProcs;
+    static PROCS: std::sync::OnceLock<[usize; 2]> = std::sync::OnceLock::new();
+    PROCS.get_or_init(|| {
+        [ptr::null_mut(), own_releasebuffer as *mut std::ffi::c_void].map(|release| {
+            Box::into_raw(Box::new(PyBufferProcs {
+                bf_getbuffer: own_getbuffer as *mut std::ffi::c_void,
+                bf_releasebuffer: release,
+            })) as usize
+        })
+    })[usize::from(gives_back)] as *mut std::ffi::c_void
+}
+
+/// Whether `procs` are those of [`own_procs`].
+#[inline]
+pub(crate) fn are_own(procs: &crate::layout::PyBufferProcs) -> bool {
+    procs.bf_getbuffer == own_getbuffer as *mut std::ffi::c_void
+}
+
 /// The slot that `get` reads from the `tp_as_buffer` of `ty`, or of the first
 /// of its bases that has one (or NULL). CPython's `type_new` inherits it into
 /// subclasses; the C struct of a Python subclass of an exporter
@@ -328,9 +397,10 @@ unsafe fn buffer_slot(
     get: impl Fn(&crate::layout::PyBufferProcs) -> *mut std::ffi::c_void,
 ) -> *mut std::ffi::c_void {
     use crate::layout::PyTypeObjectFull;
+    let own = are_own;
     let of = |ty: *mut PyTypeObjectFull| {
         let procs = unsafe { (*ty).tp_as_buffer.as_ref() };
-        procs.map_or(ptr::null_mut(), &get)
+        procs.filter(|p| !own(p)).map_or(ptr::null_mut(), &get)
     };
     let mut at = ty.cast::<PyTypeObjectFull>();
     while !at.is_null() {
@@ -341,14 +411,9 @@ unsafe fn buffer_slot(
         at = unsafe { (*at).tp_base }.cast();
     }
     // (`class S(str, np.generic)`: the exporter isn't the base whose layout
-    // the instances have. One that comes before it lends its own, as `bytes`
-    // does for `np.bytes_`.)
-    let lends = |ty: *mut PyTypeObjectFull| {
-        use crate::types::{PyByteArray_Type, PyBytes_Type, PyMemoryView_Type};
-        [&PyBytes_Type, &PyByteArray_Type, &PyMemoryView_Type]
-            .iter()
-            .any(|t| std::ptr::eq(ty.cast(), t.as_ptr()))
-    };
+    // the instances have. One of the VM's that comes before it lends its own,
+    // as `bytes` does for `np.bytes_`.)
+    let lends = |ty: *mut PyTypeObjectFull| unsafe { (*ty).tp_as_buffer.as_ref() }.is_some_and(own);
     if ty.is_null() {
         return ptr::null_mut();
     }

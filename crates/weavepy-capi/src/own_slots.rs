@@ -207,6 +207,52 @@ pub(crate) unsafe fn text(o: *mut PyObject, which: CSlot) -> Option<*mut PyObjec
     Some(r)
 }
 
+/// What the slot of `o`'s type for `which`, one of a number's with one
+/// operand, gives: a new reference, or null with the exception set.
+///
+/// # Safety
+/// See [`get_item`].
+#[inline]
+pub(crate) unsafe fn number(o: *mut PyObject, which: CSlot) -> Option<*mut PyObject> {
+    use crate::layout::tpflags::LONG_SUBCLASS;
+    use weavepy_compiler::UnaryKind;
+    let m = unsafe { full(o)?.tp_as_number.as_ref() }?;
+    let slot = match which {
+        CSlot::Int => m.nb_int,
+        CSlot::Index => m.nb_index,
+        CSlot::Float => m.nb_float,
+        CSlot::Abs => m.nb_absolute,
+        CSlot::Unary(UnaryKind::Neg) => m.nb_negative,
+        CSlot::Unary(UnaryKind::Pos) => m.nb_positive,
+        CSlot::Unary(UnaryKind::Invert) => m.nb_invert,
+        _ => return None,
+    };
+    if !unsafe { is_own(o, which, slot) } {
+        return None;
+    }
+    // SAFETY: each is a `unaryfunc`.
+    let f: Unary = unsafe { std::mem::transmute(slot) };
+    let r = unsafe { f(o) };
+    if r.is_null() || !matches!(which, CSlot::Int | CSlot::Index) {
+        return Some(r);
+    }
+    let ty = unsafe { (*r).ob_type };
+    if std::ptr::eq(ty, crate::types::PyLong_Type.as_ptr())
+        || unsafe { (*ty).tp_flags } & LONG_SUBCLASS != 0
+    {
+        return Some(r);
+    }
+    let name = unsafe { crate::object::clone_object(r) }.type_name_owned();
+    unsafe { crate::object::Py_DecRef(r) };
+    let method = if matches!(which, CSlot::Int) {
+        "__int__"
+    } else {
+        "__index__"
+    };
+    crate::errors::set_type_error(format!("{method} returned non-int (type {name})"));
+    Some(std::ptr::null_mut())
+}
+
 /// Whether the number slot `slot` of `o`'s type, for the operator `op`, is
 /// the extension's own.
 ///

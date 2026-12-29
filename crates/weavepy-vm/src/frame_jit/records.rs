@@ -91,6 +91,9 @@ pub(super) enum MethodOp<'a> {
     /// `getattr(obj, name, default)`'s `__getattr__`: an `AttributeError`
     /// is the default.
     GetAttrOr(&'a Object),
+    /// `getattr(obj, name)`'s getter, `__get__` or `__getattr__`: an
+    /// `AttributeError` takes the object and the name.
+    GetAttr(&'a Object, &'a crate::shared_value::SharedStr),
     /// A method load's descriptor `__get__` (`obj.attr(...)`): its result
     /// takes an empty self slot above it.
     Method,
@@ -122,6 +125,7 @@ impl MethodOp<'_> {
             MethodOp::Hash => crate::MethodOp::Hash,
             MethodOp::HasAttr => crate::MethodOp::HasAttr,
             MethodOp::GetAttrOr(d) => crate::MethodOp::GetAttrOr(d.clone()),
+            MethodOp::GetAttr(obj, name) => crate::MethodOp::GetAttr(obj.clone(), name.clone()),
             MethodOp::Method => crate::MethodOp::Method,
             MethodOp::ForIter => crate::MethodOp::ForIter,
             MethodOp::Nothing => crate::MethodOp::Nothing,

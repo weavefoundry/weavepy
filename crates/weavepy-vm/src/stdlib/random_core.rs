@@ -61,6 +61,10 @@ fn random_type() -> Rc<TypeObject> {
     use crate::builtin_types::builtin_types;
     let bt = builtin_types();
     let mut td = DictData::default();
+    td.insert(
+        DictKey(Object::from_static("__module__")),
+        Object::from_static("_random"),
+    );
     for (name, fn_) in [
         (
             "__init__",

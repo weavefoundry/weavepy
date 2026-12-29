@@ -342,9 +342,7 @@ fn run_source_with_options_impl(
             if opts.print_uncaught {
                 let mut interpreter = vm::Interpreter::default();
                 interpreter.apply_run_options(&opts.flags);
-                for p in &opts.extra_path {
-                    interpreter.append_path(p.clone());
-                }
+                interpreter.add_environment_paths(&opts.extra_path);
                 let argv: Vec<String> = if opts.argv.is_empty() {
                     vec![opts.filename.clone()]
                 } else {
@@ -384,9 +382,7 @@ fn run_source_with_options_impl(
     };
     let mut interpreter = vm::Interpreter::default();
     interpreter.apply_run_options(&opts.flags);
-    for p in &opts.extra_path {
-        interpreter.append_path(p.clone());
-    }
+    interpreter.add_environment_paths(&opts.extra_path);
     let argv: Vec<String> = if opts.argv.is_empty() {
         vec![opts.filename.clone()]
     } else {

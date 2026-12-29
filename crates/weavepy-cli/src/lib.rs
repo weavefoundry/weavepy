@@ -1052,7 +1052,7 @@ fn real_main() -> Result<i32> {
     if let Some(lib) = env::var_os("WEAVEPY_CPYTHON_LIB") {
         for part in env::split_paths(&lib) {
             if !part.as_os_str().is_empty() {
-                extra_path.push(part);
+                flags.library_paths.push(part);
             }
         }
     }
@@ -1070,6 +1070,7 @@ fn real_main() -> Result<i32> {
         flags.safe_path = true;
         flags.no_user_site = true;
         extra_path.clear();
+        flags.library_paths.clear();
     }
 
     if let Some(source) = cli.command.clone() {
@@ -1416,6 +1417,7 @@ fn build_flags(cli: &Cli, env: &EnvOverrides) -> InterpreterFlags {
         },
         // Filled in by the `._pth` probe in `main` (RFC 0062 WS5).
         pth_paths: None,
+        library_paths: Vec::new(),
         io_encoding: env.io_encoding.clone(),
         io_errors: env.io_errors.clone(),
         utf8_mode: env.utf8_mode,

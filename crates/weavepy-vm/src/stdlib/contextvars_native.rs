@@ -225,6 +225,54 @@ fn data_of(ctx: &PyInstance) -> Option<Rc<RefCell<DictData>>> {
     }
 }
 
+thread_local! {
+    /// The places that variables last had in a context's mapping, by the
+    /// variable's address (see [`place_of`]).
+    static PLACES: [std::cell::Cell<u32>; 32] = const { [const { std::cell::Cell::new(0) }; 32] };
+}
+
+/// Where `d`, a context's mapping, has the variable `var`. Contexts are copies
+/// of one another, so a variable's place seldom changes: the last one is tried
+/// first, and holds if `var` itself is the key there.
+#[inline]
+fn place_of(d: &DictData, var: &Rc<PyInstance>) -> Option<usize> {
+    let addr = Rc::as_ptr(var) as usize;
+    let is_var = |at: usize| {
+        d.get_index(at)
+            .is_some_and(|(k, _)| matches!(&k.0, Object::Instance(i) if Rc::ptr_eq(i, var)))
+    };
+    let slot = ((addr >> 4) ^ (addr >> 9)) % 32;
+    PLACES.with(|p| {
+        let last = p[slot].get() as usize;
+        if is_var(last) {
+            return Some(last);
+        }
+        let at = d.get_index_of(&DictKey(Object::Instance(var.clone())))?;
+        if let Ok(at) = u32::try_from(at) {
+            p[slot].set(at);
+        }
+        Some(at)
+    })
+}
+
+/// The value of `var` in the thread's current context, if it has one.
+#[inline]
+fn current_value(var: &Rc<PyInstance>) -> Option<Object> {
+    let read = |d: &Rc<RefCell<DictData>>| {
+        let d = d.borrow();
+        let at = place_of(&d, var)?;
+        d.get_index(at).map(|(_, v)| v.clone())
+    };
+    CURRENT.with(|c| match &*c.borrow() {
+        Object::Instance(ctx) => match ctx.slots.borrow().get_hinted(CTX_DATA, "_data") {
+            Some(Object::Dict(d)) => read(d),
+            _ => None,
+        },
+        Object::Dict(d) => read(d),
+        _ => None,
+    })
+}
+
 /// The thread's current context, created (empty) on first use, and
 /// built if it's a [`snapshot`] running unnamed (the run that entered it
 /// finds the `Context` in its place when it leaves).
@@ -619,16 +667,7 @@ fn var_get(args: &[Object]) -> Result<Object, RuntimeError> {
             args.len() - 1
         )));
     }
-    let key = DictKey(args[0].clone());
-    let found = CURRENT.with(|c| {
-        let c = c.borrow();
-        match &*c {
-            Object::Instance(ctx) => data_of(ctx).and_then(|d| d.borrow().get(&key).cloned()),
-            Object::Dict(d) => d.borrow().get(&key).cloned(),
-            _ => None,
-        }
-    });
-    if let Some(v) = found {
+    if let Some(v) = current_value(var) {
         return Ok(v);
     }
     if let Some(d) = args.get(1) {
@@ -679,10 +718,19 @@ fn ctx_store(st: &State, ctx: &PyInstance, var: &Object, value: Option<Object>) 
     let Object::Dict(d) = slot else {
         unreachable!("just stored a dict")
     };
-    let key = DictKey(var.clone());
-    let old = match value {
-        Some(v) => d.borrow_mut().insert(key, v),
-        None => d.borrow_mut().shift_remove(&key),
+    let old = {
+        let mut d = d.borrow_mut();
+        let at = match (&value, var) {
+            (Some(_), Object::Instance(i)) => place_of(&d, i),
+            _ => None,
+        };
+        match (value, at) {
+            (Some(v), Some(at)) => d
+                .get_index_mut(at)
+                .map(|(_, slot)| std::mem::replace(slot, v)),
+            (Some(v), None) => d.insert(DictKey(var.clone()), v),
+            (None, _) => d.shift_remove(&DictKey(var.clone())),
+        }
     };
     drop(slots);
     // (A finalizer the release queues marks the thread's pending work

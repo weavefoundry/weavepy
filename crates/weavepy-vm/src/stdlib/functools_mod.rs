@@ -66,6 +66,15 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             })),
         );
         d.insert(
+            DictKey(Object::from_static("_throw_into")),
+            Object::Builtin(Rc::new(BuiltinFn {
+                name: "_throw_into",
+                binds_instance: false,
+                call: Box::new(throw_into),
+                call_kw: None,
+            })),
+        );
+        d.insert(
             DictKey(Object::from_static("cmp_to_key")),
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "cmp_to_key",
@@ -491,6 +500,26 @@ pub(crate) fn partial_pure_new_kw(
 /// The sentinel parameter list that marks a class whose pure constructor
 /// takes any keywords (see `Interpreter::core_pure_new_kw`).
 pub(crate) static VAR_KEYWORDS: &[&str] = &["**"];
+
+/// `_throw_into(gen, value, traceback)`, for `contextlib` (see
+/// `Interpreter::throw_into`).
+fn throw_into(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [gen, value, traceback] = args else {
+        return Err(type_error(format!(
+            "_throw_into expected 3 arguments, got {}",
+            args.len()
+        )));
+    };
+    let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() else {
+        return Err(crate::error::runtime_error(
+            "_throw_into: no running interpreter",
+        ));
+    };
+    // SAFETY: published by an enclosing VM frame still live on this thread;
+    // the GIL keeps the access exclusive.
+    let interp = unsafe { &mut *ptr };
+    interp.throw_into(gen, value, traceback)
+}
 
 /// A new `partial` instance of `sub` (a subclass of `cls`, the registered
 /// class) over `func`, the stored positionals and keywords, its slots laid

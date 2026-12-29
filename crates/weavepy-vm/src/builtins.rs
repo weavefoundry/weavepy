@@ -8804,20 +8804,8 @@ fn bytes_from_source_obj(src: &Object, type_name: &str) -> Result<Vec<u8>, Runti
                 if let Some(b) = crate::stdlib::ctypes_native::fast::raw_bytes(src, &method) {
                     return Ok(b);
                 }
-                if let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() {
-                    // SAFETY: published by an enclosing VM frame still live on
-                    // this thread; the GIL keeps the access exclusive.
-                    let interp = unsafe { &mut *ptr };
-                    let globals = interp.builtins_dict();
-                    let view = interp.call_object_with_globals(
-                        &method,
-                        &[Object::Int(0)],
-                        &[],
-                        &globals,
-                    )?;
-                    if let Some(bytes) = view.as_bytes_view() {
-                        return Ok(bytes);
-                    }
+                if let Some(view) = lent_view(src, 0) {
+                    return Ok(view?.to_bytes());
                 }
             }
             // C-level buffer protocol: a faithful C instance whose type fills
@@ -19374,28 +19362,8 @@ fn bytes_argview_owned(arg: &Object) -> Result<Vec<u8>, RuntimeError> {
             // PEP 688: an object exposing `__buffer__` works anywhere a
             // bytes-like object is accepted. Reenter the interpreter to
             // call it (CPython's PyObject_GetBuffer slot dispatch).
-            if let Some(method) = crate::instance_method(arg, "__buffer__") {
-                if let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() {
-                    // SAFETY: published by an enclosing VM frame still live
-                    // on this thread; the GIL keeps the access exclusive.
-                    let interp = unsafe { &mut *ptr };
-                    let globals = interp.builtins_dict();
-                    let r = interp.call_object_with_globals(
-                        &method,
-                        &[Object::Int(0)],
-                        &[],
-                        &globals,
-                    )?;
-                    return match &r {
-                        Object::MemoryView(mv) => Ok(mv.to_bytes()),
-                        Object::Bytes(b) => Ok(b.to_vec()),
-                        Object::ByteArray(b) => Ok(b.borrow().clone()),
-                        _ => Err(type_error(format!(
-                            "__buffer__ returned non-buffer of type '{}'",
-                            r.type_name()
-                        ))),
-                    };
-                }
+            if let Some(view) = lent_view(arg, 0) {
+                return Ok(view?.to_bytes());
             }
             // (An `mmap`'s, whose class has no Python `__buffer__`.)
             arg.as_bytes_view().ok_or_else(|| {
@@ -19522,15 +19490,28 @@ pub fn has_buffer_dunder(obj: &Object) -> bool {
 pub const PYBUF_FULL_RO: i64 = 0x13C;
 
 pub fn buffer_exported_view(obj: &Object, flags: i64) -> Option<Rc<crate::object::PyMemoryView>> {
-    let method = crate::instance_method(obj, "__buffer__")?;
+    lent_view(obj, flags)?.ok()
+}
+
+/// A view of what `obj`'s `__buffer__` lends for a request of `flags`, given
+/// back to its `__release_buffer__` once the view and all of its are gone.
+/// `None` for an object whose class has no `__buffer__`.
+pub(crate) fn lent_view(
+    obj: &Object,
+    flags: i64,
+) -> Option<Result<Rc<crate::object::PyMemoryView>, RuntimeError>> {
+    if !matches!(obj, Object::Instance(_)) {
+        return None;
+    }
     let ptr = crate::vm_singletons::current_interpreter_ptr()?;
     // SAFETY: published by an enclosing VM frame still live on this thread;
     // the GIL keeps the access exclusive.
     let interp = unsafe { &mut *ptr };
     let globals = interp.builtins_dict();
-    match interp.call_object_with_globals(&method, &[Object::Int(flags)], &[], &globals) {
-        Ok(Object::MemoryView(mv)) => Some(mv),
-        _ => None,
+    match interp.memoryview_from_object_and_flags(obj, flags, &globals) {
+        Ok(Some(Object::MemoryView(view))) => Some(Ok(view)),
+        Ok(_) => None,
+        Err(e) => Some(Err(e)),
     }
 }
 
@@ -21582,22 +21563,13 @@ fn bytearray_extend(args: &[Object]) -> Result<Object, RuntimeError> {
         b.borrow_mut().extend_from_slice(&bytes);
         return Ok(Object::None);
     }
-    if let Some(method) = crate::instance_method(other, "__buffer__") {
-        if let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() {
-            // SAFETY: published by an enclosing VM frame still live on this
-            // thread; the GIL keeps the access exclusive.
-            let interp = unsafe { &mut *ptr };
-            let globals = interp.builtins_dict();
-            let view =
-                interp.call_object_with_globals(&method, &[Object::Int(0)], &[], &globals)?;
-            if let Some(bytes) = view.as_bytes_view() {
-                if !bytes.is_empty() {
-                    crate::object::bytearray_check_resizable(&b)?;
-                }
-                b.borrow_mut().extend_from_slice(&bytes);
-                return Ok(Object::None);
-            }
+    if let Some(view) = lent_view(other, 0) {
+        let bytes = view?.to_bytes();
+        if !bytes.is_empty() {
+            crate::object::bytearray_check_resizable(&b)?;
         }
+        b.borrow_mut().extend_from_slice(&bytes);
+        return Ok(Object::None);
     } else if let Some(bytes) = other.as_bytes_view() {
         // (An `mmap`'s, which has no Python hook.)
         if !bytes.is_empty() {
@@ -21962,26 +21934,15 @@ fn inst_native_bytearray(obj: &Object) -> Option<crate::sync::Rc<RefCell<Vec<u8>
 fn acquire_writable_view(
     obj: &Object,
 ) -> Result<Option<crate::sync::Rc<crate::object::PyMemoryView>>, RuntimeError> {
-    let Some(method) = crate::instance_method(obj, "__buffer__") else {
-        // (An `mmap`, or an extension's object, such as an array.)
-        return Ok(match b_memoryview(std::slice::from_ref(obj)) {
-            Ok(Object::MemoryView(mv)) => Some(mv),
-            _ => None,
-        });
-    };
-    let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() else {
-        return Ok(None);
-    };
-    // SAFETY: published by an enclosing VM frame still live on this thread;
-    // the GIL keeps the access exclusive.
-    let interp = unsafe { &mut *ptr };
-    let globals = interp.builtins_dict();
     // `inspect.BufferFlags.WRITABLE` is `0x200`; an exporter that can't
     // satisfy a writable request raises, which propagates as CPython's does.
-    let r = interp.call_object_with_globals(&method, &[Object::Int(0x200)], &[], &globals)?;
-    match r {
-        Object::MemoryView(mv) => Ok(Some(mv)),
-        _ => Ok(None),
+    match lent_view(obj, 0x200) {
+        Some(view) => view.map(Some),
+        // (An `mmap`, or an extension's object, such as an array.)
+        None => Ok(match b_memoryview(std::slice::from_ref(obj)) {
+            Ok(Object::MemoryView(mv)) => Some(mv),
+            _ => None,
+        }),
     }
 }
 
@@ -23503,8 +23464,8 @@ fn memoryview_release(args: &[Object]) -> Result<Object, RuntimeError> {
     let inner = mv.release_inner.borrow_mut().take();
     let exporter = mv.exporter.borrow().clone();
     mv.release();
-    if let Some(inner_obj) = inner {
-        pep688_release_hook(&inner_obj, exporter.as_ref())?;
+    if let Some(inner) = inner.and_then(std::sync::Arc::into_inner) {
+        pep688_release_hook(&inner, exporter.as_ref());
     }
     Ok(Object::None)
 }
@@ -23515,19 +23476,20 @@ fn memoryview_release(args: &[Object]) -> Result<Object, RuntimeError> {
 /// carries a native buffer (a `bytearray` subclass), the C base's
 /// releasebuffer runs afterwards, so the view is dead once the hook returns
 /// (`releasebuffer_maybe_call_super`).
-fn pep688_release_hook(inner: &Object, exporter: Option<&Object>) -> Result<(), RuntimeError> {
+/// An exception that the hook raises is reported, not raised.
+pub(crate) fn pep688_release_hook(inner: &Object, exporter: Option<&Object>) {
     let Some(exp @ Object::Instance(inst)) = exporter else {
-        return Ok(());
+        return;
     };
     let Some(hook) = inst.cls().lookup("__release_buffer__") else {
-        return Ok(());
+        return;
     };
     if matches!(hook, Object::Builtin(_)) {
         // Native releasebuffer (plain bytearray & co): drop the export now.
         if let Object::MemoryView(iv) = inner {
             iv.release();
         }
-        return Ok(());
+        return;
     }
     // Python hook: the passed view is export-restricted (CPython's
     // `_Py_MEMORYVIEW_RESTRICTED` — reads work, new exports raise
@@ -23535,9 +23497,9 @@ fn pep688_release_hook(inner: &Object, exporter: Option<&Object>) -> Result<(), 
     if let Object::MemoryView(iv) = inner {
         iv.restricted.set(true);
     }
-    let ptr = crate::vm_singletons::current_interpreter_ptr().ok_or_else(|| {
-        type_error("__release_buffer__ requires a running interpreter".to_owned())
-    })?;
+    let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() else {
+        return;
+    };
     // SAFETY: published by `publish_interpreter_ptr` from a `&mut
     // Interpreter` still on the call stack; the GIL makes this thread's
     // access exclusive.
@@ -23549,7 +23511,13 @@ fn pep688_release_hook(inner: &Object, exporter: Option<&Object>) -> Result<(), 
             iv.release();
         }
     }
-    res.map(|_| ())
+    if let Err(err) = res {
+        let msg = format!(
+            "Exception ignored in __release_buffer__ of {}",
+            inst.cls().name
+        );
+        interp.write_unraisable_msg(&err, &Object::None, &msg, Some(&msg));
+    }
 }
 
 fn memoryview_cast(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {

@@ -99,6 +99,7 @@ pub mod stdlib;
 pub mod stdlib_tree;
 pub mod sync;
 mod text_buf;
+mod text_signatures;
 pub mod thread_registry;
 /// RFC 0032 — tier-2 JIT integration. Present only under the
 /// `jit` feature; the dispatch loop calls into it behind `#[cfg]` gates.
@@ -891,6 +892,9 @@ pub struct InterpreterFlags {
     /// and suppressing every other path source. The CLI parses the
     /// file and pairs this with `no_site`/`safe_path` as CPython does.
     pub pth_paths: Option<Vec<String>>,
+    /// Directories that `sys.path` has after the standard library, as if
+    /// they were a part of it (`WEAVEPY_CPYTHON_LIB`).
+    pub library_paths: Vec<PathBuf>,
     /// PEP 703 / RFC 0076 WS11: `-X gil=N` / `PYTHON_GIL=N` (the CLI
     /// applied the xoption-beats-env precedence). `Some(0)` starts the
     /// experimental free-threaded mode; `None`/`Some(1)` keep the GIL.
@@ -2012,6 +2016,36 @@ impl Interpreter {
         }
     }
 
+    /// Add the directories `dirs`, from `PYTHONPATH`, to `sys.path` ahead of
+    /// the standard library, as CPython does. One that holds a standard
+    /// library itself goes to the end: the VM's own comes first.
+    pub fn add_environment_paths(&self, dirs: &[PathBuf]) {
+        let is_stdlib = |dir: &std::path::Path| {
+            let leaf = std::path::Path::new(dir.file_name().unwrap_or_default());
+            let zipped = leaf.extension() == Some("zip".as_ref())
+                && leaf.to_string_lossy().starts_with("python");
+            zipped || dir.join("os.py").is_file()
+        };
+        let mut at = self
+            .cache
+            .path
+            .borrow()
+            .iter()
+            .position(|p| matches!(p, Object::Str(s) if is_stdlib(std::path::Path::new(&**s))));
+        for dir in dirs {
+            let Some(place) = at.filter(|_| !is_stdlib(dir)) else {
+                self.append_path(dir.clone());
+                continue;
+            };
+            let s = dir.to_string_lossy().into_owned();
+            let mut path = self.cache.path.borrow_mut();
+            if !path_contains(&path, &s) {
+                path.insert(place, Object::from_str(s));
+                at = Some(place + 1);
+            }
+        }
+    }
+
     /// Append a directory to `sys.path`. Idempotent.
     pub fn append_path(&self, dir: impl Into<PathBuf>) {
         let s = dir.into().to_string_lossy().into_owned();
@@ -2036,6 +2070,9 @@ impl Interpreter {
             for entry in entries {
                 path.push(Object::from_str(entry.clone()));
             }
+        }
+        for dir in &flags.library_paths {
+            self.append_path(dir.clone());
         }
         // `-O`/`-OO`: the interpreter-wide optimization level every
         // internal compile (imports, exec/eval, `compile(...,
@@ -3989,6 +4026,18 @@ impl Interpreter {
             let _ = self.emit_runtime_warning(format!(
                 "coroutine method '{method}' of '{qualname}' was never awaited"
             ));
+            return true;
+        }
+        // Memory that nobody views any more (see `object::give_back`).
+        if let Object::MemoryView(owed) = obj {
+            let lent = owed
+                .release_inner
+                .take()
+                .and_then(std::sync::Arc::into_inner);
+            let exporter = owed.exporter.take();
+            if let (Some(lent), Some(exporter)) = (lent, exporter) {
+                builtins::pep688_release_hook(&lent, Some(&exporter));
+            }
             return true;
         }
         let finalize_ran = match obj {
@@ -10327,6 +10376,10 @@ impl Interpreter {
                 Ok(Object::Bool(false))
             }
             (Some(MethodOp::GetAttrOr(d)), Err(e)) if self.is_attribute_error(&e) => Ok(d),
+            (Some(MethodOp::GetAttr(obj, name)), Err(e)) => {
+                self.attr_error_context(&e, &obj, &name);
+                Err(e)
+            }
             (Some(MethodOp::Rest(kind, op, a, b)), Ok(v))
                 if v.is_same(&crate::vm_singletons::not_implemented()) =>
             {
@@ -42650,6 +42703,23 @@ impl Interpreter {
         }
     }
 
+    /// Whether reading an attribute of `cls`'s instances is `object`'s
+    /// `__getattribute__` and nothing else.
+    pub fn reads_plainly(cls: &TypeObject) -> bool {
+        Self::default_getattribute(cls) && cls.lookup("__getattr__").is_none()
+    }
+
+    /// Whether a function that `inst`'s class has as `name` is what a read of
+    /// the attribute binds: the read is `object`'s, and the instance has none
+    /// of that name itself.
+    #[inline]
+    pub fn method_is_of_class(inst: &PyInstance, name: &SharedStr) -> bool {
+        !crate::object::exotic_str_keys_possible()
+            && Self::default_getattribute(inst.cls_raw())
+            // SAFETY: nothing runs meanwhile.
+            && unsafe { inst.attr_peek_has(name, SharedStr::hash_cached(name)) } == Some(false)
+    }
+
     /// Whether `cls`'s `__setattr__` is `object`'s, cached on the class
     /// under its attribute version.
     pub(crate) fn default_setattr(cls: &TypeObject) -> bool {
@@ -43690,16 +43760,29 @@ impl Interpreter {
         name: &Object,
         value: Option<&Object>,
     ) -> Option<Object> {
-        let (Object::Instance(inst), Object::Str(n)) = (obj, name) else {
+        let Object::Str(n) = name else {
             return None;
+        };
+        let inst = match obj {
+            Object::Instance(inst) => inst,
+            Object::Type(cls) => return Self::attr_builtin_of_class(which, cls, n, value),
+            _ => return None,
         };
         if inst.native.get().is_some() || crate::object::exotic_str_keys_possible() {
             return None;
         }
         let cls = inst.cls_raw();
-        let (kind, place, miss) = instance_getattr_found(cls, n)?;
-        if which == AttrBuiltin::Has && matches!(kind, InstGetattrClass::Shadowed) {
-            return Some(Object::Bool(true));
+        let Some((kind, place, miss)) = instance_getattr_found(cls, n) else {
+            return Self::attr_builtin_class(which, obj, inst, n);
+        };
+        if matches!(kind, InstGetattrClass::Shadowed) {
+            match which {
+                AttrBuiltin::Has => return Some(Object::Bool(true)),
+                AttrBuiltin::Get if place == 0 || place == PLACE_NONE => {
+                    return Self::attr_builtin_class(which, obj, inst, n);
+                }
+                _ => {}
+            }
         }
         // An instance whose attributes are a dictionary of their own (`vars`
         // was taken of it, `self.__dict__.update(...)`): asked for the name,
@@ -43707,6 +43790,9 @@ impl Interpreter {
         let slot = matches!(kind, InstGetattrClass::Slot);
         if !slot {
             if let Some(d) = inst.dict.published() {
+                if matches!(kind, InstGetattrClass::Shadowed) {
+                    return Self::attr_builtin_class(which, obj, inst, n);
+                }
                 return Self::attr_builtin_published(which, cls, kind, d, n, value);
             }
         }
@@ -43738,6 +43824,9 @@ impl Interpreter {
                 }
             };
             let Some(v) = v else {
+                if matches!(kind, InstGetattrClass::Shadowed) {
+                    return Self::attr_builtin_class(which, obj, inst, n);
+                }
                 return missing(at);
             };
             return Some(match which {
@@ -43777,6 +43866,238 @@ impl Interpreter {
             }
         }
         Some(Object::None)
+    }
+
+    /// [`Self::attr_builtin_quick`]'s read of a name for which the class of
+    /// `inst`, which `obj` is, has something, where no code runs: a method,
+    /// bound; a static or class method; or a plain value; and before any of
+    /// these what the instance holds itself.
+    fn attr_builtin_class(
+        which: AttrBuiltin,
+        obj: &Object,
+        inst: &PyInstance,
+        name: &SharedStr,
+    ) -> Option<Object> {
+        use ClassEntryKind as K;
+        if which == AttrBuiltin::Set {
+            return None;
+        }
+        let cls = inst.cls_raw();
+        let e = class_entry(cls, name)?;
+        // SAFETY: nothing runs until the value was read.
+        let v = unsafe { class_entry_value(cls, &e) }?;
+        match (e.kind, v) {
+            (K::Property | K::Other, _) => return None,
+            // (Whose own class may have got a `__get__` since.)
+            (K::Instance, Object::Instance(i))
+                if e.gets || e.data || i.cls_raw().attr_version.peek().key() != e.dver =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+        if which == AttrBuiltin::Has {
+            return Some(Object::Bool(true));
+        }
+        if let Some(own) = instance_own_attr(inst, name, &e)? {
+            // (Its place among the class's shared names, for the next read.)
+            if matches!(e.kind, K::Function | K::Value) && inst.dict.published().is_none() {
+                let known = instance_getattr_entry(cls, name);
+                if known.is_none() {
+                    note_instance_getattr(cls, name, InstGetattrClass::Shadowed);
+                }
+                if known.is_none_or(|(_, place)| place == 0) {
+                    note_instance_getattr_place(cls, name, inst);
+                }
+            }
+            return Some(own);
+        }
+        Some(match (e.kind, v) {
+            (K::Function, Object::Function(_)) => {
+                Object::BoundMethod(Rc::new(BoundMethod::new(obj.clone(), v.clone())))
+            }
+            (K::ClassMethod, Object::ClassMethod(w)) => match w.func() {
+                f @ Object::Function(_) => Object::BoundMethod(Rc::new(BoundMethod::py_method(
+                    Object::Type(inst.cls()),
+                    f,
+                ))),
+                _ => return None,
+            },
+            (K::StaticMethod, Object::StaticMethod(w)) => match w.func() {
+                f @ (Object::Function(_) | Object::Builtin(_)) => f,
+                _ => return None,
+            },
+            (K::Value | K::Instance, v) => v.clone(),
+            _ => return None,
+        })
+    }
+
+    /// [`Self::attr_builtin_quick`]'s read of the class `cls`'s own attribute,
+    /// as [`Self::leaf_getattr_parts`] answers it.
+    fn attr_builtin_of_class(
+        which: AttrBuiltin,
+        cls: &Rc<TypeObject>,
+        name: &SharedStr,
+        value: Option<&Object>,
+    ) -> Option<Object> {
+        if name.starts_with("__") || crate::object::exotic_str_keys_possible() {
+            return None;
+        }
+        match which {
+            AttrBuiltin::Get => Self::leaf_type_getattr_memo(cls, name, value),
+            AttrBuiltin::Has => {
+                match Self::leaf_type_getattr_memo(cls, name, Some(&Object::Unbound))? {
+                    Object::Unbound => Some(Object::Bool(false)),
+                    v => {
+                        drop(v);
+                        Some(Object::Bool(true))
+                    }
+                }
+            }
+            AttrBuiltin::Set => None,
+        }
+    }
+
+    /// The Python function that decides `getattr(inst, name)`,
+    /// `hasattr(inst, name)` or `setattr(inst, name, value)`, where that is a
+    /// property's or another descriptor's, or the class's own `__setattr__`.
+    /// `None` for any other name. (A class's `__getattr__`, which an
+    /// `AttributeError` of a getter's goes on to, is the caller's to ask for.)
+    pub(crate) fn attr_code(
+        which: AttrBuiltin,
+        inst: &PyInstance,
+        name: &SharedStr,
+    ) -> Option<AttrCode> {
+        use ClassEntryKind as K;
+        if inst.native.get().is_some() || crate::object::exotic_str_keys_possible() {
+            return None;
+        }
+        let cls = inst.cls_raw();
+        let set = which == AttrBuiltin::Set;
+        if set && !Self::default_setattr(cls) {
+            if cls.native_kind.get() != 0 {
+                return None;
+            }
+            return Self::instance_dunder_function(
+                inst,
+                crate::types::AttrKey::vm(crate::types::vm_key::SETATTR_FN),
+                "__setattr__",
+            )
+            .map(AttrCode::StoreHook);
+        }
+        let e = class_entry(cls, name)?;
+        // SAFETY: nothing runs until the function was read.
+        let v = unsafe { class_entry_value(cls, &e) }?;
+        match (e.kind, v) {
+            (K::Property, Object::Property(p)) => {
+                let f = if set { &p.fset } else { &p.fget };
+                // SAFETY: a read under the GIL, cloned before anything runs.
+                match unsafe { &*f.as_ptr() } {
+                    Object::Function(f) if set => Some(AttrCode::Setter(f.clone())),
+                    Object::Function(f) => Some(AttrCode::Getter(f.clone())),
+                    _ => None,
+                }
+            }
+            (K::Instance, Object::Instance(d)) => {
+                if d.cls_raw().attr_version.peek().key() != e.dver {
+                    return None;
+                }
+                if set {
+                    if !e.data {
+                        return None;
+                    }
+                    let f = Self::instance_dunder_function(
+                        d,
+                        crate::types::AttrKey::vm(crate::types::vm_key::SET_FN),
+                        "__set__",
+                    )?;
+                    return Some(AttrCode::Set(f, v.clone()));
+                }
+                // (An instance's own attribute comes before a descriptor that
+                // only gets.)
+                if !e.gets || !e.data && instance_own_attr(inst, name, &e)?.is_some() {
+                    return None;
+                }
+                let f = Self::instance_dunder_function(
+                    d,
+                    crate::types::AttrKey::vm(crate::types::vm_key::GET_FN),
+                    "__get__",
+                )?;
+                Some(AttrCode::Get(f, v.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// `getattr(obj, name)` where a Python function decides it (see
+    /// [`Self::attr_code`]), that function called: `None` for any other,
+    /// nothing done.
+    #[cfg(feature = "jit")]
+    fn getattr_by_code(
+        &mut self,
+        obj: &Object,
+        name: &Object,
+    ) -> Option<Result<Object, RuntimeError>> {
+        let (Object::Instance(inst), Object::Str(n)) = (obj, name) else {
+            return None;
+        };
+        let (f, descr) = match Self::attr_code(AttrBuiltin::Get, inst, n)? {
+            AttrCode::Getter(f) => (f, None),
+            AttrCode::Get(f, d) => (f, Some(d)),
+            _ => return None,
+        };
+        let r = self.hooked_get(obj, n, &f, descr);
+        if let Err(e) = &r {
+            self.attr_error_context(e, obj, n);
+        }
+        Some(r)
+    }
+
+    /// `f(obj, value)` of a property's setter that only stores (a warm effect
+    /// leaf, `self._v = v`), evaluated in place: `false`, nothing done, for
+    /// any other.
+    fn effect_setter(&self, f: &Rc<PyFunction>, obj: &Object, value: &Object) -> bool {
+        // SAFETY: a read of the function's code under the GIL.
+        let code = unsafe { &*f.code.as_ptr() };
+        if code.arg_count != 2 || !code_is_effect_leaf(code) || !pure_leaf_warm(code) {
+            return false;
+        }
+        let ptrs = [std::ptr::from_ref(obj), std::ptr::from_ref(value)];
+        // (Its result is dropped: `setattr` answers `None`.)
+        self.pure_leaf_call(code, f, &ptrs, true, 0).is_some()
+    }
+
+    /// `setattr(obj, name, value)` where a Python function does it, likewise.
+    #[cfg(feature = "jit")]
+    fn setattr_by_code(
+        &mut self,
+        obj: &Object,
+        name: &Object,
+        value: &Object,
+    ) -> Option<Result<(), RuntimeError>> {
+        let (Object::Instance(inst), Object::Str(n)) = (obj, name) else {
+            return None;
+        };
+        let (f, first, second) = match Self::attr_code(AttrBuiltin::Set, inst, n)? {
+            AttrCode::Setter(f) => {
+                if self.effect_setter(&f, obj, value) {
+                    return Some(Ok(()));
+                }
+                let r = match self.lean_callback(&f, [obj.clone(), value.clone()]) {
+                    Ok(r) => r,
+                    Err(args) => self.call_python(&f, &args, &[]),
+                };
+                return Some(r.map(|v| self.release(v)));
+            }
+            AttrCode::Set(f, d) => (f, d, obj.clone()),
+            AttrCode::StoreHook(f) => (f, obj.clone(), name.clone()),
+            _ => return None,
+        };
+        let r = match self.lean_callback(&f, [first, second, value.clone()]) {
+            Ok(r) => r,
+            Err(args) => self.call_python(&f, &args, &[]),
+        };
+        Some(r.map(|v| self.release(v)))
     }
 
     /// [`Self::attr_builtin_quick`]'s read of an instance of `cls`, which
@@ -44689,6 +45010,24 @@ impl Interpreter {
         }
     }
 
+    /// The sequence that `it`, an iterator by index (`PySeqIter_New`), goes
+    /// through, and the index it's at. `None` for anything else, and for one
+    /// that has ended.
+    pub fn seqiter_source(it: &Object) -> Option<(Object, i64)> {
+        let Object::Instance(inst) = it else {
+            return None;
+        };
+        if seqiter_kind(inst)? || crate::trace::any_watchers_active() {
+            return None;
+        }
+        let slots = inst.slots.try_borrow().ok()?;
+        let seq = slots.get_hinted(0, "_seq")?.clone();
+        let Object::Int(i) = *slots.get_hinted(1, "_index")? else {
+            return None;
+        };
+        (!matches!(seq, Object::None)).then_some((seq, i))
+    }
+
     /// `next(it)` or `next(it, default)` (the builtin's leaf operands) of
     /// an instance whose class's `__next__` is a registered native leaf or
     /// a warm frameless Python leaf, stepped as `FOR_ITER` steps it (see
@@ -45236,7 +45575,10 @@ impl Interpreter {
         if args.len() > 3 {
             return None;
         }
-        Self::leaf_getattr_parts(args.first()?, args.get(1)?, args.get(2), false).map(Ok)
+        let (obj, name, default) = (args.first()?, args.get(1)?, args.get(2));
+        Self::attr_builtin_quick(AttrBuiltin::Get, obj, name, default)
+            .or_else(|| Self::leaf_getattr_parts(obj, name, default, false))
+            .map(Ok)
     }
 
     /// `getattr(obj, name[, default])` of a property whose getter is a
@@ -55033,7 +55375,7 @@ impl Interpreter {
     /// getters) — with `.name`/`.obj` for the "Did you mean" machinery,
     /// provided neither is already set (`set_attribute_error_context` in
     /// Objects/object.c): `err`, out of the read of `obj.name`.
-    fn attr_error_context(&self, err: &RuntimeError, obj: &Object, name: &str) {
+    pub(crate) fn attr_error_context(&self, err: &RuntimeError, obj: &Object, name: &str) {
         if !self.is_attribute_error(err) {
             return;
         }
@@ -56189,9 +56531,15 @@ impl Interpreter {
                     if builtin_text_signature_for(obj, b.name)
                         .is_some_and(|s| s.starts_with("($module"))
                     {
-                        if let Some(module) =
-                            crate::descr_registry::module_of(obj).and_then(|m| self.cache.get(m))
-                        {
+                        let known = crate::descr_registry::module_of(obj).or_else(|| {
+                            let key = crate::object::StrKey(builtin_docs_key(b.name));
+                            let own = matches!(
+                                self.builtins.borrow().get(&key),
+                                Some(Object::Builtin(entry)) if Rc::ptr_eq(entry, b)
+                            );
+                            own.then_some("builtins")
+                        });
+                        if let Some(module) = known.and_then(|m| self.cache.get(m)) {
                             return Ok(module);
                         }
                     }
@@ -56378,6 +56726,14 @@ impl Interpreter {
                         }
                         if let Some(sig) = builtin_text_signature(b.name) {
                             return Ok(Object::from_static(sig));
+                        }
+                        let own = |t: &&Rc<TypeObject>| {
+                            t.dict.borrow().contains_key(&crate::object::StrKey(mname))
+                        };
+                        if let Some(ty) = mro.iter().find(own) {
+                            if let Some(sig) = crate::text_signatures::of_method(ty, mname) {
+                                return Ok(Object::from_static(sig));
+                            }
                         }
                     }
                     self.load_attr(&bm.function, name)
@@ -61025,11 +61381,9 @@ impl Interpreter {
                     return self.do_int_call(&[native], globals);
                 }
                 // Buffer protocol (PEP 688) — e.g. `int(array('B', b'42'))`.
-                if let Some(method) = instance_method(other, "__buffer__") {
-                    let view = self.call(&method, &[Object::Int(0)], &[], globals)?;
-                    if let Some(bytes) = view.as_bytes_view() {
-                        return builtins::b_int_compat(&[Object::Bytes(SharedSlice::from(bytes))]);
-                    }
+                if let Some(Ok(view)) = builtins::lent_view(other, 0) {
+                    let bytes = SharedSlice::from(view.to_bytes());
+                    return builtins::b_int_compat(&[Object::Bytes(bytes)]);
                 }
                 Err(type_error(format!(
                     "int() argument must be a string, a bytes-like object or a real number, not '{}'",
@@ -61173,11 +61527,9 @@ impl Interpreter {
                 // CPython's `PyFloat_FromString` accepts any object exposing
                 // the buffer protocol (e.g. `array.array`); honour PEP 688's
                 // `__buffer__` and parse the bytes as a float literal.
-                if let Some(method) = instance_method(other, "__buffer__") {
-                    let view = self.call(&method, &[Object::Int(0)], &[], globals)?;
-                    if let Some(bytes) = view.as_bytes_view() {
-                        return builtins::b_float_compat(&[Object::Bytes(SharedSlice::from(bytes))]);
-                    }
+                if let Some(Ok(view)) = builtins::lent_view(other, 0) {
+                    let bytes = SharedSlice::from(view.to_bytes());
+                    return builtins::b_float_compat(&[Object::Bytes(bytes)]);
                 }
                 Err(type_error(format!(
                     "float() argument must be a string or a real number, not '{}'",
@@ -61276,7 +61628,8 @@ impl Interpreter {
             // CPython's `picklebuf_getbuf` copies the stored `Py_buffer`,
             // so `memoryview(pb).release()` leaves `pb` usable.
             if !delegates {
-                nv.release_inner.replace(Some(view.clone()));
+                nv.release_inner
+                    .replace(Some(std::sync::Arc::new(view.clone())));
             }
             if let Some(exp) = &exporter {
                 nv.exporter.replace(Some(exp.clone()));
@@ -64610,6 +64963,13 @@ impl Interpreter {
                 ))),
             };
         }
+        #[cfg(feature = "jit")]
+        if let Some(r) = self.getattr_by_code(&args[0], &args[1]) {
+            return match r {
+                Err(e) if args.len() >= 3 && self.is_attribute_error(&e) => Ok(args[2].clone()),
+                r => r,
+            };
+        }
         if args.len() < 3 {
             return self.load_attr(&args[0], &name);
         }
@@ -64836,6 +65196,17 @@ impl Interpreter {
             return Ok(Object::Bool(
                 crate::builtins::wstr_attr_get(&args[0], &args[1]).is_some(),
             ));
+        }
+        #[cfg(feature = "jit")]
+        if let Some(r) = self.getattr_by_code(&args[0], &args[1]) {
+            return match r {
+                Ok(v) => {
+                    self.release(v);
+                    Ok(Object::Bool(true))
+                }
+                Err(e) if self.is_attribute_error(&e) => Ok(Object::Bool(false)),
+                Err(e) => Err(e),
+            };
         }
         // A method the class supplies, found by an earlier read under the
         // class's current version: present, with no bound method made.
@@ -67819,6 +68190,8 @@ impl Interpreter {
                         Object::Coroutine(_) => Err(type_error("__await__() returned a coroutine")),
                         Object::Iter(_) | Object::LazyIter(_) | Object::Generator(_) => Ok(it),
                         Object::Instance(_) if instance_method(&it, "__next__").is_some() => Ok(it),
+                        // (An extension's own iterator.)
+                        Object::Foreign(_) if self.load_attr(&it, "__next__").is_ok() => Ok(it),
                         other => Err(type_error(format!(
                             "__await__() returned non-iterator of type '{}'",
                             other.type_name_owned()
@@ -69754,6 +70127,69 @@ impl Interpreter {
             }
             other => other,
         }
+    }
+
+    /// `contextlib`'s `_GeneratorContextManager.__exit__` with an exception:
+    /// `gen.throw(value)`, and what comes of it. `True` when the generator
+    /// ended, which suppresses the exception; `False` when `value` came out
+    /// again, with the traceback it had; `None` when the generator yielded once
+    /// more; and any other exception is raised. (In Python three `except`
+    /// clauses sort these out, at twice the price of the throw.)
+    pub(crate) fn throw_into(
+        &mut self,
+        gen: &Object,
+        value: &Object,
+        traceback: &Object,
+    ) -> Result<Object, RuntimeError> {
+        let bt = crate::builtin_types::builtin_types();
+        let r = match (gen, value) {
+            (Object::Generator(g), Object::Instance(i))
+                if i.cls_raw().is_subclass_of(&bt.base_exception) =>
+            {
+                self.generator_throw(&g.clone(), PyException::new(value.clone()))
+            }
+            _ => {
+                let throw = self.load_attr(gen, "throw")?;
+                let globals = self.builtins.clone();
+                self.call(&throw, std::slice::from_ref(value), &[], &globals)
+            }
+        };
+        let e = match r {
+            Ok(v) => {
+                self.release(v);
+                return Ok(Object::None);
+            }
+            Err(RuntimeError::PyException(e)) => e,
+            Err(other) => return Err(other),
+        };
+        let Object::Instance(raised) = &e.instance else {
+            return Err(RuntimeError::PyException(e));
+        };
+        let same = e.instance.is_same(value);
+        if raised.cls_raw().is_subclass_of(&bt.stop_iteration) {
+            return Ok(Object::Bool(!same));
+        }
+        // (A `StopIteration` that was thrown in leaves a generator as the
+        // cause of a `RuntimeError`, by PEP 479.)
+        let wrapped = !same
+            && raised.cls_raw().is_subclass_of(&bt.runtime_error)
+            && crate::builtin_types::instance_is_subclass(value, &bt.stop_iteration)
+            && match &e.cause {
+                Some(cause) => cause.instance.is_same(value),
+                None => raised
+                    .slot_get("__cause__")
+                    .is_some_and(|c| c.is_same(value)),
+            };
+        if !same && !wrapped {
+            return Err(RuntimeError::PyException(e));
+        }
+        if same {
+            Self::sync_exc_attrs(&e);
+        }
+        if let Object::Instance(i) = value {
+            i.slot_set("__traceback__", traceback.clone());
+        }
+        Ok(Object::Bool(false))
     }
 
     /// PEP 479. A `StopIteration` raised inside (and escaping) the body
@@ -77958,6 +78394,7 @@ impl Interpreter {
             let module_ty = builtin_types().module_.clone();
             if old_cls.is_subclass_of(&module_ty) && new_cls.is_subclass_of(&module_ty) {
                 inst.set_cls(new_cls.clone());
+                crate::foreign::class_changed(obj);
                 crate::rare_events::bump(crate::rare_events::SET_CLASS);
                 return Ok(());
             }
@@ -77974,6 +78411,7 @@ impl Interpreter {
                 )));
             }
             inst.set_cls(new_cls.clone());
+            crate::foreign::class_changed(obj);
             crate::rare_events::bump(crate::rare_events::SET_CLASS);
             return Ok(());
         }
@@ -79897,8 +80335,9 @@ impl Interpreter {
     fn do_setattr_call(&mut self, args: &[Object]) -> Result<Object, RuntimeError> {
         // (An exact str names the attribute without a copy.)
         if let Object::Str(s) = &args[1] {
-            if self.setattr_leaf_setter(&args[0], s.as_str(), &args[2]) {
-                return Ok(Object::None);
+            #[cfg(feature = "jit")]
+            if let Some(r) = self.setattr_by_code(&args[0], &args[1], &args[2]) {
+                return r.map(|()| Object::None);
             }
             self.store_attr(&args[0], s.as_str(), args[2].clone())?;
             return Ok(Object::None);
@@ -79916,48 +80355,6 @@ impl Interpreter {
         }
         self.store_attr(&args[0], &name, args[2].clone())?;
         Ok(Object::None)
-    }
-
-    /// `setattr(obj, name, value)` of a plain instance whose class's
-    /// attribute `name` is a property with a Python setter that is a warm
-    /// effect leaf (`self._v = v`): the setter evaluated in place, as a
-    /// compiled `obj.v = value` runs it, where the store went through the
-    /// class's lookup to a framed call (2,700 instructions against
-    /// CPython's 1,070). `false` (nothing run) for anything else.
-    fn setattr_leaf_setter(&self, obj: &Object, name: &str, value: &Object) -> bool {
-        let Object::Instance(inst) = obj else {
-            return false;
-        };
-        let cls = inst.cls_raw();
-        if cls.native_kind.get() != 0
-            || crate::object::exotic_str_keys_possible()
-            || !Self::default_setattr(cls)
-        {
-            return false;
-        }
-        let Some(Object::Property(prop)) = cls.lookup(name) else {
-            return false;
-        };
-        // SAFETY: GIL-serialized raw read of the setter cell; the clone is
-        // taken before anything else runs.
-        let Object::Function(f) = (unsafe { &*prop.fset.as_ptr() }).clone() else {
-            return false;
-        };
-        // SAFETY: GIL-serialized raw read of the function's code cell.
-        let code = unsafe { &*f.code.as_ptr() };
-        if code.arg_count != 2 || !code_is_effect_leaf(code) || !pure_leaf_warm(code) {
-            return false;
-        }
-        let ptrs = [std::ptr::from_ref(obj), std::ptr::from_ref(value)];
-        match self.pure_leaf_call(code, &f, &ptrs, true, 0) {
-            Some(Object::None) => true,
-            Some(v) => {
-                // (A setter's result is dropped: `setattr` answers None.)
-                drop(v);
-                true
-            }
-            None => false,
-        }
     }
 
     /// `delattr(obj, name)`, as [`Self::do_setattr_call`] stores.
@@ -85087,7 +85484,11 @@ impl Interpreter {
             ))
         });
 
-        let new_fn = cls.lookup("__new__");
+        // (Of the bases, the one whose layout the instances have makes them,
+        // even where another's `__new__` comes first.)
+        let maker = crate::types::made_by_layout(cls);
+        let made = maker.as_ref().unwrap_or(cls);
+        let new_fn = made.lookup("__new__");
         // The default allocator is stored raw in CPython fashion
         // (`vars(object)['__new__']` is the bare PyCFunction) and is
         // recognized *by identity* — several real constructing builtins
@@ -85104,7 +85505,7 @@ impl Interpreter {
         // `object` or a built-in type.
         let provider_is_builtin = {
             let mut trusted = true;
-            for ty in cls.mro.borrow().iter() {
+            for ty in made.mro.borrow().iter() {
                 if ty
                     .dict
                     .borrow()
@@ -88036,12 +88437,15 @@ impl Interpreter {
     /// that a setter which only stores makes, and runs nothing else. `false`,
     /// with nothing done, for any other.
     pub fn store_attr_quick(&self, obj: &Object, name: &Object, value: &Object) -> bool {
-        let (Object::Instance(_), Object::Str(key)) = (obj, name) else {
+        let (Object::Instance(inst), Object::Str(key)) = (obj, name) else {
             return false;
         };
         let args = [obj.clone(), name.clone(), value.clone()];
         matches!(Self::leaf_setattr(&args), Some(Ok(_)))
-            || self.setattr_leaf_setter(obj, key, value)
+            || matches!(
+                Self::attr_code(AttrBuiltin::Set, inst, key),
+                Some(AttrCode::Setter(f)) if self.effect_setter(&f, obj, value)
+            )
     }
 
     /// The setter of `cls`'s descriptor for `name`, a string, where a store in
@@ -100217,6 +100621,9 @@ pub(crate) enum MethodOp {
     /// `getattr(obj, name, default)`'s Python `__getattr__`: an
     /// `AttributeError` it raises is the default.
     GetAttrOr(Object),
+    /// `getattr(obj, name)`'s Python getter or hook: an `AttributeError` it
+    /// raises takes the object and the name, as the full read's does.
+    GetAttr(Object, SharedStr),
     /// A method load's Python descriptor `__get__` (`obj.attr(...)`, see
     /// `frame_jit::method_descr`): its result takes an empty self slot
     /// above it, as the load leaves a value that isn't a plain method.
@@ -104661,6 +105068,247 @@ fn note_instance_setattr_place(cls: &TypeObject, name: &str, inst: &PyInstance) 
     });
 }
 
+/// What a class's entry under a name is to a read or a store of an instance's
+/// attribute of that name (see [`class_entry`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClassEntryKind {
+    /// A Python function, which binds the instance.
+    Function,
+    /// A `classmethod`.
+    ClassMethod,
+    /// A `staticmethod`.
+    StaticMethod,
+    /// A value that no read binds.
+    Value,
+    /// A `property`.
+    Property,
+    /// An instance of a Python class: see [`ClassEntry::gets`].
+    Instance,
+    /// Nothing, or what only the full path answers for.
+    Other,
+}
+
+/// One [`CLASS_ENTRY_MEMO`] answer: the class's version and the name (as
+/// [`InstGetattrEntry`] has them), and the entry's place on the class's MRO.
+/// The entry is read from there each time, so the memo keeps nothing alive.
+#[derive(Clone, Copy)]
+struct ClassEntry {
+    ver: u64,
+    words: [u64; 2],
+    /// An [`ClassEntryKind::Instance`]'s class's version, for which the next
+    /// two hold.
+    dver: u64,
+    dict_idx: u32,
+    /// How many of the class's shared instance names come before this one: an
+    /// instance with no more values than that lacks it.
+    before: u32,
+    mro_idx: u16,
+    len: u8,
+    kind: ClassEntryKind,
+    /// Whether that instance's class has a `__get__`.
+    gets: bool,
+    /// Whether it has a `__set__` or a `__delete__`, and so comes before the
+    /// instance's own attributes.
+    data: bool,
+}
+
+/// Entries of [`CLASS_ENTRY_MEMO`].
+const CLASS_ENTRY_SLOTS: usize = 256;
+
+thread_local! {
+    /// [`class_entry`]'s answers by class version and name: what
+    /// `getattr(obj, name)`, `hasattr` and `setattr` with names that change
+    /// (a serializer's fields, an ORM's columns) ask of the same class again
+    /// and again. (As [`INST_GETATTR_MEMO`], which answers for names that the
+    /// class has no part in.)
+    static CLASS_ENTRY_MEMO: [std::cell::Cell<ClassEntry>; CLASS_ENTRY_SLOTS] = const {
+        [const {
+            std::cell::Cell::new(ClassEntry {
+                ver: 0,
+                words: [0; 2],
+                dver: 0,
+                dict_idx: 0,
+                before: 0,
+                mro_idx: 0,
+                len: 0,
+                kind: ClassEntryKind::Other,
+                gets: false,
+                data: false,
+            })
+        }; CLASS_ENTRY_SLOTS]
+    };
+}
+
+/// What `cls` holds for `name`, where its instances' attributes are read by
+/// `object.__getattribute__`: `None` for nothing, and for anything that only
+/// the full path answers for. Runs no code.
+#[inline]
+fn class_entry(cls: &TypeObject, name: &SharedStr) -> Option<ClassEntry> {
+    let ver = cls.attr_version.peek().key();
+    if ver == 0 || crate::capi_watchers::types_active() {
+        return None;
+    }
+    let (words, len) = inst_getattr_key(name)?;
+    let at = inst_getattr_slot(ver, &words) % CLASS_ENTRY_SLOTS;
+    let e = CLASS_ENTRY_MEMO.try_with(|m| m[at].get()).ok()?;
+    let e = if e.ver == ver && e.len == len && e.words == words {
+        e
+    } else {
+        class_entry_found(cls, name)?
+    };
+    (e.kind != ClassEntryKind::Other).then_some(e)
+}
+
+/// [`class_entry`] past the memo, which holds the answer from then on.
+#[cold]
+#[inline(never)]
+fn class_entry_found(cls: &TypeObject, name: &SharedStr) -> Option<ClassEntry> {
+    use ClassEntryKind as K;
+    if crate::object::exotic_str_keys_possible() {
+        return None;
+    }
+    let (words, len) = inst_getattr_key(name)?;
+    let ver = cls.attr_version.get();
+    let mut e = ClassEntry {
+        ver,
+        words,
+        dver: 0,
+        dict_idx: 0,
+        before: 0,
+        mro_idx: 0,
+        len,
+        kind: K::Other,
+        gets: false,
+        data: false,
+    };
+    let plain = !name.starts_with("__")
+        && cls.native_kind.get() == 0
+        && !cls.flags.is_exception
+        && !cls.is_super_proxy_type()
+        && Interpreter::default_getattribute(cls);
+    let found = if plain { cls.lookup(name) } else { None };
+    if let Some(v) = &found {
+        let kind = match v {
+            Object::Function(_) => K::Function,
+            Object::ClassMethod(_) => K::ClassMethod,
+            Object::StaticMethod(_) => K::StaticMethod,
+            Object::Property(p) if !crate::stdlib::os::struct_seq_field_descr(name, p) => {
+                K::Property
+            }
+            Object::None
+            | Object::Bool(_)
+            | Object::Int(_)
+            | Object::Long(_)
+            | Object::Float(_)
+            | Object::Str(_)
+            | Object::Bytes(_)
+            | Object::Tuple(_)
+            | Object::List(_)
+            | Object::Dict(_)
+            | Object::Set(_)
+            | Object::FrozenSet(_) => K::Value,
+            // (A class whose metaclass defines `__get__` is a descriptor.)
+            Object::Type(t) if Interpreter::plain_metaclass(t) => K::Value,
+            Object::Instance(i)
+                if crate::stdlib::collections_native::tuplegetter_index(i).is_none() =>
+            {
+                let of = i.cls_raw();
+                e.dver = of.attr_version.get();
+                e.gets = of.lookup("__get__").is_some();
+                e.data = of.dunder(crate::types::Dunder::Set).present()
+                    || of.dunder(crate::types::Dunder::Delete).present();
+                K::Instance
+            }
+            _ => K::Other,
+        };
+        if kind != K::Other {
+            if let Some(bits) = class_entry_at(cls, name, v) {
+                if let Ok(mro_idx) = u16::try_from(bits >> 32) {
+                    e.mro_idx = mro_idx;
+                    e.dict_idx = bits as u32;
+                    e.kind = kind;
+                }
+            }
+        }
+        e.before = class_names_before(cls, name);
+    }
+    let at = inst_getattr_slot(ver, &words) % CLASS_ENTRY_SLOTS;
+    let _ = CLASS_ENTRY_MEMO.try_with(|m| m[at].set(e));
+    Some(e)
+}
+
+/// How many of `cls`'s shared instance names come before `name` (all of them,
+/// for a name that isn't one).
+fn class_names_before(cls: &TypeObject, name: &SharedStr) -> u32 {
+    cls.shared_keys.get().map_or(0, |keys| {
+        u32::try_from(keys.names_before(name, SharedStr::hash_cached(name))).unwrap_or(0)
+    })
+}
+
+/// The value that `e`, found for `cls` at its present version, stands for.
+///
+/// # Safety
+///
+/// Nothing runs, and the class isn't changed, while the result is in use.
+#[inline]
+unsafe fn class_entry_value<'a>(cls: &'a TypeObject, e: &ClassEntry) -> Option<&'a Object> {
+    // SAFETY: the caller's contract.
+    let mro = unsafe { cls.mro.peek() }?;
+    // SAFETY: as above.
+    let d = unsafe { mro.get(e.mro_idx as usize)?.dict.peek() }?;
+    d.get_index(e.dict_idx as usize).map(|(_, v)| v)
+}
+
+/// What `inst` holds itself under `name`, for which its class has `e`: `None`
+/// where only the full path can tell. Runs no code.
+#[inline]
+fn instance_own_attr(
+    inst: &PyInstance,
+    name: &SharedStr,
+    e: &ClassEntry,
+) -> Option<Option<Object>> {
+    if let Some(d) = inst.dict.published() {
+        let d = d.try_borrow().ok()?;
+        let probe = crate::object::LeafNameProbe::new(name, SharedStr::hash_cached(name));
+        if let Some(v) = d.get(&probe) {
+            return Some(Some(v.clone()));
+        }
+        return (!probe.saw_exotic()).then_some(None);
+    }
+    // SAFETY: a read that runs no code.
+    let held = unsafe { inst.split_len() };
+    if held.is_some_and(|n| n <= e.before as usize) {
+        return Some(None);
+    }
+    let own = inst.attr_get_hashed(name, SharedStr::hash_cached(name));
+    if own.is_none() {
+        // (The class's instances have come to have more names since.)
+        let cls = inst.cls_raw();
+        let before = class_names_before(cls, name);
+        if before > e.before {
+            let at = inst_getattr_slot(e.ver, &e.words) % CLASS_ENTRY_SLOTS;
+            let _ = CLASS_ENTRY_MEMO.try_with(|m| m[at].set(ClassEntry { before, ..*e }));
+        }
+    }
+    Some(own)
+}
+
+/// The Python function that `getattr(obj, name)`, `hasattr` or `setattr` of an
+/// instance comes down to, and what comes with it (see
+/// [`Interpreter::attr_code`]).
+pub(crate) enum AttrCode {
+    /// A property's getter: `f(obj)`.
+    Getter(Rc<PyFunction>),
+    /// The `__get__` of this descriptor: `f(descriptor, obj, type(obj))`.
+    Get(Rc<PyFunction>, Object),
+    /// A property's setter: `f(obj, value)`.
+    Setter(Rc<PyFunction>),
+    /// The `__set__` of this descriptor: `f(descriptor, obj, value)`.
+    Set(Rc<PyFunction>, Object),
+    /// The class's `__setattr__`: `f(obj, name, value)`.
+    StoreHook(Rc<PyFunction>),
+}
+
 /// Remember `kind` for `name` on `cls` (see [`instance_getattr_memo`]).
 fn note_instance_getattr(cls: &TypeObject, name: &str, kind: InstGetattrClass) {
     let ver = cls.attr_version.get();
@@ -108910,7 +109558,21 @@ fn builtin_text_signature_for(obj: &Object, name: &'static str) -> Option<&'stat
             })
         })
         .or_else(|| builtin_text_signature_qual(builtin_docs_key(name)))
+        .or_else(|| {
+            // (A bare name may be another function's: `datetime.time` isn't
+            // `time.time`.)
+            if name.starts_with('.') || is_extension_fn(name) {
+                return None;
+            }
+            crate::text_signatures::of_function(obj, builtin_display_name(name))
+        })
         .or_else(|| builtin_text_signature(name))
+        .or_else(|| {
+            if !name.starts_with('.') || is_extension_fn(name) {
+                return None;
+            }
+            crate::text_signatures::of_function(obj, builtin_display_name(name))
+        })
 }
 
 /// Normalize a `BuiltinFn` internal name into the dotted path the
@@ -112145,6 +112807,8 @@ fn builtin_fn_lane_ok_uncached(name: &'static str) -> bool {
             | "pack" | "unpack" | "calcsize"
             // functools (whose callbacks run through reentrant calls)
             | "reduce"
+            // `contextlib`'s step of a generator that an exception ends
+            | "_throw_into"
             // `itertools.tee`'s native body (a source's `__iter__` runs
             // through a reentrant call), and the adapters' state snapshot
             // (their reprs, copies and reductions)

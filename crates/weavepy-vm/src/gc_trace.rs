@@ -4065,6 +4065,13 @@ fn traverse_impl<const PEEK: bool, V: Visit + ?Sized>(obj: &Object, visit: &mut 
                     visit.visit(exp);
                 }
             }
+            if let Ok(lent) = m.release_inner.try_borrow() {
+                if let Some(lent) = lent.as_ref() {
+                    if std::sync::Arc::strong_count(lent) == 1 {
+                        visit.visit(lent);
+                    }
+                }
+            }
         }
         Object::Slice(s) => {
             visit.visit(&s.start);

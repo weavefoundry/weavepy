@@ -190,8 +190,64 @@ unsafe fn show_blocks(slf: *mut PyObject, raw: *mut PyObject, out: &Object) {
     }
 }
 
+/// What reads an attribute of an extension type's object.
+#[derive(Clone, Copy)]
+pub(crate) enum Accessor {
+    Getter(Getter),
+    /// The field of this type at this offset.
+    Member(c_int, PySsizeT),
+}
+
+/// The [`Accessor`] behind each function that [`make_getter`] and
+/// [`make_member`] made.
+static ACCESSORS: crate::ptrset::TypeTable = crate::ptrset::TypeTable::new();
+
+fn note_accessor(getter: &Rc<BuiltinFn>, accessor: Accessor) {
+    let known: &'static Accessor = Box::leak(Box::new(accessor));
+    // (Kept, so that its address stays its own.)
+    let at = Rc::into_raw(getter.clone()) as usize;
+    ACCESSORS.add(at, 1, Some(std::ptr::from_ref(known) as usize));
+}
+
+/// The [`Accessor`] that `getter` calls, if it is one of those.
+pub(crate) fn accessor(getter: &Object) -> Option<Accessor> {
+    let Object::Builtin(b) = getter else {
+        return None;
+    };
+    let (flags, known) = ACCESSORS.get(Rc::as_ptr(b) as usize);
+    // SAFETY: leaked by `note_accessor`.
+    (flags != 0).then(|| unsafe { *(known as *const Accessor) })
+}
+
+/// The member of type `ty` at `offset` of `body`, a new reference; `None` if
+/// the object lacks it for now, for which there is an error to make.
+///
+/// # Safety
+/// `body` must be a live object whose struct has that field.
+#[inline]
+pub(crate) unsafe fn member_out(
+    body: *mut PyObject,
+    ty: c_int,
+    offset: PySsizeT,
+) -> Option<*mut PyObject> {
+    if ty == member_types::T_OBJECT || ty == member_types::T_OBJECT_EX {
+        let field = unsafe { (body as *const u8).offset(offset as isize) };
+        let p = unsafe { std::ptr::read_unaligned(field as *const *mut PyObject) };
+        if !p.is_null() {
+            unsafe { crate::object::Py_IncRef(p) };
+            return Some(p);
+        }
+        if ty == member_types::T_OBJECT_EX {
+            return None;
+        }
+    }
+    Some(crate::object::into_owned(unsafe {
+        read_member(body, ty, offset)
+    }))
+}
+
 /// A getter of C's, and the closure it's called with.
-type Getter = (
+pub(crate) type Getter = (
     unsafe extern "C" fn(*mut PyObject, *mut std::ffi::c_void) -> *mut PyObject,
     usize,
 );
@@ -251,6 +307,7 @@ fn make_getter(
     if !(name == "blocks" && (blocks_diag_enabled() || crate::mirror::watch_enabled())) {
         let known: &'static Getter = Box::leak(Box::new((g, closure)));
         crate::dunder_shim::note_getter(&getter, run_getter, std::ptr::from_ref(known) as usize);
+        note_accessor(&getter, Accessor::Getter((g, closure)));
     }
     let getter = Object::Builtin(getter);
     // A getset getter is named after the C attribute (`numpy.dtype.str`);
@@ -530,12 +587,14 @@ fn make_member(name: &'static str, ty: c_int, offset: PySsizeT, readonly: bool) 
             };
             Ok(out)
         };
-        let getter = Object::Builtin(Rc::new(BuiltinFn {
+        let getter = Rc::new(BuiltinFn {
             name,
             binds_instance: false,
             call: Box::new(g),
             call_kw: None,
-        }));
+        });
+        note_accessor(&getter, Accessor::Member(ty, offset));
+        let getter = Object::Builtin(getter);
         weavepy_vm::descr_registry::mark_native_descr_accessor(&getter);
         getter
     };

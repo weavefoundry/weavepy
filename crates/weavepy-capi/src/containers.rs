@@ -2410,10 +2410,8 @@ pub unsafe extern "C" fn PySequence_Fast(o: *mut PyObject, msg: *const c_char) -
                         }
                         return ptr::null_mut();
                     }
-                    let items = unsafe { crate::abstract_::collect_iterable(it) };
-                    unsafe { crate::object::Py_DecRef(it) };
-                    match items {
-                        Some(items) => crate::object::into_owned(Object::new_list(items)),
+                    match unsafe { crate::abstract_::drain_pointers(it) } {
+                        Some(items) => unsafe { crate::abstract_::list_of_pointers(&items) },
                         None => ptr::null_mut(),
                     }
                 }

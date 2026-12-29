@@ -5118,7 +5118,7 @@ unsafe fn op_after_reload(st: &mut State, op: records::MethodOp<'_>) {
             }
             records::MethodOp::Rest(..) => Ok(v),
             records::MethodOp::Format => crate::format_result(v),
-            records::MethodOp::ForIter => Ok(v),
+            records::MethodOp::ForIter | records::MethodOp::GetAttr(..) => Ok(v),
             records::MethodOp::Str => crate::str_result(v),
             records::MethodOp::Repr => crate::repr_result(v),
             records::MethodOp::Hash => interp.normalize_hash_result(v),
@@ -31250,26 +31250,303 @@ unsafe fn call_leaf_in_place(
     }
 }
 
-/// `CALL` of the global `next` with one argument (see [`h_site_leaf`]): a
-/// plain sequence cursor's, an `enumerate`'s or a quiet native adapter's
-/// item in place first (see [`next_quick_lane`]), ahead of the leaf
-/// call's shapes (some 80 instructions of every such step), in a helper
-/// of its own so that no other builtin's site pays for the test; anything
-/// else goes on to `h_site_leaf`.
-unsafe extern "C" fn h_site_next(st: *mut State, site: *const CallSite) -> u32 {
-    // SAFETY: as `h_site_leaf`'s; a one-argument `CALL` has three operands.
+/// `CALL` of the builtin `getattr`, `hasattr` or `setattr` (see
+/// [`h_site_leaf`]) on an instance where a Python function decides it (a
+/// property's, a descriptor's, the class's `__setattr__` or `__getattr__`):
+/// that called directly (see [`attr_code_call`]), where the call came to it
+/// through the builtin's body and a full attribute read; anything else goes on
+/// to `h_site_leaf`.
+unsafe extern "C" fn h_site_attr(st: *mut State, site: *const CallSite) -> u32 {
+    use crate::AttrBuiltin as A;
+    // SAFETY: as `h_site_leaf`'s; a `CALL` has `argc + 2` operands.
     unsafe {
         let c = &*site;
+        let b = &*c.site.cast::<BuiltinSite>();
+        let s = &mut *st;
+        let start = (c.len - c.argc - 2) as usize;
+        let at = s.stack.add(start);
+        if !s.sw.is_null()
+            && b.direct != 0
+            && matches!(&*at, Object::Builtin(f) if std::ptr::eq(Rc::as_ptr(f), b.f))
+            && matches!(&*at.add(1), Object::Unbound)
+        {
+            if let (Object::Instance(inst), Object::Str(name)) = (&*at.add(2), &*at.add(3)) {
+                let which = match (*b.f).name.as_bytes()[0] {
+                    b'g' => A::Get,
+                    b'h' => A::Has,
+                    _ => A::Set,
+                };
+                if let Some((f, how)) = attr_builtin_call(which, inst, name, &*at.add(2)) {
+                    if c.last != NO_LAST {
+                        s.last = c.last as usize;
+                    }
+                    if let Some(r) = attr_code_call(s, b, which, c.pc as usize, start, f, how) {
+                        return call_status(st, c, r);
+                    }
+                }
+            }
+        }
+        h_site_leaf(st, site)
+    }
+}
+
+/// What [`attr_code_call`] passes to the function it calls.
+enum AttrCall {
+    /// `f(obj)`, or for a store `f(obj, value)`.
+    Property,
+    /// `f(descriptor, obj, type(obj))`, or for a store `f(descriptor, obj,
+    /// value)`.
+    Descriptor(Object),
+    /// `f(obj, name)`, or for a store `f(obj, name, value)`.
+    Hook,
+}
+
+/// The Python function that `getattr`, `hasattr` or `setattr` (`which`) of
+/// `inst`, which `obj` is, and `name` calls (see [`Interpreter::attr_code`]),
+/// where it can be called directly, and with what.
+#[inline]
+fn attr_builtin_call(
+    which: crate::AttrBuiltin,
+    inst: &Rc<crate::types::PyInstance>,
+    name: &crate::shared_value::SharedStr,
+    obj: &Object,
+) -> Option<(Rc<crate::object::PyFunction>, AttrCall)> {
+    use crate::AttrCode as C;
+    let set = which == crate::AttrBuiltin::Set;
+    let hooked = !set
+        && inst
+            .cls_raw()
+            .dunder(crate::types::Dunder::GetAttr)
+            .present();
+    let (f, how) = match Interpreter::attr_code(which, inst, name) {
+        // (An `AttributeError` of the getter's goes on to the class's
+        // `__getattr__`, which only the full path asks.)
+        Some(_) if hooked => return None,
+        Some(C::Getter(f) | C::Setter(f)) => (f, AttrCall::Property),
+        Some(C::Get(f, d) | C::Set(f, d)) => (f, AttrCall::Descriptor(d)),
+        Some(C::StoreHook(f)) => (f, AttrCall::Hook),
+        None if hooked => {
+            if crate::object::exotic_str_keys_possible()
+                || !Interpreter::default_getattribute(inst.cls_raw())
+                || !crate::default_lookup_misses(obj, name, true)
+            {
+                return None;
+            }
+            let f = Interpreter::instance_dunder_function(
+                inst,
+                crate::types::AttrKey::vm(crate::types::vm_key::GETATTR_FN),
+                "__getattr__",
+            )?;
+            (f, AttrCall::Hook)
+        }
+        None => return None,
+    };
+    let n = match &how {
+        AttrCall::Property => 1 + u32::from(set),
+        AttrCall::Descriptor(_) => 3,
+        AttrCall::Hook => 2 + u32::from(set),
+    };
+    // SAFETY: a raw read of the function's code cell under the GIL.
+    let code = unsafe { &*f.code.as_ptr() };
+    (code.arg_count == n
+        && code.kwonly_count == 0
+        && !code.has_varargs
+        && !code.has_varkeywords
+        && !code.is_generator
+        && !code.is_coroutine
+        && !code.is_async_generator)
+        .then_some((f, how))
+}
+
+/// [`h_site_attr`]'s call of `f` with what `how` says ([`dunder_call`]), for
+/// the `CALL` at `pc` whose builtin, `site`'s, is at `start` on the stack: its
+/// result is the call's as `which` makes it (`hasattr`'s is a truth, and
+/// `setattr`'s `None`), and an `AttributeError` that it raises `False` for
+/// `hasattr` and the default for a `getattr` that has one. `None` touched
+/// nothing (a function without native code); otherwise as
+/// [`call_leaf_in_place`]'s, `Some(RELOAD)` too.
+///
+/// # Safety
+///
+/// As [`call_leaf_in_place`]'s, with a non-null switch, the site's direct-call
+/// cache, and an instance and a string as the first two arguments.
+#[inline(never)]
+unsafe fn attr_code_call(
+    s: &mut State,
+    site: &BuiltinSite,
+    which: crate::AttrBuiltin,
+    pc: usize,
+    start: usize,
+    f: Rc<crate::object::PyFunction>,
+    how: AttrCall,
+) -> Option<u32> {
+    use crate::AttrBuiltin as A;
+    // SAFETY: the caller's contract.
+    unsafe {
+        let at = s.stack.add(start);
+        // The operands, read out of their slots, which the callee's take.
+        let builtin = at.read();
+        let obj = at.add(2).read();
+        let name = at.add(3).read();
+        let third = (site.argc == 3).then(|| at.add(4).read());
+        let set = which == A::Set;
+        // (What `getattr` without a default tells of a failure.)
+        let kept = (which == A::Get && third.is_none()).then(|| obj.clone());
+        let owner = match (&how, &obj) {
+            (AttrCall::Descriptor(_), Object::Instance(inst)) if !set => {
+                Some(Object::Type(inst.cls()))
+            }
+            _ => None,
+        };
+        let (mut default, mut value) = if set { (None, third) } else { (third, None) };
+        let hook = matches!(how, AttrCall::Hook);
+        let descr = matches!(how, AttrCall::Descriptor(_));
+        let mut n = 0;
+        let mut put = |v: Object| {
+            at.add(n).write(v);
+            n += 1;
+        };
+        match how {
+            AttrCall::Descriptor(d) => {
+                put(d);
+                put(obj);
+                if let Some(owner) = owner {
+                    put(owner);
+                }
+            }
+            AttrCall::Hook => {
+                put(obj);
+                put(name.clone());
+            }
+            AttrCall::Property => put(obj),
+        }
+        if let Some(v) = value.take() {
+            put(v);
+        }
+        let Object::Str(text) = &name else {
+            unreachable!("checked by the caller")
+        };
+        let op = match which {
+            A::Set => records::MethodOp::Nothing,
+            A::Has => records::MethodOp::HasAttr,
+            A::Get => match (&default, &kept) {
+                (Some(d), _) => records::MethodOp::GetAttrOr(d),
+                (None, Some(o)) => records::MethodOp::GetAttr(o, text),
+                (None, None) => unreachable!("one of the two is there"),
+            },
+        };
+        let interp = s.interp;
+        let r = dunder_call(s, pc, start, n, f, site.direct as *mut DirectSite, Some(op));
+        if r == CALL_DECLINED {
+            // Back as they were.
+            let mut m = 0;
+            let mut take = || {
+                m += 1;
+                at.add(m - 1).read()
+            };
+            if descr {
+                drop(take());
+            }
+            let obj = take();
+            if hook || descr && !set {
+                // (The name's copy, or the class.)
+                drop(take());
+            }
+            let third = if set { Some(take()) } else { default };
+            at.write(builtin);
+            at.add(1).write(Object::Unbound);
+            at.add(2).write(obj);
+            at.add(3).write(name);
+            if let Some(v) = third {
+                at.add(4).write(v);
+            }
+            drop(kept);
+            return None;
+        }
+        // (An error that the call answers for.)
+        let missed = r == RAISED
+            && which != A::Set
+            && s.err
+                .as_ref()
+                .is_some_and(|e| (*interp).is_attribute_error(e));
+        let r = if r == 0 {
+            let v = at.read();
+            // (Unbound: the function's swallowed `AttributeError`, see
+            // `records::raise_unseen`.)
+            let found = !matches!(v, Object::Unbound);
+            let out = match which {
+                A::Get if found => v,
+                A::Get => default.take().unwrap_or(Object::None),
+                A::Has | A::Set => {
+                    (*interp).release(v);
+                    if set {
+                        Object::None
+                    } else {
+                        Object::Bool(found)
+                    }
+                }
+            };
+            at.write(out);
+            s.len = start + 1;
+            0
+        } else if missed && kept.is_none() {
+            drop(s.err.take());
+            at.write(match which {
+                A::Has => Object::Bool(false),
+                _ => default.take().unwrap_or(Object::None),
+            });
+            s.len = start + 1;
+            0
+        } else {
+            if let (true, Some(o), Some(e)) = (missed, &kept, &s.err) {
+                (*interp).attr_error_context(e, o, text);
+            }
+            r
+        };
+        drop(builtin);
+        drop(name);
+        if let Some(v) = default {
+            (*interp).release(v);
+        }
+        if let Some(o) = kept {
+            (*interp).release(o);
+        }
+        Some(r)
+    }
+}
+
+/// `CALL` of the global `next` with one or two arguments (see
+/// [`h_site_leaf`]): a plain sequence cursor's, an `enumerate`'s or a quiet
+/// native adapter's item in place first (see [`next_quick_lane`]), ahead of
+/// the leaf call's shapes (some 80 instructions of every such step), in a
+/// helper of its own so that no other builtin's site pays for the test;
+/// anything else goes on to `h_site_leaf`.
+unsafe extern "C" fn h_site_next(st: *mut State, site: *const CallSite) -> u32 {
+    // SAFETY: as `h_site_leaf`'s; a `CALL` has `argc + 2` operands.
+    unsafe {
+        let c = &*site;
+        let (len, argc) = (c.len as usize, c.argc as usize);
         // (The kinds the lane steps, tested here: any other iterator goes
         // on at the cost of these few tests.)
-        let quick = match &*(*st).stack.add(c.len as usize - 1) {
-            Object::Iter(it) => crate::seqiter::iter_quick_kind(it),
-            Object::LazyIter(l) => crate::seqiter::lazy_quick_kind(l),
+        let quick = match &*(*st).stack.add(len - argc) {
+            Object::Iter(it) => argc == 1 && crate::seqiter::iter_quick_kind(it),
+            Object::LazyIter(l) => argc == 1 && crate::seqiter::lazy_quick_kind(l),
+            // (A generator resumes as at any other `CALL`: its step in
+            // place, or its compiled body from here. The leaf call's way
+            // went through the general call, 700 instructions more, as in
+            // `contextlib`'s `__exit__`.)
+            Object::Generator(_) if !(*st).sw.is_null() => {
+                if c.last != NO_LAST {
+                    (*st).last = c.last as usize;
+                }
+                let r = h_call(st, c.code, c.ext, u64::from(c.pc), u64::from(c.len));
+                return call_status(st, c, r);
+            }
             _ => false,
         };
         if quick
             && !(*st).sw.is_null()
-            && next_quick_lane(&mut *st, &*c.site.cast::<BuiltinSite>(), c.len as usize - 3)
+            && next_quick_lane(&mut *st, &*c.site.cast::<BuiltinSite>(), len - 3)
         {
             if c.last != NO_LAST {
                 (*st).last = c.last as usize;
@@ -32088,8 +32365,13 @@ unsafe fn attr_probe_call(
     unsafe {
         let at = s.stack.add(start);
         let argc = lenu - start - 2;
-        let probe = argc == 2;
-        if !matches!(&*at.add(1), Object::Unbound) {
+        let Object::Builtin(b) = &*at else {
+            return None;
+        };
+        // (`getattr(obj, name)` and `setattr` have a lane of their own: see
+        // `attr_code_call`.)
+        let probe = argc == 2 && b.name == "hasattr";
+        if !matches!(&*at.add(1), Object::Unbound) || !(probe || argc == 3 && b.name == "getattr") {
             return None;
         }
         // An extension's object: its C getter.
@@ -48579,11 +48861,22 @@ impl<'a> Lower<'a> {
             }
             None => h_site_native as *const () as usize,
             Some(_) if kernel.is_some() => h_site_kernel as *const () as usize,
+            // (`getattr`, `hasattr` and `setattr`: see `h_site_attr`.)
+            Some(LeafKind::GetAttr | LeafKind::Fast(_))
+                if in_core
+                    && !f.binds_instance
+                    && matches!(
+                        (f.name, argc),
+                        ("getattr", 2 | 3) | ("hasattr", 2) | ("setattr", 3)
+                    ) =>
+            {
+                h_site_attr as *const () as usize
+            }
             // (`next(it)` and `sum(gen)`: helpers of their own, see
             // `h_site_next` and `h_site_sum`.)
             Some(LeafKind::Fast(fast))
                 if in_core
-                    && argc == 1
+                    && matches!(argc, 1 | 2)
                     && std::ptr::eq(fast as *const (), crate::seqiter::next_fast as *const ()) =>
             {
                 h_site_next as *const () as usize
@@ -48627,10 +48920,16 @@ impl<'a> Lower<'a> {
         // `__hash__` or `__next__` directly (see `len_call`).
         // `hasattr(obj, name)` and `getattr(obj, name, default)` call a
         // Python `__getattr__` directly (see `attr_probe_call`).
+        //
+        // Those two, `getattr(obj, name)` and `setattr(obj, name, value)`
+        // call a property's functions and a descriptor's `__get__` or
+        // `__set__` likewise (see `attr_code_call`).
         let probe = !f.binds_instance
             && match kind {
-                Some(LeafKind::Fast(_)) => f.name == "hasattr" && argc == 2,
-                Some(LeafKind::GetAttr) => f.name == "getattr" && argc == 3,
+                Some(LeafKind::Fast(_)) => {
+                    f.name == "hasattr" && argc == 2 || f.name == "setattr" && argc == 3
+                }
+                Some(LeafKind::GetAttr) => f.name == "getattr" && matches!(argc, 2 | 3),
                 _ => false,
             };
         // `isinstance(obj, spec)` and `issubclass(cls, spec)` call a

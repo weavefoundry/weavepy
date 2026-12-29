@@ -6243,7 +6243,10 @@ pub(crate) fn over_shared(
     let target = args.get(1)?;
     let view = match target {
         Object::MemoryView(mv) => mv.clone(),
-        Object::Instance(_) if crate::instance_method(target, "__buffer__").is_none() => {
+        Object::Instance(inst)
+            if crate::stdlib::mmap_mod::shared_buffer(inst).is_some()
+                || crate::instance_method(target, "__buffer__").is_none() =>
+        {
             match crate::builtins::b_memoryview(std::slice::from_ref(target)) {
                 Ok(Object::MemoryView(mv)) => mv,
                 _ => return None,
@@ -6334,27 +6337,11 @@ fn memoryview_writable_buffer(
 fn instance_writable_buffer(
     arg: &Object,
 ) -> Option<Result<(Rc<RefCell<Vec<u8>>>, usize, usize), RuntimeError>> {
-    let method = crate::instance_method(arg, "__buffer__")?;
-    let ptr = crate::vm_singletons::current_interpreter_ptr()?;
-    // SAFETY: published by an enclosing VM frame still live on this thread; the
-    // GIL keeps the access exclusive.
-    let interp = unsafe { &mut *ptr };
-    let globals = interp.builtins_dict();
     // PyBUF_WRITABLE = 0x1.
-    let r = match interp.call_object_with_globals(&method, &[Object::Int(1)], &[], &globals) {
-        Ok(v) => v,
-        Err(e) => return Some(Err(e)),
-    };
-    match r {
-        Object::MemoryView(mv) => Some(memoryview_writable_buffer(&mv)),
-        Object::ByteArray(b) => {
-            let cap = b.borrow().len();
-            Some(Ok((b, 0, cap)))
-        }
-        _ => Some(Err(type_error(
-            "readinto() argument must be a writable bytes-like object",
-        ))),
-    }
+    Some(match crate::builtins::lent_view(arg, 1)? {
+        Ok(view) => memoryview_writable_buffer(&view),
+        Err(e) => Err(e),
+    })
 }
 
 fn bw_readinto_impl(args: &[Object], read1: bool) -> Result<Object, RuntimeError> {

@@ -82,6 +82,28 @@ impl std::fmt::Display for ShimOwner {
 }
 
 impl ShimOwner {
+    /// Refuse to have the type's `tp_new` make an instance of `cls`, if a
+    /// built-in type has to (`tp_new_wrapper`).
+    fn may_make(&self, cls: &Object) -> Result<(), RuntimeError> {
+        let Object::Type(cls) = cls else {
+            return Ok(());
+        };
+        let own = self.class.load(Ordering::Relaxed) as *mut crate::types::PyTypeObject;
+        if own.is_null() || cls.flags.is_builtin {
+            return Ok(());
+        }
+        let Some(of) = (unsafe { crate::types::bridge_ref(own) }) else {
+            return Ok(());
+        };
+        match weavepy_vm::types::new_is_unsafe(of, cls) {
+            Some(by) => Err(type_error(format!(
+                "{self}.__new__({}) is not safe, use {}.__new__()",
+                cls.name, by.name
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// The pointer of `args[0]`, the instance whose slot is to be called (a
     /// new reference): the slot reads its fields without asking what it is,
     /// so anything but an instance of the type is refused here, as
@@ -444,6 +466,9 @@ fn install_buffer_dunders(
             call_kw: None,
         })),
     ));
+    if table.get(ids::Py_bf_releasebuffer).is_null() {
+        return;
+    }
     let g = move |args: &[Object]| -> Result<Object, RuntimeError> {
         // `__release_buffer__(self, view)`: release the memoryview taken
         // by `__buffer__` (CPython forwards to `bf_releasebuffer`; our
@@ -1816,6 +1841,15 @@ pub(crate) fn is_new_shim(b: &Rc<BuiltinFn>) -> bool {
     slot_of(b, "__new__").is_some()
 }
 
+/// Whether `cls`'s `__new__`, an extension type's, refuses to make its
+/// instances (see [`ShimOwner::may_make`], which then says so).
+fn makes_no_value(cls: &Rc<weavepy_vm::types::TypeObject>) -> bool {
+    !cls.flags.is_builtin
+        && cls
+            .lookup_with_owner("__new__")
+            .is_some_and(|(_, of)| weavepy_vm::types::new_is_unsafe(&of, cls).is_some())
+}
+
 /// See [`weavepy_vm::types::register_ext_construct`].
 pub(crate) fn construct(
     cls: &Rc<weavepy_vm::types::TypeObject>,
@@ -1826,7 +1860,7 @@ pub(crate) fn construct(
 ) -> Option<Result<weavepy_vm::types::ExtBuilt, RuntimeError>> {
     use weavepy_vm::types::{ExtBuilt, ExtKw};
     let captured = slot_of(new, "__new__")?;
-    if captured.0.is_null() {
+    if captured.0.is_null() || makes_no_value(cls) {
         return None;
     }
     let init = match init {
@@ -1901,6 +1935,9 @@ pub(crate) fn find_ctor(
 ) -> Option<weavepy_vm::types::ExtCtor> {
     use weavepy_vm::types::MetaKind;
     let captured = slot_of(new, "__new__").filter(|s| !s.0.is_null())?;
+    if makes_no_value(cls) {
+        return None;
+    }
     let init = match init {
         Some(b) => slot_of(b, "__init__").filter(|s| !s.0.is_null())?.0 as usize,
         None => 0,
@@ -2093,6 +2130,7 @@ fn install_new(
                 "__new__() requires the type as its first argument",
             ));
         }
+        tn.may_make(&args[0])?;
         let type_ptr = cls_ptr(&args[0], &tn)?;
         // Dispatch to `cls->tp_new` when it is the faithful solid-base slot
         // (mirrors CPython's `type_call`); falls back to this shim's captured
@@ -2129,6 +2167,7 @@ fn install_new(
                 "__new__() requires the type as its first argument",
             ));
         }
+        tn_kw.may_make(&args[0])?;
         let type_ptr = cls_ptr(&args[0], &tn_kw)?;
         let func: NewFunc = unsafe { effective_new_slot(type_ptr, slot).cast() };
         let arg_tuple = args_out(&args[1..]);

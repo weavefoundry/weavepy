@@ -261,6 +261,68 @@ static PyTypeObject Num_Type = {
     .tp_getset = num_getset,
 };
 
+/* ---- Dial: a number whose objects the interpreter makes, with every slot of
+ * one operand, any of which may be unlucky or answer with another type ---- */
+
+typedef struct {
+    PyObject_HEAD
+    long v;
+} Dial;
+
+static int
+dial_init(PyObject *o, PyObject *args, PyObject *kwargs)
+{
+    return PyArg_ParseTuple(args, "l", &((Dial *)o)->v) ? 0 : -1;
+}
+
+static PyObject *
+dial_answer(PyObject *o, long v)
+{
+    if (((Dial *)o)->v == 13) {
+        PyErr_SetString(PyExc_ValueError, "unlucky");
+        return NULL;
+    }
+    return ((Dial *)o)->v == 14 ? PyUnicode_FromString("14") : PyLong_FromLong(v);
+}
+
+static PyObject *dial_int(PyObject *o) { return dial_answer(o, ((Dial *)o)->v); }
+static PyObject *dial_index(PyObject *o) { return dial_answer(o, ((Dial *)o)->v + 100); }
+static PyObject *dial_negative(PyObject *o) { return dial_answer(o, -((Dial *)o)->v); }
+static PyObject *dial_positive(PyObject *o) { return dial_answer(o, ((Dial *)o)->v + 1); }
+static PyObject *dial_invert(PyObject *o) { return dial_answer(o, ~((Dial *)o)->v); }
+static PyObject *dial_absolute(PyObject *o) { return dial_answer(o, labs(((Dial *)o)->v)); }
+
+static PyObject *
+dial_float(PyObject *o)
+{
+    PyObject *r = dial_answer(o, 0);
+    if (r != NULL && PyLong_Check(r)) {
+        Py_DECREF(r);
+        r = PyFloat_FromDouble(((Dial *)o)->v / 2.0);
+    }
+    return r;
+}
+
+static PyNumberMethods dial_number = {
+    .nb_int = dial_int,
+    .nb_index = dial_index,
+    .nb_float = dial_float,
+    .nb_negative = dial_negative,
+    .nb_positive = dial_positive,
+    .nb_invert = dial_invert,
+    .nb_absolute = dial_absolute,
+};
+
+static PyTypeObject Dial_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "_values.Dial",
+    .tp_basicsize = sizeof(Dial),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_new = PyType_GenericNew,
+    .tp_init = dial_init,
+    .tp_as_number = &dial_number,
+};
+
 /* ---- Row ---- */
 
 typedef struct {
@@ -2383,6 +2445,11 @@ values_api(PyObject *self, PyObject *const *args, Py_ssize_t n)
         return Py_BuildValue("(NNii)", l, f, l == a, f == a);
     }
     if (IS("float")) return PyNumber_Float(a);
+    if (IS("long")) return PyNumber_Long(a);
+    if (IS("negative")) return PyNumber_Negative(a);
+    if (IS("positive")) return PyNumber_Positive(a);
+    if (IS("invert")) return PyNumber_Invert(a);
+    if (IS("absolute")) return PyNumber_Absolute(a);
     if (IS("deep")) {
         /* Dictionaries, lists, and sets that C makes, in each other. */
         PyObject *top = PyList_New(0), *last = top;
@@ -2428,6 +2495,64 @@ values_api(PyObject *self, PyObject *const *args, Py_ssize_t n)
     if (IS("call1")) return PyObject_CallOneArg(a, b);
     if (IS("getattr")) return PyObject_GetAttr(a, b);
     if (IS("getattrs")) return PyObject_GetAttrString(a, PyUnicode_AsUTF8(b));
+    if (IS("generic")) return PyObject_GenericGetAttr(a, b);
+    if (IS("holder")) {
+        /* What NumPy's `frombuffer` keeps for as long as it uses the memory
+         * of `a`: a view of it, if its type wants its buffers back. */
+        PyBufferProcs *procs = Py_TYPE(a)->tp_as_buffer;
+        if (procs == NULL || procs->bf_getbuffer == NULL) {
+            return PyUnicode_FromString("no buffer");
+        }
+        return procs->bf_releasebuffer ? PyMemoryView_FromObject(a) : Py_NewRef(a);
+    }
+    if (IS("by_slot")) {
+        /* The memory, by the type's own functions. */
+        PyBufferProcs *procs = Py_TYPE(a)->tp_as_buffer;
+        Py_buffer view;
+        if (procs->bf_getbuffer(a, &view, PyBUF_SIMPLE) < 0) {
+            return NULL;
+        }
+        r = PyBytes_FromStringAndSize(view.buf, view.len);
+        if (view.obj != a) {
+            Py_SETREF(r, PyUnicode_FromString("another's"));
+        }
+        if (procs->bf_releasebuffer != NULL) {
+            procs->bf_releasebuffer(a, &view);
+        }
+        Py_XDECREF(view.obj);
+        return r;
+    }
+    if (IS("unpack")) {
+        /* The bounds of the slice `a`, and of one made of its parts. */
+        Py_ssize_t v[6];
+        if (PySlice_Unpack(a, &v[0], &v[1], &v[2]) < 0) {
+            return NULL;
+        }
+        PySliceObject *s = (PySliceObject *)a;
+        PyObject *t = PySlice_New(s->start, s->stop, s->step);
+        if (t == NULL || PySlice_Unpack(t, &v[3], &v[4], &v[5]) < 0) {
+            Py_XDECREF(t);
+            return NULL;
+        }
+        Py_DECREF(t);
+        return Py_BuildValue("nnnnnn", v[0], v[1], v[2], v[3], v[4], v[5]);
+    }
+    if (IS("fast")) {
+        PyObject *items = PySequence_Fast(a, "no sequence");
+        if (items == NULL) {
+            return NULL;
+        }
+        r = PyList_New(0);
+        for (Py_ssize_t k = 0; r != NULL && k < PySequence_Fast_GET_SIZE(items); k++) {
+            if (PyList_Append(r, PySequence_Fast_GET_ITEM(items, k)) < 0) {
+                Py_CLEAR(r);
+            }
+        }
+        Py_DECREF(items);
+        return r;
+    }
+    if (IS("fast_list")) return PySequence_List(a);
+    if (IS("fast_tuple")) return PySequence_Tuple(a);
     if (IS("setattr")) DONE(PyObject_SetAttr(a, b, c));
     if (IS("setattrs")) DONE(PyObject_SetAttrString(a, PyUnicode_AsUTF8(b), c));
     if (IS("raise")) {
@@ -4999,7 +5124,7 @@ add_over(PyObject *m)
 PyMODINIT_FUNC
 PyInit__values(void)
 {
-    if (PyType_Ready(&Num_Type) < 0 || PyType_Ready(&Row_Type) < 0 || PyType_Ready(&Echo_Type) < 0 ||
+    if (PyType_Ready(&Dial_Type) < 0 || PyType_Ready(&Num_Type) < 0 || PyType_Ready(&Row_Type) < 0 || PyType_Ready(&Echo_Type) < 0 ||
         PyType_Ready(&Open_Type) < 0 || PyType_Ready(&Wide_Type) < 0 ||
         PyType_Ready(&Link_Type) < 0 || PyType_Ready(&Kind_Type) < 0 ||
         PyType_Ready(&Opts_Type) < 0 ||
@@ -5015,7 +5140,8 @@ PyInit__values(void)
         return NULL;
     }
     PyObject *m = PyModule_Create(&values_module);
-    if (m != NULL && (PyModule_AddObjectRef(m, "Num", (PyObject *)&Num_Type) < 0 ||
+    if (m != NULL && (PyModule_AddObjectRef(m, "Dial", (PyObject *)&Dial_Type) < 0 ||
+                      PyModule_AddObjectRef(m, "Num", (PyObject *)&Num_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Row", (PyObject *)&Row_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Echo", (PyObject *)&Echo_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Open", (PyObject *)&Open_Type) < 0 ||

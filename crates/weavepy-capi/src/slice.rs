@@ -60,103 +60,31 @@ pub unsafe extern "C" fn PySlice_Unpack(
     if slice.is_null() || start.is_null() || stop.is_null() || step.is_null() {
         return -1;
     }
-    let s = match unsafe { crate::object::clone_object(slice) } {
-        Object::Slice(s) => s,
-        _ => {
-            crate::errors::set_type_error("PySlice_Unpack: expected a slice");
-            return -1;
-        }
+    let slice = unsafe { crate::peek::Arg::new(slice) };
+    let Object::Slice(s) = &*slice else {
+        crate::errors::set_type_error("PySlice_Unpack: expected a slice");
+        return -1;
     };
-    // CPython converts components through `_PyEval_SliceIndex` →
-    // `PyNumber_AsSsize_t(v, NULL)`, which *clamps* an out-of-range
-    // integer to `PY_SSIZE_T_MIN`/`MAX` rather than raising —
-    // `e[3::sys.maxsize<<64]` is a valid slice on every sequence
-    // (lxml's ETreeElementSlicingTest, RFC 0076 WS3).
-    let clamp_big = |big: &num_bigint::BigInt| -> PySsizeT {
-        big.to_isize()
-            .unwrap_or(if big.sign() == num_bigint::Sign::Minus {
-                PySsizeT::MIN
-            } else {
-                PySsizeT::MAX
-            })
-    };
-    let resolve = |o: &Object, default: PySsizeT| -> Option<PySsizeT> {
-        match o {
-            Object::None => Some(default),
-            Object::Int(i) => Some(*i as PySsizeT),
-            Object::Long(big) => Some(clamp_big(big)),
-            Object::Bool(b) => Some(if *b { 1 } else { 0 }),
-            // CPython's `_PyEval_SliceIndex` accepts any object exposing
-            // `__index__` — a numpy `int64`/`intp` scalar, a pandas block
-            // placement — not just a native `int`. Coerce it through
-            // `PyNumber_Index`; on failure clear the error it set so the
-            // caller reports the slice-specific message. (pandas' `melt`,
-            // groupby `apply`, and MultiIndex `loc` all slice with np ints.)
-            other => {
-                let p = crate::object::into_owned(other.clone());
-                if p.is_null() {
-                    return None;
-                }
-                let idx = unsafe { crate::abstract_::PyNumber_Index(p) };
-                unsafe { crate::object::Py_DecRef(p) };
-                if idx.is_null() {
-                    crate::errors::clear_thread_local();
-                    return None;
-                }
-                let v = match unsafe { crate::object::clone_object(idx) } {
-                    Object::Int(i) => Some(i as PySsizeT),
-                    Object::Long(big) => Some(clamp_big(&big)),
-                    Object::Bool(b) => Some(if b { 1 } else { 0 }),
-                    _ => None,
-                };
-                unsafe { crate::object::Py_DecRef(idx) };
-                v
-            }
-        }
-    };
-    let step_v = match resolve(&s.step, 1) {
+    // CPython caps a negative step at `-PY_SSIZE_T_MAX` (not MIN) so
+    // `-step` can never overflow (PySlice_Unpack, sliceobject.c).
+    let step_v = match component(&s.step, 1) {
         Some(0) => {
             crate::errors::set_value_error("slice step cannot be zero");
             return -1;
         }
-        // CPython caps a negative step at `-PY_SSIZE_T_MAX` (not MIN) so
-        // `-step` can never overflow (PySlice_Unpack, sliceobject.c).
         Some(v) => v.max(-PySsizeT::MAX),
-        None => {
-            // CPython's `PySlice_Unpack` reports one uniform message for a
-            // non-integer / no-`__index__` component (via `_PyEval_SliceIndex`),
-            // *not* a per-component "slice step/start/stop must be an integer".
-            // numpy's `insert`/`delete` slice with the user value and pandas
-            // asserts on this exact string (`test_insert_out_of_bounds`).
-            crate::errors::set_type_error(
-                "slice indices must be integers or None or have an __index__ method",
-            );
-            return -1;
-        }
+        None => return -1,
     };
-    let big_default_start: PySsizeT = if step_v < 0 { PySsizeT::MAX } else { 0 };
-    let big_default_stop: PySsizeT = if step_v < 0 {
-        PySsizeT::MIN
+    let (first, last) = if step_v < 0 {
+        (PySsizeT::MAX, PySsizeT::MIN)
     } else {
-        PySsizeT::MAX
+        (0, PySsizeT::MAX)
     };
-    let start_v = match resolve(&s.start, big_default_start) {
-        Some(v) => v,
-        None => {
-            crate::errors::set_type_error(
-                "slice indices must be integers or None or have an __index__ method",
-            );
-            return -1;
-        }
+    let Some(start_v) = component(&s.start, first) else {
+        return -1;
     };
-    let stop_v = match resolve(&s.stop, big_default_stop) {
-        Some(v) => v,
-        None => {
-            crate::errors::set_type_error(
-                "slice indices must be integers or None or have an __index__ method",
-            );
-            return -1;
-        }
+    let Some(stop_v) = component(&s.stop, last) else {
+        return -1;
     };
     unsafe {
         *start = start_v;
@@ -164,6 +92,77 @@ pub unsafe extern "C" fn PySlice_Unpack(
         *step = step_v;
     }
     0
+}
+
+/// `big` as an offset: CPython clamps one out of range to `PY_SSIZE_T_MIN` or
+/// `MAX` rather than raise (`_PyEval_SliceIndex` goes through
+/// `PyNumber_AsSsize_t(v, NULL)`): `e[3::sys.maxsize << 64]` is a slice of
+/// every sequence.
+fn clamped(big: &num_bigint::BigInt) -> PySsizeT {
+    big.to_isize()
+        .unwrap_or(if big.sign() == num_bigint::Sign::Minus {
+            PySsizeT::MIN
+        } else {
+            PySsizeT::MAX
+        })
+}
+
+/// The offset that `o`, part of a slice, gives, `default` for `None`: an
+/// integer's, or that of anything with an `__index__`. `None` with an
+/// exception set: the one that `__index__` raised, or the one message that
+/// there is for what isn't an integer at all.
+#[inline]
+fn component(o: &Object, default: PySsizeT) -> Option<PySsizeT> {
+    match o {
+        Object::None => Some(default),
+        Object::Int(i) => Some(*i as PySsizeT),
+        Object::Long(big) => Some(clamped(big)),
+        Object::Bool(b) => Some(PySsizeT::from(*b)),
+        // (An extension's own number, such as `np.int64`: no reference is
+        // needed besides the slice's.)
+        Object::Foreign(soul) => unsafe { by_index(soul.ptr as *mut PyObject) },
+        other => {
+            let p = crate::object::into_owned(other.clone());
+            let v = unsafe { by_index(p) };
+            unsafe { crate::object::Py_DecRef(p) };
+            v
+        }
+    }
+}
+
+/// [`component`] of what its `__index__` answers.
+unsafe fn by_index(p: *mut PyObject) -> Option<PySsizeT> {
+    if p.is_null() {
+        return None;
+    }
+    let idx = unsafe { crate::abstract_::PyNumber_Index(p) };
+    if idx.is_null() {
+        let mut ty = std::ptr::null_mut();
+        let mut value = std::ptr::null_mut();
+        let mut tb = std::ptr::null_mut();
+        unsafe { crate::errors::PyErr_Fetch(&raw mut ty, &raw mut value, &raw mut tb) };
+        if unsafe { crate::wave4::PyIndex_Check(p) } != 0 {
+            unsafe { crate::errors::PyErr_Restore(ty, value, tb) };
+            return None;
+        }
+        for part in [ty, value, tb] {
+            if !part.is_null() {
+                unsafe { crate::object::Py_DecRef(part) };
+            }
+        }
+        crate::errors::set_type_error(
+            "slice indices must be integers or None or have an __index__ method",
+        );
+        return None;
+    }
+    let v = match &*unsafe { crate::peek::Arg::new(idx) } {
+        Object::Int(i) => *i as PySsizeT,
+        Object::Long(big) => clamped(big),
+        Object::Bool(b) => PySsizeT::from(*b),
+        _ => 0,
+    };
+    unsafe { crate::object::Py_DecRef(idx) };
+    Some(v)
 }
 
 /// Clamp `(start, stop, step)` to the bounds set by `length` and
@@ -258,48 +257,14 @@ pub unsafe extern "C" fn PySlice_GetIndices(
 /// `PyNumber_AsSsize_t(v, NULL)`, which clamps out-of-range integers to
 /// `PY_SSIZE_T_MIN`/`MAX` instead of raising.
 unsafe fn slice_component_to_ssize(v: *mut PyObject, pi: *mut PySsizeT) -> c_int {
-    let x = match unsafe { crate::object::clone_object(v) } {
-        Object::Int(i) => i as PySsizeT,
-        Object::Bool(b) => PySsizeT::from(b),
-        Object::Long(big) => big
-            .to_isize()
-            .unwrap_or(if big.sign() == num_bigint::Sign::Minus {
-                PySsizeT::MIN
-            } else {
-                PySsizeT::MAX
-            }),
-        other => {
-            // `_PyIndex_Check` + conversion: anything with `__index__`
-            // passes; everything else gets the canonical slice message.
-            let p = crate::object::into_owned(other);
-            let idx = unsafe { crate::abstract_::PyNumber_Index(p) };
-            unsafe { crate::object::Py_DecRef(p) };
-            if idx.is_null() {
-                crate::errors::clear_thread_local();
-                crate::errors::set_type_error(
-                    "slice indices must be integers or None or have an __index__ method",
-                );
-                return 0;
-            }
-            let v = match unsafe { crate::object::clone_object(idx) } {
-                Object::Int(i) => i as PySsizeT,
-                Object::Bool(b) => PySsizeT::from(b),
-                Object::Long(big) => {
-                    big.to_isize()
-                        .unwrap_or(if big.sign() == num_bigint::Sign::Minus {
-                            PySsizeT::MIN
-                        } else {
-                            PySsizeT::MAX
-                        })
-                }
-                _ => 0,
-            };
-            unsafe { crate::object::Py_DecRef(idx) };
-            v
+    let v = unsafe { crate::peek::Arg::new(v) };
+    match component(&v, 0) {
+        Some(x) => {
+            unsafe { *pi = x };
+            1
         }
-    };
-    unsafe { *pi = x };
-    1
+        None => 0,
+    }
 }
 
 /// CPython's `_PyEval_SliceIndex` (`Python/ceval.c`): extract one slice

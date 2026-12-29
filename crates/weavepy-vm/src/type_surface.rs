@@ -165,7 +165,7 @@ pub(crate) fn install_docs_table_surface(bt: &BuiltinTypes) {
         // finds `ValueError`'s mirror), and only a recorded `objclass`
         // tells them it isn't their own — otherwise they'd alias it.
         if crate::descr_registry::lookup(&entry).is_none() {
-            let kind = if crate::descr_registry::is_slot_wrapper_name(member) {
+            let kind = if crate::descr_registry::is_slot_wrapper_of(&ty.name, member) {
                 crate::descr_registry::DescrKind::Wrapper
             } else {
                 crate::descr_registry::DescrKind::Method
@@ -322,7 +322,11 @@ fn install_type_dict_extras(bt: &BuiltinTypes) {
         crate::descr_registry::mark_surface_only(&entry);
         crate::descr_registry::register(
             &entry,
-            crate::descr_registry::DescrKind::Method,
+            if crate::descr_registry::is_slot_wrapper_of("type", key) {
+                crate::descr_registry::DescrKind::Wrapper
+            } else {
+                crate::descr_registry::DescrKind::Method
+            },
             bt.type_.clone(),
             key,
             None,
@@ -429,7 +433,7 @@ fn install_type_checks(bt: &BuiltinTypes) {
 /// populated the dicts. Properties are tagged at creation in
 /// `install_numeric_getsets`.
 fn register_descriptor_kinds(bt: &BuiltinTypes) {
-    use crate::descr_registry::{is_slot_wrapper_name, register, DescrKind};
+    use crate::descr_registry::{is_slot_wrapper_of, register, DescrKind};
     for (_, value) in bt.as_globals() {
         let Object::Type(ty) = value else { continue };
         if !ty.flags.is_builtin {
@@ -484,7 +488,7 @@ fn register_descriptor_kinds(bt: &BuiltinTypes) {
             }
             let (name, kind) = if let Some(bare) = name.strip_prefix("\u{0}static:") {
                 (bare.to_owned(), DescrKind::StaticBuiltin)
-            } else if is_slot_wrapper_name(&name) {
+            } else if is_slot_wrapper_of(&ty.name, &name) {
                 (name, DescrKind::Wrapper)
             } else {
                 (name, DescrKind::Method)
@@ -2237,11 +2241,14 @@ fn memoryview_from_flags_builtin(args: &[Object]) -> Result<Object, RuntimeError
 fn install_buffer_protocol(bt: &BuiltinTypes) {
     for ty in [&bt.bytes_, &bt.bytearray_, &bt.memoryview_] {
         insert_if_absent(ty, "__buffer__", builtin("__buffer__", buffer_builtin));
-        insert_if_absent(
-            ty,
-            "__release_buffer__",
-            builtin("__release_buffer__", release_buffer_builtin),
-        );
+        // (A `bytes` object's memory is never given back.)
+        if !Rc::ptr_eq(ty, &bt.bytes_) {
+            insert_if_absent(
+                ty,
+                "__release_buffer__",
+                builtin("__release_buffer__", release_buffer_builtin),
+            );
+        }
     }
     insert_if_absent(
         &bt.memoryview_,

@@ -2031,6 +2031,92 @@ impl<T: ?Sized> Drop for RefMut<'_, T> {
 // RFC 0024 — real cross-thread synchronisation primitives.
 // ---------------------------------------------------------------------------
 
+/// How long a waiter watches for a lock to come free before it sleeps: about
+/// what falling asleep and being woken take. (Two threads that hand work to
+/// each other through a queue, an event, or an executor wait no longer than
+/// this for each other, and never sleep then.)
+fn watch_time() -> Duration {
+    static TIME: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TIME.get_or_init(|| {
+        // (With one processor the thread that would free the lock can't run
+        // meanwhile.)
+        let alone = std::thread::available_parallelism().map_or(true, |n| n.get() < 2);
+        Duration::from_micros(if alone { 0 } else { 20 })
+    })
+}
+
+/// What a thread waits for: another's release of a lock, or the GIL.
+#[derive(Clone, Copy)]
+pub(crate) enum Watch {
+    Lock,
+    Gil,
+}
+
+/// What `take` gave within [`watch_time`], asked again and again. The caller
+/// doesn't hold the GIL. A thread that has watched for the same in vain lately
+/// does so only now and then.
+pub(crate) fn watch_briefly<T>(what: Watch, take: impl Fn() -> Option<T>) -> Option<T> {
+    /// How many threads watch at once: one that waits for work, and one that
+    /// has it and waits for the GIL. (More would take the processors from the
+    /// thread that they all wait for.)
+    const WATCHERS: u32 = 2;
+    /// After this many vain watches in a row, only one in as many follows.
+    const VAIN: u8 = 8;
+    static WATCHING: AtomicU32 = AtomicU32::new(0);
+    thread_local! {
+        /// For each kind, how many waits have gone by since a watch was of
+        /// use.
+        static WAITS: [std::cell::Cell<u8>; 2] =
+            const { [std::cell::Cell::new(0), std::cell::Cell::new(0)] };
+    }
+    struct Watching;
+    impl Drop for Watching {
+        fn drop(&mut self) {
+            WATCHING.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    let time = watch_time();
+    if time.is_zero() {
+        return None;
+    }
+    let waits = WAITS.with(|w| {
+        let w = &w[what as usize];
+        let waits = w.get();
+        // (Past `VAIN`, round and round behind it.)
+        w.set(if waits == 2 * VAIN - 1 {
+            VAIN
+        } else {
+            waits + 1
+        });
+        waits
+    });
+    if waits > VAIN {
+        return None;
+    }
+    let others = WATCHING.fetch_add(1, Ordering::Relaxed);
+    let _watching = Watching;
+    if others >= WATCHERS {
+        return None;
+    }
+    let start = Instant::now();
+    loop {
+        for _ in 0..4 {
+            let got = take();
+            if got.is_some() {
+                WAITS.with(|w| w[what as usize].set(0));
+                return got;
+            }
+            for _ in 0..8 {
+                std::hint::spin_loop();
+            }
+        }
+        if start.elapsed() >= time {
+            return None;
+        }
+    }
+}
+
 /// A real cross-thread mutex with CPython `_thread.LockType`
 /// semantics. `acquire(blocking=True, timeout=-1)` blocks until
 /// the lock is available; `acquire(blocking=False)` returns
@@ -2044,16 +2130,26 @@ impl<T: ?Sized> Drop for RefMut<'_, T> {
 #[derive(Debug)]
 pub struct RealLock {
     state: Mutex<LockState>,
+    /// Where those wait who only want to know that the lock came free.
     cv: Condvar,
+    /// Where the starving wait (see [`Turns::starving`]).
+    turn: Condvar,
 }
 
 #[derive(Debug, Default)]
 struct LockState {
     held: bool,
     owner: Option<u64>,
-    /// Threads blocked in [`RealLock::acquire`] or
-    /// [`RealLock::acquire_timeout`]: waiters past their turn (see
-    /// `thread_real::acquire_contended`), whom a release hands the lock.
+    turns: Turns,
+}
+
+/// Whose turn it is at a lock that threads wait for.
+#[derive(Debug, Default)]
+struct Turns {
+    /// Threads blocked in [`RealLock::acquire`],
+    /// [`RealLock::acquire_timeout`], or [`RealLock::take_turn`]: waiters
+    /// past their turn (see `thread_real::acquire_contended`), whom a
+    /// release hands the lock.
     starving: u32,
     /// Released while a waiter was starving: free, and kept for one of
     /// them. [`RealLock::try_acquire`] fails meanwhile, so the releasing
@@ -2061,6 +2157,31 @@ struct LockState {
     /// (it did every time once that thread's code got fast enough, and a
     /// waiter's acquire took a third of a second).
     reserved: bool,
+    /// When a release last kept the lock for a waiter.
+    handed: Option<Instant>,
+}
+
+/// How long a lock goes without another hand-over after one. Threads that
+/// hand a lock over have to switch at every use of it, which costs far more
+/// than what they do with it: fifty that all wait for a queue's lock took
+/// turns at each item for as long as there were items.
+const HANDOFF_EVERY: Duration = Duration::from_millis(5);
+
+impl Turns {
+    /// The lock has come free: whether anybody starves for it. It's kept for
+    /// one of those now and then only; else whoever comes first gets it.
+    fn release(&mut self) -> bool {
+        self.reserved = false;
+        if self.starving == 0 {
+            return false;
+        }
+        let now = Instant::now();
+        if self.handed.is_none_or(|at| now - at >= HANDOFF_EVERY) {
+            self.reserved = true;
+            self.handed = Some(now);
+        }
+        true
+    }
 }
 
 impl Default for RealLock {
@@ -2074,13 +2195,14 @@ impl RealLock {
         Self {
             state: Mutex::new(LockState::default()),
             cv: Condvar::new(),
+            turn: Condvar::new(),
         }
     }
 
     /// Try once without blocking. Returns `true` if acquired.
     pub fn try_acquire(&self, owner: u64) -> bool {
         let mut state = self.state.lock();
-        if state.held || state.reserved {
+        if state.held || state.turns.reserved {
             false
         } else {
             state.held = true;
@@ -2090,15 +2212,15 @@ impl RealLock {
     }
 
     /// Acquire, blocking forever if necessary. A release while this
-    /// waits keeps the lock for it (see [`LockState::reserved`]).
+    /// waits keeps the lock for it (see [`Turns::reserved`]).
     pub fn acquire(&self, owner: u64) {
         let mut state = self.state.lock();
-        state.starving += 1;
+        state.turns.starving += 1;
         while state.held {
-            self.cv.wait(&mut state);
+            self.turn.wait(&mut state);
         }
-        state.starving -= 1;
-        state.reserved = false;
+        state.turns.starving -= 1;
+        state.turns.reserved = false;
         state.held = true;
         state.owner = Some(owner);
     }
@@ -2108,18 +2230,48 @@ impl RealLock {
     pub fn acquire_timeout(&self, owner: u64, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut state = self.state.lock();
-        state.starving += 1;
+        state.turns.starving += 1;
         while state.held {
             let now = Instant::now();
             let gone = now >= deadline
-                || (self.cv.wait_for(&mut state, deadline - now).timed_out() && state.held);
+                || (self.turn.wait_for(&mut state, deadline - now).timed_out() && state.held);
             if gone {
-                state.starving -= 1;
+                state.turns.starving -= 1;
                 return false;
             }
         }
-        state.starving -= 1;
-        state.reserved = false;
+        state.turns.starving -= 1;
+        state.turns.reserved = false;
+        state.held = true;
+        state.owner = Some(owner);
+        true
+    }
+
+    /// Wait, past one's turn and without the GIL, until a release keeps the
+    /// lock for this thread, which takes it: `true`. `false` once the lock
+    /// is free for anyone, whom the caller joins with the GIL in hand, or
+    /// after `timeout`.
+    pub fn take_turn(&self, owner: u64, timeout: Option<Duration>) -> bool {
+        let deadline = timeout.map(|d| Instant::now() + d);
+        let mut state = self.state.lock();
+        state.turns.starving += 1;
+        while state.held {
+            let late = match deadline {
+                None => {
+                    self.turn.wait(&mut state);
+                    false
+                }
+                Some(dl) => self.turn.wait_until(&mut state, dl).timed_out(),
+            };
+            if late {
+                break;
+            }
+        }
+        state.turns.starving -= 1;
+        if state.held || !state.turns.reserved {
+            return false;
+        }
+        state.turns.reserved = false;
         state.held = true;
         state.owner = Some(owner);
         true
@@ -2129,9 +2281,16 @@ impl RealLock {
     /// runs out: the GIL-released half of a contended acquire (see
     /// `thread_real::acquire_contended`).
     pub fn wait_free(&self, timeout: Option<Duration>) {
+        let free = || {
+            let state = self.state.try_lock()?;
+            (!state.held && !state.turns.reserved).then_some(())
+        };
+        if watch_briefly(Watch::Lock, free).is_some() {
+            return;
+        }
         let deadline = timeout.map(|d| Instant::now() + d);
         let mut state = self.state.lock();
-        while state.held || state.reserved {
+        while state.held || state.turns.reserved {
             match deadline {
                 None => self.cv.wait(&mut state),
                 Some(dl) => {
@@ -2145,7 +2304,7 @@ impl RealLock {
 
     /// Release the lock. Returns `Ok(())` on success, `Err` if
     /// the lock isn't held. With a waiter starving, the lock is kept
-    /// for it (see [`LockState::reserved`]).
+    /// for it (see [`Turns::reserved`]).
     pub fn release(&self) -> Result<(), &'static str> {
         let mut state = self.state.lock();
         if !state.held {
@@ -2153,22 +2312,17 @@ impl RealLock {
         }
         state.held = false;
         state.owner = None;
-        let handed = state.starving > 0;
-        state.reserved = handed;
+        let starving = state.turns.release();
         drop(state);
-        if handed {
-            // (Every waiter: one that only watches for the lock to come
-            // free must not swallow the starving one's wake-up.)
-            self.cv.notify_all();
-        } else {
-            self.cv.notify_one();
-        }
+        // (Of those that starve, the first in line.)
+        let line = if starving { &self.turn } else { &self.cv };
+        line.notify_one();
         Ok(())
     }
 
     pub fn is_locked(&self) -> bool {
         let state = self.state.lock();
-        state.held || state.reserved
+        state.held || state.turns.reserved
     }
 
     /// Forcibly return the lock to the fresh, unlocked state, ignoring any
@@ -2205,6 +2359,7 @@ impl RealLock {
                 Mutex::new(LockState::default()),
             );
             std::ptr::write(std::ptr::addr_of_mut!((*p).cv), Condvar::new());
+            std::ptr::write(std::ptr::addr_of_mut!((*p).turn), Condvar::new());
         }
     }
 }
@@ -2217,15 +2372,14 @@ impl RealLock {
 pub struct RealRLock {
     state: Mutex<RLockState>,
     cv: Condvar,
+    turn: Condvar,
 }
 
 #[derive(Debug, Default)]
 struct RLockState {
     owner: Option<u64>,
     depth: usize,
-    /// As [`LockState::starving`] and [`LockState::reserved`].
-    starving: u32,
-    reserved: bool,
+    turns: Turns,
 }
 
 impl Default for RealRLock {
@@ -2239,6 +2393,7 @@ impl RealRLock {
         Self {
             state: Mutex::new(RLockState::default()),
             cv: Condvar::new(),
+            turn: Condvar::new(),
         }
     }
 
@@ -2249,7 +2404,7 @@ impl RealRLock {
                 state.depth += 1;
                 true
             }
-            None if !state.reserved => {
+            None if !state.turns.reserved => {
                 state.owner = Some(owner);
                 state.depth = 1;
                 true
@@ -2264,12 +2419,12 @@ impl RealRLock {
             state.depth += 1;
             return;
         }
-        state.starving += 1;
+        state.turns.starving += 1;
         while state.owner.is_some() {
-            self.cv.wait(&mut state);
+            self.turn.wait(&mut state);
         }
-        state.starving -= 1;
-        state.reserved = false;
+        state.turns.starving -= 1;
+        state.turns.reserved = false;
         state.owner = Some(owner);
         state.depth = 1;
     }
@@ -2281,19 +2436,46 @@ impl RealRLock {
             state.depth += 1;
             return true;
         }
-        state.starving += 1;
+        state.turns.starving += 1;
         while state.owner.is_some() {
             let now = Instant::now();
             let gone = now >= deadline
-                || (self.cv.wait_for(&mut state, deadline - now).timed_out()
+                || (self.turn.wait_for(&mut state, deadline - now).timed_out()
                     && state.owner.is_some());
             if gone {
-                state.starving -= 1;
+                state.turns.starving -= 1;
                 return false;
             }
         }
-        state.starving -= 1;
-        state.reserved = false;
+        state.turns.starving -= 1;
+        state.turns.reserved = false;
+        state.owner = Some(owner);
+        state.depth = 1;
+        true
+    }
+
+    /// [`RealLock::take_turn`], for an `owner` that doesn't have the lock.
+    pub fn take_turn(&self, owner: u64, timeout: Option<Duration>) -> bool {
+        let deadline = timeout.map(|d| Instant::now() + d);
+        let mut state = self.state.lock();
+        state.turns.starving += 1;
+        while state.owner.is_some() {
+            let late = match deadline {
+                None => {
+                    self.turn.wait(&mut state);
+                    false
+                }
+                Some(dl) => self.turn.wait_until(&mut state, dl).timed_out(),
+            };
+            if late {
+                break;
+            }
+        }
+        state.turns.starving -= 1;
+        if state.owner.is_some() || !state.turns.reserved {
+            return false;
+        }
+        state.turns.reserved = false;
         state.owner = Some(owner);
         state.depth = 1;
         true
@@ -2303,9 +2485,19 @@ impl RealRLock {
     /// `owner`'s) without taking it, or until `timeout` runs out (see
     /// [`RealLock::wait_free`]).
     pub fn wait_free(&self, owner: u64, timeout: Option<Duration>) {
+        let free = || {
+            let state = self.state.try_lock()?;
+            let free = state.owner.map_or(!state.turns.reserved, |o| o == owner);
+            free.then_some(())
+        };
+        if watch_briefly(Watch::Lock, free).is_some() {
+            return;
+        }
         let deadline = timeout.map(|d| Instant::now() + d);
         let mut state = self.state.lock();
-        while state.owner.is_some_and(|o| o != owner) || (state.owner.is_none() && state.reserved) {
+        while state.owner.is_some_and(|o| o != owner)
+            || (state.owner.is_none() && state.turns.reserved)
+        {
             match deadline {
                 None => self.cv.wait(&mut state),
                 Some(dl) => {
@@ -2325,14 +2517,10 @@ impl RealRLock {
                 state.depth -= 1;
                 if state.depth == 0 {
                     state.owner = None;
-                    let handed = state.starving > 0;
-                    state.reserved = handed;
+                    let starving = state.turns.release();
                     drop(state);
-                    if handed {
-                        self.cv.notify_all();
-                    } else {
-                        self.cv.notify_one();
-                    }
+                    let line = if starving { &self.turn } else { &self.cv };
+                    line.notify_one();
                     Ok(0)
                 } else {
                     Ok(state.depth)
@@ -2374,6 +2562,7 @@ impl RealRLock {
                 Mutex::new(RLockState::default()),
             );
             std::ptr::write(std::ptr::addr_of_mut!((*p).cv), Condvar::new());
+            std::ptr::write(std::ptr::addr_of_mut!((*p).turn), Condvar::new());
         }
     }
 }

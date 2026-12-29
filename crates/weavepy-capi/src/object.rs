@@ -1938,6 +1938,7 @@ unsafe fn end_mirror(p: *mut PyObject, ty: *mut crate::types::PyTypeObject) {
                 crate::sets::release(p)
             } else {
                 is(types::PyMethod_Type.as_ptr()) && crate::methods::release(p)
+                    || is(types::PySlice_Type.as_ptr()) && crate::slices::release(p)
             }) || crate::mirror::is_scalar_pinned(p)
         };
         if !done {

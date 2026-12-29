@@ -793,6 +793,7 @@ pub fn install() {
         descr_get: fwd_descr_get,
         handled_exception: fwd_handled_exception,
         take_pending_error: crate::errors::take_pending_error_runtime,
+        class_changed: crate::instance::class_changed,
     });
     weavepy_vm::types::TypeObject::install_metaclass_drift_hook(
         crate::types::metaclass_drift_probe,

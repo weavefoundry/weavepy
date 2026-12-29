@@ -12370,6 +12370,51 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 173 (2026-12-29): programs with worker threads cost far less, as do
+    attributes whose names change and Python functions as context managers
+    (instructions in the container, before and after, with CPython 3.14's in
+    parentheses, unless times are given).
+  - Many threads that wait for one lock no longer take turns at each use of
+    it. Once a thread had waited 5 ms, every release handed the lock over and
+    woke all the others: 20,000 items through a queue with 50 workers took 2
+    to 4 seconds, and 10 seconds of processor time; now it's 0.09 (0.06). A
+    lock is handed over at most once in 5 ms, to one thread; between those,
+    whoever comes first gets it.
+  - A thread that waits for a lock or for the interpreter watches for 20
+    microseconds before it sleeps, two threads at most at a time, and seldom
+    if it lately watched in vain. Two threads that hand items to each other
+    take 2.2 microseconds a turn (5), and `executor.submit(f).result()` 21
+    (35). On Linux, a task given to an executor went from 24.5 to 13.6
+    microseconds (10.7), and an item of `executor.map` from 29.5 to 16.7
+    (11.6).
+  - `Semaphore.acquire(timeout=0)`, which executors ask at each `submit`, and
+    `Event.wait(0)` no longer make a lock to wait on for no time.
+  - `getattr(obj, name)` where the name differs from call to call, as
+    serializers, command dispatchers, and plugin systems do it: a function
+    16,254 to 4,670 (3,389) for a class of a dozen attributes, a static method
+    12,607 to 3,759 (1,847), one that the class lacks 16,298 to 4,849 (3,590);
+    `setattr` through a descriptor 13,988 to 4,894 (3,311).
+  - Python functions as context managers: a plain block 8,034 to 7,901
+    (8,280), an exception that one catches 22,707 to 16,301 (12,556), and one
+    that passes through 28,781 to 20,060 (12,215); a context variable's `get`
+    895 to 672 (413) and `set` 1,924 to 1,704 (2,148).
+  - Numbers, slices, and attributes that C code asks an extension's objects
+    for: NumPy's `Generator.shuffle` 6.7 times CPython's instructions to 2.7,
+    `transpose` 2.9 to 1.5, `randint` 2.7 to 2.0, `np.dtype` of a structure
+    4.3 to 2.9, and an index of slices made of `np.int64` 5.4 to 4.0.
+  - Faults fixed: a `bytearray`, an `array`, or an `mmap` could be resized or
+    closed under a NumPy array over its memory, as `np.frombuffer` makes one;
+    a Python class over an extension's type and a built-in one, such as
+    `class C(Mixin, int)`, had no value; a class's `__release_buffer__` ran
+    only for an explicit `release()`; C code saw the old type after
+    `obj.__class__ = C`; a view of an instance of a class over `bytes` kept
+    it alive for good; `await` failed on an extension's own iterator; and C
+    functions that read text refused lone surrogates.
+  - Built-in functions and methods have signatures, so that
+    `inspect.signature(math.dist)` works and `help` shows them; directories in
+    `PYTHONPATH` come before the standard library; errors of `__index__` in
+    slices come through; and special methods of built-in types are the kinds
+    of descriptors that CPython has.
   - Batch 172 (2026-12-28): an ASCII string or a `bytes` object is one object
     for Python and for C (instructions in the container, before and after,
     with CPython 3.14's in parentheses).

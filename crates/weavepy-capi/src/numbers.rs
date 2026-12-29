@@ -758,8 +758,9 @@ pub(crate) unsafe fn float_number_protocol(o: *mut PyObject, obj: &Object) -> Fl
     // and misses the dunder inherited from the mirror base (the same blind
     // spot `complex128.__complex__` hit). CPython reads `nb_float` off the
     // type directly, so try that first.
-    if matches!(obj, Object::Foreign(_)) {
-        let r = unsafe { crate::abstract_::foreign_nb_float(o) };
+    let own = unsafe { crate::own_slots::number(o, weavepy_vm::types::CSlot::Float) };
+    if own.is_some() || matches!(obj, Object::Foreign(_)) {
+        let r = own.unwrap_or_else(|| unsafe { crate::abstract_::foreign_nb_float(o) });
         if !r.is_null() {
             let v = unsafe { crate::object::clone_object(r) };
             unsafe { crate::object::Py_DecRef(r) };
@@ -794,8 +795,13 @@ pub(crate) unsafe fn float_number_protocol(o: *mut PyObject, obj: &Object) -> Fl
                     None => FloatProtocol::Raised,
                 },
                 Some(Object::Bool(b)) => FloatProtocol::Value(f64::from(b as i32)),
-                Some(_) => {
-                    crate::errors::set_type_error("__float__ returned non-float");
+                Some(other) => {
+                    let name = unsafe { std::ffi::CStr::from_ptr((*(*o).ob_type).tp_name) };
+                    crate::errors::set_type_error(format!(
+                        "{}.__float__ returned non-float (type {})",
+                        name.to_string_lossy(),
+                        other.type_name_owned()
+                    ));
                     FloatProtocol::Raised
                 }
                 None => FloatProtocol::Raised,

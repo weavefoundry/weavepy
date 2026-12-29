@@ -528,6 +528,10 @@ class Semaphore:
                 if timeout is not None:
                     if endtime is None:
                         endtime = _time() + timeout
+                        # WeavePy: a wait of no time makes a lock, and lets go
+                        # of it, to say no. (Executors ask at each submit.)
+                        if timeout <= 0:
+                            break
                     else:
                         timeout = endtime - _time()
                         if timeout <= 0:
@@ -680,7 +684,8 @@ class Event:
         """
         with self._cond:
             signaled = self._flag
-            if not signaled:
+            # WeavePy: (nothing to wait for with a timeout of 0.)
+            if not signaled and (timeout is None or timeout > 0):
                 signaled = self._cond.wait(timeout)
             return signaled
 
