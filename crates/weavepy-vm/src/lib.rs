@@ -13005,7 +13005,7 @@ impl Interpreter {
     /// iterator (`return iter(self.items)`): that iterator, `PyObject_
     /// LengthHint`'s `len()` having run with nothing to observe. `None`
     /// for anything else, having run nothing observable.
-    pub(crate) fn leaf_instance_iter(&self, v: &Object) -> Option<Object> {
+    pub(crate) fn leaf_instance_iter(&self, v: &Object, hinted: bool) -> Option<Object> {
         use crate::types::{vm_key, AttrKey};
         let Object::Instance(inst) = v else {
             return None;
@@ -13020,14 +13020,16 @@ impl Interpreter {
         if iter.code().is_generator {
             return None;
         }
-        if !Self::class_lacks(
-            cls,
-            AttrKey::vm(vm_key::LENGTH_HINT_ABSENT),
-            "__length_hint__",
-        ) {
+        if hinted
+            && !Self::class_lacks(
+                cls,
+                AttrKey::vm(vm_key::LENGTH_HINT_ABSENT),
+                "__length_hint__",
+            )
+        {
             return None;
         }
-        if !Self::class_lacks(cls, AttrKey::vm(vm_key::LEN_ABSENT), "__len__") {
+        if hinted && !Self::class_lacks(cls, AttrKey::vm(vm_key::LEN_ABSENT), "__len__") {
             let len = Self::instance_dunder_function(inst, AttrKey::vm(vm_key::LEN_FN), "__len__")?;
             match self.call_pure_leaf_with(&len, Some(v), &[])? {
                 Object::Int(n) if n >= 0 => {}
@@ -22975,7 +22977,9 @@ impl Interpreter {
                 let tuple = Rc::ptr_eq(ty, &bt.tuple_);
                 let rest = match self.seq_drain(l, &mut out, &globals) {
                     Ok(true) => Ok(()),
-                    Ok(false) => self.collect_iterable(&arg, &globals).map(|v| out.extend(v)),
+                    Ok(false) => self
+                        .collect_with(&arg, &globals, !tuple)
+                        .map(|v| out.extend(v)),
                     Err(e) => Err(e),
                 };
                 rest.map(|()| {
@@ -22990,7 +22994,7 @@ impl Interpreter {
             // the rest through the general collection.)
             (Object::Type(ty), _, Some(mut out)) => {
                 let tuple = Rc::ptr_eq(ty, &bt.tuple_);
-                self.collect_iterable(&arg, &globals).map(|rest| {
+                self.collect_with(&arg, &globals, !tuple).map(|rest| {
                     out.extend(rest);
                     if tuple {
                         Object::new_tuple(out)
@@ -23769,6 +23773,21 @@ impl Interpreter {
     /// the running activation. `false` touches nothing.
     #[inline(never)]
     fn core_call_kw(&mut self, sw: &mut CoreSwitch, pc: usize) -> bool {
+        // A generator function's call makes its generator in place.
+        // SAFETY: see `CoreSwitch`: the running activation is synced and
+        // unborrowed here; `last` is its last-pc slot, and the flag the
+        // running thread's own.
+        unsafe {
+            let argc = (&*sw.cur).code.instructions[pc].arg as usize;
+            if calls_generator_kw(&(*sw.cur).stack, argc) && self.gen_kw_on_frame(&mut *sw.cur, pc)
+            {
+                *sw.last = pc;
+                if (*sw.maybe_dead).get() {
+                    sw.pending = Some(CoreExit::Stop(LeafStop::Marked));
+                }
+                return true;
+            }
+        }
         if !self.inline_calls_ok() {
             return false;
         }
@@ -24084,8 +24103,9 @@ impl Interpreter {
     }
 
     /// [`Self::core_gen_call`] for the `CALL_FUNCTION_EX` at `pc`:
-    /// `f(*args)` (or `f(*args, **{})`) of a generator function, over an
-    /// exact tuple or list. `false` touches nothing.
+    /// `f(*args)` (or `f(*args, **{})`, or with keywords that name its
+    /// parameters) of a generator function, over an exact tuple or list.
+    /// `false` touches nothing.
     fn core_gen_call_ex(&mut self, sw: &mut CoreSwitch, pc: usize) -> bool {
         // SAFETY: see `CoreSwitch`: the running activation is synced and
         // unborrowed here.
@@ -24115,18 +24135,45 @@ impl Interpreter {
         let Object::Function(f) = callee else {
             return false;
         };
-        let empty_kw = match mapping {
-            Object::Unbound => true,
-            Object::Dict(d) => d.try_borrow().is_ok_and(|d| d.is_empty()),
-            _ => false,
+        let keywords = match mapping {
+            Object::Unbound => None,
+            Object::Dict(d) => match d.try_borrow() {
+                Ok(d) if d.is_empty() => None,
+                Ok(d) => Some(d),
+                Err(_) => return false,
+            },
+            _ => return false,
         };
-        if !matches!(null, Object::Unbound) || !empty_kw {
+        if !matches!(null, Object::Unbound) {
             return false;
         }
         let code = f.code();
         if !(code.is_generator || code.is_coroutine || code.is_async_generator) {
             return false;
         }
+        // Where the keywords go, before anything is made.
+        let mut places = [0usize; GEN_KEYWORDS];
+        let given = match &keywords {
+            None if code.kwonly_count == 0 => None,
+            keywords => {
+                let given = match spread {
+                    Object::Tuple(t) => t.len(),
+                    Object::List(l) => match l.try_borrow() {
+                        Ok(l) => l.len(),
+                        Err(_) => return false,
+                    },
+                    _ => return false,
+                };
+                let placed = match keywords {
+                    Some(d) => gen_kw_places(f, &code, given, d.keys().map(|k| &k.0), &mut places),
+                    None => gen_kw_places(f, &code, given, std::iter::empty(), &mut places),
+                };
+                if !placed {
+                    return false;
+                }
+                Some(given)
+            }
+        };
         let mut positional = self.pooled_scratch();
         match spread {
             Object::Tuple(t) => positional.extend(t.iter().cloned()),
@@ -24136,7 +24183,25 @@ impl Interpreter {
             },
             _ => return false,
         }
-        let Some(gen) = self.start_generator_fast(f, &code, positional) else {
+        let gen = if let Some(given) = given {
+            let total = code.arg_count as usize + code.kwonly_count as usize;
+            for i in given..total {
+                let value = keywords
+                    .as_ref()
+                    .and_then(|d| {
+                        let j = places[..d.len()].iter().position(|&p| p == i)?;
+                        d.get_index(j).map(|(_, v)| v)
+                    })
+                    .or_else(|| gen_default(f, &code, i));
+                positional.push(value.cloned().unwrap_or(Object::Unbound));
+            }
+            Self::generator_start_named(&code)
+                .map(|start| self.start_generator_at(f, &code, positional, start))
+        } else {
+            self.start_generator_fast(f, &code, positional)
+        };
+        drop(keywords);
+        let Some(gen) = gen else {
             return false;
         };
         // The callee, its self slot, the spread and the mapping leave.
@@ -24147,6 +24212,105 @@ impl Interpreter {
         }
         frame.stack.push(gen);
         frame.pc = pc as u32 + 1;
+        true
+    }
+
+    /// The `CALL_KW` at `pc` of a generator-family function whose keywords
+    /// name parameters of its own (`self.walk(name=name)`), or the `CALL`
+    /// of one whose keyword-only parameters keep their defaults, on `frame`
+    /// alone: the operands put in the order of the parameters, defaults for
+    /// the ones the call leaves out, and the generator made of them as a
+    /// `CALL` makes it, `frame.pc` past the call. `false` touches nothing.
+    #[inline(never)]
+    pub(crate) fn gen_kw_on_frame(&mut self, frame: &mut Frame, pc: usize) -> bool {
+        let n = frame.stack.len();
+        let Some(ins) = frame.code.instructions.get(pc) else {
+            return false;
+        };
+        let argc = ins.arg as usize;
+        let names = match frame.stack.last() {
+            _ if ins.op != OpCode::CallKw => None,
+            Some(Object::Tuple(names)) => Some(names),
+            _ => return false,
+        };
+        let named = names.is_some();
+        let kwc = names.map_or(0, |names| names.len());
+        let Some(callee_at) = n.checked_sub(kwc + argc + 2 + usize::from(named)) else {
+            return false;
+        };
+        let Object::Function(f) = &frame.stack[callee_at] else {
+            return false;
+        };
+        let code = f.code();
+        let total = code.arg_count as usize + code.kwonly_count as usize;
+        let own = usize::from(!matches!(frame.stack[callee_at + 1], Object::Unbound));
+        let given = own + argc;
+        // (The operand stack never grows here: compiled code holds its
+        // address.)
+        if kwc > GEN_KEYWORDS
+            || given + kwc > total
+            || callee_at + 2 + total - own > frame.stack.capacity()
+        {
+            return false;
+        }
+        let Some(start) = Self::generator_start_named(&code) else {
+            return false;
+        };
+        let mut places = [0usize; GEN_KEYWORDS];
+        let names: &[Object] = names.map_or(&[], |names| names);
+        if !gen_kw_places(f, &code, given, names.iter(), &mut places) {
+            return false;
+        }
+        // Committed: the names leave, and the keywords' values go to their
+        // parameters' places above the positional ones.
+        let f = f.clone();
+        if named {
+            if let Some(names) = frame.stack.pop() {
+                self.release(names);
+            }
+        }
+        let mut values = [const { Object::Unbound }; GEN_KEYWORDS];
+        for value in values[..kwc].iter_mut().rev() {
+            if let Some(v) = frame.stack.pop() {
+                *value = v;
+            }
+        }
+        for i in given..total {
+            let v = match places[..kwc].iter().position(|&p| p == i) {
+                Some(j) => std::mem::replace(&mut values[j], Object::Unbound),
+                None => gen_default(&f, &code, i)
+                    .cloned()
+                    .unwrap_or(Object::Unbound),
+            };
+            frame.stack.push(v);
+        }
+        // SAFETY: the operands of a call with `total - own` arguments, from
+        // `callee_at` up; they're forgotten where they were consumed.
+        #[cfg(feature = "jit")]
+        let made = unsafe {
+            let at = frame.stack.as_mut_ptr().add(callee_at);
+            let made = self.gen_make_plain(at, total - own, true);
+            if made {
+                frame.stack.set_len(callee_at + 1);
+            }
+            made
+        };
+        #[cfg(not(feature = "jit"))]
+        let made = false;
+        if !made {
+            let mut positional = self.pooled_scratch();
+            positional.extend(
+                frame
+                    .stack
+                    .drain(callee_at + 1..)
+                    .filter(|v| !matches!(v, Object::Unbound)),
+            );
+            let gen = self.start_generator_at(&f, &code, positional, start);
+            let callee = std::mem::replace(&mut frame.stack[callee_at], gen);
+            self.release(callee);
+        }
+        frame.pc = pc as u32 + 1;
+        self.release(Object::Function(f));
         true
     }
 
@@ -39355,6 +39519,20 @@ impl Interpreter {
                     | Object::Bytes(_)
             )
         };
+        // Two tuples item by item, up to the first that differs (a tuple in
+        // a tuple only where it's the same one).
+        if let (Object::Tuple(a), Object::Tuple(b)) = (x, item) {
+            for (x, y) in a.iter().zip(b.iter()) {
+                let eq = match (x, y) {
+                    (Object::Tuple(_), Object::Tuple(_)) if !x.is_same(y) => return None,
+                    _ => Self::leaf_contains_eq(x, y)?,
+                };
+                if !eq {
+                    return Some(false);
+                }
+            }
+            return Some(a.len() == b.len());
+        }
         // An `int` subclass's instance under `int`'s own `__eq__` (an
         // `IntEnum` or `IntFlag` member) equals what its value equals.
         if let (Some(a), Some(b)) = (Self::int_eq_value(x), Self::int_eq_value(item)) {
@@ -39624,6 +39802,10 @@ impl Interpreter {
     /// alive. Every such call otherwise left compiled code and ran the
     /// method's function in a nested loop (some 7,000 instructions).
     ///
+    /// A class whose instances a builtin makes whole (see
+    /// [`Self::native_ctor`]) gives way to that builtin, itself its first
+    /// argument.
+    ///
     /// # Safety
     ///
     /// As [`Self::core_instance_callee`]'s.
@@ -39632,6 +39814,16 @@ impl Interpreter {
         // SAFETY: the caller's contract; a method something else holds
         // leaves the slot by a plain decrement, its parts in the two slots.
         unsafe {
+            if let (Object::Type(t), Object::Unbound) = (&*callee, &*callee.add(1)) {
+                if t.native_ctor_ver.get() != 0 {
+                    if let Some(make) = Self::native_ctor(t).cloned() {
+                        // (The empty self slot needs no release.)
+                        callee.add(1).write(callee.read());
+                        callee.write(Object::Builtin(make));
+                        return;
+                    }
+                }
+            }
             Self::core_instance_callee(callee);
             if let (Object::BoundMethod(bm), Object::Unbound) = (&*callee, &*callee.add(1)) {
                 if Rc::strong_count(bm) > 1
@@ -46849,7 +47041,7 @@ impl Interpreter {
                 for x in items.iter() {
                     let eq = match needle.as_ref().and_then(|n| n.eq(x)) {
                         Some(eq) => eq,
-                        None => Self::leaf_member_eq(x, item)?,
+                        None => Self::leaf_contains_eq(x, item)?,
                     };
                     if eq {
                         break;
@@ -51814,7 +52006,7 @@ impl Interpreter {
                     ));
                 };
                 let globals = frame.globals.clone();
-                let items = match self.collect_iterable(&v, &globals) {
+                let items = match self.collect_list(&v, &globals) {
                     Ok(items) => items,
                     // CPython rebrands only the genuine non-iterable
                     // TypeError ("Value after * must be an iterable, not
@@ -61784,7 +61976,7 @@ impl Interpreter {
                 return Ok(v.clone());
             }
         }
-        let collected = self.collect_iterable(v, globals)?;
+        let collected = self.collect_with(v, globals, name == "list")?;
         if name == "list" {
             // CPython tracks every list: `list(it)` must match the `[]`
             // literal and `b_list` paths, or a cycle closed through the
@@ -62241,6 +62433,46 @@ impl Interpreter {
         v: &Object,
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<Vec<Object>, RuntimeError> {
+        self.collect_with(v, globals, false)
+    }
+
+    /// [`Self::collect_iterable`] for a list made or extended from `v`
+    /// (`PySequence_List`), which asks `v` for its length too, once it has
+    /// the iterator (`PyObject_LengthHint`).
+    pub(crate) fn collect_list(
+        &mut self,
+        v: &Object,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Result<Vec<Object>, RuntimeError> {
+        self.collect_with(v, globals, true)
+    }
+
+    /// [`Self::collect_iterable`] as `PySequence_Fast` does it: a list of
+    /// `v`'s iterator, which is what the length is asked of.
+    pub(crate) fn collect_fast(
+        &mut self,
+        v: &Object,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Result<Vec<Object>, RuntimeError> {
+        if matches!(v, Object::Instance(i) if !i.cls_raw().flags.is_builtin
+        && !Self::class_lacks(
+            i.cls_raw(),
+            crate::types::AttrKey::vm(crate::types::vm_key::LENGTH_HINT_ABSENT),
+            "__length_hint__",
+        )) {
+            let it = self.make_iter(v, globals)?;
+            return self.collect_list(&it, globals);
+        }
+        self.collect_iterable(v, globals)
+    }
+
+    /// [`Self::collect_iterable`], `hinted` where the length is asked for.
+    pub(crate) fn collect_with(
+        &mut self,
+        v: &Object,
+        globals: &Rc<RefCell<DictData>>,
+        hinted: bool,
+    ) -> Result<Vec<Object>, RuntimeError> {
         // A generator (`list(x for x in xs)`): its own iterator, with no
         // length hint to probe, drained as the general arm below drains
         // one, ahead of the other kinds' checks.
@@ -62284,7 +62516,7 @@ impl Interpreter {
             // results, then the rest as the adapter steps it.
             if let Some(mut out) = self.starmap_prefix(l) {
                 if !out.is_empty() {
-                    out.extend(self.collect_iterable(v, globals)?);
+                    out.extend(self.collect_with(v, globals, hinted)?);
                     return Ok(out);
                 }
             }
@@ -62336,7 +62568,7 @@ impl Interpreter {
                     && cls.dunder(crate::types::Dunder::Iter).builtin_owner()
                 {
                     let native = native.clone();
-                    return self.collect_iterable(&native, globals);
+                    return self.collect_with(&native, globals, hinted);
                 }
             }
         }
@@ -62353,7 +62585,7 @@ impl Interpreter {
                         Some(Some(row)) => out.push(row),
                         Some(None) => return Ok(out),
                         None => {
-                            out.extend(self.collect_iterable(v, globals)?);
+                            out.extend(self.collect_with(v, globals, hinted)?);
                             return Ok(out);
                         }
                     }
@@ -62510,12 +62742,12 @@ impl Interpreter {
                 })
             }
             Object::Generator(_) | Object::Instance(_) => {
-                // CPython presizes via `PyObject_LengthHint` when building a
-                // container from an arbitrary iterable: `len(obj)` first,
-                // then the `__length_hint__` special lookup. We don't need
-                // the size, but the *lookup and call* are observable
-                // (test_descr exercises a recording descriptor there), so
-                // run the hook and propagate non-TypeError exceptions.
+                // (Where CPython asks `PyObject_LengthHint`, for a list:
+                // `len(obj)` first, then the `__length_hint__` special
+                // lookup. The size isn't needed here, but the lookup and
+                // call are observable (test_descr has a recording
+                // descriptor there), and an error but a TypeError is
+                // raised.)
                 // An instance that iterates as its native `_core` does (a
                 // `tee` branch): the core's pure steps in a row, its end
                 // found with no `StopIteration` made; from a declined step
@@ -62545,7 +62777,7 @@ impl Interpreter {
                 // evaluates as a pure leaf: the length hint ran with no
                 // effect to observe, and the native iterator it returns
                 // drains directly.
-                if let Some(it) = self.leaf_instance_iter(v) {
+                if let Some(it) = self.leaf_instance_iter(v, hinted) {
                     return self.collect_iterable(&it, globals);
                 }
                 // An exact `OrderedDict`'s keys, in order.
@@ -62562,30 +62794,24 @@ impl Interpreter {
                 // as one passed directly, with no other probe on the way.
                 if let Object::Instance(inst) = v {
                     let cls = inst.cls_raw();
-                    if !cls.flags.is_builtin
-                        && Self::class_lacks(
-                            cls,
-                            crate::types::AttrKey::vm(crate::types::vm_key::LEN_ABSENT),
-                            "__len__",
-                        )
-                        && Self::class_lacks(
-                            cls,
-                            crate::types::AttrKey::vm(crate::types::vm_key::LENGTH_HINT_ABSENT),
-                            "__length_hint__",
-                        )
-                    {
+                    if !cls.flags.is_builtin && (!hinted || Self::no_length(cls)) {
                         if let Some(g) = self.instance_gen_call(v, "__iter__") {
                             return self.collect_iterable(&g, globals);
                         }
                     }
                 }
-                self.probe_length_hint(v, globals)?;
                 // A `collections.abc` mapping view: what its generator
                 // would yield, with none made.
                 if let Some(items) = self.collect_mapping_view(v) {
+                    if hinted {
+                        self.probe_length_hint(v, globals)?;
+                    }
                     return Ok(items);
                 }
                 let it = self.make_iter(v, globals)?;
+                if hinted {
+                    self.probe_length_hint(v, globals)?;
+                }
                 let mut out = Vec::new();
                 if let Object::Generator(g) = &it {
                     // A fresh generator whose body takes fast steps drains
@@ -63050,6 +63276,17 @@ impl Interpreter {
         Some((map, names, members))
     }
 
+    /// Whether `cls` has no `__len__` and no `__length_hint__` to ask.
+    pub(crate) fn no_length(cls: &crate::types::TypeObject) -> bool {
+        use crate::types::{vm_key, AttrKey};
+        Self::class_lacks(cls, AttrKey::vm(vm_key::LEN_ABSENT), "__len__")
+            && Self::class_lacks(
+                cls,
+                AttrKey::vm(vm_key::LENGTH_HINT_ABSENT),
+                "__length_hint__",
+            )
+    }
+
     /// CPython's `PyObject_LengthHint` probe of a plain instance before a
     /// container is built or extended from it: `__len__` first, then the
     /// `__length_hint__` special lookup, their call observable (and an
@@ -63169,12 +63406,12 @@ impl Interpreter {
         src: &Object,
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<Object, RuntimeError> {
-        // (`list.extend` asks the source's length first, as CPython's
+        let it = self.make_iter(src, globals)?;
+        // (`list.extend` asks the source's length, as CPython's
         // `list_extend` does; `set.update` doesn't.)
         if matches!(recv, Object::List(_)) {
             self.probe_length_hint(src, globals)?;
         }
-        let it = self.make_iter(src, globals)?;
         // A generator's yields go straight into the receiver from its lean
         // resume (each as it's yielded, with no code run in between), what
         // the sink can't take coming back here.
@@ -63353,7 +63590,7 @@ impl Interpreter {
             // Any other value: the general iterator protocol.
             _ => {
                 let it = self.unpack_iter(v, globals)?;
-                self.collect_iterable(&it, globals)?
+                self.collect_list(&it, globals)?
             }
         };
         if items.len() < before + after {
@@ -65324,7 +65561,7 @@ impl Interpreter {
                 )));
             }
         }
-        let mut items = self.collect_iterable(&args[0], globals)?;
+        let mut items = self.collect_list(&args[0], globals)?;
         let reverse = kwargs
             .iter()
             .find_map(|(k, v)| (k == "reverse").then(|| v.is_truthy()))
@@ -65898,10 +66135,26 @@ impl Interpreter {
             return self.dict_merge_from(dst, &Object::Dict(d), globals);
         }
         // Mapping protocol: `if hasattr(other, "keys")`.
-        let keys_fn = if matches!(other, Object::List(_) | Object::Tuple(_)) {
+        // (Iterables that have none needn't be asked: the answer would be
+        // an exception made, and dropped.)
+        let keys_fn = if matches!(
+            other,
+            Object::List(_)
+                | Object::Tuple(_)
+                | Object::Set(_)
+                | Object::FrozenSet(_)
+                | Object::Generator(_)
+                | Object::Iter(_)
+                | Object::LazyIter(_)
+                | Object::DictView(_)
+        ) {
             None
         } else {
-            self.load_attr(other, "keys").ok()
+            match self.load_attr(other, "keys") {
+                Ok(keys) => Some(keys),
+                Err(e) if self.is_attribute_error(&e) => None,
+                Err(e) => return Err(e),
+            }
         };
         if let Some(keys_fn) = keys_fn {
             let keys = self.call(&keys_fn, &[], &[], globals)?;
@@ -72334,7 +72587,7 @@ impl Interpreter {
                         }
                     }
                 }
-                let extra = self.collect_iterable(b, globals)?;
+                let extra = self.collect_list(b, globals)?;
                 items.borrow_mut().extend(extra);
                 return Ok(a.clone());
             }
@@ -79821,7 +80074,7 @@ impl Interpreter {
                         .chars()
                         .map(|c| Object::from_str(c.to_string()))
                         .collect(),
-                    _ => self.collect_iterable(&value, globals)?,
+                    _ => self.collect_fast(&value, globals)?,
                 };
                 let evicted = {
                     let mut data = items.borrow_mut();
@@ -80468,7 +80721,7 @@ impl Interpreter {
                             && matches!(args[0], Object::Str(_))
                             && object_needs_vm_iter(&args[1]) =>
                     {
-                        let items = self.collect_iterable(&args[1], outer_globals)?;
+                        let items = self.collect_fast(&args[1], outer_globals)?;
                         return (b.call)(&[args[0].clone(), Object::new_list(items)]);
                     }
                     ("isinstance", 2) => {
@@ -81392,7 +81645,11 @@ impl Interpreter {
                             let mut new_args = args.to_vec();
                             for a in new_args.iter_mut().skip(scan_from) {
                                 if object_needs_vm_iter(a) {
-                                    *a = Object::new_list(self.collect_iterable(a, outer_globals)?);
+                                    *a = Object::new_list(match b.name {
+                                        "join" => self.collect_fast(a, outer_globals)?,
+                                        "extend" => self.collect_list(a, outer_globals)?,
+                                        _ => self.collect_iterable(a, outer_globals)?,
+                                    });
                                 }
                             }
                             return (b.call)(&new_args);
@@ -81435,7 +81692,7 @@ impl Interpreter {
                         && !(plain_receiver && b.binds_instance)
                         && args.get(1).is_some_and(needs_vm_iter)
                     {
-                        let collected = self.collect_iterable(&args[1], outer_globals)?;
+                        let collected = self.collect_list(&args[1], outer_globals)?;
                         let mut new_args = args.to_vec();
                         new_args[1] = Object::new_list(collected);
                         return (b.call)(&new_args);
@@ -85915,7 +86172,7 @@ impl Interpreter {
                         (_, Some(kv)) => kv,
                         (Object::Tuple(t), None) if t.len() == 2 => (t[0].clone(), t[1].clone()),
                         _ => {
-                            let kv = self.collect_iterable(&pair, &globals)?;
+                            let kv = self.collect_fast(&pair, &globals)?;
                             if kv.len() != 2 {
                                 return Err(value_error(format!(
                                     "dictionary update sequence element #{i} has length {}; 2 is required",
@@ -86317,7 +86574,7 @@ impl Interpreter {
                     } else {
                         let items = self.collect_iterable(arg0, &global_dummy)?;
                         for (i, pair) in items.into_iter().enumerate() {
-                            let kv = self.collect_iterable(&pair, &global_dummy)?;
+                            let kv = self.collect_fast(&pair, &global_dummy)?;
                             if kv.len() != 2 {
                                 return Err(value_error(format!(
                                     "dictionary update sequence element #{i} has length {}; 2 is required",
@@ -86432,7 +86689,7 @@ impl Interpreter {
         if let ([src], []) = (args, kwargs) {
             if self.list_subclass_plain_ctor(&plan) {
                 let globals = self.builtins_dict();
-                let items = self.collect_iterable(src, &globals)?;
+                let items = self.collect_list(src, &globals)?;
                 let inst = Object::Instance(Rc::new(PyInstance::with_native(
                     cls.clone(),
                     Object::new_list(items),
@@ -89831,6 +90088,23 @@ impl Interpreter {
         self.generator_start_spread(f, code, given)
     }
 
+    /// [`Self::generator_start`] for a caller that has a value for every
+    /// parameter, the keyword-only ones too, in their order.
+    fn generator_start_named(code: &CodeObject) -> Option<usize> {
+        let ext = code_vm_ext(code)?;
+        let start = match ext.gen_start.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => Self::generator_start_scan(code, ext)?,
+            u32::MAX => return None,
+            at => (at & !GEN_MARKS) as usize - 1,
+        };
+        let watched = code.has_varargs
+            || (code.is_coroutine && crate::stdlib::sys::coroutine_origin_tracking_depth() > 0)
+            || crate::trace::eval_frame_record_active()
+            || crate::trace::any_observers_active()
+            || gc_trace::auto_collect_due();
+        (!watched).then_some(start)
+    }
+
     /// [`Self::generator_start`] for a caller that binds a `*args`
     /// parameter's surplus itself (`Self::lazy_coro_bind`): such a body
     /// starts when every positional parameter is given (its defaults stay
@@ -89845,8 +90119,11 @@ impl Interpreter {
         let start = match ext.gen_start.load(std::sync::atomic::Ordering::Relaxed) {
             0 => Self::generator_start_scan(code, ext)?,
             u32::MAX => return None,
-            at => (at & !(GEN_DELEGATES | GEN_VARARGS)) as usize - 1,
+            at => (at & !GEN_MARKS) as usize - 1,
         };
+        if code.kwonly_count != 0 {
+            return None;
+        }
         let nargs = code.arg_count as usize;
         if (given > nargs && !code.has_varargs)
             || (given < nargs && code.has_varargs)
@@ -89872,7 +90149,7 @@ impl Interpreter {
     #[inline(never)]
     fn generator_start_scan(code: &CodeObject, ext: &CodeConstObjects) -> Option<usize> {
         let shaped = (code.is_generator || code.is_coroutine || code.is_async_generator)
-            && code.kwonly_count == 0
+            && !(code.kwonly_count != 0 && code.has_varargs)
             && !code.has_varkeywords;
         // (Any other code's verdict needs no scan of its body.)
         let start = shaped
@@ -89894,6 +90171,11 @@ impl Interpreter {
                 (at as u32 + 1)
                     | if delegates { GEN_DELEGATES } else { 0 }
                     | if code.has_varargs { GEN_VARARGS } else { 0 }
+                    | if code.kwonly_count != 0 {
+                        GEN_KWONLY
+                    } else {
+                        0
+                    }
             }),
             std::sync::atomic::Ordering::Relaxed,
         );
@@ -89909,7 +90191,9 @@ impl Interpreter {
         mut positional: Vec<Object>,
         start: usize,
     ) -> Object {
-        let missing = code.arg_count as usize - positional.len();
+        // (More than the positional ones, when the caller bound the
+        // keyword-only ones too.)
+        let missing = (code.arg_count as usize).saturating_sub(positional.len());
         if missing > 0 {
             positional.extend(f.defaults[f.defaults.len() - missing..].iter().cloned());
         }
@@ -90029,7 +90313,7 @@ impl Interpreter {
         let start = match ext.gen_start.load(std::sync::atomic::Ordering::Relaxed) {
             0 => Self::generator_start_scan(code, ext)?,
             u32::MAX => return None,
-            at => (at & !GEN_DELEGATES) as usize - 1,
+            at => (at & !GEN_MARKS) as usize - 1,
         };
         if crate::trace::eval_frame_record_active()
             || crate::trace::any_observers_active()
@@ -90378,7 +90662,12 @@ impl Interpreter {
     /// slots past the first for free.
     #[cfg(feature = "jit")]
     #[inline(never)]
-    pub(crate) unsafe fn gen_make_plain(&mut self, ops: *mut Object, argc: usize) -> bool {
+    pub(crate) unsafe fn gen_make_plain(
+        &mut self,
+        ops: *mut Object,
+        argc: usize,
+        named: bool,
+    ) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         // SAFETY: the caller's contract; each operand is moved out once,
         // after the last check.
@@ -90399,7 +90688,9 @@ impl Interpreter {
             // (A body with no native code yet is the general path's to
             // make, which counts toward compiling it.)
             let fresh = ext.gen_fresh.load(Relaxed) != 0;
-            if given != code.arg_count as usize
+            let kwonly = code.kwonly_count as usize;
+            if given != code.arg_count as usize + kwonly
+                || (kwonly != 0 && !named)
                 || !code.is_generator
                 || code.is_coroutine
                 || code.is_async_generator
@@ -90413,7 +90704,7 @@ impl Interpreter {
             // general path's.)
             let start = match ext.gen_start.load(Relaxed) {
                 0 | u32::MAX => return false,
-                at => (at & !(GEN_DELEGATES | GEN_VARARGS)) as usize - 1,
+                at => (at & !GEN_MARKS) as usize - 1,
             };
             if code.has_varargs
                 || crate::trace::eval_frame_record_active()
@@ -90517,7 +90808,12 @@ impl Interpreter {
         // SAFETY: GIL-serialized raw read of the function's code cell (the
         // callee on the stack holds the function).
         let code_ref: &Rc<CodeObject> = unsafe { &*f.code.as_ptr() };
-        let start = self.generator_start(f, code_ref, argc + usize::from(receiver.is_some()))?;
+        let given = argc + usize::from(receiver.is_some());
+        let Some(start) = self.generator_start(f, code_ref, given) else {
+            // (Keyword-only parameters that all keep their defaults.)
+            return (code_ref.kwonly_count != 0 && self.gen_kw_on_frame(frame, pc))
+                .then_some((None, false));
+        };
         let code = code_ref.clone();
         // A body without cells of its own shares the function's (see
         // `PyFunction::lean_cells`), and its frame is built right here.
@@ -112437,6 +112733,87 @@ pub(crate) fn native_call_ic_safe(name: &'static str) -> bool {
         && !builtin_needs_interp(name)
 }
 
+/// The most keywords a generator function's call gives in place (see
+/// [`gen_kw_places`]).
+const GEN_KEYWORDS: usize = 8;
+
+/// Where the keywords `names` go among the parameters of the generator
+/// function `f` (its code `code`) in a call that gives the first `given` by
+/// position: `places[j]` the `j`th one's. `false` for a call that raises,
+/// collects its keywords, or whose defaults may have been replaced (the full
+/// binder's); after `true`, every parameter that the call leaves out has its
+/// [`gen_default`].
+fn gen_kw_places<'a>(
+    f: &PyFunction,
+    code: &CodeObject,
+    given: usize,
+    names: impl ExactSizeIterator<Item = &'a Object>,
+    places: &mut [usize; GEN_KEYWORDS],
+) -> bool {
+    let nargs = code.arg_count as usize;
+    let total = nargs + code.kwonly_count as usize;
+    let kwc = names.len();
+    if kwc > GEN_KEYWORDS
+        || given > nargs
+        || given + kwc > total
+        || total > 64
+        || code.has_varkeywords
+        || code.has_varargs
+    {
+        return false;
+    }
+    let first = given.max(code.posonly_count as usize);
+    let mut filled = 0u64;
+    for (name, place) in names.zip(places) {
+        let Object::Str(name) = name else {
+            return false;
+        };
+        let Some(i) = (first..total).find(|&i| *code.varnames[i] == **name) else {
+            return false;
+        };
+        if filled >> i & 1 != 0 {
+            return false;
+        }
+        filled |= 1 << i;
+        *place = i;
+    }
+    given + kwc == total
+        || (!f.defaults_maybe_overridden()
+            && (given..total).all(|i| filled >> i & 1 != 0 || gen_default(f, code, i).is_some()))
+}
+
+/// The default of the `i`th parameter of `f` (its code `code`), positional
+/// or keyword-only.
+fn gen_default<'f>(f: &'f PyFunction, code: &CodeObject, i: usize) -> Option<&'f Object> {
+    let nargs = code.arg_count as usize;
+    if i < nargs {
+        return f.defaults.get((i + f.defaults.len()).checked_sub(nargs)?);
+    }
+    let name: &str = &code.varnames[i];
+    let (_, v) = f.kw_defaults.iter().find(|(n, _)| n == name)?;
+    Some(v)
+}
+
+/// Whether the `CALL_KW` whose operands end `stack` calls a generator-family
+/// function: its names, their values and `argc` arguments above the callee.
+#[inline]
+fn calls_generator_kw(stack: &[Object], argc: usize) -> bool {
+    let Some((Object::Tuple(names), below)) = stack.split_last() else {
+        return false;
+    };
+    let callee = below
+        .len()
+        .checked_sub(names.len() + argc + 2)
+        .map(|at| &below[at]);
+    let Some(Object::Function(f)) = callee else {
+        return false;
+    };
+    // SAFETY: GIL-serialized raw read of the function's code cell (the
+    // callee on the stack holds the function).
+    let code: &CodeObject = unsafe { &*f.code.as_ptr() };
+    code.is_generator || code.is_coroutine || code.is_async_generator
+}
+
 /// Whether `b` called on `recv` is `BaseException.__init__` (the native
 /// `__init__` every built-in exception class shares) on an instance of an
 /// exception class.
@@ -113349,6 +113726,14 @@ const GEN_DELEGATES: u32 = 1 << 31;
 /// only a caller that packs the surplus starts it
 /// (`Interpreter::generator_start_spread`).
 const GEN_VARARGS: u32 = 1 << 30;
+
+/// [`CodeConstObjects::gen_start`]'s mark of a body with keyword-only
+/// parameters: only a caller that binds them starts it
+/// (`Interpreter::generator_start_named`).
+const GEN_KWONLY: u32 = 1 << 29;
+
+/// Every mark in [`CodeConstObjects::gen_start`].
+const GEN_MARKS: u32 = GEN_DELEGATES | GEN_VARARGS | GEN_KWONLY;
 
 /// The rank [`site_ranks`] gives an instruction that isn't a site (or one
 /// past the 65,535th): no per-site table has an entry at it.
@@ -121858,9 +122243,17 @@ fn binary_op(a: &Object, b: &Object, op: BinOpKind) -> Result<Object, RuntimeErr
                 return Ok(Object::Tuple(x.clone()));
             }
             let times = checked_repeat_count(x.len(), *n, "tuple")?;
-            let mut out: Vec<Object> = try_alloc_vec(x.len() * times)?;
-            repeat_objects(x, times, &mut out);
-            Ok(Object::new_tuple(out))
+            if x.is_empty() || times == 0 {
+                return Ok(Object::new_tuple(Vec::new()));
+            }
+            crate::tuple_storage::TupleStorage::try_from_repeated_slice(x, times)
+                .map(Object::Tuple)
+                .ok_or_else(|| {
+                    RuntimeError::PyException(crate::error::PyException::from_builtin(
+                        "MemoryError",
+                        "",
+                    ))
+                })
         }
 
         // PEP 604 — type union via `|`. Matches `Type | Type`,

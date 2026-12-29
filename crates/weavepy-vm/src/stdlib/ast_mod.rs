@@ -92,6 +92,18 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             })),
         );
         d.insert(
+            DictKey(Object::from_static("_construct_with")),
+            Object::Builtin(Rc::new(BuiltinFn {
+                name: "_construct_with",
+                binds_instance: false,
+                call: crate::plain_args::call(
+                    "_construct_with",
+                    super::ast_construct::construct_with,
+                ),
+                call_kw: None,
+            })),
+        );
+        d.insert(
             DictKey(Object::from_static("_validate_nodes")),
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "_validate_nodes",
@@ -589,7 +601,7 @@ impl Direct {
         ok.then_some(self.classes.len() - 1)
     }
 
-    fn eligible(cls: &crate::types::TypeObject, new: &Object) -> bool {
+    pub(super) fn eligible(cls: &crate::types::TypeObject, new: &Object) -> bool {
         let types = crate::builtin_types::builtin_types();
         !cls.flags.is_builtin
             && !cls.forbids_dict
@@ -611,17 +623,7 @@ impl Direct {
         if let Some((_, _, key)) = class.names.iter().find(|n| (n.0, n.1) == at) {
             return key.clone();
         }
-        let plain = !matches!(name, "__class__" | "__dict__")
-            && matches!(
-                cls.lookup(name),
-                None | Some(
-                    Object::None
-                        | Object::Bool(_)
-                        | Object::Int(_)
-                        | Object::Str(_)
-                        | Object::Tuple(_)
-                )
-            );
+        let plain = super::ast_construct::plain_store(cls, name);
         let key = match plain.then(|| crate::stdlib::sys::intern_name(name)) {
             Some(Object::Str(key)) => Some(key),
             _ => None,
@@ -676,7 +678,11 @@ impl Drop for Direct {
 }
 
 /// The generic attribute store of a fresh node: the displaced value.
-fn store(inst: &crate::types::PyInstance, key: &SharedStr, value: Object) -> Option<Object> {
+pub(super) fn store(
+    inst: &crate::types::PyInstance,
+    key: &SharedStr,
+    value: Object,
+) -> Option<Object> {
     let value = match inst.split_store(key, value) {
         Ok(old) => return old,
         Err(value) => value,

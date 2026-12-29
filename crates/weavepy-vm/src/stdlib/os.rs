@@ -2797,16 +2797,14 @@ fn os_fstat(args: &[Object]) -> Result<Object, RuntimeError> {
     {
         use std::os::unix::io::FromRawFd;
         let fd = i32::try_from(fd).map_err(|_| value_error("file descriptor out of range"))?;
-        // SAFETY: `dup` returns a fresh owned descriptor; wrapping it in a
-        // `File` means the dup (not the caller's fd) is the one closed when
-        // the temporary drops, leaving the original descriptor intact.
-        let dup = unsafe { libc::dup(fd) };
-        if dup < 0 {
+        if fd < 0 {
             return Err(crate::error::io_error_to_py(
-                &std::io::Error::last_os_error(),
+                &std::io::Error::from_raw_os_error(libc::EBADF),
             ));
         }
-        let f = unsafe { std::fs::File::from_raw_fd(dup) };
+        // SAFETY: the descriptor is only asked about, and stays the
+        // caller's: the `File` over it is never dropped.
+        let f = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
         let meta = f.metadata().map_err(|e| crate::error::io_error_to_py(&e))?;
         Ok(stat_result_from_meta(&meta))
     }

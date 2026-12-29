@@ -12370,6 +12370,39 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 174 (2026-12-29): pytest's own work for each test costs less, as
+    do syntax trees that programs build and generators that are called with
+    keywords (instructions in the container, before and after, with CPython
+    3.14's in parentheses).
+  - What pytest does for one plain test: 4.81 million to 4.18 (3.01). In time
+    it still takes about twice as long as CPython on processors with a small
+    level-2 cache, as the code that it runs through doesn't fit there.
+  - The constructors of `ast`'s classes run at once, as CPython's in C do:
+    `ast.Name("x", ast.Load())` 4,562 to 3,079 (4,574) and
+    `ast.Constant(value=1, lineno=1, col_offset=2)` 5,789 to 2,795 (5,569).
+    `compile` of a tree reads its fields without a search for each, 281,172
+    to 244,010 (185,834) for a small expression.
+  - A generator function called with keywords, or with keyword-only parameters
+    left at their defaults, makes its generator in place, as calls by position
+    already did, and so does the `with` block of a
+    `contextlib.contextmanager` function: a loop over a short one 6,420 to
+    3,043 (1,675), `list` of one 7,555 to 3,854 (2,604), and a `with` block
+    16,741 to 8,756 (9,413).
+  - `dict.update` of a generator no longer makes an exception to find out that
+    it has no `keys`, 10,235 to 7,473 (4,827). Iterables are asked for a
+    length only where CPython asks. `is` between functions, methods, and sets,
+    and a module attribute's store over a value that dies, stay in compiled
+    code.
+  - `import zoneinfo` and a first zone no longer bring in `re` and `enum`: the
+    strings that hold a zone's rules are read by hand, as in CPython's C.
+  - `os.fstat` asks about the descriptor itself, where it made a copy to ask
+    about and closed that again, and a long tuple made by `t * n` takes half
+    the memory while it's made.
+  - Faults fixed: `inspect.signature` of the `__new__` of an extension's type
+    showed the type as a parameter, so that PyTorch couldn't be imported
+    (since batch 173). NumPy's own tests in CI now leave out the ones that need
+    more memory than the runner has: one makes a tuple of two billion items,
+    which take twice CPython's memory here, and the runner was shut down.
   - Batch 173 (2026-12-29): programs with worker threads cost far less, as do
     attributes whose names change and Python functions as context managers
     (instructions in the container, before and after, with CPython 3.14's in

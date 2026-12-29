@@ -57,6 +57,7 @@ pub(crate) fn frozen_source_hash(name: &str, source: &str) -> u64 {
 }
 
 pub(crate) mod ast_build;
+pub mod ast_construct;
 pub mod ast_convert;
 pub mod ast_mod;
 mod ast_semantics;

@@ -7201,6 +7201,12 @@ for T in (Vat, Cask):
     assert raised(setattr, T(), 'given', 1)[0] == 'AttributeError'
     assert raised(setattr, T(), 'inits', 1)[0] == 'AttributeError'
 assert repr(m.Num.half) == "<attribute 'half' of '_values.Num' objects>"
+import inspect
+for T in (Vat, Cask, m.Base):
+    new = T.__dict__['__new__']
+    assert new.__self__ is T and new.__qualname__ == T.__name__ + '.__new__', T
+    assert new.__module__ is None and type(new) is type(len)
+    assert str(inspect.signature(new)) == '(*args, **kwargs)', inspect.signature(new)
 assert repr(m.Num.item) == "<method 'item' of '_values.Num' objects>"
 assert repr(property()).startswith('<property object at 0x')
 

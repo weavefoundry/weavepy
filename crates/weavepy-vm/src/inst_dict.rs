@@ -121,11 +121,18 @@ impl SharedKeys {
         if self.filter.load(Ordering::Relaxed) & (1 << (hash & 63)) == 0 {
             return None;
         }
-        (0..n.min(self.len())).find(|&i| {
-            // SAFETY: slot `i` is published (below the length).
-            let h = unsafe { *self.hashes[i].get() };
-            h == hash && self.get(i).is_some_and(|k| key_names_str(k, name))
-        })
+        let n = n.min(self.len());
+        // SAFETY: the first `n` slots are published, never to be written
+        // again (one that is removed leaves a table that nobody shares).
+        let hashes = unsafe { std::slice::from_raw_parts(self.hashes.as_ptr().cast::<i64>(), n) };
+        let mut i = 0;
+        while i < n {
+            if hashes[i] == hash && self.get(i).is_some_and(|k| key_names_str(k, name)) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
     }
 
     /// How many leading names are not `name` (Python hash `hash`): its
@@ -244,17 +251,25 @@ fn name_eq(a: &str, b: &str) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    if a.len() > 16 {
-        return a == b;
+    // Two loads that overlap cover up to twice their size.
+    let n = a.len();
+    let eight = |s: &[u8], at: usize| {
+        let mut w = [0; 8];
+        w.copy_from_slice(&s[at..at + 8]);
+        u64::from_ne_bytes(w)
+    };
+    let four = |s: &[u8], at: usize| {
+        let mut w = [0; 4];
+        w.copy_from_slice(&s[at..at + 4]);
+        u32::from_ne_bytes(w)
+    };
+    match n {
+        17.. => a == b,
+        8..=16 => eight(a, 0) == eight(b, 0) && eight(a, n - 8) == eight(b, n - 8),
+        4..=7 => four(a, 0) == four(b, 0) && four(a, n - 4) == four(b, n - 4),
+        0 => true,
+        _ => a[0] == b[0] && a[n / 2] == b[n / 2] && a[n - 1] == b[n - 1],
     }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
 }
 
 /// Whether the `str` key `key` names `name`: identity first (names are
@@ -915,12 +930,14 @@ impl SplitValues {
         let n = self.len();
         for i in 0..n {
             if let Some(DictKey(Object::Str(s))) = keys.get(i) {
-                if std::ptr::eq(s.as_ptr(), name.as_ptr()) && s.len() == name.len() {
+                if s.len() == name.len()
+                    && (std::ptr::eq(s.as_ptr(), name.as_ptr()) || name_eq(s, name))
+                {
                     return Some(i);
                 }
             }
         }
-        (0..n).find(|&i| keys.get(i).is_some_and(|k| key_names_str(k, name)))
+        None
     }
 
     /// The value of attribute `name`.
@@ -1928,6 +1945,19 @@ impl crate::types::PyInstance {
         match self.dict.published() {
             Some(d) => d.borrow().get(&crate::object::StrKey(name)).cloned(),
             None => self.dict.split_cell().borrow().get_str(name).cloned(),
+        }
+    }
+
+    /// [`Self::attr_get_str`] of a name written in the VM's own source,
+    /// whose hash is remembered.
+    pub fn attr_get_literal(&self, name: &'static str) -> Option<Object> {
+        match self.dict.published() {
+            Some(_) => self.attr_get_str(name),
+            None => {
+                let values = self.dict.split_cell().borrow();
+                let i = values.position_hashed(name, crate::object::literal_hash(name))?;
+                values.get_index(i).map(|(_, v)| v.clone())
+            }
         }
     }
 

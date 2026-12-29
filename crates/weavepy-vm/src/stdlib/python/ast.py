@@ -50,6 +50,8 @@ class AST:
         return object.__new__(cls)
 
     def __init__(self, *args, **kwargs):
+        if type(self) in _unready:
+            _make_ready(type(self))
         _ast_init(self, args, kwargs)
 
     # CPython's C-level `ast_type_init` receives the CALL_FUNCTION_EX
@@ -191,6 +193,36 @@ def _ast_repr_max_depth(self, depth):
         _repr_active.pop()
 
 
+# The node classes that `_ast` hasn't been told to construct yet, which it
+# does with no Python code run (as CPython's do) while they stay as they
+# are and nothing is to be warned of or raised.
+_unready = set()
+
+
+def _make_ready(cls):
+    _unready.discard(cls)
+    types = getattr(cls, '_field_types', None)
+    missing = []
+    for name in cls._fields:
+        kind = types.get(name, _MISSING_FIELD_TYPE) if types else None
+        if kind is None or _is_optional_field(kind):
+            missing.append(1)
+        elif _is_list_field(kind):
+            missing.append(2)
+        elif kind is expr_context:
+            missing.append(3)
+        else:
+            missing.append(0)
+    _ast._construct_with(cls, AST.__dict__['__new__'], AST.__init__,
+                         tuple(missing), _load_singleton, _construct)
+
+
+def _construct(cls, args, kwargs):
+    self = object.__new__(cls)
+    _ast_init(self, args, kwargs)
+    return self
+
+
 def _ast_init(self, args, kwargs):
         cls = type(self)
         try:
@@ -226,7 +258,7 @@ def _ast_init(self, args, kwargs):
                     f"argument {key!r}. Support for arbitrary keyword "
                     "arguments is deprecated and will be removed in Python "
                     "3.15.",
-                    DeprecationWarning, stacklevel=2)
+                    DeprecationWarning, stacklevel=3)
             given.add(key)
             setattr(self, key, value)
         # Unassigned fields default per their ASDL kind: sequences get a
@@ -249,7 +281,7 @@ def _ast_init(self, args, kwargs):
                         f"Field {name!r} is missing from {cls.__name__}."
                         "_field_types. This will become an error in Python "
                         "3.15.",
-                        DeprecationWarning, stacklevel=2)
+                        DeprecationWarning, stacklevel=3)
                     continue
                 if field_type is None:
                     continue
@@ -268,7 +300,7 @@ def _ast_init(self, args, kwargs):
                         f"{cls.__name__}.__init__ missing 1 required "
                         f"positional argument: {name!r}. This will become "
                         "an error in Python 3.15.",
-                        DeprecationWarning, stacklevel=2)
+                        DeprecationWarning, stacklevel=3)
 
 
 # ---------------------------------------------------------------------------
@@ -1120,6 +1152,7 @@ _NODE_TYPES = {
     for name, obj in list(globals().items())
     if isinstance(obj, type) and issubclass(obj, AST)
 }
+_unready.update(set(_NODE_TYPES.values()) - {AST})
 
 # PEP 634: AST nodes are matchable by position (`case ast.Expr(value)`).
 # CPython generates `__match_args__ = _fields` on every node type, plus

@@ -104,6 +104,8 @@ pub struct SelftestSpec {
     /// (`deselect_linux`, `deselect_macos`, `deselect_windows`), for an
     /// escape that only one OS's runner needs.
     pub deselect: Vec<String>,
+    /// Environment variables of the suite's process, by name.
+    pub env: Vec<(String, String)>,
     /// Optional wall budget for the self-test stage alone.
     pub timeout_seconds: Option<u64>,
 }
@@ -319,6 +321,16 @@ impl Manifest {
             &section,
             &format!("deselect_{}", std::env::consts::OS),
         )?);
+        let env = match kv.get("env").and_then(simple_tables::Value::as_str) {
+            Some(v) => v
+                .split_whitespace()
+                .map(|pair| match pair.split_once('=') {
+                    Some((name, value)) => Ok((name.to_owned(), value.to_owned())),
+                    None => anyhow::bail!("[{section}] env: {pair:?} must be NAME=VALUE"),
+                })
+                .collect::<Result<Vec<_>>>()?,
+            None => Vec::new(),
+        };
         let timeout_seconds = parse_timeout(kv, &section)?;
         Ok(SelftestSpec {
             mode,
@@ -327,6 +339,7 @@ impl Manifest {
             requirements,
             command,
             deselect,
+            env,
             timeout_seconds,
         })
     }
@@ -1170,7 +1183,7 @@ fn run_selftest_stage(
     if let Some(stage) = &stage_pythonpath {
         cmd.env("PYTHONPATH", stage);
     }
-    for (k, v) in &opts.probe_env {
+    for (k, v) in opts.probe_env.iter().chain(&spec.env) {
         cmd.env(k, v);
     }
     match run_with_deadline(&mut cmd, deadline) {
@@ -2350,12 +2363,15 @@ probe = "p.py"
 mode = "installed"
 requirements = "pytest hypothesis"
 command = "--pyargs numpy._core"
+env = "NPY_AVAILABLE_MEM=2GB A=b=c"
 "#;
         let m = Manifest::from_body(body, Path::new(".")).unwrap();
         let st = m.rows[0].selftest.as_ref().expect("selftest spec");
         assert_eq!(st.mode, SelftestMode::Installed);
         assert_eq!(st.source, None);
         assert_eq!(st.command, "--pyargs numpy._core");
+        let env = |n: &str, v: &str| (n.to_owned(), v.to_owned());
+        assert_eq!(st.env, [env("NPY_AVAILABLE_MEM", "2GB"), env("A", "b=c")]);
     }
 
     #[test]
@@ -2642,6 +2658,7 @@ measured_os = ["macos"]
                 requirements: Vec::new(),
                 command: "tests".to_owned(),
                 deselect: Vec::new(),
+                env: Vec::new(),
                 timeout_seconds: Some(t),
             }),
         };

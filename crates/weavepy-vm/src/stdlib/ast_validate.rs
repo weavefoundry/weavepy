@@ -166,7 +166,8 @@ fn integer(value: Option<Object>) -> Option<i64> {
 }
 
 fn valid_positions(node: &Attrs<'_>) -> Option<bool> {
-    let field = |name: &str| Some(node.get(name, crate::object::py_str_hash(name))?.cloned());
+    let field =
+        |name: &'static str| Some(node.get(name, crate::object::literal_hash(name))?.cloned());
     let line = integer(field("lineno")?)?;
     let col = integer(field("col_offset")?)?;
     let end_line = match field("end_lineno")? {

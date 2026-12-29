@@ -8360,7 +8360,7 @@ pub(crate) fn b_dict(args: &[Object]) -> Result<Object, RuntimeError> {
             let interp = unsafe { &mut *ptr };
             let globals = interp.builtins_dict();
             interp
-                .collect_iterable(&pair, &globals)
+                .collect_fast(&pair, &globals)
                 .map_err(|e| dict_update_element_error(e, i))?
         } else {
             let mut inner = pair
@@ -8875,7 +8875,7 @@ fn bytes_from_iterable_reentrant(src: &Object, type_name: &str) -> Result<Vec<u8
         // thread; the GIL keeps the access exclusive.
         let interp = unsafe { &mut *ptr };
         let globals = interp.builtins_dict();
-        let items = interp.collect_iterable(src, &globals)?;
+        let items = interp.collect_with(src, &globals, type_name != "bytearray")?;
         let mut out = Vec::with_capacity(items.len());
         for item in &items {
             out.push(byte_item_value(item)?);
@@ -20684,7 +20684,7 @@ fn bytes_join_general(args: &[Object]) -> Result<Object, RuntimeError> {
                 // this thread; the GIL keeps the access exclusive.
                 let interp = unsafe { &mut *ptr };
                 let globals = interp.builtins_dict();
-                interp.collect_iterable(other, &globals)?
+                interp.collect_fast(other, &globals)?
             } else {
                 let mut iter = other.make_iter()?;
                 let mut out = Vec::new();

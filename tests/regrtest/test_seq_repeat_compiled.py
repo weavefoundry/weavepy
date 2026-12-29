@@ -53,3 +53,25 @@ except MemoryError:
     pass
 else:
     raise AssertionError("no MemoryError")
+
+
+# Long tuples, of items with a count and without one.
+held = sys.getrefcount(item)
+for unit in ((1, 2.5, None), (item,), (item, "x", True), (None,)):
+    for times in (30_000, 70_001):
+        t = unit * times
+        assert len(t) == len(unit) * times
+        assert t[: len(unit)] == unit and t[-len(unit) :] == unit
+        assert t.count(unit[0]) == times
+        assert hash(t) == hash(tuple(list(unit) * times))
+        del t
+del unit
+assert sys.getrefcount(item) == held
+assert (1,) * -5 == () and () * 100_000 == ()
+for n in (sys.maxsize // 16, sys.maxsize // 64):
+    try:
+        (1,) * n
+    except MemoryError:
+        pass
+    else:
+        raise AssertionError("no MemoryError")

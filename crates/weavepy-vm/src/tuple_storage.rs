@@ -138,10 +138,52 @@ impl TupleStorage {
         // SAFETY: the `count` runs fill exactly `len` slots.
         unsafe {
             Self::filled(len, |destination| {
-                for run in 0..count {
-                    crate::object::clone_objects_into(items, destination.add(run * items.len()));
-                }
+                Self::write_runs(items, count, destination)
             })
+        }
+    }
+
+    /// [`Self::from_repeated_slice`] of `len` items in all, `None` where
+    /// there isn't the memory for them.
+    pub fn try_from_repeated_slice(items: &[Object], count: usize) -> Option<SharedTuple> {
+        let len = items.len().checked_mul(count)?;
+        // (What takes the memory of so many shows whether there's as much.
+        // A page that nothing writes to costs nothing.)
+        if len > 1 << 16 && Vec::<Object>::new().try_reserve_exact(len).is_err() {
+            return None;
+        }
+        Some(Self::from_repeated_slice(items, count))
+    }
+
+    /// `count` runs of clones of `items` from `destination` on.
+    ///
+    /// # Safety
+    ///
+    /// There's room for them, none initialized.
+    unsafe fn write_runs(items: &[Object], count: usize, destination: *mut Object) {
+        let inert = items.iter().all(|o| {
+            matches!(
+                o,
+                Object::None | Object::Bool(_) | Object::Int(_) | Object::Float(_)
+            )
+        });
+        // SAFETY: the caller's contract. Values of the variants above own
+        // nothing, so that a bitwise copy is a clone.
+        unsafe {
+            if inert && count > 0 {
+                let len = items.len() * count;
+                std::ptr::copy_nonoverlapping(items.as_ptr(), destination, items.len());
+                let mut done = items.len();
+                while done < len {
+                    let n = done.min(len - done);
+                    std::ptr::copy_nonoverlapping(destination, destination.add(done), n);
+                    done += n;
+                }
+                return;
+            }
+            for run in 0..count {
+                crate::object::clone_objects_into(items, destination.add(run * items.len()));
+            }
         }
     }
 

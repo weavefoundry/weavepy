@@ -18,7 +18,6 @@ import bisect
 import collections
 import functools
 import os
-import re
 import struct
 import weakref
 from datetime import date as _date, datetime, timedelta, tzinfo
@@ -1030,6 +1029,58 @@ class _CalendarOffset:
         return epoch
 
 
+# WeavePy: the parts of a TZ string found by hand, as CPython's C `_zoneinfo`
+# finds them, where regular expressions made `import zoneinfo` bring in `re`
+# and `enum`, and the first zone compile three patterns.
+
+def _digits(text, at, most):
+    """Where the ASCII digits from `at` end, `most` of them at the most."""
+    last = min(len(text), at + most)
+    while at < last and "0" <= text[at] <= "9":
+        at += 1
+    return at
+
+
+def _end_of_name(text, at):
+    """Where the abbreviation at `at` ends: letters, or letters, digits,
+    and signs in angle brackets. -1 if there's none."""
+    start = at
+    if quoted := text.startswith("<", at):
+        at += 1
+    first = at
+    while at < len(text) and (
+        "a" <= (c := text[at]) <= "z"
+        or "A" <= c <= "Z"
+        or quoted and ("0" <= c <= "9" or c in "+-")
+    ):
+        at += 1
+    if at == first:
+        return -1
+    if quoted:
+        return at + 1 if text.startswith(">", at) else -1
+    return at
+
+
+def _end_of_time(text, at):
+    """Where the time ``[+|-]h[hh][:mm[:ss]]`` at `at` ends, or -1."""
+    if text.startswith(("+", "-"), at):
+        at += 1
+    end = _digits(text, at, 3)
+    if end == at:
+        return -1
+    for _ in range(2):
+        if not text.startswith(":", end) or _digits(text, end + 1, 2) != end + 3:
+            break
+        end += 3
+    return end
+
+
+def _hms(text):
+    """The hours, minutes, and seconds of a time, without its sign."""
+    h, m, s, *_ = (*map(int, text.lstrip("+-").split(":")), 0, 0)
+    return h, m, s
+
+
 def _parse_tz_str(tz_str):
     # The tz string has the format:
     #
@@ -1044,35 +1095,33 @@ def _parse_tz_str(tz_str):
 
     offset_str, *start_end_str = tz_str.split(",", 1)
 
-    parser_re = re.compile(
-        r"""
-        (?P<std>[a-zA-Z]+|<[a-zA-Z0-9+-]+>)
-        (?:
-            (?P<stdoff>[+-]?\d{1,3}(?::\d{2}(?::\d{2})?)?)
-            (?:
-                (?P<dst>[a-zA-Z]+|<[a-zA-Z0-9+-]+>)
-                (?P<dstoff>[+-]?\d{1,3}(?::\d{2}(?::\d{2})?)?)?
-            )? # dst
-        )? # stdoff
-        """,
-        re.ASCII | re.VERBOSE
-    )
+    # <std>[<stdoff>[<dst>[<dstoff>]]]
+    std_abbr = dst_abbr = std_offset = dst_offset = None
+    size = len(offset_str)
+    end = at = _end_of_name(offset_str, 0)
+    if 0 < at < size:
+        std_abbr = offset_str[:at]
+        end = _end_of_time(offset_str, at)
+        if end > 0:
+            std_offset = offset_str[at:end]
+            if end < size:
+                at, end = end, _end_of_name(offset_str, end)
+                if end > 0:
+                    dst_abbr = offset_str[at:end]
+                    if end < size:
+                        at, end = end, _end_of_time(offset_str, end)
+                        dst_offset = offset_str[at:end]
+    elif at == size:
+        std_abbr = offset_str
 
-    m = parser_re.fullmatch(offset_str)
-
-    if m is None:
+    if std_abbr is None or end != size:
         raise ValueError(f"{tz_str} is not a valid TZ string")
-
-    std_abbr = m.group("std")
-    dst_abbr = m.group("dst")
-    dst_offset = None
 
     std_abbr = std_abbr.strip("<>")
 
     if dst_abbr:
         dst_abbr = dst_abbr.strip("<>")
 
-    std_offset = m.group("stdoff")
     if std_offset:
         try:
             std_offset = _parse_tz_delta(std_offset)
@@ -1083,7 +1132,6 @@ def _parse_tz_str(tz_str):
         raise ValueError(f"Invalid STD offset in {tz_str}")
 
     if dst_abbr is not None:
-        dst_offset = m.group("dstoff")
         if dst_offset:
             try:
                 dst_offset = _parse_tz_delta(dst_offset)
@@ -1116,10 +1164,15 @@ def _parse_dst_start_end(dststr):
     type = date[:1]
     if type == "M":
         n_is_julian = False
-        m = re.fullmatch(r"M(\d{1,2})\.(\d)\.(\d)", date, re.ASCII)
-        if m is None:
+        # M<1 or 2 digits>.<digit>.<digit>
+        parts = date[1:].split(".")
+        if (
+            [_digits(part, 0, 2) for part in parts] != list(map(len, parts))
+            or list(map(len, parts))[1:] != [1, 1]
+            or not parts[0]
+        ):
             raise ValueError(f"Invalid dst start/end date: {dststr}")
-        date_offset = tuple(map(int, m.groups()))
+        date_offset = tuple(map(int, parts))
         offset = _CalendarOffset(*date_offset)
     else:
         if type == "J":
@@ -1128,7 +1181,7 @@ def _parse_dst_start_end(dststr):
         else:
             n_is_julian = False
 
-        if re.fullmatch(r"\d{1,3}", date, re.ASCII) is None:
+        if not date or _digits(date, 0, 3) != len(date):
             raise ValueError(f"Invalid dst start/end date: {dststr}")
         doy = int(date)
         offset = _DayOffset(doy, n_is_julian)
@@ -1142,38 +1195,25 @@ def _parse_dst_start_end(dststr):
 
 
 def _parse_transition_time(time_str):
-    match = re.fullmatch(
-        r"(?P<sign>[+-])?(?P<h>\d{1,3})(:(?P<m>\d{2})(:(?P<s>\d{2}))?)?",
-        time_str,
-        re.ASCII
-    )
-    if match is None:
+    if not time_str or _end_of_time(time_str, 0) != len(time_str):
         raise ValueError(f"Invalid time: {time_str}")
 
-    h, m, s = (int(v or 0) for v in match.group("h", "m", "s"))
+    h, m, s = _hms(time_str)
 
     if h > 167:
         raise ValueError(
             f"Hour must be in [0, 167]: {time_str}"
         )
 
-    if match.group("sign") == "-":
+    if time_str[0] == "-":
         h, m, s = -h, -m, -s
 
     return h, m, s
 
 
 def _parse_tz_delta(tz_delta):
-    match = re.fullmatch(
-        r"(?P<sign>[+-])?(?P<h>\d{1,3})(:(?P<m>\d{2})(:(?P<s>\d{2}))?)?",
-        tz_delta,
-        re.ASCII
-    )
-    # Anything passed to this function should already have hit an equivalent
-    # regular expression to find the section to parse.
-    assert match is not None, tz_delta
-
-    h, m, s = (int(v or 0) for v in match.group("h", "m", "s"))
+    # Anything passed to this function was found by `_end_of_time`.
+    h, m, s = _hms(tz_delta)
 
     total = h * 3600 + m * 60 + s
 
@@ -1183,7 +1223,7 @@ def _parse_tz_delta(tz_delta):
         )
 
     # Yes, +5 maps to an offset of -5h
-    if match.group("sign") != "-":
+    if tz_delta[0] != "-":
         total = -total
 
     return total

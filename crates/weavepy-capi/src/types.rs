@@ -3718,9 +3718,22 @@ pub const PY_TPFLAGS_READY: u64 = 1 << 12;
 
 /// Record that the instance methods in `ty`'s dictionary are its method
 /// descriptors, which is what `type()`, `repr()`, `__qualname__` and
-/// `__objclass__` say of them.
+/// `__objclass__` say of them; and that its `__new__`, if it has its own,
+/// is a function bound to it, as `inspect.signature` wants to know.
 fn register_methods(ty: &Rc<TypeObject>, methods: &[crate::module::MethodEntry]) {
     use weavepy_vm::descr_registry::{register, DescrKind};
+    let new = ty
+        .dict
+        .borrow()
+        .get(&weavepy_vm::object::StrKey("__new__"))
+        .cloned();
+    if let Some(new @ Object::Builtin(_)) = new {
+        let own = matches!(&new, Object::Builtin(b) if crate::dunder_shim::is_new_shim(b));
+        if own {
+            register(&new, DescrKind::StaticBuiltin, ty.clone(), "__new__", None);
+            weavepy_vm::descr_registry::set_builtin_module(&new, Object::None);
+        }
+    }
     for entry in methods {
         let method = ty
             .dict

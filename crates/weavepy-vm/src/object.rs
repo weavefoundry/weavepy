@@ -18771,6 +18771,28 @@ pub(crate) fn py_hash_bytes_slice(bytes: &[u8]) -> i64 {
     }
 }
 
+/// [`py_str_hash`] of a name written in the VM's own source, remembered by
+/// its address (a thread's own memo, so that no other can see half of one).
+pub(crate) fn literal_hash(name: &'static str) -> i64 {
+    const PLACES: usize = 64;
+    /// A name's address, its length, and its hash.
+    type Known = std::cell::Cell<(usize, usize, i64)>;
+    thread_local! {
+        static KNOWN: [Known; PLACES] = const { [const { std::cell::Cell::new((0, 0, 0)) }; PLACES] };
+    }
+    let (at, len) = (name.as_ptr() as usize, name.len());
+    KNOWN.with(|known| {
+        let place = &known[(at ^ (at >> 6) ^ len) % PLACES];
+        let (a, n, hash) = place.get();
+        if a == at && n == len {
+            return hash;
+        }
+        let hash = py_str_hash(name);
+        place.set((at, len, hash));
+        hash
+    })
+}
+
 /// Interpreter-independent hash of a `str` — the exact value `hash(s)`
 /// yields (the same one [`py_hash_value`] computes for `Object::Str`).
 ///

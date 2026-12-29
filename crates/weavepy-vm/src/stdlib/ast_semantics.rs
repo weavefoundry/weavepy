@@ -67,14 +67,14 @@ struct Node<'n> {
 
 impl Node<'_> {
     /// An attribute; None when only the class's None default answers.
-    fn get(&self, name: &str) -> Option<&Object> {
-        if let Some(value) = self.attrs.get(name, crate::object::py_str_hash(name))? {
+    fn get(&self, name: &'static str) -> Option<&Object> {
+        if let Some(value) = self.attrs.get(name, crate::object::literal_hash(name))? {
             return Some(value);
         }
         matches!(self.inst.cls().lookup(name), Some(Object::None)).then_some(NONE)
     }
 
-    fn list(&self, name: &str) -> Option<crate::sync::Ref<'_, Vec<Object>>> {
+    fn list(&self, name: &'static str) -> Option<crate::sync::Ref<'_, Vec<Object>>> {
         match self.get(name)? {
             Object::List(items) => Some(items.borrow()),
             _ => None,
@@ -82,7 +82,7 @@ impl Node<'_> {
     }
 
     /// A list field that mustn't be empty.
-    fn full_list(&self, name: &str) -> Option<crate::sync::Ref<'_, Vec<Object>>> {
+    fn full_list(&self, name: &'static str) -> Option<crate::sync::Ref<'_, Vec<Object>>> {
         self.list(name).filter(|items| !items.is_empty())
     }
 }

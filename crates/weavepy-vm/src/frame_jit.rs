@@ -2773,6 +2773,15 @@ fn tags() -> Option<Tags> {
         tag(&Object::Type(
             crate::builtin_types::builtin_types().object_.clone(),
         )),
+        tag(&Object::new_set()),
+        tag(&func),
+        tag(&Object::BoundMethod(Rc::new(
+            crate::object::BoundMethod::new(Object::None, func.clone()),
+        ))),
+        tag(&Object::Builtin(Rc::new(crate::object::BuiltinFn::new(
+            "sample",
+            |_| Ok(Object::None),
+        )))),
     ];
     let t = Tags {
         none: tag(&Object::None),
@@ -13265,7 +13274,7 @@ unsafe extern "C" fn h_unpack_ref(
             && matches!(&*at, Object::Instance(_))
             && Interpreter::core_droppable(&*at)
         {
-            if let Some(Object::Iter(c)) = (*(*st).interp).leaf_instance_iter(&*at) {
+            if let Some(Object::Iter(c)) = (*(*st).interp).leaf_instance_iter(&*at, false) {
                 if unpack_cursor(at, &c, n as usize) {
                     return len - 1 + n;
                 }
@@ -14628,9 +14637,9 @@ unsafe extern "C" fn h_inst_native(
 /// it already holds (not a dunder): the entry's value replaced in place,
 /// as `STORE_GLOBAL` rebinds one. The keys stay where they are, so the
 /// dictionary isn't stamped (every cached global load of the module
-/// stands) and the value epoch moves instead. The displaced value must
-/// live on: a dying one is the full path's, which reaps it at once, as
-/// CPython's `module_setattro` does. The builtins module is the full
+/// stands) and the value epoch moves instead. The displaced value leaves
+/// by a plain drop, as `STORE_GLOBAL`'s does: the code looks for a
+/// finalizer it queued right after. The builtins module is the full
 /// path's too: a rebound builtin must stamp its dictionary (sites that
 /// fuse `len(x)` hold only that stamp). `true` stored (the value cloned
 /// in), `false` untouched.
@@ -14655,17 +14664,8 @@ fn module_store_leaf(m: &Rc<crate::object::PyModule>, key: &Object, value: &Obje
         return false;
     };
     match d.get_index(i) {
-        Some((_, old)) => {
-            let lives_on = old.strong_word().is_none_or(|w| {
-                // SAFETY: a counted variant's word, live while the
-                // dictionary holds the value.
-                unsafe { &*w }.load(std::sync::atomic::Ordering::Relaxed) > 1
-            });
-            if !lives_on || !droppable(old) {
-                return false;
-            }
-        }
-        None => return false,
+        Some((_, old)) if droppable(old) => {}
+        _ => return false,
     }
     let Some((_, slot)) = d.map_mut_value_store().get_index_mut(i) else {
         return false;
@@ -14673,7 +14673,7 @@ fn module_store_leaf(m: &Rc<crate::object::PyModule>, key: &Object, value: &Obje
     crate::object::bump_global_value_epoch();
     let old = std::mem::replace(slot, crate::clone_hot(value));
     drop(d);
-    drop(old);
+    crate::drop_hot(old);
     true
 }
 
@@ -24483,7 +24483,7 @@ unsafe fn gen_call(st: &mut State, pc: usize, start: usize, len: usize) -> u32 {
                 // (The commonest call by `gen_make_plain`, which leaves the
                 // frame as `core_gen_make` does once its stack and pc say
                 // so.)
-                let made = if interp.gen_make_plain(st.stack.add(start), len - start - 2) {
+                let made = if interp.gen_make_plain(st.stack.add(start), len - start - 2, false) {
                     frame.stack.set_len(start + 1);
                     frame.pc = pc as u32 + 1;
                     true
@@ -27303,7 +27303,7 @@ unsafe fn instance_iter_collect(st: &State, len: usize, start: usize) -> Option<
         return None;
     }
     // SAFETY: the caller's contract.
-    let it = unsafe { (*st.interp).leaf_instance_iter(v) }?;
+    let it = unsafe { (*st.interp).leaf_instance_iter(v, Rc::ptr_eq(t, &bt.list_)) }?;
     crate::seqiter::builtin_ctor_arms(t, std::slice::from_ref(&it))
 }
 
@@ -27346,21 +27346,13 @@ unsafe fn gen_arg_drain(
         // the generator, made in its place as `h_iter_dunder` makes it,
         // drained below (the list or tuple call iterated it under the core
         // loop, the caller's frame registered for it). Only for a class
-        // with no `__len__` or `__length_hint__`, which the call asks first.
+        // with no `__len__` or `__length_hint__` if a list (which asks them).
         let arg = st.stack.add(start + 2);
-        if matches!(&*arg, Object::Instance(i) if {
-            use crate::types::{vm_key, AttrKey};
-            let cls = i.cls_raw();
-            Interpreter::class_lacks(cls, AttrKey::vm(vm_key::LEN_ABSENT), "__len__")
-                && Interpreter::class_lacks(
-                    cls,
-                    AttrKey::vm(vm_key::LENGTH_HINT_ABSENT),
-                    "__length_hint__",
-                )
-        }) && matches!(&*st.stack.add(start), Object::Type(t)
-                if Rc::ptr_eq(t, &crate::builtin_types::builtin_types().list_)
-                    || Rc::ptr_eq(t, &crate::builtin_types::builtin_types().tuple_))
-            && Interpreter::core_droppable(&*arg)
+        if matches!((&*arg, &*st.stack.add(start)), (Object::Instance(i), Object::Type(t)) if {
+            let bt = crate::builtin_types::builtin_types();
+            Rc::ptr_eq(t, &bt.tuple_)
+                || (Rc::ptr_eq(t, &bt.list_) && Interpreter::no_length(i.cls_raw()))
+        }) && Interpreter::core_droppable(&*arg)
         {
             if let Some(gen) = (*st.interp).instance_gen_call(&*arg, "__iter__") {
                 crate::drop_hot(std::mem::replace(&mut *arg, gen));
@@ -30568,7 +30560,13 @@ unsafe extern "C" fn h_call(
         let Some(kind) = slot.get_leaf(b) else {
             return leaf_call_lane(st, pc, start, len);
         };
-        if argc <= 1 && matches!(&ops[1], Object::List(_)) {
+        if argc <= 1
+            && matches!(&ops[1], Object::List(_))
+            && matches!(
+                kind,
+                LeafKind::ListAppend | LeafKind::ListPop | LeafKind::ListExtend
+            )
+        {
             // `lst.append(x)` / `lst.pop()` on an exact list: the operand
             // moves in, or the item out.
             let recv = &ops[1];
@@ -30611,12 +30609,13 @@ unsafe extern "C" fn h_call(
                             };
                             crate::object::extend_cloned(items, src);
                         }
-                        _ => return CALL_DECLINED,
+                        // (Another iterable's items, through the body.)
+                        _ => return leaf_call_lane(st, pc, start, len),
                     }
                     crate::drop_hot_at(base.add(len - 1));
                     (Object::None, len - 1)
                 }
-                _ => return CALL_DECLINED,
+                _ => return leaf_call_lane(st, pc, start, len),
             };
             crate::drop_hot_at(base.add(top - 1));
             crate::drop_hot_at(base.add(top - 2));
@@ -31756,7 +31755,7 @@ unsafe fn step_call(
         // nothing (a stage of a pipeline starts the stage before it in its
         // first step, which stopped here for the general loop every time).
         if matches!(&*base.add(start), Object::Function(f) if (&*f.code.as_ptr()).is_generator) {
-            if !interp.gen_make_plain(base.add(start), argc) {
+            if !interp.gen_make_plain(base.add(start), argc, false) {
                 return CALL_DECLINED;
             }
             frame.stack.set_len(start + 1);
@@ -34424,6 +34423,27 @@ unsafe extern "C" fn h_call_kw(st: *mut State, code: *const CodeObject, pc: u64,
             // A plain Python callee switches in place, as `CALL`'s does.
             if !matches!(&ops[0], Object::Function(_)) || st.sw.is_null() {
                 return CALL_DECLINED;
+            }
+            // A generator function's, made on this frame alone, so that a
+            // lazily running activation stays lazy (see `gen_call`).
+            if let Object::Function(f) = &ops[0] {
+                let callee: &CodeObject = &*f.code.as_ptr();
+                if callee.is_generator || callee.is_coroutine || callee.is_async_generator {
+                    let frame = &mut *st.frame;
+                    frame.stack.set_len(len);
+                    let interp = &mut *st.interp.cast_mut();
+                    if interp.gen_kw_on_frame(frame, pc) {
+                        if (*st.maybe_dead).get() {
+                            settle(st);
+                            let sw = &mut *st.sw;
+                            *sw.last = pc;
+                            sw.pending = Some(crate::CoreExit::Stop(crate::LeafStop::Marked));
+                            return RELOAD;
+                        }
+                        st.len = start + 1;
+                        return 0;
+                    }
+                }
             }
             // A compiled one whose keywords the site's permutation places
             // runs directly, as `CALL`'s does.

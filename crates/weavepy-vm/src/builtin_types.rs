@@ -6655,7 +6655,7 @@ fn install_mutable_container_init(bt: &BuiltinTypes) {
             Some(src) => {
                 let interp = reenter()?;
                 let globals = interp.builtins_dict();
-                interp.collect_iterable(src, &globals)?
+                interp.collect_list(src, &globals)?
             }
             None => Vec::new(),
         };

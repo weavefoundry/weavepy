@@ -42,6 +42,8 @@
 #   deselect_linux, deselect_macos, deselect_windows:
 #                      the same, applied only when the harness runs on
 #                      that OS (an escape one OS's runner needs)
+#   env              — environment variables of the suite's process,
+#                      `NAME=VALUE` pairs separated by spaces
 #   timeout_seconds  — optional budget for the selftest stage alone
 #                      (default 600 s)
 #
@@ -267,6 +269,11 @@ timeout_seconds = 900
 mode = "installed"
 requirements = "pytest==8.4.2 hypothesis==6.155.7"
 command = "--pyargs numpy._core"
+# What NumPy's `requires_memory` takes for the memory that's free, where it
+# would ask `/proc/meminfo`. `test_huge_list_error` wants 4 GB for a tuple
+# of 2**31 items, whose items take 16 bytes each here (8 in CPython): 32 GB
+# that a 16 GB runner doesn't have, so that it was shut down.
+env = "NPY_AVAILABLE_MEM=2GB"
 timeout_seconds = 2400
 
 [packages.markupsafe]
