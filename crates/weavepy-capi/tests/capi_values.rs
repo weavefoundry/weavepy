@@ -1128,6 +1128,10 @@ for i in range(3): assert raised(rec, 0)[0] == 'RecursionError' and cw(i, 2) == 
 
 const CONSTANTS_AND_STORES: &str = "
 e = m.Echo()
+for x in (), None, True, 5, ...:
+    for f in (lambda v: v, lambda v: {'a': v}, lambda v: {v: v}, lambda v: [v], lambda v: tuple(v) if v == () else v):
+        for _ in range(20):
+            assert m.everlasting(f, x), (f, x)
 def keys(n):
     for i in range(n):
         k = e[1, 2]
@@ -4214,6 +4218,147 @@ for turn in range(400):
 
 /// A slot that C defined is called as it stands, unless Python code has
 /// replaced or overridden the method that it makes.
+const SLOTS_COPIED_FROM_BUILTINS: &str = "
+op = m.op
+for x in (1.5, -2.0, float('inf'), -float('inf'), 0.0):
+    # (A new one each time: what one is asked must not answer for others.)
+    assert op('hash', m.real(x)) == hash(x)
+    assert op('str', m.real(x)) == str(x) and op('repr', m.real(x)) == repr(x)
+    assert op('true', m.real(x)) == bool(x)
+    r = m.real(x)
+    assert (hash(r), str(r), repr(r), bool(r), float(r)) == (hash(x), str(x), repr(x), bool(x), x)
+    assert r == x and op('hash', r) == hash(x) and {x: 'at'}[r] == 'at'
+    assert m.api('dict_get', {x: 'at'}, m.real(x)) == 'at'
+    assert m.api('dict_get', {(x, 1): 'at'}, (m.real(x), 1)) == 'at'
+    assert r + 1 == x + 1 and 2 * r == 2 * x and -r == -x and type(-r) is float
+class Mine(m.Real):
+    pass
+for _ in range(300):
+    assert op('hash', Mine(2.5)) == hash(2.5) and op('str', Mine(2.5)) == '2.5'
+class Odd(m.Real):
+    def __hash__(self):
+        return 7
+    def __bool__(self):
+        return False
+    def __repr__(self):
+        return 'Odd'
+assert (op('hash', Odd(2.5)), op('true', Odd(2.5)), op('repr', Odd(2.5))) == (7, 0, 'Odd')
+
+w = m.RowCopy([1, 2, 3])
+assert (op('len', w), op('get', w, 1), op('in', w, 3), op('true', w)) == (3, 2, 1, 1)
+assert list(op('iter', w)) == [1, 2, 3] and op('repr', w) == '[1, 2, 3]'
+op('set', w, 0, 'x')
+assert w[0] == 'x' and len(w) == 3 and w == ['x', 2, 3] and list(w) == ['x', 2, 3]
+assert op('len', m.RowCopy()) == 0 == op('true', m.RowCopy())
+class Rows(m.RowCopy):
+    def __len__(self):
+        return 9
+    def __getitem__(self, i):
+        return ['mine', i]
+assert op('len', Rows()) == 9 and op('get', Rows(), 4) == ['mine', 4]
+";
+
+const NUMBERS_THAT_C_WRITES: &str = "
+import copy, json, math, struct
+for _ in range(300):
+    r = m.real(2.5)
+    assert float.__repr__(r) == '2.5' and float.__add__(r, 1.0) == 3.5 and float.__eq__(r, 2.5)
+for x in (2.0, 2.5, -0.0, float('inf'), 1e300):
+    assert m.real(x).is_integer() == x.is_integer() and m.real(x).hex() == x.hex()
+    assert json.dumps([m.real(x), {m.real(x): 1}]) == json.dumps([x, {x: 1}])
+    assert '%s %r %g %.2f' % ((m.real(x),) * 4) == '%s %r %g %.2f' % ((x,) * 4)
+    assert f'{m.real(x)} {m.real(x):.3f}' == f'{x} {x:.3f}' and struct.pack('d', m.real(x)) == struct.pack('d', x)
+    assert math.copysign(1, m.real(x)) == math.copysign(1, x) and float(m.real(x)) == x
+    assert abs(m.real(x)) == abs(x) and m.real(x) > -1.0 and sorted([m.real(x), -1.0])[1] == x
+    assert sum([m.real(x), 1.0]) == x + 1.0 and max(m.real(x), -5.0) == x and hash((m.real(x),)) == hash((x,))
+assert m.real(2.5).as_integer_ratio() == (5, 2) and int(m.real(2.5)) == 2 and round(m.real(2.5)) == 2
+class Mine(m.Real):
+    def __repr__(self):
+        return 'Mine'
+    def __add__(self, other):
+        return 'sum'
+for _ in range(300):
+    a = Mine(1.5)
+    assert repr(a) == 'Mine' and a + 1 == 'sum' and a - 1 == 0.5 and float.__repr__(a) == '1.5'
+    a.at = 3
+    assert a.at == 3 and a == 1.5 and hash(a) == hash(1.5)
+class Sub(complex):
+    pass
+class By:
+    def __init__(self, v):
+        self.v = v
+    def __complex__(self):
+        return self.v
+class Real:
+    def __float__(self):
+        return 1.5
+for v, z in (2 + 3j, 2 + 3j), (4, 4), (True, 1), (2.5, 2.5), (10 ** 30, 1e30), (By(1 - 2j), 1 - 2j), (Real(), 1.5), (Sub(5j), 5j):
+    assert m.parts(v) == (z.real, z.imag, True), v
+for v, e in (10 ** 400, 'int too large to convert to float'), ('1', 'must be real number, not str'), (By(1.0), '__complex__ returned non-complex (type float)'):
+    try:
+        m.parts(v)
+    except (TypeError, OverflowError) as got:
+        assert str(got) == e and (type(got) is OverflowError) == (type(v) is int), got
+    else:
+        raise AssertionError(v)
+class Text(str, m.Lend):
+    pass
+class Both(m.Lend, str):
+    pass
+for t in m.Lend(), Text('abc'), Both('abc'):
+    if type(t) is not Both:
+        try:
+            memoryview(t)
+        except TypeError as e:
+            assert str(e) == repr(t) + ' lends no format'
+        else:
+            raise AssertionError(t)
+    assert b'x' + t == b'xlent' and b'-'.join([t, t]) == b'lent-lent' and bytes(t.__buffer__(0)) == b'lent'
+    assert b'lent.'.startswith(t)
+class First(bytes, m.Lend):
+    pass
+class Later(m.Lend, bytes):
+    pass
+assert bytes(memoryview(First(b'own'))) == b'own' and memoryview(First(b'own')).format == 'B'
+assert b'x' + First(b'own') == b'xown' and bytes(Later(b'own').__buffer__(0)) == b'lent'
+rows = [m.real(float(i)) for i in range(500)]
+assert rows == [float(i) for i in range(500)] and len(set(rows)) == 500
+del rows
+assert [float(m.real(i / 2)) for i in range(500)] == [i / 2 for i in range(500)]
+z = m.real(1 + 2j)
+assert type(z).__name__ == 'Turn' and repr(z) == 'Turn(1)' and complex.__repr__(z) == '(1+2j)'
+assert (hash(z), z.__hash__(), complex.__hash__(z)) == (hash(1 + 2j),) * 3 and {1 + 2j: 'at'}[z] == 'at'
+assert z.conjugate() == 1 - 2j and complex(z) == z == 1 + 2j and z + 1 == 2 + 2j and abs(m.real(3 + 4j)) == 5.0
+assert (z.real, z.imag) == (1.0, 2.0) and z.imag.is_integer()
+for _ in range(300):
+    r, z = m.loose(2.5), m.loose(1 + 2j)
+    assert float.__repr__(r) == '2.5' and float.__add__(r, 1.0) == 3.5 and float.__eq__(r, 2.5)
+    assert float.__neg__(r) == -2.5 and float.__lt__(r, 3.0) and float.__format__(r, '.1f') == '2.5'
+    assert complex.conjugate(z) == 1 - 2j and complex.__repr__(z) == '(1+2j)' and hash(z) == hash(1 + 2j)
+    assert float.real.__get__(r) == 2.5 and complex.imag.__get__(z) == 2.0
+    assert float.__float__(r) == 2.5 and float.__int__(r) == 2
+    assert float.__radd__(r, 1.0) == 3.5 == float.__add__(1.0, r) and float.__pow__(r, 2) == 6.25
+    assert float.__divmod__(r, 1.0) == (2.0, 0.5) and float.__bool__(r) and float.__abs__(r) == 2.5
+    assert float.__getnewargs__(r) == (2.5,) and float.__add__(r, 'x') is NotImplemented
+    assert (repr(r), str(r), repr(z), str(z)) == ('2.5', '2.5', 'Turn(1)', 'Turn(1)')
+    assert z + 1 == 2 + 2j == 1 + z and z == 1 + 2j == z and z != 1 and not m.loose(0.0) and not m.loose(0j)
+    assert r > 2 and 2 < r and r >= r and not r < 2 and -r == -2.5 and r ** 2 == 6.25 and 1 // r == 0.0
+for x in (2.0, 2.5, -0.0, float('inf'), 1e300):
+    r = m.loose(x)
+    assert isinstance(r, float) and type(r) is not float and r.is_integer() == x.is_integer()
+    assert json.dumps([r, {r: 1}]) == json.dumps([x, {x: 1}]) and json.dumps(r, indent=1) == json.dumps(x)
+    assert f'{r} {r:.3f} %r %g' % (r, r) == f'{x} {x:.3f} %r %g' % (x, x)
+    assert r + 1 == x + 1 and r == x and hash(r) == hash(x) and struct.pack('d', r) == struct.pack('d', x)
+try:
+    m.loose(2.5) + 'x'
+except TypeError as e:
+    assert str(e) == \"unsupported operand type(s) for +: '_values.Loose' and 'str'\", e
+try:
+    json.dumps(z)
+except TypeError as e:
+    assert str(e) == 'Object of type LooseTurn is not JSON serializable'
+";
+
 const SLOTS_THAT_C_ASKS_FOR: &str = "
 op = m.op
 def fails(what, f, *args):
@@ -6265,6 +6410,169 @@ def dies():
 dies()
 "#;
 
+/// Strings and bytes, which C and the program have as one object: whoever
+/// writes in one, lets go of it, or makes it longer.
+const TEXT_THAT_BOTH_SIDES_HAVE: &str = r#"
+import gc, sys, threading, tracemalloc
+shared = m.shared
+class S(str): pass
+class B(bytes): pass
+
+class Holder: pass
+def fresh(i):
+    return ["name%d" % i, "x" * i, "a b c" * (i + 1), str(i) * 40, ("k%d" % i).encode(), b"z" * i, b"\0\xff" * (i + 1)]
+for i in range(2, 60):
+    for v in fresh(i) + ["\xe9t\xe9" * i, "\u4f60" * i]:
+        shared("keep", v)
+        h = Holder()
+        h.v = v
+        d, l, t, g = {"k": v, v: 1}, [v], (v,), (x for x in (v,))
+        for got in (h.v, d["k"], [k for k in d][1], l[0], t[0], next(g), (lambda x=v: x)(), max([v]), l.pop(), v[:]):
+            assert got is v and shared("is_kept", got), v
+        other = v[:1] + v[1:]
+        assert other == v and other is not v and not shared("is_kept", other)
+        assert shared("where", v)
+        assert shared("kept") is v
+        del h, d, l, t, g, got
+        shared("keep", other)
+        assert shared("kept") is other and v == other
+shared("drop")
+# One count of references.
+for v in ("some text %d" % len(sys.argv), b"some bytes %d" % len(sys.argv)):
+    base = sys.getrefcount(v)
+    counted, more, left = shared("refs", v, sys.getrefcount, None, 50)
+    assert counted >= base + 50 and more == 50 and left == 0, (counted, base, more, left)
+    assert sys.getrefcount(v) == base
+    keep = [v] * 100
+    assert sys.getrefcount(v) == base + 100
+    del keep
+    shared("keep", v)
+    assert sys.getrefcount(v) == base + 1
+    shared("drop")
+    assert sys.getrefcount(v) == base
+# One hash.
+for i in range(200):
+    v = "hash me %d" % i
+    h = hash(v)
+    assert shared("hash_word", v) == h and hash(v) == h
+    w = shared("written", b"hash me %d" % i)
+    assert m.api("hash", w) == h and {v: 1}[w] == 1 and w == v
+    assert hash(b"%d" % i) == shared("hash_word", b"%d" % i)
+# What C writes a character at a time, and lets the program see before it's done.
+for n in (0, 1, 2, 7, 8, 9, 40, 300, 5000):
+    text = bytes(33 + i % 90 for i in range(n))
+    made = shared("written", text)
+    assert made == text.decode() and len(made) == n and made.isascii() and type(made) is str
+    assert made.encode() == text and hash(made) == hash(text.decode()) and made + "x" == text.decode() + "x"
+    assert shared("written_bytes", text) == text
+    if n > 1:
+        seen = []
+        made = shared("written", text, lambda s: seen.append((len(s), s[0], str(s[:n // 2]), s[-1])), None, n // 2)
+        assert seen == [(n, "!", text.decode()[:n // 2], "-")], seen
+        assert made[:] == text.decode() and made.upper() == text.decode().upper()
+# (Not what a string that says it's ASCII may have, but C can write it.)
+odd = shared("written", b"caf\xe9")
+assert odd == "caf\xe9" and odd[3] == "\xe9" and odd + "!" == "caf\xe9!" and len(odd) == 4
+# Longer and shorter, alone and with others.
+for text in ("", "a", "abcdef", "ab" * 500):
+    n = len(text)
+    for i in (0, 1, n, n + 1, n + 100, 4 * n + 5000):
+        for j in (0, 1, n, i + 1, 3 * i):
+            want = text[:i] + "+" * (i - n)
+            want = want[:j] + "+" * (j - i)
+            made, was = shared("resized", text, False, None, i, j)
+            assert made == want and hash(made) == hash(want) and was is None, (n, i, j)
+            made, was = shared("resized", text, True, None, i, j)
+            assert made == want and was == text and len(was) == n, (n, i, j)
+            assert shared("resized_bytes", text.encode(), None, None, i, j) == want.encode()
+for left, right in (("", "abc"), ("abc", ""), ("abc", "\xe9"), ("\xe9", "abc"), ("ab" * 100, "c"), ("x", "\u4f60"),
+                    ("ab" * 100, "\U0001f600"), (b"", b"abc"), (b"abc", b""), (b"ab" * 100, b"\xff\0")):
+    for times in (0, 1, 2, 3, 10, 400):
+        made, half = shared("appended", left, right, True, times)
+        assert made == left + right * times and len(made) == len(left) + len(right) * times
+        assert half == (left + right * (times // 2) if times else None), (left, right, times)
+        made, half = shared("appended", left, right, False, times)
+        assert made == left + right * times and half is None
+        made += right
+        assert made == left + right * (times + 1)
+        assert shared("where", made)
+# The program makes longer what C had, and has.
+for both in (False, True):
+    text = "".join(["be", "gin"])
+    for i in range(300):
+        shared("keep", text)
+        assert shared("is_kept", text)
+        if not both:
+            shared("drop")
+        text += "abc"[i % 3]
+        if both:
+            assert shared("kept") == "begin" + ("abc" * 100)[:i]
+    assert text == "begin" + "abc" * 100
+    shared("drop")
+text = "".join(["be", "gin"])
+shared("keep", text); shared("drop")
+text += "\xe9"
+shared("keep", text)
+assert shared("kept") is text and text == "begin\xe9" and m.chars("item", text, None, None, 5)[0] == "\xe9"
+shared("drop")
+# What a dictionary lends is what it has.
+for v in ("a value %d" % len(sys.argv), b"a value %d" % len(sys.argv), ("t",), [1]):
+    d = {"k": v, "j": 1, "text": "text"}
+    shared("keep", v)
+    assert shared("lends", d, "k", v) == 3 and shared("lends", d, "j", v) == 0, v
+    d["k"] = "another"
+    assert shared("lends", d, "k", v) == 0 and shared("kept") == v
+    assert m.api("dict_get", d, "k") is d["k"]
+    m.api("dict_set", d, "k", v)
+    assert d["k"] is v and shared("lends", d, "k", v) == 3
+    m.api("dict_del", d, "k")
+    assert m.api("dict_get", d, "k") is None or "k" not in d
+shared("drop")
+# Names.
+for name in ("an_interned_name", "another one, with spaces", ""):
+    name = "".join(list(name))
+    assert shared("interned", name, sys.intern(name)) == 3
+    assert shared("interned", "".join(list(name)), sys.intern(name)) == 3
+assert shared("endless", None, None, None, 0) if False else raised(shared, "endless")[0] == "MemoryError"
+assert raised(shared, "endless", None, None, None, 1)[0] in ("MemoryError", "OverflowError")
+# Subclasses aren't shared, and have their text all the same.
+for v in (S("sub text"), B(b"sub bytes"), S("\xe9")):
+    shared("keep", v)
+    assert shared("kept") is v and shared("where", v) and type(shared("kept")) is type(v)
+shared("drop")
+# Traced while C has them.
+tracemalloc.start()
+kept = ["traced %d" % i for i in range(200)] + [b"traced %d" % i for i in range(200)]
+for v in kept:
+    shared("keep", v)
+assert tracemalloc.get_object_traceback(kept[0]) is not None
+now = tracemalloc.get_traced_memory()[0]
+del kept, v
+shared("drop")
+gc.collect()
+assert tracemalloc.get_traced_memory()[0] < now
+tracemalloc.stop()
+# On other threads.
+def work(n, bad):
+    try:
+        for i in range(3000):
+            v = "thread %d %d" % (n, i)
+            t = (v, v.encode())
+            d = {v: t[1]}
+            assert m.api("dict_get", d, v) is t[1]
+            made, half = shared("appended", v, "x", True, 6)
+            assert made == v + "x" * 6 and half == v + "x" * 3
+            assert m.api("list", t) == [v, v.encode()] and m.api("tuple", [v, v])[0] is v
+    except BaseException as e:
+        bad.append(e)
+        raise
+bad = []
+threads = [threading.Thread(target=work, args=(n, bad)) for n in range(4)]
+for t in threads: t.start()
+for t in threads: t.join()
+assert not bad, bad
+"#;
+
 const WHAT_A_CONSTRUCTOR_IS_GIVEN: &str = r#"
 import abc
 Vat, Cask = m.Vat, m.Cask
@@ -6611,6 +6919,8 @@ fn values_that_an_extension_builds_and_keeps() {
         ("numbers_that_c_works_out", NUMBERS_THAT_C_WORKS_OUT),
         ("maps_over_c_functions", MAPS_OVER_C_FUNCTIONS),
         ("objects_that_c_uses_again", OBJECTS_THAT_C_USES_AGAIN),
+        ("slots_copied_from_builtins", SLOTS_COPIED_FROM_BUILTINS),
+        ("numbers_that_c_writes", NUMBERS_THAT_C_WRITES),
         ("slots_that_c_asks_for", SLOTS_THAT_C_ASKS_FOR),
         ("lists_that_only_c_has", LISTS_THAT_ONLY_C_HAS),
         ("keys_that_c_hashes", KEYS_THAT_C_HASHES),
@@ -6629,6 +6939,7 @@ fn values_that_an_extension_builds_and_keeps() {
         ("attributes_of_classes", ATTRIBUTES_OF_CLASSES),
         ("attributes_of_a_subclass", ATTRIBUTES_OF_A_SUBCLASS),
         ("what_a_constructor_is_given", WHAT_A_CONSTRUCTOR_IS_GIVEN),
+        ("text_that_both_sides_have", TEXT_THAT_BOTH_SIDES_HAVE),
         (
             "formats_numbers_and_metaclasses",
             FORMATS_NUMBERS_AND_METACLASSES,

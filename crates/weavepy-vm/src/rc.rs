@@ -297,7 +297,7 @@ pub(crate) unsafe fn try_free_last<T: ?Sized>(value: *const T) -> bool {
         (&*strong, &*strong.add(1))
     };
     if strong.load(Ordering::Relaxed) != 1 || weak.load(Ordering::Relaxed) != 1 {
-        return false;
+        return false; // (Or an object of C's: see `ThinArc`'s drop.)
     }
     // SAFETY: the sole owner frees the allocation it owns; the payload
     // needs no drop.

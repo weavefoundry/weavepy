@@ -189,6 +189,10 @@ unsafe fn plain_elements(p: *mut PyObject, n: usize) -> Option<bool> {
         if crate::object::is_immortal_refcnt(head.ob_refcnt) {
             continue;
         }
+        // (One that the VM has too lives as long as the value does.)
+        if unsafe { crate::direct::is(q) } {
+            continue;
+        }
         if !mirror::is_leaf_type(head.ob_type) || !is_weavepy_owned(q) {
             return None;
         }

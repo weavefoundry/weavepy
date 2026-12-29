@@ -122,6 +122,13 @@ pub unsafe extern "C" fn float_new(
 /// (numeric coercion + string parse). Returns `Err` with a pending
 /// exception set on failure.
 unsafe fn float_value(args: *mut PyObject) -> Result<f64, ()> {
+    if !args.is_null() && unsafe { crate::containers::PyTuple_Size(args) } > 1 {
+        crate::errors::set_type_error(format!(
+            "float expected at most 1 argument, got {}",
+            unsafe { crate::containers::PyTuple_Size(args) }
+        ));
+        return Err(());
+    }
     let Some(item) = (unsafe { single_arg(args) }) else {
         return Ok(0.0);
     };
@@ -210,13 +217,13 @@ unsafe fn arg_or_kw(
 /// * `object` + encoding/errors → `object.decode(encoding, errors)`.
 ///
 /// Returns `Err` with a pending exception on failure.
-unsafe fn str_value(args: *mut PyObject, kwds: *mut PyObject) -> Result<String, ()> {
+unsafe fn str_value(args: *mut PyObject, kwds: *mut PyObject) -> Result<Object, ()> {
     let object = unsafe { arg_or_kw(args, kwds, 0, b"object\0") };
     let encoding = unsafe { arg_or_kw(args, kwds, 1, b"encoding\0") };
     let errors = unsafe { arg_or_kw(args, kwds, 2, b"errors\0") };
 
     let Some(object) = object else {
-        return Ok(String::new());
+        return Ok(Object::from_static(""));
     };
 
     let result = if encoding.is_none() && errors.is_none() {
@@ -237,12 +244,13 @@ unsafe fn str_value(args: *mut PyObject, kwds: *mut PyObject) -> Result<String, 
     if result.is_null() {
         return Err(());
     }
-    let out = match unsafe { clone_object(result) } {
-        Object::Str(t) => t.to_string(),
-        _ => String::new(),
-    };
+    // (Of `str` itself, whatever `__str__` returned.)
+    let out = unsafe { crate::object::clone_object_value(result) };
     unsafe { crate::object::Py_DecRef(result) };
-    Ok(out)
+    match out {
+        Object::Str(_) | Object::WStr(_) => Ok(out),
+        _ => Ok(Object::from_static("")),
+    }
 }
 
 /// Write one PEP 393 code point of the given `kind` (1/2/4 bytes) into
@@ -269,13 +277,18 @@ unsafe fn write_codepoint(data: *mut u8, kind: u32, i: usize, cp: u32) {
 /// right after the unicode base). A stock reader resolves the buffer via
 /// `PyUnicode_DATA`'s non-compact branch, so the result is byte-identical
 /// to what `numpy.str_.__new__` expects back from `PyUnicode_Type.tp_new`.
-unsafe fn unicode_subtype_new(ty: *mut PyTypeObject, value: &str) -> *mut PyObject {
-    let (length, maxchar) = if value.is_ascii() {
+unsafe fn unicode_subtype_new(ty: *mut PyTypeObject, value: &Object) -> *mut PyObject {
+    // (Halves of surrogate pairs, if there are any, are in `wide`.)
+    let (value, wide): (&str, &[u32]) = match value {
+        Object::Str(s) => (s, &[]),
+        Object::WStr(cps) => ("", cps),
+        _ => ("", &[]),
+    };
+    let chars = || value.chars().map(u32::from).chain(wide.iter().copied());
+    let (length, maxchar) = if value.is_ascii() && wide.is_empty() {
         (value.len(), 0)
     } else {
-        value
-            .chars()
-            .fold((0, 0), |(n, max), c| (n + 1, max.max(c as u32)))
+        chars().fold((0, 0), |(n, max), c| (n + 1, max.max(c)))
     };
     let (kind, ascii, char_size): (u32, bool, usize) = if maxchar < 0x80 {
         (crate::layout::ustate::KIND_1BYTE, true, 1)
@@ -303,8 +316,8 @@ unsafe fn unicode_subtype_new(ty: *mut PyTypeObject, value: &str) -> *mut PyObje
         if ascii {
             std::ptr::copy_nonoverlapping(value.as_ptr(), data, length);
         } else {
-            for (i, c) in value.chars().enumerate() {
-                write_codepoint(data, kind, i, c as u32);
+            for (i, c) in chars().enumerate() {
+                write_codepoint(data, kind, i, c);
             }
         }
         write_codepoint(data, kind, length, 0);
@@ -350,8 +363,8 @@ pub unsafe extern "C" fn str_new(
                 unsafe { crate::object::Py_IncRef(s) };
                 return s;
             }
-            if let Some(Object::Str(text)) = unsafe { crate::peek::value_of(s) } {
-                let text = text.clone();
+            let text = unsafe { crate::peek::value_of(s) }.as_deref().cloned();
+            if let Some(text @ (Object::Str(_) | Object::WStr(_))) = text {
                 return unsafe { unicode_subtype_new(ty, &text) };
             }
         }
@@ -361,7 +374,10 @@ pub unsafe extern "C" fn str_new(
         Err(()) => return std::ptr::null_mut(),
     };
     if unsafe { is_exact(ty, &crate::types::PyUnicode_Type) } {
-        return crate::texts::make(&value);
+        return match &value {
+            Object::Str(s) => crate::texts::make(s),
+            _ => crate::object::into_owned(value),
+        };
     }
     unsafe { unicode_subtype_new(ty, &value) }
 }

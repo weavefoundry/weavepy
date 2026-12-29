@@ -365,7 +365,9 @@ pub(crate) fn keep(
         // SAFETY: the caller's reference keeps the box.
         if slot.as_ref().is_none_or(|(had, _)| *had != p as usize) {
             unsafe {
-                (*p).ob_refcnt += 1;
+                if !crate::object::is_immortal_refcnt((*p).ob_refcnt) {
+                    (*p).ob_refcnt += 1;
+                }
                 crate::mirror::count_dict_reference(p, &of, true);
             }
             slot.replace((p as usize, of))

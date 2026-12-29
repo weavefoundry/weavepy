@@ -2090,6 +2090,23 @@ enum NumSelf {
     Complex,
 }
 
+/// The value of an instance of a subclass of a built-in type, C's own
+/// objects over `float` and `complex` among them (`numpy.float64`).
+fn value_behind(o: &Object) -> Option<Object> {
+    match o {
+        Object::Foreign(s) => crate::foreign::number(s),
+        _ => o.native_value(),
+    }
+}
+
+/// `o`, or the number that it is when it is an object of C's own.
+fn number_of_c(o: Object) -> Object {
+    match &o {
+        Object::Foreign(s) => crate::foreign::number(s).unwrap_or(o),
+        _ => o,
+    }
+}
+
 /// Classify a numeric receiver (unwrapping a built-in subclass to its
 /// native payload). Non-numerics return `None`.
 fn num_self_of(o: &Object) -> Option<NumSelf> {
@@ -2142,7 +2159,7 @@ fn num_binop_method(
             .ok_or_else(|| type_error(format!("unbound method {nm}() needs an argument")))?;
         // CPython's `wrap_binaryfunc` -> `check_num_args(args, 1)`.
         let o = match (args.get(1), args.len()) {
-            (Some(o), 2) => o.clone(),
+            (Some(o), 2) => number_of_c(o.clone()),
             _ => {
                 return Err(type_error(format!(
                     "expected 1 argument, got {}",
@@ -2153,6 +2170,7 @@ fn num_binop_method(
         if !num_accepts(kind, &o) {
             return Ok(crate::vm_singletons::not_implemented());
         }
+        let s = number_of_c(s);
         let (l, r) = if reflected { (&o, &s) } else { (&s, &o) };
         crate::binary_op(l, r, op)
     })
@@ -2167,7 +2185,7 @@ fn num_cmp_method(nm: &'static str, kind: NumSelf, which: CmpDun) -> BuiltinFn {
             .ok_or_else(|| type_error(format!("unbound method {nm}() needs an argument")))?;
         // CPython's `richcmp_*` wrappers -> `check_num_args(args, 1)`.
         let o = match (args.get(1), args.len()) {
-            (Some(o), 2) => o.clone(),
+            (Some(o), 2) => number_of_c(o.clone()),
             _ => {
                 return Err(type_error(format!(
                     "expected 1 argument, got {}",
@@ -2183,6 +2201,7 @@ fn num_cmp_method(nm: &'static str, kind: NumSelf, which: CmpDun) -> BuiltinFn {
         if !num_accepts(kind, &o) {
             return Ok(crate::vm_singletons::not_implemented());
         }
+        let s = number_of_c(s);
         let result = match which {
             CmpDun::Eq => s.eq_value(&o),
             CmpDun::Ne => !s.eq_value(&o),
@@ -2211,7 +2230,7 @@ fn num_unary_method(nm: &'static str, op: weavepy_compiler::UnaryKind) -> Builti
             .ok_or_else(|| type_error(format!("unbound method {nm}() needs an argument")))?;
         // Subclass instances apply the base type's op to their native
         // payload (CPython's inherited slot ignores the subclass).
-        let s = s.native_value().unwrap_or(s);
+        let s = value_behind(&s).unwrap_or(s);
         crate::unary_op(&s, op)
     })
 }
@@ -2219,7 +2238,7 @@ fn num_unary_method(nm: &'static str, op: weavepy_compiler::UnaryKind) -> Builti
 /// `(value).__getnewargs__()` for the built-in numerics: `complex`
 /// reconstructs from `(real, imag)`, the rest from `(value,)`.
 fn num_getnewargs(self_o: &Object) -> Object {
-    let native = self_o.native_value();
+    let native = value_behind(self_o);
     let v = native.as_ref().unwrap_or(self_o);
     match v {
         Object::Complex(c) => {
@@ -2258,7 +2277,7 @@ pub(crate) fn numeric_dunder(self_repr: &Object, name: &str) -> Option<BuiltinFn
             // `wrap_ternaryfunc`: one or two arguments
             // (test_descr.test_pow_wrapper_error_messages).
             let o = match (args.get(1), args.len()) {
-                (Some(o), 2 | 3) => o.clone(),
+                (Some(o), 2 | 3) => number_of_c(o.clone()),
                 _ => {
                     return Err(type_error(format!(
                         "expected 1 or 2 arguments, got {}",
@@ -2269,6 +2288,7 @@ pub(crate) fn numeric_dunder(self_repr: &Object, name: &str) -> Option<BuiltinFn
             if !num_accepts(kind, &o) {
                 return Ok(crate::vm_singletons::not_implemented());
             }
+            let s = number_of_c(s);
             match args.get(2) {
                 Some(m) if !matches!(m, Object::None) => b_pow(&[s, o, m.clone()]),
                 _ => crate::binary_op(&s, &o, B::Pow),
@@ -2280,7 +2300,7 @@ pub(crate) fn numeric_dunder(self_repr: &Object, name: &str) -> Option<BuiltinFn
                 .cloned()
                 .ok_or_else(|| type_error("unbound method __rpow__() needs an argument"))?;
             let o = match (args.get(1), args.len()) {
-                (Some(o), 2 | 3) => o.clone(),
+                (Some(o), 2 | 3) => number_of_c(o.clone()),
                 _ => {
                     return Err(type_error(format!(
                         "expected 1 or 2 arguments, got {}",
@@ -2291,6 +2311,7 @@ pub(crate) fn numeric_dunder(self_repr: &Object, name: &str) -> Option<BuiltinFn
             if !num_accepts(kind, &o) {
                 return Ok(crate::vm_singletons::not_implemented());
             }
+            let s = number_of_c(s);
             match args.get(2) {
                 Some(m) if !matches!(m, Object::None) => b_pow(&[o, s, m.clone()]),
                 _ => crate::binary_op(&o, &s, B::Pow),
@@ -2336,7 +2357,7 @@ pub(crate) fn numeric_dunder(self_repr: &Object, name: &str) -> Option<BuiltinFn
         }
         "__divmod__" if not_complex => method("__divmod__", move |args| {
             let (a, b) = match args {
-                [a, b] => (a.clone(), b.clone()),
+                [a, b] => (number_of_c(a.clone()), number_of_c(b.clone())),
                 _ => return Err(type_error("__divmod__ expected 2 arguments")),
             };
             if !num_accepts(kind, &b) {
@@ -2346,7 +2367,7 @@ pub(crate) fn numeric_dunder(self_repr: &Object, name: &str) -> Option<BuiltinFn
         }),
         "__rdivmod__" if not_complex => method("__rdivmod__", move |args| {
             let (a, b) = match args {
-                [a, b] => (a.clone(), b.clone()),
+                [a, b] => (number_of_c(a.clone()), number_of_c(b.clone())),
                 _ => return Err(type_error("__rdivmod__ expected 2 arguments")),
             };
             if !num_accepts(kind, &b) {
@@ -2357,14 +2378,14 @@ pub(crate) fn numeric_dunder(self_repr: &Object, name: &str) -> Option<BuiltinFn
         "__invert__" if matches!(kind, NumSelf::Int) => num_unary_method("__invert__", U::Invert),
         "__bool__" => method("__bool__", |args| {
             let v = args.first().cloned().unwrap_or(Object::None);
-            let v = v.native_value().unwrap_or(v);
+            let v = value_behind(&v).unwrap_or(v);
             Ok(Object::Bool(v.is_truthy()))
         }),
         "__abs__" => method("__abs__", |args| {
             let v = args.first().cloned().unwrap_or(Object::None);
             // Unwrap a builtin-subclass receiver to its native payload
             // (`abs(IntSubclass(0))` routes here via the type-dict slot).
-            let v = v.native_value().unwrap_or(v);
+            let v = value_behind(&v).unwrap_or(v);
             b_abs(std::slice::from_ref(&v))
         }),
         "__eq__" => num_cmp_method("__eq__", kind, CmpDun::Eq),
@@ -2398,7 +2419,7 @@ pub(crate) fn numeric_dunder(self_repr: &Object, name: &str) -> Option<BuiltinFn
             }
             // A non-empty spec formats the native payload — e.g.
             // `int.__format__(member, 'd')` is `'3'`, never the repr.
-            let value = value.native_value().unwrap_or(value);
+            let value = value_behind(&value).unwrap_or(value);
             crate::format_via_spec(&value, &spec).map(Object::from_str)
         }),
         // Exposing the numeric `__hash__` puts it in the type's MRO so a
@@ -2735,7 +2756,7 @@ fn slot_repr(args: &[Object]) -> Result<Object, RuntimeError> {
             ))
         }
     };
-    let native = o.native_value();
+    let native = value_behind(o);
     // CPython's `bytearray_repr` spells the *receiver's* type name
     // (`_PyType_Name(Py_TYPE(self))`), so a bytearray subclass renders
     // as `ByteArraySubclass(b'…')` even without a custom `__repr__`.
@@ -8717,6 +8738,14 @@ fn bytes_from_source_obj(src: &Object, type_name: &str) -> Result<Vec<u8>, Runti
                 out.push(byte_item_value(item)?);
             }
             Ok(out)
+        }
+        Object::Instance(inst)
+            if inst.cls().name == "mmap"
+                && crate::stdlib::mmap_mod::shared_buffer(inst).is_some() =>
+        {
+            let region = crate::stdlib::mmap_mod::shared_buffer(inst)
+                .expect("shared_buffer present per guard");
+            Ok(crate::object::PyMemoryView::from_shared(region).to_bytes())
         }
         Object::Instance(inst) => {
             // `__bytes__` is consulted by `bytes()` only — CPython's
@@ -19844,7 +19873,7 @@ fn bytes_match_prefix_suffix(
             let needle = bytes_argview(target).map_err(|_| {
                 type_error(format!(
                     "{name} first arg must be bytes or a tuple of bytes, not {}",
-                    target.type_name()
+                    target.type_name_owned()
                 ))
             })?;
             Ok(test(&needle))
@@ -20691,7 +20720,7 @@ fn bytes_join_general(args: &[Object]) -> Result<Object, RuntimeError> {
             type_error(format!(
                 "sequence item {}: expected a bytes-like object, {} found",
                 parts.len(),
-                v.type_name()
+                v.type_name_owned()
             ))
         })?;
         parts.push(part);

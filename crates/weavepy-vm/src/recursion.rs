@@ -133,6 +133,14 @@ impl Drop for Guard {
     }
 }
 
+/// Whether the native stack is measured at an activation of this depth: at
+/// every few, and at each in an unoptimized build, where one may take
+/// 250 KiB, about half of what has to be left for the next.
+#[inline(always)]
+pub(crate) fn probes_at(depth: usize) -> bool {
+    cfg!(debug_assertions) || depth.is_multiple_of(4)
+}
+
 /// Enter one Python activation. On [`Enter::Ok`] the returned [`Guard`]
 /// must stay alive until the activation finishes; dropping it restores
 /// the depth.

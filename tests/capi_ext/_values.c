@@ -3455,6 +3455,143 @@ values_chars(PyObject *Py_UNUSED(m), PyObject *args)
     return PyErr_Format(PyExc_ValueError, "no %s", name);
 }
 
+/* shared(name, a, b, c, i, j): strings and bytes that C makes, keeps, and
+ * writes in, which are the program's as well. */
+static PyObject *
+values_shared(PyObject *Py_UNUSED(m), PyObject *args)
+{
+    static PyObject *kept;
+    const char *name;
+    PyObject *a = Py_None, *b = Py_None, *c = Py_None;
+    Py_ssize_t i = 0, j = 0, at;
+    if (!PyArg_ParseTuple(args, "s|OOOnn", &name, &a, &b, &c, &i, &j)) return NULL;
+#define IS(s) (strcmp(name, s) == 0)
+    /* A pointer that is kept, and whether another is the same one. */
+    if (IS("keep")) {
+        PyObject *old = kept;
+        kept = Py_NewRef(a);
+        Py_XDECREF(old);
+        Py_RETURN_NONE;
+    }
+    if (IS("is_kept")) return PyBool_FromLong(a == kept);
+    if (IS("drop")) {
+        Py_CLEAR(kept);
+        Py_RETURN_NONE;
+    }
+    if (IS("kept")) return Py_NewRef(kept);
+    /* `i` references taken, `b` called, and they're given back. */
+    if (IS("refs")) {
+        Py_ssize_t had = Py_REFCNT(a);
+        for (at = 0; at < i; at++) Py_INCREF(a);
+        PyObject *said = PyObject_CallOneArg(b, a);
+        Py_ssize_t have = Py_REFCNT(a);
+        for (at = 0; at < i; at++) Py_DECREF(a);
+        return said ? Py_BuildValue("(Nnn)", said, have - had, had - Py_REFCNT(a)) : NULL;
+    }
+    /* What the struct has as its hash. */
+    if (IS("hash_word")) {
+        if (PyBytes_CheckExact(a)) return PyLong_FromSsize_t(PyObject_Hash(a));
+        return PyLong_FromSsize_t(((PyASCIIObject *)a)->hash);
+    }
+    /* A string of the bytes `a`, a character at a time, `b` being called with
+     * what there is of it at the place `i`. */
+    if (IS("written")) {
+        Py_ssize_t n = PyBytes_GET_SIZE(a);
+        PyObject *made = PyUnicode_New(n, 127);
+        if (made == NULL) return NULL;
+        memset(PyUnicode_DATA(made), '-', n);
+        for (at = 0; at < n; at++) {
+            if (at == i && b != Py_None) {
+                PyObject *said = PyObject_CallFunction(b, "O", made);
+                if (said == NULL) return NULL;
+                Py_DECREF(said);
+            }
+            PyUnicode_1BYTE_DATA(made)[at] = (Py_UCS1)PyBytes_AS_STRING(a)[at];
+        }
+        return made;
+    }
+    /* The same of `bytes`. */
+    if (IS("written_bytes")) {
+        Py_ssize_t n = PyBytes_GET_SIZE(a);
+        PyObject *made = PyBytes_FromStringAndSize(NULL, n);
+        if (made == NULL) return NULL;
+        memcpy(PyBytes_AS_STRING(made), PyBytes_AS_STRING(a), n);
+        if (PyBytes_AS_STRING(made)[n] != 0) return PyErr_Format(PyExc_AssertionError, "no zero");
+        return made;
+    }
+    /* A copy of `a` made `i` long, then `j`, with '+' in what is new; and, if
+     * `b` is true, another reference to it, which keeps what it was. */
+    if (IS("resized")) {
+        Py_ssize_t n = PyUnicode_GET_LENGTH(a), sizes[2] = {i, j};
+        PyObject *made = PyUnicode_New(n, 127), *was = NULL;
+        memcpy(PyUnicode_DATA(made), PyUnicode_DATA(a), n);
+        for (int k = 0; k < 2; k++) {
+            if (b == Py_True && k == 0) was = Py_NewRef(made);
+            if (PyUnicode_Resize(&made, sizes[k]) < 0) return NULL;
+            for (at = n; at < sizes[k]; at++) PyUnicode_WRITE(PyUnicode_1BYTE_KIND, PyUnicode_DATA(made), at, '+');
+            n = sizes[k];
+            if (PyUnicode_GET_LENGTH(made) != n || PyUnicode_1BYTE_DATA(made)[n] != 0)
+                return PyErr_Format(PyExc_AssertionError, "no zero at %zd", n);
+        }
+        return Py_BuildValue("(NN)", made, was ? was : Py_NewRef(Py_None));
+    }
+    if (IS("resized_bytes")) {
+        Py_ssize_t n = PyBytes_GET_SIZE(a), sizes[2] = {i, j};
+        PyObject *made = PyBytes_FromStringAndSize(PyBytes_AS_STRING(a), n);
+        for (int k = 0; k < 2; k++) {
+            if (_PyBytes_Resize(&made, sizes[k]) < 0) return NULL;
+            for (at = n; at < sizes[k]; at++) PyBytes_AS_STRING(made)[at] = '+';
+            n = sizes[k];
+            if (PyBytes_GET_SIZE(made) != n || PyBytes_AS_STRING(made)[n] != 0)
+                return PyErr_Format(PyExc_AssertionError, "no zero at %zd", n);
+        }
+        return made;
+    }
+    /* `b` appended to a copy of `a`, `i` times; what there was after half of
+     * them is kept if `c` is true. */
+    if (IS("appended")) {
+        PyObject *made, *half = Py_NewRef(Py_None);
+        int text = PyUnicode_Check(a);
+        made = text ? PyUnicode_Substring(a, 0, PyUnicode_GET_LENGTH(a))
+                    : PyBytes_FromStringAndSize(PyBytes_AS_STRING(a), PyBytes_GET_SIZE(a));
+        for (at = 0; at < i && made; at++) {
+            if (at == i / 2 && c == Py_True) Py_SETREF(half, Py_NewRef(made));
+            if (text) PyUnicode_Append(&made, b);
+            else PyBytes_Concat(&made, b);
+        }
+        return made ? Py_BuildValue("(NN)", made, half) : NULL;
+    }
+    /* Whether what the dictionary `a` lends for the key `b` is `c`. */
+    if (IS("lends")) {
+        PyObject *key, *value;
+        Py_ssize_t pos = 0;
+        int all = PyDict_GetItem(a, b) == c && PyDict_GetItemWithError(a, b) == c;
+        while (PyDict_Next(a, &pos, &key, &value)) {
+            if (PyObject_RichCompareBool(key, b, Py_EQ) == 1) all += 2 * (value == c);
+        }
+        return PyLong_FromLong(all);
+    }
+    /* Whether the string that C interns by the text of `a` is `b`. */
+    if (IS("interned")) {
+        PyObject *one = PyUnicode_InternFromString(PyUnicode_AsUTF8(a));
+        PyObject *two = PyUnicode_InternFromString(PyUnicode_AsUTF8(a));
+        int same = (one == two) + 2 * (one == b);
+        Py_DECREF(one);
+        Py_DECREF(two);
+        return PyLong_FromLong(same);
+    }
+    /* Too long for any memory. */
+    if (IS("endless")) return i ? PyBytes_FromStringAndSize(NULL, PY_SSIZE_T_MAX - 64) : PyUnicode_New(PY_SSIZE_T_MAX - 64, 127);
+    /* The text where it is, for as long as the string is. */
+    if (IS("where")) {
+        if (PyBytes_Check(a)) return PyBool_FromLong(PyBytes_AsString(a) == PyBytes_AsString(a));
+        return PyBool_FromLong(PyUnicode_AsUTF8(a) == PyUnicode_AsUTF8(a)
+                               && (!PyUnicode_IS_ASCII(a) || PyUnicode_AsUTF8(a) == PyUnicode_DATA(a)));
+    }
+#undef IS
+    return PyErr_Format(PyExc_ValueError, "no %s", name);
+}
+
 /* seq(name, a, ...): the function of the API for it, on lists, tuples, and
  * whatever else is given. Numbers are indexes. */
 static PyObject *
@@ -3645,6 +3782,9 @@ values_seq(PyObject *Py_UNUSED(m), PyObject *const *args, Py_ssize_t n)
 }
 
 /* op(name, a, b, c): what the function of the API for it answers. */
+static PyObject *values_real(PyObject *m, PyObject *v);
+static PyObject *values_loose(PyObject *m, PyObject *v);
+
 static PyObject *
 values_op(PyObject *Py_UNUSED(m), PyObject *const *args, Py_ssize_t n)
 {
@@ -4084,6 +4224,65 @@ values_resized(PyObject *Py_UNUSED(m), PyObject *args)
     return t;
 }
 
+/* The three ways to a complex number's parts, each its own error. */
+static PyObject *
+values_parts(PyObject *m, PyObject *v)
+{
+    Py_complex z = PyComplex_AsCComplex(v);
+    double re, im;
+
+    (void)m;
+    if (z.real == -1.0 && PyErr_Occurred()) {
+        PyErr_Clear();
+        re = PyComplex_RealAsDouble(v);
+        if (re != -1.0 || !PyErr_Occurred()) {
+            PyErr_SetString(PyExc_AssertionError, "no error for the real part");
+            return NULL;
+        }
+        PyErr_Clear();
+        im = PyComplex_ImagAsDouble(v);
+        if (im != -1.0 || !PyErr_Occurred()) {
+            PyErr_SetString(PyExc_AssertionError, "no error for the imaginary part");
+        }
+        return NULL;
+    }
+    re = PyComplex_RealAsDouble(v);
+    im = PyComplex_ImagAsDouble(v);
+    if (PyErr_Occurred()) {
+        return NULL;
+    }
+    return Py_BuildValue("ddO", re, im, re == z.real && im == z.imag ? Py_True : Py_False);
+}
+
+/* What f(x) returns, let go of; then whether x is never freed. */
+static PyObject *
+values_everlasting(PyObject *m, PyObject *const *args, Py_ssize_t nargs)
+{
+    PyObject *r;
+    int32_t before;
+
+    (void)m;
+    if (nargs != 2) {
+        PyErr_SetString(PyExc_TypeError, "a function and a value");
+        return NULL;
+    }
+    r = PyObject_CallOneArg(args[0], args[1]);
+    if (r == NULL) {
+        return NULL;
+    }
+    if (PyDict_Check(r)) {
+        PyObject *k, *v;
+        Py_ssize_t pos = 0;
+        while (PyDict_Next(r, &pos, &k, &v)) {
+            Py_INCREF(v);
+            Py_DECREF(v);
+        }
+    }
+    before = (int32_t)Py_REFCNT(args[1]);
+    Py_DECREF(r);
+    return PyBool_FromLong(before < 0 && (int32_t)Py_REFCNT(args[1]) < 0);
+}
+
 static PyMethodDef values_methods[] = {
     {"resized", values_resized, METH_VARARGS, NULL},
     {"send", values_send, METH_VARARGS, NULL},
@@ -4097,6 +4296,7 @@ static PyMethodDef values_methods[] = {
     {"op", FAST(values_op), METH_FASTCALL, NULL},
     {"seq", FAST(values_seq), METH_FASTCALL, NULL},
     {"chars", values_chars, METH_VARARGS, NULL},
+    {"shared", values_shared, METH_VARARGS, NULL},
     {"held", values_held, METH_NOARGS, NULL},
     {"old", values_old, METH_VARARGS, NULL},
     {"count", values_count, METH_VARARGS, NULL},
@@ -4134,6 +4334,8 @@ static PyMethodDef values_methods[] = {
     {"hold", values_hold, METH_O, NULL},
     {"blocks", values_blocks, METH_NOARGS, NULL},
     {"api", FAST(values_api), METH_FASTCALL, NULL},
+    {"everlasting", FAST(values_everlasting), METH_FASTCALL, NULL},
+    {"parts", values_parts, METH_O, NULL},
     {"host", FAST(values_host), METH_FASTCALL, NULL},
     {"special", FAST(values_special), METH_FASTCALL, NULL},
     {"with_dict", FAST(values_with_dict), METH_FASTCALL, NULL},
@@ -4145,6 +4347,8 @@ static PyMethodDef values_methods[] = {
     {"built", values_built, METH_NOARGS, NULL},
     {"number", values_number, METH_VARARGS, NULL},
     {"places", values_places, METH_VARARGS, NULL},
+    {"real", values_real, METH_O, NULL},
+    {"loose", values_loose, METH_O, NULL},
     {NULL},
 };
 
@@ -4268,6 +4472,176 @@ add_forts(PyObject *m)
                    PyModule_AddObjectRef(m, "Fort", (PyObject *)&Fort_Type) < 0 ||
                    PyModule_AddObjectRef(m, "FortSub", (PyObject *)&FortSub_Type) < 0 ||
                    PyModule_Add(m, "FortSpec", PyType_FromSpec(&fort_spec)) < 0
+               ? -1
+               : 0;
+}
+
+/* ---- Copies: types that take their slots from built-in types' structs ---- */
+
+static PyTypeObject Real_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "_values.Real",
+    .tp_basicsize = sizeof(PyFloatObject),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+};
+
+static PyTypeObject RowCopy_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "_values.RowCopy",
+    .tp_basicsize = sizeof(PyListObject),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+};
+
+/* A type over complex with a repr of its own. */
+static PyObject *
+turn_repr(PyObject *self)
+{
+    return PyUnicode_FromFormat("Turn(%ld)", (long)((PyComplexObject *)self)->cval.real);
+}
+
+static PyTypeObject Turn_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "_values.Turn",
+    .tp_basicsize = sizeof(PyComplexObject),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_repr = turn_repr,
+    .tp_str = turn_repr,
+};
+
+/* A Real, or a Turn of a complex number, as NumPy makes its scalars: the value
+ * is written to the struct. */
+static PyObject *
+values_real(PyObject *Py_UNUSED(m), PyObject *v)
+{
+    if (PyComplex_Check(v)) {
+        Py_complex z = PyComplex_AsCComplex(v);
+        PyObject *turn = Turn_Type.tp_alloc(&Turn_Type, 0);
+        if (turn != NULL) {
+            ((PyComplexObject *)turn)->cval = z;
+        }
+        return turn;
+    }
+    double x = PyFloat_AsDouble(v);
+    if (x == -1.0 && PyErr_Occurred()) {
+        return NULL;
+    }
+    PyObject *self = Real_Type.tp_alloc(&Real_Type, 0);
+    if (self != NULL) {
+        ((PyFloatObject *)self)->ob_fval = x;
+    }
+    return self;
+}
+
+/* ---- Lend: a buffer, unless a format is asked for ---- */
+
+static int
+lend_getbuffer(PyObject *self, Py_buffer *view, int flags)
+{
+    if (flags & PyBUF_FORMAT) {
+        view->obj = NULL;
+        PyErr_Format(PyExc_TypeError, "%R lends no format", self);
+        return -1;
+    }
+    return PyBuffer_FillInfo(view, self, "lent", 4, 1, flags);
+}
+
+static PyBufferProcs lend_as_buffer = {.bf_getbuffer = lend_getbuffer};
+
+static PyTypeObject Lend_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "_values.Lend",
+    .tp_basicsize = sizeof(PyObject),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_as_buffer = &lend_as_buffer,
+    .tp_new = PyType_GenericNew,
+};
+
+/* The same over memory that the type gets for itself, which NumPy does. */
+static PyObject *
+loose_alloc(PyTypeObject *type, Py_ssize_t Py_UNUSED(n))
+{
+    PyObject *self = PyObject_Malloc(type->tp_basicsize);
+    if (self == NULL) {
+        return PyErr_NoMemory();
+    }
+    memset(self, 0, type->tp_basicsize);
+    return PyObject_Init(self, type);
+}
+
+static PyTypeObject Loose_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "_values.Loose",
+    .tp_basicsize = sizeof(PyFloatObject),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_alloc = loose_alloc,
+    .tp_free = PyObject_Free,
+};
+
+/* A destructor that ends with its base's. */
+static void
+loose_turn_dealloc(PyObject *self)
+{
+    PyComplex_Type.tp_dealloc(self);
+}
+
+static PyTypeObject LooseTurn_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "_values.LooseTurn",
+    .tp_dealloc = loose_turn_dealloc,
+    .tp_basicsize = sizeof(PyComplexObject),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_repr = turn_repr,
+    .tp_str = turn_repr,
+    .tp_alloc = loose_alloc,
+    .tp_free = PyObject_Free,
+};
+
+static PyObject *
+values_loose(PyObject *Py_UNUSED(m), PyObject *v)
+{
+    if (PyComplex_Check(v)) {
+        Py_complex z = PyComplex_AsCComplex(v);
+        PyObject *turn = LooseTurn_Type.tp_alloc(&LooseTurn_Type, 0);
+        if (turn != NULL) {
+            ((PyComplexObject *)turn)->cval = z;
+        }
+        return turn;
+    }
+    double x = PyFloat_AsDouble(v);
+    if (x == -1.0 && PyErr_Occurred()) {
+        return NULL;
+    }
+    PyObject *self = Loose_Type.tp_alloc(&Loose_Type, 0);
+    if (self != NULL) {
+        ((PyFloatObject *)self)->ob_fval = x;
+    }
+    return self;
+}
+
+static int
+add_copies(PyObject *m)
+{
+    Loose_Type.tp_base = &PyFloat_Type;
+    LooseTurn_Type.tp_base = &PyComplex_Type;
+    if (PyType_Ready(&Loose_Type) < 0 || PyType_Ready(&LooseTurn_Type) < 0 || PyType_Ready(&Lend_Type) < 0 ||
+        PyModule_AddObjectRef(m, "Lend", (PyObject *)&Lend_Type) < 0) {
+        return -1;
+    }
+    Real_Type.tp_base = &PyFloat_Type;
+    Real_Type.tp_hash = PyFloat_Type.tp_hash;
+    Real_Type.tp_repr = PyFloat_Type.tp_repr;
+    Real_Type.tp_str = PyFloat_Type.tp_str;
+    Real_Type.tp_richcompare = PyFloat_Type.tp_richcompare;
+    Real_Type.tp_as_number = PyFloat_Type.tp_as_number;
+    RowCopy_Type.tp_base = &PyList_Type;
+    RowCopy_Type.tp_iter = PyList_Type.tp_iter;
+    RowCopy_Type.tp_repr = PyList_Type.tp_repr;
+    RowCopy_Type.tp_as_sequence = PyList_Type.tp_as_sequence;
+    RowCopy_Type.tp_as_mapping = PyList_Type.tp_as_mapping;
+    Turn_Type.tp_base = &PyComplex_Type;
+    return PyType_Ready(&Real_Type) < 0 || PyType_Ready(&Turn_Type) < 0 || PyType_Ready(&RowCopy_Type) < 0 ||
+                   PyModule_AddObjectRef(m, "Real", (PyObject *)&Real_Type) < 0 ||
+                   PyModule_AddObjectRef(m, "RowCopy", (PyObject *)&RowCopy_Type) < 0
                ? -1
                : 0;
 }
@@ -4657,7 +5031,7 @@ PyInit__values(void)
                       PyModule_AddObjectRef(m, "Caller", (PyObject *)&Caller_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Base", (PyObject *)&Base_Type) < 0 ||
                       PyModule_AddObjectRef(m, "Host", (PyObject *)&Host_Type) < 0 ||
-                      add_tagged(m) < 0 || add_owners(m) < 0 || add_forts(m) < 0 || add_vats(m) < 0 ||
+                      add_tagged(m) < 0 || add_owners(m) < 0 || add_forts(m) < 0 || add_copies(m) < 0 || add_vats(m) < 0 ||
                       add_spares(m) < 0 || add_over(m) < 0 ||
                       PyModule_Add(m, "Func", PyType_FromSpec(&func_spec)) < 0 ||
                       PyModule_Add(m, "Branch", PyType_FromSpec(&branch_spec)) < 0 ||

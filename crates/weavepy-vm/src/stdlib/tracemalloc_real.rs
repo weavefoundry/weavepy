@@ -32,7 +32,7 @@
 
 use crate::error::{runtime_error, type_error, value_error, RuntimeError};
 use crate::object::{BuiltinFn, DictData, DictKey, Object, PyModule, SetData};
-use crate::shared_value::{SharedStr, ThinArc, ThinWeak, WeakSlice, WeakStr};
+use crate::shared_value::{SharedSlice, SharedStr, ThinArc, ThinWeak, WeakSlice};
 use crate::sync::{Rc, RefCell, Weak};
 
 use std::collections::HashMap;
@@ -59,9 +59,11 @@ pub fn is_tracking() -> bool {
 /// Python API observes.)
 #[derive(Debug)]
 enum Probe {
-    Bytes(WeakSlice<u8>),
+    /// (These two may be objects of C's, which have no weak references: a
+    /// strong one is alone when the object is dead.)
+    Bytes(SharedSlice<u8>),
     ByteArray(Weak<RefCell<Vec<u8>>>),
-    Str(WeakStr),
+    Str(SharedStr),
     WStr(WeakSlice<u32>),
     Tuple(ThinWeak<crate::object::TupleStorage>),
     List(Weak<RefCell<Vec<Object>>>),
@@ -74,9 +76,9 @@ enum Probe {
 impl Probe {
     fn alive(&self) -> bool {
         match self {
-            Probe::Bytes(w) => w.strong_count() > 0,
+            Probe::Bytes(v) => ThinArc::strong_count(v) > 1,
             Probe::ByteArray(w) => w.strong_count() > 0,
-            Probe::Str(w) => w.strong_count() > 0,
+            Probe::Str(v) => SharedStr::strong_count(v) > 1,
             Probe::WStr(w) => w.strong_count() > 0,
             Probe::Tuple(w) => w.strong_count() > 0,
             Probe::List(w) => w.strong_count() > 0,
@@ -213,9 +215,9 @@ fn capture_frames(nframe: usize) -> (Vec<(String, i64)>, u16) {
 fn probe_for(obj: &Object) -> Option<(usize, Probe)> {
     let key = crate::builtins::object_identity(obj) as usize;
     let probe = match obj {
-        Object::Bytes(rc) => Probe::Bytes(ThinArc::downgrade(rc)),
+        Object::Bytes(rc) => Probe::Bytes(rc.clone()),
         Object::ByteArray(rc) => Probe::ByteArray(Rc::downgrade(rc)),
-        Object::Str(rc) => Probe::Str(SharedStr::downgrade(rc)),
+        Object::Str(rc) => Probe::Str(rc.clone()),
         Object::WStr(rc) => Probe::WStr(ThinArc::downgrade(rc)),
         Object::Tuple(rc) => Probe::Tuple(ThinArc::downgrade(rc)),
         Object::List(rc) => Probe::List(Rc::downgrade(rc)),

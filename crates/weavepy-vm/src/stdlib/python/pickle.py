@@ -73,6 +73,8 @@ except ImportError:
                 raise BufferError(
                     "cannot extract raw buffer from non-contiguous buffer")
             if view.ndim <= 1 or view.c_contiguous:
+                if 0 in view.shape:  # (`cast` refuses those.)
+                    return memoryview(b"" if view.readonly else bytearray())
                 return view.cast("B")
             # F-contiguous (and not C): the raw view presents the bytes in
             # *memory* order. `cast` is C-contiguous-only (a CPython

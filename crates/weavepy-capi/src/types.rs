@@ -1369,21 +1369,36 @@ fn seed_static_flags() {
     STATIC_FLAGS_SEEDED.store(true, std::sync::atomic::Ordering::Release);
 }
 
-/// Whether instances of `ty`, an extension's type, are `str`, `bytes` or
-/// `tuple` values: their contents are in the C body, and the VM takes them
-/// from there. Asked of a type that has instances, so its bases are set.
+/// Whether instances of `ty`, an extension's type, are `str`, `bytes`,
+/// `tuple`, `float` or `complex` values: their contents are in the C body, and
+/// the VM takes them from there. Asked of a type that has instances, so its
+/// bases are set.
 #[inline]
 pub(crate) fn has_native_value_base(ty: *mut PyTypeObject) -> bool {
     let flags = known_flags(ty);
     if flags & tyflag::VALUE_BASE_KNOWN != 0 {
         return flags & tyflag::VALUE_BASE != 0;
     }
-    let yes = [&PyUnicode_Type, &PyBytes_Type, &PyTuple_Type]
-        .iter()
-        .any(|b| !std::ptr::eq(ty, b.as_ptr()) && unsafe { PyType_IsSubtype(ty, b.as_ptr()) } != 0);
+    let yes = [
+        &PyUnicode_Type,
+        &PyBytes_Type,
+        &PyTuple_Type,
+        &PyFloat_Type,
+        &PyComplex_Type,
+    ]
+    .iter()
+    .any(|b| !std::ptr::eq(ty, b.as_ptr()) && unsafe { PyType_IsSubtype(ty, b.as_ptr()) } != 0);
     let add = tyflag::VALUE_BASE_KNOWN | if yes { tyflag::VALUE_BASE } else { 0 };
     add_type_flags(ty, add, None);
     yes
+}
+
+/// Whether instances of `ty` are `float` or `complex` values, whose structs
+/// hold the numbers themselves.
+pub(crate) fn is_number(ty: *mut PyTypeObject) -> bool {
+    [&PyFloat_Type, &PyComplex_Type]
+        .iter()
+        .any(|b| unsafe { PyType_IsSubtype(ty, b.as_ptr()) } != 0)
 }
 
 /// Whether instances of `ty`, whose class is `cls`, are dictionaries, lists
@@ -1778,6 +1793,81 @@ pub(crate) unsafe fn call_class(
     })
 }
 
+/// Whether `slot` is a function of a built-in type's own struct, or of a class
+/// made in Python: one that asks the interpreter for the answer. An extension's
+/// type can have one (`tp_hash = PyFloat_Type.tp_hash`), where to call it in
+/// place of asking the interpreter would come back to where it was called.
+pub(crate) fn is_builtin_slot(slot: usize) -> bool {
+    static KNOWN: std::sync::OnceLock<Box<[usize]>> = std::sync::OnceLock::new();
+    KNOWN
+        .get_or_init(builtin_slots_of_all)
+        .binary_search(&slot)
+        .is_ok()
+}
+
+#[cold]
+fn builtin_slots_of_all() -> Box<[usize]> {
+    use crate::layout::{PyMappingMethods, PyNumberMethods, PySequenceMethods};
+    unsafe fn words(suite: *mut c_void, bytes: usize, out: &mut Vec<usize>) {
+        if !suite.is_null() {
+            // SAFETY: a suite is a struct of pointers alone.
+            out.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(suite.cast(), bytes / std::mem::size_of::<usize>())
+            });
+        }
+    }
+    let mut all = vec![
+        synth_tp_iter as *const () as usize,
+        synth_tp_iternext as *const () as usize,
+        synth_tp_call as *const () as usize,
+        synth_tp_repr as *const () as usize,
+        synth_tp_str as *const () as usize,
+        synth_tp_hash as *const () as usize,
+        synth_tp_richcompare as *const () as usize,
+        synth_length as *const () as usize,
+        synth_subscript as *const () as usize,
+        synth_ass_subscript as *const () as usize,
+        synth_nb_bool as *const () as usize,
+    ];
+    for ty in STATIC_TYPE_TABLE {
+        // SAFETY: a static, whose slots are set before an extension is loaded.
+        unsafe {
+            let ty = &*ty.as_ptr();
+            all.extend(
+                [
+                    ty.tp_repr,
+                    ty.tp_str,
+                    ty.tp_hash,
+                    ty.tp_call,
+                    ty.tp_iter,
+                    ty.tp_iternext,
+                    ty.tp_richcompare,
+                ]
+                .map(|slot| slot as usize),
+            );
+            words(
+                ty.tp_as_number,
+                std::mem::size_of::<PyNumberMethods>(),
+                &mut all,
+            );
+            words(
+                ty.tp_as_sequence,
+                std::mem::size_of::<PySequenceMethods>(),
+                &mut all,
+            );
+            words(
+                ty.tp_as_mapping,
+                std::mem::size_of::<PyMappingMethods>(),
+                &mut all,
+            );
+        }
+    }
+    all.retain(|&slot| slot != 0);
+    all.sort_unstable();
+    all.dedup();
+    all.into_boxed_slice()
+}
+
 /// True when `slot` is the VM-forwarding call bridge. `PyObject_Call`'s
 /// direct foreign `tp_call` dispatch consults this to break the
 /// `PyObject_Call → synth_tp_call → PyObject_Call` cycle.
@@ -2097,6 +2187,9 @@ pub(crate) unsafe extern "C" fn object_generic_hash(o: *mut PyObject) -> crate::
 /// native payload (a faithful C-built subtype body seeds it on first
 /// crossing), and the faithful unicode body itself.
 pub(crate) unsafe extern "C" fn unicode_value_hash(o: *mut PyObject) -> crate::object::PyHashT {
+    if unsafe { crate::direct::is(o) } {
+        return unsafe { crate::abstract_::PyObject_Hash(o) };
+    }
     let norm = |v: i64| {
         if v == -1 {
             -2isize as crate::object::PyHashT
@@ -2132,6 +2225,9 @@ pub(crate) unsafe extern "C" fn unicode_value_hash(o: *mut PyObject) -> crate::o
 /// [`unicode_value_hash`], with the same self-containment requirement
 /// (numpy's `bytes_` inherits it).
 pub(crate) unsafe extern "C" fn bytes_value_hash(o: *mut PyObject) -> crate::object::PyHashT {
+    if unsafe { crate::direct::is(o) } {
+        return unsafe { crate::abstract_::PyObject_Hash(o) };
+    }
     let norm = |v: i64| {
         if v == -1 {
             -2isize as crate::object::PyHashT
@@ -3637,6 +3733,35 @@ fn register_methods(ty: &Rc<TypeObject>, methods: &[crate::module::MethodEntry])
     }
 }
 
+/// The slots of `table` that are an extension's own, and those that it took
+/// from built-in types' structs ([`is_builtin_slot`]), if there are any.
+fn split_copied(table: &SlotTable) -> (SlotTable, Option<SlotTable>) {
+    let (mut own, mut copied) = (*table, None);
+    for (i, slot) in table.slots.iter().enumerate() {
+        if !slot.is_null() && is_builtin_slot(slot.0 as usize) {
+            own.slots[i] = crate::slottable::SlotPtr::NULL;
+            copied.get_or_insert_with(SlotTable::empty).slots[i] = *slot;
+        }
+    }
+    (own, copied)
+}
+
+/// The special method `name` of the first built-in type that a class with
+/// these bases inherits from and that has one of its own.
+fn method_of_builtin(bases: &[Rc<TypeObject>], name: &str) -> Option<Object> {
+    let object = &weavepy_vm::builtin_types::builtin_types().object_;
+    let of = |ty: &Rc<TypeObject>| {
+        let dict = ty.dict.borrow();
+        dict.get(&weavepy_vm::object::StrKey(name)).cloned()
+    };
+    bases
+        .iter()
+        .flat_map(|base| base.mro.borrow().clone())
+        .filter(|ty| ty.flags.is_builtin && !Rc::ptr_eq(ty, object))
+        .find_map(|ty| of(&ty))
+        .or_else(|| of(object))
+}
+
 /// Assemble a heap/readied type's `__dict__`: `__doc__` / `__module__`
 /// / `__qualname__`, the method/getset/member descriptors, and the
 /// synthesised dunder shims that forward to the C slots (`methods` keeps
@@ -3653,6 +3778,7 @@ fn assemble_type_dict(
     doc: Option<&str>,
     defining_class: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
     new_null_raises: bool,
+    bases: &[Rc<TypeObject>],
 ) -> DictData {
     let mut dict = DictData::default();
     if let Some(d) = doc {
@@ -3678,12 +3804,25 @@ fn assemble_type_dict(
     // replace an earlier one: the `mp_subscript` `__getitem__` supersedes
     // the `sq_item` one, matching the order of CPython's `slotdefs`.)
     let mut taken = std::collections::HashSet::new();
-    for (name, obj) in crate::dunder_shim::install_dunder_shims(
-        slot_table,
-        qualified.to_owned(),
-        defining_class.clone(),
-        new_null_raises,
-    ) {
+    let shims = |table: &SlotTable| {
+        crate::dunder_shim::install_dunder_shims(
+            table,
+            qualified.to_owned(),
+            defining_class.clone(),
+            new_null_raises,
+        )
+    };
+    let (own, copied) = split_copied(slot_table);
+    // (The functions of a built-in type come back to the interpreter, which
+    // asks the class: its method is the built-in type's.)
+    let copied = copied.map_or(Vec::new(), |copied| shims(&copied));
+    let copied = copied
+        .into_iter()
+        .map(|(name, shim)| match method_of_builtin(bases, &name) {
+            Some(method) => (name, method),
+            None => (name, shim),
+        });
+    for (name, obj) in copied.chain(shims(&own)) {
         dict.insert(DictKey(Object::from_str(&*name)), obj);
         taken.insert(name.clone());
     }
@@ -4259,6 +4398,7 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
         doc.as_deref(),
         &defining_class,
         new_null_raises,
+        &bases_resolved,
     );
 
     let ty = match TypeObject::new_user(&bare, bases_resolved, dict) {
@@ -5099,6 +5239,11 @@ pub unsafe extern "C" fn PyType_Ready(t: *mut PyTypeObject) -> c_int {
         h.doc.as_deref(),
         &defining_class,
         new_null_raises,
+        if multi_bases.is_empty() {
+            std::slice::from_ref(&single_base)
+        } else {
+            &multi_bases
+        },
     );
     // A *static* type's tp_dict carries no `__module__` in CPython —
     // the class-level value comes from the `type.__module__` getset

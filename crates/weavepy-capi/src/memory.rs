@@ -155,6 +155,25 @@ pub(crate) unsafe fn dealloc_own(
     }
 }
 
+/// Whether the `tp_dealloc` of `p`, an extension's own object, runs: a call
+/// of a built-in type's by it, or in its stead by inheritance, is to free the
+/// block.
+pub(crate) fn is_dying(p: *mut crate::object::PyObject) -> bool {
+    SPARES
+        .try_with(|s| s.dying.get().0 == p as usize)
+        .unwrap_or(false)
+}
+
+/// The end of a built-in type's `tp_dealloc` for `p`, whose block an
+/// extension allocated: its type's `tp_free`.
+///
+/// # Safety
+/// `p` must be live, and done with.
+pub(crate) unsafe fn free_by_type(p: *mut crate::object::PyObject) {
+    let ty = unsafe { (*p).ob_type }.cast::<crate::layout::PyTypeObjectFull>();
+    unsafe { (*ty).tp_free.unwrap_or(PyObject_Free)(p.cast()) };
+}
+
 /// Whether `p` is the object whose `tp_dealloc` runs (see [`dealloc_own`]):
 /// its block is kept for another, or freed.
 #[inline]

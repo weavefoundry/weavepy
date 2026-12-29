@@ -317,7 +317,10 @@ unsafe fn bare_pair(i: &PyInstance) -> bool {
             && i.c_body.is_struct()
             && i.inline_values.get()
             && !i.finalize_ran.get()
-            && i.native.get().is_none()
+            && matches!(
+                i.native.get(),
+                None | Some(Object::Float(_) | Object::Complex(_))
+            )
             && i.dict.published().is_none()
             && (*i.slots.as_ptr()).is_empty_default()
             && !(*ty).instances_need_finalize()
@@ -349,6 +352,10 @@ pub fn pair_may_park(inst: &Rc<PyInstance>) -> bool {
     // SAFETY: nothing else has the instance (`bare_pair`), so that no code
     // that a value's end runs can come to it.
     unsafe {
+        if inst.native.get().is_some() {
+            // (A number that C keeps in the struct, `bare_pair` found.)
+            drop((*Rc::as_ptr(inst).cast_mut()).native.take());
+        }
         let split = inst.dict.split_cell().as_ptr();
         if !(*split).is_empty() {
             (*split).clear_values();

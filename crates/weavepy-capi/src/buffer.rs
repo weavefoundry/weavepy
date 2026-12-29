@@ -180,7 +180,7 @@ pub unsafe extern "C" fn PyObject_GetBuffer(
             crate::types::PyBytes_Type.as_ptr(),
         )
     {
-        if let Some(Object::Bytes(b)) = unsafe { crate::peek::value_of(exporter) } {
+        if let Some(Object::Bytes(b)) = unsafe { crate::peek::value_of(exporter) }.as_deref() {
             if flags & PYBUF_WRITABLE != 0 {
                 crate::errors::set_buffer_error("Object is not writable.");
                 return -1;
@@ -316,48 +316,70 @@ pub unsafe extern "C" fn PyObject_GetBuffer(
     rc
 }
 
-/// Read a foreign type's `tp_as_buffer->bf_getbuffer` slot (or NULL).
+/// The slot that `get` reads from the `tp_as_buffer` of `ty`, or of the first
+/// of its bases that has one (or NULL). CPython's `type_new` inherits it into
+/// subclasses; the C struct of a Python subclass of an exporter
+/// (`np.ma.MaskedArray(ndarray)`) is built without that.
 ///
 /// # Safety
-/// `ty` must be a live `PyObject*`-typed type pointer or NULL.
-unsafe fn foreign_bf_getbuffer(ty: *mut crate::types::PyTypeObject) -> *mut std::ffi::c_void {
-    // Walk `tp_base` — CPython's `type_new` inherits `tp_as_buffer` into
-    // subclasses, but a VM-level Python subclass of a foreign exporter
-    // (e.g. `np.ma.MaskedArray(ndarray)`) gets its C mirror built without
-    // that copy, so resolve the slot the way `inherit_slots` would.
-    let mut tyf = ty as *mut crate::layout::PyTypeObjectFull;
-    while !tyf.is_null() {
-        let procs = unsafe { (*tyf).tp_as_buffer };
-        if !procs.is_null() {
-            let slot = unsafe { (*procs).bf_getbuffer };
-            if !slot.is_null() {
-                return slot;
-            }
+/// `ty` must be a live type pointer or NULL.
+unsafe fn buffer_slot(
+    ty: *mut crate::types::PyTypeObject,
+    get: impl Fn(&crate::layout::PyBufferProcs) -> *mut std::ffi::c_void,
+) -> *mut std::ffi::c_void {
+    use crate::layout::PyTypeObjectFull;
+    let of = |ty: *mut PyTypeObjectFull| {
+        let procs = unsafe { (*ty).tp_as_buffer.as_ref() };
+        procs.map_or(ptr::null_mut(), &get)
+    };
+    let mut at = ty.cast::<PyTypeObjectFull>();
+    while !at.is_null() {
+        let slot = of(at);
+        if !slot.is_null() {
+            return slot;
         }
-        tyf = unsafe { (*tyf).tp_base } as *mut crate::layout::PyTypeObjectFull;
+        at = unsafe { (*at).tp_base }.cast();
     }
-    ptr::null_mut()
+    // (`class S(str, np.generic)`: the exporter isn't the base whose layout
+    // the instances have. One that comes before it lends its own, as `bytes`
+    // does for `np.bytes_`.)
+    let lends = |ty: *mut PyTypeObjectFull| {
+        use crate::types::{PyByteArray_Type, PyBytes_Type, PyMemoryView_Type};
+        [&PyBytes_Type, &PyByteArray_Type, &PyMemoryView_Type]
+            .iter()
+            .any(|t| std::ptr::eq(ty.cast(), t.as_ptr()))
+    };
+    if ty.is_null() {
+        return ptr::null_mut();
+    }
+    let (bases, mro) = unsafe { ((*ty).tp_bases, (*ty).tp_mro) };
+    unsafe {
+        if bases.is_null() || mro.is_null() || crate::containers::PyTuple_Size(bases) < 2 {
+            return ptr::null_mut();
+        }
+        (1..crate::containers::PyTuple_Size(mro))
+            .map(|i| crate::containers::PyTuple_GetItem(mro, i).cast())
+            .take_while(|&ty| !lends(ty))
+            .map(of)
+            .find(|slot| !slot.is_null())
+            .unwrap_or(ptr::null_mut())
+    }
 }
 
-/// Read a foreign type's `tp_as_buffer->bf_releasebuffer` slot (or NULL).
+/// [`buffer_slot`] for `bf_getbuffer`.
 ///
 /// # Safety
-/// `ty` must be a live `PyObject*`-typed type pointer or NULL.
+/// `ty` must be a live type pointer or NULL.
+unsafe fn foreign_bf_getbuffer(ty: *mut crate::types::PyTypeObject) -> *mut std::ffi::c_void {
+    unsafe { buffer_slot(ty, |procs| procs.bf_getbuffer) }
+}
+
+/// [`buffer_slot`] for `bf_releasebuffer`.
+///
+/// # Safety
+/// `ty` must be a live type pointer or NULL.
 unsafe fn foreign_bf_releasebuffer(ty: *mut crate::types::PyTypeObject) -> *mut std::ffi::c_void {
-    // Same `tp_base` walk as `foreign_bf_getbuffer` — get/release must
-    // resolve against the same ancestor's `tp_as_buffer`.
-    let mut tyf = ty as *mut crate::layout::PyTypeObjectFull;
-    while !tyf.is_null() {
-        let procs = unsafe { (*tyf).tp_as_buffer };
-        if !procs.is_null() {
-            let slot = unsafe { (*procs).bf_releasebuffer };
-            if !slot.is_null() {
-                return slot;
-            }
-        }
-        tyf = unsafe { (*tyf).tp_base } as *mut crate::layout::PyTypeObjectFull;
-    }
-    ptr::null_mut()
+    unsafe { buffer_slot(ty, |procs| procs.bf_releasebuffer) }
 }
 
 /// Whether the type of `o` has a `bf_releasebuffer`.

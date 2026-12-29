@@ -266,6 +266,8 @@ pub struct MmapRegion {
     len: AtomicUsize,
     /// Buffer-protocol export flag: `access == ACCESS_READ`.
     readonly: bool,
+    /// Memoryviews that are released and still there.
+    released: AtomicUsize,
     /// Windows keeps the `memmap2` mapping alive here; Unix owns a raw
     /// region released in `Drop`.
     #[cfg(windows)]
@@ -337,6 +339,17 @@ impl SharedMemBuffer for MmapRegion {
     fn is_readonly(&self) -> bool {
         self.readonly
     }
+    fn on_view_release(&self, _holders: usize) {
+        self.released.fetch_add(1, Ordering::Relaxed);
+    }
+    fn on_view_gone(&self) {
+        self.released.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether anyone but the map itself uses its memory.
+fn exported(region: &Rc<MmapRegion>) -> bool {
+    Rc::strong_count(region) > 1 + region.released.load(Ordering::Relaxed)
 }
 
 struct MmapState {
@@ -663,6 +676,7 @@ fn mm_new(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runtim
             ptr: AtomicPtr::new(ptr.cast()),
             len: AtomicUsize::new(map_size as usize),
             readonly: access == ACCESS_READ,
+            released: AtomicUsize::new(0),
         };
         let id = alloc_state(MmapState {
             region: Rc::new(region),
@@ -760,6 +774,7 @@ fn mm_new(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runtim
             ptr: AtomicPtr::new(ptr),
             len: AtomicUsize::new(len),
             readonly: access == ACCESS_READ,
+            released: AtomicUsize::new(0),
             win_backing: Some(backing),
         };
         let id = alloc_state(MmapState {
@@ -1040,6 +1055,9 @@ fn mm_flush(args: &[Object]) -> Result<Object, RuntimeError> {
 
 fn mm_close(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = self_arg(args)?;
+    if state_cell(&inst).is_ok_and(|c| exported(&c.borrow().region)) {
+        return Err(buffer_error("cannot close exported pointers exist"));
+    }
     if let Ok(id) = state_id(&inst) {
         // Drop the registry's reference. Any `memoryview` still exporting
         // the region holds its own `Arc`, so the mapping survives until
@@ -1271,7 +1289,7 @@ fn mm_resize(args: &[Object]) -> Result<Object, RuntimeError> {
     // CPython's `is_resizeable`, in order: extant buffer exports →
     // BufferError; `trackfd=False` → ValueError; readonly / copy-on-write
     // → TypeError.
-    if Rc::strong_count(&st.region) > 1 {
+    if exported(&st.region) {
         return Err(buffer_error(
             "mmap can't resize with extant buffers exported.",
         ));

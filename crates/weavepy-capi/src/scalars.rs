@@ -435,9 +435,11 @@ pub(crate) unsafe fn compare(a: *mut PyObject, b: *mut PyObject, op: c_int) -> O
     let string =
         |p: *mut PyObject| unsafe { std::ptr::eq((*p).ob_type, types::PyUnicode_Type.as_ptr()) };
     let order = if string(a) && string(b) {
-        let (Object::Str(x), Object::Str(y)) =
-            (unsafe { (crate::peek::value_of(a)?, crate::peek::value_of(b)?) })
-        else {
+        if a == b {
+            return Some(matches!(op, 1 | 2 | 5));
+        }
+        let (x, y) = unsafe { (crate::peek::value_of(a)?, crate::peek::value_of(b)?) };
+        let (Object::Str(x), Object::Str(y)) = (&*x, &*y) else {
             return None;
         };
         let (x, y): (&str, &str) = (x, y);

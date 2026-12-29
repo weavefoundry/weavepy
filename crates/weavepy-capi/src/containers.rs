@@ -846,6 +846,7 @@ pub unsafe extern "C" fn PyDict_SetItem(
     if let (Some(dict), Some(key)) =
         unsafe { (crate::peek::dict_value(d), crate::peek::value_of(k)) }
     {
+        let key = &*key;
         if crate::peek::plain_key(key) {
             let val = unsafe { Arg::new(v) }.take();
             let Some(at) = dict_store(dict, key, val.clone()) else {
@@ -936,7 +937,8 @@ fn dict_own_key(dict: &RefCell<DictData>, at: usize, key: Arg) -> Arg {
 }
 
 /// [`dict_retain_value`] of the entry `at`. An immortal box needs no keeping,
-/// but one that stood there before it has to go.
+/// nor does an object that the dictionary itself has, but a box that stood
+/// there before it has to go.
 #[inline]
 fn dict_pin_value(
     dict: *mut PyObject,
@@ -946,7 +948,8 @@ fn dict_pin_value(
     value_obj: Object,
 ) {
     use crate::dictbox::{forget_value, keep, Side};
-    if crate::object::is_immortal_refcnt(unsafe { (*value).ob_refcnt }) {
+    let lasts = crate::object::is_immortal_refcnt(unsafe { (*value).ob_refcnt });
+    if lasts || crate::direct::same(value, &value_obj) {
         forget_value(dict, at, key);
         return;
     }
@@ -1002,7 +1005,7 @@ unsafe fn text_key(k: *const c_char) -> Object {
 #[no_mangle]
 pub unsafe extern "C" fn PyDict_GetItem(d: *mut PyObject, k: *mut PyObject) -> *mut PyObject {
     // (No error comes of it, whatever goes wrong; one that is set stays.)
-    let plain = unsafe { crate::peek::value_of(k) }.is_some_and(crate::peek::plain_key);
+    let plain = unsafe { crate::peek::value_of(k) }.is_some_and(|k| crate::peek::plain_key(&k));
     if plain {
         return unsafe { dict_item(d, k) }.unwrap_or(ptr::null_mut());
     }
@@ -1043,6 +1046,7 @@ pub(crate) unsafe fn dict_item_as<const OWNED: bool>(
     }
     // A string or an integer, by far the most common keys.
     if let Some(key) = unsafe { crate::peek::value_of(k) } {
+        let key = &*key;
         if crate::peek::plain_key(key) {
             if let Some(dict) = unsafe { crate::peek::dict_value(d) } {
                 let found = in_dict::<OWNED>(d, dict, key).ok()?;
@@ -1175,7 +1179,7 @@ fn in_dict<const OWNED: bool>(
             Some(Ok(at)) => {
                 // SAFETY: an entry the lookup gave, of a table still borrowed.
                 let value = unsafe { table.value_at_unchecked(at) };
-                if let Some(p) = crate::mirror::immortal_box(value) {
+                if let Some(p) = crate::mirror::standing_box(value) {
                     return Ok(InDict::Boxed(p));
                 }
                 if OWNED {
@@ -1217,7 +1221,7 @@ fn boxed_value(
     key: &Object,
     value: &Object,
 ) -> Option<*mut PyObject> {
-    if let Some(p) = crate::mirror::immortal_box(value) {
+    if let Some(p) = crate::mirror::standing_box(value) {
         return Some(p);
     }
     let p = crate::dictbox::lent(dict, at, key, value)?;
@@ -1439,8 +1443,8 @@ pub unsafe extern "C" fn PyDict_Next(
             return 0;
         };
         let (mut k, mut v) = (
-            crate::mirror::immortal_box(&key.0),
-            crate::mirror::immortal_box(value),
+            crate::mirror::standing_box(&key.0),
+            crate::mirror::standing_box(value),
         );
         if k.is_none() || v.is_none() {
             let (own_k, own_v) = crate::dictbox::lent_both(d, pos, &key.0, value);
@@ -1467,7 +1471,7 @@ pub unsafe extern "C" fn PyDict_Next(
         unsafe { *pvalue = dict_borrowed_box(d, pos, &key, value) };
     }
     if !pkey.is_null() {
-        let k = crate::mirror::immortal_box(&key)
+        let k = crate::mirror::standing_box(&key)
             .or_else(|| crate::dictbox::lent_both(d, pos, &key, &Object::None).0)
             .unwrap_or_else(|| dict_new_box(d, pos, &key, crate::dictbox::Side::Key, key.clone()));
         unsafe { *pkey = k };
@@ -2388,12 +2392,15 @@ pub unsafe extern "C" fn PySequence_Fast(o: *mut PyObject, msg: *const c_char) -
                 // `PySequence_Fast` (which calls `PySequence_List` for the
                 // non-fast path). The previous hard error broke
                 // `PySequence_Fast(cdef_instance)`.
-                _ => match unsafe { crate::abstract_::collect_iterable(o) } {
-                    Some(items) => crate::object::into_owned(Object::new_list(items)),
-                    None => {
-                        if !msg.is_null() && crate::errors::pending().is_some() {
-                            // Replace the generic iterator TypeError with the
-                            // caller-supplied context message, as CPython does.
+                _ => {
+                    let it = unsafe { crate::abstract_::PyObject_GetIter(o) };
+                    if it.is_null() {
+                        // The caller's message for what can't be iterated,
+                        // as in CPython; what the items raise stays.
+                        let type_error = unsafe {
+                            crate::errors::PyErr_ExceptionMatches(crate::errors::PyExc_TypeError)
+                        } != 0;
+                        if !msg.is_null() && type_error {
                             crate::errors::clear_thread_local();
                             crate::errors::set_type_error(
                                 unsafe { CStr::from_ptr(msg) }
@@ -2401,9 +2408,15 @@ pub unsafe extern "C" fn PySequence_Fast(o: *mut PyObject, msg: *const c_char) -
                                     .into_owned(),
                             );
                         }
-                        ptr::null_mut()
+                        return ptr::null_mut();
                     }
-                },
+                    let items = unsafe { crate::abstract_::collect_iterable(it) };
+                    unsafe { crate::object::Py_DecRef(it) };
+                    match items {
+                        Some(items) => crate::object::into_owned(Object::new_list(items)),
+                        None => ptr::null_mut(),
+                    }
+                }
             }
         }
     }

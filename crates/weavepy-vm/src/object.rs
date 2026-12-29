@@ -2671,6 +2671,9 @@ pub trait SharedMemBuffer: std::fmt::Debug + Send + Sync {
     fn on_view_release(&self, holders: usize) {
         let _ = holders;
     }
+    /// Called when a memoryview over the region goes, which was released
+    /// before or just now.
+    fn on_view_gone(&self) {}
 }
 
 /// Backing buffer for a [`PyMemoryView`].
@@ -3381,6 +3384,9 @@ pub fn c_contiguous_strides(shape: &[usize], itemsize: usize) -> Vec<isize> {
 impl Drop for PyMemoryView {
     fn drop(&mut self) {
         self.release();
+        if let MemoryViewBuffer::Shared(r) = &self.buffer {
+            r.on_view_gone();
+        }
         crate::weakref_registry::on_death(std::ptr::from_ref(self) as usize as u64);
     }
 }

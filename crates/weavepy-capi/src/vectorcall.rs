@@ -732,7 +732,7 @@ unsafe fn call_method(
     if let Some(r) = unsafe { call_ext_method(receiver, name, args, nargs, kwnames) } {
         return r;
     }
-    if crate::object::is_weavepy_owned(receiver) {
+    if crate::object::is_weavepy_owned(receiver) || unsafe { crate::direct::is(receiver) } {
         let recv = unsafe { crate::object::clone_object(receiver) };
         let arg = |k| unsafe { crate::object::clone_object(*args.add(k + 1)) };
         // A method of the class's in Python, called on the object with no

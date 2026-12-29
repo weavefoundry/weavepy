@@ -567,32 +567,18 @@ pub unsafe extern "C" fn _PyBytes_Resize(pv: *mut *mut PyObject, newsize: PySsiz
         return -1;
     }
     let old = unsafe { *pv };
-    let data = match unsafe { crate::object::clone_object_value(old) } {
-        Object::Bytes(b) => b,
-        _ => {
-            crate::errors::set_type_error("_PyBytes_Resize: not bytes");
-            unsafe {
-                crate::object::Py_DecRef(old);
-                *pv = ptr::null_mut();
-            }
-            return -1;
+    let bytes = crate::types::PyBytes_Type.as_ptr();
+    if !ptr::eq(unsafe { (*old).ob_type }, bytes) {
+        crate::errors::set_type_error("_PyBytes_Resize: not bytes");
+        unsafe {
+            crate::object::Py_DecRef(old);
+            *pv = ptr::null_mut();
         }
-    };
-    let mut v = data.to_vec();
-    v.resize(newsize as usize, 0);
-    // The caller keeps writing through the inlined `PyBytes_AS_STRING`
-    // macro after a resize (orjson's growing output writer), so the
-    // replacement must be buffer-authoritative too — a fresh, never-shared
-    // mirror (outside the scalar-pin cache, see `mirror_out_unpinned`)
-    // whose `ob_sval` is adopted on read-back.
-    let fresh = crate::mirror::mirror_out_unpinned(Object::Bytes(v.into()));
-    if !fresh.is_null() && unsafe { crate::mirror::is_mirror(fresh) } {
-        unsafe { (*crate::mirror::prefix_of(fresh)).kind = crate::mirror::Kind::Bytes };
+        return -1;
     }
-    unsafe {
-        crate::object::Py_DecRef(old);
-        *pv = fresh;
-    }
+    // (The caller goes on writing where `PyBytes_AS_STRING` says.)
+    let kind = crate::direct::Kind::Bytes;
+    unsafe { *pv = crate::direct::resized(old, kind, newsize as usize) };
     0
 }
 

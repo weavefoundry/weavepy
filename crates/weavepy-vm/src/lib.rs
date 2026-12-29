@@ -1046,6 +1046,9 @@ pub struct Interpreter {
     /// Builtin lookups that asked for a `__missing__` owner since the
     /// last forced prune (see `globals_missing_owner`).
     globals_missing_asks: Cell<u32>,
+    /// How many evaluations of [`Self::call_pure_leaf_with`] are under way,
+    /// one in another.
+    leaf_nest: Cell<u32>,
     /// Non-zero while the VM is lazily loading one of its own machinery
     /// modules (e.g. `importlib._bootstrap` for `module.__repr__`). In
     /// CPython those are frozen and fully initialized before user code
@@ -1517,6 +1520,7 @@ impl Default for Interpreter {
             globals_missing_any: Cell::new(false),
             globals_missing_prune_in: Cell::new(0),
             globals_missing_asks: Cell::new(0),
+            leaf_nest: Cell::new(0),
             internal_import_depth: 0,
             frame_locals_pool: ThreadCell::new(Vec::new()),
             lean_keep: ThreadCell::new([const { None }; KEPT_RUNS]),
@@ -1790,6 +1794,7 @@ impl Interpreter {
             globals_missing_any: Cell::new(false),
             globals_missing_prune_in: Cell::new(0),
             globals_missing_asks: Cell::new(0),
+            leaf_nest: Cell::new(0),
             internal_import_depth: 0,
             frame_locals_pool: ThreadCell::new(Vec::new()),
             lean_keep: ThreadCell::new([const { None }; KEPT_RUNS]),
@@ -13385,7 +13390,6 @@ impl Interpreter {
         inst.native
             .get()
             .is_none_or(|p| payload_class_misses(p, name))
-            && !inst.c_body.is_struct()
             && cls.native_kind.get() == 0
             && !cls.flags.is_builtin
             && !name.starts_with("__")
@@ -14490,7 +14494,7 @@ impl Interpreter {
         // The native stack is probed every few activations: a lean level
         // (this frame, the quiet loop, the call arm) is far smaller than
         // the red zone divided by the probe interval.
-        if guard.depth() % 4 == 0 {
+        if crate::recursion::probes_at(guard.depth()) {
             stacker::maybe_grow(512 * 1024, 8 * 1024 * 1024, || {
                 self.run_frame_lean_impl(frame, snap_gen)
             })
@@ -27379,6 +27383,9 @@ impl Interpreter {
                 // (A contiguous slice copies its range once.)
                 if matches!(sl.step, Object::None | Object::Int(1)) {
                     let (lo, hi) = Self::slice_bounds(sl, b.len())?;
+                    if lo == 0 && hi == b.len() {
+                        return Some(c.clone());
+                    }
                     return Some(Object::Bytes(SharedSlice::from(&b[lo..hi.max(lo)])));
                 }
                 Some(Object::new_bytes(slice_seq(&b[..], sl).ok()?))
@@ -31926,10 +31933,18 @@ impl Interpreter {
     ) -> Option<Object> {
         // A positional call binds no `**kwargs` dictionary: the ordinary
         // call builds it (see `leaf_arity`).
-        if args.len() != leaf_arity(code) || !Self::leaf_call_entry(code) {
+        // (`__lt__` that calls `min` of its two operands comes back here:
+        // see `call_pure_leaf_with`.)
+        let nest = self.leaf_nest.get();
+        if args.len() != leaf_arity(code)
+            || nest >= Self::MOST_LEAF_NEST
+            || !Self::leaf_call_entry(code)
+        {
             return None;
         }
+        self.leaf_nest.set(nest + 1);
         let r = self.leaf_eval::<GETTER, EFFECT>(code, f, args, 0);
+        self.leaf_nest.set(nest);
         Self::leaf_call_exit(code, r.is_some());
         r
     }
@@ -36561,7 +36576,6 @@ impl Interpreter {
             .iter()
             .position(|k| matches!(&k.0, Object::Str(s) if &**s == name))?;
         if crate::object::exotic_str_keys_possible()
-            || inst.c_body.is_struct()
             || cls.native_kind.get() != 0
             || crate::capi_watchers::dicts_active()
             || !cls.memo_verdict(crate::types::Verdict::SlotStore, name, || {
@@ -41398,7 +41412,6 @@ impl Interpreter {
                 Ok(r) if truth && !matches!(r, Object::Bool(_)) => {
                     return self.obj_truthy(&r, &globals).map(Object::Bool);
                 }
-                Err(e) if is_type_error(&e) => {}
                 r => return r,
             }
         }
@@ -45283,9 +45296,7 @@ impl Interpreter {
         // instance `object`'s descriptor answers for.
         if name == "__class__" {
             let cls = match recv {
-                Object::Instance(inst) => (!inst.c_body.is_struct()
-                    && inst.cls_raw().class_read_is_plain())
-                .then(|| inst.cls()),
+                Object::Instance(inst) => inst.cls_raw().class_read_is_plain().then(|| inst.cls()),
                 Object::Type(_) => None,
                 recv => Some(crate::builtins::class_of(recv)),
             };
@@ -47377,7 +47388,7 @@ impl Interpreter {
             // `inst.__class__`, as `load_attr_instance` answers it: `object`'s
             // descriptor, which the instance dict can't shadow, when nothing
             // on the MRO overrides it.
-            if name == "__class__" && !inst.c_body.is_struct() && cls.class_read_is_plain() {
+            if name == "__class__" && cls.class_read_is_plain() {
                 return Some((LeafAttr::Value(Object::Type(inst.cls())), None));
             }
             // A native method the class itself supplies under a dunder name
@@ -52791,6 +52802,18 @@ impl Interpreter {
                                 iter.type_name_owned()
                             )))
                         }
+                    }
+                    // An extension's own iterator, such as NumPy's
+                    // `flatiter`.
+                    Object::Foreign(_) => {
+                        let globals = frame.globals.clone();
+                        let plain = matches!(value, Object::None);
+                        let name = if plain { "__next__" } else { "send" };
+                        self.load_attr(&iter, name).and_then(|m| {
+                            let args = [value.clone()];
+                            let args = if plain { &args[..0] } else { &args[..] };
+                            self.call(&m, args, &[], &globals)
+                        })
                     }
                     _ => Err(type_error("SEND expects an iterator or generator")),
                 };
@@ -71021,7 +71044,7 @@ impl Interpreter {
                         stepped: Err(err),
                         cur_pc: frame.pc.saturating_sub(1) as usize,
                     }
-                } else if guard.depth() % 4 == 0 {
+                } else if crate::recursion::probes_at(guard.depth()) {
                     stacker::maybe_grow(512 * 1024, 8 * 1024 * 1024, || {
                         self.quiet_run_from(
                             frame,
@@ -74052,7 +74075,6 @@ impl Interpreter {
                 match crate::foreign::compare(op, a, b) {
                     Ok(r) if !r.is_same(&not_impl) => return Ok(r),
                     Ok(_) => {}
-                    Err(e) if is_type_error(&e) => {}
                     Err(e) => return Err(e),
                 }
             }
@@ -74072,10 +74094,10 @@ impl Interpreter {
         }
         if a_foreign {
             a_slot_ran = true;
+            // (An error is the slot's own: one that declines says so.)
             match crate::foreign::compare(op, a, b) {
                 Ok(r) if !r.is_same(&not_impl) => return Ok(r),
                 Ok(_) => {}
-                Err(e) if is_type_error(&e) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -74113,7 +74135,6 @@ impl Interpreter {
                 match crate::foreign::compare(op, a, b) {
                     Ok(r) if !r.is_same(&not_impl) => return Ok(r),
                     Ok(_) => {}
-                    Err(e) if is_type_error(&e) => {}
                     Err(e) => return Err(e),
                 }
             }
@@ -79059,6 +79080,11 @@ impl Interpreter {
             }
             (Object::Bytes(buf), Object::Slice(slc)) => {
                 let out = slice_seq(&buf[..], slc)?;
+                if out.len() == buf.len()
+                    && matches!(slc.step, Object::None | Object::Bool(true) | Object::Int(1))
+                {
+                    return Ok(Object::Bytes(buf.clone()));
+                }
                 Ok(Object::Bytes(SharedSlice::from(out.as_slice())))
             }
             (Object::ByteArray(buf), Object::Slice(slc)) => {
@@ -86792,10 +86818,35 @@ impl Interpreter {
     /// evaluates in place.
     const NATIVE_LEAF_ARGS: usize = 6;
 
+    /// How many leaf evaluations may be under way within each other,
+    /// each reached through a builtin that the one before calls.
+    const MOST_LEAF_NEST: u32 = 12;
+
     /// [`Self::call_pure_leaf`] with `recv`, when given, as the first
     /// argument (a bound method's receiver).
+    ///
+    /// A leaf may come back here through a builtin (a property that reads
+    /// itself with `getattr`), each time from depth 0: after a few such
+    /// turns the full call takes over, which knows when to stop.
     #[inline]
     pub(crate) fn call_pure_leaf_with(
+        &self,
+        f: &PyFunction,
+        recv: Option<&Object>,
+        args: &[Object],
+    ) -> Option<Object> {
+        let nest = self.leaf_nest.get();
+        if nest >= Self::MOST_LEAF_NEST {
+            return None;
+        }
+        self.leaf_nest.set(nest + 1);
+        let r = self.pure_leaf_result(f, recv, args);
+        self.leaf_nest.set(nest);
+        r
+    }
+
+    #[inline]
+    fn pure_leaf_result(
         &self,
         f: &PyFunction,
         recv: Option<&Object>,
@@ -88343,7 +88394,8 @@ impl Interpreter {
         // that no longer enters at its start.
         if !self.inline_calls_ok()
             || depth > crate::recursion::recursion_limit()
-            || (depth % 4 == 0 && stacker::remaining_stack().is_none_or(|r| r < 512 * 1024))
+            || (crate::recursion::probes_at(depth)
+                && stacker::remaining_stack().is_none_or(|r| r < 512 * 1024))
             || keep.frame.code.jit_hint.lean_entries() + 1 == crate::tier2::lean_warm_at()
             || !native.enters_at(0)
             || self.recs.full()
@@ -103722,16 +103774,14 @@ fn payload_class_misses(payload: &Object, name: &str) -> bool {
 /// its current version.
 #[inline]
 fn method_present_known(inst: &crate::types::PyInstance, name: &str) -> bool {
-    !inst.c_body.is_struct()
-        && inst
-            .cls()
-            .verdict_cached(crate::types::Verdict::MethodPresent, name)
-            == Some(true)
+    inst.cls_raw()
+        .verdict_cached(crate::types::Verdict::MethodPresent, name)
+        == Some(true)
 }
 
 fn note_method_present(inst: &crate::types::PyInstance, name: &str) {
     let cls = inst.cls();
-    if inst.c_body.is_struct() || !Interpreter::default_getattribute(&cls) {
+    if !Interpreter::default_getattribute(&cls) {
         return;
     }
     match cls.lookup(name) {
@@ -104113,7 +104163,8 @@ fn default_lookup_misses(obj: &Object, name: &str, hooked: bool) -> bool {
         return false;
     };
     let dunder = name.starts_with("__");
-    if inst.c_body.is_struct() {
+    // (An extension type's slots may answer for a dunder.)
+    if dunder && inst.c_body.is_struct() {
         return false;
     }
     // A dunder an earlier full read found the class's instances to lack

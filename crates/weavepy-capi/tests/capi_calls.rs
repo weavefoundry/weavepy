@@ -233,6 +233,26 @@ for n in range(120):
         yield 1
         raise KeyError
     assert raised(m.length, broken()) == 'KeyError'
+
+def through(it):
+    got = yield from it
+    return got
+def result(g):
+    try:
+        g.send(None)
+    except StopIteration as e:
+        return e.value
+for n in range(200):
+    want = [1000 + i for i in range(n % 5)]
+    assert list(through(m.count(n % 5))) == want
+    g = through(m.count(n % 5, 1))
+    for w in want:
+        assert g.send(None) == w
+    assert result(g) == n % 5
+    g = through(m.count(3))
+    next(g)
+    assert raised(g.send, 5) == 'AttributeError'
+    assert raised(list, through(m.count(3, 2))) == 'ValueError'
 ";
 
 #[test]

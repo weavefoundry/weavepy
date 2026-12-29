@@ -107,12 +107,12 @@ pub(crate) unsafe fn hash_tuple(t: *mut PyObject) -> Result<i64, ()> {
 /// from the two as they stand.
 unsafe fn told_apart(own: &Object, k: *mut PyObject) -> Option<bool> {
     match own {
-        Object::Str(a) => match unsafe { crate::peek::value_of(k) }? {
+        Object::Str(a) => match &*unsafe { crate::peek::value_of(k) }? {
             Object::Str(b) => Some(a == b),
             Object::Int(_) => Some(false),
             _ => None,
         },
-        Object::Int(a) => match unsafe { crate::peek::value_of(k) }? {
+        Object::Int(a) => match &*unsafe { crate::peek::value_of(k) }? {
             Object::Int(b) => Some(a == b),
             Object::Str(_) => Some(false),
             _ => None,
@@ -248,7 +248,7 @@ pub(crate) unsafe fn add(set: &RefCell<SetData>, item: *mut PyObject) -> Option<
             .or_else(|| crate::peek::keyed(key, || weavepy_vm::keyed::set_store(set, key)))
     };
     if let Some(key) = unsafe { crate::peek::value_of(item) } {
-        quiet(key)
+        quiet(&key)
     } else {
         if let Some(hash) = unsafe { hash_for(item, "set element") } {
             let hash = hash.ok()?;
@@ -280,7 +280,7 @@ pub(crate) unsafe fn has(
             .or_else(|| crate::peek::keyed(key, || ask(key)))
     };
     if let Some(key) = unsafe { crate::peek::value_of(item) } {
-        return quiet(key);
+        return quiet(&key);
     }
     if let Some(hash) = unsafe { hash_for(item, "set element") } {
         return Some(unsafe { place(set, item, hash.ok()?) }?.is_some());

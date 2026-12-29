@@ -1758,6 +1758,10 @@ fn json_kind(o: &Object) -> Kind {
                 Kind::Other
             }
         }
+        // (`numpy.float64` is a `float`.)
+        Object::Foreign(s) if matches!(crate::foreign::number(s), Some(Object::Float(_))) => {
+            Kind::Float
+        }
         _ => Kind::Other,
     }
 }
@@ -1840,6 +1844,10 @@ fn floatstr(interp: &mut Interpreter, o: &Object, allow_nan: bool) -> Result<Obj
                 _ => return Err(type_error("expected float")),
             }
         }
+        Object::Foreign(s) => match crate::foreign::number(s) {
+            Some(Object::Float(x)) => x,
+            _ => return Err(type_error("expected float")),
+        },
         _ => return Err(type_error("expected float")),
     };
     if x.is_nan() {

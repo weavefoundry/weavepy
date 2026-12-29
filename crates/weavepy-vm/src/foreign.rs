@@ -255,6 +255,8 @@ pub struct ForeignHooks {
     /// `Py_TPFLAGS_BASETYPE` — `class Y(np.flexible)` must raise "not an
     /// acceptable base type" (RFC 0076 WS1, numpy test_gh_23737).
     pub type_flags: fn(usize) -> u64,
+    /// See [`number`].
+    pub number: fn(usize) -> Option<Object>,
     /// Live `d_getset->doc` of a harvested C getset descriptor. An
     /// extension can write the docstring into the C struct *after* the
     /// type was readied (numpy's `add_docstring(np.ndarray.flat, …)` at
@@ -597,6 +599,14 @@ pub fn has_seq_concat() -> bool {
 /// `tp_flags` of a readied foreign type; 0 when the bridge is absent.
 pub fn type_flags(ptr: usize) -> u64 {
     HOOKS.get().map_or(0, |h| (h.type_flags)(ptr))
+}
+
+/// The `float` or `complex` that `s` is, when its type is a subtype of one of
+/// these (`numpy.float64`, `numpy.complex128`): the value in its struct, which
+/// `float`'s and `complex`'s own methods read. No code runs. `None` for any
+/// other object.
+pub fn number(s: &PyForeignSoul) -> Option<Object> {
+    HOOKS.get().and_then(|h| (h.number)(s.ptr))
 }
 
 /// Live C-side docstring of a harvested getset descriptor (`None` when

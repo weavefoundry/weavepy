@@ -1545,7 +1545,7 @@ pub(crate) fn intern_code_name(name: &weavepy_compiler::Name) -> Object {
 /// `sys.intern` for an existing string: the pooled object for its value,
 /// which becomes `text` itself on first sight. The native unpickler interns
 /// attribute names this way, exactly as `load_build` does.
-pub(crate) fn intern_shared(text: &SharedStr) -> SharedStr {
+pub fn intern_shared(text: &SharedStr) -> SharedStr {
     INTERN_POOL.with(|pool| {
         let mut map = pool.borrow_mut();
         if let Some(existing) = map.get(text.as_ref()) {

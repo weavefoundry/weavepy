@@ -3,9 +3,10 @@
 //! [`crate::object::clone_object`] answers for every kind of object, and
 //! hands out a reference that is let go of again; a function called in a
 //! loop on strings, numbers, and dictionaries spends most of its time there.
-//! Those have their value in the prefix of their mirror, which the caller's
-//! own reference keeps alive for as long as the function runs.
+//! Those are their value, or have it in the prefix of their mirror, which the
+//! caller's own reference keeps alive for as long as the function runs.
 
+use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::ops::Deref;
 
@@ -15,29 +16,49 @@ use weavepy_vm::types::TypeObject;
 
 use crate::object::PyObject;
 
+/// The value of an object, for as long as the object is C's: a handle that
+/// has no reference of its own.
+pub(crate) struct Lent<'a>(ManuallyDrop<Object>, PhantomData<&'a Object>);
+
+impl Lent<'_> {
+    /// Of a value in a box.
+    #[inline(always)]
+    fn of(o: &Object) -> Self {
+        // SAFETY: a second handle to the box's value, never dropped, which
+        // the box outlives.
+        Self(ManuallyDrop::new(unsafe { std::ptr::read(o) }), PhantomData)
+    }
+}
+
+impl Deref for Lent<'_> {
+    type Target = Object;
+    #[inline(always)]
+    fn deref(&self) -> &Object {
+        &self.0
+    }
+}
+
 /// The value of `p`, a string, a number, bytes, a dictionary, or a set of
 /// ours that no C code is still filling in; `None` for anything else.
 ///
 /// # Safety
 /// `p` must be null or live, and stay so for `'a`.
 #[inline(always)]
-pub(crate) unsafe fn value_of<'a>(p: *mut PyObject) -> Option<&'a Object> {
+pub(crate) unsafe fn value_of<'a>(p: *mut PyObject) -> Option<Lent<'a>> {
     if p.is_null() {
         return None;
     }
     let ty = unsafe { (*p).ob_type };
     // (Strings, and the dictionaries that are asked about them, come first.)
-    if std::ptr::eq(ty, crate::types::PyUnicode_Type.as_ptr()) {
-        if !crate::object::is_weavepy_owned(p) {
-            return None;
-        }
-        let pre = unsafe { &*crate::mirror::prefix_of(p) };
-        return (!pre.str_buffer()).then_some(&pre.obj);
+    if let Some(kind) = unsafe { crate::direct::kind_of(p, ty) } {
+        // SAFETY: never dropped.
+        let value = unsafe { crate::direct::value(p, kind) }?;
+        return Some(Lent(ManuallyDrop::new(value), PhantomData));
     }
-    unsafe { other_value(p, ty) }
+    unsafe { other_value(p, ty) }.map(Lent::of)
 }
 
-/// [`value_of`] of anything but a string, `ty` its type.
+/// [`value_of`] of anything but bytes and an ASCII string, `ty` its type.
 #[inline(never)]
 unsafe fn other_value<'a>(
     p: *mut PyObject,
@@ -51,7 +72,7 @@ unsafe fn other_value<'a>(
     }
     let pre = unsafe { &*crate::mirror::prefix_of(p) };
     match &pre.obj {
-        Object::Bytes(_) if !pre.bytes_buffer() => Some(&pre.obj),
+        Object::Str(_) | Object::WStr(_) if !pre.str_buffer() => Some(&pre.obj),
         Object::Int(_)
         | Object::Float(_)
         | Object::Long(_)
@@ -94,7 +115,9 @@ pub(crate) unsafe fn instance_of<'a>(p: *mut PyObject) -> Option<&'a Object> {
     }
     let obj = if flags & tyflag::INLINE != 0 {
         let pre = unsafe { &*crate::mirror::prefix_of(p) };
-        if flags & (tyflag::VALUE_BASE_KNOWN | tyflag::VALUE_BASE) != tyflag::VALUE_BASE_KNOWN
+        // (A value's is there once it has been read from the struct.)
+        if (flags & (tyflag::VALUE_BASE_KNOWN | tyflag::VALUE_BASE) != tyflag::VALUE_BASE_KNOWN
+            && !matches!(&pre.obj, Object::Instance(i) if i.native.get().is_some()))
             || pre.list_synced()
         {
             return None;
@@ -173,7 +196,8 @@ pub(crate) unsafe fn callee(p: *mut PyObject) -> Arg {
     };
     match lent {
         Some(o) => Arg {
-            // SAFETY: as in `Arg::new`.
+            // SAFETY: a second handle to the box's value, never dropped,
+            // that the box outlives (the caller's word).
             obj: ManuallyDrop::new(unsafe { std::ptr::read(o) }),
             own: false,
         },
@@ -194,16 +218,11 @@ impl Arg {
     #[inline]
     pub(crate) unsafe fn new(p: *mut PyObject) -> Self {
         let lent = match unsafe { value_of(p) } {
-            None if !p.is_null() => unsafe { instance_of(p) },
+            None if !p.is_null() => unsafe { instance_of(p) }.map(Lent::of),
             lent => lent,
         };
         match lent {
-            Some(o) => Self {
-                // SAFETY: a second handle to the box's value, never dropped,
-                // that the box outlives (the caller's word).
-                obj: ManuallyDrop::new(unsafe { std::ptr::read(o) }),
-                own: false,
-            },
+            Some(Lent(obj, _)) => Self { obj, own: false },
             None => Self {
                 obj: ManuallyDrop::new(unsafe { crate::object::clone_object(p) }),
                 own: true,
@@ -219,11 +238,7 @@ impl Arg {
     #[inline]
     pub(crate) unsafe fn value(p: *mut PyObject) -> Self {
         match unsafe { value_of(p) } {
-            Some(o) => Self {
-                // SAFETY: as in `Self::new`.
-                obj: ManuallyDrop::new(unsafe { std::ptr::read(o) }),
-                own: false,
-            },
+            Some(Lent(obj, _)) => Self { obj, own: false },
             None => Self::own(unsafe { crate::object::clone_object_value(p) }),
         }
     }

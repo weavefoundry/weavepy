@@ -87,6 +87,10 @@ pub unsafe extern "C" fn PyObject_Repr(o: *mut PyObject) -> *mut PyObject {
         if crate::errors::pending().is_some() {
             return ptr::null_mut();
         }
+        // (`float`'s and `complex`'s, which the type took over.)
+        if let Some(n) = unsafe { crate::foreign::number_at(o) } {
+            return crate::texts::make(&n.repr());
+        }
         // (`object`'s. The interpreter would ask this again.)
         let text = format!("<{} object at {:#x}>", obj.type_name_owned(), o as usize);
         return crate::texts::make(&text);
@@ -596,7 +600,10 @@ fn probe_attr(o: *mut PyObject, name: &Object, whether: bool) -> Probe {
             Probe::Raised
         };
     }
-    if !crate::object::is_weavepy_owned(o) && unsafe { crate::foreign::known_to_lack(o, name) } {
+    if !crate::object::is_weavepy_owned(o)
+        && !unsafe { crate::direct::is(o) }
+        && unsafe { crate::foreign::known_to_lack(o, name) }
+    {
         return Probe::Missing;
     }
     let obj = unsafe { crate::object::clone_object(o) };
@@ -1726,7 +1733,18 @@ unsafe fn type_has_nb_bool(o: *mut PyObject) -> bool {
         return false;
     }
     let nb = unsafe { (*ty).tp_as_number };
-    !nb.is_null() && !unsafe { (*nb).nb_bool }.is_null()
+    !nb.is_null() && !unsafe { types_own((*nb).nb_bool) }.is_null()
+}
+
+/// `slot` of an extension's type, or null for one that it took from a
+/// built-in type's struct (`tp_as_number = PyFloat_Type.tp_as_number`): that
+/// asks the function that is asking here (see
+/// [`crate::types::is_builtin_slot`]).
+fn types_own(slot: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
+    if !slot.is_null() && crate::types::is_builtin_slot(slot as usize) {
+        return ptr::null_mut();
+    }
+    slot
 }
 
 /// CPython-faithful truthiness for a *foreign* extension object
@@ -1744,7 +1762,7 @@ unsafe fn foreign_is_true(o: *mut PyObject) -> c_int {
     // `nb_bool` (inquiry): `int (*)(PyObject*)` returning 1 / 0 / -1.
     let nb = unsafe { (*ty).tp_as_number };
     if !nb.is_null() {
-        let slot = unsafe { (*nb).nb_bool };
+        let slot = types_own(unsafe { (*nb).nb_bool });
         if !slot.is_null() {
             let f: unsafe extern "C" fn(*mut PyObject) -> c_int =
                 unsafe { std::mem::transmute(slot) };
@@ -1755,7 +1773,7 @@ unsafe fn foreign_is_true(o: *mut PyObject) -> c_int {
     // truthy iff non-zero, propagating a negative (error) result.
     let mp = unsafe { (*ty).tp_as_mapping };
     if !mp.is_null() {
-        let slot = unsafe { (*mp).mp_length };
+        let slot = types_own(unsafe { (*mp).mp_length });
         if !slot.is_null() {
             return len_to_truth(unsafe {
                 let f: unsafe extern "C" fn(*mut PyObject) -> PySsizeT = std::mem::transmute(slot);
@@ -1765,7 +1783,7 @@ unsafe fn foreign_is_true(o: *mut PyObject) -> c_int {
     }
     let sq = unsafe { (*ty).tp_as_sequence };
     if !sq.is_null() {
-        let slot = unsafe { (*sq).sq_length };
+        let slot = types_own(unsafe { (*sq).sq_length });
         if !slot.is_null() {
             return len_to_truth(unsafe {
                 let f: unsafe extern "C" fn(*mut PyObject) -> PySsizeT = std::mem::transmute(slot);
@@ -1773,7 +1791,43 @@ unsafe fn foreign_is_true(o: *mut PyObject) -> c_int {
             });
         }
     }
-    1
+    // (`float`'s and `complex`'s `nb_bool`, which the type took over.)
+    unsafe { crate::foreign::number_at(o) }.map_or(1, |n| c_int::from(n.is_truthy()))
+}
+
+/// The operands `a` and `b` as the slot of `float` or `complex` sees them
+/// that at least one of them has by inheritance, being an object that an
+/// extension allocated: the numbers in their structs. `None` if there is no
+/// such one, or if one of them isn't a number. `slot` reads the slot from a
+/// type.
+///
+/// # Safety
+/// `a` and `b` must be live.
+pub(crate) unsafe fn inherited_numbers(
+    a: *mut PyObject,
+    b: *mut PyObject,
+    slot: impl Fn(&crate::layout::PyTypeObjectFull) -> *mut std::ffi::c_void,
+) -> Option<(Object, Object)> {
+    let mut any = false;
+    let mut value = |p: *mut PyObject| -> Option<Object> {
+        let o = unsafe { crate::object::clone_object(p) };
+        if !matches!(o, Object::Foreign(_)) {
+            use Object as O;
+            let number = |o: &O| {
+                matches!(
+                    o,
+                    O::Int(_) | O::Long(_) | O::Bool(_) | O::Float(_) | O::Complex(_)
+                )
+            };
+            return (number(&o) || o.native_value().as_ref().is_some_and(number)).then_some(o);
+        }
+        let n = unsafe { crate::foreign::number_at(p) }?;
+        let ty = unsafe { &*(*p).ob_type.cast::<crate::layout::PyTypeObjectFull>() };
+        any |= types_own(slot(ty)).is_null();
+        Some(n)
+    };
+    let both = (value(a)?, value(b)?);
+    any.then_some(both)
 }
 
 /// CPython-faithful `int()` for a *foreign* extension object (numpy
@@ -1794,7 +1848,7 @@ unsafe fn foreign_as_int(o: *mut PyObject) -> *mut PyObject {
     if nb.is_null() {
         return ptr::null_mut();
     }
-    for slot in [unsafe { (*nb).nb_int }, unsafe { (*nb).nb_index }] {
+    for slot in unsafe { [(*nb).nb_int, (*nb).nb_index] }.map(types_own) {
         if !slot.is_null() {
             let f: unsafe extern "C" fn(*mut PyObject) -> *mut PyObject =
                 unsafe { std::mem::transmute(slot) };
@@ -1825,7 +1879,7 @@ unsafe fn foreign_nb_index(o: *mut PyObject) -> *mut PyObject {
     if nb.is_null() {
         return ptr::null_mut();
     }
-    let slot = unsafe { (*nb).nb_index };
+    let slot = types_own(unsafe { (*nb).nb_index });
     if slot.is_null() {
         return ptr::null_mut();
     }
@@ -1855,7 +1909,7 @@ pub(crate) unsafe fn foreign_nb_float(o: *mut PyObject) -> *mut PyObject {
     if nb.is_null() {
         return ptr::null_mut();
     }
-    let slot = unsafe { (*nb).nb_float };
+    let slot = types_own(unsafe { (*nb).nb_float });
     if slot.is_null() {
         return ptr::null_mut();
     }
@@ -1904,14 +1958,14 @@ unsafe fn foreign_unary(o: *mut PyObject, which: UnarySlot) -> *mut PyObject {
     if nb.is_null() {
         return ptr::null_mut();
     }
-    let slot = unsafe {
+    let slot = types_own(unsafe {
         match which {
             UnarySlot::Negative => (*nb).nb_negative,
             UnarySlot::Positive => (*nb).nb_positive,
             UnarySlot::Absolute => (*nb).nb_absolute,
             UnarySlot::Invert => (*nb).nb_invert,
         }
-    };
+    });
     if slot.is_null() {
         return ptr::null_mut();
     }
@@ -2084,9 +2138,11 @@ unsafe fn compare_quietly(a: *mut PyObject, b: *mut PyObject, op: c_int) -> Opti
         return Some(same);
     }
     let ours = |p: *mut PyObject| {
-        crate::object::is_weavepy_owned(p)
-            && crate::types::known_flags(unsafe { (*p).ob_type }) & crate::types::tyflag::INLINE
-                == 0
+        let shared = unsafe { crate::direct::is(p) };
+        shared
+            || crate::object::is_weavepy_owned(p)
+                && crate::types::known_flags(unsafe { (*p).ob_type }) & crate::types::tyflag::INLINE
+                    == 0
     };
     if !ours(a) || !ours(b) {
         return None;
@@ -2649,19 +2705,24 @@ unsafe fn hash_of_constant(o: *mut PyObject) -> Option<PyHashT> {
 
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_Hash(o: *mut PyObject) -> PyHashT {
+    if o.is_null() {
+        return -1;
+    }
+    if unsafe { crate::direct::is(o) } {
+        if let Some(h) = unsafe { crate::direct::known_hash(o) } {
+            return h;
+        }
+    }
     // (A string's, an integer's: no call can come of it.)
     if let Some(v) = unsafe { crate::peek::value_of(o) } {
-        if crate::peek::plain_key(v) {
-            let h = weavepy_vm::object::key_hash(v).unwrap_or(-2) as PyHashT;
-            if matches!(v, Object::Str(_)) {
+        if crate::peek::plain_key(&v) {
+            let h = weavepy_vm::object::key_hash(&v).unwrap_or(-2) as PyHashT;
+            if matches!(*v, Object::Str(_)) {
                 // (Compiled code reads a string's from the object.)
                 unsafe { (*o.cast::<crate::layout::PyASCIIObject>()).hash = h };
             }
             return h;
         }
-    }
-    if o.is_null() {
-        return -1;
     }
     if let Some(h) = unsafe { hash_of_constant(o) } {
         return h;
@@ -3048,7 +3109,7 @@ unsafe fn foreign_len(o: *mut PyObject) -> Option<PySsizeT> {
     }
     let seq = unsafe { (*ty).tp_as_sequence };
     if !seq.is_null() {
-        let slot = unsafe { (*seq).sq_length };
+        let slot = types_own(unsafe { (*seq).sq_length });
         if !slot.is_null() {
             let f: LenFunc = unsafe { std::mem::transmute(slot) };
             return Some(unsafe { f(o) });
@@ -3056,7 +3117,7 @@ unsafe fn foreign_len(o: *mut PyObject) -> Option<PySsizeT> {
     }
     let map = unsafe { (*ty).tp_as_mapping };
     if !map.is_null() {
-        let slot = unsafe { (*map).mp_length };
+        let slot = types_own(unsafe { (*map).mp_length });
         if !slot.is_null() {
             let f: LenFunc = unsafe { std::mem::transmute(slot) };
             return Some(unsafe { f(o) });
@@ -3753,6 +3814,22 @@ fn binop_rest(a: *mut PyObject, b: *mut PyObject, op: BinOp, slots_first: bool) 
                             ptr::null_mut()
                         }
                     };
+                }
+            }
+            // (The slot of `float` or `complex` that a type took over.)
+            let slot =
+                |t: &crate::layout::PyTypeObjectFull| unsafe { suite_slot(t.tp_as_number, op) };
+            if let Some((x, y)) = unsafe { inherited_numbers(a, b, slot) } {
+                let r = crate::interp::ensure_active(|| {
+                    crate::interp::with_interp_mut(|i| i.binary_op_public(&x, &y, binop_kind(op)))
+                });
+                match r {
+                    Some(Ok(v)) => return crate::object::into_owned(v),
+                    Some(Err(e)) => {
+                        install_runtime_error(e);
+                        return ptr::null_mut();
+                    }
+                    None => {}
                 }
             }
             crate::errors::set_type_error(binop_decline_message(op, a, b));
@@ -4820,11 +4897,11 @@ pub unsafe extern "C" fn PySequence_Contains(o: *mut PyObject, v: *mut PyObject)
     if unsafe { crate::seqs::Seq::of(o) }.is_some() {
         return unsafe { crate::seqs::search(o, v, crate::seqs::Search::Has) } as c_int;
     }
-    match unsafe { crate::peek::value_of(o) } {
+    match unsafe { crate::peek::value_of(o) }.as_deref() {
         Some(Object::Dict(_)) => return unsafe { crate::containers::PyDict_Contains(o, v) },
         // (A set that is looked for stands for a frozen one: the general way.)
         Some(Object::Set(_) | Object::FrozenSet(_))
-            if unsafe { crate::peek::value_of(v) }.is_some_and(crate::peek::plain_key)
+            if unsafe { crate::peek::value_of(v) }.is_some_and(|v| crate::peek::plain_key(&v))
                 || unsafe { crate::peek::instance_of(v) }.is_some_and(
                     |v| matches!(v, Object::Instance(inst) if inst.native.get().is_none()),
                 ) =>
@@ -4832,7 +4909,7 @@ pub unsafe extern "C" fn PySequence_Contains(o: *mut PyObject, v: *mut PyObject)
             return unsafe { crate::containers::PySet_Contains(o, v) };
         }
         Some(Object::Str(s)) => {
-            if let Some(Object::Str(part)) = unsafe { crate::peek::value_of(v) } {
+            if let Some(Object::Str(part)) = unsafe { crate::peek::value_of(v) }.as_deref() {
                 return c_int::from(s.contains(part.as_ref()));
             }
         }

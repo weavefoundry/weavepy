@@ -305,7 +305,7 @@ pub(crate) unsafe fn adopt(p: *mut PyObject) -> Option<Object> {
         || crate::object::is_immortal_refcnt(live)
         || crate::types::is_container_body_type(ty)
         || crate::types::has_container_base(ty, cls)
-        || crate::types::has_native_value_base(ty)
+        || (crate::types::has_native_value_base(ty) && !crate::types::is_number(ty))
         || cls.is_subclass_of(&weavepy_vm::builtin_types::builtin_types().base_exception)
     {
         return None;
@@ -315,6 +315,9 @@ pub(crate) unsafe fn adopt(p: *mut PyObject) -> Option<Object> {
         inst.defer_tracking();
     }
     inst.c_body.set(p as usize);
+    if crate::types::has_native_value_base(ty) {
+        unsafe { crate::mirror::seed_native_value(p, ty, &inst) };
+    }
     let object = Object::Instance(inst.clone());
     unsafe {
         let pre = crate::mirror::prefix_of(p);
@@ -693,17 +696,19 @@ fn free_instance_body_hook(body: usize) {
 #[inline]
 pub(crate) unsafe fn take_pinned(p: *mut PyObject, ty: *mut PyTypeObject) -> Option<Object> {
     use crate::types::tyflag;
-    const KIND: usize =
-        tyflag::FAITHFUL | tyflag::INLINE | tyflag::VALUE_BASE_KNOWN | tyflag::VALUE_BASE;
-    if crate::types::known_flags(ty) & KIND != tyflag::INLINE | tyflag::VALUE_BASE_KNOWN {
+    const KIND: usize = tyflag::FAITHFUL | tyflag::INLINE | tyflag::VALUE_BASE_KNOWN;
+    let flags = crate::types::known_flags(ty);
+    if flags & KIND != tyflag::INLINE | tyflag::VALUE_BASE_KNOWN {
         return None;
     }
     let pre = unsafe { &mut *crate::mirror::prefix_of(p) };
-    if pre.list_synced()
-        || !matches!(pre.obj, Object::Instance(_))
-        || crate::mirror::watch_enabled()
-        || crate::mirror::body_trace_enabled()
-    {
+    let Object::Instance(inst) = &pre.obj else {
+        return None;
+    };
+    if flags & tyflag::VALUE_BASE != 0 && inst.native.get().is_none() {
+        unsafe { crate::mirror::seed_native_value(p, ty, inst) };
+    }
+    if pre.list_synced() || crate::mirror::watch_enabled() || crate::mirror::body_trace_enabled() {
         return None;
     }
     crate::containers::invalidate_borrowed_cache(p);
@@ -746,7 +751,8 @@ pub(crate) fn park_dead(p: *mut PyObject, inst: Rc<PyInstance>) -> Result<(), Rc
         crate::types::has_container_base(ty, &inst.class.borrow());
         kind = crate::types::known_flags(ty) & KIND;
     }
-    if kind != PLAIN {
+    // (A number's value goes as an attribute does.)
+    if kind & !tyflag::VALUE_BASE != PLAIN {
         return Err(inst);
     }
     let pre = unsafe { &*crate::mirror::prefix_of(p) };

@@ -524,6 +524,41 @@ fn fwd_type_flags(ptr: usize) -> u64 {
     unsafe { (*(ptr as *mut crate::layout::PyTypeObjectFull)).tp_flags }
 }
 
+/// [`ForeignHooks::number`]: the value in the struct at `ptr`.
+fn fwd_number(ptr: usize) -> Option<Object> {
+    let p = ptr as *mut PyObject;
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: a soul has a reference to its object, and a subtype's struct
+    // starts with its base's.
+    unsafe { number_at(p) }
+}
+
+/// The value of `p`, when its type is a subtype of `float` or `complex`.
+///
+/// # Safety
+/// `p` must be live.
+pub(crate) unsafe fn number_at(p: *mut PyObject) -> Option<Object> {
+    use crate::layout::{PyComplexObject, PyFloatObject};
+    unsafe {
+        let ty = (*p).ob_type;
+        if !crate::types::has_native_value_base(ty) {
+            return None;
+        }
+        let is_a =
+            |base: *mut crate::types::PyTypeObject| crate::types::PyType_IsSubtype(ty, base) != 0;
+        if is_a(crate::types::PyFloat_Type.as_ptr()) {
+            Some(Object::Float((*p.cast::<PyFloatObject>()).ob_fval))
+        } else if is_a(crate::types::PyComplex_Type.as_ptr()) {
+            let z = (*p.cast::<PyComplexObject>()).cval;
+            Some(Object::new_complex(z.real, z.imag))
+        } else {
+            None
+        }
+    }
+}
+
 /// [`ForeignHooks::getset_live_doc`] — read the faithful getset box's
 /// current `d_getset->doc` (RFC 0076 WS1).
 fn fwd_getset_live_doc(prop: &Object) -> Option<String> {
@@ -570,7 +605,22 @@ fn fwd_compare(op: CompareKind, a: &Object, b: &Object) -> Result<Object, Runtim
             crate::types::synth_tp_richcompare_addr(),
         )
     });
+    // (`float`'s own slot, which the type took over, answers for a number.)
+    let numbers = (raw == crate::singletons::not_implemented_ptr())
+        .then(|| {
+            let slot = |t: &crate::layout::PyTypeObjectFull| t.tp_richcompare;
+            unsafe { crate::abstract_::inherited_numbers(ap, bp, slot) }
+        })
+        .flatten();
     drop((a, b));
+    if let Some((a, b)) = numbers {
+        let r = crate::interp::with_interp_mut(|i| i.rich_compare_public(&a, &b, op));
+        // (An order that the numbers don't have: the caller names the types.)
+        if let Some(Ok(r)) = r {
+            unsafe { crate::object::Py_DecRef(raw) };
+            return Ok(r);
+        }
+    }
     unwrap(raw)
 }
 
@@ -727,6 +777,7 @@ pub fn install() {
         binop: fwd_binop,
         seq_concat: fwd_seq_concat,
         type_flags: fwd_type_flags,
+        number: fwd_number,
         getset_live_doc: fwd_getset_live_doc,
         compare: fwd_compare,
         get_type: fwd_get_type,

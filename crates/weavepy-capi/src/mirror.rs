@@ -256,16 +256,6 @@ pub(crate) enum Kind {
     /// Such a string that nothing writes to any more: what is read of it the
     /// first time is its value for good.
     StrDone,
-    /// A faithful, **buffer-authoritative** bytes object: the result of
-    /// `PyBytes_FromStringAndSize(NULL, n)`, whose contract is "caller fills
-    /// the uninitialised buffer before exposing the object". A stock
-    /// extension writes through the inlined `PyBytes_AS_STRING` macro
-    /// (`ob_sval` directly; orjson's `dumps` builds its output exactly this
-    /// way), so the C body, not the staged [`MirrorPrefix::obj`], is
-    /// authoritative on the first read-back ([`native_of`] adopts `ob_sval`
-    /// and makes it plain; bytes are immutable once exposed, so later
-    /// crossings reuse the adopted value).
-    Bytes,
     /// A list, whose prefix has a [`ListPart`] before it.
     List,
     /// A **list** whose prefix [`MirrorPrefix::obj`] has been seeded from the
@@ -341,12 +331,6 @@ impl MirrorPrefix {
     #[inline]
     pub(crate) fn str_buffer(&self) -> bool {
         matches!(self.kind, Kind::Str | Kind::StrDone)
-    }
-
-    /// See [`Kind::Bytes`].
-    #[inline]
-    pub(crate) fn bytes_buffer(&self) -> bool {
-        self.kind == Kind::Bytes
     }
 
     /// See [`Kind::ListSynced`]. (False for what isn't a list.)
@@ -552,6 +536,7 @@ pub unsafe fn is_mirror(p: *mut PyObject) -> bool {
     let ty = unsafe { (*p).ob_type };
     use types::tyflag;
     types::known_flags(ty) & (tyflag::FAITHFUL | tyflag::INLINE | tyflag::CONTAINER) != 0
+        && unsafe { crate::direct::kind_of(p, ty) }.is_none()
 }
 
 /// The set of built-in types whose instances are minted as faithful
@@ -668,7 +653,11 @@ pub fn mirror_out(obj: Object) -> *mut PyObject {
         return number_out(obj);
     }
     let obj = match obj {
-        Object::Str(s) if !keeps_strings() => return crate::texts::mint(s),
+        Object::Str(s) => match str_out(s) {
+            Ok(p) => return p,
+            Err(s) => Object::Str(s),
+        },
+        Object::Bytes(b) => return crate::direct::bytes_out(b),
         Object::BoundMethod(bound) => return crate::methods::out(bound),
         other => other,
     };
@@ -699,6 +688,20 @@ pub fn mirror_out(obj: Object) -> *mut PyObject {
         return p;
     }
     mirror_out_with_type(obj, ty)
+}
+
+/// `s` as C has it, if it's ASCII: itself, or the one of its text that all of
+/// C's interned strings are, where that is asked for.
+#[inline]
+fn str_out(s: SharedStr) -> Result<*mut PyObject, SharedStr> {
+    if intern_scope_active() {
+        return if SharedStr::is_ascii(&s) {
+            Ok(interned_str(s))
+        } else {
+            Err(s)
+        };
+    }
+    crate::direct::str_out(s)
 }
 
 /// The mirror of an `Int`.
@@ -748,6 +751,13 @@ pub(crate) fn immortal_box(obj: &Object) -> Option<*mut PyObject> {
     }
 }
 
+/// The pointer that C can have to `value`, which stays where it is as long as
+/// C uses that, with no box to keep: one that lasts, or the value's own.
+#[inline]
+pub(crate) fn standing_box(value: &Object) -> Option<*mut PyObject> {
+    immortal_box(value).or_else(|| crate::direct::of(value))
+}
+
 #[inline]
 fn small_int_mirror(i: i64) -> *mut PyObject {
     let cell = &SMALL_INTS[(i - SMALL_INT_MIN) as usize];
@@ -789,6 +799,16 @@ pub fn mirror_out_with_type(obj: Object, ty: *mut PyTypeObject) -> *mut PyObject
     {
         return number_out(obj);
     }
+    let obj = match obj {
+        Object::Str(s) if std::ptr::eq(ty, types::PyUnicode_Type.as_ptr()) => match str_out(s) {
+            Ok(p) => return p,
+            Err(s) => Object::Str(s),
+        },
+        Object::Bytes(b) if std::ptr::eq(ty, types::PyBytes_Type.as_ptr()) => {
+            return crate::direct::bytes_out(b);
+        }
+        other => other,
+    };
     // RFC 0047 (wave 5): a `set`/`frozenset` crosses as a single canonical
     // box (see [`SET_BOX_CACHE`]). Reuse the live one whenever the same
     // native set is already mirrored so a C-cached `PyObject*` stays
@@ -904,32 +924,6 @@ pub fn mirror_out_with_type(obj: Object, ty: *mut PyTypeObject) -> *mut PyObject
             return interned_str_mirror(&text, ty, obj);
         }
     }
-    // RFC 0066 WS7: `bytes` crossings *always* mint through the canonical
-    // pin cache, not just while marshaling arguments. On CPython an
-    // attribute read like `o.data` hands back a pointer whose storage the
-    // owner keeps alive, so generated code (Cython) extracts the interior
-    // buffer (`char* rawval = PyBytes_AS_STRING(t)`) and DECREFs the
-    // temporary before the buffer's last use. An unpinned per-crossing
-    // mirror dies on that DECREF — msgpack's `Packer._pack` then read the
-    // `ExtType.data` payload out of freed memory (right length, all
-    // zeros). A pinned box survives a zero C refcount (until swept), so
-    // the borrowed interior pointer stays valid while the VM value is
-    // reachable — the exact lifetime the extension assumes. Bytes are
-    // immutable and keyed by `Rc` identity, so the wider scope can never
-    // serve stale contents.
-    if std::ptr::eq(ty, types::PyBytes_Type.as_ptr()) {
-        if let Some(key) = scalar_pin_key(&obj) {
-            if let Some(p) = cached_scalar_pin(key, ty) {
-                return p;
-            }
-            if !pins_only_values(&obj) {
-                return mirror_out_fresh(obj, ty);
-            }
-            let p = mirror_out_fresh(obj, ty);
-            register_scalar_pin(key, p);
-            return p;
-        }
-    }
     // RFC 0047 (wave 5): while marshaling VM arguments into a C call,
     // immutable hashable scalars mint through the canonical pin cache so a
     // callee that stores the pointer *borrowed* (pandas' khash hashtables)
@@ -957,54 +951,21 @@ pub fn mirror_out_with_type(obj: Object, ty: *mut PyTypeObject) -> *mut PyObject
 }
 
 /// Mint a fresh, never-shared mirror, bypassing every canonical-box and
-/// pin cache. The *staging* creators (`PyBytes_FromStringAndSize(NULL,
-/// n)`, `_PyBytes_Resize`) must come through here: their caller fills the
-/// body in place through `PyBytes_AS_STRING`, and the read-back adoption
-/// *replaces* the prefix `Rc` — which would break the pin cache's
-/// key-liveness invariant (the dropped `Rc`'s heap address can be reused
-/// by the next staging buffer, and the cache would serve the previous
-/// call's box: orjson's second `dumps` returned the first call's JSON).
+/// pin cache.
 pub fn mirror_out_unpinned(obj: Object) -> *mut PyObject {
     let ty = types::type_for_object(&obj);
     mirror_out_fresh(obj, ty)
 }
 
-/// A `bytes` that C makes, which nothing else has: a mirror in no cache until
-/// C lets go of it (see [`pin_shared_bytes`]).
+/// A `bytes` that C makes, which nothing else has.
+#[inline]
 pub(crate) fn new_bytes(bytes: SharedSlice<u8>) -> *mut PyObject {
-    mirror_out_fresh(Object::Bytes(bytes), types::PyBytes_Type.as_ptr())
+    crate::direct::bytes_out(bytes)
 }
 
-/// C has no reference to `p` any more, a `bytes` that it made: if the program
-/// has the value, the struct stays for it, as one that the value crossed to C
-/// in does (see [`mirror_out_with_type`]).
-///
-/// # Safety
-/// `p` must be an unpinned mirror of the type `bytes`, with no references.
-pub(crate) unsafe fn pin_shared_bytes(p: *mut PyObject) -> bool {
-    let pre = unsafe { &*prefix_of(p) };
-    let Object::Bytes(bytes) = &pre.obj else {
-        return false;
-    };
-    if pre.bytes_buffer() || ThinArc::strong_count(bytes) == 1 {
-        return false;
-    }
-    let Some(key) = scalar_pin_key(&pre.obj) else {
-        return false;
-    };
-    // (Another struct may have it by now.)
-    let free = SCALAR_PIN_CACHE
-        .lock()
-        .is_ok_and(|g| g.as_ref().is_none_or(|map| !map.contains_key(&key)));
-    if free {
-        register_scalar_pin(key, p);
-    }
-    free
-}
-
-/// The last few values kept by address, by key: a parser's `bytes` are soon
-/// dead, as is the text or the tuple that a call was given, and their memory
-/// is the next ones' then, long before a sweep would find them.
+/// The last few values kept by address, by key: the text or the tuple that a
+/// call was given is soon dead, and its memory is the next ones' then, long
+/// before a sweep would find it.
 struct RecentPins {
     keys: [Option<ScalarPinKey>; Self::MOST],
     at: usize,
@@ -1083,6 +1044,19 @@ pub(crate) fn alloc_bare(body_size: usize, ty: *mut PyTypeObject) -> *mut PyObje
 /// consultation). Every mirror is born here; [`mirror_out_with_type`]
 /// layers the set cache on top.
 pub(crate) fn mirror_out_fresh(obj: Object, ty: *mut PyTypeObject) -> *mut PyObject {
+    // (An ASCII string or `bytes` has none.)
+    let obj = match obj {
+        Object::Str(s) if std::ptr::eq(ty, types::PyUnicode_Type.as_ptr()) => {
+            match crate::direct::str_out(s) {
+                Ok(p) => return p,
+                Err(s) => Object::Str(s),
+            }
+        }
+        Object::Bytes(b) if std::ptr::eq(ty, types::PyBytes_Type.as_ptr()) => {
+            return crate::direct::bytes_out(b);
+        }
+        other => other,
+    };
     mirror_out_fresh_inner(obj, ty, None)
 }
 
@@ -1553,33 +1527,33 @@ pub unsafe fn native_of(p: *mut PyObject) -> Object {
     if unsafe { (*pre).str_buffer() } {
         return unsafe { read_str_again(p) };
     }
-    // A buffer-authoritative bytes mirror (`PyBytes_FromStringAndSize(NULL,
-    // n)`) was filled through the inlined `PyBytes_AS_STRING` macro after
-    // minting (orjson's `dumps`), so adopt `ob_sval` into the prefix on the
-    // first crossing. Bytes are immutable once exposed to Python, so the
-    // adopted value stays authoritative afterwards.
-    if unsafe { (*pre).bytes_buffer() } {
-        if let Some(v) = unsafe { read_bytes_value(p) } {
-            let rc: SharedSlice<u8> = v.into();
-            unsafe {
-                (*pre).obj = Object::Bytes(rc);
-                (*pre).kind = Kind::Plain;
-            }
-        }
-    }
     unsafe { (*pre).obj.clone() }
 }
 
-/// Give `inst`, an instance of an extension's subtype of `str`, `bytes` or
-/// `tuple`, the value its C body holds.
+/// Give `inst`, an instance of an extension's subtype of `str`, `bytes`,
+/// `tuple`, `float` or `complex`, the value its C body holds.
 ///
 /// # Safety
 /// `p` must be the instance's faithful body, and `ty` its type.
-unsafe fn seed_native_value(
+pub(crate) unsafe fn seed_native_value(
     p: *mut PyObject,
     ty: *mut PyTypeObject,
     inst: &weavepy_vm::sync::Rc<weavepy_vm::types::PyInstance>,
 ) {
+    // A number's (`numpy.float64`, `numpy.complex128`), which is what every
+    // method of `float` reads: `json.dumps` writes one by `float.__repr__`.
+    let is_a =
+        |base: &types::StaticType| unsafe { types::PyType_IsSubtype(ty, base.as_ptr()) } != 0;
+    if is_a(&types::PyFloat_Type) {
+        let x = unsafe { (*p.cast::<layout::PyFloatObject>()).ob_fval };
+        let _ = inst.native.set(Object::Float(x));
+        return;
+    }
+    if is_a(&types::PyComplex_Type) {
+        let z = unsafe { (*p.cast::<layout::PyComplexObject>()).cval };
+        let _ = inst.native.set(Object::new_complex(z.real, z.imag));
+        return;
+    }
     // RFC 0046 (wave 5): a faithful **str-subtype** body (numpy's
     // `str_`, built by `builtin_new::str_new`) had its unicode value
     // stamped into the inline body by the extension's `tp_new` chain
@@ -2618,6 +2592,31 @@ pub fn enter_intern_scope() -> InternGuard {
 
 fn intern_scope_active() -> bool {
     INTERN_DEPTH.try_with(|c| c.get() > 0).unwrap_or(false)
+}
+
+/// [`interned_str_mirror`] of an ASCII string, which has no mirror: the table
+/// has a reference to it.
+fn interned_str(s: SharedStr) -> *mut PyObject {
+    if let Ok(mut g) = STR_INTERN_CACHE.lock() {
+        let map = g.get_or_insert_with(FxHashMap::default);
+        let p = match map.get(s.as_str()) {
+            Some(&known) => known as *mut PyObject,
+            None => {
+                // (The VM's own of that text, if it has interned one: what C
+                // looks up by it is the same object then, more often than not.)
+                let s = weavepy_vm::stdlib::sys::intern_shared(&s);
+                let text = s.as_str().into();
+                let Ok(p) = crate::direct::str_out(s) else {
+                    unreachable!("an ASCII string")
+                };
+                map.insert(text, p as usize);
+                p
+            }
+        };
+        unsafe { crate::object::Py_IncRef(p) };
+        return p;
+    }
+    crate::direct::str_out(s).unwrap_or(ptr::null_mut())
 }
 
 /// The canonical interned mirror for string content `s` (a fresh strong
@@ -4009,15 +4008,17 @@ unsafe fn box_holds(q: *mut PyObject, value: &Object) -> bool {
         Object::Int(_) | Object::Float(_) | Object::Str(_) | Object::Bytes(_)
     ) || q.is_null()
         || !is_leaf_type(unsafe { (*q).ob_type })
-        || !crate::object::is_weavepy_owned(q)
     {
         return false;
     }
+    if unsafe { crate::direct::is(q) } {
+        return crate::direct::same(q, value);
+    }
+    if !crate::object::is_weavepy_owned(q) {
+        return false;
+    }
     let pre = unsafe { &*prefix_of(q) };
-    (pre.scalar_pinned || !arg_pin_active())
-        && !pre.str_buffer()
-        && !pre.bytes_buffer()
-        && pre.obj.is_same(value)
+    (pre.scalar_pinned || !arg_pin_active()) && !pre.str_buffer() && pre.obj.is_same(value)
 }
 
 /// Whether `ty` is a number's, `str` or `bytes`: a value whose mirror
@@ -4897,6 +4898,11 @@ unsafe fn read_codepoint(data: *const u8, kind: u32, i: usize) -> u32 {
 /// # Safety
 /// `p` must be non-null and point at a valid object head.
 pub unsafe fn is_str_buffer(p: *mut PyObject) -> bool {
+    match unsafe { crate::direct::kind_of(p, (*p).ob_type) } {
+        Some(crate::direct::Kind::Str) => return unsafe { crate::direct::writable(p) },
+        Some(crate::direct::Kind::Bytes) => return false,
+        None => {}
+    }
     if !unsafe { is_mirror(p) } {
         return false;
     }
@@ -5086,7 +5092,7 @@ pub unsafe fn read_bytes_value(p: *mut PyObject) -> Option<Vec<u8>> {
 /// compact string at the exact offsets [`unicode_form`] computes.
 pub fn new_unicode_mirror(len: usize, maxchar: u32) -> *mut PyObject {
     let p = unicode_mirror(len, maxchar, false);
-    if !p.is_null() {
+    if !p.is_null() && maxchar >= 0x80 {
         let (_, _, off, width) = unicode_form(maxchar);
         unsafe { ptr::write_bytes(p.cast::<u8>().add(off), 0, len * width) };
     }
@@ -5105,6 +5111,9 @@ pub(crate) fn new_text(len: usize, maxchar: u32) -> (*mut PyObject, *mut u8, usi
 /// The block of a string whose characters aren't written yet, but for the null
 /// after them.
 fn unicode_mirror(len: usize, maxchar: u32, done: bool) -> *mut PyObject {
+    if maxchar < 0x80 {
+        return crate::direct::staged_str(len);
+    }
     let (kind, ascii, data_off, width) = unicode_form(maxchar);
     // Overflow-safe size computation. A stock extension (e.g. Cython's
     // inlined `str.join`, which sizes the result by summing
@@ -5153,10 +5162,11 @@ fn unicode_mirror(len: usize, maxchar: u32, done: bool) -> *mut PyObject {
 /// characters and the source kind. Returns a freshly minted mirror (the
 /// caller publishes it and releases the old reference); the result's tail
 /// `[oldlen, newlen)` is zero-filled, ready for `PyUnicode_CopyCharacters`.
-/// Returns null if `p` is not a unicode object.
+/// Returns null if `p` is not a unicode object, or not ours.
 ///
 /// # Safety
-/// `p` must be non-null and point at a valid object head.
+/// `p` must be non-null and point at a valid object head, of a string that
+/// isn't shared with the VM (see [`crate::direct::resized`] for those).
 pub unsafe fn resize_unicode(p: *mut PyObject, newlen: usize) -> *mut PyObject {
     let Some(n) = (unsafe { unicode_len(p) }) else {
         // PyUnicode_Resize only targets strings under construction; if `p`
@@ -5322,12 +5332,13 @@ pub(crate) unsafe fn list_item_now(p: *mut PyObject, i: usize) -> Option<*mut Py
         Object::Instance(_) => unsafe {
             !is_faithful_list(q) && crate::object::clone_object(q).is_same(value)
         },
+        _ if unsafe { crate::direct::is(q) } => crate::direct::same(q, value),
         _ => {
             is_leaf_type(unsafe { (*q).ob_type })
                 && crate::object::is_weavepy_owned(q)
                 && unsafe {
                     let pre = &*prefix_of(q);
-                    !pre.str_buffer() && !pre.bytes_buffer() && pre.obj.is_same(value)
+                    !pre.str_buffer() && pre.obj.is_same(value)
                 }
         }
     };
@@ -5517,13 +5528,11 @@ pub(crate) unsafe fn list_at(p: *mut PyObject, i: PySsizeT) -> Option<*mut PyObj
 /// How many characters `p` has, an exact `str` of ours.
 #[inline]
 pub(crate) unsafe fn unicode_len(p: *mut PyObject) -> Option<usize> {
-    if !std::ptr::eq(unsafe { (*p).ob_type }, types::PyUnicode_Type.as_ptr())
-        || !crate::object::is_weavepy_owned(p)
-    {
+    if !std::ptr::eq(unsafe { (*p).ob_type }, types::PyUnicode_Type.as_ptr()) {
         return None;
     }
-    let (kind, _ascii, len, _data) = unsafe { str_buffer_info(p) };
-    (kind != 0).then_some(len)
+    let (kind, ascii, len, _data) = unsafe { str_buffer_info(p) };
+    (kind != 0 && (ascii || crate::object::is_weavepy_owned(p))).then_some(len)
 }
 
 /// `left + right` in the block of `left`, which has room for it; or in a
@@ -5541,6 +5550,9 @@ pub(crate) unsafe fn append_unicode(
     let more = unsafe { unicode_len(right) }?;
     let (kind, ascii, _, _) = unsafe { str_buffer_info(left) };
     let (rkind, rascii, _, _) = unsafe { str_buffer_info(right) };
+    if ascii && rascii {
+        return unsafe { crate::direct::append(left, right, crate::direct::Kind::Str) };
+    }
     let (_, _, off, width) = unicode_form(kind_maxchar(kind, ascii));
     if left == right {
         return None;
@@ -5552,7 +5564,8 @@ pub(crate) unsafe fn append_unicode(
     let fits = (rkind, rascii) == (kind, ascii)
         || kind_maxchar(rkind, rascii) <= kind_maxchar(kind, ascii);
     let ours = unsafe {
-        (*prefix_of(left)).str_buffer()
+        !ascii
+            && (*prefix_of(left)).str_buffer()
             && (*left).ob_refcnt == 1
             && (*(left as *mut layout::PyASCIIObject)).hash == -1
     };
@@ -5614,55 +5627,14 @@ pub(crate) unsafe fn append_bytes(
     left: *mut PyObject,
     right: *mut PyObject,
 ) -> Option<*mut PyObject> {
+    let kind = crate::direct::Kind::Bytes;
     let bytes = types::PyBytes_Type.as_ptr();
-    for p in [left, right] {
-        if !std::ptr::eq(unsafe { (*p).ob_type }, bytes) || !crate::object::is_weavepy_owned(p) {
-            return None;
-        }
-    }
-    if left == right {
+    let both =
+        unsafe { std::ptr::eq((*left).ob_type, bytes) && std::ptr::eq((*right).ob_type, bytes) };
+    if !both {
         return None;
     }
-    let off = std::mem::offset_of!(layout::PyBytesObject, ob_sval);
-    let size =
-        |p: *mut PyObject| unsafe { (*(p as *mut layout::PyVarObject)).ob_size }.max(0) as usize;
-    let data = |p: *mut PyObject| unsafe { (p as *mut u8).add(off) };
-    let (n, more) = (size(left), size(right));
-    let whole = n.checked_add(more)?.checked_add(1)?;
-    let ours = unsafe {
-        let pre = &*prefix_of(left);
-        pre.bytes_buffer()
-            && !pre.scalar_pinned
-            && (*left).ob_refcnt == 1
-            && whole <= pre.body_size - off
-    };
-    let to = if ours {
-        left
-    } else {
-        if whole < 256 {
-            return None;
-        }
-        let to = alloc_bare(off + whole + whole / 2, bytes);
-        if to.is_null() {
-            return None;
-        }
-        unsafe {
-            (*to).ob_refcnt = 1;
-            (*prefix_of(to)).kind = Kind::Bytes;
-            ptr::copy_nonoverlapping(data(left), data(to), n);
-        }
-        to
-    };
-    unsafe {
-        ptr::copy_nonoverlapping(data(right), data(to).add(n), more);
-        *data(to).add(n + more) = 0;
-        (*(to as *mut layout::PyVarObject)).ob_size = (n + more) as PySsizeT;
-        (*(to as *mut layout::PyBytesObject)).ob_shash = -1;
-        if to != left {
-            crate::object::Py_DecRef(left);
-        }
-    }
-    Some(to)
+    unsafe { crate::direct::append(left, right, kind) }
 }
 
 /// Room for `cap` of a list's items, all null. It's `PyMem_*` memory, as in
@@ -7282,7 +7254,7 @@ mod tests {
             assert_eq!(read_at::<u8>(p, 32), b'h');
             assert_eq!(read_at::<u8>(p, 33), b'i');
             assert_eq!(read_at::<u8>(p, 34), 0);
-            free_mirror(p);
+            crate::object::Py_DecRef(p);
         }
     }
 
@@ -7302,7 +7274,7 @@ mod tests {
             // compact data follows PyASCIIObject (offset 40).
             assert_eq!(read_at::<u8>(p, 40), b'a');
             assert_eq!(read_at::<u8>(p, 42), b'c');
-            free_mirror(p);
+            crate::object::Py_DecRef(p);
         }
     }
 

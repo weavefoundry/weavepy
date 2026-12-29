@@ -1356,6 +1356,9 @@ pub(crate) unsafe fn take_object(p: *mut PyObject) -> Object {
     if p.is_null() {
         return Object::None;
     }
+    if let Some(kind) = unsafe { crate::direct::kind_of(p, (*p).ob_type) } {
+        return unsafe { crate::direct::take(p, kind) };
+    }
     let count = unsafe { (*p).ob_refcnt };
     if is_immortal_refcnt(count) {
         return unsafe { clone_object(p) };
@@ -1438,10 +1441,8 @@ pub unsafe fn clone_object(p: *mut PyObject) -> Object {
         return Object::None;
     }
     let head = unsafe { &*(p as *const PyObject) };
-    if std::ptr::eq(head.ob_type, crate::types::PyUnicode_Type.as_ptr()) {
-        if let Some(o) = unsafe { crate::peek::value_of(p) } {
-            return o.clone();
-        }
+    if let Some(kind) = unsafe { crate::direct::kind_of(p, head.ob_type) } {
+        return unsafe { crate::direct::clone(p, kind) };
     }
     // An `int` or a `float`: the value it was made for.
     if (std::ptr::eq(head.ob_type, crate::types::PyLong_Type.as_ptr())
@@ -1488,9 +1489,10 @@ pub unsafe fn clone_object(p: *mut PyObject) -> Object {
         if flags & tyflag::INLINE != 0 {
             let pre = unsafe { &*crate::mirror::prefix_of(p) };
             if let Object::Instance(inst) = &pre.obj {
-                // (Its contents are the C body's alone.)
-                if flags & (tyflag::VALUE_BASE_KNOWN | tyflag::VALUE_BASE)
+                // (Its contents are the C body's alone, or taken from it.)
+                if (flags & (tyflag::VALUE_BASE_KNOWN | tyflag::VALUE_BASE)
                     == tyflag::VALUE_BASE_KNOWN
+                    || inst.native.get().is_some())
                     && !pre.list_synced()
                 {
                     return Object::Instance(inst.clone());
@@ -1695,6 +1697,9 @@ pub unsafe fn raw_payload(p: *mut PyObject) -> Option<Object> {
     {
         return None;
     }
+    if unsafe { crate::direct::is(p) } {
+        return Some(unsafe { clone_object(p) });
+    }
     if unsafe { crate::mirror::is_mirror(p) } {
         return Some(unsafe { crate::mirror::native_of(p) });
     }
@@ -1759,6 +1764,10 @@ pub unsafe extern "C" fn _Py_Dealloc(op: *mut PyObject) {
         return;
     }
     let ty = unsafe { (*op).ob_type };
+    if let Some(kind) = unsafe { crate::direct::kind_of(op, ty) } {
+        unsafe { crate::direct::free(op, kind) };
+        return;
+    }
     let owned = is_weavepy_owned(op);
     if owned && unsafe { end_ours(op, ty, false) } {
         return;
@@ -1822,13 +1831,22 @@ pub unsafe fn free_owned_storage(p: *mut PyObject) {
 /// check in [`Py_DecRef`].
 pub(crate) unsafe fn free_box(p: *mut PyObject) {
     let ty = unsafe { (*p).ob_type };
+    if let Some(kind) = unsafe { crate::direct::kind_of(p, ty) } {
+        unsafe { crate::direct::free(p, kind) };
+        return;
+    }
     if is_weavepy_owned(p) {
         if unsafe { end_ours(p, ty, true) } {
             return;
         }
     } else if !weavepy_vm::foreign::debugging() && unsafe { is_plain_instance(ty) } {
-        // An extension's own object goes to its type's `tp_dealloc`.
-        unsafe { end_own(p, ty) };
+        // An extension's own object goes to its type's `tp_dealloc`, which
+        // may be what asks, or have been a built-in type's to begin with.
+        if crate::memory::is_dying(p) {
+            unsafe { crate::memory::free_by_type(p) };
+        } else {
+            unsafe { end_own(p, ty) };
+        }
         return;
     }
     unsafe { free_box_rest(p) }
@@ -1896,7 +1914,7 @@ unsafe fn end_mirror(p: *mut PyObject, ty: *mut crate::types::PyTypeObject) {
         crate::argparse::drop_tethered(p);
         let done = if is(types::PyUnicode_Type.as_ptr()) {
             crate::containers::invalidate_borrowed_cache(p);
-            crate::mirror::is_scalar_pinned(p) || crate::texts::keep(p)
+            crate::mirror::is_scalar_pinned(p)
         } else if crate::scalars::is_number_type(ty) {
             crate::mirror::is_scalar_pinned(p) || crate::scalars::keep(p)
         } else if is(types::PyTuple_Type.as_ptr()) {
@@ -1921,7 +1939,6 @@ unsafe fn end_mirror(p: *mut PyObject, ty: *mut crate::types::PyTypeObject) {
             } else {
                 is(types::PyMethod_Type.as_ptr()) && crate::methods::release(p)
             }) || crate::mirror::is_scalar_pinned(p)
-                || (is(types::PyBytes_Type.as_ptr()) && crate::mirror::pin_shared_bytes(p))
         };
         if !done {
             crate::mirror::free_mirror(p);
@@ -2017,6 +2034,11 @@ unsafe fn free_box_rest(p: *mut PyObject) {
         if crate::mypyc_tail::take_raw_long(p) {
             unsafe { libc::free(p as *mut core::ffi::c_void) };
             return;
+        }
+        if crate::memory::is_dying(p)
+            && !crate::genericalloc::is_type_metatype(unsafe { (*p).ob_type })
+        {
+            return unsafe { crate::memory::free_by_type(p) };
         }
         let live = soul_count(p as usize);
         if live > 0 {

@@ -633,6 +633,10 @@ fn install_numeric_getsets(bt: &BuiltinTypes) {
                 Some(n) => float_value(&n),
                 None => Err(type_error("descriptor requires a 'float' object")),
             },
+            Object::Foreign(_) => match as_native(o) {
+                n @ Object::Float(_) => Ok(n),
+                _ => Err(type_error("descriptor requires a 'float' object")),
+            },
             _ => Err(type_error("descriptor requires a 'float' object")),
         }
     }
@@ -693,6 +697,10 @@ fn install_numeric_getsets(bt: &BuiltinTypes) {
             Object::Instance(_) => match o.native_value() {
                 Some(n) => complex_value(&n),
                 None => Err(type_error("descriptor requires a 'complex' object")),
+            },
+            Object::Foreign(_) => match as_native(o) {
+                Object::Complex(c) => Ok((c.real, c.imag)),
+                _ => Err(type_error("descriptor requires a 'complex' object")),
             },
             _ => Err(type_error("descriptor requires a 'complex' object")),
         }
@@ -1183,6 +1191,11 @@ fn as_native(o: &Object) -> Object {
     if let Object::Instance(inst) = o {
         if let Some(native) = inst.native.get() {
             return native.clone();
+        }
+    }
+    if let Object::Foreign(s) = o {
+        if let Some(number) = crate::foreign::number(s) {
+            return number;
         }
     }
     o.clone()

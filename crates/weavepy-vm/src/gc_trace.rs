@@ -3735,6 +3735,7 @@ pub fn strong_count_for(obj: &Object) -> usize {
         // Not cycle-capable, but `sys.getrefcount(b"...")` parity matters
         // to ctypes' keepalive tests (test_internals.test_c_char_p).
         Object::Bytes(b) => ThinArc::strong_count(b),
+        Object::Str(s) => crate::shared_value::SharedStr::strong_count(s),
         Object::Iter(i) => Rc::strong_count(i),
         Object::Frame(f) => Rc::strong_count(f),
         Object::Traceback(t) => Rc::strong_count(t),

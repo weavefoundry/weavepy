@@ -279,7 +279,13 @@ static PyTypeObject Count_Type = {
 static PyObject *
 count_make(long n, int ending)
 {
-    Count *c = PyObject_New(Count, &Count_Type);
+    /* Half of them in memory that this module asks for itself. */
+    static int turn = 0;
+    Count *c = turn++ % 2 ? PyObject_New(Count, &Count_Type)
+                          : (Count *)PyObject_Malloc(sizeof(Count));
+    if (c != NULL && turn % 2) {
+        PyObject_Init((PyObject *)c, &Count_Type);
+    }
     if (c != NULL) {
         c->i = 0;
         c->n = n;

@@ -333,7 +333,7 @@ pub unsafe extern "C" fn _WeavePy_Kwargs_Match(
         let Some(at) = at.filter(|_| !key.is_empty()) else {
             continue;
         };
-        found[at] = match crate::mirror::immortal_box(value) {
+        found[at] = match crate::mirror::standing_box(value) {
             Some(p) => p,
             None => {
                 let p = crate::object::into_owned(value.clone());

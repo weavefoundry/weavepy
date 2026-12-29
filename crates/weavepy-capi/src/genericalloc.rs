@@ -55,6 +55,16 @@ pub unsafe extern "C" fn PyType_GenericAlloc(
         return inline_alloc(ty, nitems);
     }
     crate::interp::ensure_initialised();
+    // Exact `bytes` are the VM's own object (see [`crate::direct`]).
+    if ptr::eq(ty, crate::types::PyBytes_Type.as_ptr()) {
+        let n = nitems.max(0) as usize;
+        let p = crate::direct::staged_bytes(n);
+        if !p.is_null() {
+            // SAFETY: a new object of `n` bytes.
+            unsafe { ptr::write_bytes(crate::direct::text(p, crate::direct::Kind::Bytes).1, 0, n) };
+        }
+        return p;
+    }
 
     if env_flag!("WEAVEPY_TRACE_CTOR") {
         eprintln!(

@@ -899,7 +899,7 @@ pub unsafe extern "C" fn PyUnicode_Equal(a: *mut PyObject, b: *mut PyObject) -> 
     let read = (unsafe { crate::peek::value_of(a) }, unsafe {
         crate::peek::value_of(b)
     });
-    match read {
+    match (read.0.as_deref(), read.1.as_deref()) {
         (Some(Object::Str(x)), Some(Object::Str(y))) => {
             return c_int::from(x.as_bytes() == y.as_bytes());
         }

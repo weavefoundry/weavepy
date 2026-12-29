@@ -1053,6 +1053,27 @@ pub unsafe extern "C" fn PyComplex_FromDoubles(real: f64, imag: f64) -> *mut PyO
     crate::object::into_owned(Object::Complex(Rc::new(PyComplex { real, imag })))
 }
 
+/// What the `__complex__` of `o` returns: `None` without one, `Some(None)`
+/// with an error set.
+unsafe fn by_complex_method(o: *mut PyObject) -> Option<Option<crate::layout::PyComplexValue>> {
+    let result = unsafe { call_number_dunder(o, "__complex__") }?;
+    Some(
+        result.and_then(|v| match v.native_value().unwrap_or_else(|| v.clone()) {
+            Object::Complex(c) => Some(crate::layout::PyComplexValue {
+                real: weavepy_vm::object::untag_nan(c.real),
+                imag: weavepy_vm::object::untag_nan(c.imag),
+            }),
+            _ => {
+                crate::errors::set_type_error(format!(
+                    "__complex__ returned non-complex (type {})",
+                    v.type_name_owned()
+                ));
+                None
+            }
+        }),
+    )
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn PyComplex_RealAsDouble(o: *mut PyObject) -> f64 {
     if o.is_null() {
@@ -1073,18 +1094,8 @@ pub unsafe extern "C" fn PyComplex_RealAsDouble(o: *mut PyObject) -> f64 {
             // RFC 0046 (wave 4): CPython tries `__complex__` (real part),
             // then falls back to the float protocol (`__float__` /
             // `__index__`, via `PyFloat_AsDouble`).
-            if let Some(result) = unsafe { call_number_dunder(o, "__complex__") } {
-                return match result {
-                    Some(Object::Complex(c)) => weavepy_vm::object::untag_nan(c.real),
-                    Some(Object::Float(f)) => weavepy_vm::object::untag_nan(f),
-                    Some(Object::Int(i)) => i as f64,
-                    Some(Object::Long(big)) => big.to_f64().unwrap_or(f64::INFINITY),
-                    Some(_) => {
-                        crate::errors::set_type_error("__complex__ returned non-complex");
-                        -1.0
-                    }
-                    None => -1.0,
-                };
+            if let Some(c) = unsafe { by_complex_method(o) } {
+                return c.map_or(-1.0, |c| c.real);
             }
             unsafe { PyFloat_AsDouble(o) }
         }
@@ -1101,16 +1112,17 @@ pub unsafe extern "C" fn PyComplex_ImagAsDouble(o: *mut PyObject) -> f64 {
     }
     match unsafe { crate::object::clone_object(o) } {
         Object::Complex(c) => weavepy_vm::object::untag_nan(c.imag),
-        Object::Float(_) | Object::Int(_) | Object::Long(_) | Object::Bool(_) => 0.0,
+        Object::Float(_) | Object::Int(_) | Object::Bool(_) => 0.0,
         _ => {
             // RFC 0046 (wave 4): `__complex__` carries the imaginary part; a
             // real-only object (no `__complex__`) has imag 0.
-            if let Some(result) = unsafe { call_number_dunder(o, "__complex__") } {
-                return match result {
-                    Some(Object::Complex(c)) => weavepy_vm::object::untag_nan(c.imag),
-                    Some(_) => 0.0,
-                    None => -1.0,
-                };
+            if let Some(c) = unsafe { by_complex_method(o) } {
+                return c.map_or(-1.0, |c| c.imag);
+            }
+            // (What isn't a number at all is an error, as is an integer
+            // too large for the real part.)
+            if unsafe { PyFloat_AsDouble(o) } == -1.0 && crate::errors::has_pending() {
+                return -1.0;
             }
             0.0
         }
@@ -1155,26 +1167,13 @@ pub(crate) unsafe fn complex_as_ccomplex(op: *mut PyObject) -> crate::layout::Py
         },
         Object::Float(f) => real_only(weavepy_vm::object::untag_nan(f)),
         Object::Int(i) => real_only(i as f64),
-        Object::Long(big) => real_only(big.to_f64().unwrap_or(f64::INFINITY)),
+        Object::Long(big) => real_only(checked_big_to_double(&big).unwrap_or(-1.0)),
         Object::Bool(b) => real_only(f64::from(b as i32)),
         _ => {
             // `__complex__` carries both parts (CPython tries it first).
-            if let Some(result) = unsafe { call_number_dunder(op, "__complex__") } {
-                return match result {
-                    Some(Object::Complex(c)) => PyComplexValue {
-                        real: weavepy_vm::object::untag_nan(c.real),
-                        imag: weavepy_vm::object::untag_nan(c.imag),
-                    },
-                    Some(Object::Float(f)) => real_only(weavepy_vm::object::untag_nan(f)),
-                    Some(Object::Int(i)) => real_only(i as f64),
-                    Some(Object::Long(big)) => real_only(big.to_f64().unwrap_or(f64::INFINITY)),
-                    Some(_) => {
-                        crate::errors::set_type_error("__complex__ should return a complex object");
-                        real_only(-1.0)
-                    }
-                    // `__complex__` raised — its error is already pending.
-                    None => real_only(-1.0),
-                };
+            // (If it raised, its error is pending.)
+            if let Some(c) = unsafe { by_complex_method(op) } {
+                return c.unwrap_or_else(|| real_only(-1.0));
             }
             // No `__complex__`: a single float-protocol attempt (imag 0).
             // `PyFloat_AsDouble` leaves its own `TypeError` pending when the

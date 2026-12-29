@@ -12370,6 +12370,50 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 172 (2026-12-28): an ASCII string or a `bytes` object is one object
+    for Python and for C (instructions in the container, before and after,
+    with CPython 3.14's in parentheses).
+  - The VM's own allocation starts with what CPython's headers say such an
+    object starts with, so that it crosses to C as it is, with no copy, no
+    box, and nothing to look up. Made in C: `PyBytes_FromStringAndSize` 679 to
+    196 (190), `PyUnicode_New` 476 to 232 (198), `PyUnicode_FromString` 472
+    to 283 (262). Read there: `PyUnicode_GetLength` 66 to 18 (12), a hash 95
+    to 43 (25). As keys: `PyDict_SetItem` 603 to 392 (144), `PyDict_Next`
+    1,101 to 711 (171).
+  - Compiled packages on the Mac take 1.77 times CPython's instructions, from
+    1.95: masking a WebSocket frame 2.73 times to 1.40, httptools parsing a
+    URL 2.41 to 1.62 and a request 3.33 to 2.58, protobuf's timestamps 2.31
+    to 1.82, pydantic's `model_dump` 2.37 to 2.05, MarkupSafe 1.58 to 1.39.
+  - Compiled mypy checking a file 2.35 times to 2.31, and compiled Black
+    formatting its `linegen.py` 2.03 to 2.02; mypy's peak memory 207 MB to
+    201.
+  - Faults fixed: a type in C that takes a slot from a built-in type's struct,
+    as NumPy's `float64` takes `PyFloat_Type.tp_hash`, overflowed the stack
+    when C code asked for it (SciPy with NumPy 2.6 couldn't be imported on
+    Linux); numbers whose value C writes to the struct, as NumPy's `float64`
+    and `complex128` are, had none for the VM, so that `json.dumps` and
+    `float`'s own methods refused them and `complex`'s hash overflowed the
+    stack; `sys.getrefcount` of a string was always 1; a whole slice of a
+    `bytes` object made a copy; and `sys.intern` and `PyUnicode_InternInPlace`
+    had different strings.
+  - NumPy's own tests, module by module, found more: C code that got the empty
+    tuple back from a Python function a few times had it freed, so that a
+    repeated `np.vstack(())` crashed (since batch 168); types over `float` or
+    `complex` that allocate for themselves and inherit the operators or the
+    destructor overflowed the stack, as did a Python class over `str` and a
+    type that exports a buffer, such as `class S(str, np.generic)`; a
+    `TypeError` that an extension's comparison raised was replaced by "not
+    supported between instances"; and `PyComplex_AsCComplex` made infinity of
+    an `int` too large for a `float`, not `OverflowError`.
+  - More faults that turned up with them: a property that reads itself
+    through `getattr`, or `min` in `__lt__`, overflowed the stack rather
+    than raise `RecursionError`; `yield from` failed on an extension's own
+    iterator, such as NumPy's `flat`; memory behind a ctypes pointer
+    couldn't be viewed, and `_as_parameter_` was ignored in what
+    `from_param` returns; an `mmap` could be closed under a view of it, and
+    `bytes(mmap)` failed; `PySequence_Fast` replaced the errors of the
+    items' own code; `int` took text with a NUL when C asked; and arrays
+    with a zero in the shape couldn't be pickled out of band.
   - Batch 171 (2026-12-28): programs that build and extend an extension's
     types cost less (instructions in the container, before and after, with
     CPython 3.14's in parentheses).

@@ -76,7 +76,10 @@ pub(crate) fn find(key: usize) -> Option<*mut PyObject> {
         if key_of(&(*prefix_of(p)).obj) != Some(key) {
             return None;
         }
-        (*p).ob_refcnt += 1;
+        // (The empty tuple's never changes: another would make it mortal.)
+        if !crate::object::is_immortal_refcnt((*p).ob_refcnt) {
+            (*p).ob_refcnt += 1;
+        }
     }
     Some(p)
 }

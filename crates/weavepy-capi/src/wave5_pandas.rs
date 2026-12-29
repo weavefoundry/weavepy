@@ -352,6 +352,12 @@ pub unsafe extern "C" fn PyUnicode_Resize(
         return -1;
     }
     let n = if length < 0 { 0 } else { length as usize };
+    if let Some(kind @ crate::direct::Kind::Str) =
+        unsafe { crate::direct::kind_of(old, (*old).ob_type) }
+    {
+        unsafe { *p_unicode = crate::direct::resized(old, kind, n) };
+        return 0;
+    }
     let np = unsafe { crate::mirror::resize_unicode(old, n) };
     if np.is_null() {
         crate::errors::set_value_error("PyUnicode_Resize: not a resizable unicode object");

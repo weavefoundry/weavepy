@@ -3322,7 +3322,8 @@ fn seq_layout() -> Option<SeqLayout> {
 }
 
 /// Where a string's bytes and its lengths are, from the payload word: the
-/// byte length, the code-point count (equal for pure ASCII) and the first
+/// byte length, the code-point count (half a word: equal for pure ASCII, all
+/// ones if it isn't known) and the first
 /// byte; and whether its count is the payload word's first.
 #[derive(Clone, Copy)]
 struct StrLayout {
@@ -3349,14 +3350,19 @@ fn str_layout() -> Option<StrLayout> {
         })
     };
     let len = find(s.len())?;
-    let chars = find(n)?;
+    // (Half a word: `shared_value::StrStorage::chars`.)
+    let chars = (4..16).find(|&k| {
+        // SAFETY: as above.
+        unsafe { *((w + 4 * k) as *const u32) as usize == n }
+    })?;
     let bytes = (s.as_ptr() as usize).checked_sub(w)?;
     let off = |d: usize| i32::try_from(d).ok();
-    (n == 2 && s.len() == 3 && len != chars && bytes >= 8 * (chars.max(len) + 1)).then_some(())?;
+    (n == 2 && s.len() == 3 && 2 * len != chars && bytes >= (8 * len + 8).max(4 * chars + 4))
+        .then_some(())?;
     drop(s);
     Some(StrLayout {
         len: off(8 * len)?,
-        chars: off(8 * chars)?,
+        chars: off(4 * chars)?,
         bytes: off(bytes)?,
         counted: counted_at_payload(&obj, w as u64),
     })
@@ -44684,7 +44690,7 @@ impl<'a> Lower<'a> {
         let obj = self.b.ins().load(self.ptr, FLAGS, pcont, 8);
         // Pure ASCII: as many code points (known) as bytes.
         let len = self.b.ins().load(types::I64, FLAGS, obj, l.len);
-        let chars = self.b.ins().load(types::I64, FLAGS, obj, l.chars);
+        let chars = self.b.ins().uload32(FLAGS, obj, l.chars);
         let mixed = self.b.ins().icmp(IntCC::NotEqual, len, chars);
         self.branch_out(mixed, helper_block);
         let neg = self.b.ins().icmp_imm(IntCC::SignedLessThan, i, 0);
@@ -48351,8 +48357,11 @@ impl<'a> Lower<'a> {
             .ins()
             .icmp_imm(IntCC::NotEqual, at, i64::from(self.tags.str));
         self.branch_out(not_str, helper);
-        let n = self.b.ins().load(types::I64, FLAGS, obj, sl.chars);
-        let unknown = self.b.ins().icmp_imm(IntCC::Equal, n, -1);
+        let n = self.b.ins().uload32(FLAGS, obj, sl.chars);
+        let unknown =
+            self.b
+                .ins()
+                .icmp_imm(IntCC::Equal, n, i64::from(crate::shared_value::NO_CHARS));
         self.branch_out(unknown, helper);
         self.b.ins().jump(got, &[n.into()]);
         // The operands' references, then the result.

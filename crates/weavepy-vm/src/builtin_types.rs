@@ -6936,11 +6936,18 @@ fn install_numeric_class_methods(bt: &BuiltinTypes) {
             ))),
         }
     }
+    /// The `float` that an instance of a subclass holds, C's included.
+    fn float_payload(o: &Object) -> Option<Object> {
+        match o {
+            Object::Foreign(s) => crate::foreign::number(s),
+            _ => o.native_value(),
+        }
+    }
     fn self_as_float(args: &[Object]) -> Result<Object, RuntimeError> {
         let o = args
             .first()
             .ok_or_else(|| crate::error::type_error("__float__ requires an argument"))?;
-        let native = o.native_value();
+        let native = float_payload(o);
         match native.as_ref().unwrap_or(o) {
             Object::Float(f) => Ok(Object::Float(*f)),
             other => Err(crate::error::type_error(format!(
@@ -6956,7 +6963,7 @@ fn install_numeric_class_methods(bt: &BuiltinTypes) {
         let o = args
             .first()
             .ok_or_else(|| crate::error::type_error("__int__ requires an argument"))?;
-        let native = o.native_value();
+        let native = float_payload(o);
         match native.as_ref().unwrap_or(o) {
             Object::Float(f) => {
                 if f.is_nan() {

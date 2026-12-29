@@ -1158,7 +1158,7 @@ pub unsafe extern "C" fn PyErr_SetObject(ty: *mut PyObject, value: *mut PyObject
             crate::types::PyUnicode_Type.as_ptr(),
         )
     {
-        if let Some(Object::Str(text)) = unsafe { crate::peek::value_of(value) } {
+        if let Some(Object::Str(text)) = unsafe { crate::peek::value_of(value) }.as_deref() {
             if unsafe { raise_kept(ty, Some(text.as_bytes())) } {
                 return;
             }

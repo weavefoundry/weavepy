@@ -538,8 +538,18 @@ pub unsafe extern "C" fn _Py_HashDouble(inst: *mut PyObject, v: c_double) -> isi
 
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_FromUnicodeObject(u: *mut PyObject, base: c_int) -> *mut PyObject {
-    let s = unsafe { crate::strings::PyUnicode_AsUTF8(u) };
+    let mut n: isize = 0;
+    let s = unsafe { crate::strings::PyUnicode_AsUTF8AndSize(u, &raw mut n) };
     if s.is_null() {
+        return ptr::null_mut();
+    }
+    // (C's string would end at the first NUL.)
+    let text = unsafe { std::slice::from_raw_parts(s.cast::<u8>(), n as usize) };
+    if text.contains(&0) {
+        crate::errors::set_value_error(format!(
+            "invalid literal for int() with base {base}: {}",
+            weavepy_vm::object::Object::from_str(String::from_utf8_lossy(text)).repr()
+        ));
         return ptr::null_mut();
     }
     unsafe { crate::numbers::PyLong_FromString(s, ptr::null_mut(), base) }

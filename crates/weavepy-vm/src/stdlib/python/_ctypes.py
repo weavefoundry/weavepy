@@ -1743,18 +1743,15 @@ class _CData(metaclass=type):
 
     def __buffer__(self, flags):
         # PEP 688 export of the object's live memory (CPython's
-        # `PyCData_NewGetBuffer`). Only objects backed by an owned/shared
-        # buffer can export; `from_address` objects wrap raw foreign
-        # memory that a Python-level memoryview cannot alias.
+        # `PyCData_NewGetBuffer`).
         buf = self._b_buffer
-        if buf is None:
-            raise TypeError(
-                "cannot create memoryview of a ctypes object backed by "
-                "foreign memory"
-            )
         start = self._b_offset
         end = start + self._b_size
-        if isinstance(buf, memoryview):
+        if buf is None:
+            # (`from_address`, or what a pointer points to: as in CPython,
+            # the memory is the caller's to keep.)
+            mv = _nat.memoryview_at(addressof(self), self._b_size, False)
+        elif isinstance(buf, memoryview):
             mv = buf[start:end]
         else:
             mv = memoryview(buf)[start:end]
@@ -3056,6 +3053,12 @@ def _coerce_payload(code, value):
         value = value._value
         if isinstance(value, _CData):
             return value
+    if not isinstance(value, (_CData, int, float, str, bytes, bytearray,
+                              type(None))):
+        # (What a `from_param` returned may pass for something else.)
+        param = getattr(value, "_as_parameter_", _MISSING)
+        if param is not _MISSING:
+            return _coerce_payload(code, param)
     if code in ("P", "z", "Z"):
         if isinstance(value, _CData):
             # Aggregates pass their own address; pointer-like scalars pass

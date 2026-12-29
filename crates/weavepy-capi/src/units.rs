@@ -472,8 +472,11 @@ fn build<'a>(len: usize, bits: u32, parts: impl Iterator<Item = Chars<'a>>) -> *
             unsafe { each!(part, s => put(s, room.as_mut_ptr().add(n))) };
             n += part.len();
         }
-        // SAFETY: ASCII, as said.
-        return crate::texts::make(unsafe { std::str::from_utf8_unchecked(&room[..n]) });
+        // (C may have written something else in a string that says it's ASCII.)
+        return match ascii(&room[..n]) {
+            Some(text) => crate::texts::make(text),
+            None => make(Chars::One(&room[..n])),
+        };
     }
     let (p, data, width) = crate::mirror::new_text(len, bits);
     if p.is_null() {

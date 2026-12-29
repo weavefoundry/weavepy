@@ -2264,6 +2264,9 @@ fn note_direct_for(
     reflected: bool,
     owner: Option<ShimOwner>,
 ) {
+    if crate::types::is_builtin_slot(slot) {
+        return;
+    }
     let known: &'static Direct = Box::leak(Box::new(Direct {
         call: weavepy_vm::types::ExtDirect { run, slot },
         reflected,
