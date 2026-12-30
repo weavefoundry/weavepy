@@ -2442,6 +2442,7 @@ name = "weavepy-codegen"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "smallvec",
  "windows-sys 0.61.2",
 ]
 

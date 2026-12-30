@@ -3236,6 +3236,16 @@ pub(crate) unsafe fn bridge_ref<'a>(ty: *mut PyTypeObject) -> Option<&'a Rc<Type
     if ty.is_null() {
         return None;
     }
+    // (One of our own structs, by the flags that it has in it: read only
+    // from what is a type by its own type, as some callers ask about any
+    // object, which may end before them.)
+    let of = unsafe { (*ty).head.ob_type };
+    if !of.is_null() && unsafe { (*of).tp_flags } & crate::layout::tpflags::TYPE_SUBCLASS != 0 {
+        let flags = known_flags(ty);
+        if flags & (tyflag::STATIC | tyflag::HEAP) != 0 && flags & tyflag::READIED == 0 {
+            return unsafe { (*ty).bridge.as_ref() };
+        }
+    }
     // Readied stock types (RFC 0044) keep their bridge in a side
     // registry — their struct is only 416 bytes and has no `bridge`
     // field to read. Check that first.

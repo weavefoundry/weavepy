@@ -1470,7 +1470,13 @@ fn install_hash_markers(bt: &BuiltinTypes) {
     // unhashable built-in; `_check_methods` (Hashable's hook) and
     // user-visible `bytearray.__hash__ is None` both rely on it. It also
     // makes subclass instances correctly unhashable through the MRO.
-    for ty in [&bt.list_, &bt.dict_, &bt.set_, &bt.bytearray_] {
+    for ty in [
+        &bt.list_,
+        &bt.dict_,
+        &bt.set_,
+        &bt.bytearray_,
+        &bt.simple_namespace_,
+    ] {
         insert_if_absent(ty, "__hash__", Object::None);
     }
     // Hashable value types expose a real `__hash__` slot.

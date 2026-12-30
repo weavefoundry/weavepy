@@ -2677,10 +2677,8 @@ fn op_disabled(op: OpCode) -> bool {
 /// Whether frames compile at all (`WEAVEPY_FRAME_JIT=0` turns them off).
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("WEAVEPY_FRAME_JIT").is_none_or(|v| v != "0")
-            && !crate::gil::free_threading_enabled()
-    })
+    *ON.get_or_init(|| std::env::var_os("WEAVEPY_FRAME_JIT").is_none_or(|v| v != "0"))
+        && !crate::gil::free_threading_enabled()
 }
 
 /// `WEAVEPY_FRAME_JIT_STATS=1`: entries and the instructions native code
@@ -5179,14 +5177,7 @@ unsafe fn compare_method(
                     // and `!=` come down to identity, and the two aren't
                     // one object.
                     v if matches!(kind, CompareKind::Eq | CompareKind::NotEq)
-                        && matches!(
-                            &*at.add(1),
-                            Object::None
-                                | Object::Int(_)
-                                | Object::Float(_)
-                                | Object::Bool(_)
-                                | Object::Str(_)
-                        )
+                        && crate::compare_scalar_declines(&*at.add(1))
                         && v.is_same(&crate::vm_singletons::not_implemented()) =>
                     {
                         // (The singleton's reference is a plain count.)

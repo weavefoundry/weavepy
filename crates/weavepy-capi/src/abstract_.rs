@@ -383,11 +383,6 @@ pub unsafe extern "C" fn PyObject_GetAttr(o: *mut PyObject, attr: *mut PyObject)
 /// The attribute `name` of `o`, null with the exception set.
 pub(crate) fn getattr_named(o: *mut PyObject, name: &Object) -> *mut PyObject {
     let of_class = is_class(o);
-    if !of_class {
-        if let Some(v) = accessor_read(o, name, false) {
-            return v;
-        }
-    }
     let lent = if of_class {
         None
     } else {
@@ -397,8 +392,24 @@ pub(crate) fn getattr_named(o: *mut PyObject, name: &Object) -> *mut PyObject {
         if let Some(v) = class_reads::get(o, name) {
             return v;
         }
-    } else if let Some(p) = lent.and_then(|obj| read_of_instance(o, obj, name)) {
-        return p;
+    } else {
+        // (An instance in a box is of a class that Python code made, with
+        // nothing of C's to ask for the name.)
+        if lent.is_none() || !unsafe { crate::peek::is_boxed(o) } {
+            if let Some(v) = accessor_read(o, name, false) {
+                return v;
+            }
+        }
+        match lent.and_then(|obj| Some((obj, read_of_instance(o, obj, name)?))) {
+            Some((_, Some(p))) => return p,
+            Some((obj, None)) => {
+                if let Object::Str(key) = name {
+                    crate::errors::raise_missing(obj, name, key);
+                    return ptr::null_mut();
+                }
+            }
+            None => {}
+        }
     }
     // RFC 0069 WS5 — attribute dispatch can recurse through extension
     // `tp_getattro` chains that never charge `Py_EnterRecursiveCall`.
@@ -432,9 +443,29 @@ pub(crate) fn getattr_named(o: *mut PyObject, name: &Object) -> *mut PyObject {
                 }
                 return p;
             }
-            Some(None) if matches!(obj, Object::Instance(_)) => {
+            Some(None)
+                if matches!(obj, Object::Instance(_)) || weavepy_vm::misses_by_class(obj) =>
+            {
                 crate::errors::raise_missing(obj, name, key);
                 return ptr::null_mut();
+            }
+            // (Asked this way, a name that a function lacks is remembered.)
+            None if weavepy_vm::misses_by_class(obj) => {
+                let read = crate::interp::ensure_active(|| {
+                    crate::interp::with_interp_mut(|interp| interp.optional_attr(obj, key))
+                });
+                match read {
+                    Some(Ok(Some(v))) => return crate::object::into_owned(v),
+                    Some(Ok(None)) => {
+                        crate::errors::raise_missing(obj, name, key);
+                        return ptr::null_mut();
+                    }
+                    Some(Err(e)) => {
+                        crate::errors::set_pending_from_runtime(e);
+                        return ptr::null_mut();
+                    }
+                    None => {}
+                }
             }
             _ => {}
         }
@@ -444,22 +475,27 @@ pub(crate) fn getattr_named(o: *mut PyObject, name: &Object) -> *mut PyObject {
 
 /// The attribute `name` of `obj`, an instance of a class that Python code made
 /// whose struct is `o`: a value of its own where an earlier read found it, or
-/// a method of its class. `None` for one that takes a longer way.
+/// a method of its class; or `Some(None)`, as it has none. `None` for one that
+/// takes a longer way.
 #[inline]
-fn read_of_instance(o: *mut PyObject, obj: &Object, name: &Object) -> Option<*mut PyObject> {
+fn read_of_instance(
+    o: *mut PyObject,
+    obj: &Object,
+    name: &Object,
+) -> Option<Option<*mut PyObject>> {
     let (Object::Instance(inst), Object::Str(text)) = (obj, name) else {
         return None;
     };
-    if let Some(v) = weavepy_vm::Interpreter::attr_in_place(inst, text) {
-        return Some(match crate::object::out_again(v) {
+    if let Some(found) = weavepy_vm::Interpreter::attr_in_place(inst, text) {
+        return Some(found.map(|v| match crate::object::out_again(v) {
             Some(p) => p,
             None => crate::object::into_owned(v.clone()),
-        });
+        }));
     }
     let (function, func) = class_reads::method(unsafe { (*o).ob_type }.cast(), inst, text, name)?;
     let bound = weavepy_vm::object::BoundMethod::new(obj.clone(), function);
     unsafe { crate::object::Py_IncRef(o) };
-    Some(crate::methods::mint(Rc::new(bound), func, o))
+    Some(Some(crate::methods::mint(Rc::new(bound), func, o)))
 }
 
 /// The attribute `name` of `o`, no class, if one of [`crate::attr_reads`]'s
@@ -680,27 +716,37 @@ fn probe_attr(o: *mut PyObject, name: &Object, whether: bool) -> Probe {
     let Object::Str(key) = name else {
         return Probe::Unknown;
     };
-    if o.is_null() || c_stack_exhausted(" while getting an attribute") {
-        return if o.is_null() {
-            Probe::Unknown
-        } else {
-            Probe::Raised
-        };
+    if o.is_null() {
+        return Probe::Unknown;
     }
-    if !crate::object::is_weavepy_owned(o)
+    let of_class = is_class(o);
+    if let Some(obj) = (!of_class)
+        .then(|| unsafe { crate::peek::instance_of(o) })
+        .flatten()
+    {
+        if whether {
+            let (Object::Instance(inst), Object::Str(text)) = (obj, name) else {
+                return Probe::Unknown;
+            };
+            match weavepy_vm::Interpreter::attr_in_place(inst, text) {
+                Some(Some(_)) => return Probe::Found(ptr::null_mut()),
+                Some(None) => return Probe::Missing,
+                None => {}
+            }
+        } else if let Some(found) = read_of_instance(o, obj, name) {
+            return found.map_or(Probe::Missing, Probe::Found);
+        }
+    } else if !crate::object::is_weavepy_owned(o)
         && !unsafe { crate::direct::is(o) }
         && unsafe { crate::foreign::known_to_lack(o, name) }
     {
         return Probe::Missing;
     }
-    if !whether {
-        if is_class(o) {
-            if let Some(p) = class_reads::get(o, name) {
-                return Probe::Found(p);
-            }
-        } else if let Some(p) =
-            unsafe { crate::peek::instance_of(o) }.and_then(|obj| read_of_instance(o, obj, name))
-        {
+    if c_stack_exhausted(" while getting an attribute") {
+        return Probe::Raised;
+    }
+    if !whether && of_class {
+        if let Some(p) = class_reads::get(o, name) {
             return Probe::Found(p);
         }
     }
@@ -753,7 +799,7 @@ pub(crate) unsafe fn probe_attr_named(o: *mut PyObject, name: *mut PyObject) -> 
     if name.is_null() {
         return Probe::Unknown;
     }
-    probe_attr(o, &unsafe { crate::object::clone_object(name) }, false)
+    probe_attr(o, &*unsafe { crate::peek::Arg::new(name) }, false)
 }
 
 /// [`probe_attr`] of a name that C holds as text.
@@ -1163,6 +1209,15 @@ fn setattr_named(o: *mut PyObject, name: &Object, value: *mut PyObject) -> c_int
         return -1;
     };
     if !value.is_null() {
+        if let Some(obj) = unsafe { crate::peek::instance_of(o) } {
+            // (In a box, so of a class that Python code made.)
+            if unsafe { crate::peek::is_boxed(o) } {
+                let v = unsafe { crate::peek::Arg::new(value) };
+                if weavepy_vm::Interpreter::set_attr_in_place(obj, name, &v) {
+                    return 0;
+                }
+            }
+        }
         if let Some(done) = unsafe { crate::getset::store(o, name, value) } {
             return done;
         }

@@ -552,7 +552,7 @@ fn gil_orders_counts() -> bool {
     }) && !RC_SHARED.load(Ordering::SeqCst)
         && !CELLS_UNGUARDED.load(Ordering::SeqCst)
         && !FOREIGN_SEEN.load(Ordering::SeqCst)
-        && !crate::gil::free_threading_enabled()
+        && crate::gil::gil_enabled()
 }
 
 /// Make reference counting atomic before spawning a thread that may touch
@@ -989,6 +989,7 @@ pub(crate) fn note_gil_thread(thread_id: u64) {
                 // is its own, touches an object.)
                 FOREIGN_SEEN.store(true, Ordering::SeqCst);
                 share_all();
+                crate::gil::second_thread_comes();
             }
         }
     });
@@ -1038,11 +1039,41 @@ pub(crate) fn revoke_bias_for_test() {
 }
 
 pub fn mark_cells_shared() {
+    UNGUARDED_FOR_GOOD.store(true, Ordering::SeqCst);
+    unguard_cells_for_threads();
+}
+
+/// Whether a thread that isn't Python's looks at cells without the GIL (see
+/// [`mark_cells_shared`]).
+static UNGUARDED_FOR_GOOD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// [`mark_cells_shared`] for as long as Python's threads run without the GIL
+/// (see [`crate::gil::second_thread_comes`]).
+pub(crate) fn unguard_cells_for_threads() {
+    if CELLS_UNGUARDED.load(Ordering::Relaxed) && CELLS_SHARED.load(Ordering::Relaxed) {
+        return;
+    }
     // Ordered before the revocation: a thread that observes the bias
     // gone must also observe that guardless reads are off. (With the
     // flag set, the revocation makes counts atomic too.)
     CELLS_UNGUARDED.store(true, Ordering::SeqCst);
     share_all();
+}
+
+/// Whether `thread_id`, the calling thread, which has joined every worker, is
+/// the only one that can touch an object, and has no borrow.
+pub(crate) fn only_thread(thread_id: u64) -> bool {
+    !UNGUARDED_FOR_GOOD.load(Ordering::SeqCst)
+        && !FOREIGN_SEEN.load(Ordering::SeqCst)
+        && FIRST.load(Ordering::SeqCst) == thread_id
+        && !cell_guards_live()
+        && SOLE_GUARDS.load(Ordering::SeqCst) == 0
+}
+
+/// [`unguard_cells_for_threads`] undone, for the one thread that is left.
+pub(crate) fn guard_cells_again() {
+    CELLS_UNGUARDED.store(false, Ordering::SeqCst);
 }
 
 // `try_with`, not `with`, throughout: guards can be dropped from TLS
@@ -1051,12 +1082,6 @@ pub fn mark_cells_shared() {
 #[inline]
 fn note_cell_guard_released(tls: *const CellTls) {
     if tls.is_null() {
-        return;
-    }
-    if tls == SOLE_TAG {
-        // Only the biased thread takes (and so releases) these, but a
-        // revoker drains the count from another thread.
-        retract_sole_guard();
         return;
     }
     // SAFETY: the pointer was taken from this thread's live TLS block
@@ -1470,6 +1495,16 @@ impl<T: ?Sized> GilCell<T> {
         self.owner.store(0, Ordering::Release);
     }
 
+    /// A guard of [`Self::try_borrow_locked`]'s or its `mut` twin's ends,
+    /// `last` of this thread's on the cell: out of line, as they are.
+    #[inline(never)]
+    fn end_locked(&self, last: bool, tls: *const CellTls) {
+        if last {
+            self.lock_release();
+        }
+        note_cell_guard_released(tls);
+    }
+
     /// Replace the cross-thread lock state with a pristine one, leaving the
     /// payload untouched. Resets the borrow counter too, since an orphaned
     /// lock may have been left mid-borrow.
@@ -1517,7 +1552,6 @@ impl<T: ?Sized> GilCell<T> {
                     cell: self,
                     value,
                     tls: SOLE_TAG,
-                    locked: false,
                     _not_send: std::marker::PhantomData,
                 });
             }
@@ -1533,7 +1567,6 @@ impl<T: ?Sized> GilCell<T> {
     #[cold]
     #[inline(never)]
     fn try_borrow_locked(&self) -> Result<Ref<'_, T>, BorrowError> {
-        let locked = true;
         let mut fresh = false;
         // One thread-local access covers the lock word's owner id and
         // the live-guard count. If the block is already torn down (a
@@ -1547,9 +1580,7 @@ impl<T: ?Sized> GilCell<T> {
                 // thread, a pool worker or a C-API caller revokes it
                 // before it can reach the data.
                 note_vm_thread(t.thread_id());
-                if locked {
-                    fresh = self.lock_acquire_as(t.cell_id());
-                }
+                fresh = self.lock_acquire_as(t.cell_id());
                 if self.borrow_shared(fresh) {
                     t.live_guards.set(t.live_guards.get() + 1);
                     (true, std::ptr::from_ref(t))
@@ -1558,9 +1589,7 @@ impl<T: ?Sized> GilCell<T> {
                 }
             })
             .unwrap_or_else(|_| {
-                if locked {
-                    fresh = self.lock_acquire();
-                }
+                fresh = self.lock_acquire();
                 (self.borrow_shared(fresh), std::ptr::null())
             });
         if !ok {
@@ -1576,7 +1605,6 @@ impl<T: ?Sized> GilCell<T> {
             cell: self,
             value,
             tls,
-            locked,
             _not_send: std::marker::PhantomData,
         })
     }
@@ -1641,7 +1669,6 @@ impl<T: ?Sized> GilCell<T> {
                 cell: self,
                 value,
                 tls: SOLE_TAG,
-                locked: false,
                 _not_send: std::marker::PhantomData,
             });
         }
@@ -1653,15 +1680,12 @@ impl<T: ?Sized> GilCell<T> {
     #[cold]
     #[inline(never)]
     fn try_borrow_mut_locked(&self) -> Result<RefMut<'_, T>, BorrowMutError> {
-        let locked = true;
         let mut fresh = false;
         let (ok, tls) = CELL_TLS
             .try_with(|t| {
                 // Registers the caller — see `try_borrow_locked`.
                 note_vm_thread(t.thread_id());
-                if locked {
-                    fresh = self.lock_acquire_as(t.cell_id());
-                }
+                fresh = self.lock_acquire_as(t.cell_id());
                 if self.borrow_exclusive(fresh) {
                     t.live_guards.set(t.live_guards.get() + 1);
                     (true, std::ptr::from_ref(t))
@@ -1670,9 +1694,7 @@ impl<T: ?Sized> GilCell<T> {
                 }
             })
             .unwrap_or_else(|_| {
-                if locked {
-                    fresh = self.lock_acquire();
-                }
+                fresh = self.lock_acquire();
                 (self.borrow_exclusive(fresh), std::ptr::null())
             });
         if !ok {
@@ -1686,7 +1708,6 @@ impl<T: ?Sized> GilCell<T> {
             cell: self,
             value,
             tls,
-            locked,
             _not_send: std::marker::PhantomData,
         })
     }
@@ -1943,10 +1964,12 @@ pub struct Ref<'a, T: ?Sized + 'a> {
     cell: &'a GilCell<T>,
     value: &'a T,
     /// This thread's [`CELL_TLS`] block (null when unavailable), for
-    /// the live-guard count at release without a second lookup.
+    /// the live-guard count at release without a second lookup; or
+    /// [`SOLE_TAG`] where the cell's lock word wasn't taken (see
+    /// [`CELLS_SHARED`]). (No flag beside it says so: a guard of whole
+    /// words moves with none of the stalls of reading back a byte just
+    /// written as part of a word.)
     tls: *const CellTls,
-    /// Whether the cell's lock word was taken (see [`CELLS_SHARED`]).
-    locked: bool,
     _not_send: std::marker::PhantomData<*mut ()>,
 }
 
@@ -1978,10 +2001,11 @@ impl<T: ?Sized> Drop for Ref<'_, T> {
         self.cell.borrow.store(count - 1, Ordering::Relaxed);
         // The last of this thread's guards on the cell releases the lock
         // (all of them hold it, so they are all this thread's).
-        if self.locked && count & !WATCHED == 1 {
-            self.cell.lock_release();
+        if self.tls == SOLE_TAG {
+            retract_sole_guard();
+        } else {
+            self.cell.end_locked(count & !WATCHED == 1, self.tls);
         }
-        note_cell_guard_released(self.tls);
     }
 }
 
@@ -1992,7 +2016,6 @@ pub struct RefMut<'a, T: ?Sized + 'a> {
     cell: &'a GilCell<T>,
     value: &'a mut T,
     tls: *const CellTls,
-    locked: bool,
     _not_send: std::marker::PhantomData<*mut ()>,
 }
 
@@ -2020,10 +2043,11 @@ impl<T: ?Sized> Drop for RefMut<'_, T> {
         // From -1 back to 0 — there's only ever one outstanding
         // mutable borrow at a time, and no other guard holds the lock.
         self.cell.borrow.store(0, Ordering::Relaxed);
-        if self.locked {
-            self.cell.lock_release();
+        if self.tls == SOLE_TAG {
+            retract_sole_guard();
+        } else {
+            self.cell.end_locked(true, self.tls);
         }
-        note_cell_guard_released(self.tls);
     }
 }
 

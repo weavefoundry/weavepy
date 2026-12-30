@@ -3,11 +3,10 @@
 //! the variable takes its predecessor's value, or, where edges merge, a
 //! new block parameter that each edge passes its value to.
 
-use crate::fxhash::FxHashMap as HashMap;
-
 use crate::ir::{
     Block, Edge, Function, Inst, InstData, JumpTable, Op, Type, Value, ValueDef, Variable,
 };
+use crate::table::Table;
 
 /// An edge into a block: a jump's or a `brif`'s (its `then` or `else`),
 /// or a jump table's entry (`u32::MAX`: its default).
@@ -54,50 +53,100 @@ impl Aliases {
     }
 }
 
+/// A variable's definitions: each block's last is the one that counts.
+pub(crate) type Defs = Vec<(Block, Value)>;
+
+const NONE: Value = Value(u32::MAX);
+
+/// What a variable that's read holds in each block.
+struct Held {
+    /// At the end of a block that defines it ([`NONE`]: that doesn't).
+    end: Table<Value>,
+    /// At the start of a block, once that was asked.
+    start: Table<Value>,
+}
+
 struct Ssa<'a> {
     f: &'a mut Function,
     tys: &'a [Type],
-    defs: &'a HashMap<(u32, u32), Value>,
-    preds: Vec<Vec<(Block, EdgeRef)>>,
-    entry: HashMap<(u32, u32), Value>,
+    /// By variable; those that are read alone.
+    held: Vec<Option<Held>>,
+    /// The edges into each block, flat:
+    /// `preds[pred_at[b]..pred_at[b + 1]]`.
+    preds: Table<(Block, EdgeRef)>,
+    pred_at: Table<u32>,
     /// The block parameters made for merges, by block.
     phis: Vec<(Block, Value)>,
 }
 
-pub(crate) fn resolve(
-    f: &mut Function,
-    tys: &[Type],
-    defs: &HashMap<(u32, u32), Value>,
-    reads: &[(Value, Block, Variable)],
-) {
-    let nb = f.dfg.blocks.len();
-    let mut preds: Vec<Vec<(Block, EdgeRef)>> = vec![Vec::new(); nb];
+/// Every edge out of the blocks of `f`'s layout, in order.
+fn each_edge(f: &Function, mut g: impl FnMut(Block, Block, EdgeRef)) {
     for &b in &f.layout {
         let Some(&last) = f.dfg.blocks[b.index()].insts.last() else {
             continue;
         };
         match &f.dfg.insts[last.index()].op {
-            Op::Jump(e) => preds[e.block.index()].push((b, EdgeRef::Inst(last, true))),
+            Op::Jump(e) => g(b, e.block, EdgeRef::Inst(last, true)),
             Op::Brif(t, e) => {
-                preds[t.block.index()].push((b, EdgeRef::Inst(last, true)));
-                preds[e.block.index()].push((b, EdgeRef::Inst(last, false)));
+                g(b, t.block, EdgeRef::Inst(last, true));
+                g(b, e.block, EdgeRef::Inst(last, false));
             }
             Op::BrTable(jt) => {
                 let t = &f.dfg.tables[jt.index()];
-                preds[t.default.block.index()].push((b, EdgeRef::Table(*jt, u32::MAX)));
+                g(b, t.default.block, EdgeRef::Table(*jt, u32::MAX));
                 for (i, c) in t.table.iter().enumerate() {
-                    preds[c.block.index()].push((b, EdgeRef::Table(*jt, i as u32)));
+                    g(b, c.block, EdgeRef::Table(*jt, i as u32));
                 }
             }
             _ => {}
         }
     }
+}
+
+#[inline(never)]
+pub(crate) fn resolve(
+    f: &mut Function,
+    tys: &[Type],
+    defs: &[Defs],
+    reads: &[(Value, Block, Variable)],
+) {
+    if reads.is_empty() {
+        return;
+    }
+    let nb = f.dfg.blocks.len();
+    let mut pred_at = Table::of(0u32, nb + 1);
+    each_edge(f, |_, to, _| pred_at[to.index()] += 1);
+    let mut n = 0;
+    for at in &mut pred_at {
+        n += std::mem::replace(at, n);
+    }
+    let mut fill = pred_at.clone();
+    let mut preds = Table::of((Block(0), EdgeRef::Inst(Inst(0), true)), n as usize);
+    each_edge(f, |from, to, edge| {
+        let at = &mut fill[to.index()];
+        preds[*at as usize] = (from, edge);
+        *at += 1;
+    });
+    let mut held: Vec<Option<Held>> = Vec::new();
+    held.resize_with(tys.len(), || None);
+    for &(_, _, var) in reads {
+        held[var.index()].get_or_insert_with(|| {
+            let mut end = Table::of(NONE, nb);
+            for &(b, v) in &defs[var.index()] {
+                end[b.index()] = v;
+            }
+            Held {
+                end,
+                start: Table::of(NONE, nb),
+            }
+        });
+    }
     let mut s = Ssa {
         f,
         tys,
-        defs,
+        held,
         preds,
-        entry: HashMap::default(),
+        pred_at,
         phis: Vec::new(),
     };
     let mut alias = Aliases(Vec::new());
@@ -125,38 +174,52 @@ pub(crate) fn resolve(
 }
 
 impl Ssa<'_> {
+    /// What `var`, which is read, holds.
+    fn of(&mut self, var: Variable) -> &mut Held {
+        self.held[var.index()]
+            .as_mut()
+            .expect("a variable that is read")
+    }
+
+    /// The edges into `b`, by index into `preds`.
+    fn edges_into(&self, b: Block) -> std::ops::Range<usize> {
+        self.pred_at[b.index()] as usize..self.pred_at[b.index() + 1] as usize
+    }
+
     /// The variable's value at the end of `b`.
     fn read_end(&mut self, b: Block, var: Variable) -> Value {
-        match self.defs.get(&(b.0, var.0)) {
-            Some(&v) => v,
-            None => self.read_entry(b, var),
+        match self.of(var).end[b.index()] {
+            NONE => self.read_entry(b, var),
+            v => v,
         }
     }
 
     /// The variable's value at the start of `b`.
     fn read_entry(&mut self, b: Block, var: Variable) -> Value {
-        if let Some(&v) = self.entry.get(&(b.0, var.0)) {
-            return v;
+        let known = self.of(var).start[b.index()];
+        if known != NONE {
+            return known;
         }
-        let preds = self.preds[b.index()].clone();
+        let preds = self.edges_into(b);
         let ty = self.tys[var.index()];
         if preds.is_empty() {
             // Read before any definition: zero, as Cranelift has it.
             let v = self.zero_at_entry(ty);
-            self.entry.insert((b.0, var.0), v);
+            self.of(var).start[b.index()] = v;
             return v;
         }
-        if preds.len() == 1 && preds[0].0 != b {
-            let v = self.read_end(preds[0].0, var);
-            self.entry.insert((b.0, var.0), v);
+        if preds.len() == 1 && self.preds[preds.start].0 != b {
+            let v = self.read_end(self.preds[preds.start].0, var);
+            self.of(var).start[b.index()] = v;
             return v;
         }
         let n = self.f.dfg.blocks[b.index()].params.len() as u32;
         let phi = self.f.dfg.make_value(ty, ValueDef::Param(b, n));
         self.f.dfg.blocks[b.index()].params.push(phi);
-        self.entry.insert((b.0, var.0), phi);
+        self.of(var).start[b.index()] = phi;
         self.phis.push((b, phi));
-        for (pred, edge) in preds {
+        for i in preds {
+            let (pred, edge) = self.preds[i];
             let v = self.read_end(pred, var);
             self.append_arg(edge, v);
         }
@@ -184,7 +247,8 @@ impl Ssa<'_> {
                 };
                 let mut same: Option<Value> = None;
                 let mut trivial = true;
-                for &(_, edge) in &self.preds[b.index()] {
+                for i in self.edges_into(b) {
+                    let edge = self.preds[i].1;
                     let arg = alias.get(self.edge_arg(edge, at));
                     if arg == phi || Some(arg) == same {
                         continue;
@@ -205,7 +269,8 @@ impl Ssa<'_> {
                 };
                 alias.set(phi, to);
                 self.f.dfg.blocks[b.index()].params.remove(at);
-                for (_, edge) in self.preds[b.index()].clone() {
+                for i in self.edges_into(b) {
+                    let edge = self.preds[i].1;
                     self.remove_arg(edge, at);
                 }
                 live.swap_remove(i);
@@ -242,11 +307,13 @@ impl Ssa<'_> {
         match edge {
             EdgeRef::Inst(inst, first) => {
                 let shrink = |dfg: &mut crate::ir::DataFlowGraph, e: Edge| -> Edge {
-                    let mut args = dfg.slice(e.args).to_vec();
-                    args.remove(at);
+                    let start = dfg.pool.len() as u32;
+                    let (s, end) = (e.args.0 as usize, e.args.1 as usize);
+                    dfg.pool.extend_from_within(s..s + at);
+                    dfg.pool.extend_from_within(s + at + 1..end);
                     Edge {
                         block: e.block,
-                        args: dfg.intern(&args),
+                        args: (start, dfg.pool.len() as u32),
                     }
                 };
                 let op = dfg.insts[inst.index()].op.clone();
@@ -274,11 +341,13 @@ impl Ssa<'_> {
         match edge {
             EdgeRef::Inst(inst, first) => {
                 let grow = |dfg: &mut crate::ir::DataFlowGraph, e: Edge| -> Edge {
-                    let mut args = dfg.slice(e.args).to_vec();
-                    args.push(v);
+                    let start = dfg.pool.len() as u32;
+                    dfg.pool
+                        .extend_from_within(e.args.0 as usize..e.args.1 as usize);
+                    dfg.pool.push(v);
                     Edge {
                         block: e.block,
-                        args: dfg.intern(&args),
+                        args: (start, dfg.pool.len() as u32),
                     }
                 };
                 let op = dfg.insts[inst.index()].op.clone();

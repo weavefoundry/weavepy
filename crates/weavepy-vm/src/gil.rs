@@ -333,7 +333,8 @@ impl GilState {
         // per-acquire (not cached) so an extension re-enabling the
         // GIL mid-run takes effect on the next acquire.
         if free_threading_enabled() {
-            crate::sync::mark_cells_shared();
+            crate::sync::unguard_cells_for_threads();
+            crate::sync::note_gil_thread(current_thread_id());
             return GilGuard {
                 own: self.unless_global(),
                 _lock_guard: None,
@@ -515,11 +516,60 @@ static FT_FORCED: AtomicBool = AtomicBool::new(false);
 /// the CLI's `-X gil` / `PYTHON_GIL` handling (and by
 /// `Py_InitializeFromInitConfig` for `SetInt("gil", 0)`), before
 /// worker threads exist.
+///
+/// The mode takes effect once there is a second thread (see
+/// [`second_thread_comes`]).
 pub fn set_free_threading(enabled: bool) {
     FREE_THREADING.store(enabled, Ordering::Release);
     if enabled {
         GIL_REENABLED.store(false, Ordering::Release);
     }
+}
+
+/// Whether threads run without the GIL now: the mode was asked for, no
+/// extension brought the GIL back, and there is, or was, more than one
+/// thread.
+static THREADS_FREE: AtomicBool = AtomicBool::new(false);
+
+/// A thread is about to be started, or one that the VM didn't start has just
+/// taken the GIL. Until then a process under `-X gil=0` runs as any other,
+/// its one thread with the GIL, all that relies on it (the compilers and the
+/// core loop, plain reference counts, reads without a borrow) included; from
+/// here on it runs without. The caller is the only thread that runs Python
+/// now, and is between two operations of the VM's, as in any call: code that
+/// is compiled, or in the core loop, leaves at its next look at the gates,
+/// as when a tracer is set.
+pub(crate) fn second_thread_comes() {
+    if gil_enabled() || THREADS_FREE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    crate::sync::unguard_cells_for_threads();
+    crate::hot_gates::set(crate::hot_gates::THREADS_FREE);
+    crate::trace::threads_free_changed();
+}
+
+/// The calling thread has joined every other: what [`second_thread_comes`]
+/// did is undone, if that can be.
+pub(crate) fn threads_are_gone() {
+    // (Without the gate threads never ran free. Where an extension brought the
+    // GIL back, it's up still: threads that were running took no lock.)
+    if crate::hot_gates::load() & crate::hot_gates::THREADS_FREE == 0
+        || !crate::sync::only_thread(current_thread_id())
+    {
+        return;
+    }
+    THREADS_FREE.store(false, Ordering::SeqCst);
+    // (The guards taken meanwhile have no lock.)
+    let held = GIL_GUARD_STACK.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    let n = held.len();
+    drop(held);
+    let gil = global_gil();
+    let fresh = (0..n).map(|_| gil.acquire()).collect();
+    GIL_GUARD_STACK.with(|cell| *cell.borrow_mut() = fresh);
+    crate::sync::guard_cells_again();
+    crate::hot_gates::clear(crate::hot_gates::THREADS_FREE);
+    crate::hot_gates::bump_loop_gen();
+    crate::trace::threads_free_changed();
 }
 
 /// Mark the mode as forced by `PYTHON_GIL=0` in the environment:
@@ -530,11 +580,18 @@ pub fn set_free_threading_forced(forced: bool) {
     FT_FORCED.store(forced, Ordering::Release);
 }
 
-/// Whether the process is running free-threaded *right now* (the mode
-/// was requested and no non-declaring extension re-enabled the GIL).
+/// Whether threads run without the GIL *right now* (the mode was requested,
+/// no non-declaring extension re-enabled the GIL, and there has been a
+/// second thread: see [`second_thread_comes`]).
 #[inline]
 pub fn free_threading_enabled() -> bool {
-    FREE_THREADING.load(Ordering::Relaxed) && !GIL_REENABLED.load(Ordering::Relaxed)
+    THREADS_FREE.load(Ordering::Relaxed)
+}
+
+/// Whether the process has a GIL, as `sys._is_gil_enabled()` tells: whatever
+/// threads there are.
+pub fn gil_enabled() -> bool {
+    !FREE_THREADING.load(Ordering::Relaxed) || GIL_REENABLED.load(Ordering::Relaxed)
 }
 
 /// Whether `-X gil=0` / `PYTHON_GIL=0` was requested at startup
@@ -557,7 +614,9 @@ pub fn reenable_gil_for_extension() -> bool {
         static WARNED: AtomicBool = AtomicBool::new(false);
         return !WARNED.swap(true, Ordering::AcqRel);
     }
-    !GIL_REENABLED.swap(true, Ordering::AcqRel)
+    let first = !GIL_REENABLED.swap(true, Ordering::AcqRel);
+    THREADS_FREE.store(false, Ordering::SeqCst);
+    first
 }
 
 /// Whether an extension re-enabled the GIL (for diagnostics and
@@ -1119,8 +1178,9 @@ fn maybe_yield_gil() {
         return;
     }
     // RFC 0076 WS11: free-threaded mode has nothing to hand off —
-    // every thread already runs concurrently on lock-free guards.
-    if free_threading_enabled() {
+    // every thread already runs concurrently on lock-free guards. (But a
+    // thread that took the lock before may have one wait for it.)
+    if free_threading_enabled() && !holds_gil_lock() {
         return;
     }
     // RFC 0039 (WS5): never hand off the GIL while this thread is in a

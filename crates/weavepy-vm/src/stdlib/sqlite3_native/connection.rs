@@ -308,7 +308,7 @@ fn conn_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Run
     // lock (see `install_sleep`), so SQLite's own per-call connection
     // mutex only matters when threads run free of the GIL, or when one may
     // call into the connection while another waits in it.
-    let threading = if crate::gil::free_threading_enabled() || !check_same_thread {
+    let threading = if !crate::gil::gil_enabled() || !check_same_thread {
         ffi::SQLITE_OPEN_FULLMUTEX
     } else {
         ffi::SQLITE_OPEN_NOMUTEX

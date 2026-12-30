@@ -955,14 +955,21 @@ fn laid_out_member(
     name: u32,
     ver: u64,
 ) -> Option<(u32, usize)> {
-    use weavepy_compiler::InlineCache as IC;
-    inst.cls_raw().slot_layout.get()?.as_ref()?;
+    let cls = inst.cls_raw();
+    cls.slot_layout.get()?.as_ref()?;
     let name = code.names.get(name as usize)?;
-    let obj = Object::Instance(inst.clone());
-    match crate::specialize::attempt_specialize_load_attr(&obj, name) {
-        IC::LoadAttrSlot { ver: v, .. } if v == ver => inst.laid_out_position(name),
-        _ => None,
+    // (A class with a `__getattr__` too: that answers only an unset member,
+    // whose read at the position declines.)
+    if cls.native_kind.get() != 0
+        || crate::object::exotic_str_keys_possible()
+        || matches!(name.as_str(), "__weakref__" | "__dict__")
+        || !Interpreter::default_getattribute(cls)
+        || !crate::slot_member_class(cls, name)
+        || cls.attr_version.peek() != ver
+    {
+        return None;
     }
+    inst.laid_out_position(name)
 }
 
 unsafe extern "C" fn h_method(

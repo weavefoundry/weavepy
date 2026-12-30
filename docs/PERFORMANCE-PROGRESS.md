@@ -12370,6 +12370,49 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 178 (2026-12-29): compiling costs a third less. The code generator
+    took 3,711 instructions for each instruction of its input, and takes about
+    2,400 now; the machine code it makes is the same to the byte (checked on
+    342 functions saved from real packages). Its passes read their tables
+    without bounds checks in release builds (tests check them), walk a
+    function's instructions once where they walked them several times, and make
+    no hash maps and few small vectors.
+  - That shows where a program is short, since most of what it compiles is
+    compiled early. Millions of instructions for a process that runs 20 rounds
+    of a package's work, before and after, with CPython 3.14's in parentheses:
+    markdown_it 1,206 to 1,049 (529), rich 932 to 858 (447), Jinja 598 to 566
+    (366), pycparser 462 to 446 (346), PyYAML 417 to 381 (244).
+  - Blocks of 64 to 512 KiB get memory of their own, not a place in a 4 MiB
+    page for blocks of their size, where what a growing list left behind
+    stayed. The peak memory of the bench fixtures is 2 percent lower, that of
+    `deque_ops` 26 percent (57.7 MB to 42.8).
+  - Batch 177 (2026-12-29): a program run with `-X gil=0` is as fast as any
+    other while it has one thread; types of `typing` such as `list[int]` and
+    `int | None` are compared, hashed, and searched for in place; and C code
+    finds attributes and methods of Python objects for a half to a third of
+    what it cost.
+  - Running without the GIL used to turn off both compilers and the core
+    loop from the start. That takes effect as the second thread comes now,
+    and ends when the last one has been joined. One thread's time in
+    milliseconds, before and after: a recursive `fib(22)` 31.8 to 0.9, a loop
+    that adds integers 64 to 0.4, method calls on fresh objects 109 to 6.7,
+    dict updates 59 to 5.6, string work 43 to 10.3. While several threads
+    run, each still takes the general loop, so that work which waits for
+    nothing is slower than under the GIL, with eight threads too.
+  - Types of `typing`, in instructions for a turn of a loop, with CPython
+    3.14's in parentheses: `T == T` of two unions 3,945 to 495 (379), a search
+    for a type in a list of them 6,681 to 950 (468), a dict read by one 3,012
+    to 1,040 (551), a `match` over them 51,345 to 30,940 (18,313).
+    `types.SimpleNamespace` objects compare in place, too (3,387 to 416,
+    against 418).
+  - C code's calls on Python objects: a method called by name 1,617 to 951
+    (572), `PyObject_GetAttr` 557 to 407 (174), of a missing name through
+    `PyObject_GetOptionalAttr` 1,159 to 359 (172), `PyObject_SetAttr` 793 to
+    439 (211).
+  - Faults fixed: functions of an extension's module had no `__self__`, and
+    some no `__module__` of their own, so that those couldn't be
+    pickled; and `hash` of a `types.SimpleNamespace`, or of an alias over a
+    list, didn't raise.
   - Batch 176 (2026-12-29): a call made under cProfile costs from a fifth to
     three quarters of what it used to, and about half of the kinds measured
     cost less than under CPython (instructions for each turn of a loop that

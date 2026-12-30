@@ -145,6 +145,14 @@ fn settle_mode(code: Option<&weavepy_compiler::CodeObject>) {
     }
 }
 
+/// Threads run without the GIL from here on, or with it again (see
+/// [`crate::gil::second_thread_comes`]).
+pub(crate) fn threads_free_changed() {
+    settle_mode(None);
+    #[cfg(feature = "jit")]
+    crate::tier2::set_aside(located() || crate::gil::free_threading_enabled());
+}
+
 /// `tracemalloc` started (`on`) or stopped tracing. While it traces, code
 /// runs as under any other observer: on the general paths, whose
 /// allocation sites register what they build and whose frames are all on

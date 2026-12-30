@@ -871,14 +871,14 @@ fn default_int(option: &str) -> Option<i64> {
         // off on macOS.
         "remote_debug" => 1,
         "thread_inherit_context" | "context_aware_warnings" | "use_system_logger" => 0,
-        "gil" => i64::from(!weavepy_vm::gil::free_threading_enabled()),
+        "gil" => i64::from(weavepy_vm::gil::gil_enabled()),
         _ => return None,
     })
 }
 
 fn runtime_int(option: &str) -> Option<i64> {
     if option == "gil" {
-        return Some(i64::from(!weavepy_vm::gil::free_threading_enabled()));
+        return Some(i64::from(weavepy_vm::gil::gil_enabled()));
     }
     if let Some(cfg) = crate::embed::run_config_snapshot() {
         if let Some(v) = snapshot_int(&cfg, option) {

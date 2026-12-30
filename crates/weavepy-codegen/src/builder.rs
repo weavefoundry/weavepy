@@ -14,11 +14,11 @@ use crate::ir::{
 pub struct FunctionBuilder<'a> {
     pub func: &'a mut Function,
     cur: Option<Block>,
-    /// Variables: their types, each block's last definition of each, and
+    /// Variables: their types, the definitions of each by block, and
     /// the reads made before a definition in their block (resolved when
     /// the blocks are sealed).
     var_types: Vec<Type>,
-    defs: HashMap<(u32, u32), Value>,
+    defs: Vec<crate::ssa::Defs>,
     reads: Vec<(Value, Block, Variable)>,
     /// The integer constants made so far, by type and value: one
     /// definition serves every use (code generation rematerializes a
@@ -35,7 +35,7 @@ impl<'a> FunctionBuilder<'a> {
             func,
             cur: None,
             var_types: Vec::new(),
-            defs: HashMap::default(),
+            defs: Vec::new(),
             reads: Vec::new(),
             consts: HashMap::default(),
             calls: 0,
@@ -44,27 +44,33 @@ impl<'a> FunctionBuilder<'a> {
 
     pub fn declare_var(&mut self, ty: Type) -> Variable {
         self.var_types.push(ty);
+        self.defs.push(Vec::new());
         Variable(self.var_types.len() as u32 - 1)
     }
 
     pub fn def_var(&mut self, var: Variable, v: Value) {
         let b = self.cur.expect("a definition outside a block");
-        self.defs.insert((b.0, var.0), v);
+        self.def_var_in(b, var, v);
     }
 
     /// [`Self::def_var`] at the end of `b`, which `var` was declared after.
     pub fn def_var_in(&mut self, b: Block, var: Variable, v: Value) {
-        self.defs.insert((b.0, var.0), v);
+        let defs = &mut self.defs[var.index()];
+        match defs.last_mut() {
+            Some(last) if last.0 == b => last.1 = v,
+            _ => defs.push((b, v)),
+        }
     }
 
     pub fn use_var(&mut self, var: Variable) -> Value {
         let b = self.cur.expect("a read outside a block");
-        if let Some(&v) = self.defs.get(&(b.0, var.0)) {
+        // (The last in the block, which is nearly always the last of all.)
+        if let Some(&(_, v)) = self.defs[var.index()].iter().rev().find(|d| d.0 == b) {
             return v;
         }
         let ty = self.var_types[var.index()];
         let v = self.func.dfg.make_value(ty, ValueDef::Var);
-        self.defs.insert((b.0, var.0), v);
+        self.defs[var.index()].push((b, v));
         self.reads.push((v, b, var));
         v
     }
@@ -185,10 +191,6 @@ impl<'a> FunctionBuilder<'a> {
             ty: results.first().copied().unwrap_or(types::I64),
         });
         let insts = &mut dfg.blocks[block.index()].insts;
-        if insts.capacity() == 0 {
-            // (Most blocks hold a few instructions, many more than four.)
-            insts.reserve_exact(8);
-        }
         insts.push(inst);
         inst
     }
@@ -228,9 +230,6 @@ impl<'a> FunctionBuilder<'a> {
             ty: ty.unwrap_or(types::I64),
         });
         let insts = &mut dfg.blocks[block.index()].insts;
-        if insts.capacity() == 0 {
-            insts.reserve_exact(8);
-        }
         insts.push(inst);
         (inst, v)
     }

@@ -131,6 +131,17 @@ pub(crate) unsafe fn instance_of<'a>(p: *mut PyObject) -> Option<&'a Object> {
     matches!(obj, Object::Instance(_)).then_some(obj)
 }
 
+/// Whether `p`, for which [`instance_of`] has an instance, is a box: a struct
+/// made for C of an object that has none itself.
+///
+/// # Safety
+/// As [`instance_of`]'s.
+#[inline]
+pub(crate) unsafe fn is_boxed(p: *mut PyObject) -> bool {
+    use crate::types::{known_flags, tyflag};
+    known_flags(unsafe { (*p).ob_type }) & tyflag::INLINE == 0
+}
+
 /// The dictionary of `p`, if that is a `dict`. (No C code can make one but
 /// through the bridge, so the type says that it's one of ours.)
 ///

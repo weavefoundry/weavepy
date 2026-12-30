@@ -7,9 +7,9 @@ mimalloc v3 under `c_src/mimalloc/v3`. Both are under the MIT license (see
 
 ## What differs
 
-One function, `mi_free_block_local` in `c_src/mimalloc/v3/src/free.c`. A
-block freed by the thread that owns its page goes on the page's `free` list,
-where upstream puts it on `local_free`.
+Two things. The first is one function, `mi_free_block_local` in
+`c_src/mimalloc/v3/src/free.c`. A block freed by the thread that owns its page
+goes on the page's `free` list, where upstream puts it on `local_free`.
 
 Upstream hands out every other block of a page before it reuses the one just
 freed. A program that makes and drops small objects all the time, as Python
@@ -23,7 +23,16 @@ The order of reuse is easier to predict than upstream's. WeavePy doesn't
 build mimalloc's `secure` mode, so upstream's order wasn't a protection it
 relied on either.
 
+The second is in `build.rs`: `MI_ENABLE_LARGE_PAGES` is 0. Upstream keeps
+blocks of 64 to 512 KiB in pages of 4 MiB, one page or more for each of its
+size classes. A growing list or table passes through several of those classes
+once, and what it leaves behind stays in their pages. With the setting off,
+such a block gets memory of its own, which goes back when it's freed. The
+allocation itself takes about a microsecond longer. Real packages peak 1%
+lower, and a program that builds and drops large deques 26% lower.
+
 ## Updating
 
 Copy the files listed above from the new release, apply the change to
-`mi_free_block_local`, and keep this `Cargo.toml` in step with the release's.
+`mi_free_block_local`, keep the setting in `build.rs`, and keep this
+`Cargo.toml` in step with the release's.

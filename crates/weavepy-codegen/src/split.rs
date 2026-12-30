@@ -13,16 +13,21 @@ use crate::ir::{
     condcodes::IntCC, types, Alu, Block, BlockData, Edge, Function, Inst, InstData, Op, Value,
     ValueDef,
 };
+use crate::table::Table;
+use smallvec::SmallVec;
 
 /// The most conditions of one branch to split.
 const MOST: usize = 12;
 
+/// A list that is rarely longer.
+type Few<T> = SmallVec<[T; 8]>;
+
 struct Block1<'a> {
     f: &'a Function,
-    uses: &'a [u32],
+    uses: &'a Table<u32>,
     /// Each instruction of the block's position in it, with the block's
     /// stamp.
-    pos: &'a [(u32, u32)],
+    pos: &'a Table<(u32, u32)>,
     stamp: u32,
     /// Instructions before this one don't move (a store or call follows).
     barrier: u32,
@@ -46,8 +51,8 @@ impl Block1<'_> {
         v: Value,
         by: Alu,
         joined: bool,
-        out: &mut Vec<Value>,
-        joins: &mut Vec<Inst>,
+        out: &mut Few<Value>,
+        joins: &mut Few<Inst>,
     ) {
         if self.uses[v.index()] == 1 && out.len() < MOST {
             if let Some((i, _)) = self.def(v) {
@@ -94,7 +99,7 @@ impl Block1<'_> {
     }
 
     /// The instructions that compute `v` and nothing else, in `out`.
-    fn own(&self, v: Value, out: &mut Vec<(u32, Inst)>) {
+    fn own(&self, v: Value, out: &mut Few<(u32, Inst)>) {
         if self.uses[v.index()] != 1 {
             return;
         }
@@ -126,8 +131,9 @@ impl Block1<'_> {
 }
 
 /// Split `f`'s joined guards. `uses` counts each value's uses.
-pub(crate) fn split(f: &mut Function, uses: &[u32]) {
-    let mut pos: Vec<(u32, u32)> = Vec::new();
+#[inline(never)]
+pub(crate) fn split(f: &mut Function, uses: &Table<u32>) {
+    let mut pos: Table<(u32, u32)> = Table::new();
     let mut stamp = 0;
     // The blocks made, each after which of the layout's.
     let mut made: Vec<(usize, Vec<Block>)> = Vec::new();
@@ -166,7 +172,7 @@ pub(crate) fn split(f: &mut Function, uses: &[u32]) {
             continue;
         }
         if pos.is_empty() {
-            pos = vec![(0, 0); f.dfg.insts.len()];
+            pos = Table::of((0, 0), f.dfg.insts.len());
         }
         stamp += 1;
         let mut barrier = 0;
@@ -188,17 +194,17 @@ pub(crate) fn split(f: &mut Function, uses: &[u32]) {
             stamp,
             barrier,
         };
-        let (mut conds, mut joins) = (Vec::new(), Vec::new());
+        let (mut conds, mut joins) = (Few::new(), Few::new());
         cx.conditions(cond, by, false, &mut conds, &mut joins);
         if conds.len() < 2 || (by == Alu::And && !conds.iter().all(|&v| cx.boolean(v))) {
             continue;
         }
         // Each condition's own instructions, in order; the rest stay ahead
         // of the first branch.
-        let mut steps: Vec<(u32, Value, Vec<(u32, Inst)>)> = conds
+        let mut steps: SmallVec<[(u32, Value, Few<(u32, Inst)>); 4]> = conds
             .into_iter()
             .map(|v| {
-                let mut own = Vec::new();
+                let mut own = Few::new();
                 cx.own(v, &mut own);
                 own.sort_unstable();
                 (cx.def(v).map_or(0, |d| d.1), v, own)
@@ -232,8 +238,8 @@ pub(crate) fn split(f: &mut Function, uses: &[u32]) {
             }
             let next = Block(f.dfg.blocks.len() as u32);
             f.dfg.blocks.push(BlockData {
-                params: Vec::new(),
-                insts: Vec::new(),
+                params: SmallVec::new(),
+                insts: SmallVec::new(),
                 cold,
                 inserted: true,
             });

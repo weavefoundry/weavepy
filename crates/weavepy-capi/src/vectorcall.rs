@@ -742,11 +742,22 @@ unsafe fn call_method(
             return r;
         }
     }
-    if let Some(r) = unsafe { call_ext_method(receiver, name, args, nargs, kwnames) } {
-        return r;
+    // (An object with nothing of C's in it has no method of C's either.)
+    let boxed = unsafe { crate::peek::instance_of(receiver) }
+        .filter(|_| unsafe { crate::peek::is_boxed(receiver) });
+    if boxed.is_none() {
+        if let Some(r) = unsafe { call_ext_method(receiver, name, args, nargs, kwnames) } {
+            return r;
+        }
     }
-    if crate::object::is_weavepy_owned(receiver) || unsafe { crate::direct::is(receiver) } {
-        let recv = unsafe { crate::object::clone_object(receiver) };
+    if boxed.is_some()
+        || crate::object::is_weavepy_owned(receiver)
+        || unsafe { crate::direct::is(receiver) }
+    {
+        let recv = match boxed {
+            Some(recv) => recv.clone(),
+            None => unsafe { crate::object::clone_object(receiver) },
+        };
         let arg = |k| unsafe { crate::object::clone_object(*args.add(k + 1)) };
         // A method of the class's in Python, called on the object with no
         // bound method made; and a built-in's, bound but not sent to C and

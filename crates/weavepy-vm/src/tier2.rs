@@ -939,10 +939,9 @@ fn jit_enabled_by_config() -> bool {
     };
     // RFC 0076 WS11 — tier-2 native code assumes the GIL's
     // single-writer discipline (unsynchronized inline-cache and
-    // guard-table reads); the free-threaded mode pins execution
-    // to tiers 0/1 for the whole run, even if an extension later
-    // re-enables the GIL.
-    enabled && !crate::gil::free_threading_requested()
+    // guard-table reads); while threads run without it, execution
+    // is pinned to tiers 0/1.
+    enabled && !crate::gil::free_threading_enabled()
 }
 
 /// Whether interpreter startup (the `site` import and everything it
@@ -6402,8 +6401,12 @@ fn guards_hold(
 ) -> bool {
     // (A call that installed a trace function or monitoring events, as
     // `pdb.set_trace` does, leaves the rest of the loop to the
-    // interpreter, which reports them.)
-    if guard_snapshot.introspected.get() != 0 || crate::trace::any_watchers_active() {
+    // interpreter, which reports them. One that started a thread that needs no
+    // GIL, too: see `hot_gates::THREADS_FREE`.)
+    if guard_snapshot.introspected.get() != 0
+        || crate::trace::any_watchers_active()
+        || crate::hot_gates::load() & crate::hot_gates::THREADS_FREE != 0
+    {
         return false;
     }
     // SAFETY (stamp reads): GIL-serialized raw reads of the dicts'

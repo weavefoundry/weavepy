@@ -10,7 +10,8 @@
 //! header, which each back edge hands back as it came.
 
 use crate::ir::{Block, Function, Inst, Op, Value};
-use crate::liveness::{successors, Analysis};
+use crate::liveness::Analysis;
+use crate::table::Table;
 
 /// No loop.
 const NONE: u32 = u32::MAX;
@@ -22,16 +23,16 @@ const MAX_LOOPS: usize = 128;
 #[derive(Default)]
 pub(crate) struct Loops {
     /// Each block's innermost loop, by block (empty: the function has none).
-    of: Vec<u32>,
+    of: Table<u32>,
     /// The loop each block heads.
-    heads: Vec<u32>,
+    heads: Table<u32>,
     list: Vec<Loop>,
     /// The values each loop's hot blocks take from outside the block that
     /// reads them, a bitset over `Analysis::globals` a loop.
-    used: Vec<u64>,
+    used: Table<u64>,
     words: usize,
     /// The header parameters that only pass through their loop, by value.
-    through: Vec<bool>,
+    through: Table<bool>,
 }
 
 struct Loop {
@@ -49,19 +50,15 @@ struct Loop {
 impl Loops {
     /// Find the loops of `f`, whose first `hot` blocks of `an.order` are the
     /// hot ones.
+    #[inline(never)]
     pub(crate) fn find(f: &Function, an: &Analysis, hot: usize) -> Self {
         let nb = f.dfg.blocks.len();
         let hot = &an.order[..hot];
-        let mut pos = vec![NONE; nb];
-        for (i, b) in hot.iter().enumerate() {
-            pos[b.index()] = i as u32;
-        }
-        let last = |b: Block| f.dfg.blocks[b.index()].insts.last().copied();
+        let pos = &an.pos;
         // The back edges, by header.
         let mut heads: Vec<(Block, Vec<Block>)> = Vec::new();
         for (i, &b) in hot.iter().enumerate() {
-            let Some(l) = last(b) else { continue };
-            successors(f, l, |s| {
+            an.ends[b.index()].each(f, |s| {
                 if pos[s.index()] <= i as u32 {
                     match heads.iter_mut().find(|h| h.0 == s) {
                         Some(h) => h.1.push(b),
@@ -73,18 +70,9 @@ impl Loops {
         if heads.is_empty() || heads.len() > MAX_LOOPS {
             return Self::default();
         }
-        let mut preds: Vec<Vec<u32>> = vec![Vec::new(); hot.len()];
-        for (i, &b) in hot.iter().enumerate() {
-            let Some(l) = last(b) else { continue };
-            successors(f, l, |s| {
-                if let Some(p) = preds.get_mut(pos[s.index()] as usize) {
-                    p.push(i as u32);
-                }
-            });
-        }
         // Each loop's blocks: back from its back edges to its header.
         let mut bodies: Vec<(Block, Vec<Block>, Vec<u32>)> = Vec::new();
-        let mut seen = vec![NONE; hot.len()];
+        let mut seen = Table::of(NONE, hot.len());
         for (k, (head, latches)) in heads.into_iter().enumerate() {
             let k = k as u32;
             let h = pos[head.index()];
@@ -100,8 +88,10 @@ impl Loops {
             let mut at = 1;
             while let Some(&p) = body.get(at) {
                 at += 1;
-                for &q in &preds[p as usize] {
-                    if seen[q as usize] != k {
+                let (s, e) = (an.pred_at[p as usize], an.pred_at[p as usize + 1]);
+                for &q in &an.preds[s as usize..e as usize] {
+                    // (Its hot blocks.)
+                    if (q as usize) < hot.len() && seen[q as usize] != k {
                         seen[q as usize] = k;
                         body.push(q);
                     }
@@ -113,12 +103,12 @@ impl Loops {
         bodies.sort_by_key(|b| std::cmp::Reverse(b.2.len()));
         let words = an.words;
         let mut out = Self {
-            of: vec![NONE; nb],
-            heads: vec![NONE; nb],
+            of: Table::of(NONE, nb),
+            heads: Table::of(NONE, nb),
             list: Vec::with_capacity(bodies.len()),
-            used: vec![0; bodies.len() * words],
+            used: Table::of(0, bodies.len() * words),
             words,
-            through: vec![false; f.dfg.values.len()],
+            through: Table::of(false, f.dfg.values.len()),
         };
         let idle = out.pass_through(f, an, hot, &bodies);
         for (k, (head, latches, body)) in bodies.into_iter().enumerate() {
@@ -150,23 +140,24 @@ impl Loops {
     /// Find the parameters that only pass through their loops, inner loops
     /// first (`bodies` has the outer ones first), and which of
     /// `an.use_vals` do nothing but pass one along.
+    #[inline(never)]
     fn pass_through(
         &mut self,
         f: &Function,
         an: &Analysis,
         hot: &[Block],
         bodies: &[(Block, Vec<Block>, Vec<u32>)],
-    ) -> Vec<bool> {
-        let mut idle = vec![false; an.use_vals.len()];
+    ) -> Table<bool> {
+        let mut idle = Table::of(false, an.use_vals.len());
         // What each such parameter is, outside its loop.
-        let mut was: Vec<Value> = (0..f.dfg.values.len() as u32).map(Value).collect();
-        let mut uses = vec![0u32; f.dfg.values.len()];
+        let mut was: Table<Value> = (0..f.dfg.values.len() as u32).map(Value).collect();
+        let mut uses = Table::of(0u32, f.dfg.values.len());
         for (head, latches, body) in bodies.iter().rev() {
             let params = &f.dfg.blocks[head.index()].params;
             if params.is_empty() {
                 continue;
             }
-            let count = |uses: &mut Vec<u32>, idle: &[bool], by: u32| {
+            let count = |uses: &mut Table<u32>, idle: &Table<bool>, by: u32| {
                 for &p in body {
                     let (s, e) = an.block_uses[hot[p as usize].index()];
                     for j in s as usize..e as usize {
@@ -232,20 +223,20 @@ impl Loops {
     }
 
     /// Each loop's register pressure, and whether it calls.
-    fn measure(&mut self, f: &Function, an: &Analysis, hot: &[Block], idle: &[bool]) {
+    #[inline(never)]
+    fn measure(&mut self, f: &Function, an: &Analysis, hot: &[Block], idle: &Table<bool>) {
         let float = |v: Value| usize::from(f.dfg.value_type(v).is_float());
         // Live here, by value: the block that last said so.
-        let mut live = vec![NONE; f.dfg.values.len()];
+        let mut live = Table::of(NONE, f.dfg.values.len());
         for &b in hot {
             let k = self.of[b.index()];
             if k == NONE {
                 continue;
             }
             let insts = &f.dfg.blocks[b.index()].insts;
-            let Some(&l) = insts.last() else { continue };
             let mut now = [0u32; 2];
             let mut most = [0u32; 2];
-            successors(f, l, |s| {
+            an.ends[b.index()].each(f, |s| {
                 for (w, &word) in an.live_in(s).iter().enumerate() {
                     let mut bits = word & self.used[k as usize * self.words + w];
                     while bits != 0 {

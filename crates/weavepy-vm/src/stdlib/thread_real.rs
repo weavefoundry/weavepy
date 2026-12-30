@@ -1324,6 +1324,7 @@ fn reap_workers(ident: u64) {
         });
     }
     if UNREAPED_WORKERS.fetch_sub(n, Ordering::SeqCst) == n {
+        crate::gil::threads_are_gone();
         crate::sync::restore_bias(crate::gil::current_thread_id());
     }
 }
@@ -1528,6 +1529,7 @@ fn spawn_python_worker(
     // The worker takes the GIL before its first touch of an object and
     // keeps it through its last (its thread-local destructors included),
     // so reference counts stay plain when the spawner holds it as well.
+    crate::gil::second_thread_comes();
     crate::sync::note_worker_spawn(crate::gil::current_thread_holds_gil());
     UNREAPED_WORKERS.fetch_add(1, Ordering::SeqCst);
     let job = Box::new(WorkerJob {

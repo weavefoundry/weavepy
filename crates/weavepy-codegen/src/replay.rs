@@ -430,7 +430,7 @@ pub(crate) fn load(bytes: &[u8]) -> Option<Function> {
             .collect::<Option<_>>()?;
         let flags = r.u8()?;
         d.blocks.push(BlockData {
-            params,
+            params: params.into(),
             insts,
             cold: flags & 1 != 0,
             inserted: flags & 2 != 0,
@@ -445,7 +445,7 @@ pub(crate) fn load(bytes: &[u8]) -> Option<Function> {
         let table = (0..n).map(|_| r.call()).collect::<Option<_>>()?;
         d.tables.push(JumpTableData { default, table });
     }
-    d.pool = r.vals()?;
+    d.pool = r.vals()?.into();
     for _ in 0..r.len()? {
         let size = r.u32()?;
         let align_shift = r.u8()?;
@@ -649,6 +649,17 @@ mod tests {
             .unwrap_or(3);
         for round in 0..rounds {
             let mut copies: Vec<super::Function> = funcs.iter().map(|(_, f)| f.clone()).collect();
+            for f in &mut copies {
+                // (The room the builder's tables have: a copy has none.)
+                let n = f.dfg.values.len();
+                f.dfg.values.reserve_exact(n / 4);
+                let n = f.dfg.insts.len();
+                f.dfg.insts.reserve_exact(n / 4);
+                let n = f.dfg.pool.len();
+                f.dfg.pool.reserve_exact(n / 4);
+                let n = f.dfg.blocks.len();
+                f.dfg.blocks.reserve_exact(n / 4);
+            }
             let t = std::time::Instant::now();
             for f in &mut copies {
                 let _ = crate::compile(f);

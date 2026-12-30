@@ -347,6 +347,25 @@ pub fn set_builtin_module(obj: &Object, value: Object) -> bool {
     true
 }
 
+/// What an extension's function is bound to, by its key: the module of a
+/// module's function, as CPython's `m_self`.
+static BUILTIN_SELF: LazyLock<parking_lot::RwLock<HashMap<usize, Object>>> =
+    LazyLock::new(|| parking_lot::RwLock::new(HashMap::default()));
+
+/// Give the function `obj` of an extension, which lives for good, the
+/// `__self__` that C made it with.
+pub fn set_builtin_self(obj: &Object, value: Object) {
+    let Some(k) = key(obj) else { return };
+    note_key(k);
+    BUILTIN_SELF.write().insert(k, value);
+}
+
+/// The `__self__` given to `obj` by [`set_builtin_self`], if any.
+pub fn builtin_self_value(obj: &Object) -> Option<Object> {
+    let k = key(obj)?;
+    BUILTIN_SELF.read().get(&k).cloned()
+}
+
 /// A runtime `__module__` assigned via [`set_builtin_module`], if any.
 pub fn builtin_module_value(obj: &Object) -> Option<Object> {
     let k = key(obj)?;

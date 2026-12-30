@@ -10633,6 +10633,10 @@ pub fn class_of(obj: &Object) -> crate::sync::Rc<crate::types::TypeObject> {
         // `types.UnionType` (CPython: `type(list[int])`, `type(int|str)`).
         Object::SimpleNamespace(d) => {
             let dict = d.borrow();
+            // (An alias as `make_generic_alias` left it.)
+            if dict.len() == 4 && crate::object::alias_parts(&dict).is_some() {
+                return bt.generic_alias_.clone();
+            }
             // A small namespace (a generic alias's) answers from one walk
             // of its keys, with no hashing.
             if dict.len() <= 8 {
@@ -11028,13 +11032,30 @@ pub fn ensure_hashable(obj: &Object) -> Result<(), RuntimeError> {
         }
         // A PEP 604 union hashes as a frozenset of its args (CPython
         // `union_hash`), so an unhashable member propagates.
-        Object::SimpleNamespace(_) => {
+        Object::SimpleNamespace(d) => {
+            // (An alias as `make_generic_alias` left it, with no lookup.)
+            if let Some(p) = crate::object::alias_parts(&d.borrow()) {
+                ensure_hashable(p.origin)?;
+                return ensure_hashable(p.args);
+            }
             if let Some(args) = crate::is_pep604_union(obj) {
                 for a in &args {
                     ensure_hashable(a)?;
                 }
+                return Ok(());
             }
-            return Ok(());
+            let d = d.borrow();
+            let get = |name| d.get(&crate::object::StrKey(name));
+            match (get("__origin__"), get("__args__")) {
+                // A generic alias hashes as its origin and arguments.
+                (Some(origin), Some(args)) => {
+                    ensure_hashable(origin)?;
+                    return ensure_hashable(args);
+                }
+                _ if get("__weavepy_typevar__").is_some() => return Ok(()),
+                // (A `SimpleNamespace` compares by value and can change.)
+                _ => "types.SimpleNamespace",
+            }
         }
         // An instance whose class carries the `__hash__ = None`
         // anti-registration marker (explicit, or implicit from defining

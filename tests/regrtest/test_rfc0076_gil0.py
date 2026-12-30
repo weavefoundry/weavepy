@@ -143,6 +143,142 @@ class FreeThreadedExecutionTests(unittest.TestCase):
             assert all(r == 4950 for r in rs), rs
         """)
 
+    def test_threads_started_by_warm_code(self):
+        # The mode takes effect as the first thread starts, here with code
+        # that has run often enough to be compiled on the stack.
+        self.check("""
+            import sys, threading
+
+            class Box:
+                def __init__(self, x):
+                    self.x = x
+                def get(self):
+                    return self.x
+
+            def work(n, out):
+                d = {}
+                t = 0
+                for i in range(n):
+                    b = Box(i)
+                    t += b.get()
+                    d[i % 7] = d.get(i % 7, 0) + 1
+                out.append((t, sum(d.values())))
+
+            def nested(depth, n, start, out):
+                # Starts its thread in the middle of a loop, deep down.
+                total = 0
+                for i in range(n):
+                    total += i
+                    if depth and i == n // 2:
+                        total += nested(depth - 1, n, start, out)
+                    elif not depth and start and i == n // 2:
+                        t = threading.Thread(target=work, args=(n, out))
+                        t.start()
+                        start.append(t)
+                return total
+
+            def resumes(n, start, out):
+                for i in range(n):
+                    if start and i == n // 2:
+                        t = threading.Thread(target=work, args=(n, out))
+                        t.start()
+                        start.append(t)
+                    yield i
+
+            n = 3000
+            want = sum(range(n))
+            for _ in range(100):
+                assert nested(3, 100, [], []) == 4 * sum(range(100))
+                assert sum(resumes(100, [], [])) == sum(range(100))
+                out = []
+                work(100, out)
+                assert out == [(4950, 100)]
+            for _ in range(5):
+                assert not sys._is_gil_enabled()
+                start, out = [None], []
+                assert nested(3, n, start, out) == 4 * want
+                assert sum(resumes(n, start, out)) == want
+                more = [threading.Thread(target=work, args=(n, out))
+                        for _ in range(3)]
+                for t in more:
+                    t.start()
+                assert nested(3, n, [], out) == 4 * want
+                for t in more + start[1:]:
+                    t.join()
+                assert not sys._is_gil_enabled()
+                assert out == [(want, n)] * 5, out
+                # One thread again.
+                assert nested(3, n, [], out) == 4 * want
+        """)
+
+    def test_a_thread_that_outlives_the_loop(self):
+        self.check("""
+            import threading
+            go = threading.Event()
+            shared = {"n": 0, "stop": False}
+
+            def spin():
+                go.set()
+                while not shared["stop"]:
+                    shared["n"] += 1
+
+            def wait():
+                k = 0
+                while shared["n"] < 100:
+                    k += 1
+                return k
+
+            def warm(n):
+                s = 0
+                for i in range(n):
+                    s += i
+                return s
+
+            warm(100000)
+            t = threading.Thread(target=spin, daemon=True)
+            t.start()
+            go.wait()
+            assert wait() >= 0
+            assert warm(20000) == 199990000
+            shared["stop"] = True
+            t.join()
+            assert warm(100000) == 4999950000
+        """)
+
+    def test_monitoring_goes_on(self):
+        self.check("""
+            import sys, threading
+            mon = sys.monitoring
+            calls = []
+
+            def f(x):
+                return x + 1
+
+            def many(n):
+                t = 0
+                for i in range(n):
+                    t = f(t)
+                return t
+
+            many(1000)
+            mon.use_tool_id(3, "t")
+            mon.register_callback(
+                3, mon.events.PY_START,
+                lambda code, at: calls.append(code.co_name))
+            mon.set_events(3, mon.events.PY_START)
+            many(10)
+            assert calls.count("f") == 10, calls
+            t = threading.Thread(target=many, args=(10,))
+            t.start()
+            t.join()
+            assert calls.count("f") == 20, calls.count("f")
+            many(10)
+            mon.set_events(3, 0)
+            many(10)
+            assert calls.count("f") == 30, calls.count("f")
+            mon.free_tool_id(3)
+        """)
+
 
 def extension_fixture_dir():
     """Directory containing the `_smalltest.so` single-phase C fixture

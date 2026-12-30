@@ -93,8 +93,15 @@ plumbing in `crates/weavepy-capi/src/pep741.rs` (forwarded as the
 `GilState::acquire`/`try_acquire`: under `free_threading_enabled()`
 they hand out a `lock_free` `GilGuard` that holds no lock and skips
 the holder/depth bookkeeping, `GilGuard::allow_threads` and
-`maybe_yield_gil` short-circuit, and the tier-2 JIT pins execution to
-tiers 0/1 for the whole run (`JitState::new`). `sys._is_gil_enabled()`
+`maybe_yield_gil` short-circuit, and execution is pinned to tiers 0/1.
+All of this takes effect as the second thread comes
+(`gil::second_thread_comes`, called before a worker is spawned and when
+a thread that the VM didn't start first takes the GIL). Until then, and
+again once the last worker has been joined (`gil::threads_are_gone`),
+the one thread holds the GIL, and the compilers, the core loop, and
+plain reference counts work as they do by default.
+`hot_gates::THREADS_FREE` makes compiled code that is on the stack
+leave at its next look at the gates. `sys._is_gil_enabled()`
 reports truthfully, the CLI accepts `-X gil=0` / `PYTHON_GIL=0`
 (xoption beats env; `PYTHON_GIL=0` marks the mode *forced*), and the
 `Py_mod_gil` contract is applied at extension import in
@@ -307,7 +314,9 @@ Per the RFC 0076 WS11 charter, one discipline per class:
 
 ## 4. The JIT posture
 
-**Tier-2 native entry is disabled under `gil=0` in this wave.** The
+**Native entry is disabled while threads run without the GIL.** (With
+one thread, a process under `gil=0` compiles as any other: see section
+2.) The
 precedent is CPython 3.13t disabling its specializing interpreter; the
 grounds are in the code:
 
@@ -330,9 +339,9 @@ grounds are in the code:
   CAS-published (§3.3). The `jit_hint` fast-out and hot-counter paths
   are per-thread already.
 
-Gate wiring: the tier-2 entry check gains one relaxed
-`gil::free_threading_enabled()` load, false in default mode, so the
-default-mode bench envelope is untouched.
+Gate wiring: compiled code of either tier looks at the `hot_gates` word
+as it is, for pending work; the `THREADS_FREE` bit keeps it raised, so
+the default-mode bench envelope is untouched.
 
 ## 5. The extension contract
 
@@ -362,7 +371,7 @@ CPython 3.13t's contract, adopted verbatim (RFC 0076 WS11):
   `PyInitConfig_SetInt("gil", 0)` for embedders — `pep741.rs` records
   the option and forwards it as the `gil=0` xoption, one source of
   truth with the CLI; `PyConfig_GetInt("gil")` reads back
-  `!free_threading_enabled()` at runtime.
+  `gil_enabled()` at runtime.
 - **Out of scope, stated**: a `Py_GIL_DISABLED` ABI tag and `cp313t`-
   analog wheels (the object layout does not change, so a second ABI
   would be ceremony), and per-interpreter GILs (the RFC 0075 own-GIL

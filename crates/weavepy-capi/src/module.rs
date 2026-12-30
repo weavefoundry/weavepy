@@ -110,6 +110,7 @@ impl MethodEntry {
                 weavepy_vm::descr_registry::register_module(&obj, intern_module_name(&m.name));
             }
         }
+        weavepy_vm::descr_registry::set_builtin_self(&obj, module.clone());
         self.register_live_doc(&obj, Some(module));
         obj
     }
@@ -1339,7 +1340,7 @@ pub const PY_MOD_LAST_SLOT: c_int = 4;
 /// and a `RuntimeWarning` names the module (CPython 3.13t wording).
 /// Single-phase modules can never declare, so they always trigger this.
 pub(crate) fn note_extension_gil_declaration(full_name: &str, declares_gil_not_used: bool) {
-    if declares_gil_not_used || !weavepy_vm::gil::free_threading_enabled() {
+    if declares_gil_not_used || weavepy_vm::gil::gil_enabled() {
         return;
     }
     let warn = weavepy_vm::gil::reenable_gil_for_extension();
@@ -2325,14 +2326,14 @@ fn note_method_def(obj: &Object, ml: usize, self_obj: Option<Object>) {
 
 /// `PyCFunction_NewEx(ml, self, module)` — build a builtin function/method
 /// object from a single `PyMethodDef`, binding `self` (NULL → unbound). The
-/// `module` owner is informational under WeavePy's model. Used by
+/// function's `__module__` is `module`, usually a name. Used by
 /// [`crate::wave5_pandas::PyCMethod_New`] and any method-table install that
 /// reaches for the public constructor.
 #[no_mangle]
 pub unsafe extern "C" fn PyCFunction_NewEx(
     ml: *mut PyMethodDef,
     self_: *mut PyObject,
-    _module: *mut PyObject,
+    module: *mut PyObject,
 ) -> *mut PyObject {
     if ml.is_null() {
         crate::errors::set_type_error("PyCFunction_NewEx: method def is NULL");
@@ -2352,6 +2353,23 @@ pub unsafe extern "C" fn PyCFunction_NewEx(
         Some(unsafe { crate::object::clone_object(self_) })
     };
     let callable = wrap_c_function(name, entry.ml_meth, entry.ml_flags, self_obj.clone());
+    // (What pickle finds the function by, as PyO3's `pydantic_core.to_json`.)
+    let owner = if module.is_null() {
+        Object::None
+    } else {
+        unsafe { crate::object::clone_object(module) }
+    };
+    match &owner {
+        Object::Str(m) => {
+            weavepy_vm::descr_registry::register_module(&callable, intern_module_name(m));
+        }
+        _ => {
+            weavepy_vm::descr_registry::set_builtin_module(&callable, owner);
+        }
+    }
+    if let Some(of) = &self_obj {
+        weavepy_vm::descr_registry::set_builtin_self(&callable, of.clone());
+    }
     if let Some(key) = cfunc_extra_key(&callable) {
         CFUNC_EXTRAS.with(|t| {
             t.borrow_mut().insert(

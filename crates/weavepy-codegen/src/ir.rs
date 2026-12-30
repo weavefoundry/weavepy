@@ -2,6 +2,8 @@
 //! parameters, the subset of Cranelift's IR that the frame JIT lowers to,
 //! under Cranelift's names.
 
+use crate::table::Table;
+use smallvec::SmallVec;
 use std::fmt;
 
 /// A value's type.
@@ -475,10 +477,13 @@ pub(crate) struct ValueData {
     pub def: ValueDef,
 }
 
+/// (The lists are in the block itself up to the lengths nearly all have:
+/// a function has thousands of blocks, and a heap block for each list of
+/// each was a quarter of a compile.)
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BlockData {
-    pub params: Vec<Value>,
-    pub insts: Vec<Inst>,
+    pub params: SmallVec<[Value; 4]>,
+    pub insts: SmallVec<[Inst; 8]>,
     pub cold: bool,
     /// Whether the block is in the layout (switched to at least once).
     pub inserted: bool,
@@ -487,13 +492,13 @@ pub(crate) struct BlockData {
 /// A function's values, instructions and blocks.
 #[derive(Clone, Debug, Default)]
 pub struct DataFlowGraph {
-    pub(crate) values: Vec<ValueData>,
-    pub(crate) insts: Vec<InstData>,
-    pub(crate) blocks: Vec<BlockData>,
+    pub(crate) values: Table<ValueData>,
+    pub(crate) insts: Table<InstData>,
+    pub(crate) blocks: Table<BlockData>,
     pub(crate) sigs: Vec<Signature>,
     pub(crate) tables: Vec<JumpTableData>,
     /// Instruction operands, results and branch arguments.
-    pub(crate) pool: Vec<Value>,
+    pub(crate) pool: Table<Value>,
     pub(crate) stack_slots: Vec<StackSlotData>,
     pub(crate) funcs: Vec<ExtFuncData>,
 }

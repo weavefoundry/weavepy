@@ -30,8 +30,22 @@ struct Method {
     /// (So that no other name is there.)
     _name: Object,
     /// The function, which the class holds while it has this version.
-    /// `None` for a name that a call has to look at the object for.
-    found: Option<(*const BuiltinFn, LeafBody)>,
+    found: Found,
+}
+
+/// The words of a value that something else holds.
+type Words = std::mem::MaybeUninit<[u64; size_of::<Object>() / 8]>;
+const _: () = assert!(size_of::<Words>() == size_of::<Object>() && align_of::<Object>() <= 8);
+
+/// A function that a class has under a name.
+#[derive(Clone, Copy)]
+enum Found {
+    /// A native one, and what of it runs no Python code.
+    Native(*const BuiltinFn, LeafBody),
+    /// One written in Python: the words of the value that the class holds.
+    Python(Words),
+    /// A call has to look at the object for it.
+    Ask,
 }
 
 /// What is known of a function.
@@ -147,10 +161,12 @@ fn method_of(
     inst: &PyInstance,
     key: usize,
     name: impl FnOnce() -> Object,
-    find: impl FnOnce() -> Option<Rc<BuiltinFn>>,
+    find: impl FnOnce() -> Option<Object>,
     recv: &Object,
-) -> Option<(*const BuiltinFn, LeafBody)> {
-    let tables = TABLES.alone()?;
+) -> Found {
+    let Some(tables) = TABLES.alone() else {
+        return Found::Ask;
+    };
     let (at, version) =
         inst.with_cls(|class| (Rc::as_ptr(class) as usize, class.attr_version.stamp()));
     let slot = ((at >> 4) ^ (at >> 11) ^ (key >> 4) ^ (key << 2)) % METHODS;
@@ -161,8 +177,16 @@ fn method_of(
             return m.found;
         }
     }
-    let found = find()
-        .and_then(|b| LeafBody::of(&b, Some(recv)).map(|body| (std::ptr::from_ref(&*b), body)));
+    let found = match find() {
+        Some(Object::Builtin(b)) => LeafBody::of(&b, Some(recv)).map_or(Found::Ask, |body| {
+            Found::Native(std::ptr::from_ref(&*b), body)
+        }),
+        // SAFETY: a second handle that is never dropped.
+        Some(f @ Object::Function(_)) => {
+            Found::Python(unsafe { std::ptr::read(std::ptr::from_ref(&f).cast()) })
+        }
+        _ => Found::Ask,
+    };
     let entry = Method {
         class: at,
         version,
@@ -176,8 +200,8 @@ fn method_of(
 }
 
 /// `receiver.name(*args)`, `receiver` an instance of a class of Python's whose
-/// method is a native one that runs no Python code (`deque.append`). `None`,
-/// with nothing done, for any other.
+/// method is a native one that runs no Python code (`deque.append`), or one
+/// written in Python. `None`, with nothing done, for any other.
 ///
 /// # Safety
 /// `receiver` must be live, and `args` hold `nargs` live pointers.
@@ -195,23 +219,36 @@ pub(crate) unsafe fn call_method(
     let Object::Instance(inst) = recv else {
         return None;
     };
-    let (b, body) = method_of(
+    let found = method_of(
         inst,
         text.as_ptr() as usize,
         || name.clone(),
-        || match Interpreter::method_quick(recv, name) {
-            Some(Object::Builtin(b)) => Some(b),
-            _ => None,
-        },
+        || Interpreter::method_quick(recv, name),
         recv,
-    )?;
+    );
     // (What depends on the object and not on its class.)
-    if !Interpreter::method_unhidden(inst, text) {
+    if matches!(found, Found::Ask) || !Interpreter::method_unhidden(inst, text) {
         return None;
     }
-    // SAFETY: the class has the version that it was found for, and holds it;
-    // nothing that the body does can change a class.
-    unsafe { run(&*b, body, Some(recv), args, nargs) }
+    match found {
+        // SAFETY: the class has the version that it was found for, and holds
+        // it; nothing that the body does can change a class.
+        Found::Native(b, body) => unsafe { run(&*b, body, Some(recv), args, nargs) },
+        Found::Python(f) => {
+            // SAFETY: as above, and the call takes its own reference before
+            // it runs what could change one.
+            let f = unsafe { &*f.as_ptr().cast::<Object>() };
+            let recv = recv.clone();
+            let arg = |k| unsafe { crate::object::clone_object(*args.add(k)) };
+            let result = crate::vectorcall::call_vm(f, Some(&recv), nargs, &[], arg);
+            unsafe {
+                crate::vectorcall::sync_sizes(&receiver, 1);
+                crate::vectorcall::sync_sizes(args, nargs);
+            }
+            Some(result)
+        }
+        Found::Ask => None,
+    }
 }
 
 /// `len(o)`, `o` an instance of a class of Python's whose `__len__` is native
@@ -225,16 +262,19 @@ pub(crate) unsafe fn length(o: *mut PyObject) -> Option<isize> {
     let Object::Instance(inst) = recv else {
         return None;
     };
-    let (b, body) = method_of(
+    let found = method_of(
         inst,
         LEN,
         || Object::None,
         || match inst.with_cls(|class| class.lookup("__len__")) {
-            Some(Object::Builtin(b)) if inst.native.get().is_none() => Some(b),
+            Some(b @ Object::Builtin(_)) if inst.native.get().is_none() => Some(b),
             _ => None,
         },
         recv,
-    )?;
+    );
+    let Found::Native(b, body) = found else {
+        return None;
+    };
     if inst.native.get().is_some() {
         return None;
     }

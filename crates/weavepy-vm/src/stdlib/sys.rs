@@ -417,7 +417,7 @@ pub fn build_with_state(
         d.insert(
             DictKey(Object::from_static("_is_gil_enabled")),
             builtin("_is_gil_enabled", |_| {
-                Ok(Object::Bool(!crate::gil::free_threading_enabled()))
+                Ok(Object::Bool(crate::gil::gil_enabled()))
             }),
         );
         // The configured CPU count (`-X cpu_count`), `-1` when unset.

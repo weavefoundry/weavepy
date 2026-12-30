@@ -4850,6 +4850,13 @@ impl<'a> LeafProbe<'a> {
             // A float but a NaN, which hashes by identity (an `int` of
             // equal value marks the probe foreign, as above).
             Object::Float(f) if !f.is_nan() => py_hash_double(*f),
+            // A generic alias whose parts hash and compare natively
+            // (`dict[str, int]`).
+            Object::SimpleNamespace(d) if leaf_alias(d, 0) => {
+                let d = d.try_borrow().ok()?;
+                let hash = alias_hash(&alias_parts(&d)?);
+                hash
+            }
             // Kinds that hash and compare by identity alone.
             Object::Function(_)
             | Object::Generator(_)
@@ -4949,6 +4956,7 @@ pub(crate) fn int_order_value(o: &Object) -> Option<i64> {
 /// [`int_like_value`] instance, or a (shallowly nested) tuple of those.
 fn leaf_tuple_item(o: &Object, depth: u32) -> bool {
     match o {
+        Object::SimpleNamespace(d) => depth < 3 && leaf_alias(d, depth + 1),
         Object::Int(_)
         | Object::Long(_)
         | Object::Str(_)
@@ -4968,6 +4976,79 @@ fn leaf_tuple_item(o: &Object, depth: u32) -> bool {
         Object::Tuple(t) => depth < 3 && t.iter().all(|x| leaf_tuple_item(x, depth + 1)),
         _ => false,
     }
+}
+
+/// What a generic alias (`dict[str, int]`, which a namespace holds)
+/// compares and hashes by, as CPython's `ga_richcompare` and `ga_hash` do:
+/// its origin, its arguments, and whether it's an unpacked one
+/// (`*tuple[int]`).
+pub(crate) struct AliasParts<'a> {
+    pub(crate) origin: &'a Object,
+    pub(crate) args: &'a Object,
+    pub(crate) unpacked: bool,
+}
+
+/// The parts of the alias whose namespace is `d`, read where
+/// `make_generic_alias` puts them, with no lookup. `None` for any other
+/// namespace, or an alias made another way.
+#[inline]
+pub(crate) fn alias_parts(d: &DictData) -> Option<AliasParts<'_>> {
+    let at = |i: usize, name: &str| match d.get_index(i) {
+        Some((DictKey(Object::Str(k)), v)) if **k == *name => Some(v),
+        _ => None,
+    };
+    Some(AliasParts {
+        origin: at(0, "__origin__")?,
+        args: at(1, "__args__")?,
+        unpacked: matches!(at(3, "__unpacked__")?, Object::Bool(true)),
+    })
+}
+
+/// The hash of an alias of these parts (`ga_hash`).
+fn alias_hash(p: &AliasParts<'_>) -> i64 {
+    let hash = |o: &Object| py_hash_value(o).unwrap_or_else(|| identity_hash(o));
+    match hash(p.origin) ^ hash(p.args) {
+        -1 => -2,
+        h => h,
+    }
+}
+
+/// Whether the alias whose namespace is `d` hashes and compares natively:
+/// of a class that does so by identity, over arguments that
+/// [`leaf_tuple_item`] takes.
+fn leaf_alias(d: &RefCell<DictData>, depth: u32) -> bool {
+    d.try_borrow().is_ok_and(|d| {
+        alias_parts(&d).is_some_and(|p| {
+            leaf_tuple_item(p.origin, depth)
+                && matches!(p.args, Object::Tuple(t)
+                    if t.iter().all(|x| leaf_tuple_item(x, depth)))
+        })
+    })
+}
+
+/// Equality of two aliases as [`leaf_tuples_eq`] decides it.
+fn leaf_aliases_eq(
+    a: &Rc<RefCell<DictData>>,
+    b: &Rc<RefCell<DictData>>,
+    depth: u32,
+) -> Option<bool> {
+    if Rc::ptr_eq(a, b) {
+        return Some(true);
+    }
+    let (a, b) = (a.try_borrow().ok()?, b.try_borrow().ok()?);
+    let (p, q) = (alias_parts(&a)?, alias_parts(&b)?);
+    let (Object::Tuple(x), Object::Tuple(y)) = (p.args, q.args) else {
+        return None;
+    };
+    if p.unpacked != q.unpacked || x.len() != y.len() {
+        return Some(false);
+    }
+    let origins = leaf_tuples_eq(
+        std::slice::from_ref(p.origin),
+        std::slice::from_ref(q.origin),
+        depth,
+    )?;
+    Some(origins && leaf_tuples_eq(x, y, depth)?)
 }
 
 /// Whether two floats are one key: by value, or one NaN by its identity
@@ -5012,6 +5093,9 @@ fn leaf_tuples_eq(a: &[Object], b: &[Object], depth: u32) -> Option<bool> {
             }
             (Object::Tuple(p), Object::Tuple(q)) if depth < 3 => {
                 p.len() == q.len() && leaf_tuples_eq(p, q, depth + 1)?
+            }
+            (Object::SimpleNamespace(p), Object::SimpleNamespace(q)) if depth < 3 => {
+                leaf_aliases_eq(p, q, depth + 1)?
             }
             // (An `int`-like instance inside a tuple equals only itself
             // here: the native `lru_cache` trusts a native match not to be
@@ -5161,6 +5245,15 @@ impl LeafProbe<'_> {
             // (an equal `True` or `1.0`, say) may need Python's equality.
             (Object::Tuple(a), Object::Tuple(b)) if a.len() == b.len() => {
                 match leaf_tuples_eq(a, b, 0) {
+                    Some(equal) => equal,
+                    None => {
+                        self.foreign.set(true);
+                        false
+                    }
+                }
+            }
+            (Object::SimpleNamespace(a), Object::SimpleNamespace(b)) => {
+                match leaf_aliases_eq(a, b, 0) {
                     Some(equal) => equal,
                     None => {
                         self.foreign.set(true);
@@ -6445,6 +6538,8 @@ pub fn quiet_hash(key: &Object) -> Option<i64> {
             let interp = unsafe { &*crate::vm_singletons::current_interpreter_ptr()? };
             interp.leaf_instance_hash(key)
         }
+        // (A union of plain classes, `int | None`.)
+        Object::SimpleNamespace(_) => crate::plain_class_union_hash(key),
         Object::FrozenSet(_) => py_hash_value(key),
         Object::Tuple(items) => {
             if let Some(hash) = items.cached_hash() {
@@ -16188,6 +16283,11 @@ impl Object {
             (Object::SimpleNamespace(a), Object::SimpleNamespace(b)) => {
                 Rc::ptr_eq(a, b) || {
                     let (a, b) = (a.borrow(), b.borrow());
+                    if let (Some(p), Some(q)) = (alias_parts(&a), alias_parts(&b)) {
+                        return p.unpacked == q.unpacked
+                            && (p.origin.is_same(q.origin) || p.origin.eq_value(q.origin))
+                            && (p.args.is_same(q.args) || p.args.eq_value(q.args));
+                    }
                     a.len() == b.len()
                         && a.iter()
                             .all(|(k, v)| b.get(k).is_some_and(|w| v.is_same(w) || v.eq_value(w)))
@@ -18991,6 +19091,9 @@ pub(crate) fn identity_hash(obj: &Object) -> i64 {
         // Callable[[int], int]}` dedups. Plain namespaces keep identity.
         Object::SimpleNamespace(r) => {
             let d = r.borrow();
+            if let Some(p) = alias_parts(&d) {
+                return alias_hash(&p);
+            }
             let is_union = d
                 .get(&DictKey(Object::from_static("__is_pep604_union__")))
                 .is_some();
@@ -18998,17 +19101,15 @@ pub(crate) fn identity_hash(obj: &Object) -> i64 {
             let args = d.get(&DictKey(Object::from_static("__args__")));
             if is_union {
                 // CPython `union_hash`: hash of the frozenset of args, so
-                // `int | str` and `str | int` collide as required by `==`.
-                let mut acc: i64 = 0;
-                if let Some(Object::Tuple(items)) = args {
-                    for it in items.iter() {
-                        acc ^= py_hash_value(it).unwrap_or_else(|| identity_hash(it));
-                    }
-                }
-                if acc == -1 {
-                    -2
-                } else {
-                    acc
+                // `int | str` and `str | int` collide as required by `==`
+                // (as `Interpreter::do_hash_call` computes it).
+                match args {
+                    Some(Object::Tuple(items)) => frozenset_style_hash(
+                        items
+                            .iter()
+                            .map(|it| py_hash_value(it).unwrap_or_else(|| identity_hash(it))),
+                    ),
+                    _ => 0,
                 }
             } else if let (Some(origin), Some(args)) = (origin, args) {
                 let h1 = py_hash_value(origin).unwrap_or_else(|| identity_hash(origin));

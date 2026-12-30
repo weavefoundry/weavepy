@@ -5577,7 +5577,7 @@ impl Interpreter {
                 self.fuse_off = obs.any;
                 // A frame object of this activation doesn't keep the loops
                 // off: it reads `lasti` from the shell (see `PyFrame::live`).
-                loop_quiet = !quiet_off && crate::hot_gates::load() == 0 && !obs.any;
+                loop_quiet = !quiet_off && crate::hot_gates::pending() == 0 && !obs.any;
             }
             // The leaf burst: while the loop is quiet, run the straight
             // run of leaf instructions at `frame.pc` in one tight loop
@@ -5586,7 +5586,7 @@ impl Interpreter {
             // all.
             let burst_ok = self.burst_on
                 && !crate::specialize::stats_enabled()
-                && !crate::gil::free_threading_enabled();
+                && lgen & u64::from(crate::hot_gates::THREADS_FREE) == 0;
             let cur_pc: usize;
             let mut instruction_ran = false;
             let stepped = if let Some((stepped, at)) = pending.take() {
@@ -6000,10 +6000,16 @@ impl Interpreter {
                     // instruction resolves, with `(code, source_offset,
                     // dest_offset)`. `frame.pc` already points at the
                     // resolved destination (fall-through or target).
-                    let bj_mask = crate::trace::event_mask(crate::trace::EVENT_BRANCH_LEFT)
-                        | crate::trace::event_mask(crate::trace::EVENT_BRANCH_RIGHT)
-                        | crate::trace::event_mask(crate::trace::EVENT_JUMP);
-                    if instruction_ran && obs.mon_mask & bj_mask != 0 && !is_gen_bootstrap {
+                    let bj_mask = || {
+                        crate::trace::event_mask(crate::trace::EVENT_BRANCH_LEFT)
+                            | crate::trace::event_mask(crate::trace::EVENT_BRANCH_RIGHT)
+                            | crate::trace::event_mask(crate::trace::EVENT_JUMP)
+                    };
+                    if obs.mon_mask != 0
+                        && instruction_ran
+                        && obs.mon_mask & bj_mask() != 0
+                        && !is_gen_bootstrap
+                    {
                         let op = frame.code.instructions.get(cur_pc).map(|i| i.op);
                         // 3.14 split BRANCH: the taken side of a
                         // conditional jump and loop exhaustion fire
@@ -6694,7 +6700,7 @@ impl Interpreter {
             if starts.get(pc) != Some(&false)
                 || prev_pc.is_some_and(|p| p >= pc)
                 || self.gil_countdown <= 1
-                || crate::hot_gates::load() != 0
+                || crate::hot_gates::pending() != 0
                 || crate::hot_gates::loop_gen() != gen
                 || py_frame.trace_opcodes.get()
             {
@@ -30319,11 +30325,14 @@ impl Interpreter {
         };
         // The site's inline cache takes the slot shape too, as the full
         // handler's specialization would: the frameless evaluators read
-        // the member through it.
-        if !matches!(
-            code.caches.get(pc as u32),
-            weavepy_compiler::InlineCache::LoadAttrSlot { ver: v, .. } if v == ver
-        ) {
+        // the member through it. (Not for a class with a `__getattr__`,
+        // whose slot reads the cache doesn't take.)
+        if !cls.dunder(crate::types::Dunder::GetAttr).present()
+            && !matches!(
+                code.caches.get(pc as u32),
+                weavepy_compiler::InlineCache::LoadAttrSlot { ver: v, .. } if v == ver
+            )
+        {
             if let Some(name) = code.names.get(name_idx as usize) {
                 let ic = specialize::attempt_specialize_load_attr(recv, name);
                 if matches!(ic, weavepy_compiler::InlineCache::LoadAttrSlot { .. }) {
@@ -34900,6 +34909,19 @@ impl Interpreter {
                 if name == "__class__" =>
             {
                 Some(Object::Type(crate::builtins::class_of(recv)))
+            }
+            // A namespace's own entry (an alias's `__args__`, a union's
+            // `__origin__`, a `SimpleNamespace`'s field): the full read's
+            // first answers.
+            Object::SimpleNamespace(d) => {
+                let own = d.try_borrow().ok()?;
+                match own.get(&crate::object::StrKey(name)) {
+                    Some(v) => Some(Self::clone_operand(v)),
+                    None => {
+                        drop(own);
+                        crate::union_computed_attr(recv, name)
+                    }
+                }
             }
             _ => self.leaf_plain_attr_value_rest(recv, name),
         }
@@ -39749,6 +39771,13 @@ impl Interpreter {
             _ => false,
         };
         // (A builtin function's `__eq__` knows only builtin functions.)
+        // (A generic alias, a union or a `SimpleNamespace` equals only
+        // another of its kind.)
+        let namespace = |o: &Object| matches!(o, Object::SimpleNamespace(_));
+        if namespace(x) && namespace(item) {
+            return plain_compare_at(x, item, CompareKind::Eq, 1);
+        }
+        let identity = |o: &Object| identity(o) || namespace(o);
         let default_eq = |o: &Object| {
             identity(o)
                 || scalar(o)
@@ -56937,6 +56966,9 @@ impl Interpreter {
                 // their receiver via `BoundMethod`, and other builtins have
                 // no `__self__`.
                 "__self__" => {
+                    if let Some(v) = crate::descr_registry::builtin_self_value(obj) {
+                        return Ok(v);
+                    }
                     if builtin_text_signature_for(obj, b.name)
                         .is_some_and(|s| s.starts_with("($module"))
                     {
@@ -58357,6 +58389,16 @@ impl Interpreter {
     ) -> Result<Object, RuntimeError> {
         let meta = ty.metaclass_or_type();
         let plain_meta = Rc::ptr_eq(&meta, &builtin_types().type_);
+        // A name that neither the class nor its metaclass supplies, which
+        // the metaclass's Python `__getattr__` answers: asked at once, with
+        // no `AttributeError` built for it to replace.
+        if !plain_meta {
+            if let Some(Object::Function(hook)) = meta.lookup("__getattr__") {
+                if type_default_lookup_misses(ty, &meta, name) {
+                    return self.call_dunder_function(hook, &[obj.clone(), Object::from_str(name)]);
+                }
+            }
+        }
         let result = if plain_meta {
             self.load_attr_type(ty, name)
         } else if let Some(getattribute) = self.user_getattribute(&meta) {
@@ -65456,25 +65498,40 @@ impl Interpreter {
     /// The value that `inst`, an instance of a class that Python code made,
     /// holds itself as its attribute `name`, where an earlier read has
     /// remembered the place (see [`Self::leaf_getattr_parts`]) and no
-    /// descriptor of the class comes first. Runs no code.
+    /// descriptor of the class comes first; or that it has no such attribute,
+    /// `Some(None)`. Runs no code.
     #[inline]
-    pub fn attr_in_place<'a>(inst: &'a PyInstance, name: &str) -> Option<&'a Object> {
+    pub fn attr_in_place<'a>(inst: &'a PyInstance, name: &str) -> Option<Option<&'a Object>> {
         if name.starts_with("__")
             || inst.native.get().is_some()
             || crate::object::exotic_str_keys_possible()
         {
             return None;
         }
-        let (kind, place) = instance_getattr_entry(inst.cls_raw(), name)?;
-        if !matches!(kind, InstGetattrClass::Nothing | InstGetattrClass::Shadowed)
-            || place == 0
-            || place == PLACE_NONE
-        {
+        let cls = inst.cls_raw();
+        let (kind, place, miss) = instance_getattr_found(cls, name)?;
+        if matches!(kind, InstGetattrClass::Slot) {
             return None;
         }
-        // SAFETY: a read that runs no code; the caller's reference to the
-        // instance lasts, and no code runs before the value is cloned.
-        unsafe { inst.split_field((place & !PLACE_STORES) as usize - 1) }
+        // (How many of the class's names come before this one.)
+        let before = if place == 0 || place == PLACE_NONE {
+            (miss as usize).checked_sub(1)?
+        } else {
+            let at = (place & !PLACE_STORES) as usize - 1;
+            // SAFETY: a read that runs no code; the caller's reference to the
+            // instance lasts, and no code runs before the value is cloned.
+            if let Some(v) = unsafe { inst.split_field(at) } {
+                return Some(Some(v));
+            }
+            at
+        };
+        // An instance with no more values than those, of a class that has
+        // nothing under the name, lacks it.
+        // SAFETY: as above.
+        (matches!(kind, InstGetattrClass::Nothing)
+            && unsafe { inst.split_len() }.is_some_and(|len| len <= before)
+            && !cls.dunder(crate::types::Dunder::GetAttr).present())
+        .then_some(None)
     }
 
     /// Whether the metaclass of `cls`, one that Python code made, has a part in
@@ -67881,6 +67938,11 @@ impl Interpreter {
         item: &Object,
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<bool, RuntimeError> {
+        if matches!(container, Object::List(_) | Object::Tuple(_)) {
+            if let Some(found) = self.seq_contains_leaf(container, item) {
+                return Ok(found);
+            }
+        }
         // Object-backed `mappingproxy`: delegate wholesale (the
         // wrapped mapping's own `__contains__` must win).
         let container: Object = if let Object::MappingProxyObj(inner) = container {
@@ -74077,6 +74139,15 @@ impl Interpreter {
                 }
             }
         }
+        // An instance against an object of another kind, whose methods
+        // settle it in place (`alias == list` of `typing`'s aliases).
+        if matches!(op, CompareKind::Eq)
+            && matches!(a, Object::Instance(_)) != matches!(b, Object::Instance(_))
+        {
+            if let Some(eq) = self.leaf_eq(a, b) {
+                return Ok(eq);
+            }
+        }
         // A plain instance's pure-leaf comparison method, evaluated in
         // place (`min`/`max`, `in` and `list.index` over a class's
         // instances), ahead of the protocol's lookups and call layers.
@@ -74714,6 +74785,41 @@ impl Interpreter {
         self.leaf_compare_target(&Self::compare_dunder_target(a, b, op)?, a, b)
     }
 
+    /// `a == b` of two objects that aren't one, at least one a plain
+    /// instance, where each side's `__eq__` is a warm pure leaf or one that
+    /// declines the pair (`object`'s, or a builtin type's): CPython's
+    /// `do_richcompare`, `a`'s method, then `b`'s reflected one, then
+    /// identity. `None` (nothing run that matters: a leaf has no effects)
+    /// for anything else.
+    pub(crate) fn leaf_eq(&self, a: &Object, b: &Object) -> Option<bool> {
+        // One side's method: its answer, or `None` for `NotImplemented`.
+        let ask = |x: &Object, y: &Object| -> Option<Option<bool>> {
+            let Some(f) = Self::compare_instance_dunder(x, y, CompareKind::Eq) else {
+                return eq_class(x).map(|_| None);
+            };
+            // SAFETY: GIL-serialized raw read of the function's code cell.
+            let code = unsafe { &*f.code.as_ptr() };
+            if code.arg_count != 2
+                || !crate::code_is_pure_leaf(code)
+                || !crate::pure_leaf_warm(code)
+                || crate::recursion::current_depth() >= crate::recursion::recursion_limit()
+            {
+                return None;
+            }
+            let ptrs = [std::ptr::from_ref(x), std::ptr::from_ref(y)];
+            match self.pure_leaf_eval::<false, false>(code, &f, &ptrs)? {
+                Object::Bool(r) => Some(Some(r)),
+                v => crate::vm_singletons::is_not_implemented(&v).then_some(None),
+            }
+        };
+        match ask(a, b) {
+            Some(Some(eq)) => Some(eq),
+            Some(None) => ask(b, a).map(|eq| eq.unwrap_or(false)),
+            // (`b` of a subclass of `a`'s class, whose method comes first.)
+            None => self.leaf_compare_dunder(a, b, CompareKind::Eq),
+        }
+    }
+
     /// [`Self::leaf_compare_dunder`] of the method `target` (see
     /// [`Self::compare_dunder_target`]).
     #[inline]
@@ -74818,13 +74924,8 @@ impl Interpreter {
                 return Some(true);
             }
             let eq = match (x, item) {
-                (Object::Instance(_), _) => self
-                    .leaf_compare_dunder(x, item, CompareKind::Eq)
-                    .or_else(|| plain_compare_at(x, item, CompareKind::Eq, 1))?,
-                // (A native item's `==` answers `NotImplemented` to an
-                // instance, whose reflected `__eq__` decides.)
-                (_, Object::Instance(_)) => self
-                    .leaf_compare_dunder(item, x, CompareKind::Eq)
+                (Object::Instance(_), _) | (_, Object::Instance(_)) => self
+                    .leaf_eq(x, item)
                     .or_else(|| plain_compare_at(x, item, CompareKind::Eq, 1))?,
                 _ => plain_compare_at(x, item, CompareKind::Eq, 1)?,
             };
@@ -74847,6 +74948,16 @@ impl Interpreter {
         globals: &Rc<RefCell<DictData>>,
         forward_ran: bool,
     ) -> Result<Object, RuntimeError> {
+        // `a`'s own method declined, and `b`'s class leaves the pair to
+        // identity.
+        if forward_ran
+            && matches!(op, CompareKind::Eq | CompareKind::NotEq)
+            && matches!(a, Object::Instance(i)
+                if i.native.get().is_none() && i.cls_raw().c_ext_ptr.get() == 0)
+            && eq_class(b).is_some()
+        {
+            return Ok(Object::Bool(a.is_same(b) == matches!(op, CompareKind::Eq)));
+        }
         // An object-backed `mappingproxy` compares as the wrapped mapping
         // (CPython `mappingproxy_richcompare` delegates unconditionally).
         if matches!(a, Object::MappingProxyObj(_)) || matches!(b, Object::MappingProxyObj(_)) {
@@ -88921,6 +89032,15 @@ impl Interpreter {
             _ => None,
         };
         found.filter(is_ext_method)
+    }
+
+    /// `obj.name = value` for an instance whose class was asked before: a store
+    /// at the place that was found then. `false`, with nothing done, for any
+    /// other. Runs no code.
+    #[inline]
+    pub fn set_attr_in_place(obj: &Object, name: &Object, value: &Object) -> bool {
+        matches!(obj, Object::Instance(_))
+            && Self::attr_builtin_quick(AttrBuiltin::Set, obj, name, Some(value)).is_some()
     }
 
     /// `obj.name = value` where that is a store in a plain instance, or one
@@ -104890,6 +105010,15 @@ fn type_miss_memo_ok(t: &TypeObject, name: &str) -> bool {
 /// without building the error (enum's class creation probes a few dozen
 /// such names).
 fn type_attr_certainly_missing(t: &Rc<TypeObject>, name: &str) -> bool {
+    let meta = t.metaclass_or_type();
+    !meta.dunder(crate::types::Dunder::GetAttr).present()
+        && type_default_lookup_misses(t, &meta, name)
+}
+
+/// [`type_attr_certainly_missing`] of a class whose metaclass is `meta`,
+/// whatever `__getattr__` that has: whether the default lookup ends in an
+/// `AttributeError` without running any code.
+fn type_default_lookup_misses(t: &Rc<TypeObject>, meta: &Rc<TypeObject>, name: &str) -> bool {
     use crate::types::Dunder;
     if name == "mro" || crate::capi_watchers::types_active() {
         return false;
@@ -104932,11 +105061,8 @@ fn type_attr_certainly_missing(t: &Rc<TypeObject>, name: &str) -> bool {
     {
         return false;
     }
-    let meta = t.metaclass_or_type();
     let getattribute = meta.dunder(Dunder::GetAttribute);
-    if !(getattribute.type_owner() || getattribute.object_owner())
-        || meta.dunder(Dunder::GetAttr).present()
-    {
+    if !(getattribute.type_owner() || getattribute.object_owner()) {
         return false;
     }
     if t.lookup(name).is_some() || meta.lookup(name).is_some() {
@@ -105089,13 +105215,38 @@ pub fn struct_attr(obj: &Object, name: &str) -> StructAttr {
     }
 }
 
-/// The version of the class of `obj`, an instance: a number that no other
+/// The version of the class of `obj`, an instance or one of those that
+/// [`misses_by_class`] takes: a number that no other
 /// class has, nor this one once anything about it has changed. Zero for none.
 pub fn class_stamp(obj: &Object) -> u64 {
     match obj {
         Object::Instance(inst) => inst.cls_raw().attr_version.get(),
+        _ if misses_by_class(obj) => builtins::class_of(obj).attr_version.get(),
         _ => 0,
     }
+}
+
+/// Whether an `AttributeError` for `obj` says no more of it than its class's
+/// name (see [`error::attribute_error_text`]), and nothing of it but its
+/// class and what it stores itself answers for its attributes: a function, or
+/// a value of a built-in type.
+pub fn misses_by_class(obj: &Object) -> bool {
+    matches!(
+        obj,
+        Object::Function(_)
+            | Object::Builtin(_)
+            | Object::Str(_)
+            | Object::Bytes(_)
+            | Object::Int(_)
+            | Object::Float(_)
+            | Object::Bool(_)
+            | Object::None
+            | Object::Tuple(_)
+            | Object::List(_)
+            | Object::Dict(_)
+            | Object::Set(_)
+            | Object::FrozenSet(_)
+    )
 }
 
 /// Give the `AttributeError` `exc` its `name` and `obj` (see
@@ -112006,12 +112157,14 @@ pub(crate) fn binop_dunders(op: BinOpKind) -> (&'static str, &'static str) {
 /// Whether `b`, the right operand of `a == b` or `a != b` with `a` a plain
 /// instance (no native payload), is a builtin scalar whose own comparison
 /// answers `NotImplemented` for `a` (an exact `int`, `bool`, `float` or
-/// `str`, or `None`): what CPython's fallback then settles by identity.
+/// `str`, or `None`), or any other object whose class leaves such a pair
+/// to identity (a class, a tuple, a plain instance): what CPython's
+/// fallback then settles by identity.
 pub(crate) fn compare_scalar_declines(b: &Object) -> bool {
     matches!(
         b,
         Object::Int(_) | Object::Bool(_) | Object::Float(_) | Object::Str(_) | Object::None
-    )
+    ) || eq_class(b).is_some()
 }
 
 fn cmp_swapped(op: CompareKind) -> CompareKind {
@@ -122906,6 +123059,10 @@ fn with_pep604_union_args<R>(obj: &Object, f: impl FnOnce(&[Object]) -> R) -> Op
     };
     let (union_hash, args_hash, _) = union_key_hashes();
     let dict = d.borrow();
+    // (The dict's key summary rules an alias out without a probe.)
+    if !dict.may_hold_str_hash(union_hash) {
+        return None;
+    }
     dict.get(&crate::object::StrKeyHashed {
         s: "__is_pep604_union__",
         hash: union_hash,
@@ -122985,6 +123142,9 @@ fn with_plain_class_union<R>(obj: &Object, f: impl FnOnce(&[Object]) -> R) -> Op
     };
     let (union_hash, args_hash, unhashable_hash) = union_key_hashes();
     let dict = d.try_borrow().ok()?;
+    if !dict.may_hold_str_hash(union_hash) {
+        return None;
+    }
     dict.get(&K {
         s: "__is_pep604_union__",
         hash: union_hash,
@@ -123024,7 +123184,7 @@ fn plain_class_union_eq(a: &Object, b: &Object) -> Option<bool> {
 
 /// `hash(u)` for a union of plain classes: CPython's `union_hash`, the
 /// hash of the frozenset of its members, from their identity hashes.
-fn plain_class_union_hash(obj: &Object) -> Option<i64> {
+pub(crate) fn plain_class_union_hash(obj: &Object) -> Option<i64> {
     with_plain_class_union(obj, |members| {
         crate::object::frozenset_style_hash(members.iter().map(|m| {
             crate::object::py_hash_value(m).unwrap_or_else(|| crate::object::identity_hash(m))
@@ -124475,8 +124635,39 @@ fn subscript_generic_alias(alias: &Object, index: &Object) -> Result<Object, Run
 /// `isinstance`/`issubclass` route these through the builtin so the alias
 /// is unwrapped to its origin class before the MRO walk.
 pub(crate) fn is_generic_alias(info: &Object) -> bool {
-    matches!(info, Object::SimpleNamespace(d)
-        if d.borrow().get(&DictKey(Object::from_static("__origin__"))).is_some())
+    let Object::SimpleNamespace(d) = info else {
+        return false;
+    };
+    let d = d.borrow();
+    crate::object::alias_parts(&d).is_some()
+        || d.get(&DictKey(Object::from_static("__origin__"))).is_some()
+}
+
+/// `a == b` of two generic aliases whose origins and arguments compare
+/// natively: CPython's `ga_richcompare`. The outer `None`: one isn't an
+/// alias; the inner: a part's comparison may run Python code.
+fn native_alias_eq(a: &Object, b: &Object, depth: u32) -> Option<Option<bool>> {
+    let (Object::SimpleNamespace(x), Object::SimpleNamespace(y)) = (a, b) else {
+        return None;
+    };
+    let (x, y) = (x.try_borrow().ok()?, y.try_borrow().ok()?);
+    let (p, q) = (
+        crate::object::alias_parts(&x)?,
+        crate::object::alias_parts(&y)?,
+    );
+    if p.unpacked != q.unpacked {
+        return Some(Some(false));
+    }
+    let eq = |a: &Object, b: &Object| {
+        if a.is_same(b) {
+            return Some(true);
+        }
+        plain_compare_at(a, b, CompareKind::Eq, depth + 1)
+    };
+    Some(match eq(p.origin, q.origin) {
+        Some(true) => eq(p.args, q.args),
+        r => r,
+    })
 }
 
 /// The Rust-side builtin types whose CPython 3.13 counterparts expose
@@ -125202,6 +125393,9 @@ fn eq_class(o: &Object) -> Option<EqClass> {
         Object::List(_) => EqClass::Value(4),
         Object::Dict(_) => EqClass::Value(5),
         Object::Set(_) | Object::FrozenSet(_) => EqClass::Value(6),
+        // (A `SimpleNamespace`, a generic alias or a union: each compares
+        // only with its own kind.)
+        Object::SimpleNamespace(_) => EqClass::Value(7),
         Object::Instance(i) => {
             let cls = i.cls_raw();
             if i.native.get().is_some()
@@ -125442,6 +125636,12 @@ fn plain_compare_at(a: &Object, b: &Object, op: CompareKind, depth: u32) -> Opti
     }
     // Two unions of plain classes (`int | None`): their members as sets.
     if let (Object::SimpleNamespace(_), Object::SimpleNamespace(_)) = (a, b) {
+        if depth > 8 {
+            return None;
+        }
+        if let Some(eq) = native_alias_eq(a, b, depth) {
+            return eq.map(|eq| eq == matches!(op, CompareKind::Eq));
+        }
         if let Some(eq) = plain_class_union_eq(a, b) {
             return Some(eq == matches!(op, CompareKind::Eq));
         }

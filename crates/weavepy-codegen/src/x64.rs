@@ -233,6 +233,28 @@ fn fits32(i: i64) -> bool {
     i32::try_from(i).is_ok()
 }
 
+/// The bytes of one instruction, which has at most fifteen.
+#[derive(Default)]
+struct Bytes {
+    b: [u8; 16],
+    n: u32,
+}
+
+impl Bytes {
+    #[inline(always)]
+    fn one(&mut self, b: u8) {
+        self.b[self.n as usize & 15] = b;
+        self.n += 1;
+    }
+
+    #[inline(always)]
+    fn all(&mut self, b: &[u8]) {
+        for &b in b {
+            self.one(b);
+        }
+    }
+}
+
 impl X64 {
     fn byte(&mut self, b: u8) {
         self.buf.push(b);
@@ -260,7 +282,8 @@ impl X64 {
     /// `op`, then the ModRM for `reg` and `rm`. `w` sets REX.W; `byte`
     /// forces a REX for byte registers 4 to 7.
     fn emit(&mut self, pre: &[u8], w: bool, op: &[u8], reg: u8, rm: Rm, byte: bool) {
-        self.bytes(pre);
+        let mut to = Bytes::default();
+        to.all(pre);
         let reg = reg & 15;
         let (b, x) = match rm {
             Rm::R(r) => ((r & 15) >> 3, 0),
@@ -272,57 +295,61 @@ impl X64 {
             byte && ((4..8).contains(&reg) || matches!(rm, Rm::R(r) if (4..8).contains(&(r & 15))));
         let rex = 0x40 | (u8::from(w) << 3) | ((reg >> 3) << 2) | (x << 1) | b;
         if rex != 0x40 || force {
-            self.byte(rex);
+            to.one(rex);
         }
-        self.bytes(op);
+        to.all(op);
         let r = reg & 7;
         match rm {
-            Rm::R(rr) => self.byte(0xc0 | r << 3 | (rr & 7)),
+            Rm::R(rr) => to.one(0xc0 | r << 3 | (rr & 7)),
             Rm::M(base, disp) => {
                 let bb = base & 7;
                 if disp == 0 && bb != 5 {
-                    self.byte(r << 3 | bb);
+                    to.one(r << 3 | bb);
                     if bb == 4 {
-                        self.byte(0x24);
+                        to.one(0x24);
                     }
                 } else if fits8(i64::from(disp)) {
-                    self.byte(0x40 | r << 3 | bb);
+                    to.one(0x40 | r << 3 | bb);
                     if bb == 4 {
-                        self.byte(0x24);
+                        to.one(0x24);
                     }
-                    self.byte(disp as u8);
+                    to.one(disp as u8);
                 } else {
-                    self.byte(0x80 | r << 3 | bb);
+                    to.one(0x80 | r << 3 | bb);
                     if bb == 4 {
-                        self.byte(0x24);
+                        to.one(0x24);
                     }
-                    self.d32(disp);
+                    to.all(&disp.to_le_bytes());
                 }
             }
             Rm::Idx8(base, idx) => {
                 let bb = base & 7;
                 // (rbp and r13 as a base need a displacement.)
                 if bb == 5 {
-                    self.byte(0x44 | r << 3);
-                    self.byte(0xc0 | (idx & 7) << 3 | bb);
-                    self.byte(0);
+                    to.one(0x44 | r << 3);
+                    to.one(0xc0 | (idx & 7) << 3 | bb);
+                    to.one(0);
                 } else {
-                    self.byte(0x04 | r << 3);
-                    self.byte(0xc0 | (idx & 7) << 3 | bb);
+                    to.one(0x04 | r << 3);
+                    to.one(0xc0 | (idx & 7) << 3 | bb);
                 }
             }
             Rm::Pool(i) => {
-                self.byte(r << 3 | 5);
-                let at = self.buf.len() as u32;
-                self.d32(0);
-                self.fixups.push((at, Fix::Pool(i)));
+                to.one(r << 3 | 5);
+                self.fixups
+                    .push((self.buf.len() as u32 + to.n, Fix::Pool(i)));
+                to.all(&[0; 4]);
             }
             Rm::Abs(target) => {
-                self.byte(r << 3 | 5);
-                self.relocs.push((self.buf.len() as u32, target));
-                self.d32(0);
+                to.one(r << 3 | 5);
+                self.relocs.push((self.buf.len() as u32 + to.n, target));
+                to.all(&[0; 4]);
             }
         }
+        // (All sixteen, then the length: no call for each copy.)
+        let end = self.buf.len() + to.n as usize;
+        self.buf.extend_from_slice(&to.b);
+        self.buf.truncate(end);
     }
 
     fn rel32(&mut self, l: Label) {
@@ -1234,6 +1261,7 @@ impl Asm for X64 {
         self.byte(0xc3);
     }
 
+    #[inline(never)]
     fn finish(mut self, frame: &Frame) -> Result<crate::Code, Error> {
         let pro = Self::prologue(frame);
         let p = pro.len() as i64;
@@ -1322,6 +1350,7 @@ impl X64 {
     /// fixups and displacements with it. Starts from every branch short and
     /// lengthens the ones that don't fit until none changes. The code goes
     /// `lead` bytes after an aligned address.
+    #[inline(never)]
     fn relax(&mut self, lead: u32) {
         if self.branches.is_empty() {
             return;

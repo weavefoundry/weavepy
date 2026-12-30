@@ -32,6 +32,7 @@ mod replay;
 mod simplify;
 mod split;
 mod ssa;
+mod table;
 #[cfg(target_arch = "x86_64")]
 mod x64;
 

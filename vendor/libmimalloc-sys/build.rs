@@ -102,6 +102,11 @@ fn main() {
         build.define("MI_NO_THP", "1");
     }
 
+    // Blocks over 64 KiB take slices of an arena of their own, given back when
+    // they're freed, not a place in a 4 MiB page for blocks of their size
+    // (see README.md).
+    build.define("MI_ENABLE_LARGE_PAGES", "0");
+
     if debug_enabled {
         build.define("MI_DEBUG", "3");
         build.define("MI_SHOW_ERRORS", "1");

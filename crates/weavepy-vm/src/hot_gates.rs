@@ -56,6 +56,10 @@ pub const PENDING_IDENTIFY: u32 = 1 << 7;
 /// point runs the automatic collection (`gc_trace::maybe_auto_collect`),
 /// whichever allocation site tracked the object that crossed it.
 pub const GC_DUE: u32 = 1 << 8;
+/// Threads run without the GIL (see `gil::second_thread_comes`): no work,
+/// but compiled code and the core loop, which rely on it, must not run. Up
+/// for as long as they do.
+pub const THREADS_FREE: u32 = 1 << 9;
 
 /// The word itself and, above it, the observer epoch: one value, the loop
 /// *generation* (RFC 0065 WS1). Process-global, like the granular gates the
@@ -88,6 +92,12 @@ const EPOCH: u64 = 1 << 32;
 #[inline]
 pub fn load() -> u32 {
     loop_gen() as u32
+}
+
+/// [`load`], but for [`THREADS_FREE`]: is any work pending?
+#[inline]
+pub fn pending() -> u32 {
+    load() & !THREADS_FREE
 }
 
 /// The current loop generation (RFC 0065 WS1).

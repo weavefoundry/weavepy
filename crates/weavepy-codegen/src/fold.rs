@@ -13,6 +13,7 @@ use crate::builder::canon_imm;
 use crate::ir::{
     condcodes::IntCC, types, Alu, Block, Div, Function, Inst, InstData, Op, Type, Value, ValueDef,
 };
+use crate::table::Table;
 
 fn resolve(alias: &[Value], mut v: Value) -> Value {
     while alias[v.index()] != v {
@@ -178,11 +179,25 @@ pub(crate) fn magic(d: i64, bits: u32) -> (i64, u32) {
 
 struct Emit<'a> {
     f: &'a mut Function,
-    alias: &'a mut Vec<Value>,
+    alias: &'a mut Table<Value>,
     out: Vec<Inst>,
+    /// Every `Alu` and `AluImm` of the layout, in order.
+    alus: Vec<Inst>,
 }
 
 impl Emit<'_> {
+    /// `inst` stays, here.
+    #[inline]
+    fn keep(&mut self, inst: Inst) {
+        if matches!(
+            self.f.dfg.insts[inst.index()].op,
+            Op::Alu(_) | Op::AluImm(..)
+        ) {
+            self.alus.push(inst);
+        }
+        self.out.push(inst);
+    }
+
     fn push(&mut self, op: Op, args: &[Value], ty: Type) -> Value {
         let dfg = &mut self.f.dfg;
         let inst = Inst(dfg.insts.len() as u32);
@@ -196,7 +211,7 @@ impl Emit<'_> {
             ty,
         });
         self.alias.push(v);
-        self.out.push(inst);
+        self.keep(inst);
         v
     }
 
@@ -248,56 +263,61 @@ impl Emit<'_> {
 
 /// Fold constants and divide by constants, in every block of `f`; the
 /// replaced values' new values go in `alias` (grown for the values this
-/// makes).
-pub(crate) fn fold(f: &mut Function, alias: &mut Vec<Value>) {
-    // (Each block's list is rebuilt in one scratch vector, which grows to
-    // the largest block once, and copied back into the block's own: a
-    // block's vector holds its list again unless folding lengthened it.
-    // Handing each block the vector the previous one gave up grew one
-    // in two of them.)
-    let mut out: Vec<Inst> = Vec::new();
-    for bi in 0..f.layout.len() {
-        let b = f.layout[bi];
-        let mut insts = std::mem::take(&mut f.dfg.blocks[b.index()].insts);
-        out.clear();
-        let mut e = Emit { f, alias, out };
+/// makes). What comes back is every `Alu` and `AluImm` left, in order.
+#[inline(never)]
+pub(crate) fn fold(f: &mut Function, alias: &mut Table<Value>) -> Vec<Inst> {
+    // (Each block's list is rebuilt in one scratch vector, and copied back
+    // into the block's own if folding changed it.)
+    let mut e = Emit {
+        f,
+        alias,
+        out: Vec::new(),
+        alus: Vec::new(),
+    };
+    for bi in 0..e.f.layout.len() {
+        let b = e.f.layout[bi];
+        let insts = std::mem::take(&mut e.f.dfg.blocks[b.index()].insts);
+        e.out.clear();
         // Quotients made in this block, by dividend and divisor.
         let mut quotients: HashMap<(Value, i64), Value> = HashMap::default();
         for &inst in &insts {
-            fold_one(&mut e, b, inst, &mut quotients);
+            // (Only these fold: anything else stays as it is.)
+            if matches!(
+                e.f.dfg.insts[inst.index()].op,
+                Op::Alu(_)
+                    | Op::AluImm(..)
+                    | Op::Icmp(_)
+                    | Op::IcmpImm(..)
+                    | Op::Uextend
+                    | Op::Sextend
+                    | Op::Ireduce
+                    | Op::Bnot
+                    | Op::Ineg
+                    | Op::Select
+                    | Op::Brif(..)
+                    | Op::Div(_)
+            ) {
+                fold_one(&mut e, b, inst, &mut quotients);
+            } else {
+                e.out.push(inst);
+            }
         }
-        out = std::mem::take(&mut e.out);
-        insts.clear();
-        insts.extend_from_slice(&out);
-        f.dfg.blocks[b.index()].insts = insts;
+        let list = &mut e.f.dfg.blocks[b.index()].insts;
+        *list = insts;
+        if **list != *e.out {
+            list.clear();
+            list.extend_from_slice(&e.out);
+        }
     }
+    e.alus
 }
 
 fn fold_one(e: &mut Emit<'_>, b: Block, inst: Inst, quotients: &mut HashMap<(Value, i64), Value>) {
-    // (Only these fold: anything else stays as it is.)
-    if !matches!(
-        e.f.dfg.insts[inst.index()].op,
-        Op::Alu(_)
-            | Op::AluImm(..)
-            | Op::Icmp(_)
-            | Op::IcmpImm(..)
-            | Op::Uextend
-            | Op::Sextend
-            | Op::Ireduce
-            | Op::Bnot
-            | Op::Ineg
-            | Op::Select
-            | Op::Brif(..)
-            | Op::Div(_)
-    ) {
-        e.out.push(inst);
-        return;
-    }
     let d = e.f.dfg.insts[inst.index()].clone();
     // (These take at most three operands.)
     let operands = e.f.dfg.slice(d.args);
     if operands.len() > 4 {
-        e.out.push(inst);
+        e.keep(inst);
         return;
     }
     let mut buf = [Value(0); 4];
@@ -344,7 +364,7 @@ fn fold_one(e: &mut Emit<'_>, b: Block, inst: Inst, quotients: &mut HashMap<(Val
         let insn = &mut e.f.dfg.insts[inst.index()];
         insn.op = Op::Iconst(k);
         insn.args = (0, 0);
-        e.out.push(inst);
+        e.keep(inst);
         return;
     }
     // A compare with a constant takes it as its immediate.
@@ -455,7 +475,7 @@ fn fold_one(e: &mut Emit<'_>, b: Block, inst: Inst, quotients: &mut HashMap<(Val
         }
         _ => {}
     }
-    e.out.push(inst);
+    e.keep(inst);
 }
 
 #[cfg(test)]

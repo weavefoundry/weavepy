@@ -22,9 +22,11 @@
 
 use crate::asm::{bit, is_float, Abi, Asm, Cond, Frame, Label, Mem, Opnd, Reg, NOREG};
 use crate::ir::{condcodes::FloatCC, Alu, Block, Ext, Function, Inst, Op, Type, Value, ValueDef};
-use crate::liveness::{analyze, successors, Analysis, NO_BLOCK};
+use crate::liveness::{analyze, Analysis, NO_BLOCK};
 use crate::loops::Loops;
+use crate::table::Table;
 use crate::Error;
+use smallvec::{smallvec, SmallVec};
 
 const NONE: u32 = u32::MAX;
 /// Used after the block.
@@ -106,16 +108,16 @@ struct Gen<'f, A: Asm> {
     loops: Loops,
     /// Each value's register to be in when it's passed back to its loop's
     /// header, if known.
-    hint: Vec<Reg>,
+    hint: Table<Reg>,
     a: A,
     abi: &'static Abi,
     // By value.
     /// Each value's location state, one record a value (what tracking a
     /// value touches together, in one cache line).
-    vs: Vec<VState>,
+    vs: Table<VState>,
     /// Values that are a pinned value plus a constant (recomputed where
     /// used, and folded into addresses): the pinned value and the constant.
-    lea: Vec<Option<(Reg, i64)>>,
+    lea: Table<Option<(Reg, i64)>>,
     /// The explicit stack slots' offsets above the stack pointer, and the
     /// bytes they take.
     slot_offs: Vec<i32>,
@@ -136,28 +138,28 @@ struct Gen<'f, A: Asm> {
     free_slots: Vec<u32>,
     out: u32,
     // By block.
-    labels: Vec<Label>,
-    params: Vec<Vec<Reg>>,
-    snaps: Vec<Option<Snap>>,
+    labels: Table<Label>,
+    params: Table<SmallVec<[Reg; 16]>>,
+    snaps: Table<Option<Snap>>,
     /// Each merge block's entry state, once fixed (by the first edge into
     /// it, or by the block itself when no edge came first): where each
     /// value live into it is, and whether its slot holds it. Every other
     /// edge into the block moves values to match.
-    canon: Vec<Option<Vec<(Value, Reg, bool)>>>,
-    done: Vec<bool>,
+    canon: Table<Option<Vec<(Value, Reg, bool)>>>,
+    done: Table<bool>,
     stubs: Vec<(Label, Vec<Mv>, Label)>,
     epi: Label,
     // The block being generated.
-    arg_next: Vec<u32>,
-    def_next: Vec<u32>,
+    arg_next: Table<u32>,
+    def_next: Table<u32>,
     /// Each value's next use in the block `next_uses` ran over, with the
     /// stamp of that run (an entry of another run is stale).
-    nu: Vec<(u32, u32)>,
+    nu: Table<(u32, u32)>,
     stamp: u32,
     /// Instructions an earlier one generated with it (see
     /// [`Gen::add_in_place`]): their uses are taken, nothing emitted.
     skip: u8,
-    calls_after: Vec<u32>,
+    calls_after: Table<u32>,
     pending: Option<Pending>,
     /// Scratch buffers, kept to save allocations.
     tmp: Vec<Value>,
@@ -170,6 +172,8 @@ struct Gen<'f, A: Asm> {
     /// Emptied move lists, for the next edges (see [`Self::recycle_moves`]).
     mv_spare: Vec<Vec<Mv>>,
     tmp2: Vec<Value>,
+    /// What [`Self::live_into`] gives out, given back to it after use.
+    tmp3: Vec<Value>,
     srcs: Vec<Src>,
     /// Each signature's argument locations and stack slots, once computed.
     sig_locs: Vec<Option<(Vec<Reg>, u32)>>,
@@ -197,9 +201,10 @@ pub(crate) fn compile<A: Asm>(f: &mut Function) -> Result<crate::Code, Error> {
     // to a Windows function's caller, and System V callees (the frame JIT's
     // entry helpers, which return two words) use them. Such a function
     // keeps nothing in them across calls, and saves them for its caller.
-    let foreign = called_sigs(f, &an)
-        .into_iter()
-        .filter_map(|sig| A::abi(f.dfg.sigs[sig].call_conv))
+    let foreign = an
+        .sigs
+        .iter()
+        .filter_map(|&sig| A::abi(f.dfg.sigs[sig].call_conv))
         .fold(0, |set, callee| set | callee.clobbers);
     let loops = Loops::find(f, &an, an.hot);
     let t_an = t0.elapsed();
@@ -212,8 +217,8 @@ pub(crate) fn compile<A: Asm>(f: &mut Function) -> Result<crate::Code, Error> {
         f,
         a,
         abi,
-        vs: vec![VState::EMPTY; nv],
-        lea: vec![None; nv],
+        vs: Table::of(VState::EMPTY, nv),
+        lea: Table::of(None, nv),
         slot_offs: Vec::new(),
         explicit: 0,
         live: Vec::new(),
@@ -228,18 +233,18 @@ pub(crate) fn compile<A: Asm>(f: &mut Function) -> Result<crate::Code, Error> {
         free_slots: Vec::new(),
         out: 0,
         labels,
-        params: vec![Vec::new(); nb],
-        snaps: vec![None; nb],
-        canon: vec![None; nb],
-        done: vec![false; nb],
+        params: Table::of(SmallVec::new(), nb),
+        snaps: Table::of(None, nb),
+        canon: Table::of(None, nb),
+        done: Table::of(false, nb),
         stubs: Vec::new(),
         epi,
-        arg_next: Vec::new(),
-        def_next: Vec::new(),
-        nu: vec![(u32::MAX, NONE); nv],
+        arg_next: Table::new(),
+        def_next: Table::new(),
+        nu: Table::of((u32::MAX, NONE), nv),
         stamp: 0,
         skip: 0,
-        calls_after: Vec::new(),
+        calls_after: Table::new(),
         pending: None,
         tmp: Vec::new(),
         snap_pool: Vec::new(),
@@ -247,11 +252,12 @@ pub(crate) fn compile<A: Asm>(f: &mut Function) -> Result<crate::Code, Error> {
         mv_pending: Vec::new(),
         mv_spare: Vec::new(),
         tmp2: Vec::new(),
+        tmp3: Vec::new(),
         srcs: Vec::new(),
         sig_locs: vec![None; f.dfg.sigs.len()],
         an,
         loops,
-        hint: vec![NOREG; nv],
+        hint: Table::of(NOREG, nv),
     };
     g.out = g.outgoing_area()?;
     g.layout_slots();
@@ -289,33 +295,13 @@ pub(crate) fn compile<A: Asm>(f: &mut Function) -> Result<crate::Code, Error> {
     g.a.finish(&frame)
 }
 
-/// The signatures of the calls in `f`, by index, each once: a function has a
-/// handful of signatures and can have hundreds of calls.
-fn called_sigs(f: &Function, an: &Analysis) -> Vec<usize> {
-    let mut seen = vec![false; f.dfg.sigs.len()];
-    let mut sigs = Vec::new();
-    for &b in &an.order {
-        for &inst in &f.dfg.blocks[b.index()].insts {
-            let sig = match f.dfg.insts[inst.index()].op {
-                Op::CallIndirect(sig) => sig,
-                Op::Call(fr) => f.dfg.funcs[fr.index()].sig,
-                _ => continue,
-            };
-            if !std::mem::replace(&mut seen[sig.index()], true) {
-                sigs.push(sig.index());
-            }
-        }
-    }
-    sigs
-}
-
 impl<A: Asm> Gen<'_, A> {
     // ---- setup ----
 
     /// The bytes below the spill slots that calls' stack arguments take.
     fn outgoing_area(&self) -> Result<u32, Error> {
         let mut most = 0;
-        for sig in called_sigs(self.f, &self.an) {
+        for &sig in &self.an.sigs {
             let sig = &self.f.dfg.sigs[sig];
             let abi =
                 A::abi(sig.call_conv).ok_or(Error::Unsupported("a callee's calling convention"))?;
@@ -327,6 +313,7 @@ impl<A: Asm> Gen<'_, A> {
     }
 
     /// Pin the integer values live into the most blocks.
+    #[inline(never)]
     fn choose_pins(&mut self) {
         let an = &self.an;
         let nblocks = an.order.len() as u32;
@@ -377,39 +364,39 @@ impl<A: Asm> Gen<'_, A> {
     }
 
     /// Find the values that are a pinned value plus a constant.
+    #[inline(never)]
     fn find_leas(&mut self) {
         let f = self.f;
-        for &b in &self.an.order {
-            for &inst in &f.dfg.blocks[b.index()].insts {
-                let d = &f.dfg.insts[inst.index()];
-                if let Op::StackAddr(slot, off) = d.op {
-                    let v = f.dfg.slice(d.results)[0];
-                    if self.vs[v.index()].pin == NOREG {
-                        let at = i64::from(self.slot_offs[slot.index()]) + i64::from(off);
-                        self.lea[v.index()] = Some((A::SP, at));
-                        self.an.remat[v.index()] = true;
-                    }
-                    continue;
-                }
-                let Op::AluImm(Alu::Add, c) = d.op else {
-                    continue;
-                };
+        for k in 0..self.an.leas.len() {
+            let inst = self.an.leas[k];
+            let d = &f.dfg.insts[inst.index()];
+            if let Op::StackAddr(slot, off) = d.op {
                 let v = f.dfg.slice(d.results)[0];
-                if d.ty.bits() != 64 || self.vs[v.index()].pin != NOREG {
-                    continue;
+                if self.vs[v.index()].pin == NOREG {
+                    let at = i64::from(self.slot_offs[slot.index()]) + i64::from(off);
+                    self.lea[v.index()] = Some((A::SP, at));
+                    self.an.remat[v.index()] = true;
                 }
-                let x = f.dfg.slice(d.args)[0];
-                let base = if self.vs[x.index()].pin != NOREG {
-                    Some((self.vs[x.index()].pin, 0))
-                } else {
-                    self.lea[x.index()]
-                };
-                if let Some((p, o)) = base {
-                    let off = o.wrapping_add(c);
-                    if i32::try_from(off).is_ok() {
-                        self.lea[v.index()] = Some((p, off));
-                        self.an.remat[v.index()] = true;
-                    }
+                continue;
+            }
+            let Op::AluImm(Alu::Add, c) = d.op else {
+                continue;
+            };
+            let v = f.dfg.slice(d.results)[0];
+            if d.ty.bits() != 64 || self.vs[v.index()].pin != NOREG {
+                continue;
+            }
+            let x = f.dfg.slice(d.args)[0];
+            let base = if self.vs[x.index()].pin != NOREG {
+                Some((self.vs[x.index()].pin, 0))
+            } else {
+                self.lea[x.index()]
+            };
+            if let Some((p, o)) = base {
+                let off = o.wrapping_add(c);
+                if i32::try_from(off).is_ok() {
+                    self.lea[v.index()] = Some((p, off));
+                    self.an.remat[v.index()] = true;
                 }
             }
         }
@@ -733,26 +720,28 @@ impl<A: Asm> Gen<'_, A> {
     /// Take inst `k`'s uses (its operands' next uses), freeing the
     /// registers of values that die here: `at` indexes the block's uses.
     fn consume(&mut self, inst: Inst, at: &mut usize) {
-        let mut dead = std::mem::take(&mut self.tmp);
-        dead.clear();
         let (s, e) = self.an.use_span[inst.index()];
+        let mut dead = false;
         for j in s as usize..e as usize {
             let v = self.an.use_vals[j];
             let n = self.arg_next[*at];
             *at += 1;
-            if self.vs[v.index()].tracked {
-                self.vs[v.index()].next = n;
-                if n == NONE && self.vs[v.index()].pin == NOREG {
-                    dead.push(v);
-                }
+            let st = &mut self.vs[v.index()];
+            if st.tracked {
+                st.next = n;
+                dead |= n == NONE && st.pin == NOREG;
             }
         }
-        for &v in &dead {
-            if self.vs[v.index()].tracked && self.vs[v.index()].next == NONE {
+        if !dead {
+            return;
+        }
+        for j in s as usize..e as usize {
+            let v = self.an.use_vals[j];
+            let st = &self.vs[v.index()];
+            if st.tracked && st.next == NONE && st.pin == NOREG {
                 self.untrack(v);
             }
         }
-        self.tmp = dead;
     }
 
     /// A register for the result `v`, defined at `k` with its next use
@@ -791,7 +780,7 @@ impl<A: Asm> Gen<'_, A> {
 
     /// The registers `b`'s parameters arrive in (chosen, the first time,
     /// from those not in `avoid`).
-    fn param_regs(&mut self, b: Block, avoid: u64) -> Vec<Reg> {
+    fn param_regs(&mut self, b: Block, avoid: u64) -> SmallVec<[Reg; 16]> {
         self.fill_param_regs(b, avoid, &[]);
         self.params[b.index()].clone()
     }
@@ -821,7 +810,8 @@ impl<A: Asm> Gen<'_, A> {
         let saved = self.loops.headed_by(b).is_some_and(|h| h.calls());
         // The registers the arguments are in, for the parameters that can
         // stay there.
-        let mut stay = vec![NOREG; self.f.dfg.blocks[b.index()].params.len()];
+        let mut stay: SmallVec<[Reg; 16]> =
+            smallvec![NOREG; self.f.dfg.blocks[b.index()].params.len()];
         for (i, (&p, &a)) in self.f.dfg.blocks[b.index()]
             .params
             .iter()
@@ -842,7 +832,7 @@ impl<A: Asm> Gen<'_, A> {
                 taken |= bit(st.reg);
             }
         }
-        let mut regs: Vec<Reg> = self.f.dfg.blocks[b.index()]
+        let mut regs: SmallVec<[Reg; 16]> = self.f.dfg.blocks[b.index()]
             .params
             .iter()
             .enumerate()
@@ -932,6 +922,7 @@ impl<A: Asm> Gen<'_, A> {
 
     /// The uses of `b`'s instructions, each with the position of the next
     /// use of its value after it (see `arg_next`), and its results'.
+    #[inline(never)]
     fn next_uses(&mut self, b: Block) {
         let f = self.f;
         let insts = &f.dfg.blocks[b.index()].insts;
@@ -946,34 +937,39 @@ impl<A: Asm> Gen<'_, A> {
             ..
         } = self;
         // Live out: the successors' live-ins.
-        if let Some(&last) = insts.last() {
-            successors(f, last, |s| {
-                for (word, globals) in an.live_in(s).iter().zip(an.globals.chunks(64)) {
-                    let mut bits = *word;
-                    while bits != 0 {
-                        let i = bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        nu[globals[i].index()] = (stamp, LIVEOUT);
-                    }
+        an.ends[b.index()].each(f, |s| {
+            for (w, word) in an.live_in(s).iter().enumerate() {
+                let mut bits = *word;
+                while bits != 0 {
+                    let i = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    nu[an.globals[w * 64 + i].index()] = (stamp, LIVEOUT);
                 }
-            });
-        }
+            }
+        });
         let uses = an.uses_in(b);
-        let mut nres = 0;
-        for &inst in insts {
-            nres += f.dfg.results(inst).len();
+        let nres = an.block_results[b.index()] as usize;
+        // (Every entry that this block reads is written below: what an
+        // earlier one left past them stays.)
+        for (list, n) in [
+            (&mut *arg_next, uses.len()),
+            (&mut *def_next, nres),
+            (&mut *calls_after, insts.len()),
+        ] {
+            if list.len() < n {
+                list.resize(n.next_power_of_two(), NONE);
+            }
         }
-        arg_next.clear();
-        arg_next.resize(uses.len(), NONE);
-        def_next.clear();
-        def_next.resize(nres, NONE);
-        calls_after.clear();
-        calls_after.resize(insts.len(), NONE);
         let mut at = uses.len();
         let mut rat = nres;
         let mut call = NONE;
         let next = |e: (u32, u32)| if e.0 == stamp { e.1 } else { NONE };
-        for ((k, &inst), after) in insts.iter().enumerate().zip(calls_after.iter_mut()).rev() {
+        for ((k, &inst), after) in insts
+            .iter()
+            .enumerate()
+            .zip(&mut calls_after[0..insts.len()])
+            .rev()
+        {
             let res = f.dfg.results(inst);
             rat -= res.len();
             for (slot, &r) in def_next[rat..rat + res.len()].iter_mut().zip(res) {
@@ -1010,6 +1006,7 @@ impl<A: Asm> Gen<'_, A> {
         }
     }
 
+    #[inline(never)]
     fn block(&mut self, b: Block, pos: usize) -> Result<(), Error> {
         self.cur = b;
         self.next_uses(b);
@@ -1032,11 +1029,12 @@ impl<A: Asm> Gen<'_, A> {
             // slot (and the edges still to come store them).
             let canon = match self.canon[b.index()].take() {
                 Some(c) => c,
-                None => self
-                    .live_into(b)
-                    .into_iter()
-                    .map(|v| (v, NOREG, true))
-                    .collect(),
+                None => {
+                    let live = self.live_into(b);
+                    let canon = live.iter().map(|&v| (v, NOREG, true)).collect();
+                    self.tmp3 = live;
+                    canon
+                }
             };
             for &(v, r, home) in &canon {
                 let n = self.first_use(v);
@@ -1783,7 +1781,7 @@ impl<A: Asm> Gen<'_, A> {
         }
         self.tmp2 = survivors;
         // The arguments, and the callee.
-        let mut moves: Vec<Mv> = Vec::with_capacity(srcs.len());
+        let mut moves = self.mv_spare.pop().unwrap_or_default();
         if direct != Some(crate::ir::FuncTarget::SelfFn) && near.is_none() {
             moves.push((Dst::R(A::CALL_REG), srcs[0]));
         }
@@ -1890,7 +1888,7 @@ impl<A: Asm> Gen<'_, A> {
             let live = self.live_into(t);
             let mut avoid = 0;
             let mut canon = Vec::with_capacity(live.len());
-            for v in live {
+            for &v in &live {
                 if !self.vs[v.index()].tracked {
                     return Err(Error::Internal("a live value with no location"));
                 }
@@ -1900,6 +1898,7 @@ impl<A: Asm> Gen<'_, A> {
                 }
                 canon.push((v, r, self.vs[v.index()].home));
             }
+            self.tmp3 = live;
             // Room for the parameters, and for what a loop needs besides:
             // values beyond it start in their slots, the ones the loop
             // doesn't use first.
@@ -2025,8 +2024,9 @@ impl<A: Asm> Gen<'_, A> {
 
     /// The values live into `t` that a state keeps: neither pinned nor
     /// recomputed where used.
-    fn live_into(&self, t: Block) -> Vec<Value> {
-        let mut out = Vec::new();
+    fn live_into(&mut self, t: Block) -> Vec<Value> {
+        let mut out = std::mem::take(&mut self.tmp3);
+        out.clear();
         for (w, &word) in self.an.live_in(t).iter().enumerate() {
             let mut bits = word;
             while bits != 0 {

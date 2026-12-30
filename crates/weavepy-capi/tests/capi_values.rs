@@ -3514,6 +3514,27 @@ def parsed(n):
 parsed(400)
 
 assert m.blocks() == 49
+
+# What a function"s own module and self are, by which pickle finds it.
+import pickle, sys, types
+def named(f):
+    return f.__name__, f.__qualname__, f.__module__
+assert m.api.__self__ is m and named(m.api) == ("api", "api", "_values")
+for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+    assert pickle.loads(pickle.dumps(m.api, protocol)) is m.api
+home = sys.modules["made_home"] = types.ModuleType("made_home")
+for turn in range(40):
+    f = m.api("new_function", home, "made_home")
+    assert named(f) == ("made_self", "made_self", "made_home")
+    assert f.__self__ is home and f() is home
+    home.made_self = f
+    assert pickle.loads(pickle.dumps(f)) is f
+    f = m.api("new_function", ..., ...)
+    assert f.__module__ is None and f.__self__ is None and f() == "NULL"
+    who = [turn]
+    f = m.api("new_function", who, home)
+    assert f.__module__ is home and f.__self__ is who and f() is who
+del sys.modules["made_home"]
 "#;
 
 const CYCLES_THROUGH_C: &str = r"
@@ -3820,6 +3841,158 @@ finally:
     sys.path[:] = path
     if os.name != 'nt':
         shutil.rmtree(place)
+"#;
+
+/// What C finds by a name after it was found before: methods, attributes,
+/// and none, of objects and classes that change in between.
+const NAMES_THAT_CHANGE_BETWEEN_CALLS: &str = r#"
+import gc, weakref
+get = lambda o, name: m.api("getattr", o, name)
+put = lambda o, name, v: m.api("setattr", o, name, v)
+have = lambda o, name: [type(x) if type(x) is type else x for x in m.probe(o, name)]
+
+class Base:
+    def run(self, x=None): return "base", x
+class A(Base):
+    limit = 5
+    def __init__(self): self.v = 0
+    def step(self, by=1):
+        self.v += by
+        return self.v
+    def swap(self, x=None):
+        # It replaces itself while it runs.
+        A.swap = lambda self, x=None: ("new", x)
+        gc.collect()
+        return "old", x
+class Slotted:
+    __slots__ = ("v", "w")
+    def step(self): return self.v
+class Hooked:
+    def __getattr__(self, name):
+        if name.startswith("no"): raise AttributeError(name)
+        return name
+class Sees:
+    def __getattribute__(self, name): return lambda *a: (name, a)
+class Shut:
+    def __setattr__(self, name, v): object.__setattr__(self, name, (v, v))
+class Prop:
+    @property
+    def p(self): return self.q
+    @p.setter
+    def p(self, v): self.q = v + 1
+
+def methods(n):
+    a = A()
+    for i in range(n):
+        assert m.method(a, "step") == i + 1
+        assert m.method(a, "run") == ("base", None) and m.method(a, "run", i) == ("base", i)
+    # The object's own goes first, and the class's is back after that.
+    a.run = lambda *x: ("own", x)
+    assert m.method(a, "run") == ("own", ()) and m.method(a, "run", 3) == ("own", (3,))
+    assert m.method(A(), "run") == ("base", None)
+    del a.run
+    assert m.method(a, "run", 3) == ("base", 3)
+    # A nearer class's, then none at all.
+    A.run = lambda self, x=None: ("nearer", x)
+    assert m.method(a, "run", 1) == ("nearer", 1)
+    del A.run
+    assert m.method(a, "run", 1) == ("base", 1)
+    old, Base.run = Base.run, lambda self, x=None: ("changed", x)
+    assert m.method(a, "run", 1) == ("changed", 1)
+    del Base.run
+    assert raised(m.method, a, "run") == ("AttributeError", "'A' object has no attribute 'run'")
+    Base.run = old
+    assert m.method(a, "run", 1) == ("base", 1)
+    # What is no method: called without the object.
+    Base.run = staticmethod(lambda *x: ("static", x))
+    assert m.method(a, "run", 1) == ("static", (1,))
+    Base.run = classmethod(lambda *x: x)
+    assert m.method(a, "run", 1) == (A, 1)
+    Base.run = old
+    assert m.method(a, "swap", 1) == ("old", 1) and m.method(a, "swap", 1) == ("new", 1)
+    assert raised(m.method, a, "step", "x")[0] == "TypeError"
+    assert m.method(Sees(), "step", 1) == ("step", (1,))
+    assert raised(m.method, Hooked(), "step") == ("TypeError", "'str' object is not callable")
+    # Another class for the object.
+    class B(Base):
+        def step(self): return "B"
+    a.__class__ = B
+    assert m.method(a, "step") == "B"
+    # Nothing here keeps a function.
+    f = weakref.ref(B.step)
+    B.step = None
+    assert f() is None
+methods(1)
+for i in range(300):
+    a = A()
+    a.v = i
+    assert m.method(a, "step") == i + 1
+
+def attributes(n):
+    a, s, h = A(), Slotted(), Hooked()
+    s.v = 1
+    for i in range(n):
+        assert have(a, "none") == have(s, "w") == have(s, "none") == [0, 0, 0, 0]
+        assert raised(get, a, "none") == ("AttributeError", "'A' object has no attribute 'none'")
+        assert get(a, "v") == 0 and get(a, "limit") == 5 and get(s, "v") == 1
+        assert get(h, "x") == "x" and raised(get, h, "nox") == ("AttributeError", "nox")
+        assert have(h, "nox") == [0, 0, 0, 0]
+    a.none = 7
+    assert get(a, "none") == 7 and get(A(), "limit") == 5 and have(A(), "none") == [0, 0, 0, 0]
+    assert have(a, "none")[:2] == [1, 1]
+    del a.none
+    A.none = 8
+    assert get(a, "none") == 8
+    A.none = property(lambda self: 1 / 0)
+    assert raised(get, a, "none")[0] == "ZeroDivisionError"
+    del A.none
+    assert have(a, "none") == [0, 0, 0, 0]
+    A.__getattr__ = lambda self, name: name * 2
+    assert get(a, "none") == "nonenone" and get(a, "v") == 0
+    del A.__getattr__
+    assert raised(get, a, "none")[0] == "AttributeError"
+    s.w = 9
+    assert get(s, "w") == 9
+    a.__dict__["none"] = 3
+    assert get(a, "none") == 3
+    a.__dict__ = {"other": 4}
+    assert get(a, "other") == 4 and have(a, "v") == [0, 0, 0, 0]
+attributes(3)
+attributes(200)
+
+def stores(n):
+    a, s, p, shut = A(), Slotted(), Prop(), Shut()
+    for i in range(n):
+        for name in ("v", "w"):
+            put(a, name, i)
+            put(s, name, i)
+        assert a.__dict__ == {"v": i, "w": i} and s.v == s.w == i
+        put(p, "p", i)
+        assert p.__dict__ == {"q": i + 1} and p.p == i + 1
+        put(shut, "v", i)
+        assert shut.v == (i, i)
+        assert raised(put, s, "other", 1)[0] == "AttributeError"
+        assert raised(put, 5, "other", 1)[0] == "AttributeError"
+        # What was there goes at once.
+        put(a, "v", Noted())
+        dead = Noted.dead
+        put(a, "v", i)
+        assert Noted.dead == dead + 1
+    seen = []
+    A.v = property(lambda self: "class's", lambda self, v: seen.append(v))
+    put(a, "v", 5)
+    assert seen == [5] and a.v == "class's"
+    del A.v
+    put(a, "v", 6)
+    assert a.v == 6
+    A.__setattr__ = lambda self, name, v: seen.append((name, v))
+    put(a, "v", 7)
+    assert seen == [5, ("v", 7)] and a.v == 6
+    del A.__setattr__
+    put(a, "v", 8)
+    assert a.v == 8
+stores(3)
+stores(200)
 "#;
 
 const FORMATS_NUMBERS_AND_METACLASSES: &str = r#"
@@ -7505,6 +7678,10 @@ fn values_that_an_extension_builds_and_keeps() {
         (
             "formats_numbers_and_metaclasses",
             FORMATS_NUMBERS_AND_METACLASSES,
+        ),
+        (
+            "names_that_change_between_calls",
+            NAMES_THAT_CHANGE_BETWEEN_CALLS,
         ),
     ] {
         let source = format!("{PRELUDE}{body}");

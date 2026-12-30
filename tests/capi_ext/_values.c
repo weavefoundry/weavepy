@@ -2007,6 +2007,16 @@ api_page(int how, PyObject *d, PyObject *where, PyObject *v)
     return old;
 }
 
+/* What a function that C makes by itself gets as its first argument. */
+static PyObject *
+made_self(PyObject *self, PyObject *Py_UNUSED(ignored))
+{
+    if (self == NULL) return PyUnicode_FromString("NULL");
+    return Py_NewRef(self);
+}
+
+static PyMethodDef made_self_def = {"made_self", made_self, METH_NOARGS, NULL};
+
 static PyObject *
 values_api(PyObject *self, PyObject *const *args, Py_ssize_t n)
 {
@@ -2390,6 +2400,11 @@ values_api(PyObject *self, PyObject *const *args, Py_ssize_t n)
     if (IS("seq_has")) DONE(PySequence_Contains(a, b));
     if (IS("setattr")) DONE(PyObject_SetAttr(a, b, c));
     if (IS("vector")) return PyObject_Vectorcall(a, args + 2, n - 2, NULL);
+    if (IS("new_function")) {
+        /* With a self and a module, Ellipsis for NULL. */
+        return PyCFunction_NewEx(&made_self_def, args[1] == Py_Ellipsis ? NULL : args[1],
+                                 args[2] == Py_Ellipsis ? NULL : args[2]);
+    }
     if (IS("vector_method")) return PyObject_VectorcallMethod(a, args + 2, n - 2, NULL);
     if (IS("all_of")) {
         /* What an iterator over `a` gives, and the error that ends it. */
