@@ -869,6 +869,10 @@ fn wrapper_referent(obj: &Object) -> Option<Option<Object>> {
     let Object::Instance(inst) = obj else {
         return None;
     };
+    instance_referent(inst)
+}
+
+fn instance_referent(inst: &PyInstance) -> Option<Option<Object>> {
     let getter = reg::wrapper_value(inst, WrapperKey::Get);
     match getter {
         Some(Object::Builtin(b)) => {
@@ -916,26 +920,48 @@ pub(crate) fn weakref_native_hash(obj: &Object) -> Option<i64> {
 /// side is dead, fall back to identity of the *refs* themselves. A
 /// non-weakref operand declines with `NotImplemented`.
 fn ref_type_eq(args: &[Object]) -> Result<Object, RuntimeError> {
-    let me = args
-        .first()
-        .ok_or_else(|| type_error("__eq__() missing self"))?;
+    ref_type_compare(args, crate::CompareKind::Eq)
+}
+
+/// [`ref_type_eq`] for `!=`.
+fn ref_type_ne(args: &[Object]) -> Result<Object, RuntimeError> {
+    ref_type_compare(args, crate::CompareKind::NotEq)
+}
+
+fn ref_type_compare(args: &[Object], op: crate::CompareKind) -> Result<Object, RuntimeError> {
+    let equal = matches!(op, crate::CompareKind::Eq);
+    let me = args.first().ok_or_else(|| {
+        let name = if equal { "__eq__" } else { "__ne__" };
+        type_error(format!("{name}() missing self"))
+    })?;
     let other = args.get(1).cloned().unwrap_or(Object::None);
     let (Some(a), Some(b)) = (wrapper_referent(me), wrapper_referent(&other)) else {
         return Ok(crate::vm_singletons::not_implemented());
     };
-    let result = match (a, b) {
-        (Some(ta), Some(tb)) => {
-            if let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() {
-                // SAFETY: published by an enclosing VM frame on this thread.
-                let interp = unsafe { &mut *ptr };
-                interp.reentrant_py_eq(&ta, &tb).unwrap_or(false)
-            } else {
-                ta.is_same(&tb)
-            }
+    if let (Some(ta), Some(tb)) = (a, b) {
+        if let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() {
+            // SAFETY: published by an enclosing VM frame on this thread.
+            let interp = unsafe { &mut *ptr };
+            let globals = interp.builtins_dict();
+            // (The referents' own answer, whatever it is, or its error.)
+            return interp.rich_compare_obj(&ta, &tb, op, &globals);
         }
-        _ => me.is_same(&other),
-    };
-    Ok(Object::Bool(result))
+        return Ok(Object::Bool(ta.is_same(&tb) == equal));
+    }
+    Ok(Object::Bool(me.is_same(&other) == equal))
+}
+
+/// The referents of two plain `weakref.ref`s, both alive: what comparing
+/// the references compares.
+#[inline]
+pub(crate) fn plain_referents(a: &PyInstance, b: &PyInstance) -> Option<(Object, Object)> {
+    let addr = REF_TYPE_ADDR.load(std::sync::atomic::Ordering::Relaxed);
+    if std::ptr::from_ref(a.cls_raw()) as usize != addr
+        || std::ptr::from_ref(b.cls_raw()) as usize != addr
+    {
+        return None;
+    }
+    Some((instance_referent(a)??, instance_referent(b)??))
 }
 
 /// Type-level `weakref.__hash__` — hash of the referent, cached on
@@ -1095,6 +1121,10 @@ fn build_ref_type() -> Rc<TypeObject> {
         type_dict.insert(
             DictKey(Object::from_static("__eq__")),
             m("__eq__", ref_type_eq),
+        );
+        type_dict.insert(
+            DictKey(Object::from_static("__ne__")),
+            m("__ne__", ref_type_ne),
         );
         type_dict.insert(
             DictKey(Object::from_static("__hash__")),

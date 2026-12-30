@@ -746,7 +746,9 @@ fn attrgetter_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     // (Names are short: a plain scan beats `memchr`'s set-up.)
     let dotless = |name: &Object| matches!(name, Object::Str(s) if !s.as_bytes().contains(&b'.'));
     match &attrs[..] {
-        [name] if dotless(name) => crate::Interpreter::leaf_getattr_value(obj, name).map(Ok),
+        [name] if dotless(name) => crate::Interpreter::leaf_getattr_value(obj, name)
+            .or_else(|| crate::Interpreter::leaf_getattr_property_here(obj, name))
+            .map(Ok),
         [a, b] if dotless(a) && dotless(b) => {
             let x = crate::Interpreter::leaf_getattr_value(obj, a)?;
             let y = crate::Interpreter::leaf_getattr_value(obj, b)?;

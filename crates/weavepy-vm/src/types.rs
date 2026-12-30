@@ -98,7 +98,7 @@ impl DunderInfo {
     const TYPE_OWNER: u8 = 1 << 6;
     const DICT_OWNER: u8 = 1 << 7;
 
-    fn resolve(found: Option<(Object, Rc<TypeObject>)>) -> Self {
+    fn resolve(dunder: Dunder, found: Option<(Object, Rc<TypeObject>)>) -> Self {
         let Some((value, owner)) = found else {
             return Self(Self::VALID);
         };
@@ -112,7 +112,18 @@ impl DunderInfo {
             bits |= Self::BUILTIN_OWNER;
         }
         let bt = crate::builtin_types::builtin_types();
-        if Rc::ptr_eq(&owner, &bt.object_) {
+        // `__hash__ = object.__hash__`, by which a class with an `__eq__` of
+        // its own keeps hashing by identity (SQLAlchemy's columns), is
+        // `object`'s as if inherited; still no builtin's definition, for
+        // those who ask what an `int`'s or a `tuple`'s subclass keeps.
+        let same = |v: &Object| match (v, &value) {
+            (Object::Builtin(a), Object::Builtin(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        };
+        let objects_hash = matches!(dunder, Dunder::Hash)
+            && !owner.flags.is_builtin
+            && (bt.object_.lookup(dunder.name()).as_ref()).is_some_and(same);
+        if Rc::ptr_eq(&owner, &bt.object_) || objects_hash {
             bits |= Self::OBJECT_OWNER;
         } else if Rc::ptr_eq(&owner, &bt.type_) {
             bits |= Self::TYPE_OWNER;
@@ -147,7 +158,8 @@ impl DunderInfo {
         self.0 & Self::BUILTIN_OWNER != 0
     }
 
-    /// The defining class is `object`.
+    /// The defining class is `object` (or one that names `object`'s own
+    /// `__hash__` its `__hash__`).
     pub fn object_owner(self) -> bool {
         self.0 & Self::OBJECT_OWNER != 0
     }
@@ -3729,7 +3741,7 @@ impl TypeObject {
         if memo & u64::from(DunderInfo::VALID) != 0 && memo >> 8 == version {
             return DunderInfo(memo as u8);
         }
-        let info = DunderInfo::resolve(self.lookup_with_owner(dunder.name()));
+        let info = DunderInfo::resolve(dunder, self.lookup_with_owner(dunder.name()));
         // (A dunder's resolution: no plain value.)
         slot.set(version.quiet() << 8 | u64::from(info.0));
         info

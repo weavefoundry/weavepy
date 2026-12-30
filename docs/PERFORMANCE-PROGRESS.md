@@ -12370,6 +12370,46 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 180 (2026-12-30): dictionaries and sets keyed by objects that hash
+    by identity, or by strings of a class of one's own, as SQLAlchemy's are,
+    cost a fifth to a fifteenth of what they did; so do attributes read by a
+    name in a variable; and a comparison of weak references costs a fifth
+    (instructions, before and after, with CPython 3.14's in parentheses).
+  - A class that says `__hash__ = object.__hash__`, or a `str` subclass that
+    keeps the hash of `str`, is looked up without a call. A dictionary read
+    by such an object 4,289 to 256 (363), one that lacks it 5,556 to 343
+    (372), a `get` that misses by a string of a subclass 4,749 to 153 (492),
+    `in` 2,911 to 183 (335), a set made of such strings 9,238 to 1,506
+    (1,233), and tuples of them as keys 6,151 to 813 (825).
+  - `getattr`, `hasattr`, and `operator.attrgetter` remember names of up to 24
+    characters, `__class__` and `__dict__` among them, and read objects whose
+    `__dict__` was handed out: `getattr(x, "__dict__")` 5,840 to 565 (542),
+    `hasattr(x, "__clause_element__")` 1,814 to 424 (536). Compiled code had
+    stopped using its shortest way for the three functions when properties
+    got one of their own. It does again.
+  - `getattr(f, name, default)` of a function, a property, or a plain value
+    that lacks the name 1,287 to 576 (545), of a property asked whether it's
+    abstract 4,831 to 574 (722), and of a `functools.cached_property` through
+    its class 7,074 to 1,690 (1,113). `importlib.metadata` asks these of each
+    name of a class for each package that it finds.
+  - `==` of two weak references 7,233 to 1,397 (391). It now gives what the
+    objects' own `__eq__` gives, and raises what that raises.
+  - Regular expressions are matched where they're called, without a frame of
+    the general call path. `del` of a slot 1,118 to 416 (458), a store in a
+    `list` subclass 3,336 to 333 (344), `frozenset |= set` 4,130 to 2,599
+    (2,857).
+  - In whole programs: a round of SQLAlchemy's ORM (objects made, flushed,
+    queried, and changed) went from 25.8 milliseconds to 23.3 on the Mac
+    (15.5), and applying a `pyproject.toml` with setuptools from 107 million
+    instructions to 92 (65). Packages that do little of this gain a percent
+    or less.
+  - Faults fixed: a function's `import` gave its `locals` to a replaced
+    `builtins.__import__`, where CPython gives `None` (click's own test of
+    what it imports saw that, once batch 179 asked modules for `__path__`);
+    reading a module's `__spec__` for the first time imported `warnings`; and
+    with `-X gil=0`, a thread that read an attribute while another first asked
+    for the object's `__dict__` could find it missing, which showed as `Queue`
+    objects without a `not_empty` once in a hundred runs.
   - Batch 179 (2026-12-30): a regular expression that doesn't match says so
     for a quarter to a half of what it cost; `pygments` is about twice as
     fast, and faster than under CPython; imports make a quarter to a third

@@ -21944,6 +21944,11 @@ impl Interpreter {
                 if !(set_like(a) && set_like(b)) {
                     return false;
                 }
+                // (A frozenset's `|=` makes a new one, as its `|` does.)
+                let arg = match a {
+                    Object::FrozenSet(_) => ins.arg & !weavepy_compiler::BINARY_OP_INPLACE_FLAG,
+                    _ => ins.arg,
+                };
                 let op = [
                     BinOpKind::BitOr,
                     BinOpKind::BitAnd,
@@ -21951,7 +21956,7 @@ impl Interpreter {
                     BinOpKind::BitXor,
                 ]
                 .into_iter()
-                .find(|k| *k as u32 == ins.arg);
+                .find(|k| *k as u32 == arg);
                 let Some(v) = op.and_then(|op| set_algebra_fast(a, b, op)) else {
                     return false;
                 };
@@ -28303,29 +28308,46 @@ impl Interpreter {
         // per class version at the site (versions are process-unique).
         let ver = cls.attr_version.get();
         let stamp = code_stamp_slot(code, pc as u32);
-        if !stamp.is_some_and(|s| s.get() == [ver, DELETE_OWN_ATTR, 0]) {
-            if key.starts_with("__")
-                || &**key == "_CHUNK_SIZE"
-                || cls.flags.is_exception
-                || cls.forbids_dict
-                || !Self::default_delattr(cls)
-                || !matches!(
-                    Self::leaf_class_attr(code, cls, ins.arg),
-                    Some(LeafAttr::InstanceOnly)
-                )
-            {
-                return None;
+        let kind = match stamp.map(|s| s.get()) {
+            Some([v, kind @ (DELETE_OWN_ATTR | DELETE_SLOT), 0]) if v == ver => kind,
+            _ => {
+                if key.starts_with("__")
+                    || &**key == "_CHUNK_SIZE"
+                    || cls.flags.is_exception
+                    || !Self::default_delattr(cls)
+                {
+                    return None;
+                }
+                // A slot of the class's (or a base's) by its own name, or a
+                // name that nothing on the class supplies.
+                let kind = match Self::leaf_class_attr(code, cls, ins.arg) {
+                    Some(LeafAttr::InstanceOnly) if !cls.forbids_dict => DELETE_OWN_ATTR,
+                    Some(_) => return None,
+                    None => match cls.lookup(key) {
+                        Some(Object::SlotDescriptor(d))
+                            if !d.readonly && d.default.is_none() && *d.name == **key =>
+                        {
+                            DELETE_SLOT
+                        }
+                        _ => return None,
+                    },
+                };
+                if let Some(s) = stamp {
+                    s.set([ver, kind, 0]);
+                }
+                kind
             }
-            if let Some(s) = stamp {
-                s.set([ver, DELETE_OWN_ATTR, 0]);
+        };
+        let removed = if kind == DELETE_SLOT {
+            inst.slots.borrow_mut().remove(key)?
+        } else {
+            match inst.split_remove(key) {
+                Some(removed) => removed?,
+                None => inst
+                    .dict_cell()
+                    .borrow_mut()
+                    .shift_remove(&DictKey(Object::Str(key.clone())))?,
             }
-        }
-        let removed = match inst.split_remove(key) {
-            Some(removed) => removed?,
-            None => inst
-                .dict_cell()
-                .borrow_mut()
-                .shift_remove(&DictKey(Object::Str(key.clone())))?,
         };
         // SAFETY: the instance leaves its slot.
         let owner = unsafe { base.add(len - 1).read() };
@@ -44309,7 +44331,7 @@ impl Interpreter {
         let inst = match obj {
             Object::Instance(inst) => inst,
             Object::Type(cls) => return Self::attr_builtin_of_class(which, cls, n, value),
-            _ => return None,
+            _ => return Self::attr_builtin_of_value(which, obj, n, value),
         };
         if inst.native.get().is_some() || crate::object::exotic_str_keys_possible() {
             return None;
@@ -44442,6 +44464,13 @@ impl Interpreter {
         if which == AttrBuiltin::Has {
             return Some(Object::Bool(true));
         }
+        // (Data descriptors, ahead of what the instance holds.)
+        match e.kind {
+            K::Class => return Some(Object::Type(inst.cls())),
+            K::Dict => return Some(Object::Dict(inst.dict_shared())),
+            K::Hook => return None,
+            _ => {}
+        }
         if let Some(own) = instance_own_attr(inst, name, &e)? {
             // (Its place among the class's shared names, for the next read.)
             if matches!(e.kind, K::Function | K::Value) && inst.dict.published().is_none() {
@@ -44475,6 +44504,73 @@ impl Interpreter {
         })
     }
 
+    /// [`Self::attr_builtin_quick`]'s answer for a function or a value of a
+    /// built-in type: that it lacks a name its type was found to lack
+    /// (`getattr(f, "__isabstractmethod__", False)` of whatever a class
+    /// holds), and whether a property of plain functions is abstract.
+    fn attr_builtin_of_value(
+        which: AttrBuiltin,
+        obj: &Object,
+        name: &SharedStr,
+        value: Option<&Object>,
+    ) -> Option<Object> {
+        // (What isn't there: `False`, or the default of a `getattr` that has
+        // one.)
+        let missing = match which {
+            AttrBuiltin::Has => None,
+            AttrBuiltin::Get => Some(value?),
+            AttrBuiltin::Set => return None,
+        };
+        // Whether a function holds nothing itself. (Its slots' names are its
+        // type's too, so none of them is ever remembered as missing.)
+        let bare = |f: &PyFunction| {
+            f.attrs.try_borrow().is_ok_and(|attrs| {
+                attrs.as_ref().is_none_or(|d| {
+                    let probe =
+                        crate::object::LeafNameProbe::new(name, SharedStr::hash_cached(name));
+                    d.try_borrow().is_ok_and(|d| d.get(&probe).is_none())
+                })
+            })
+        };
+        match obj {
+            Object::Property(p) if &**name == "__isabstractmethod__" => {
+                // SAFETY: reads that run no code.
+                let plain = [&p.fget, &p.fset, &p.fdel].into_iter().all(|f| {
+                    match unsafe { &*f.as_ptr() } {
+                        Object::None => true,
+                        Object::Function(f) => bare(f),
+                        _ => false,
+                    }
+                });
+                return plain.then_some(Object::Bool(which == AttrBuiltin::Has));
+            }
+            Object::Function(f) if bare(f) => {}
+            Object::Builtin(_) if builtin_lacks(name) => {
+                return Some(missing.map_or(Object::Bool(false), Object::clone));
+            }
+            Object::Builtin(_)
+            | Object::Property(_)
+            | Object::None
+            | Object::Bool(_)
+            | Object::Int(_)
+            | Object::Float(_)
+            | Object::Str(_)
+            | Object::Bytes(_)
+            | Object::Tuple(_)
+            | Object::List(_)
+            | Object::Dict(_)
+            | Object::Set(_)
+            | Object::FrozenSet(_) => {}
+            _ => return None,
+        }
+        if crate::object::exotic_str_keys_possible()
+            || !value_lacks_known(&crate::builtins::class_of(obj), name)
+        {
+            return None;
+        }
+        Some(missing.map_or(Object::Bool(false), Object::clone))
+    }
+
     /// [`Self::attr_builtin_quick`]'s read of the class `cls`'s own attribute,
     /// as [`Self::leaf_getattr_parts`] answers it.
     fn attr_builtin_of_class(
@@ -44483,7 +44579,7 @@ impl Interpreter {
         name: &SharedStr,
         value: Option<&Object>,
     ) -> Option<Object> {
-        if name.starts_with("__") || crate::object::exotic_str_keys_possible() {
+        if crate::object::exotic_str_keys_possible() {
             return None;
         }
         match which {
@@ -44570,6 +44666,40 @@ impl Interpreter {
             }
             _ => None,
         }
+    }
+
+    /// The Python `__get__` that decides `getattr(cls, name)` of a class under
+    /// plain `type`, and the descriptor, which a class on its MRO holds
+    /// (`functools.cached_property`'s, asked for on the class).
+    pub(crate) fn class_attr_code(
+        cls: &TypeObject,
+        name: &SharedStr,
+    ) -> Option<(Rc<PyFunction>, Object)> {
+        if name.starts_with("__")
+            || !Self::plain_metaclass(cls)
+            || cls.c_ext_ptr.get() != 0
+            || crate::object::exotic_str_keys_possible()
+        {
+            return None;
+        }
+        let e = class_entry(cls, name)?;
+        if e.kind != ClassEntryKind::Instance || !e.gets {
+            return None;
+        }
+        // SAFETY: nothing runs until the value was read.
+        let v = unsafe { class_entry_value(cls, &e) }?;
+        let Object::Instance(d) = v else {
+            return None;
+        };
+        if d.cls_raw().attr_version.peek().key() != e.dver {
+            return None;
+        }
+        let f = Self::instance_dunder_function(
+            d,
+            crate::types::AttrKey::vm(crate::types::vm_key::GET_FN),
+            "__get__",
+        )?;
+        Some((f, v.clone()))
     }
 
     /// `getattr(obj, name)` where a Python function decides it (see
@@ -45928,11 +46058,12 @@ impl Interpreter {
     /// callers (`operator.attrgetter`): `None` for what the full path must
     /// decide.
     pub(crate) fn leaf_getattr_value(obj: &Object, name: &Object) -> Option<Object> {
-        // A plain instance's attribute at the place an earlier read
-        // remembered for its class's version (the class supplies nothing
-        // for the name; see `InstGetattrEntry::place`): the value there,
-        // ahead of the general read's checks, which that read made.
         if let (Object::Instance(inst), Object::Str(n)) = (obj, name) {
+            // A plain instance's attribute at the place an earlier read
+            // remembered for its class's version (the class supplies nothing
+            // for the name, or a value that the instance's own hides; see
+            // `InstGetattrEntry::place`), ahead of the general read's checks,
+            // which that read made.
             let cls = inst.cls_raw();
             if inst.native.get().is_none()
                 && cls.native_kind.get() == 0
@@ -45943,12 +46074,21 @@ impl Interpreter {
                 {
                     if place != 0 && place != PLACE_NONE {
                         // SAFETY: a read that runs no code, cloned out.
-                        if let Some(v) =
-                            unsafe { inst.split_field((place & !PLACE_STORES) as usize - 1) }
-                        {
+                        // (A published dict took the fields in their order:
+                        // the key there is checked.)
+                        let i = (place & !PLACE_STORES) as usize - 1;
+                        if let Some(v) = unsafe {
+                            inst.split_field(i)
+                                .or_else(|| inst.published_field(i, name))
+                        } {
                             return Some(v.clone());
                         }
                     }
+                }
+                // Anything else that was remembered: a slot, a method, what
+                // the class holds.
+                if let Some(v) = Self::attr_builtin_quick(AttrBuiltin::Get, obj, name, None) {
+                    return Some(v);
                 }
             }
         }
@@ -46124,6 +46264,21 @@ impl Interpreter {
             .map(Ok)
     }
 
+    /// [`Self::leaf_getattr_property`] for a native caller without the
+    /// interpreter at hand (`operator.attrgetter`).
+    pub(crate) fn leaf_getattr_property_here(obj: &Object, name: &Object) -> Option<Object> {
+        let (Object::Instance(inst), Object::Str(n)) = (obj, name) else {
+            return None;
+        };
+        let AttrCode::Getter(fget) = Self::attr_code(AttrBuiltin::Get, inst, n)? else {
+            return None;
+        };
+        let p = crate::vm_singletons::current_interpreter_ptr()?;
+        // SAFETY: the interpreter running on this thread, dormant while the
+        // builtin runs; a pure-leaf evaluation runs no other code.
+        unsafe { &*p }.call_pure_leaf_with(&fget, Some(obj), &[])
+    }
+
     /// `getattr(obj, name[, default])` of a property whose getter is a
     /// Python function that evaluates as a pure leaf, on a plain instance
     /// (a property is a data descriptor, so no instance entry shadows
@@ -46136,8 +46291,7 @@ impl Interpreter {
         if args.len() > 3 {
             return None;
         }
-        let p = self.leaf_property_of(inst, name)?;
-        let Object::Function(fget) = p.fget() else {
+        let AttrCode::Getter(fget) = Self::attr_code(AttrBuiltin::Get, inst, name)? else {
             return None;
         };
         self.call_pure_leaf_with(&fget, Some(recv), &[]).map(Ok)
@@ -46698,7 +46852,7 @@ impl Interpreter {
             TypeGetattr::Found(v, _) => Some(v),
             TypeGetattr::BindClass(cm, _) => Some(Self::type_bind_class_method(cls, &cm)),
             TypeGetattr::Missing => default.cloned(),
-            TypeGetattr::Decline => None,
+            TypeGetattr::Decline | TypeGetattr::Descriptor => None,
         }
     }
 
@@ -46719,7 +46873,7 @@ impl Interpreter {
         name: &SharedStr,
         default: Option<&Object>,
     ) -> Option<Object> {
-        const SLOTS: usize = 128;
+        const SLOTS: usize = 1024;
         thread_local! {
             // (Released under the GIL at its thread's exit: it holds
             // names and values.)
@@ -46743,8 +46897,9 @@ impl Interpreter {
                 return None;
             }
             Some(match kept {
-                TypeGetattrKept::Missing => None,
-                TypeGetattrKept::Owned(v) => Some(v.clone()),
+                TypeGetattrKept::Missing => Err(true),
+                TypeGetattrKept::Descriptor => Err(false),
+                TypeGetattrKept::Owned(v) => Ok(v.clone()),
                 TypeGetattrKept::Borrowed(words) => {
                     // SAFETY: the value's own words, which a class on the
                     // MRO holds while the version stands; the view is never
@@ -46752,27 +46907,28 @@ impl Interpreter {
                     let view = std::mem::ManuallyDrop::new(unsafe {
                         std::ptr::from_ref(words).cast::<Object>().read()
                     });
-                    Some(Object::clone(&view))
+                    Ok(Object::clone(&view))
                 }
-                TypeGetattrKept::BindOwned(cm) => Some(Self::type_bind_class_method(cls, cm)),
+                TypeGetattrKept::BindOwned(cm) => Ok(Self::type_bind_class_method(cls, cm)),
                 TypeGetattrKept::BindBorrowed(words) => {
                     // SAFETY: as `Borrowed`'s.
                     let view = std::mem::ManuallyDrop::new(unsafe {
                         std::ptr::from_ref(words).cast::<Object>().read()
                     });
-                    Some(Self::type_bind_class_method(cls, &view))
+                    Ok(Self::type_bind_class_method(cls, &view))
                 }
             })
         });
         match hit {
-            Some(Some(v)) => return Some(v),
+            Some(Ok(v)) => return Some(v),
             // (Missing with no default: the full path raises.)
-            Some(None) => return default.cloned(),
+            Some(Err(missing)) => return default.filter(|_| missing).cloned(),
             None => {}
         }
         let how = Self::leaf_type_getattr_how(cls, name, default.is_some());
         let keep = match &how {
             TypeGetattr::Missing => Some(TypeGetattrKept::Missing),
+            TypeGetattr::Descriptor => Some(TypeGetattrKept::Descriptor),
             TypeGetattr::Found(
                 v @ (Object::None
                 | Object::Bool(_)
@@ -46789,6 +46945,7 @@ impl Interpreter {
                 | Object::Dict(_)
                 | Object::Type(_)
                 | Object::Function(_)
+                | Object::SlotDescriptor(_)
                 | Object::Property(_)),
                 true,
             ) => {
@@ -46822,7 +46979,7 @@ impl Interpreter {
             TypeGetattr::Found(v, _) => Some(v),
             TypeGetattr::BindClass(cm, _) => Some(Self::type_bind_class_method(cls, &cm)),
             TypeGetattr::Missing => default.cloned(),
-            TypeGetattr::Decline => None,
+            TypeGetattr::Decline | TypeGetattr::Descriptor => None,
         }
     }
 
@@ -46911,6 +47068,18 @@ impl Interpreter {
                             Some(v @ Object::Str(_)) => Found(v.clone(), false),
                             None | Some(Object::None) => Found(Object::None, false),
                             Some(_) => Decline,
+                        };
+                    }
+                    // (A Python class's own getset, or a base's, which `type`
+                    // has none of.)
+                    "__weakref__" => {
+                        return match cls.lookup_with_owner(name) {
+                            Some((v @ Object::SlotDescriptor(_), owner))
+                                if !owner.flags.is_builtin =>
+                            {
+                                Found(v, true)
+                            }
+                            _ => Decline,
                         };
                     }
                     // (`type`'s getsets, as `load_attr_type` synthesizes
@@ -47051,6 +47220,7 @@ impl Interpreter {
                 | Object::Type(_)
                 | Object::Function(_)
                 | Object::Builtin(_)
+                | Object::SlotDescriptor(_)
                 | Object::Property(_)),
                 held,
             )) => Found(v, held),
@@ -47059,6 +47229,7 @@ impl Interpreter {
             Some((Object::Instance(i), _)) if i.cls_raw().lookup("__get__").is_none() => {
                 Found(Object::Instance(i), false)
             }
+            Some((Object::Instance(_), _)) => TypeGetattr::Descriptor,
             Some((v @ Object::ClassMethod(_), held)) => BindClass(v, held),
             // A static method reads as its function, never bound (the
             // wrapper holds it).
@@ -48322,6 +48493,9 @@ impl Interpreter {
             }
             None => {
                 let split = inst.dict.split_cell().try_borrow().ok()?;
+                if inst.dict.moved_from(&split) {
+                    return None;
+                }
                 // By the name's cached hash: a method name no instance of
                 // the class ever set (the usual miss here) answers from the
                 // names' filter, where a scan compared every name.
@@ -53248,12 +53422,23 @@ impl Interpreter {
                     Some(h) if !matches!(h, Object::Builtin(b) if b.name == "__vm:__import__") => {
                         let h = h.clone();
                         let g = Object::Dict(frame.globals.clone());
+                        // (`LOCALS()`: a function's frame has no mapping of
+                        // its locals, and passes `None`.)
+                        let locals = if let Some(mapping) = frame.class_namespace_obj() {
+                            mapping.clone()
+                        } else if let Some(ns) = frame.class_namespace() {
+                            Object::Dict(ns.clone())
+                        } else if frame.code.name == "<module>" {
+                            g.clone()
+                        } else {
+                            Object::None
+                        };
                         self.call(
                             &h,
                             &[
                                 Object::from_str(&name),
-                                g.clone(),
                                 g,
+                                locals,
                                 fromlist.clone(),
                                 Object::Int(i64::from(level)),
                             ],
@@ -65511,6 +65696,17 @@ impl Interpreter {
     /// Returns `None` when there is no active interpreter or the comparison
     /// errored, so the caller falls back to native identity equality.
     pub(crate) fn reentrant_py_eq(&mut self, a: &Object, b: &Object) -> Option<bool> {
+        if let (Object::Instance(x), Object::Instance(y)) = (a, b) {
+            // Two weak references (a `WeakKeyDictionary`'s key met again)
+            // compare as the objects they refer to.
+            if let Some((x, y)) = crate::stdlib::weakref_real::plain_referents(x, y) {
+                return self.reentrant_py_eq(&x, &y);
+            }
+            // (As in `reentrant_py_eq_bool`.)
+            if let Some(eq) = self.leaf_compare_dunder(a, b, CompareKind::Eq) {
+                return Some(eq);
+            }
+        }
         let globals = self.builtins.clone();
         match self.dispatch_compare_op(a, b, CompareKind::Eq, &globals) {
             Ok(v) => Some(v),
@@ -105083,11 +105279,16 @@ enum TypeGetattr {
     Missing,
     /// The full path decides.
     Decline,
+    /// The full path decides, and does so for as long as the class's version
+    /// stands: a descriptor with a `__get__` of its own.
+    Descriptor,
 }
 
 /// An answer [`Interpreter::leaf_type_getattr_memo`] keeps.
 enum TypeGetattrKept {
     Missing,
+    /// None: [`TypeGetattr::Descriptor`].
+    Descriptor,
     /// A value whose lifetime nothing observes.
     Owned(Object),
     /// A value's two words, held by a class on the MRO.
@@ -105499,11 +105700,12 @@ pub(crate) fn inst_dict_misses(inst: &PyInstance, name: &str) -> bool {
             let probe = crate::object::LeafNameProbe::new(name, crate::object::py_str_hash(name));
             !d.contains_key(&probe) && !probe.saw_exotic()
         }),
+        // (Emptied by another thread: uncertain, too.)
         None => inst
             .dict
             .split_cell()
             .try_borrow()
-            .is_ok_and(|s| s.position_str(name).is_none()),
+            .is_ok_and(|s| s.position_str(name).is_none() && !inst.dict.moved_from(&s)),
     }
 }
 
@@ -105675,14 +105877,18 @@ enum InstGetattrClass {
 /// Entries of [`INST_GETATTR_MEMO`].
 const INST_GETATTR_SLOTS: usize = 512;
 
+/// A name of up to 24 bytes as the attribute memos hold it (see
+/// [`inst_getattr_key`]).
+type NameWords = [u64; 3];
+
 /// One [`INST_GETATTR_MEMO`] answer: the class attribute version (unique
 /// in the process, and moved by any change to the class, a base, or the
-/// MRO), the name as two words and its length (see [`inst_getattr_key`]),
+/// MRO), the name as three words and its length (see [`inst_getattr_key`]),
 /// and the answer (`0` none).
 #[derive(Clone, Copy)]
 struct InstGetattrEntry {
     ver: u64,
-    words: [u64; 2],
+    words: NameWords,
     len: u8,
     kind: u8,
     /// For a name the class supplies nothing for: one past its position
@@ -105722,7 +105928,7 @@ thread_local! {
         [const {
             std::cell::Cell::new(InstGetattrEntry {
                 ver: 0,
-                words: [0; 2],
+                words: [0; 3],
                 len: 0,
                 kind: 0,
                 place: 0,
@@ -105737,7 +105943,7 @@ thread_local! {
 /// determine the name), or for a shorter one its first and last four,
 /// two or one (likewise).
 #[inline]
-fn inst_getattr_key(name: &str) -> Option<([u64; 2], u8)> {
+fn inst_getattr_key(name: &str) -> Option<(NameWords, u8)> {
     let b = name.as_bytes();
     let n = b.len();
     let w8 = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"));
@@ -105752,20 +105958,79 @@ fn inst_getattr_key(name: &str) -> Option<([u64; 2], u8)> {
         ))
     };
     let words = match n {
-        17.. => return None,
-        8.. => [w8(0), w8(n - 8)],
-        4.. => [w4(0), w4(n - 4)],
-        2.. => [w2(0), w2(n - 2)],
-        1 => [u64::from(b[0]), 0],
-        0 => [0, 0],
+        25.. => return None,
+        // (`_sa_instance_state`, `__clause_element__`.)
+        17.. => [w8(0), w8(n - 8), w8(8)],
+        8.. => [w8(0), w8(n - 8), 0],
+        4.. => [w4(0), w4(n - 4), 0],
+        2.. => [w2(0), w2(n - 2), 0],
+        1 => [u64::from(b[0]), 0, 0],
+        0 => [0, 0, 0],
     };
     Some((words, n as u8))
 }
 
 #[inline]
-fn inst_getattr_slot(ver: u64, words: &[u64; 2]) -> usize {
-    let x = (ver ^ words[0] ^ words[1].rotate_left(17)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+fn inst_getattr_slot(ver: u64, words: &NameWords) -> usize {
+    let x = (ver ^ words[0] ^ words[1].rotate_left(17) ^ words[2].rotate_left(31))
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
     (x >> (u64::BITS - INST_GETATTR_SLOTS.trailing_zeros())) as usize
+}
+
+/// A name that values of a built-in class lack (see [`value_lacks_known`]).
+#[derive(Clone, Copy)]
+struct ValueMiss {
+    cls: usize,
+    ver: u64,
+    words: NameWords,
+    len: u8,
+}
+
+const VALUE_MISS_SLOTS: usize = 32;
+
+std::thread_local! {
+    /// The misses last asked for, direct-mapped.
+    static VALUE_MISS_MEMO: [std::cell::Cell<ValueMiss>; VALUE_MISS_SLOTS] = const {
+        [const {
+            std::cell::Cell::new(ValueMiss {
+                cls: 0,
+                ver: 0,
+                words: [0; 3],
+                len: 0,
+            })
+        }; VALUE_MISS_SLOTS]
+    };
+}
+
+/// Whether the values of the built-in class `cls` are known to lack `name`:
+/// the class's verdict (`Verdict::ValueAttrMissing`, which the full read
+/// leaves behind), and the misses it answered last at a glance.
+fn value_lacks_known(cls: &TypeObject, name: &SharedStr) -> bool {
+    let Some((words, len)) = inst_getattr_key(name) else {
+        return false;
+    };
+    let addr = std::ptr::from_ref(cls) as usize;
+    let ver = cls.bind_version.get();
+    let at = inst_getattr_slot(addr as u64, &words) % VALUE_MISS_SLOTS;
+    let hit = VALUE_MISS_MEMO.try_with(|m| {
+        let e = m[at].get();
+        e.cls == addr && e.ver == ver && e.len == len && e.words == words
+    });
+    if hit != Ok(false) {
+        return hit == Ok(true);
+    }
+    if cls.verdict_cached(crate::types::Verdict::ValueAttrMissing, name) != Some(true) {
+        return false;
+    }
+    let _ = VALUE_MISS_MEMO.try_with(|m| {
+        m[at].set(ValueMiss {
+            cls: addr,
+            ver,
+            words,
+            len,
+        });
+    });
+    true
 }
 
 /// The remembered [`InstGetattrClass`] of `name` on `cls`, if any (none
@@ -105921,6 +106186,13 @@ enum ClassEntryKind {
     Property,
     /// An instance of a Python class: see [`ClassEntry::gets`].
     Instance,
+    /// `__class__`, answered by `object`'s descriptor.
+    Class,
+    /// `__dict__`, the managed dictionary's.
+    Dict,
+    /// A dunder that is a Python function: there for `hasattr`; a read is
+    /// the full path's.
+    Hook,
     /// Nothing, or what only the full path answers for.
     Other,
 }
@@ -105931,7 +106203,7 @@ enum ClassEntryKind {
 #[derive(Clone, Copy)]
 struct ClassEntry {
     ver: u64,
-    words: [u64; 2],
+    words: NameWords,
     /// An [`ClassEntryKind::Instance`]'s class's version, for which the next
     /// two hold.
     dver: u64,
@@ -105962,7 +106234,7 @@ thread_local! {
         [const {
             std::cell::Cell::new(ClassEntry {
                 ver: 0,
-                words: [0; 2],
+                words: [0; 3],
                 dver: 0,
                 dict_idx: 0,
                 before: 0,
@@ -106018,7 +106290,8 @@ fn class_entry_found(cls: &TypeObject, name: &SharedStr) -> Option<ClassEntry> {
         gets: false,
         data: false,
     };
-    let plain = !name.starts_with("__")
+    let dunder = name.starts_with("__");
+    let plain = !(dunder && cls.flags.is_builtin)
         && cls.native_kind.get() == 0
         && !cls.flags.is_exception
         && !cls.is_super_proxy_type()
@@ -106026,6 +106299,26 @@ fn class_entry_found(cls: &TypeObject, name: &SharedStr) -> Option<ClassEntry> {
     let found = if plain { cls.lookup(name) } else { None };
     if let Some(v) = &found {
         let kind = match v {
+            // (What a dunder's read answers with plainly, as
+            // `Interpreter::leaf_plain_class_dunder` has it.)
+            _ if dunder => match (&**name, v) {
+                ("__class__", _) if cls.class_read_is_plain() => K::Class,
+                ("__dict__", _) if Interpreter::managed_dict_attr(cls) => K::Dict,
+                ("__class__" | "__dict__" | "__weakref__", _) => K::Other,
+                (
+                    _,
+                    Object::Dict(_)
+                    | Object::Tuple(_)
+                    | Object::Str(_)
+                    | Object::Int(_)
+                    | Object::Bool(_)
+                    | Object::None
+                    | Object::Float(_)
+                    | Object::FrozenSet(_),
+                ) => K::Value,
+                (_, Object::Function(_)) => K::Hook,
+                _ => K::Other,
+            },
             Object::Function(_) => K::Function,
             Object::ClassMethod(_) => K::ClassMethod,
             Object::StaticMethod(_) => K::StaticMethod,
@@ -117529,6 +117822,10 @@ const LAID_OUT_NOTED: u64 = 1 << 63;
 /// [`Interpreter::core_delete_attr`]).
 const DELETE_OWN_ATTR: u64 = 0x5ca1_a770_0000_0007;
 
+/// As [`DELETE_OWN_ATTR`], where the class's attribute of that name is a slot
+/// (`__slots__`) of the same name.
+const DELETE_SLOT: u64 = 0x5ca1_a770_0000_0008;
+
 /// Whether the `LOAD_ATTR` at `pc` is cooling down after a failed load
 /// (an odd count; see `Interpreter::specialized_load_attr`'s `Cooldown`
 /// arm): its lanes are skipped for the full handler, whose certainly
@@ -122142,7 +122439,12 @@ fn bound_builtin_doc(bm: &BoundMethod, b: &crate::object::BuiltinFn) -> Object {
 fn builtin_lacks(name: &str) -> bool {
     matches!(
         name,
-        "__annotate__" | "__type_params__" | "__wrapped__" | "__dict__" | "__annotations__"
+        "__annotate__"
+            | "__type_params__"
+            | "__wrapped__"
+            | "__dict__"
+            | "__annotations__"
+            | "__isabstractmethod__"
     )
 }
 
@@ -125736,6 +126038,15 @@ fn plain_compare_at(a: &Object, b: &Object, op: CompareKind, depth: u32) -> Opti
     // inherited equality checked once.
     if let (Object::Instance(ia), Object::Instance(ib)) = (a, b) {
         if std::ptr::eq(ia.cls_raw(), ib.cls_raw()) {
+            // Two weak references: the objects they refer to, when those
+            // compare by identity.
+            if let Some((Object::Instance(x), Object::Instance(y))) =
+                crate::stdlib::weakref_real::plain_referents(ia, ib)
+            {
+                return (crate::object::identity_instance(&x)
+                    && crate::object::identity_instance(&y))
+                .then(|| Rc::ptr_eq(&x, &y) == matches!(op, CompareKind::Eq));
+            }
             if let (Some(x @ (Object::Int(_) | Object::Str(_))), Some(y)) =
                 (ia.native.get(), ib.native.get())
             {

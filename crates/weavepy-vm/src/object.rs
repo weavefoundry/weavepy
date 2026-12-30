@@ -4815,6 +4815,10 @@ impl<'a> LeafProbe<'a> {
             {
                 identity_hash(key)
             }
+            // A `str` subclass keeping `str`'s hash and equality: its text's.
+            Object::Instance(i) if str_like_value(i).is_some() => {
+                SharedStr::hash_cached(str_like_value(i)?)
+            }
             Object::Type(t) if type_hash_is_identity(t) => identity_hash(key),
             // A tuple subclass keeping `tuple`'s hash and equality (a named
             // tuple): its tuple's, when that is one of the tuples below.
@@ -4923,6 +4927,35 @@ pub(crate) fn int_like_value(i: &crate::types::PyInstance) -> Option<i64> {
         && cls.dunder(Dunder::Eq).builtin_owner()
         && cls.dunder(Dunder::Ne).builtin_owner())
     .then_some(*v)
+}
+
+/// The text of an instance of a `str` subclass that keeps `str`'s
+/// `__hash__`, `__eq__` and `__ne__` (SQLAlchemy's `quoted_name`; not a
+/// `StrEnum` member, whose `Enum` defines `__hash__`): it hashes and compares
+/// as that text, running no Python code.
+#[inline]
+pub(crate) fn str_like_value(i: &crate::types::PyInstance) -> Option<&SharedStr> {
+    use crate::types::Dunder;
+    let Some(Object::Str(s)) = i.native.get() else {
+        return None;
+    };
+    let cls = i.cls_raw();
+    (cls.native_kind.get() == 0
+        && cls.c_ext_ptr.get() == 0
+        && cls.dunder(Dunder::Hash).builtin_owner()
+        && cls.dunder(Dunder::Eq).builtin_owner()
+        && cls.dunder(Dunder::Ne).builtin_owner())
+    .then_some(s)
+}
+
+/// An exact `str`, or [`str_like_value`]'s of an instance.
+#[inline]
+fn str_like(o: &Object) -> Option<&SharedStr> {
+    match o {
+        Object::Str(s) => Some(s),
+        Object::Instance(i) => str_like_value(i),
+        _ => None,
+    }
 }
 
 /// The value a machine `int`, or an instance of an `int` subclass that
@@ -5225,6 +5258,12 @@ impl LeafProbe<'_> {
                 if int_like(self.key).is_some() && int_like(&key.0).is_some() =>
             {
                 int_like(self.key) == int_like(&key.0)
+            }
+            // `str`'s, likewise.
+            (Object::Instance(_) | Object::Str(_), Object::Instance(_) | Object::Str(_))
+                if str_like(self.key).is_some() && str_like(&key.0).is_some() =>
+            {
+                str_like(self.key).map(|s| s.as_bytes()) == str_like(&key.0).map(|s| s.as_bytes())
             }
             (Object::Type(a), Object::Type(b)) if Rc::ptr_eq(a, b) => true,
             (Object::Function(a), Object::Function(b)) => Rc::ptr_eq(a, b),
@@ -19270,10 +19309,11 @@ pub(crate) fn frozenset_style_hash<I: Iterator<Item = i64>>(lanes: I) -> i64 {
     }
 }
 
-/// The hash of a tuple of numbers, strings, `None` and instances that
-/// hash and compare by identity ([`identity_instance`]), as
+/// The hash of a tuple of numbers, strings, `None`, and instances that
+/// hash by identity (their class keeps `object`'s `__hash__`), as
 /// [`py_hash_value`] computes it: `None` for a tuple holding anything
-/// else. Nothing is cached.
+/// else. Nothing is cached. (One whose class has an `__eq__` of its own
+/// matches natively as itself alone; see [`leaf_tuples_eq`].)
 fn identity_tuple_hash(items: &crate::tuple_storage::SharedTuple) -> Option<i64> {
     let mut hash = TupleHasher::new();
     for item in items.iter() {
@@ -19283,7 +19323,12 @@ fn identity_tuple_hash(items: &crate::tuple_storage::SharedTuple) -> Option<i64>
             Object::None => PY_HASH_NONE,
             Object::Bool(b) => i64::from(*b),
             Object::Float(f) if !f.is_nan() => py_hash_double(*f),
-            Object::Instance(i) if identity_instance(i) => pointer_hash(Rc::as_ptr(i).cast()),
+            Object::Instance(i)
+                if i.native.get().is_none()
+                    && i.class_dunder(crate::types::Dunder::Hash).object_owner() =>
+            {
+                pointer_hash(Rc::as_ptr(i).cast())
+            }
             _ => return None,
         });
     }

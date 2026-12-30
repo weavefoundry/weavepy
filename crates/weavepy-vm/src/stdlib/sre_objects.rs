@@ -658,23 +658,56 @@ fn pattern_exec(args: &[Object], mode: i64) -> Option<Result<Object, RuntimeErro
     })
 }
 
-/// Whether a call of `match` or `fullmatch` on `recv` with `args` finds
-/// nothing, as the characters at the position tell (see
-/// [`CompiledCode::refuses`]): asked ahead of the call, for the cost of a few
-/// reads. `false` for anything else, a subject that isn't ASCII or bytes
-/// among it.
+/// A call of `match` (`MODE` 1), `fullmatch` (2) or `search` (0) on `recv`
+/// with `args`, for the commonest patterns and subjects (see
+/// [`quick_exec`]): `None` where the characters at the position rule a match
+/// out (see [`CompiledCode::refuses`]), for the cost of a few reads, and the
+/// matcher's answer otherwise. With `TEST` the result only meets a truth or
+/// `None` test, as [`pattern_test`]'s. No result for anything else.
 #[inline(always)]
-pub(crate) fn refuses(recv: &Object, args: &[Object]) -> bool {
+pub(crate) fn exec_first<const MODE: u8, const TEST: bool>(
+    recv: &Object,
+    args: &[Object],
+) -> Option<Result<Object, RuntimeError>> {
     let (string, pos) = match args {
         [s] => (s, 0),
         [s, Object::Int(pos)] => (s, *pos),
-        _ => return false,
+        _ => return None,
     };
-    quick_exec(recv, string).is_some_and(|(_, cc, subject)| {
-        // (A negative position is the start.)
-        let pos = pos.max(0) as usize;
-        pos < subject.len() && cc.refuses(subject, pos)
-    })
+    let (inst, cc, subject) = quick_exec(recv, string)?;
+    // (A negative position is the start.)
+    let pos = pos.clamp(0, subject.len() as i64) as usize;
+    if MODE != 0 && pos < subject.len() && cc.refuses(subject, pos) {
+        return Some(Ok(Object::None));
+    }
+    exec_rest::<MODE, TEST>((recv, inst), cc, (string, subject), pos)
+}
+
+/// [`exec_first`] where a match isn't ruled out: the matcher run.
+#[inline(never)]
+fn exec_rest<const MODE: u8, const TEST: bool>(
+    (recv, inst): (&Object, &PyInstance),
+    cc: &'static CompiledCode,
+    (string, subject): (&Object, &[u8]),
+    pos: usize,
+) -> Option<Result<Object, RuntimeError>> {
+    let end = subject.len();
+    let mode = i64::from(MODE);
+    let found = if TEST {
+        sre_mod::exec_found(cc, subject, pos, end, mode, false, |_| {
+            Some(Ok(Object::Bool(true)))
+        })
+    } else {
+        sre_mod::exec_found(cc, subject, pos, end, mode, false, |f| {
+            state_of(inst.cls_raw()).map(|st| new_match(st, recv, string, pos, end, f))
+        })
+    };
+    match found {
+        Ok(None) => Some(Ok(Object::None)),
+        // (Without a state it's none of these patterns after all.)
+        Ok(Some(m)) => m,
+        Err(e) => Some(Err(e)),
+    }
 }
 
 /// The instance and code of the pattern `recv` and the code units of
@@ -727,16 +760,20 @@ fn note_pattern_layout(layout: &SharedSlice<DictKey>) {
     }
 }
 
-/// The builtins [`refuses`] speaks for, by their leaf halves.
-pub(crate) fn asks_first(fast: Fast) -> bool {
+/// The mode and whether only a test sees the result (see [`exec_first`]), of
+/// the leaf half `fast` of a pattern's `match`, `fullmatch` or `search`.
+pub(crate) fn exec_mode(fast: Fast) -> Option<(u8, bool)> {
     [
-        pattern_match as Fast,
-        pattern_match_test,
-        pattern_fullmatch,
-        pattern_fullmatch_test,
+        (pattern_match as Fast, 1, false),
+        (pattern_match_test, 1, true),
+        (pattern_fullmatch, 2, false),
+        (pattern_fullmatch_test, 2, true),
+        (pattern_search, 0, false),
+        (pattern_search_test, 0, true),
     ]
     .iter()
-    .any(|&f| std::ptr::eq(f as *const (), fast as *const ()))
+    .find(|(f, ..)| std::ptr::eq(*f as *const (), fast as *const ()))
+    .map(|&(_, mode, test)| (mode, test))
 }
 
 /// A pattern's `pattern` and `flags` slots, read in place.

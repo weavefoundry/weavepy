@@ -1357,6 +1357,15 @@ impl InstDict {
         self.split.get_mut()
     }
 
+    /// Whether the split values `s`, just borrowed, are empty because another
+    /// thread has moved them into a dictionary since the caller found none
+    /// published: the caller then looks at that. (The values leave and the
+    /// dictionary is published under one exclusive borrow.)
+    #[inline]
+    pub(crate) fn moved_from(&self, s: &SplitValues) -> bool {
+        s.is_empty() && self.lazy.get().is_some()
+    }
+
     /// The split values cell (meaningful while nothing is published).
     #[inline]
     pub fn split_cell(&self) -> &RefCell<SplitValues> {
@@ -1434,7 +1443,9 @@ impl InstDict {
             return Some(d);
         }
         if !self.has_split() {
-            return None;
+            // (Another thread may have moved the values into a dictionary
+            // since the first look.)
+            return self.lazy.get();
         }
         Some(self.materialize())
     }
@@ -1487,9 +1498,11 @@ impl InstDict {
         &self,
         dict: Rc<RefCell<DictData>>,
     ) -> Result<(Option<Rc<RefCell<DictData>>>, Vec<Object>), Rc<RefCell<DictData>>> {
+        // (Held until the dictionary is there: see `moved_from`.)
+        let mut split = None;
         let values = if self.lazy.get().is_none() {
             match self.split.try_borrow_mut() {
-                Ok(mut s) => s.take(),
+                Ok(s) => split.insert(s).take(),
                 Err(_) => return Err(dict),
             }
         } else {
@@ -1497,6 +1510,7 @@ impl InstDict {
         };
         // SAFETY: the caller's contract.
         let old = unsafe { self.lazy.replace(dict) };
+        drop(split);
         Ok((old, values))
     }
 
@@ -1507,8 +1521,17 @@ impl InstDict {
     fn materialize(&self) -> &RefCell<DictData> {
         let owner = self.owner();
         note_materialize(std::panic::Location::caller(), owner);
+        // (Held until the dictionary is published, so that no other thread
+        // finds neither: see `moved_from`.)
+        let mut held = None;
         let (keys, values) = match self.split.try_borrow_mut() {
-            Ok(mut s) => {
+            Ok(s) => {
+                // (Another thread was first.)
+                if self.moved_from(&s) {
+                    drop(s);
+                    return self.lazy.get().expect("published, and never taken back");
+                }
+                let s = held.insert(s);
                 let keys = s.keys_rc();
                 (keys, s.take())
             }
@@ -1560,7 +1583,9 @@ impl InstDict {
             0
         };
         let d = DictData::from_map_for(deferred, map);
-        self.lazy.get_or_init(|| Rc::new(RefCell::new(d)))
+        let d = self.lazy.get_or_init(|| Rc::new(RefCell::new(d)));
+        drop(held);
+        d
     }
 }
 
@@ -1905,6 +1930,10 @@ impl crate::types::PyInstance {
             }
             None => {
                 let s = self.dict.split_cell().try_borrow().ok()?;
+                if self.dict.moved_from(&s) {
+                    drop(s);
+                    return self.attr_index_map(i, f);
+                }
                 let (k, v) = s.get_index(i)?;
                 Some(f(k, v))
             }
@@ -1939,6 +1968,10 @@ impl crate::types::PyInstance {
                 let Ok(mut s) = self.dict.split_cell().try_borrow_mut() else {
                     return Err(value);
                 };
+                if self.dict.moved_from(&s) {
+                    drop(s);
+                    return self.attr_replace_index(i, value);
+                }
                 match s.get_index_mut(i) {
                     Some((_, slot)) => Ok(std::mem::replace(slot, value)),
                     None => Err(value),
@@ -1993,6 +2026,10 @@ impl crate::types::PyInstance {
                     return s.get_index(i).map(|(_, v)| v.clone());
                 }
                 let s = self.dict.split_cell().try_borrow().ok()?;
+                if self.dict.moved_from(&s) {
+                    drop(s);
+                    return self.attr_get_hashed(name, hash);
+                }
                 let i = s.position_hashed(name, hash)?;
                 s.get_index(i).map(|(_, v)| v.clone())
             }
@@ -2023,13 +2060,14 @@ impl crate::types::PyInstance {
                 .ok()?
                 .get(&crate::object::StrKeyHashed { s: name, hash })
                 .cloned(),
-            None => self
-                .dict
-                .split_cell()
-                .try_borrow()
-                .ok()?
-                .get_memo(name, hash, memo)
-                .cloned(),
+            None => {
+                let s = self.dict.split_cell().try_borrow().ok()?;
+                if self.dict.moved_from(&s) {
+                    drop(s);
+                    return self.attr_get_hashed(name, hash);
+                }
+                s.get_memo(name, hash, memo).cloned()
+            }
         }
     }
 
@@ -2038,7 +2076,14 @@ impl crate::types::PyInstance {
     pub fn attr_get_str(&self, name: &str) -> Option<Object> {
         match self.dict.published() {
             Some(d) => d.borrow().get(&crate::object::StrKey(name)).cloned(),
-            None => self.dict.split_cell().borrow().get_str(name).cloned(),
+            None => {
+                let s = self.dict.split_cell().borrow();
+                if self.dict.moved_from(&s) {
+                    drop(s);
+                    return self.attr_get_str(name);
+                }
+                s.get_str(name).cloned()
+            }
         }
     }
 
@@ -2049,6 +2094,10 @@ impl crate::types::PyInstance {
             Some(_) => self.attr_get_str(name),
             None => {
                 let values = self.dict.split_cell().borrow();
+                if self.dict.moved_from(&values) {
+                    drop(values);
+                    return self.attr_get_str(name);
+                }
                 let i = values.position_hashed(name, crate::object::literal_hash(name))?;
                 values.get_index(i).map(|(_, v)| v.clone())
             }
@@ -2070,12 +2119,14 @@ impl crate::types::PyInstance {
                 }
                 i?
             }
-            None => self
-                .dict
-                .split_cell()
-                .try_borrow()
-                .ok()?
-                .position_str(name)?,
+            None => {
+                let s = self.dict.split_cell().try_borrow().ok()?;
+                if self.dict.moved_from(&s) {
+                    drop(s);
+                    return self.attr_position_str(name);
+                }
+                s.position_str(name)?
+            }
         };
         u32::try_from(i).ok()
     }
@@ -2093,12 +2144,14 @@ impl crate::types::PyInstance {
                 }
                 i?
             }
-            None => self
-                .dict
-                .split_cell()
-                .try_borrow()
-                .ok()?
-                .position_hashed(name, hash)?,
+            None => {
+                let s = self.dict.split_cell().try_borrow().ok()?;
+                if self.dict.moved_from(&s) {
+                    drop(s);
+                    return self.attr_position_hashed(name, hash);
+                }
+                s.position_hashed(name, hash)?
+            }
         };
         u32::try_from(i).ok()
     }
@@ -2107,7 +2160,13 @@ impl crate::types::PyInstance {
     pub fn attr_count(&self) -> usize {
         match self.dict.published() {
             Some(d) => d.try_borrow().map_or(0, |d| d.len()),
-            None => self.dict.split_cell().try_borrow().map_or(0, |s| s.len()),
+            None => match self.dict.split_cell().try_borrow() {
+                Ok(s) if self.dict.moved_from(&s) => {
+                    drop(s);
+                    self.attr_count()
+                }
+                s => s.map_or(0, |s| s.len()),
+            },
         }
     }
 
@@ -2116,7 +2175,14 @@ impl crate::types::PyInstance {
     pub(crate) fn attrs(&self) -> Attrs<'_> {
         match self.dict.published() {
             Some(d) => Attrs::Dict(d.borrow()),
-            None => Attrs::Split(self.dict.split_cell().borrow()),
+            None => {
+                let s = self.dict.split_cell().borrow();
+                if self.dict.moved_from(&s) {
+                    drop(s);
+                    return self.attrs();
+                }
+                Attrs::Split(s)
+            }
         }
     }
 
@@ -2133,6 +2199,10 @@ impl crate::types::PyInstance {
             }
             None => {
                 if let Ok(s) = self.dict.split_cell().try_borrow() {
+                    if self.dict.moved_from(&s) {
+                        drop(s);
+                        return self.for_each_attr(f);
+                    }
                     for (k, v) in s.iter() {
                         f(k, v);
                     }

@@ -38,6 +38,7 @@ Two WeavePy-specific deviations from upstream:
 
 import _thread
 import weakref as _weakref
+import _weave_local as _native
 
 # Bind the true ident function at import time. CPython's C ``_local`` keys
 # storage off the thread state itself, so monkey-patching
@@ -181,9 +182,9 @@ class local:
     #
     # Each thread remembers the namespace ``_local__namespace`` gave it,
     # so only a thread's first touch runs Python.
-    from _weave_local import local_getattribute as __getattribute__
-    from _weave_local import local_setattr as __setattr__
-    from _weave_local import local_delattr as __delattr__
+    __getattribute__ = _native.local_getattribute
+    __setattr__ = _native.local_setattr
+    __delattr__ = _native.local_delattr
 
 
 # CPython ships ``local`` as the C type ``_thread._local`` and ``threading``

@@ -40,6 +40,7 @@ import time
 import signal
 import builtins
 import warnings
+import types
 
 _mswindows = (os.name == "nt")
 
@@ -341,9 +342,7 @@ class TimeoutExpired(SubprocessError):
 class CompletedProcess:
     """The return value of `run(...)`."""
 
-    import types as _types
-    __class_getitem__ = classmethod(_types.GenericAlias)
-    del _types
+    __class_getitem__ = classmethod(types.GenericAlias)
 
     def __init__(self, args, returncode, stdout=None, stderr=None):
         self.args = args
@@ -474,9 +473,7 @@ class Popen:
 
     # `Popen[bytes]` / `Popen[str]` produce a `types.GenericAlias` for typing
     # (test_class_getitems), matching CPython's classmethod(GenericAlias).
-    import types as _types
-    __class_getitem__ = classmethod(_types.GenericAlias)
-    del _types
+    __class_getitem__ = classmethod(types.GenericAlias)
 
     def __init__(self, args, bufsize=-1, executable=None, stdin=None,
                  stdout=None, stderr=None, preexec_fn=None, close_fds=True,

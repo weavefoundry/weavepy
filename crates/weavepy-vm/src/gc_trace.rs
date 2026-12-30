@@ -384,20 +384,24 @@ impl Newborn {
     }
 
     /// Put the container at the end of `items`, list `list`, and mark it so.
+    /// `false` when it has no mark: the list is too long for one, or counts
+    /// are shared.
     ///
     /// # Safety
     ///
     /// It isn't marked, and this owns a weak handle on it.
     #[inline(always)]
-    unsafe fn settle(self, items: &mut Vec<Self>, list: u32) {
+    unsafe fn settle(self, items: &mut Vec<Self>, list: u32) -> bool {
         let pos = items.len() as u32;
         // (Marks are set by one thread at a time: with counts shared, one
         // could be registering the container.)
-        if pos < NEWBORN_ROOM && crate::rc::refcounts_biased() {
+        let marked = pos < NEWBORN_ROOM && crate::rc::refcounts_biased();
+        if marked {
             // SAFETY: per the caller; the bias holds.
             unsafe { mark::set(self.weak_word(), NEWBORN + list * NEWBORN_ROOM + pos) };
         }
         items.push(self);
+        marked
     }
 
     /// Take the member of `items` at `pos` out: the last one moves there.
@@ -1092,6 +1096,10 @@ pub struct GcState {
     ///   could close a cycle: a function that builds and returns `[a, b]` or
     ///   `{k: obj}` makes one per call, and most die before any collection.
     newborn: [RefCell<Vec<Newborn>>; N_NEWBORN as usize],
+    /// Whether a member of a newborn list may have no mark (see
+    /// [`Newborn::settle`]). While none has, a container without one is on no
+    /// list, which [`GcState::leave_newborn`] knows without a search.
+    unmarked_newborn: AtomicBool,
     /// Length at which [`GcState::sweep_deferred`] compacts the deferred.
     deferred_limit: AtomicUsize,
     /// Dead entries of the older generations pruned since the last
@@ -1162,6 +1170,7 @@ impl GcState {
             counts: RefCell::new([0; N_GENERATIONS]),
             gen0_gauge: AtomicU64::new(DEFAULT_THRESHOLDS[0] as u64),
             newborn: [const { RefCell::new(Vec::new()) }; N_NEWBORN as usize],
+            unmarked_newborn: AtomicBool::new(false),
             deferred_limit: AtomicUsize::new(DEFERRED_FLOOR),
             old_deaths: AtomicUsize::new(0),
             idle_collections: AtomicUsize::new(0),
@@ -1372,7 +1381,9 @@ impl GcState {
                     return false;
                 }
                 crate::rc::increment_word(word);
-                Newborn::new(counts, kind).settle(items, list);
+                if !Newborn::new(counts, kind).settle(items, list) {
+                    self.unmarked_newborn.store(true, Ordering::Relaxed);
+                }
             }
             items.len() >= limit
         };
@@ -1424,11 +1435,26 @@ impl GcState {
             // One that was put there with no mark, searched from the newest:
             // an untrack usually follows its birth closely.
             None => {
+                if !self.unmarked_newborn.load(Ordering::Relaxed) {
+                    return;
+                }
                 let Some(found) = (0..N_NEWBORN).find_map(|list| {
                     let mut items = self.newborn[list as usize].try_borrow_mut().ok()?;
                     let pos = items.iter().rposition(|n| n.counts() == counts)?;
                     Some((list, Newborn::take_out(&mut items, pos)))
                 }) else {
+                    // (A program that had one long list, or two threads, for
+                    // a while shouldn't search ever after.)
+                    let all_marked = self.newborn.iter().all(|items| {
+                        items.try_borrow().is_ok_and(|items| {
+                            items.len() <= NEWBORN_ROOM as usize
+                                // SAFETY: a member's handle keeps its counts.
+                                && items.iter().all(|n| unsafe { mark::get(n.weak_word()) }.is_some())
+                        })
+                    });
+                    if all_marked && crate::rc::refcounts_biased() {
+                        self.unmarked_newborn.store(false, Ordering::Relaxed);
+                    }
                     return;
                 };
                 found
@@ -1679,7 +1705,9 @@ impl GcState {
                 } else {
                     n.unmark();
                     // SAFETY: unmarked, and its handle moves with it.
-                    unsafe { n.settle(keep, AGED) };
+                    if !unsafe { n.settle(keep, AGED) } {
+                        self.unmarked_newborn.store(true, Ordering::Relaxed);
+                    }
                 }
             };
             if old {

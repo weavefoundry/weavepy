@@ -40,6 +40,9 @@ from _collections_abc import (
     KeysView as _KeysView,
     ValuesView as _ValuesView,
 )
+# (Not imported in the class bodies below: a program that replaces
+# `builtins.__import__` sees each import, and CPython's module makes none.)
+import _weave_collections as _native
 from _weave_collections import iterator_index as _deque_iterator_index
 from _weave_collections import _extend_method as _deque_extend_method
 from _weave_collections import _contains_method as _deque_contains_method
@@ -290,10 +293,16 @@ class deque:
     # head index. The unbound form keeps gh-92063's foreign-receiver
     # TypeError. Being builtins also makes `d.append` a
     # `builtin_function_or_method`, like the C accelerator's.
-    from _weave_collections import (
-        append, appendleft, pop, popleft, rotate,
-        __len__, __bool__, __getitem__, __iter__, __reversed__,
-    )
+    append = _native.append
+    appendleft = _native.appendleft
+    pop = _native.pop
+    popleft = _native.popleft
+    rotate = _native.rotate
+    __len__ = _native.__len__
+    __bool__ = _native.__bool__
+    __getitem__ = _native.__getitem__
+    __iter__ = _native.__iter__
+    __reversed__ = _native.__reversed__
 
     def extend(self, iterable):
         # `d.extend(d)` iterates a snapshot (CPython special-cases
@@ -602,7 +611,7 @@ class _deque_iterator:
     def __iter__(self):
         return self
 
-    from _weave_collections import iterator_next as __next__
+    __next__ = _native.iterator_next
 
     def __length_hint__(self):
         deq = self._deq
@@ -932,7 +941,7 @@ class _deque_reverse_iterator:
     def __iter__(self):
         return self
 
-    from _weave_collections import reverse_iterator_next as __next__
+    __next__ = _native.reverse_iterator_next
 
     def __length_hint__(self):
         deq = self._deq

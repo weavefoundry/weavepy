@@ -163,6 +163,58 @@ class FromListTest(unittest.TestCase):
             with self.subTest(name), self.assertRaises(ModuleNotFoundError):
                 __import__("fl_case." + name)
 
+    def test_what_a_replaced_import_is_given(self):
+        import builtins
+
+        self.write("fl_seen.py", """
+            import colorsys
+            def f():
+                import colorsys
+            class C:
+                import colorsys
+                mark = 1
+            f()
+            """)
+        real = builtins.__import__
+        calls = []
+
+        def replaced(*args):
+            if args[0] == "colorsys":
+                calls.append(args[1:3])
+            return real(*args)
+
+        builtins.__import__ = replaced
+        try:
+            import fl_seen
+        finally:
+            builtins.__import__ = real
+        (g1, l1), (g3, l3), (g2, l2) = calls
+        names = vars(fl_seen)
+        self.assertTrue(g1 is g2 is g3 is l1 is names)
+        self.assertIsNone(l2)
+        self.assertEqual(l3["__qualname__"], "C")
+
+    def test_no_import_in_the_classes_of_these_modules(self):
+        # (What tracks imports by a module's `__name__`, as click's tests do,
+        # finds none in the namespace of a class.)
+        done = subprocess.run([sys.executable, "-c", textwrap.dedent("""
+            import builtins, sys
+            for name in ("collections", "_collections", "queue", "_queue",
+                         "threading", "_threading_local", "subprocess"):
+                sys.modules.pop(name, None)
+            real = builtins.__import__
+            odd = []
+            def replaced(name, globals=None, locals=None, fromlist=(), level=0):
+                if locals is not None and "__name__" not in locals:
+                    odd.append((name, locals.get("__qualname__")))
+                return real(name, globals, locals, fromlist, level)
+            builtins.__import__ = replaced
+            import collections, queue, threading, subprocess, _threading_local
+            builtins.__import__ = real
+            print(odd)
+            """)], capture_output=True, text=True, check=True)
+        self.assertEqual(done.stdout.strip(), "[]")
+
     def test_a_script_beside_which_a_module_shadows_the_standard_one(self):
         self.write("script.py", """
             import colorsys, this_is_new

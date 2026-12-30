@@ -2741,10 +2741,19 @@ mod stats {
             if on {
                 extern "C" fn dump() {
                     dump_lowered();
+                    // (A number past 1: that many rows, the direct returns
+                    // and yields, which cost nothing, left out.)
+                    let rows_asked = std::env::var("WEAVEPY_FRAME_JIT_STATS")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .filter(|&n: &usize| n > 1);
+                    let top = rows_asked.unwrap_or(40);
+                    let direct = |op: &str| rows_asked.is_some() && op.starts_with("<direct");
                     let counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
                     let mut rows: Vec<_> = counts.iter().flat_map(|c| c.iter()).collect();
                     rows.sort_by_key(|(_, n)| std::cmp::Reverse(n[0]));
-                    for ((name, op), n) in rows.iter().take(40) {
+                    for ((name, op), n) in rows.iter().filter(|((_, op), _)| !direct(op)).take(top)
+                    {
                         eprintln!("{:>10} {:>10}  {name}: {op}", n[0], n[1]);
                     }
                     // The same by instruction alone.
@@ -12362,6 +12371,22 @@ unsafe fn subscr_fast(
                         }
                         payload
                     }
+                    // A `str`, `list` or `tuple` subclass's that keeps the
+                    // base's `__getitem__` (`name[0]` of SQLAlchemy's
+                    // `quoted_name`), by an index.
+                    Some(payload @ (Object::Str(_) | Object::List(_) | Object::Tuple(_)))
+                        if matches!(k, Object::Int(_))
+                            && inst.cls_raw().native_kind.get() == 0
+                            && inst.cls_raw().c_ext_ptr.get() == 0
+                            && inst
+                                .class_dunder(crate::types::Dunder::GetItem)
+                                .builtin_owner() =>
+                    {
+                        if owned != 0 && !droppable(c) {
+                            return 1;
+                        }
+                        payload
+                    }
                     _ => return 1,
                 }
             }
@@ -12999,6 +13024,19 @@ unsafe fn store_subscr_fast(
                         if inst
                             .class_dunder(crate::types::Dunder::SetItem)
                             .dict_owner()
+                            && Interpreter::core_droppable(c) =>
+                    {
+                        payload
+                    }
+                    // A `list` subclass's that keeps `list.__setitem__`, by
+                    // an index.
+                    Some(payload @ Object::List(_))
+                        if matches!(k, Object::Int(_))
+                            && inst.cls_raw().native_kind.get() == 0
+                            && inst.cls_raw().c_ext_ptr.get() == 0
+                            && inst
+                                .class_dunder(crate::types::Dunder::SetItem)
+                                .builtin_owner()
                             && Interpreter::core_droppable(c) =>
                     {
                         payload
@@ -13851,9 +13889,10 @@ unsafe extern "C" fn h_binop(at: *mut Object, kind: u32) -> u32 {
             }
             // Two sets' union, intersection, difference or symmetric
             // difference whose keys hash and compare natively (the core
-            // loop's set lane; an in-place one mutates, and is its own).
+            // loop's set lane; an in-place one mutates, and is its own, but
+            // a frozenset's makes a new one).
             (Object::Set(_) | Object::FrozenSet(_), Object::Set(_) | Object::FrozenSet(_))
-                if !inplace
+                if (!inplace || matches!(a, Object::FrozenSet(_)))
                     && matches!(
                         kind,
                         BinOpKind::BitOr | BinOpKind::BitAnd | BinOpKind::Sub | BinOpKind::BitXor
@@ -18625,6 +18664,8 @@ pub(crate) struct AttrSite {
     /// `vars()` made) last had the site's name: its class's version and
     /// the dict position (see [`pub_hit`]).
     pub_hint: Cell<(u64, u32)>,
+    /// The site's name as its code holds it, interned (null for none).
+    name: *const Object,
     /// The version of an exception class whose read of the site's name is
     /// one of its slot descriptors (`e.args`; see [`exc_slot_read`]).
     exc_slot: Cell<u64>,
@@ -20878,6 +20919,11 @@ unsafe extern "C" fn h_attr_local_slot(st: *mut State, site: *const AttrSite) ->
                     return 0;
                 }
             }
+            // (Another class's.)
+            if let Some(v) = poly_split_hit(s, inst) {
+                (*st).stack.add(s.slot as usize).write(crate::clone_hot(v));
+                return 0;
+            }
         }
         attr_local_slow(st, site)
     }
@@ -20885,9 +20931,12 @@ unsafe extern "C" fn h_attr_local_slot(st: *mut State, site: *const AttrSite) ->
 
 /// `LOAD_ATTR` at `site` of a local: `0` the value written to the site's
 /// free slot, or a status (see [`LEFT_INTERP`]).
-/// The split field of `inst` at the position one of a polymorphic site's
-/// entries (its own, then the code's shared slot) names for its class, while
-/// its dict isn't published.
+/// The attribute of `inst` at the position one of a polymorphic site's
+/// entries (its own, then the code's shared slot) names for its class: a
+/// split field, a `__slots__` member, or, once the instance's dict is
+/// published (its `__dict__` read as a value, which a program that keeps its
+/// objects' state in them does to each), the entry there: the dict took the
+/// fields in their order, and the key is checked.
 ///
 /// # Safety
 ///
@@ -20897,7 +20946,9 @@ unsafe fn poly_split_hit<'a>(
     s: &AttrSite,
     inst: &'a crate::types::PyInstance,
 ) -> Option<&'a Object> {
-    // SAFETY: the caller's contract.
+    // SAFETY: the caller's contract; the site's name lives as long as its
+    // code does. (A member's position was proved for this class at this
+    // version: see `slot_field_hit`.)
     unsafe {
         let ver = inst.cls_raw().attr_version.peek();
         if ver == 0 {
@@ -20915,8 +20966,15 @@ unsafe fn poly_split_hit<'a>(
                 idx = Some(i);
             }
         }
-        idx.filter(|i| i & crate::SLOT_FIELD == 0)
-            .and_then(|i| inst.split_field(i as usize))
+        if let Some(i) = idx.filter(|i| i & crate::SLOT_FIELD != 0) {
+            return inst.laid_out_slot((i & !crate::SLOT_FIELD) as usize);
+        }
+        if inst.dict.published().is_some() {
+            let (want, i) = s.pub_hint.get();
+            let i = if want == ver { i } else { idx? };
+            return inst.published_field(i as usize, s.name.as_ref()?);
+        }
+        idx.and_then(|i| inst.split_field(i as usize))
     }
 }
 
@@ -20979,6 +21037,17 @@ unsafe extern "C" fn h_attr_local(st: *mut State, site: *const AttrSite) -> u32 
                 // A site that reads through a Python descriptor or an
                 // enum member's property: its memo ahead of the chain.
                 None if s.descr_live.get() => return attr_local_descr(st, site),
+                // (A `__slots__` member of a class that lays them out.)
+                None if inst
+                    .cls_raw()
+                    .slot_layout
+                    .get()
+                    .is_some_and(Option::is_some) =>
+                {
+                    slot_field_hit(s, inst)
+                        .map(crate::clone_hot)
+                        .or_else(|| class_poly_hit(s, inst, &*at))
+                }
                 None => class_poly_hit(s, inst, &*at),
             },
             Object::Module(m) => attr_hit(s, &*at)
@@ -31505,6 +31574,24 @@ unsafe extern "C" fn h_site_attr(st: *mut State, site: *const CallSite) -> u32 {
                         return call_status(st, c, r);
                     }
                 }
+            } else if let (Object::Type(cls), Object::Str(name), b'g' | b'h') =
+                (&*at.add(2), &*at.add(3), (*b.f).name.as_bytes()[0])
+            {
+                let which = match (*b.f).name.as_bytes()[0] {
+                    b'g' => A::Get,
+                    _ => A::Has,
+                };
+                if let Some((f, d)) =
+                    Interpreter::class_attr_code(cls, name).filter(|(f, _)| takes_plainly(f, 3))
+                {
+                    if c.last != NO_LAST {
+                        s.last = c.last as usize;
+                    }
+                    let how = AttrCall::OfClass(d);
+                    if let Some(r) = attr_code_call(s, b, which, c.pc as usize, start, f, how) {
+                        return call_status(st, c, r);
+                    }
+                }
             }
         }
         h_site_leaf(st, site)
@@ -31520,6 +31607,8 @@ enum AttrCall {
     Descriptor(Object),
     /// `f(obj, name)`, or for a store `f(obj, name, value)`.
     Hook,
+    /// `f(descriptor, None, obj)`, `obj` being a class.
+    OfClass(Object),
 }
 
 /// The Python function that `getattr`, `hasattr` or `setattr` (`which`) of
@@ -31566,17 +31655,23 @@ fn attr_builtin_call(
         AttrCall::Property => 1 + u32::from(set),
         AttrCall::Descriptor(_) => 3,
         AttrCall::Hook => 2 + u32::from(set),
+        AttrCall::OfClass(_) => unreachable!("not of an instance"),
     };
+    takes_plainly(&f, n).then_some((f, how))
+}
+
+/// Whether `f` is a plain function of `n` parameters, all of them positional.
+#[inline]
+fn takes_plainly(f: &crate::object::PyFunction, n: u32) -> bool {
     // SAFETY: a raw read of the function's code cell under the GIL.
     let code = unsafe { &*f.code.as_ptr() };
-    (code.arg_count == n
+    code.arg_count == n
         && code.kwonly_count == 0
         && !code.has_varargs
         && !code.has_varkeywords
         && !code.is_generator
         && !code.is_coroutine
-        && !code.is_async_generator)
-        .then_some((f, how))
+        && !code.is_async_generator
 }
 
 /// [`h_site_attr`]'s call of `f` with what `how` says ([`dunder_call`]), for
@@ -31621,7 +31716,8 @@ unsafe fn attr_code_call(
         };
         let (mut default, mut value) = if set { (None, third) } else { (third, None) };
         let hook = matches!(how, AttrCall::Hook);
-        let descr = matches!(how, AttrCall::Descriptor(_));
+        let descr = matches!(how, AttrCall::Descriptor(_) | AttrCall::OfClass(_));
+        let of_class = matches!(how, AttrCall::OfClass(_));
         let mut n = 0;
         let mut put = |v: Object| {
             at.add(n).write(v);
@@ -31634,6 +31730,11 @@ unsafe fn attr_code_call(
                 if let Some(owner) = owner {
                     put(owner);
                 }
+            }
+            AttrCall::OfClass(d) => {
+                put(d);
+                put(Object::None);
+                put(obj);
             }
             AttrCall::Hook => {
                 put(obj);
@@ -31668,8 +31769,11 @@ unsafe fn attr_code_call(
             if descr {
                 drop(take());
             }
-            let obj = take();
-            if hook || descr && !set {
+            let mut obj = take();
+            if of_class {
+                // (`None` was that, and the class comes after it.)
+                obj = take();
+            } else if hook || descr && !set {
                 // (The name's copy, or the class.)
                 drop(take());
             }
@@ -31778,12 +31882,16 @@ unsafe extern "C" fn h_site_next(st: *mut State, site: *const CallSite) -> u32 {
     }
 }
 
-/// `CALL` of a compiled pattern's `match` or `fullmatch` (see
-/// [`h_site_leaf`]), as a method or held in a local: `None` in place where
-/// the characters at the position rule a match out, which is how most of a
-/// lexer's calls end (pygments' go through a list of patterns at each
-/// token); anything else goes on to `h_site_leaf`.
-unsafe extern "C" fn h_site_match(st: *mut State, site: *const CallSite) -> u32 {
+/// `CALL` of a compiled pattern's `match`, `fullmatch` or `search` (see
+/// [`h_site_leaf`] and `sre_objects::exec_first`), as a method or held in a
+/// local: run here, where the leaf call's way costs 150 instructions more
+/// and most of a lexer's calls end at the first character (pygments' go
+/// through a list of patterns at each token); a pattern or subject of
+/// another kind goes on to `h_site_leaf`.
+unsafe extern "C" fn h_site_match<const MODE: u8, const TEST: bool>(
+    st: *mut State,
+    site: *const CallSite,
+) -> u32 {
     // SAFETY: as `h_site_leaf`'s; a `CALL` has `argc + 2` operands.
     unsafe {
         let c = &*site;
@@ -31803,17 +31911,46 @@ unsafe extern "C" fn h_site_match(st: *mut State, site: *const CallSite) -> u32 
             _ => return h_site_leaf(st, site),
         };
         let args = std::slice::from_raw_parts(start.add(2), argc);
-        if (*st).sw.is_null() || !crate::stdlib::sre_objects::refuses(recv, args) {
+        if (*st).sw.is_null() {
             return h_site_leaf(st, site);
         }
+        let Some(r) = crate::stdlib::sre_objects::exec_first::<MODE, TEST>(recv, args) else {
+            return h_site_leaf(st, site);
+        };
         if c.last != NO_LAST {
             (*st).last = c.last as usize;
         }
         crate::release_operands(&*(*st).interp, start, argc + 2);
-        start.write(Object::None);
-        (*st).len = c.len as usize - argc - 1;
-        call_status(st, c, 0)
+        let depth = c.len as usize - argc - 2;
+        let status = match r {
+            Ok(v) => {
+                start.write(v);
+                (*st).len = depth + 1;
+                0
+            }
+            Err(e) => {
+                (*st).len = depth;
+                (*st).pc = c.pc as usize + 1;
+                (*st).err = Some(e);
+                RAISED
+            }
+        };
+        call_status(st, c, status)
     }
+}
+
+/// [`h_site_match`] for a call whose leaf half is `fast`, if it's one of
+/// those.
+fn site_match_for(fast: crate::leaf_builtins::Fast) -> Option<usize> {
+    let (mode, test) = crate::stdlib::sre_objects::exec_mode(fast)?;
+    Some(match (mode, test) {
+        (0, false) => h_site_match::<0, false> as *const () as usize,
+        (0, true) => h_site_match::<0, true> as *const () as usize,
+        (1, false) => h_site_match::<1, false> as *const () as usize,
+        (1, true) => h_site_match::<1, true> as *const () as usize,
+        (_, false) => h_site_match::<2, false> as *const () as usize,
+        (_, true) => h_site_match::<2, true> as *const () as usize,
+    })
 }
 
 /// `CALL` of the global `sum` with one argument (see [`h_site_leaf`]): a
@@ -47396,6 +47533,11 @@ impl<'a> Lower<'a> {
             descr_live: Cell::new(false),
             lru_prop: Cell::new(false),
             pub_hint: Cell::new((0, 0)),
+            name: self
+                .ext
+                .name_objs
+                .get(self.code.instructions[pc].arg as usize)
+                .map_or(std::ptr::null(), std::ptr::from_ref),
             exc_slot: Cell::new(0),
             exc_default: Cell::new(EXC_DEFAULT_ABSENT),
             exc_which: Cell::new(EXC_SLOT_OTHER),
@@ -48799,7 +48941,10 @@ impl<'a> Lower<'a> {
             Some(self.direct_native_call(pc, argc))
         } else if helper == h_site_leaf as *const () as usize && argc == 1 {
             self.len_in_line(pc)
-        } else if helper == h_site_leaf as *const () as usize && matches!(argc, 2 | 3) {
+        } else if (helper == h_site_leaf as *const () as usize
+            || helper == h_site_attr as *const () as usize)
+            && matches!(argc, 2 | 3)
+        {
             self.quick_in_line(pc, argc)
         } else if helper == h_site_kernel as *const () as usize {
             self.kernel_in_line(pc, argc, c)
@@ -49389,11 +49534,9 @@ impl<'a> Lower<'a> {
                 h_site_next as *const () as usize
             }
             Some(LeafKind::Fast(fast))
-                if in_core
-                    && matches!(argc, 1 | 2)
-                    && crate::stdlib::sre_objects::asks_first(fast) =>
+                if in_core && matches!(argc, 1 | 2) && site_match_for(fast).is_some() =>
             {
-                h_site_match as *const () as usize
+                site_match_for(fast).unwrap_or_default()
             }
             Some(LeafKind::Fast(fast))
                 if in_core

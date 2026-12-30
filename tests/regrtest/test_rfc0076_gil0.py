@@ -135,6 +135,39 @@ class FreeThreadedExecutionTests(unittest.TestCase):
             assert len(got) == 2000
         """)
 
+    def test_attributes_while_a_dict_is_made(self):
+        # An object's attributes move into a dictionary the first time its
+        # `__dict__` is asked for, here while other threads read them.
+        self.check("""
+            import threading
+            class C:
+                def __init__(self, i):
+                    self.a = i; self.b = -i; self.c = "c"
+            made = [C(i) for i in range(4000)]
+            start = threading.Barrier(4)
+            wrong = []
+            def read():
+                start.wait()
+                for i, o in enumerate(made):
+                    try:
+                        if (o.a, o.b, o.c) != (i, -i, "c"):
+                            wrong.append(i)
+                        if not hasattr(o, "b") or getattr(o, "c", None) != "c":
+                            wrong.append(i)
+                    except AttributeError as e:
+                        wrong.append(e)
+            def take():
+                start.wait()
+                for i, o in enumerate(made):
+                    if vars(o) != {"a": i, "b": -i, "c": "c"}:
+                        wrong.append(i)
+            ts = [threading.Thread(target=f) for f in (read, read, take, take)]
+            for t in ts: t.start()
+            for t in ts: t.join()
+            assert not wrong, wrong[:5]
+            assert all(len(vars(o)) == 3 for o in made)
+        """)
+
     def test_thread_pool_executor(self):
         self.check("""
             from concurrent.futures import ThreadPoolExecutor
