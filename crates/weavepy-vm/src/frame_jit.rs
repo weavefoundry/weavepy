@@ -12530,7 +12530,7 @@ unsafe fn subscr_fast(
 /// itself (`owned`), which leaves the stack: its items to `dst` and up,
 /// the last item first, as the core loop's arm pushes them. `0` unpacked,
 /// anything else declined untouched.
-unsafe fn unpack_fast(
+pub(crate) unsafe fn unpack_fast(
     dst: *mut Object,
     src: *const Object,
     n: u64,
@@ -38993,7 +38993,43 @@ pub(crate) mod background {
     /// compiles cost it in all).
     const IDLE_GRACE: std::time::Duration = std::time::Duration::from_millis(20);
 
+    /// A function whose machine code is there, emptied, for the next
+    /// lowering: its tables, a quarter of a megabyte for a middling body,
+    /// would otherwise be the interpreter's thread's to allocate and the
+    /// worker's to free each time, and new memory to the processor's caches.
+    static SPARE: Mutex<Option<weavepy_codegen::ir::Function>> = Mutex::new(None);
+
+    /// The largest spare kept, in bytes.
+    const SPARE_MAX: usize = 2 << 20;
+
+    /// An empty function: the spare, if there is one.
+    pub(super) fn spare() -> weavepy_codegen::ir::Function {
+        // (Never waited for: a fork may have left the lock held.)
+        SPARE
+            .try_lock()
+            .ok()
+            .and_then(|mut s| s.take())
+            .unwrap_or_default()
+    }
+
+    /// Keep `func`, emptied, as the spare. (Only for a worker, which drops
+    /// it when it has nothing more to do.)
+    pub(super) fn keep(mut func: weavepy_codegen::ir::Function) {
+        if !enabled() || func.capacity_bytes() > SPARE_MAX {
+            return;
+        }
+        func.clear();
+        if let Ok(mut s) = SPARE.try_lock() {
+            *s = Some(func);
+        }
+    }
+
     fn idle(settled: bool) {
+        if settled {
+            if let Ok(mut s) = SPARE.try_lock() {
+                *s = None;
+            }
+        }
         let hook = IDLE_HOOK.load(Ordering::Relaxed);
         if hook != 0 {
             // SAFETY: stored from an `extern "C" fn(bool)` by
@@ -39683,7 +39719,7 @@ fn define(
         engine.func.resolve_variables();
         eprintln!("{}", engine.func.display());
     }
-    let func = std::mem::take(&mut engine.func);
+    let func = std::mem::replace(&mut engine.func, background::spare());
     let label = if stats::enabled() || verify() {
         format!(
             "{}{}",
@@ -39731,6 +39767,7 @@ fn generate(units: Vec<Unit>) -> Option<Vec<weavepy_codegen::Code>> {
                     );
                 }
                 codes.push(bytes);
+                background::keep(unit.func);
             }
             Err(e) => {
                 if verify() || stats::enabled() {

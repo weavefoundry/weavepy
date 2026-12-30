@@ -611,6 +611,18 @@ impl Function {
         self.vars = None;
     }
 
+    /// About how much memory the function's tables take.
+    pub fn capacity_bytes(&self) -> usize {
+        fn of<T>(v: &Vec<T>) -> usize {
+            v.capacity() * std::mem::size_of::<T>()
+        }
+        of(&self.dfg.insts)
+            + of(&self.dfg.values)
+            + of(&self.dfg.pool)
+            + of(&self.dfg.blocks)
+            + of(&self.layout)
+    }
+
     /// Make room for about `insts` instructions in `blocks` blocks, so a
     /// function lowered into an empty one doesn't grow its tables by
     /// doubling (copying each) as it goes.

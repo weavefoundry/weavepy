@@ -9764,7 +9764,11 @@ impl Interpreter {
     #[inline]
     fn inline_slot(&mut self) -> Box<InlineAct> {
         match self.inline_pool.pop() {
-            Some(act) => act,
+            Some(mut act) => {
+                // (A slot is parked with whatever its last call left here.)
+                act.plain = false;
+                act
+            }
             None => InlineAct::parked(),
         }
     }
@@ -11387,6 +11391,7 @@ impl Interpreter {
                 code: Rc::downgrade(&code),
                 missing: covered,
                 has_self: false,
+                simple: CallShape::code_is_simple(&code),
             });
         }
         Some((code, covered))
@@ -14608,14 +14613,23 @@ impl Interpreter {
         if code.wire.as_ref().is_some_and(|w| w.exec_error.is_some()) {
             return false;
         }
-        // (Not code whose loops measured short, which tier 2's entries
-        // from the interpreter and from native drivers leave to the frame
-        // JIT's body: see `tier2::leaves_short_loops`.)
+        Self::lean_jit_ok(code)
+    }
+
+    /// Whether tier 2 leaves the calls of `code` to a lean activation: not
+    /// compiled there, or code whose loops measured short, which its
+    /// entries from the interpreter and from native drivers leave to the
+    /// frame JIT's body (see `tier2::leaves_short_loops`).
+    #[inline(always)]
+    fn lean_jit_ok(code: &CodeObject) -> bool {
         #[cfg(feature = "jit")]
-        if code.jit_hint.is_compiled() && !crate::tier2::leaves_short_loops(code) {
-            return false;
-        }
-        true
+        let ours = !code.jit_hint.is_compiled() || crate::tier2::leaves_short_loops(code);
+        #[cfg(not(feature = "jit"))]
+        let ours = {
+            let _ = code;
+            true
+        };
+        ours
     }
 
     /// [`Self::lean_code_ok`] for a frameless leaf call from the
@@ -17165,6 +17179,17 @@ impl Interpreter {
                                         break Some(CoreExit::Stop(LeafStop::Raised(e)));
                                     }
                                 }
+                            }
+                            // A named tuple, a set, a `zip`, and the like.
+                            // SAFETY: as above.
+                            #[cfg(feature = "jit")]
+                            None if ins.op == OpCode::UnpackSequence
+                                && unsafe { self.core_unpack(ins, base, len, cap) } =>
+                            {
+                                len = len - 1 + ins.arg as usize;
+                                last = pc;
+                                pc += 1;
+                                after_release!();
                             }
                             // An instance whose class's `__setitem__` is a
                             // native fast store the site cached.
@@ -20097,6 +20122,7 @@ impl Interpreter {
                                 if unsafe {
                                     Self::core_laid_out_attr(code, ins.arg, pc, top)
                                         || self.core_stack_getter(ext, code, pc, top)
+                                        || Self::core_stack_attr(ext, code, ins.arg, pc, top)
                                 } {
                                     last = pc;
                                     pc += 1;
@@ -20112,6 +20138,14 @@ impl Interpreter {
                             || cls.native_kind.get() != 0
                             || !Self::core_droppable(unsafe { &*top })
                         {
+                            // (Another of the site's classes.)
+                            // SAFETY: `top` is the receiver's slot.
+                            if unsafe { Self::core_stack_attr(ext, code, ins.arg, pc, top) } {
+                                last = pc;
+                                pc += 1;
+                                after_release!();
+                                continue;
+                            }
                             offload!(OFFLOAD_HELPER);
                         }
                         // SAFETY: a read between two instructions (see
@@ -20629,6 +20663,9 @@ impl Interpreter {
         if !self.inline_calls_ok() {
             return false;
         }
+        if self.core_call_simple(sw, pc) {
+            return true;
+        }
         // SAFETY: see `CoreSwitch`: the running activation is synced and
         // unborrowed here.
         Self::unpack_bound_callee(unsafe { &mut *sw.cur }, pc);
@@ -20694,6 +20731,7 @@ impl Interpreter {
                             code: Rc::downgrade(code),
                             missing: (code.arg_count as usize).saturating_sub(eff_argc) as u32,
                             has_self,
+                            simple: CallShape::code_is_simple(code),
                         });
                     }
                 }
@@ -22526,6 +22564,130 @@ impl Interpreter {
         true
     }
 
+    /// [`Self::core_call_plain`] for code whose shape at the site says that
+    /// nothing but positional parameters binds (see
+    /// [`CallShape::code_is_simple`]), into a record its return finishes in
+    /// a few steps (see [`InlineAct::plain`]).
+    #[inline(always)]
+    fn core_call_simple(&mut self, sw: &mut CoreSwitch, pc: usize) -> bool {
+        // SAFETY: see `CoreSwitch`: the running activation is synced and
+        // unborrowed here.
+        let frame = unsafe { &mut *sw.cur };
+        let Some(argc) = frame.code.instructions.get(pc).map(|i| i.arg as usize) else {
+            return false;
+        };
+        let n = frame.stack.len();
+        let Some(callee_slot) = n.checked_sub(argc + 2) else {
+            return false;
+        };
+        let Object::Function(f) = &frame.stack[callee_slot] else {
+            return false;
+        };
+        let fp: *const crate::object::PyFunction = Rc::as_ptr(f);
+        let has_self = !matches!(frame.stack[callee_slot + 1], Object::Unbound);
+        // SAFETY: a GIL-serialized raw read of the function's code cell
+        // (see `PyFunction::code`); `fp` is alive while the stack holds it,
+        // and then the record.
+        let code_rc: &Rc<CodeObject> = unsafe { &*(*fp).code.as_ptr() };
+        let Some((missing, true)) = code_call_slot(&frame.code, pc)
+            .and_then(|slot| slot.hit_simple(Rc::as_ptr(code_rc)))
+            .map(|(missing, s)| (missing as usize, s == has_self))
+        else {
+            return false;
+        };
+        let nargs = argc + usize::from(has_self);
+        // SAFETY: as above.
+        if nargs + missing != code_rc.arg_count as usize
+            || (missing > 0 && !Self::defaults_cover(unsafe { &*fp }, missing))
+            // (Code set by hand can come with a closure it has no use for.)
+            // SAFETY: as above.
+            || !unsafe { &*fp }.closure.is_empty()
+            || !Self::lean_jit_ok(code_rc)
+            || crate::gil::free_threading_enabled()
+        {
+            return false;
+        }
+        let mut act = match self.inline_pool.pop() {
+            Some(act) => act,
+            None => InlineAct::parked(),
+        };
+        let crate::recursion::Enter::Ok(guard) = crate::recursion::enter_with(sw.depth_cell) else {
+            self.inline_unslot(act);
+            return false;
+        };
+        let nlocals = code_rc.varnames.len();
+        // SAFETY: as `core_bind_plain`: the slot is parked, its locals its
+        // own and empty and its handles stale copies, overwritten without a
+        // drop; `nargs + missing <= nlocals`; and `fp` stays alive while
+        // the record holds the callable.
+        unsafe {
+            let locals = act.frame.locals.storage();
+            if locals.capacity() < nlocals {
+                locals.reserve(nlocals);
+            }
+            let callable = Self::core_fill_plain(
+                frame,
+                fp,
+                n - nargs,
+                callee_slot,
+                nargs,
+                missing,
+                nlocals,
+                locals,
+            );
+            let fr: &mut Frame = &mut act.frame;
+            std::ptr::write(&raw mut fr.code, code_rc.clone());
+            std::ptr::write(&raw mut fr.cells, Cells::none().borrowed());
+            std::ptr::write(&raw mut fr.globals, borrowed_rc(&(*fp).globals));
+            std::ptr::write(&raw mut fr.builtins, borrowed_rc(&(*fp).builtins));
+            std::ptr::write(&raw mut act.callable, callable);
+        }
+        frame.pc = pc as u32 + 1;
+        act.frame.pc = 0;
+        act.parked = false;
+        act.plain = true;
+        act.call_pc = pc;
+        // The caller waits on the pending list (see `lean_pending_enter`).
+        act.caller_pending = self.core_pending_enter_fast(sw, frame, pc);
+        act.exc_depth = self.exc_info_len();
+        act.guard = Some(guard);
+        self.core_enter_bound(sw, act);
+        if burst_stats::enabled() {
+            burst_stats::note_call(burst_stats::CALL_CORE);
+            // SAFETY: as above: the caller is suspended, the callee runs.
+            unsafe {
+                burst_stats::note_core_call(frame, &*sw.cur);
+                burst_stats::note_callee("core", &(*sw.cur).code);
+            }
+        }
+        true
+    }
+
+    /// Push the bound record `act` and make it the running activation,
+    /// once its body, if it's hot by now, is compiled for native callers'
+    /// direct lanes (see `inline_bind_cells`).
+    #[inline(always)]
+    #[cfg_attr(not(feature = "jit"), allow(unused_mut))]
+    fn core_enter_bound(&mut self, sw: &mut CoreSwitch, mut act: Box<InlineAct>) {
+        #[cfg(feature = "jit")]
+        {
+            let n = act.frame.code.jit_hint.bump_lean_entries();
+            if n <= crate::tier2::LEAN_WARM_COMPILE_THRESHOLD_CAP
+                && n == crate::tier2::lean_warm_at()
+                && !crate::tier2::jit_off_for_process()
+                && !act.frame.code.jit_hint.is_not_jitable()
+            {
+                crate::tier2::warm_compile(self, &mut act.frame, crate::tier2::Caller::Python);
+            }
+        }
+        let callee: *mut Frame = &raw mut *act.frame;
+        // SAFETY: see `CoreSwitch`.
+        unsafe { push_fast(&mut *sw.inl, act) };
+        sw.cur = callee;
+        sw.scratch = usize::MAX;
+        sw.last = &raw mut sw.scratch;
+    }
+
     /// [`Self::core_call`]'s common case, with every check the site's
     /// [`CallSlot`] settles done once: a plain function that the site saw
     /// before, called positionally (its surplus collected by `*args`, its
@@ -22574,10 +22736,7 @@ impl Interpreter {
         {
             return false;
         }
-        let act = match self.inline_pool.pop() {
-            Some(act) => act,
-            None => InlineAct::parked(),
-        };
+        let act = self.inline_slot();
         let crate::recursion::Enter::Ok(guard) = crate::recursion::enter_with(sw.depth_cell) else {
             self.inline_unslot(act);
             return false;
@@ -22719,25 +22878,7 @@ impl Interpreter {
         act.caller_pending = self.core_pending_enter_fast(sw, frame, pc);
         act.exc_depth = self.exc_info_len();
         act.guard = Some(guard);
-        // As `inline_bind_cells`: a hot body is compiled once, so native
-        // callers can take the direct lanes.
-        #[cfg(feature = "jit")]
-        {
-            let n = act.frame.code.jit_hint.bump_lean_entries();
-            if n <= crate::tier2::LEAN_WARM_COMPILE_THRESHOLD_CAP
-                && n == crate::tier2::lean_warm_at()
-                && !crate::tier2::jit_off_for_process()
-                && !act.frame.code.jit_hint.is_not_jitable()
-            {
-                crate::tier2::warm_compile(self, &mut act.frame, crate::tier2::Caller::Python);
-            }
-        }
-        let callee: *mut Frame = &raw mut *act.frame;
-        // SAFETY: as above.
-        unsafe { push_fast(&mut *sw.inl, act) };
-        sw.cur = callee;
-        sw.scratch = usize::MAX;
-        sw.last = &raw mut sw.scratch;
+        self.core_enter_bound(sw, act);
     }
 
     /// [`Self::core_bind_plain`]'s binding for a callee with positional
@@ -28910,6 +29051,46 @@ impl Interpreter {
         code.caches.set(pc as u32, cache);
     }
 
+    /// `UNPACK_SEQUENCE` of the top of the stack, which
+    /// [`Self::core_container_op`] declined, as compiled code runs it: a
+    /// tuple subclass's instance (a named tuple's) and the other iterables
+    /// whose iteration runs no code. Whether it ran; else the value is
+    /// where it was.
+    ///
+    /// # Safety
+    ///
+    /// The `len` slots at `base`, of `cap`, are initialized operand stack
+    /// entries.
+    #[cfg(feature = "jit")]
+    #[inline(never)]
+    unsafe fn core_unpack(
+        &self,
+        ins: weavepy_compiler::Instruction,
+        base: *mut Object,
+        len: usize,
+        cap: usize,
+    ) -> bool {
+        let n = ins.arg as usize;
+        if len == 0 || n == 0 || len - 1 + n > cap {
+            return false;
+        }
+        // SAFETY: `len > 0`; the value's own slot and the free ones above it
+        // take the `n` items.
+        unsafe {
+            let at = base.add(len - 1);
+            // Compiled code that left this instruction here may have taken
+            // items from the iterator first: the general unpacking starts
+            // from those (see `unpack_prefix`), so it isn't stepped again.
+            if matches!(&*at, Object::Iter(_) | Object::LazyIter(_)) {
+                if let Some(taken) = self.unpack_prefix.take() {
+                    self.unpack_prefix.set(Some(taken));
+                    return false;
+                }
+            }
+            frame_jit::unpack_fast(at, at, n as u64, 1, self) == 0
+        }
+    }
+
     /// The core loop's container instructions: `seq[i]` and `d[key]` over
     /// exact containers (an in-range index or a present `str`/`int` key),
     /// `seq[i] = v` in range and `d[key] = v`, and a comprehension's
@@ -31056,6 +31237,7 @@ impl Interpreter {
                     code: Rc::downgrade(&code),
                     missing: (code.arg_count as usize).saturating_sub(eff_argc) as u32,
                     has_self,
+                    simple: CallShape::code_is_simple(&code),
                 });
             }
         }
@@ -31796,6 +31978,7 @@ impl Interpreter {
                         code: Rc::downgrade(code_rc),
                         missing,
                         has_self,
+                        simple: CallShape::code_is_simple(code_rc),
                     });
                 }
                 missing
@@ -34461,6 +34644,97 @@ impl Interpreter {
         Ok(())
     }
 
+    /// [`Self::core_return`] of an activation [`Self::core_call_simple`]
+    /// bound and nothing has touched since: no shell, only the result on
+    /// its stack, and locals nothing else holds. The countdown has room.
+    #[inline(always)]
+    fn core_return_plain(&mut self, sw: &mut CoreSwitch, snap_gen: u64) {
+        // SAFETY: see `CoreSwitch`.
+        let inl = unsafe { &mut *sw.inl };
+        let depth = inl.len();
+        let mut done = inl.pop().expect("checked by the caller");
+        if depth == sw.entry_depth {
+            sw.entry_dead = true;
+        }
+        debug_assert!(
+            done.gen.is_none()
+                && done.init_inst.is_none()
+                && done.new_init.is_none()
+                && done.new_args == 0
+                && done.lru.is_none()
+                && done.op.is_none()
+                && !done.discard
+                && !done.owns_cells
+                && done.chain.is_none()
+        );
+        // SAFETY: the running activation is `done`, its one operand the
+        // result, which leaves its stack here; its locals are its own; the
+        // code handle is owned while active and the callable moved out
+        // once (the parked slot treats both as stale).
+        let (v, callable) = unsafe {
+            let frame: &mut Frame = &mut done.frame;
+            let v = frame.stack.as_ptr().read();
+            frame.stack.set_len(0);
+            release_locals(frame.locals.storage());
+            drop(std::ptr::read(&raw const frame.code));
+            (v, std::ptr::read(&raw const done.callable))
+        };
+        drop(done.guard.take());
+        self.lean_pending_exit(done.caller_pending.take());
+        let call_pc = done.call_pc;
+        done.parked = true;
+        self.inline_unslot(done);
+        // SAFETY: the caller is the innermost remaining activation.
+        let (cframe, clast) = unsafe { sw.activation_frame(depth - 1) };
+        // SAFETY: as above; the call's operands left room for its result.
+        unsafe { (*cframe).stack.push_fast(v) };
+        match callable {
+            // A function something else still holds (its class, its module)
+            // can't die here: a plain decrement.
+            Object::Function(f) if Rc::strong_count(&f) > 1 => drop(f),
+            callable => self.release(callable),
+        }
+        sw.cur = cframe;
+        sw.last = clast;
+        // The caller's `Returned` entry protocol (`quiet_frame`).
+        // SAFETY: as above.
+        unsafe { *clast = call_pc };
+        self.gil_countdown -= 1;
+        // SAFETY: see `quiet_run`.
+        if crate::hot_gates::loop_gen() != snap_gen || unsafe { (*sw.maybe_dead).get() } {
+            self.core_returned_dead(sw, snap_gen, depth - 1, call_pc);
+        }
+    }
+
+    /// The rest of [`Self::core_return_plain`] when a gate moved or an
+    /// object may have died with the activation: the caller, at `depth`,
+    /// goes on after the finalizers have run.
+    #[cold]
+    #[inline(never)]
+    fn core_returned_dead(
+        &mut self,
+        sw: &mut CoreSwitch,
+        snap_gen: u64,
+        depth: usize,
+        call_pc: usize,
+    ) {
+        if crate::hot_gates::loop_gen() != snap_gen {
+            sw.pending = Some(CoreExit::Stop(LeafStop::Breaker));
+            return;
+        }
+        let mut tmp = None;
+        // SAFETY: the caller is the innermost activation.
+        unsafe {
+            let (cframe, _, cshell) = sw.activation(depth, &mut tmp);
+            // (Finding the shell reset the scratch slot.)
+            *sw.last = call_pc;
+            self.flush_lean(&mut *cframe, &mut *cshell.cast::<QuietShell<'_>>());
+        }
+        if self.drain_if_maybe_dead() && crate::hot_gates::loop_gen() != snap_gen {
+            sw.pending = Some(CoreExit::Stop(LeafStop::Breaker));
+        }
+    }
+
     fn core_return(&mut self, sw: &mut CoreSwitch, snap_gen: u64) -> bool {
         // SAFETY: see `CoreSwitch`.
         let inl = unsafe { &mut *sw.inl };
@@ -34468,6 +34742,16 @@ impl Interpreter {
         let Some(top) = inl.last_mut() else {
             return false;
         };
+        if top.plain
+            && top.act.shell.is_none()
+            && self.gil_countdown > 2
+            && crate::hot_gates::loop_gen() == snap_gen
+            // SAFETY: the running activation is `top`.
+            && unsafe { (*sw.cur).stack.len() == 1 && !(*sw.cur).locals.is_shared() }
+        {
+            self.core_return_plain(sw, snap_gen);
+            return true;
+        }
         if top.gen.is_some() {
             return self.core_gen_return(sw, snap_gen);
         }
@@ -36020,6 +36304,7 @@ impl Interpreter {
             debug_assert!(top.is_some(), "an inline call pushes its activation");
             if let Some(top) = top {
                 top.lru = Some(pending);
+                top.plain = false;
             }
             return true;
         }
@@ -36456,6 +36741,36 @@ impl Interpreter {
         self.leaf_or_part_eval(gcode, getter, &[std::ptr::from_ref(local)])
     }
 
+    /// [`Self::core_local_attr`] for a receiver on the stack, `top`'s value
+    /// (a named tuple's field, a class's value, a field at a site that sees
+    /// several classes): what it reads takes the receiver's place, which
+    /// leaves by a plain decrement. `false` touches nothing.
+    ///
+    /// # Safety
+    ///
+    /// `top` is an initialized operand of the core loop.
+    #[inline(never)]
+    unsafe fn core_stack_attr(
+        ext: Option<&CodeConstObjects>,
+        code: &CodeObject,
+        name_idx: u32,
+        pc: usize,
+        top: *mut Object,
+    ) -> bool {
+        // SAFETY: the caller's contract; the operand roots the receiver
+        // until the value replaces it.
+        let recv = unsafe { &*top };
+        if !Self::core_droppable(recv) || failing_attr_site(code, pc) {
+            return false;
+        }
+        let Some(v) = Self::core_local_attr(ext, code, recv, pc, name_idx) else {
+            return false;
+        };
+        // SAFETY: as above (droppable).
+        unsafe { drop_hot(std::mem::replace(&mut *top, v)) };
+        true
+    }
+
     /// [`Self::core_local_getter`] for a receiver on the stack, `top`'s
     /// value: the getter's result takes its place, and it leaves by a plain
     /// decrement. `false` touches nothing.
@@ -36508,11 +36823,17 @@ impl Interpreter {
         let Object::Instance(inst) = container else {
             return None;
         };
-        if inst.native.get().is_some()
-            || !Self::core_droppable(container)
-            || !Self::core_droppable(key)
-        {
+        if !Self::core_droppable(container) || !Self::core_droppable(key) {
             return None;
+        }
+        if inst.native.get().is_some() {
+            let r = Self::payload_item(inst, key)?;
+            // SAFETY: both operands leave by plain decrements (checked).
+            unsafe {
+                drop_hot_at(at.add(1));
+                drop_hot_at(at);
+            }
+            return Some(r);
         }
         let ver = inst.cls_raw().attr_version.get();
         let f = code_method_slot(code, pc as u32)?.get_held(ver)?;
@@ -39972,6 +40293,7 @@ impl Interpreter {
         let ver = cls.attr_version.get();
         let b = match cls.leaf_attrs.get(key, ver) {
             Some(K::BuiltinMethod(b)) => Rc::as_ptr(b),
+            Some(K::Value(Object::Bool(true))) => return Self::payload_len(inst),
             Some(K::Value(_)) => return self.leaf_instance_len_fast(cls, ver, v),
             // A Python `__len__` that is a pure leaf: evaluated in place, as
             // a cached property's getter is (a declined or odd result
@@ -39998,6 +40320,20 @@ impl Interpreter {
             None => {
                 let kind = match cls.lookup("__len__") {
                     Some(Object::Function(f)) => K::Method(Rc::downgrade(&f)),
+                    // A `list`, `dict`, or `str` subclass's, the built-in
+                    // type's own: the payload's length.
+                    Some(Object::Builtin(b))
+                        if cls.native_kind.get() == 0
+                            && Self::payload_len(inst).is_some()
+                            && inst.native.get().is_some_and(|payload| {
+                                matches!(
+                                    crate::builtins::class_of(payload).lookup("__len__"),
+                                    Some(Object::Builtin(own)) if Rc::ptr_eq(&own, &b)
+                                )
+                            }) =>
+                    {
+                        K::Value(Object::Bool(true))
+                    }
                     Some(Object::Builtin(b)) if b.binds_instance => {
                         match self.leaf_call_kind(&b) {
                             Some(LeafKind::Opaque) => K::BuiltinMethod(b),
@@ -40128,6 +40464,60 @@ impl Interpreter {
             Object::Int(n) if n >= 0 => Some(Object::Int(n)),
             _ => None,
         }
+    }
+
+    /// `inst[key]` of an instance of a class over `str`, `list`, `tuple`,
+    /// `bytes` or `dict` that keeps its base's `__getitem__`: the item at an
+    /// int index in range, or the value of a key that's there and compares
+    /// without running code. `None` for anything else.
+    fn payload_item(inst: &PyInstance, key: &Object) -> Option<Object> {
+        let payload = inst.native.get()?;
+        let cls = inst.cls_raw();
+        if cls.native_kind.get() != 0
+            || cls.c_ext_ptr.get() != 0
+            || !Self::native_payload_getitem(inst)
+        {
+            return None;
+        }
+        let at = |n: usize| {
+            let Object::Int(i) = key else {
+                return None;
+            };
+            let n = i64::try_from(n).ok()?;
+            let i = if *i < 0 { *i + n } else { *i };
+            usize::try_from(i).ok().filter(|_| i < n)
+        };
+        match payload {
+            Object::Str(s) => crate::object::str_item_at(s, at(crate::object::str_char_len(s))?),
+            Object::Tuple(t) => Some(clone_hot(&t[at(t.len())?])),
+            Object::Bytes(b) => Some(Object::Int(i64::from(b[at(b.len())?]))),
+            // SAFETY: a read between two instructions.
+            Object::List(l) => unsafe { l.peek() }.and_then(|l| Some(clone_hot(&l[at(l.len())?]))),
+            Object::Dict(d)
+                if matches!(key, Object::Str(_) | Object::Int(_) | Object::Tuple(_)) =>
+            {
+                let probe = crate::object::LeafProbe::new(key)?;
+                // SAFETY: as above (the probe runs no code).
+                Some(clone_hot(unsafe { d.peek() }?.get_hot(&probe)?))
+            }
+            _ => None,
+        }
+    }
+
+    /// The length of the built-in value an instance of a subclass of its type
+    /// holds.
+    fn payload_len(inst: &PyInstance) -> Option<Object> {
+        let n = match inst.native.get()? {
+            Object::List(l) => l.try_borrow().ok()?.len(),
+            Object::Tuple(t) => t.len(),
+            Object::Dict(d) => d.try_borrow().ok()?.len(),
+            Object::Str(s) => crate::object::str_char_len(s),
+            Object::Bytes(b) => b.len(),
+            Object::Set(s) => s.try_borrow().ok()?.len(),
+            Object::FrozenSet(s) => s.len(),
+            _ => return None,
+        };
+        i64::try_from(n).ok().map(Object::Int)
     }
 
     /// [`Self::leaf_instance_len`] for a class whose `__len__` is a builtin
@@ -48254,6 +48644,11 @@ impl Interpreter {
                 return Some(v);
             }
         }
+        // A class value or method the table places for this class, left by
+        // a site that reads it off several (below).
+        if let Some(v) = inst_class_mega(code, inst, ver.key(), name_idx, receiver) {
+            return Some(v);
+        }
         // A `__slots__` member (a data descriptor no instance dictionary
         // shadows) whose site the interpreter never specialized (a body
         // the frame JIT runs): its stored value; unset, the full path's
@@ -48350,7 +48745,14 @@ impl Interpreter {
                         }
                     }
                 } else {
-                    // Found on the class: remember a scalar for this site.
+                    // Found on the class: remember a scalar for this site,
+                    // and any value in the shared table when the site held
+                    // another class's.
+                    if code_stamp_slot(code, cache_pc)
+                        .is_some_and(|s| !matches!(s.get()[0], 0) && s.get()[0] != ver.key())
+                    {
+                        AttrMega::record_class(code, inst.cls_raw(), ver.quiet(), name_idx, &v);
+                    }
                     class_attr_fill_via(
                         code,
                         inst.cls_raw(),
@@ -48365,6 +48767,19 @@ impl Interpreter {
             // site at the class's version (see `inst_class_attr_quick`).
             (LeafAttr::Method(f), _) => {
                 if let Some(slot) = code_method_slot(code, cache_pc) {
+                    // (A site that held another class's method: the shared
+                    // table keeps this one, too, when it's the class's own
+                    // entry; see `inst_class_mega`.)
+                    // SAFETY: GIL-serialized; no `&mut` escapes `set`.
+                    let held = unsafe { (*slot.0.get()).0 };
+                    if held != 0 && held != ver.key() {
+                        if let Some(Object::Str(name)) = code_name_obj(code, name_idx) {
+                            let f = Object::Function(f.clone());
+                            if class_entry_at(inst.cls_raw(), name.as_str(), &f).is_some() {
+                                MethodMega::put(ver.quiet(), name, &f);
+                            }
+                        }
+                    }
                     slot.set(ver.quiet(), &f);
                 }
                 Some(Object::BoundMethod(Rc::new(BoundMethod::new(
@@ -101861,6 +102276,11 @@ struct InlineAct {
     guard: Option<crate::recursion::Guard>,
     /// Whether the slot is parked (see above).
     parked: bool,
+    /// Bound by `Interpreter::core_call_simple`, with nothing for the
+    /// return to do past handing the result over: the fields below that a
+    /// special call sets are at rest (whoever sets one clears this). Stale
+    /// while parked: cleared as the slot leaves the pool.
+    plain: bool,
     /// The finished activation never left the quiet loop's leaf paths
     /// (see `Interpreter::inline_finish`).
     clean: bool,
@@ -102071,6 +102491,7 @@ impl InlineAct {
             exc_depth: 0,
             guard: None,
             parked: true,
+            plain: false,
             clean: false,
             gen: None,
             gen_box: None,
@@ -102392,6 +102813,32 @@ impl CoreSwitch {
     fn switched(&self) -> bool {
         // SAFETY: see the type docs.
         self.entry_dead || unsafe { (*self.inl).len() } != self.entry_depth
+    }
+
+    /// [`Self::activation`]'s frame and last-pc slot.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::activation`]'s.
+    #[inline(always)]
+    unsafe fn activation_frame(&mut self, depth: usize) -> (*mut Frame, *mut usize) {
+        if depth == 0 {
+            return (self.root, self.root_last);
+        }
+        if depth == self.entry_depth && !self.entry_dead {
+            return (self.entry_frame, self.entry_last);
+        }
+        // SAFETY: the caller's contract.
+        let frame: *mut Frame = unsafe {
+            let inl: &mut Vec<Box<InlineAct>> = &mut *self.inl;
+            let act: &mut InlineAct = &mut inl[depth - 1];
+            if act.gen.is_some() {
+                act.gen_frame
+            } else {
+                &raw mut *act.frame
+            }
+        };
+        (frame, &raw mut self.scratch)
     }
 
     /// The handles of the activation at `depth` (0: the root) — the
@@ -114950,6 +115397,9 @@ struct CallShape {
     missing: u32,
     /// Whether the self slot carries a receiver (the method form).
     has_self: bool,
+    /// Whether the code's own facts let `Interpreter::core_call_simple`
+    /// bind it (see [`Self::code_is_simple`]).
+    simple: bool,
 }
 
 // SAFETY: read and written only from the dispatch loop with the GIL held
@@ -114959,6 +115409,19 @@ unsafe impl Send for CallSlot {}
 unsafe impl Sync for CallSlot {}
 
 impl CallShape {
+    /// Whether a call of `code` binds its arguments to positional
+    /// parameters and needs nothing else made: not a generator's or a
+    /// coroutine's, with no cells, `*args`, `**kwargs`, or keyword-only
+    /// parameters. (All of it fixed for a code object.)
+    fn code_is_simple(code: &CodeObject) -> bool {
+        !(code.is_generator || code.is_coroutine || code.is_async_generator)
+            && !Interpreter::has_extended_params(code)
+            && code.cellvars.is_empty()
+            && code.freevars.is_empty()
+            && code.arg_count as usize <= code.varnames.len()
+            && Interpreter::leaf_code_ok(code)
+    }
+
     /// The shape for a call of `code`: it depends only on the code and
     /// the site (every caller still checks the function's own defaults),
     /// so a fresh function made from the same `def` or `lambda` hits too.
@@ -114994,6 +115457,32 @@ impl CallSlot {
         shape
             .matches(func, code)
             .or_else(|| self.poly_hit(func, code))
+    }
+
+    /// The missing parameters and the self slot's use of the shape
+    /// recorded for `code`, when it's a simple one's (see
+    /// [`CallShape::simple`]).
+    #[inline(always)]
+    fn hit_simple(&self, code: *const CodeObject) -> Option<(u32, bool)> {
+        // SAFETY: see the type docs.
+        let shape = unsafe { &*self.0.get() }.as_ref()?;
+        if std::ptr::eq(shape.code.as_ptr(), code) {
+            return shape.simple.then_some((shape.missing, shape.has_self));
+        }
+        self.poly_hit_simple(code)
+    }
+
+    /// [`Self::hit_simple`] among the earlier shapes.
+    #[inline(never)]
+    fn poly_hit_simple(&self, code: *const CodeObject) -> Option<(u32, bool)> {
+        // SAFETY: see the type docs.
+        let poly = unsafe { &*self.1.get() }.as_deref()?;
+        poly.shapes
+            .iter()
+            .flatten()
+            .find(|s| std::ptr::eq(s.code.as_ptr(), code))
+            .filter(|s| s.simple)
+            .map(|s| (s.missing, s.has_self))
     }
 
     /// [`Self::hit`] among the earlier shapes.
@@ -115302,7 +115791,7 @@ impl AttrPoly {
 struct AttrMega(std::cell::UnsafeCell<[(u64, usize, u32, u32); ATTR_MEGA]>);
 
 /// Entries of [`ATTR_MEGA_TABLE`] (a power of two).
-const ATTR_MEGA: usize = 512;
+const ATTR_MEGA: usize = 1024;
 
 // SAFETY: read and written only from the dispatch loop with the GIL held
 // (the `MethodSlot` invariant).
@@ -115330,19 +115819,45 @@ impl AttrMega {
     /// The entry of `kind` for `ver` and `name`, if the table holds it.
     #[inline]
     fn find(ver: u64, name: &SharedStr, kind: u32) -> Option<u32> {
+        Self::entry(ver, name, kind)
+            .filter(|&(_, k)| k == kind)
+            .map(|(ix, _)| ix)
+    }
+
+    /// The entry for `ver` and `name` whose kind's low byte is `kind`: its
+    /// index and its whole kind. An entry is at its own slot or, moved
+    /// over by a later one, at that slot's neighbor.
+    #[inline]
+    fn entry(ver: u64, name: &SharedStr, kind: u32) -> Option<(u32, u32)> {
+        let n = SharedStr::as_ptr(name).cast::<u8>() as usize;
+        let i = Self::slot(ver, name, kind);
         // SAFETY: see the type docs.
-        let (v, n, ix, k) = unsafe { (*ATTR_MEGA_TABLE.0.get())[Self::slot(ver, name, kind)] };
-        (v == ver && ver != 0 && k == kind && n == SharedStr::as_ptr(name).cast::<u8>() as usize)
-            .then_some(ix)
+        let table = unsafe { &*ATTR_MEGA_TABLE.0.get() };
+        [i, i ^ 1].into_iter().find_map(|i| {
+            let (v, m, ix, k) = table[i];
+            (v == ver && m == n && k & 0xff == kind && ver != 0).then_some((ix, k))
+        })
+    }
+
+    /// Store an entry at its slot `i`, whose old one moves to the slot's
+    /// neighbor unless it was for the same class and name.
+    #[inline]
+    fn place(i: usize, entry: (u64, usize, u32, u32)) {
+        // SAFETY: see the type docs; the exclusive access lasts for the
+        // stores.
+        let table = unsafe { &mut *ATTR_MEGA_TABLE.0.get() };
+        let old = table[i];
+        if old.0 != 0 && (old.0, old.1, old.3 & 0xff) != (entry.0, entry.1, entry.3 & 0xff) {
+            table[i ^ 1] = old;
+        }
+        table[i] = entry;
     }
 
     /// Remember `ix` as the entry of `kind` for `ver` and `name`.
     #[inline]
     fn put(ver: u64, name: &SharedStr, kind: u32, ix: u32) {
         let entry = (ver, SharedStr::as_ptr(name).cast::<u8>() as usize, ix, kind);
-        // SAFETY: see the type docs; the exclusive access lasts for the
-        // store.
-        unsafe { (*ATTR_MEGA_TABLE.0.get())[Self::slot(ver, name, kind)] = entry };
+        Self::place(Self::slot(ver, name, kind), entry);
     }
 
     /// Where the MRO of the class at version `ver` holds `name`, a value
@@ -115352,14 +115867,7 @@ impl AttrMega {
     /// [`class_value_at`] validates.
     #[inline]
     fn find_class(ver: u64, name: &SharedStr) -> Option<(u32, u32)> {
-        // SAFETY: see the type docs.
-        let (v, n, ix, k) =
-            unsafe { (*ATTR_MEGA_TABLE.0.get())[Self::slot(ver, name, MEGA_CLASS)] };
-        (v == ver
-            && ver != 0
-            && k & 0xff == MEGA_CLASS
-            && n == SharedStr::as_ptr(name).cast::<u8>() as usize)
-            .then_some((k >> 8, ix))
+        Self::entry(ver, name, MEGA_CLASS).map(|(ix, k)| (k >> 8, ix))
     }
 
     /// Remember `ver` and `name` → the class value at `mro_idx`,
@@ -115375,9 +115883,25 @@ impl AttrMega {
             dict_idx,
             MEGA_CLASS | mro_idx << 8,
         );
-        // SAFETY: see the type docs; the exclusive access lasts for the
-        // store.
-        unsafe { (*ATTR_MEGA_TABLE.0.get())[Self::slot(ver, name, MEGA_CLASS)] = entry };
+        Self::place(Self::slot(ver, name, MEGA_CLASS), entry);
+    }
+
+    /// Remember where `cls`, at version `ver`, holds the class value `v`
+    /// that a read of the site's name through an instance gave, when the
+    /// entry there is the value itself (not a wrapper the resolution
+    /// unwrapped).
+    fn record_class(
+        code: &CodeObject,
+        cls: &crate::types::TypeObject,
+        ver: u64,
+        name_idx: u32,
+        v: &Object,
+    ) {
+        if let Some(Object::Str(name)) = code_name_obj(code, name_idx) {
+            if let Some(bits) = class_entry_at(cls, name.as_str(), v) {
+                Self::put_class(ver, name, (bits >> 32) as u32, bits as u32);
+            }
+        }
     }
 
     /// Where a plain store of the site's name goes for the class version
@@ -117989,6 +118513,44 @@ pub(crate) fn mega_read_place(
     (split && at.is_some_and(|(k, _)| slot_name_matches(code, name_idx, k))).then_some(ix)
 }
 
+/// `inst.name` where the shared tables hold the name for the class version
+/// `ver`: a class value no access binds (see [`AttrMega::find_class`]), or a
+/// plain function of the class (see [`MethodMega`]) bound to `recv`, the
+/// instance; `None` when they hold neither or the instance may shadow it.
+#[inline]
+fn inst_class_mega(
+    code: &CodeObject,
+    inst: &PyInstance,
+    ver: u64,
+    name_idx: u32,
+    recv: &Object,
+) -> Option<Object> {
+    let Some(Object::Str(name)) = code_name_obj(code, name_idx) else {
+        return None;
+    };
+    let place = AttrMega::find_class(ver, name);
+    let f = match place {
+        None => Some(MethodMega::find(ver, name)?),
+        Some(_) => None,
+    };
+    if inst.cls_raw().native_kind.get() != 0
+        || crate::object::exotic_str_keys_possible()
+        || inst_may_shadow(inst, code, name_idx)
+    {
+        return None;
+    }
+    match (place, f) {
+        (Some((mro_idx, dict_idx)), _) => {
+            class_value_at(code, inst.cls_raw(), name_idx, mro_idx, dict_idx)
+        }
+        (None, Some(f)) => Some(Object::BoundMethod(Rc::new(BoundMethod::new(
+            clone_hot(recv),
+            f,
+        )))),
+        (None, None) => None,
+    }
+}
+
 /// `inst.name` for compiled code's read at a site with more receiver
 /// classes than its own entries hold (see [`AttrMega`]): the instance's
 /// own value at the place the shared table holds for the class version
@@ -118071,18 +118633,7 @@ pub(crate) fn inst_attr_mega(
                 // The class's own value: its place on the MRO, when the
                 // entry there is the value itself (not a wrapper the
                 // resolution unwrapped).
-                None => {
-                    if let Some(Object::Str(name)) = code_name_obj(code, name_idx) {
-                        if let Some(bits) = class_entry_at(cls, name.as_str(), &v) {
-                            AttrMega::put_class(
-                                ver.quiet(),
-                                name,
-                                (bits >> 32) as u32,
-                                bits as u32,
-                            );
-                        }
-                    }
-                }
+                None => AttrMega::record_class(code, cls, ver.quiet(), name_idx, &v),
             }
             Some(v)
         }
@@ -126503,6 +127054,19 @@ mod tests {
     // it leaves nothing inconsistent behind, so the poison is recovered
     // rather than cascaded -- otherwise one real failure reports as five.
     static HEAP_SNAPSHOT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A record that a plain interpreted call bound is parked as it is by
+    /// the ways out that compiled code takes: the next call to take the slot
+    /// (a constructor's, whose return isn't a plain one) finds it unmarked.
+    #[test]
+    fn a_slot_leaves_the_pool_without_the_plain_mark() {
+        let mut interp = Interpreter::new();
+        let mut act = InlineAct::parked();
+        act.plain = true;
+        interp.inline_unslot(act);
+        assert!(!interp.inline_slot().plain);
+        assert!(!interp.inline_slot().plain);
+    }
 
     #[test]
     fn finalizer_queue_claims_once_and_keeps_identity_on_last_release() {

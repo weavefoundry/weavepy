@@ -12370,6 +12370,39 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 182 (2026-12-30): the interpreter runs code that isn't compiled yet
+    for less. That's what most of a program's first runs are made of.
+  - Taking apart a named tuple, or any object of a `tuple` subclass, costs 503
+    instructions where it cost 2,887 (CPython: 508), and in a loop over eight
+    of them 576 each where it cost 2,836 (429). It's done in place, as it now
+    is for lists, strings, sets, dictionaries, and iterators.
+  - A line that reads a class's attribute from objects of many classes (40, in
+    the measurement) costs 864 instructions a read where it cost 1,280 (316):
+    the table of such reads holds 1,024 entries, two for each place, and the
+    interpreter uses it, too.
+  - `len` of an object of a `list` subclass costs 401 where it cost 2,586
+    (320), an item of such a list 414 where it cost 563 (319), and a character
+    of a `str` subclass 636 where it cost 2,462 (364).
+  - A call of a function takes 100 instructions fewer to enter and 100 fewer
+    to leave where nothing about it asks for more: 2,425 where it cost 2,630
+    for a function with a loop in it (CPython: 934).
+  - Of 24 packages' work, interpreted, tomlkit's takes 14% fewer instructions,
+    Jinja's compiler 8%, rich 7%, and docutils, PyYAML, and pycparser 3%. Most
+    others stay within 2%. They're at two to three times CPython's
+    instructions until their code is compiled.
+  - The frame JIT's lowering keeps the memory of the last function it handed
+    over for the next one (up to 2 MB).
+  - Two faults of this batch's own, both fixed in it, went past the bundled
+    tests, CPython's suites, and the fuzzers. The packages' results after 300
+    rounds, compared with CPython's, showed the first; the batch's new tests
+    showed the second. The checks before a commit now compare 50 packages'
+    results in two modes.
+  - Measured and left alone: the core loop's prologue, which runs at each call
+    and each return, is 4% of a round. The first round of a package's work
+    costs about 84,000 instructions more for each function that it runs than
+    later ones do, spread over some 150 steps; with the imports counted, a
+    script that does its work once is still ahead of CPython (pycparser's 196
+    million instructions against 232 million).
   - Batch 181 (2026-12-30): the first runs of a program's code take a tenth
     less time, because the thread that runs it does less compiling, and
     `subprocess.run` with a shell and a timeout stops when the time is up.

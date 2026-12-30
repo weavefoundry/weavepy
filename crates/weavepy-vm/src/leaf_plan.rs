@@ -744,7 +744,7 @@ struct Builder<'a> {
     assigned: u32,
     /// Per bytecode target: the stack depth and assigned set on the
     /// edges seen so far.
-    targets: std::collections::HashMap<usize, (usize, u32)>,
+    targets: crate::fasthash::FxHashMap<usize, (usize, u32)>,
     /// `(op index, bytecode target)` of every emitted jump.
     fixups: Vec<(usize, usize)>,
     /// The branches that decline when taken.
@@ -1740,7 +1740,7 @@ pub(crate) fn build(code: &CodeObject, ext: &CodeConstObjects) -> Option<LeafPla
         stack: Vec::new(),
         stored: Some(Vec::new()),
         assigned: (1u32 << nargs) - 1,
-        targets: std::collections::HashMap::new(),
+        targets: crate::fasthash::FxHashMap::default(),
         fixups: Vec::new(),
         declines: Vec::new(),
         fresh: None,
