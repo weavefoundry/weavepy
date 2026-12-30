@@ -9,6 +9,9 @@ use crate::ir::{
     StackSlotData, Type, Value, ValueDef, Variable,
 };
 
+/// The entries of [`FunctionBuilder`]'s `recent`.
+const RECENT: usize = 64;
+
 /// Builds a function's blocks and instructions.
 #[derive(Debug)]
 pub struct FunctionBuilder<'a> {
@@ -24,6 +27,9 @@ pub struct FunctionBuilder<'a> {
     /// definition serves every use (code generation rematerializes a
     /// constant where it's used, whatever block defines it).
     consts: HashMap<(Type, i64), Value>,
+    /// The last constant that each value's low bits led to, looked at
+    /// before `consts`: most are the same few tags and offsets.
+    recent: [(Type, i64, Value); RECENT],
     /// How many call instructions have been built (see
     /// [`Self::calls_emitted`]).
     calls: u32,
@@ -38,6 +44,8 @@ impl<'a> FunctionBuilder<'a> {
             defs: Vec::new(),
             reads: Vec::new(),
             consts: HashMap::default(),
+            // (A type that no integer constant has.)
+            recent: [(types::F64, 0, Value(0)); RECENT],
             calls: 0,
         }
     }
@@ -151,6 +159,20 @@ impl<'a> FunctionBuilder<'a> {
 
     pub fn finalize(mut self) {
         self.seal_all_blocks();
+    }
+
+    /// [`Self::finalize`], but the reads of variables are resolved only as
+    /// the function's code is generated (see
+    /// [`Function::resolve_variables`]), which may be on another thread: a
+    /// third of what building a function costs.
+    pub fn finish_later(self) {
+        if !self.reads.is_empty() {
+            self.func.vars = Some(Box::new(crate::ir::Variables {
+                types: self.var_types,
+                defs: self.defs,
+                reads: self.reads,
+            }));
+        }
     }
 
     pub fn import_signature(&mut self, sig: Signature) -> SigRef {
@@ -313,11 +335,21 @@ macro_rules! store_narrow {
 impl FuncInstBuilder<'_, '_> {
     pub fn iconst(self, ty: Type, imm: i64) -> Value {
         let imm = canon_imm(ty, imm);
-        if let Some(&v) = self.b.consts.get(&(ty, imm)) {
+        // (Offsets are multiples of eight, addresses of sixteen.)
+        let at = (imm ^ (imm >> 4)) as usize % RECENT;
+        let (t, i, v) = self.b.recent[at];
+        if t == ty && i == imm {
             return v;
         }
-        let v = self.b.push1(Op::Iconst(imm), &[], ty);
-        self.b.consts.insert((ty, imm), v);
+        let v = match self.b.consts.get(&(ty, imm)) {
+            Some(&v) => v,
+            None => {
+                let v = self.b.push1(Op::Iconst(imm), &[], ty);
+                self.b.consts.insert((ty, imm), v);
+                v
+            }
+        };
+        self.b.recent[at] = (ty, imm, v);
         v
     }
 

@@ -123,6 +123,7 @@ impl Code {
 /// addresses of its code and data take 32-bit displacements, which
 /// [`install`] writes.
 pub fn compile(func: &mut Function) -> Result<Code, Error> {
+    func.resolve_variables();
     #[cfg(target_arch = "x86_64")]
     {
         codegen::compile::<x64::X64>(func)

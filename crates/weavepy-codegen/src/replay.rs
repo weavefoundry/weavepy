@@ -473,6 +473,7 @@ pub(crate) fn load(bytes: &[u8]) -> Option<Function> {
         signature,
         dfg: d,
         layout,
+        vars: None,
     })
 }
 

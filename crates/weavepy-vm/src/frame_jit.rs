@@ -1791,7 +1791,8 @@ impl Slot {
             || hint.loop_free(code)
             || hint.is_backedge_quiet()
             || crate::short_loops(code)
-            || call_bound_unanalyzed(code, at))
+            || call_bound_unanalyzed(code, at)
+            || crate::tier2::leaves_unseen(code))
         {
             let left = match at {
                 Heat::BackEdge(_) => self.left.load(Ordering::Relaxed).saturating_add(1),
@@ -39659,8 +39660,7 @@ fn lower_range(
             },
         };
         if done {
-            lower.b.seal_all_blocks();
-            lower.b.finalize();
+            lower.b.finish_later();
         }
         done.then_some(low)
     };
@@ -39680,6 +39680,7 @@ fn define(
     range: Option<&std::ops::Range<usize>>,
 ) -> Option<Unit> {
     if std::env::var("WEAVEPY_FRAME_JIT_DUMP").is_ok_and(|n| code.qualname.contains(&n)) {
+        engine.func.resolve_variables();
         eprintln!("{}", engine.func.display());
     }
     let func = std::mem::take(&mut engine.func);
@@ -40062,15 +40063,15 @@ fn block_starts(code: &CodeObject, depths: &[i64]) -> Vec<bool> {
             if t < n {
                 starts[t] = true;
             }
-            if fused_pair_at(code, pc) || fused_tuple_at(code, pc).is_some() {
-                // Past the `UNPACK_SEQUENCE` a fused step skips.
-                starts[pc + 2] = true;
-            }
-            if let Some(nested) = Nested::at(code, pc) {
-                // And past the inner one.
-                starts[nested.next(pc)] = true;
-            }
             if ins.op == OpCode::ForIter {
+                if fused_pair_at(code, pc) || fused_tuple_at(code, pc).is_some() {
+                    // Past the `UNPACK_SEQUENCE` a fused step skips.
+                    starts[pc + 2] = true;
+                }
+                if let Some(nested) = Nested::at(code, pc) {
+                    // And past the inner one.
+                    starts[nested.next(pc)] = true;
+                }
                 // The loop exit past `END_FOR` / `POP_ITER`.
                 let mut to = t;
                 if code.instructions.get(to).map(|i| i.op) == Some(OpCode::EndFor) {
@@ -40679,17 +40680,10 @@ fn assigned_locals(code: &CodeObject, nlocals: usize) -> Vec<u64> {
     }
     at[0] = known & if params >= 64 { !0 } else { (1 << params) - 1 };
     found[0] = true;
-    // (Each round settles what the one before found out about a loop's
-    // start: a few, whatever the code.)
+    // (A round settles every way that leads forward, handlers' included:
+    // only one leading back that finds something out takes another.)
     loop {
         let mut changed = false;
-        let mut reach = |to: usize, m: u64, at: &mut [u64], found: &mut [bool]| {
-            if to < n && (!found[to] || at[to] & m != at[to]) {
-                at[to] &= m;
-                found[to] = true;
-                changed = true;
-            }
-        };
         for pc in 0..n {
             if !found[pc] {
                 continue;
@@ -40697,6 +40691,13 @@ fn assigned_locals(code: &CodeObject, nlocals: usize) -> Vec<u64> {
             let i = ins[pc];
             let next = pc + 1;
             let before = at[pc];
+            let mut reach = |to: usize, m: u64, at: &mut [u64], found: &mut [bool]| {
+                if to < n && (!found[to] || at[to] & m != at[to]) {
+                    at[to] &= m;
+                    found[to] = true;
+                    changed |= to <= pc;
+                }
+            };
             let b = bit(i.arg);
             let after = match i.op {
                 OpCode::StoreFast if kept & b != 0 && restores(pc) => before & !b,
@@ -40726,20 +40727,11 @@ fn assigned_locals(code: &CodeObject, nlocals: usize) -> Vec<u64> {
                 }
                 _ => reach(next, after, &mut at, &mut found),
             }
-            if after & before != before {
-                // (An exception may find the local gone already.)
-                for h in &code.exception_table {
-                    if (h.start as usize..h.end as usize).contains(&pc) {
-                        reach(h.handler as usize, after, &mut at, &mut found);
-                    }
-                }
-            }
-        }
-        for h in &code.exception_table {
-            for pc in h.start as usize..(h.end as usize).min(n) {
-                if found[pc] {
-                    let m = at[pc];
-                    reach(h.handler as usize, m, &mut at, &mut found);
+            // (An exception may find a local the instruction takes gone
+            // already.)
+            for h in &code.exception_table {
+                if (h.start as usize..h.end as usize).contains(&pc) {
+                    reach(h.handler as usize, before & after, &mut at, &mut found);
                 }
             }
         }

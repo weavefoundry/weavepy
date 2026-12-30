@@ -1265,17 +1265,62 @@ pub(crate) enum Caller {
 /// analysis is short and mostly succeeds. A `threshold` below the default
 /// asks for compiles sooner, and gets them.
 fn on_demand(code: &CodeObject, threshold: u32) -> bool {
+    if threshold < DEFAULT_THRESHOLD {
+        return false;
+    }
+    let hint = &code.jit_hint;
+    if hint.tier2_on_demand() {
+        return true;
+    }
+    let is = hint.loop_free(code) && !super::code_is_pure_leaf(code) && !names_itself(code);
+    if is {
+        hint.mark_tier2_on_demand();
+    }
+    is
+}
+
+/// Whether `code` calls a global of its own name: itself, as far as its
+/// instructions tell.
+fn names_itself(code: &CodeObject) -> bool {
     use weavepy_compiler::OpCode;
-    threshold >= DEFAULT_THRESHOLD
-        && code.jit_hint.loop_free(code)
-        && !super::code_is_pure_leaf(code)
-        && !code.instructions.iter().any(|ins| {
-            ins.op == OpCode::LoadGlobal
-                && code
-                    .names
-                    .get(ins.arg as usize)
-                    .is_some_and(|n| *n == code.name)
-        })
+    code.instructions.iter().any(|ins| {
+        ins.op == OpCode::LoadGlobal
+            && code
+                .names
+                .get(ins.arg as usize)
+                .is_some_and(|n| *n == code.name)
+    })
+}
+
+/// Whether `code` is a loop-free body with more than one call, none of them
+/// of itself: tier 2 took 28 of 559 such bodies in thirty packages, and ran
+/// those no faster than the frame JIT does (`float_math`'s constructor, with
+/// a call of `sin` and one of `cos`, a third slower).
+fn calls_much(code: &CodeObject) -> bool {
+    use weavepy_compiler::OpCode;
+    code.jit_hint.loop_free(code)
+        && code
+            .instructions
+            .iter()
+            .filter(|i| matches!(i.op, OpCode::Call | OpCode::CallKw | OpCode::CallEx))
+            .nth(1)
+            .is_some()
+        && !names_itself(code)
+}
+
+/// Whether the loops of `code`, which ran `iters` iterations a call so far,
+/// are the frame JIT's: tier 2 hands it short loops back once it has
+/// compiled them (see [`crate::SHORT_LOOP_ITERS`]), or rejects them, unless
+/// they mostly compute (`fannkuch`'s flips).
+fn short_and_mixed(code: &CodeObject, iters: u32) -> bool {
+    /// The least [`JitHint::loop_mix`] of loops that don't: two operations
+    /// on numbers or items more than calls.
+    ///
+    /// [`JitHint::loop_mix`]: weavepy_compiler::JitHint::loop_mix
+    const MIXED: i64 = -3;
+    iters < u32::from(super::SHORT_LOOP_ITERS)
+        && !code.jit_hint.loop_free(code)
+        && weavepy_compiler::JitHint::loop_mix(code).0 >= MIXED
 }
 
 /// Whether a built-in's call that is `code`'s `n`th lean one looks at
@@ -1538,6 +1583,7 @@ impl JitState {
         &mut self,
         code: &Rc<CodeObject>,
         entry_pc: u32,
+        by: Caller,
         probes: &mut VmProbes<'_>,
     ) -> Option<CompiledEntry> {
         let key = Rc::as_ptr(code).cast::<CodeObject>();
@@ -1605,6 +1651,15 @@ impl JitState {
                     });
                 }
                 Tier::NotJitable => return None,
+                // (See `leaves_unseen`.)
+                Tier::Cold
+                    if self.threshold >= DEFAULT_THRESHOLD
+                        && code.jit_hint.loops_mostly_call(code) =>
+                {
+                    entry.tier = Tier::NotJitable;
+                    code.jit_hint.mark_not_jitable();
+                    return None;
+                }
                 Tier::Cold => {
                     entry.counter += 1;
                     if entry_pc == 0 {
@@ -1614,6 +1669,10 @@ impl JitState {
                         || entry.counter < entry.awaiting
                         || !compile_allowed(entry.counter, self.threshold)
                         || entry.counter < import_size_budget(code, admit_at(self.threshold))
+                        || (entry_pc == 0
+                            && !entry.wanted
+                            && by == Caller::Python
+                            && on_demand(code, self.threshold))
                         || (self.range_budget
                             && !entry.wanted
                             && entry.counter < size_budget(code).max(analysis_due_at(entry, code)))
@@ -1652,6 +1711,19 @@ impl JitState {
             } else {
                 u64::MAX
             };
+        }
+        // Code that no analysis pays for (nine in ten of those of thirty
+        // packages' code ended in a rejection, and took a fourteenth of
+        // the time of its first twenty runs).
+        if predecessor.is_none()
+            && self.threshold >= DEFAULT_THRESHOLD
+            && (calls_much(code) || short_and_mixed(code, iters_per_call))
+        {
+            if let Some(entry) = self.cache.get_mut(&key) {
+                entry.tier = Tier::NotJitable;
+            }
+            code.jit_hint.mark_not_jitable();
+            return None;
         }
         if predecessor.is_none() && self.await_callees(code, probes) {
             if let Some(entry) = self.cache.get_mut(&key) {
@@ -2533,6 +2605,7 @@ impl JitState {
                 || callee.jit_hint.is_not_jitable()
                 || !callee.jit_hint.loop_free(&callee)
                 || !py_callee_ok(&callee)
+                || (self.threshold >= DEFAULT_THRESHOLD && calls_much(&callee))
             {
                 continue;
             }
@@ -5695,6 +5768,7 @@ pub(crate) fn warm_compile(interp: &mut super::Interpreter, frame: &mut super::F
         let _ = st.get_compiled(
             &frame.code,
             0,
+            by,
             &mut VmProbes {
                 resolve_obj: &mut resolve,
                 ret_lane_of: &mut ret_of,
@@ -18445,6 +18519,7 @@ pub(crate) fn try_enter(interp: &mut super::Interpreter, frame: &mut super::Fram
         st.get_compiled(
             &frame.code,
             frame.pc as u32,
+            Caller::Python,
             &mut VmProbes {
                 resolve_obj: &mut resolve,
                 ret_lane_of: &mut ret_of,
@@ -18729,6 +18804,7 @@ pub(crate) fn try_enter_osr(interp: &mut super::Interpreter, frame: &mut super::
         st.get_compiled(
             &frame.code,
             frame.pc as u32,
+            Caller::Python,
             &mut VmProbes {
                 resolve_obj: &mut resolve,
                 ret_lane_of: &mut ret_of,
@@ -19194,6 +19270,7 @@ pub(crate) fn try_enter_resume(
         st.get_compiled(
             &frame.code,
             frame.pc as u32,
+            Caller::Python,
             &mut VmProbes {
                 resolve_obj: &mut resolve,
                 ret_lane_of: &mut ret_of,
@@ -20645,6 +20722,19 @@ pub(crate) fn compiled_without_call_entry(code: &CodeObject) -> bool {
 /// Compile attempts that fail before the frame JIT takes code whose loops
 /// tier 2 keeps trying (see [`gave_up_often`]).
 const FAILED_COMPILES_HANDOVER: u8 = 3;
+
+/// Whether tier 2 leaves `code` to the frame JIT without an analysis: its
+/// loops call rather than compute (see [`JitHint::loops_mostly_call`]). (A
+/// threshold below the default asks for compiles sooner, and gets them.)
+///
+/// [`JitHint::loops_mostly_call`]: weavepy_compiler::JitHint::loops_mostly_call
+pub(crate) fn leaves_unseen(code: &CodeObject) -> bool {
+    code.jit_hint.loops_mostly_call(code)
+        && JIT.with(|cell| {
+            cell.try_borrow()
+                .is_ok_and(|st| st.threshold >= DEFAULT_THRESHOLD)
+        })
+}
 
 /// Whether tier 2 has failed to compile `code` [`FAILED_COMPILES_HANDOVER`]
 /// times and holds nothing compiled for it: code it keeps trying from new

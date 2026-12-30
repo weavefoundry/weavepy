@@ -555,6 +555,17 @@ pub struct Function {
     pub dfg: DataFlowGraph,
     /// The blocks in layout order (as first switched to).
     pub(crate) layout: Vec<Block>,
+    /// The variables whose reads aren't resolved to values yet (see
+    /// [`Function::resolve_variables`]).
+    pub(crate) vars: Option<Box<Variables>>,
+}
+
+/// A builder's variables, for a function whose blocks are all there.
+#[derive(Clone, Debug)]
+pub(crate) struct Variables {
+    pub(crate) types: Vec<Type>,
+    pub(crate) defs: Vec<crate::ssa::Defs>,
+    pub(crate) reads: Vec<(Value, Block, Variable)>,
 }
 
 impl Default for Function {
@@ -569,6 +580,17 @@ impl Function {
             signature: Signature::new(CallConv::host()),
             dfg: DataFlowGraph::default(),
             layout: Vec::new(),
+            vars: None,
+        }
+    }
+
+    /// Give the reads of variables that [`crate::FunctionBuilder`] left to
+    /// this (see `FunctionBuilder::finish_later`) their values. The
+    /// function's code can't be generated or shown before; the code
+    /// generator does it first, on whatever thread it runs.
+    pub fn resolve_variables(&mut self) {
+        if let Some(v) = self.vars.take() {
+            crate::ssa::resolve(self, &v.types, &v.defs, &v.reads);
         }
     }
 
@@ -586,6 +608,7 @@ impl Function {
         self.dfg.stack_slots.clear();
         self.dfg.funcs.clear();
         self.layout.clear();
+        self.vars = None;
     }
 
     /// Make room for about `insts` instructions in `blocks` blocks, so a

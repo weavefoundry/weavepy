@@ -2148,7 +2148,15 @@ impl<'a> Lower<'a> {
         let Some(b) = self.b.current_block() else {
             return;
         };
-        if !self.proof_ends.contains(&(b, key)) {
+        // (Those of this block are the last: a repeat elsewhere costs
+        // nothing but its room.)
+        if !self
+            .proof_ends
+            .iter()
+            .rev()
+            .take_while(|e| e.0 == b)
+            .any(|e| e.1 == key)
+        {
             self.proof_ends.push((b, key));
         }
         if let Some(none) = self.nothing {

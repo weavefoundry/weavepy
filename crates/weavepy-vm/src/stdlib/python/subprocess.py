@@ -1916,7 +1916,10 @@ def run(*popenargs, input=None, capture_output=False, timeout=None,
                 # to the exception.
                 exc.stdout, exc.stderr = process.communicate()
             else:
-                stdout, stderr = process.communicate()
+                # POSIX _communicate already populated the output so
+                # far into the TimeoutExpired exception. (What the killed
+                # child started may hold the pipes open for longer.)
+                process.wait()
             raise
         except:  # noqa: E722 - re-raise after cleanup, like CPython.
             process.kill()

@@ -12370,6 +12370,31 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 181 (2026-12-30): the first runs of a program's code take a tenth
+    less time, because the thread that runs it does less compiling, and
+    `subprocess.run` with a shell and a timeout stops when the time is up.
+  - The frame JIT hands a function to its worker thread before its variables
+    are resolved, which was a third of its work on the program's own thread.
+    The machine code is what it was (compared by size, for 422 functions).
+  - Tier 2 no longer analyzes code that it would turn down. In 30 packages
+    it had looked at 1,812 functions and loops, for 973 milliseconds, and
+    took 18% of them; now it looks at fewer than half as many. It leaves the
+    frame JIT the loops that mostly call functions or read attributes, short
+    loops that do some of both, and functions without a loop that call
+    others, unless a loop or a function that calls itself asks for them.
+    Turning tier 2 off altogether would now make these packages 0% to 3%
+    faster in their first 20 rounds, where it was 7% to 12% before.
+  - The processor time of the first 20 rounds of ten packages' work went from
+    1,087 milliseconds to 989, and of 20 other packages' from 767 to 716. Of
+    the first 200 rounds: 6,067 to 5,850 and 4,564 to 4,496. The `float_math`
+    fixture takes a third fewer instructions; the others stay within 1% or so.
+  - Tried and left out: a second and a third worker thread. Hot code has its
+    machine code sooner, but each worker faults in scratch memory of its own,
+    and the program's thread took 4% longer.
+  - A fault fixed: `subprocess.run("sleep 10; echo", shell=True, timeout=1)`,
+    with its output captured, waited for the ten seconds. It killed the shell
+    and then read on until the shell's own child closed the pipe. It now waits
+    for the process that it started, as CPython does on POSIX systems.
   - Batch 180 (2026-12-30): dictionaries and sets keyed by objects that hash
     by identity, or by strings of a class of one's own, as SQLAlchemy's are,
     cost a fifth to a fifteenth of what they did; so do attributes read by a
