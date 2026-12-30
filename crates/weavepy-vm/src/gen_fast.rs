@@ -226,7 +226,9 @@ const PLAIN_BODY: u8 = 0x40;
 const RELAYS: u8 = 0x08;
 
 /// A step of the body `code` (`ext` is its extension table) stopped at
-/// `pc` with the rest left to the general resume: where that's a `CALL`,
+/// `pc` with the rest left to the general resume: where that's a `CALL`, or
+/// a `LOAD_ATTR` of a property whose getter takes an activation (unless
+/// the eval breaker is `due`, which stops a step anywhere),
 /// counted against [`STALL_LIMIT`], at which a [`PLAIN_BODY`] stops taking
 /// steps altogether (every resume after declines on the verdict alone,
 /// and its consumers take their resumes for a body nothing steps: a `for`
@@ -235,10 +237,12 @@ const RELAYS: u8 = 0x08;
 /// lean resume's to count, which keeps retrying.
 #[cfg(feature = "jit")]
 #[inline]
-fn note_call_stall(code: &CodeObject, ext: &crate::CodeConstObjects, pc: u32) {
+fn note_call_stall(code: &CodeObject, ext: &crate::CodeConstObjects, pc: u32, due: bool) {
     use std::sync::atomic::Ordering::Relaxed;
-    if code.instructions.get(pc as usize).map(|i| i.op) != Some(OpCode::Call) {
-        return;
+    match code.instructions.get(pc as usize).map(|i| i.op) {
+        Some(OpCode::Call) => {}
+        Some(OpCode::LoadAttr) if !due && crate::property_site(ext, pc as usize) => {}
+        _ => return,
     }
     let stalls = ext.gen_stalls.load(Relaxed);
     if stalls + 1 < STALL_LIMIT {
@@ -4497,13 +4501,13 @@ impl Interpreter {
                     frame.stack.pop();
                 }
                 #[cfg(feature = "jit")]
-                note_call_stall(&frame.code, ext, frame.pc);
+                note_call_stall(&frame.code, ext, frame.pc, self.gil_countdown <= 1);
                 GenNext::Declined
             }
             GenStep::Bail => {
                 frame.sent_consumed = true;
                 #[cfg(feature = "jit")]
-                note_call_stall(&frame.code, ext, frame.pc);
+                note_call_stall(&frame.code, ext, frame.pc, self.gil_countdown <= 1);
                 GenNext::Partial
             }
         };

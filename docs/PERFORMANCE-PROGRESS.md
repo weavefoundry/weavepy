@@ -12370,6 +12370,48 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 179 (2026-12-30): a regular expression that doesn't match says so
+    for a quarter to a half of what it cost; `pygments` is about twice as
+    fast, and faster than under CPython; imports make a quarter to a third
+    fewer system calls; and functions with keyword-only parameters are
+    called as directly as any other (instructions, before and after, with
+    CPython 3.14's in parentheses).
+  - A pattern learns which characters a match can start with, and `match`
+    looks at that before it does anything else. A match that fails, called
+    as `p.match(text, 3)`, 908 to 371 (1,611), one called through a variable
+    that holds the bound method 1,045 to 282 (1,573), and a lexer's turn
+    that tries its patterns one after the other 8,044 to 4,343 (9,686). In
+    wall time on the Mac, 20 rounds of highlighting went from 563
+    milliseconds to 345, and 200 rounds from 4,696 to 2,473.
+  - `import` remembers what a folder holds, so that it doesn't ask for each
+    name a module's file could have. PyYAML's 1,367 system calls became
+    1,024, and rich's 2,898 became 1,788. The program no longer walks its
+    heap when it ends, either: 500,000 objects held to the end cost 176
+    milliseconds there, and 42 now.
+  - Attributes of objects that have 31 to 64 of them are read in place (587
+    to 257, against 772 to 978). A copy made by `new.__dict__ =
+    old.__dict__` and then a store takes about a third less, as does
+    `issuperset` of a string (4,260 to 2,853 (1,830)).
+  - Compiled code enters a function with keyword-only parameters straight:
+    with a `*args` parameter 1,590 to 1,199 (1,301), with a keyword as well
+    2,134 to 1,392 (1,238), and a class whose `__init__` has them 3,427 to
+    2,385 (2,346). `sum` of a generator expression that reads a property of
+    one item 10,492 to 6,567 (4,525).
+  - Memory at start-up on Linux had crept up as the order in which the
+    linker lays out functions went stale. Made anew, it saves 2 MB of 22.
+  - Programs of real packages that run for a short time gain little from all
+    this, but for `pygments`. Millions of instructions for 20 rounds: rich
+    858 to 827 (447), Jinja 566 to 540 (366), PyYAML 381 to 363 (244),
+    pycparser 448 to 434 (346), markdown_it 1,049 to 1,045 (529). By the
+    clock they take about one and a half times as long as under CPython on
+    the Mac.
+  - Faults fixed: a repeat inside a repeat of a regular expression could
+    give up where CPython's goes on; `from module import name` asks for
+    `__path__` and `__getattr__` as CPython does; a class's own `__dict__`
+    property wasn't asked when an object's `__dict__` was assigned or
+    deleted; and on disks that ignore case, as the Mac's does, `import
+    PORTION` found a package without `__init__.py` whose folder is named
+    `portion`.
   - Batch 178 (2026-12-29): compiling costs a third less. The code generator
     took 3,711 instructions for each instruction of its input, and takes about
     2,400 now; the machine code it makes is the same to the byte (checked on

@@ -19060,10 +19060,36 @@ fn set_issuperset(args: &[Object]) -> Result<Object, RuntimeError> {
     crate::object::key_cmp_scope(|| set_issuperset_body(args))?
 }
 
+/// Whether `set` has each character of the ASCII `text`.
+fn ascii_chars_in(text: &[u8], set: &crate::object::SetData) -> bool {
+    let mut seen = 0u128;
+    text.iter().all(|&b| {
+        let bit = 1u128 << (b & 127);
+        if seen & bit != 0 {
+            return true;
+        }
+        seen |= bit;
+        let key = Object::Str(crate::shared_value::SharedStr::ascii_char(b));
+        set.contains(&DictKey(key))
+    })
+}
+
 fn set_issuperset_body(args: &[Object]) -> Result<Object, RuntimeError> {
     if let [a, b] = args {
         if let Some(r) = set_pair_test(b, a, crate::setalg::subset) {
             return Ok(Object::Bool(r));
+        }
+        // An ASCII text (`CHARS.issuperset(text)`): each character that
+        // occurs in it is looked up once.
+        if let Object::Str(s) = b {
+            if s.is_ascii() {
+                let r = crate::setalg::with_set(a, |x| {
+                    crate::setalg::pure(|| ascii_chars_in(s.as_bytes(), x))
+                });
+                if let Some(Some(r)) = r {
+                    return Ok(Object::Bool(r));
+                }
+            }
         }
         // An iterable of native values: each looked up in the set.
         if let Some(items) = set_native_items(b) {

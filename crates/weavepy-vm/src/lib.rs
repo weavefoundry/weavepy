@@ -9755,7 +9755,7 @@ impl Interpreter {
             && !crate::tier2::jit_off_for_process()
             && !act.frame.code.jit_hint.is_not_jitable()
         {
-            crate::tier2::warm_compile(self, &mut act.frame);
+            crate::tier2::warm_compile(self, &mut act.frame, crate::tier2::Caller::Python);
         }
         act
     }
@@ -10944,7 +10944,7 @@ impl Interpreter {
     /// its creation): a call of such a function asked twice, comparing
     /// every name each time (250 instructions a call for five parameters).
     #[inline]
-    fn kwonly_aligned(f: &PyFunction, code: &CodeObject) -> bool {
+    pub(crate) fn kwonly_aligned(f: &PyFunction, code: &CodeObject) -> bool {
         let memo = f.kwonly_memo.get();
         if memo != 0 {
             return memo == 1;
@@ -11415,8 +11415,53 @@ impl Interpreter {
         let npos = code.arg_count as usize;
         let total = npos + code.kwonly_count as usize;
         locals.clear();
-        locals.resize(code.varnames.len().max(total), Object::Unbound);
         let len = stack.depth();
+        if !code.has_varkeywords && !code.has_varargs {
+            let n = code.varnames.len().max(total);
+            locals.reserve(n);
+            let dst = locals.as_mut_ptr();
+            debug_assert!(eff_argc <= npos && total <= 15);
+            // SAFETY: `n` slots are reserved and all hold `Unbound` before
+            // anything else is written; the binding check put every keyword
+            // on a parameter of its own past the positionals (`total` of
+            // them at most), so that nothing written is written over but
+            // that placeholder, which owns nothing. No code runs.
+            unsafe {
+                fill_unbound_raw(dst, n);
+                for (j, v) in stack.take_from(len - kwc).enumerate() {
+                    let slot = ((perm >> (4 * j)) & 0xF) as usize;
+                    debug_assert!(slot < total);
+                    dst.add(slot).write(v);
+                }
+                for (slot, v) in stack.take_from(len - kwc - eff_argc).enumerate() {
+                    dst.add(slot).write(v);
+                }
+                // (`covered` has the positionals, too.)
+                let mut left = !covered & ((1u32 << total) - 1);
+                let aligned = left >> npos == 0 || Self::kwonly_aligned(f, code);
+                while left != 0 {
+                    let slot = left.trailing_zeros() as usize;
+                    left &= left - 1;
+                    let v = if slot < npos {
+                        Some(&f.defaults[f.defaults.len() - (npos - slot)])
+                    } else if aligned {
+                        f.kw_defaults.get(slot - npos).map(|(_, v)| v)
+                    } else {
+                        let name = code.varnames[slot].as_str();
+                        f.kw_defaults
+                            .iter()
+                            .find(|(n, _)| n == name)
+                            .map(|(_, v)| v)
+                    };
+                    if let Some(v) = v {
+                        dst.add(slot).write(clone_hot(v));
+                    }
+                }
+                locals.set_len(n);
+            }
+            return;
+        }
+        locals.resize(code.varnames.len().max(total), Object::Unbound);
         // A `**kwargs` callee's dict: the keywords it collects, in call
         // order (always a fresh dict, empty when none).
         let mut varkw: Option<Rc<RefCell<DictData>>> = code.has_varkeywords.then(|| {
@@ -14603,7 +14648,10 @@ impl Interpreter {
         }
         #[cfg(feature = "jit")]
         if !crate::tier2::jit_off_for_process() && !code.jit_hint.is_not_jitable() {
-            if !code.jit_hint.every_loop_yields(code) {
+            // (Nor does a body so large that tier 2 would look at it only
+            // after thousands of iterations: most are parsers and lexers it
+            // turns down, resumed the general way until then.)
+            if !code.jit_hint.every_loop_yields(code) && !crate::tier2::is_large(code) {
                 return false;
             }
             // Retire it from the JIT for good: a back-edge entry from the
@@ -14770,11 +14818,11 @@ impl Interpreter {
         // A loop-free body stays interpreted here, but a hot one is still
         // compiled once so native callers can take the direct lanes.
         #[cfg(feature = "jit")]
-        if frame.code.jit_hint.bump_lean_entries() == crate::tier2::lean_warm_at()
+        if crate::tier2::builtin_call_warms(frame.code.jit_hint.bump_lean_entries())
             && !crate::tier2::jit_off_for_process()
             && !frame.code.jit_hint.is_not_jitable()
         {
-            crate::tier2::warm_compile(self, frame);
+            crate::tier2::warm_compile(self, frame, crate::tier2::Caller::Builtin);
         }
         let exc_depth_on_entry = self.exc_info_len();
         let mut act = LeanAct {
@@ -22676,7 +22724,7 @@ impl Interpreter {
                 && !crate::tier2::jit_off_for_process()
                 && !act.frame.code.jit_hint.is_not_jitable()
             {
-                crate::tier2::warm_compile(self, &mut act.frame);
+                crate::tier2::warm_compile(self, &mut act.frame, crate::tier2::Caller::Python);
             }
         }
         let callee: *mut Frame = &raw mut *act.frame;
@@ -35001,6 +35049,78 @@ impl Interpreter {
             }
             _ => None,
         }
+    }
+
+    /// `inst.__dict__ = value` where `src`, the dict that `value` is or
+    /// holds, itself becomes the instance's: whether it did (`false`
+    /// changed nothing that shows).
+    fn alias_instance_dict(inst: &PyInstance, src: &Rc<RefCell<DictData>>, value: &Object) -> bool {
+        if crate::gil::free_threading_enabled() || crate::capi_watchers::dicts_active() {
+            return false;
+        }
+        if inst
+            .dict
+            .published()
+            .is_some_and(|d| std::ptr::eq(d, Rc::as_ptr(src)))
+        {
+            return true;
+        }
+        inst.ensure_gc_tracked();
+        // A dict that still guards another instance's deferred tracking
+        // (`b.__dict__ = a.__dict__`): that instance is tracked now, and
+        // the dict becomes a candidate of its own, one edge from each
+        // instance that holds it.
+        // SAFETY: only the atomic record is read (as `PyInstance::drop`
+        // reads it past a borrow).
+        let owner = unsafe { (*src.as_ptr()).take_deferred_owner() };
+        gc_trace::track_deferred_owner(owner);
+        if matches!(value, Object::Dict(_)) {
+            gc_trace::track(value);
+        }
+        let aliased = inst.adopt_dict(src.clone());
+        if aliased {
+            inst.inline_values.set(false);
+        }
+        aliased
+    }
+
+    /// `new.__dict__ = d` (the `STORE_ATTR` naming `name`) for an exact
+    /// dict and an instance with no attributes yet, as copies are made
+    /// (`new = cls.__new__(cls); new.__dict__ = self.__dict__.copy()`):
+    /// whether it was stored. `false`, with nothing changed, for any other
+    /// name, value, or class. Runs no code: nothing is replaced.
+    pub(crate) fn leaf_new_dict_store(
+        code: &CodeObject,
+        inst: &PyInstance,
+        name: u32,
+        value: &Object,
+    ) -> bool {
+        let Object::Dict(src) = value else {
+            return false;
+        };
+        let cls = inst.cls_raw();
+        code.names
+            .get(name as usize)
+            .is_some_and(|n| n.as_str() == "__dict__")
+            && inst.native.get().is_none()
+            && !inst.c_body.is_struct()
+            // SAFETY: a momentary read under the GIL, which runs no code.
+            && unsafe { inst.dict.split_peek() }.is_some_and(|s| s.keys_and_len().1 == 0)
+            && !cls.forbids_dict
+            && Self::managed_dict_attr(cls)
+            && Self::default_setattr(cls)
+            && !cls.is_subclass_of(&builtin_types().module_)
+            && Self::alias_instance_dict(inst, src, value)
+    }
+
+    /// Whether `cls` defines `__dict__` as a property or another descriptor
+    /// of its own, which `obj.__dict__ = d` and `del obj.__dict__` then go
+    /// to, as any other name's do.
+    fn own_dict_descriptor(cls: &TypeObject) -> bool {
+        matches!(
+            cls.lookup("__dict__"),
+            Some(Object::Property(_) | Object::Instance(_))
+        )
     }
 
     /// Whether `inst.__dict__` of a `cls` instance (one with no native
@@ -56366,7 +56486,7 @@ impl Interpreter {
                 // for any attribute missing from the module namespace.
                 // Used by e.g. `calendar.January` (deprecation shim) and
                 // many lazy-import stdlib modules.
-                if !matches!(name, "__getattr__" | "__path__" | "__loader__" | "__spec__") {
+                if !matches!(name, "__getattr__" | "__loader__" | "__spec__") {
                     let getattr = m
                         .dict
                         .borrow()
@@ -79007,7 +79127,8 @@ impl Interpreter {
         // class's `self.__dict__ = state`). Inline-values state is
         // permanently cleared. A few shapes copy `d`'s contents instead
         // (another instance's dict payload, a C body, free threading).
-        if name == "__dict__" && !inst.cls().forbids_dict {
+        if name == "__dict__" && !inst.cls().forbids_dict && !Self::own_dict_descriptor(&inst.cls())
+        {
             // A module subclass inherits `module.__dict__`, a read-only
             // getset: the namespace stays mutable but the attribute itself
             // can't be reassigned (test_set_dict).
@@ -79042,33 +79163,8 @@ impl Interpreter {
             // the collector, which would count its entries twice.)
             let exact = matches!(&value, Object::Dict(_));
             let own_payload = matches!(&value, Object::Instance(i) if Rc::ptr_eq(i, inst));
-            if (exact || own_payload)
-                && !crate::gil::free_threading_enabled()
-                && !crate::capi_watchers::dicts_active()
-            {
-                if inst
-                    .dict
-                    .published()
-                    .is_some_and(|d| std::ptr::eq(d, Rc::as_ptr(&src)))
-                {
-                    return Ok(());
-                }
-                inst.ensure_gc_tracked();
-                // A dict that still guards another instance's deferred
-                // tracking (`b.__dict__ = a.__dict__`): that instance is
-                // tracked now, and the dict becomes a candidate of its
-                // own, one edge from each instance that holds it.
-                // SAFETY: only the atomic record is read (as
-                // `PyInstance::drop` reads it past a borrow).
-                let owner = unsafe { (*src.as_ptr()).take_deferred_owner() };
-                gc_trace::track_deferred_owner(owner);
-                if exact {
-                    gc_trace::track(&value);
-                }
-                if inst.adopt_dict(src.clone()) {
-                    inst.inline_values.set(false);
-                    return Ok(());
-                }
+            if (exact || own_payload) && Self::alias_instance_dict(inst, &src, &value) {
+                return Ok(());
             }
             let copied = src.borrow().clone();
             inst.ensure_gc_tracked();
@@ -79685,7 +79781,8 @@ impl Interpreter {
         // descriptor): detach the instance dict. The values are
         // dropped and the instance reverts to an empty dict; the
         // inline-values state is permanently cleared.
-        if name == "__dict__" && !inst.cls().forbids_dict {
+        if name == "__dict__" && !inst.cls().forbids_dict && !Self::own_dict_descriptor(&inst.cls())
+        {
             // Module subclasses inherit the read-only `module.__dict__`
             // getset — deletion is rejected (test_set_dict).
             if inst.cls().is_subclass_of(&builtin_types().module_) {
@@ -89410,7 +89507,7 @@ impl Interpreter {
             || depth > crate::recursion::recursion_limit()
             || (crate::recursion::probes_at(depth)
                 && stacker::remaining_stack().is_none_or(|r| r < 512 * 1024))
-            || keep.frame.code.jit_hint.lean_entries() + 1 == crate::tier2::lean_warm_at()
+            || crate::tier2::builtin_call_warms(keep.frame.code.jit_hint.lean_entries() + 1)
             || !native.enters_at(0)
             || self.recs.full()
         {
@@ -95330,6 +95427,12 @@ impl Interpreter {
                 ))
             });
         }
+        // (`PyImport_ImportModuleLevelObject`: the names are looked for
+        // among a package's submodules only, one with a `__path__`.)
+        let found = self.cache.get(&absolute).unwrap_or_else(|| leaf.clone());
+        if self.import_attr(&found, "__path__")?.is_none() {
+            return Ok(found);
+        }
         // `fromlist` arrives as a tuple from the IMPORT_NAME opcode but
         // any iterable from direct `__import__(..., fromlist=…)` calls
         // (import_.test_fromlist passes lists, tuples, and iterators).
@@ -95416,7 +95519,9 @@ impl Interpreter {
                     // `from multiprocessing import Pool` bound to a
                     // non-callable module object (`_test_multiprocessing`
                     // `WithProcessesTestPoolWorkerLifetime`).
-                    if source_attr(s.as_ref()).is_some() {
+                    if source_attr(s.as_ref()).is_some()
+                        || self.import_attr(&found, s.as_ref())?.is_some()
+                    {
                         continue;
                     }
                     let sub_name = format!("{absolute}.{s}");
@@ -95478,6 +95583,24 @@ impl Interpreter {
         // Decimal` must see the replacement, not the husk module object
         // that `import_path` first created.
         Ok(self.cache.get(&absolute).unwrap_or(leaf))
+    }
+
+    /// `getattr(module, name, None)` as an import asks it of an entry of
+    /// `sys.modules`: a plain module without a `__getattr__` answers from
+    /// its namespace alone.
+    fn import_attr(&mut self, module: &Object, name: &str) -> Result<Option<Object>, RuntimeError> {
+        if let Object::Module(m) = module {
+            let dict = m.dict.borrow();
+            let held = dict.get(&crate::object::StrKey(name)).cloned();
+            if held.is_some() || dict.get(&crate::object::StrKey("__getattr__")).is_none() {
+                return Ok(held);
+            }
+        }
+        match self.load_attr(module, name) {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if self.is_attribute_error(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// `import_path` for VM-internal machinery (`module.__repr__` reaching
@@ -95899,7 +96022,7 @@ impl Interpreter {
     /// and any iterable `__path__` — iterating a namespace package's
     /// `_NamespacePath` recalculates it (the PEP 420 dynamic-path
     /// contract; test_namespace_pkgs.DynamicPathCalculation).
-    fn module_search_path_dirs(&mut self, parent_obj: &Object) -> Option<Vec<PathBuf>> {
+    pub fn module_search_path_dirs(&mut self, parent_obj: &Object) -> Option<Vec<PathBuf>> {
         let path_obj = match parent_obj {
             Object::Module(m) => m
                 .dict
@@ -96323,29 +96446,18 @@ impl Interpreter {
             // Package directory before module file, as CPython's
             // FileFinder orders its checks.
             for dir in dirs {
-                let pkg_init = dir.join(leaf).join("__init__.py");
-                if pkg_init.is_file()
-                    && crate::import::ModuleCache::entry_case_ok(
-                        pkg_init.parent().unwrap_or(&pkg_init),
-                    )
+                let rel = std::path::Path::new(leaf);
+                if let Some((path, is_package)) = crate::import::ModuleCache::probe_source(dir, rel)
                 {
-                    return self.load_from_file(full, &pkg_init, true);
-                }
-                let module_file = dir.join(leaf).with_extension("py");
-                if module_file.is_file() && crate::import::ModuleCache::entry_case_ok(&module_file)
-                {
-                    return self.load_from_file(full, &module_file, false);
+                    return self.load_from_file(full, &path, is_package);
                 }
             }
             // Nested PEP 420 portions: `<dir>/<leaf>` directories without
             // an `__init__` under the parent's `__path__`.
             let portions: Vec<PathBuf> = dirs
                 .iter()
-                .map(|d| d.join(leaf))
-                .filter(|p| {
-                    p.is_dir()
-                        && !p.join("__init__.py").is_file()
-                        && !p.join("__init__.pyc").is_file()
+                .filter_map(|dir| {
+                    crate::import::ModuleCache::namespace_portion(dir, std::path::Path::new(leaf))
                 })
                 .collect();
             if !portions.is_empty() {
@@ -97094,6 +97206,25 @@ impl Interpreter {
                 if let Some(v) = m.dict.borrow().get(&crate::object::StrKey(name)) {
                     return Ok(v.clone());
                 }
+                // PEP 562: `from module import name` consults a module-level
+                // `__getattr__(name)` before failing, mirroring CPython's
+                // `import_from`, which falls back to `getattr(module, name)`.
+                let getattr = m
+                    .dict
+                    .borrow()
+                    .get(&DictKey(Object::from_str("__getattr__")))
+                    .cloned();
+                if let Some(getattr) = getattr {
+                    let globals = m.dict.clone();
+                    match self.call(&getattr, &[Object::from_str(name)], &[], &globals) {
+                        Ok(v) => return Ok(v),
+                        // An `AttributeError` from `__getattr__` becomes the
+                        // canonical `ImportError`, unless there's a submodule
+                        // of that name; anything else propagates.
+                        Err(e) if self.is_attribute_error(&e) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
                 // Submodule that we deferred loading: try loading it
                 // on demand. Matches CPython's `_handle_fromlist`, which
                 // only searches for one under a package (`__path__`): a
@@ -97113,24 +97244,6 @@ impl Interpreter {
                         .borrow_mut()
                         .insert(DictKey(Object::from_str(name)), sub.clone());
                     return Ok(sub);
-                }
-                // PEP 562: `from module import name` consults a module-level
-                // `__getattr__(name)` before failing, mirroring CPython's
-                // `import_from`, which falls back to `getattr(module, name)`.
-                let getattr = m
-                    .dict
-                    .borrow()
-                    .get(&DictKey(Object::from_str("__getattr__")))
-                    .cloned();
-                if let Some(getattr) = getattr {
-                    let globals = m.dict.clone();
-                    match self.call(&getattr, &[Object::from_str(name)], &[], &globals) {
-                        Ok(v) => return Ok(v),
-                        // An `AttributeError` from `__getattr__` becomes the
-                        // canonical `ImportError`; anything else propagates.
-                        Err(e) if self.is_attribute_error(&e) => {}
-                        Err(e) => return Err(e),
-                    }
                 }
                 // CPython `_PyEval_ImportFrom`: the message names the
                 // module's origin — its `__file__`, "(unknown location)"
@@ -126999,6 +127112,11 @@ assert loop(2000) == 1999000
                     ])
                     .env(CHILD, "1")
                     .env("WEAVEPY_JIT", jit)
+                    // (Below the default, so that tier 2 compiles the methods
+                    // before a hot loop asks for them: a loop compiled for
+                    // one result kind then meets a method compiled for
+                    // another.)
+                    .env("WEAVEPY_JIT_THRESHOLD", "40")
                     .status()
                     .expect("spawn scalar field update test");
                 assert!(status.success(), "scalar field update child: {status}");

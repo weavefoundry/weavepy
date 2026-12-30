@@ -502,10 +502,13 @@ struct Shape(u32);
 
 impl Shape {
     const CLOSURE: u32 = 1 << 31;
-    /// The code takes `*args`, `**kwargs` or both (and no keyword-only
-    /// parameters): its locals after the positional parameters are the
-    /// tuple of the surplus and an empty dictionary, as the code has them.
+    /// The code takes `*args`, `**kwargs` or both: its locals after its
+    /// parameters are the tuple of the surplus and an empty dictionary, as
+    /// the code has them.
     const STARS: u32 = 1 << 17;
+    /// The code has keyword-only parameters, whose locals follow the
+    /// positional ones'.
+    const KWONLY: u32 = 1 << 30;
 
     #[inline(always)]
     fn params(self) -> usize {
@@ -519,7 +522,7 @@ impl Shape {
 
     #[inline(always)]
     fn total(self) -> usize {
-        (self.0 >> 18 & 0x1fff) as usize
+        (self.0 >> 18 & 0xfff) as usize
     }
 
     #[inline(always)]
@@ -531,13 +534,63 @@ impl Shape {
     fn stars(self) -> bool {
         self.0 & Self::STARS != 0
     }
+
+    /// How many keyword-only parameters `code`, whose shape this is, has.
+    #[inline(always)]
+    fn kwonly(self, code: &CodeObject) -> usize {
+        if self.0 & Self::KWONLY != 0 {
+            code.kwonly_count as usize
+        } else {
+            0
+        }
+    }
 }
 
-/// Whether `code`'s only extended parameters are `*args` and `**kwargs`
-/// (see [`Shape::STARS`]).
+/// Whether a direct call may take `f`'s defaults for all of the
+/// keyword-only parameters of `code`, its code, from where they stand:
+/// each has one, in the parameters' order, and nothing replaced them.
 #[inline]
-fn stars_only(code: &CodeObject) -> bool {
-    (code.has_varargs || code.has_varkeywords) && code.kwonly_count == 0
+fn kwonly_defaults_stand(f: &crate::object::PyFunction, code: &CodeObject) -> bool {
+    crate::sync::release_gates() & crate::sync::RELEASE_OBSERVER_GATES == 0
+        && !f.defaults_maybe_overridden()
+        && Interpreter::kwonly_aligned(f, code)
+}
+
+/// Write another reference to the default `d` at `dst`. `shared`: another
+/// thread may count references to it at the same time.
+///
+/// # Safety
+///
+/// `dst` is a slot whose old contents need no drop.
+#[inline(always)]
+unsafe fn copy_default(d: *const Object, dst: *mut Object, shared: bool) {
+    // SAFETY: the caller's contract; the count taken is the copy's.
+    unsafe {
+        // While the gates are off this thread alone updates counts; with
+        // counts shared, a locked update.
+        if let Some(word) = (*d).strong_word() {
+            let w = &*word;
+            if shared {
+                w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                w.store(
+                    w.load(std::sync::atomic::Ordering::Relaxed) + 1,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+        }
+        let (a, b) = (d.cast::<u64>(), dst.cast::<u64>());
+        let (x, y) = (a.read(), a.add(1).read());
+        b.write(x);
+        b.add(1).write(y);
+    }
+}
+
+/// Whether a direct call binds `code`'s parameters itself: any but more
+/// keyword-only ones than a call site's keywords can name.
+#[inline]
+fn binds_in_place(code: &CodeObject) -> bool {
+    code.kwonly_count == 0 || code.arg_count + code.kwonly_count <= 15
 }
 
 /// The most arguments [`h_direct_enter`] moves.
@@ -545,20 +598,21 @@ const FAST_ARGS: usize = 8;
 
 /// Record `code`'s direct entry (`native`, its body) if a call of it binds
 /// its arguments in place (a `*args` tuple and a `**kwargs` dictionary are
-/// all it allocates) and runs the body whole from its start, and it's past
-/// the warm-up hooks only the general path runs (see [`enter`]). `packed` is
-/// the binding of [`super::direct_body`].
+/// all it allocates, see [`binds_in_place`]) and runs the body whole from
+/// its start, and it's past the warm-up hooks only the general path runs
+/// (see [`enter`]). `packed` is the binding of [`super::direct_body`].
 #[inline(never)]
 pub(super) fn note_direct(code: &CodeObject, native: &super::Native, packed: usize) {
     let hint = &code.jit_hint;
     let nlocals = code.varnames.len();
     let room = nlocals.max(native.need);
-    if (packed & super::EXTENDED_BIT as usize != 0 && !stars_only(code))
+    if !binds_in_place(code)
         || !native.chunks.is_empty()
         || !native.enters_at(0)
         || native.nlocals != nlocals
         || (code.arg_count as usize) > FAST_ARGS
         || room > 0x1fff
+        || nlocals > 0xfff
         || hint.lean_entries() <= crate::tier2::LEAN_WARM_COMPILE_THRESHOLD_CAP
         || crate::tier2_takes_calls(code)
     {
@@ -569,7 +623,16 @@ pub(super) fn note_direct(code: &CodeObject, native: &super::Native, packed: usi
         | (room as u32) << 4
         | (nlocals as u32) << 18
         | if closure { Shape::CLOSURE } else { 0 }
-        | if stars_only(code) { Shape::STARS } else { 0 };
+        | if code.has_varargs || code.has_varkeywords {
+            Shape::STARS
+        } else {
+            0
+        }
+        | if code.kwonly_count != 0 {
+            Shape::KWONLY
+        } else {
+            0
+        };
     hint.set_direct(native.func as usize, shape);
 }
 
@@ -721,7 +784,7 @@ pub(super) unsafe fn enter_fast(st: *mut State, slot: *mut Object, call: CallAt)
         }
         let has_self = !matches!(&*slot.add(1), Object::Unbound);
         let n = call.argc() + usize::from(has_self);
-        if n != shape.params() || shape.0 & (Shape::CLOSURE | Shape::STARS) != 0 {
+        if n != shape.params() || shape.0 & (Shape::CLOSURE | Shape::STARS | Shape::KWONLY) != 0 {
             return enter_more(st, slot, call, entry);
         }
         // Committed. (The native code's entry marks the other locals unbound
@@ -776,7 +839,7 @@ pub(super) const ENTER_CONV: Option<weavepy_codegen::CallConv> =
     };
 
 /// [`h_direct_enter`] for a callee `entry` with defaults to take, a closure
-/// to read, or a `*args` tuple or a `**kwargs` dictionary to make, or with
+/// to read, keyword-only parameters, or a `*args` tuple or a `**kwargs` dictionary to make, or with
 /// the wrong number of arguments, the other checks passed.
 ///
 /// # Safety
@@ -816,6 +879,10 @@ unsafe extern "C" fn enter_more(
         {
             return NOT_ENTERED;
         }
+        let kwonly = shape.kwonly(code_rc);
+        if kwonly != 0 && !kwonly_defaults_stand(&*fp, code_rc) {
+            return NOT_ENTERED;
+        }
         // (A callee with cells of its own makes them fresh below, its
         // closure's after them: see `crate::fresh_cells`.)
         let owns = shape.closure() && !code_rc.cellvars.is_empty();
@@ -834,8 +901,14 @@ unsafe extern "C" fn enter_more(
         let dst = rec.st.locals;
         let src = slot.add(2 - usize::from(has_self));
         move_args(src, dst, n.min(params));
+        let shared = crate::sync::release_gates() != 0;
+        if kwonly != 0 {
+            for (k, (_, d)) in (*fp).kw_defaults.iter().enumerate().take(kwonly) {
+                copy_default(d, dst.add(params + k), shared);
+            }
+        }
         if shape.stars() {
-            let mut at = params;
+            let mut at = params + kwonly;
             // (The surplus moves into the tuple.)
             if varargs {
                 let star = if n > params {
@@ -855,26 +928,8 @@ unsafe extern "C" fn enter_more(
         }
         if missing != 0 {
             let defaults = defaults.as_ptr().add(defaults.len() - missing);
-            let shared = crate::sync::release_gates() != 0;
             for k in 0..missing {
-                let d = defaults.add(k);
-                // While the gates are off this thread alone updates counts;
-                // with counts shared, a locked update.
-                if let Some(word) = (*d).strong_word() {
-                    let w = &*word;
-                    if shared {
-                        w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    } else {
-                        w.store(
-                            w.load(std::sync::atomic::Ordering::Relaxed) + 1,
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
-                    }
-                }
-                let (a, b) = (d.cast::<u64>(), dst.add(n + k).cast::<u64>());
-                let (x, y) = (a.read(), a.add(1).read());
-                b.write(x);
-                b.add(1).write(y);
+                copy_default(defaults.add(k), dst.add(n + k), shared);
             }
         }
         (*rec.locals).set_len(shape.total());
@@ -985,6 +1040,7 @@ pub(super) unsafe extern "C" fn h_direct_enter_kw(
             return NOT_ENTERED;
         }
         let params = shape.params();
+        let kwonly = shape.kwonly(code_rc);
         let (varargs, varkw) = (
             shape.stars() && code_rc.has_varargs,
             shape.stars() && code_rc.has_varkeywords,
@@ -1004,7 +1060,7 @@ pub(super) unsafe extern "C" fn h_direct_enter_kw(
                 }
                 collected += 1;
             } else if (nibble as usize) < direct
-                || nibble as usize >= params
+                || nibble as usize >= params + kwonly
                 || named & (1 << nibble) != 0
             {
                 return NOT_ENTERED;
@@ -1017,6 +1073,12 @@ pub(super) unsafe extern "C" fn h_direct_enter_kw(
             if named & (1 << k) == 0 && params - k > defaults.len() {
                 return NOT_ENTERED;
             }
+        }
+        if kwonly != 0
+            && named >> params != (1 << kwonly) - 1
+            && !Interpreter::kwonly_aligned(&*fp, code_rc)
+        {
+            return NOT_ENTERED;
         }
         // (A callee with cells of its own makes them fresh below, its
         // closure's after them, as `enter_more` does.)
@@ -1035,7 +1097,7 @@ pub(super) unsafe extern "C" fn h_direct_enter_kw(
         let dst = rec.st.locals;
         let src = slot.add(2 - usize::from(has_self));
         move_args(src, dst, direct);
-        let mut at = params;
+        let mut at = params + kwonly;
         // (The surplus moves into the tuple.)
         if varargs {
             let star = if n > params {
@@ -1053,20 +1115,14 @@ pub(super) unsafe extern "C" fn h_direct_enter_kw(
         for k in direct..params {
             if named & (1 << k) == 0 {
                 let d = defaults.as_ptr().add(defaults.len() - (params - k));
-                // While the gates are off this thread alone updates counts;
-                // with counts shared, a locked update.
-                if let Some(word) = (*d).strong_word() {
-                    let w = &*word;
-                    if shared {
-                        w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    } else {
-                        w.store(
-                            w.load(std::sync::atomic::Ordering::Relaxed) + 1,
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
-                    }
+                copy_default(d, dst.add(k), shared);
+            }
+        }
+        if kwonly != 0 {
+            for (k, (_, d)) in (*fp).kw_defaults.iter().enumerate().take(kwonly) {
+                if named & (1 << (params + k)) == 0 {
+                    copy_default(d, dst.add(params + k), shared);
                 }
-                std::ptr::copy_nonoverlapping(d, dst.add(k), 1);
             }
         }
         let values = src.add(n);
@@ -1176,6 +1232,9 @@ unsafe fn direct_enters(
             return false;
         }
         let params = shape.params();
+        if shape.kwonly(code_rc) != 0 && !kwonly_defaults_stand(&*fp, code_rc) {
+            return false;
+        }
         if n == params && !shape.closure() {
             return true;
         }
@@ -1206,8 +1265,9 @@ fn ctor_framed(plan: &crate::types::InstancePlan, code: &CodeObject) -> bool {
         && matches!(plan.native, crate::types::NativeKind::Plain)
         && (plan.seeds_exception_args
             || plan.store_init.load(std::sync::atomic::Ordering::Relaxed) == 2
-                // (An `__init__` with `*args` or `**kwargs` runs as no leaf.)
-                && (stars_only(code)
+                // (An `__init__` with `*args`, `**kwargs` or keyword-only
+                // parameters runs as no leaf.)
+                && (Interpreter::has_extended_params(code)
                     || code.jit_hint.pure_leaf() == Some(false) && !code.jit_hint.effect_leaf()))
 }
 
@@ -1657,7 +1717,7 @@ pub(super) unsafe fn ctor_direct_as<const TYPE_CALL: bool>(
         }
         // (Compiled callers enter it straight from here on, see
         // `ctor_enter`, once it's past the warm-up hooks.)
-        if code.jit_hint.direct_entry() == 0 && (!extended || stars_only(code)) {
+        if code.jit_hint.direct_entry() == 0 {
             let packed = missing | if cells { super::CELLS_BIT as usize } else { 0 };
             note_direct(code, native, packed);
         }
@@ -2573,7 +2633,7 @@ pub(super) unsafe fn enter(
             && !crate::tier2::jit_off_for_process()
             && !code_rc.jit_hint.is_not_jitable()
         {
-            crate::tier2::warm_compile(interp, &mut *rec.frame);
+            crate::tier2::warm_compile(interp, &mut *rec.frame, crate::tier2::Caller::Python);
         }
         // A `functools.lru_cache` miss's store goes with the activation.
         if let Some(lru) = lru {

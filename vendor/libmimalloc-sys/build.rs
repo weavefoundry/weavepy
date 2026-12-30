@@ -106,6 +106,9 @@ fn main() {
     // they're freed, not a place in a 4 MiB page for blocks of their size
     // (see README.md).
     build.define("MI_ENABLE_LARGE_PAGES", "0");
+    // (WeavePy: a process that ends doesn't give its memory back a piece at
+    // a time first; the system takes it all. See the README.)
+    build.define("MI_SKIP_COLLECT_ON_EXIT", None);
 
     if debug_enabled {
         build.define("MI_DEBUG", "3");

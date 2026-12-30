@@ -9,7 +9,7 @@
 //! order serve both layouts unchanged.
 //!
 //! Anything that needs the real `__dict__` (`vars(obj)`, a `del`, an
-//! out-of-order or thirty-first attribute, the C API, pickling) goes
+//! out-of-order or sixty-fifth attribute, the C API, pickling) goes
 //! through [`InstDict::get`] or one of its siblings, which *materializes*
 //! it: the values move into an ordinary [`DictData`] published in the
 //! instance, and the instance keeps that dictionary from then on, as
@@ -22,10 +22,59 @@ use crate::shared_value::SharedStr;
 use crate::sync::{LazyArc, Rc, RefCell};
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
-/// The most attribute names a class shares (CPython's `SHARED_KEYS_MAX_SIZE`).
-pub const SHARED_KEYS_CAP: usize = 30;
+/// The most attribute names a class shares. CPython stops at 30
+/// (`SHARED_KEYS_MAX_SIZE`), and reads a larger instance's dictionary in
+/// place; here only split values are read in line, and the parsers,
+/// consoles, and application objects that programs are built around often
+/// have more than that.
+pub const SHARED_KEYS_CAP: usize = FIRST_NAMES + MORE_NAMES;
+
+/// How many of them the table itself has room for: more go in a block of
+/// their own ([`SharedKeys::more`]), so that a class of a few pays nothing
+/// for it.
+const FIRST_NAMES: usize = 30;
+const MORE_NAMES: usize = 34;
+
+/// Room for `N` names and their Python hashes.
+struct NameSlots<const N: usize> {
+    keys: [UnsafeCell<MaybeUninit<DictKey>>; N],
+    hashes: [UnsafeCell<i64>; N],
+}
+
+impl<const N: usize> NameSlots<N> {
+    const fn empty() -> Self {
+        Self {
+            keys: [const { UnsafeCell::new(MaybeUninit::uninit()) }; N],
+            hashes: [const { UnsafeCell::new(0) }; N],
+        }
+    }
+
+    /// The first of the first `n <= N` names equal to `name`, whose Python
+    /// hash is `hash`.
+    ///
+    /// # Safety
+    ///
+    /// The first `n` are published.
+    #[inline(always)]
+    unsafe fn position(&self, n: usize, name: &str, hash: i64) -> Option<usize> {
+        // SAFETY: published slots are never written again (one that is
+        // removed leaves a table that nobody shares).
+        let hashes = unsafe { std::slice::from_raw_parts(self.hashes.as_ptr().cast::<i64>(), n) };
+        let mut i = 0;
+        while i < n {
+            if hashes[i] == hash
+                // SAFETY: as above.
+                && key_names_str(unsafe { (*self.keys[i].get()).assume_init_ref() }, name)
+            {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+}
 
 /// A class's attribute names for its split instance dictionaries, in the
 /// order its instances first assigned them.
@@ -38,9 +87,9 @@ pub struct SharedKeys {
     /// One bit per published name's Python hash (`hash & 63`): a clear
     /// bit proves a name absent without comparing any.
     filter: AtomicU64,
-    keys: [UnsafeCell<MaybeUninit<DictKey>>; SHARED_KEYS_CAP],
-    /// Each published name's Python hash.
-    hashes: [UnsafeCell<i64>; SHARED_KEYS_CAP],
+    first: NameSlots<FIRST_NAMES>,
+    /// The names after those: null until there is one.
+    more: AtomicPtr<NameSlots<MORE_NAMES>>,
     /// Tables made from this one by a deletion (see
     /// [`Self::without`]): `(n, i, table)` for the first `n` names less
     /// the `i`th. Touched only under the GIL.
@@ -81,8 +130,8 @@ impl Default for SharedKeys {
         Self {
             len: AtomicUsize::new(0),
             filter: AtomicU64::new(0),
-            keys: [const { UnsafeCell::new(MaybeUninit::uninit()) }; SHARED_KEYS_CAP],
-            hashes: [const { UnsafeCell::new(0) }; SHARED_KEYS_CAP],
+            first: NameSlots::empty(),
+            more: AtomicPtr::new(std::ptr::null_mut()),
             derived: UnsafeCell::new(Vec::new()),
             id: next_keys_id(),
         }
@@ -102,13 +151,42 @@ impl SharedKeys {
         self.len() == 0
     }
 
+    /// The places of the `i`th name and its hash.
+    ///
+    /// # Safety
+    ///
+    /// `i` is below the published length, or the caller is the writer, who
+    /// has made room for it.
+    #[inline(always)]
+    unsafe fn slot(&self, i: usize) -> (*mut MaybeUninit<DictKey>, *mut i64) {
+        if i < FIRST_NAMES {
+            return (self.first.keys[i].get(), self.first.hashes[i].get());
+        }
+        // SAFETY: made before the first name past `FIRST_NAMES` was
+        // published, and freed with the table.
+        let more = unsafe { &*self.more.load(Ordering::Acquire) };
+        let i = i - FIRST_NAMES;
+        (more.keys[i].get(), more.hashes[i].get())
+    }
+
+    /// The `i`th name's Python hash.
+    ///
+    /// # Safety
+    ///
+    /// `i` is below the published length.
+    #[inline]
+    unsafe fn hash_at(&self, i: usize) -> i64 {
+        // SAFETY: the caller's contract.
+        unsafe { *self.slot(i).1 }
+    }
+
     /// The `i`th name.
     #[inline]
     pub fn get(&self, i: usize) -> Option<&DictKey> {
         if i < self.len() {
             // SAFETY: slots below the published length are initialized
             // and never written again.
-            Some(unsafe { (*self.keys[i].get()).assume_init_ref() })
+            Some(unsafe { (*self.slot(i).0).assume_init_ref() })
         } else {
             None
         }
@@ -122,17 +200,22 @@ impl SharedKeys {
             return None;
         }
         let n = n.min(self.len());
-        // SAFETY: the first `n` slots are published, never to be written
-        // again (one that is removed leaves a table that nobody shares).
-        let hashes = unsafe { std::slice::from_raw_parts(self.hashes.as_ptr().cast::<i64>(), n) };
-        let mut i = 0;
-        while i < n {
-            if hashes[i] == hash && self.get(i).is_some_and(|k| key_names_str(k, name)) {
-                return Some(i);
-            }
-            i += 1;
+        // SAFETY: the first `n` names are published.
+        let hit = unsafe { self.first.position(n.min(FIRST_NAMES), name, hash) };
+        if hit.is_none() && n > FIRST_NAMES {
+            return self.position_in_more(n - FIRST_NAMES, name, hash);
         }
-        None
+        hit
+    }
+
+    /// [`Self::position_hashed`] among the first `n` of the names past
+    /// [`FIRST_NAMES`], which are published.
+    #[inline(never)]
+    fn position_in_more(&self, n: usize, name: &str, hash: i64) -> Option<usize> {
+        // SAFETY: as in `slot`.
+        let more = unsafe { &*self.more.load(Ordering::Acquire) };
+        // SAFETY: the caller's word.
+        unsafe { more.position(n, name, hash) }.map(|i| FIRST_NAMES + i)
     }
 
     /// How many leading names are not `name` (Python hash `hash`): its
@@ -164,17 +247,18 @@ impl SharedKeys {
         // initialized, the `i`th drops once, and the later ones move down
         // one slot each.
         unsafe {
-            self.keys[i].get_mut().assume_init_drop();
+            (*self.slot(i).0).assume_init_drop();
             for k in i + 1..n {
-                let key = self.keys[k].get_mut().assume_init_read();
-                self.keys[k - 1].get_mut().write(key);
-                *self.hashes[k - 1].get_mut() = *self.hashes[k].get_mut();
+                let ((from, hash), (to, to_hash)) = (self.slot(k), self.slot(k - 1));
+                (*to).write((*from).assume_init_read());
+                *to_hash = *hash;
             }
         }
         *self.len.get_mut() = n - 1;
         let mut filter = 0u64;
-        for h in &mut self.hashes[..n - 1] {
-            filter |= 1 << (*h.get_mut() & 63);
+        for k in 0..n - 1 {
+            // SAFETY: below the length.
+            filter |= 1 << (unsafe { self.hash_at(k) } & 63);
         }
         *self.filter.get_mut() = filter;
         // The tables derived from the old names no longer derive from these.
@@ -205,7 +289,7 @@ impl SharedKeys {
         for k in (0..n).filter(|&k| k != i) {
             let key = self.get(k).expect("a set value's name").clone();
             // SAFETY: slot `k` is published (below the length).
-            fresh.push_key(key, unsafe { *self.hashes[k].get() });
+            fresh.push_key(key, unsafe { self.hash_at(k) });
         }
         let fresh = Rc::new(fresh);
         if derived.len() < DERIVED_CAP {
@@ -220,11 +304,16 @@ impl SharedKeys {
         if n >= SHARED_KEYS_CAP {
             return None;
         }
+        if n >= FIRST_NAMES && self.more.load(Ordering::Relaxed).is_null() {
+            let more = Box::into_raw(Box::new(NameSlots::empty()));
+            self.more.store(more, Ordering::Release);
+        }
         // SAFETY: slot `n` is unpublished, so no reader can see it, and
         // the GIL serializes writers.
         unsafe {
-            (*self.keys[n].get()).write(key);
-            *self.hashes[n].get() = hash;
+            let (name, hashed) = self.slot(n);
+            (*name).write(key);
+            *hashed = hash;
         }
         self.filter.fetch_or(1 << (hash & 63), Ordering::Relaxed);
         self.len.store(n + 1, Ordering::Release);
@@ -235,10 +324,15 @@ impl SharedKeys {
 impl Drop for SharedKeys {
     fn drop(&mut self) {
         let n = *self.len.get_mut();
-        for slot in &mut self.keys[..n] {
+        for i in 0..n {
             // SAFETY: the first `n` slots are initialized, and each is
             // dropped once here.
-            unsafe { slot.get_mut().assume_init_drop() };
+            unsafe { (*self.slot(i).0).assume_init_drop() };
+        }
+        let more = *self.more.get_mut();
+        if !more.is_null() {
+            // SAFETY: made by `Box::into_raw`, and this table's alone.
+            drop(unsafe { Box::from_raw(more) });
         }
     }
 }
@@ -889,7 +983,7 @@ impl SplitValues {
         if k == at && i < n {
             // SAFETY: slot `i` is published (below the values' length,
             // which never exceeds the table's).
-            let h = unsafe { *keys.hashes[i].get() };
+            let h = unsafe { keys.hash_at(i) };
             if h == hash
                 && keys.get(i).is_some_and(|key| {
                     key_text(key) == memo.text.load(Ordering::Relaxed) || key_names_str(key, name)
@@ -1444,8 +1538,8 @@ impl InstDict {
                     // and value `i` moves out once (the vector forgets the
                     // first `n` below).
                     unsafe {
-                        let k = (*keys.keys[i].get()).assume_init_ref();
-                        (*keys.hashes[i].get(), k.clone(), src.add(i).read())
+                        let (k, h) = keys.slot(i);
+                        (*h, (*k).assume_init_ref().clone(), src.add(i).read())
                     }
                 });
                 // SAFETY: the first `n` values moved into the table; any

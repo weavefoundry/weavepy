@@ -630,6 +630,19 @@ fn with_pattern_held<R>(
 
 fn pattern_exec(args: &[Object], mode: i64) -> Option<Result<Object, RuntimeError>> {
     let a = exec_args(args)?;
+    if let Some((inst, cc, subject)) = quick_exec(a.recv, a.string) {
+        let (p, e) = clamp(a.pos, a.endpos, subject.len());
+        let found = sre_mod::exec_found(cc, subject, p, e, mode, false, |f| {
+            state_of(inst.cls_raw()).map(|st| new_match(st, a.recv, a.string, p, e, f))
+        });
+        match found {
+            Ok(None) => return Some(Ok(Object::None)),
+            Ok(Some(Some(m))) => return Some(m),
+            Err(err) => return Some(Err(err)),
+            // (Not one of these patterns after all.)
+            Ok(Some(None)) => {}
+        }
+    }
     // (A str subclass's instance is matched over its payload, as `_sre`
     // reads any str's buffer; the match keeps the instance, which
     // `Match.string` returns.)
@@ -643,6 +656,87 @@ fn pattern_exec(args: &[Object], mode: i64) -> Option<Result<Object, RuntimeErro
             })?
             .unwrap_or(Ok(Object::None))
     })
+}
+
+/// Whether a call of `match` or `fullmatch` on `recv` with `args` finds
+/// nothing, as the characters at the position tell (see
+/// [`CompiledCode::refuses`]): asked ahead of the call, for the cost of a few
+/// reads. `false` for anything else, a subject that isn't ASCII or bytes
+/// among it.
+#[inline(always)]
+pub(crate) fn refuses(recv: &Object, args: &[Object]) -> bool {
+    let (string, pos) = match args {
+        [s] => (s, 0),
+        [s, Object::Int(pos)] => (s, *pos),
+        _ => return false,
+    };
+    quick_exec(recv, string).is_some_and(|(_, cc, subject)| {
+        // (A negative position is the start.)
+        let pos = pos.max(0) as usize;
+        pos < subject.len() && cc.refuses(subject, pos)
+    })
+}
+
+/// The instance and code of the pattern `recv` and the code units of
+/// `string`, for the commonest of each: a pattern of the first
+/// interpreter's, and an ASCII `str` or a `bytes` where it takes one. A few
+/// reads, where [`with_pattern`] and [`Subject::new`] serve every kind.
+#[inline(always)]
+fn quick_exec<'a>(
+    recv: &'a Object,
+    string: &'a Object,
+) -> Option<(&'a PyInstance, &'static CompiledCode, &'a [u8])> {
+    let (subject, is_str) = match string {
+        Object::Str(s) if SharedStr::is_ascii(s) => (s.as_bytes(), true),
+        Object::Bytes(b) => (&b[..], false),
+        _ => return None,
+    };
+    let Object::Instance(inst) = recv else {
+        return None;
+    };
+    let word = PATTERN_LAYOUT.load(std::sync::atomic::Ordering::Relaxed);
+    if word == 0 || crate::gil::free_threading_enabled() {
+        return None;
+    }
+    // SAFETY: a read of one slot that runs no code; the layout names
+    // `PATTERN_SLOTS`, a value for each.
+    let code =
+        unsafe { &*std::ptr::from_ref(inst.slots.peek()?.first_for_layout(word)?).add(P_CODE) };
+    let Object::Int(h) = code else {
+        return None;
+    };
+    let cc = sre_mod::compiled(*h)?;
+    (cc.is_str != Some(!is_str)).then_some((&**inst, cc, subject))
+}
+
+/// The word of the slot layout that the first interpreter's patterns have
+/// (see `SlotStorage::first_for_layout`), which is never freed; `0` before
+/// there is one. (Another interpreter's patterns have their own, and their
+/// calls take the ordinary way.)
+static PATTERN_LAYOUT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Keep `layout` as [`PATTERN_LAYOUT`] if it's the first.
+fn note_pattern_layout(layout: &SharedSlice<DictKey>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let word = SharedSlice::word(layout);
+    if PATTERN_LAYOUT
+        .compare_exchange(0, word, Relaxed, Relaxed)
+        .is_ok()
+    {
+        std::mem::forget(layout.clone());
+    }
+}
+
+/// The builtins [`refuses`] speaks for, by their leaf halves.
+pub(crate) fn asks_first(fast: Fast) -> bool {
+    [
+        pattern_match as Fast,
+        pattern_match_test,
+        pattern_fullmatch,
+        pattern_fullmatch_test,
+    ]
+    .iter()
+    .any(|&f| std::ptr::eq(f as *const (), fast as *const ()))
 }
 
 /// A pattern's `pattern` and `flags` slots, read in place.
@@ -745,14 +839,20 @@ fn pattern_eq(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
 /// a match, `None` where it doesn't, with no match object built.
 fn pattern_test(args: &[Object], mode: i64) -> Option<Result<Object, RuntimeError>> {
     let a = exec_args(args)?;
+    let answer = |found: Option<()>| match found {
+        Some(()) => Object::Bool(true),
+        None => Object::None,
+    };
+    if let Some((_, cc, subject)) = quick_exec(a.recv, a.string) {
+        let (p, e) = clamp(a.pos, a.endpos, subject.len());
+        let found = sre_mod::exec_found(cc, subject, p, e, mode, false, |_| ());
+        return Some(found.map(answer));
+    }
     let units = sliced_subject(a.string);
     with_pattern(a.recv, units, |_, cc, _| {
         let subject = Subject::new(units)?;
         let (p, e) = clamp(a.pos, a.endpos, subject.len());
-        Ok(match subject.exec(cc, p, e, mode, false, |_| ())? {
-            Some(()) => Object::Bool(true),
-            None => Object::None,
-        })
+        Ok(answer(subject.exec(cc, p, e, mode, false, |_| ())?))
     })
 }
 
@@ -1797,6 +1897,7 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
         templates: parking_lot::Mutex::new(HashMap::new()),
         hash_fn: std::sync::OnceLock::new(),
     });
+    note_pattern_layout(&state.pattern_layout);
     for cls in [pattern, matchc, scanner] {
         let _ = cls
             .native_ext

@@ -1183,6 +1183,11 @@ fn import_size_budget(code: &CodeObject, admit_at: u32) -> u32 {
 /// small method) is shorter.
 const LARGE_BODY: usize = 256;
 
+/// Whether `code` is one of the bodies [`size_budget`] holds back.
+pub(crate) fn is_large(code: &CodeObject) -> bool {
+    code.instructions.len() > LARGE_BODY
+}
+
 /// The work (calls and loop iterations) a large body needs for each
 /// instruction past [`LARGE_BODY`].
 const WORK_PER_INSTRUCTION: u32 = 16;
@@ -1241,6 +1246,47 @@ fn loop_free_calls(threshold: u32) -> u32 {
     }
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     u32::try_from(analysis_knob(&V, "WEAVEPY_T2_CALLS", 72)).unwrap_or(u32::MAX)
+}
+
+/// Who called a body that has got warm: Python code, or a built-in that
+/// calls back (`sorted`'s key, `reduce`'s function).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Caller {
+    Python,
+    Builtin,
+}
+
+/// Whether tier 2 analyzes `code`, a loop-free body, only when a hot loop
+/// calls it (see [`want`]), or a built-in does, over and over: whatever else
+/// calls it, the frame JIT does as well by it or better, and nine in ten of
+/// these analyses ended in a rejection (`yaml.safe_load` of a small file,
+/// twenty times over, spent a tenth of its time on them). Not a body that
+/// calls itself, whose calls are then native, nor a pure leaf, whose
+/// analysis is short and mostly succeeds. A `threshold` below the default
+/// asks for compiles sooner, and gets them.
+fn on_demand(code: &CodeObject, threshold: u32) -> bool {
+    use weavepy_compiler::OpCode;
+    threshold >= DEFAULT_THRESHOLD
+        && code.jit_hint.loop_free(code)
+        && !super::code_is_pure_leaf(code)
+        && !code.instructions.iter().any(|ins| {
+            ins.op == OpCode::LoadGlobal
+                && code
+                    .names
+                    .get(ins.arg as usize)
+                    .is_some_and(|n| *n == code.name)
+        })
+}
+
+/// Whether a built-in's call that is `code`'s `n`th lean one looks at
+/// compiling it for tier 2 (see [`warm_compile`]): the calls of Python code
+/// may have passed the ordinary checkpoint.
+#[inline]
+pub(crate) fn builtin_call_warms(n: u32) -> bool {
+    /// The intervals of calls after which it no longer asks.
+    const INTERVALS: u32 = 8;
+    let at = lean_warm_at();
+    n <= at.saturating_mul(INTERVALS) && n.is_multiple_of(at)
 }
 
 /// A tuning knob of the analysis budget, read once from the environment.
@@ -2155,7 +2201,8 @@ impl JitState {
             // its work pays for twice as much (the carving found so far
             // is kept); for any other the verdict stands (see
             // `analysis_due_at`).
-            if short && res.is_err() && waits_for_budget(e, code) {
+            // (Not a generator, as for one that missed, below.)
+            if short && res.is_err() && !code.is_generator && waits_for_budget(e, code) {
                 e.analysis_floor = budget.saturating_mul(2);
                 e.carved = carved;
                 if let Some(prev) = predecessor {
@@ -2376,7 +2423,11 @@ impl JitState {
                 if crate::hot_gates::env_flags::jit_trace() {
                     eprintln!("jit reject {:?} (entry pc {entry_pc}): {v:?}", code.name);
                 }
-                if matches!(v, weavepy_jit::JitVerdict::ProbeMiss(_)) {
+                // (A generator's loop that missed ends the matter: while one may
+                // yet compile, each resume takes the general way, and the
+                // frame JIT's steps cost a fraction of that.)
+                let ends = code.is_generator && entry_pc != 0;
+                if matches!(v, weavepy_jit::JitVerdict::ProbeMiss(_)) && !ends {
                     // RFC 0073 WS1 — retriable: stay Cold, charge this
                     // entry pc so only *other* entries re-attempt.
                     if let Some(entry) = self.cache.get_mut(&key) {
@@ -5543,7 +5594,10 @@ pub(crate) fn note_backedge(code: &Rc<CodeObject>) -> bool {
 /// would cost more than the body), but a native caller can still take
 /// the direct call lanes into the compiled form, and those resolve only
 /// once the code has been compiled. Called on the lean path's threshold.
-pub(crate) fn warm_compile(interp: &mut super::Interpreter, frame: &mut super::Frame) {
+///
+/// `by` says who called: most loop-free bodies compile only once a loop
+/// asks for them (see [`on_demand`]).
+pub(crate) fn warm_compile(interp: &mut super::Interpreter, frame: &mut super::Frame, by: Caller) {
     let phase = compilation_phase();
     if frame.code.jit_hint.is_not_jitable() || jit_off_for_process() {
         return;
@@ -5568,6 +5622,9 @@ pub(crate) fn warm_compile(interp: &mut super::Interpreter, frame: &mut super::F
         let st = &mut *st;
         let entry = cache_entry(&mut st.cache, &mut st.sweep_at, &frame.code);
         if matches!(entry.tier, Tier::Cold) {
+            if !entry.wanted && by == Caller::Python && on_demand(&frame.code, threshold) {
+                return;
+            }
             // A loop-free body gains nothing from native code until
             // compiled callers exist to take its direct lanes, while
             // compiling one during start-up or an import costs time and
@@ -20742,7 +20799,7 @@ pub(crate) fn with_before_loops(code: &CodeObject) -> bool {
 /// Whether `code` is a large body tier 2 hasn't analyzed and won't until
 /// its work reaches [`size_budget`].
 pub(crate) fn waits_for_size(code: &CodeObject) -> bool {
-    if code.instructions.len() <= LARGE_BODY {
+    if !is_large(code) {
         return false;
     }
     JIT.with(|cell| {

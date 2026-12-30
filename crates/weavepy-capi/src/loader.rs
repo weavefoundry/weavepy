@@ -561,7 +561,7 @@ pub enum Found {
 /// the module `<leaf>`, and for an extension before a source: one directory's
 /// source hides the extensions of those after it.
 pub fn find_extension_on_path(
-    interp: &weavepy_vm::Interpreter,
+    interp: &mut weavepy_vm::Interpreter,
     module_name: &str,
 ) -> Option<Found> {
     use weavepy_vm::import::dir_listing;
@@ -585,12 +585,22 @@ pub fn find_extension_on_path(
             .find(|p| p.is_file())
     };
     let mut nested = false;
-    for dir in interp.module_cache().search_dirs() {
-        let dir = if parent.is_empty() {
-            dir
-        } else {
-            dir.join(&parent)
-        };
+    // A loaded package's own `__path__` says where its submodules are; the
+    // places a package of that name would have on `sys.path` stand in for
+    // one that has none.
+    let package = module_name
+        .rsplit_once('.')
+        .and_then(|(name, _)| interp.module_cache().get(name))
+        .and_then(|package| interp.module_search_path_dirs(&package))
+        .filter(|dirs| !dirs.is_empty());
+    let dirs = package.unwrap_or_else(|| {
+        let mut dirs = interp.module_cache().search_dirs();
+        if !parent.is_empty() {
+            dirs.iter_mut().for_each(|dir| dir.push(&parent));
+        }
+        dirs
+    });
+    for dir in dirs {
         let Some(names) = dir_listing(&dir) else {
             continue;
         };

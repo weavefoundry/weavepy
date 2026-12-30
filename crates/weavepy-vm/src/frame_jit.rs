@@ -14929,6 +14929,13 @@ unsafe extern "C" fn h_store_attr(
             // (the plain lanes below each proved again that they don't
             // apply, some 180 instructions a store).
             Object::Instance(inst) if inst.cls_raw().setattr_known_overridden() => 1,
+            // A copy's attributes, all at once (`new.__dict__ = d`).
+            Object::Instance(inst)
+                if Interpreter::leaf_new_dict_store(code, inst, name, &*slot) =>
+            {
+                crate::drop_hot_at(slot);
+                0
+            }
             Object::Instance(inst) => u32::from(!Interpreter::leaf_attr_store_any(
                 code,
                 inst,
@@ -31768,6 +31775,44 @@ unsafe extern "C" fn h_site_next(st: *mut State, site: *const CallSite) -> u32 {
             return call_status(st, c, 0);
         }
         h_site_leaf(st, site)
+    }
+}
+
+/// `CALL` of a compiled pattern's `match` or `fullmatch` (see
+/// [`h_site_leaf`]), as a method or held in a local: `None` in place where
+/// the characters at the position rule a match out, which is how most of a
+/// lexer's calls end (pygments' go through a list of patterns at each
+/// token); anything else goes on to `h_site_leaf`.
+unsafe extern "C" fn h_site_match(st: *mut State, site: *const CallSite) -> u32 {
+    // SAFETY: as `h_site_leaf`'s; a `CALL` has `argc + 2` operands.
+    unsafe {
+        let c = &*site;
+        let argc = c.argc as usize;
+        let start = (*st).stack.add(c.len as usize - argc - 2);
+        let ours = |f: &Object| {
+            let f_of = (*c.site.cast::<BuiltinSite>()).f;
+            matches!(f, Object::Builtin(b) if std::ptr::eq(Rc::as_ptr(b), f_of))
+        };
+        let recv = match (&*start, &*start.add(1)) {
+            (Object::BoundMethod(m), Object::Unbound)
+                if !m.redispatch_descriptor && ours(&m.function) =>
+            {
+                &m.receiver
+            }
+            (f, recv) if ours(f) => recv,
+            _ => return h_site_leaf(st, site),
+        };
+        let args = std::slice::from_raw_parts(start.add(2), argc);
+        if (*st).sw.is_null() || !crate::stdlib::sre_objects::refuses(recv, args) {
+            return h_site_leaf(st, site);
+        }
+        if c.last != NO_LAST {
+            (*st).last = c.last as usize;
+        }
+        crate::release_operands(&*(*st).interp, start, argc + 2);
+        start.write(Object::None);
+        (*st).len = c.len as usize - argc - 1;
+        call_status(st, c, 0)
     }
 }
 
@@ -49342,6 +49387,13 @@ impl<'a> Lower<'a> {
                     && std::ptr::eq(fast as *const (), crate::seqiter::next_fast as *const ()) =>
             {
                 h_site_next as *const () as usize
+            }
+            Some(LeafKind::Fast(fast))
+                if in_core
+                    && matches!(argc, 1 | 2)
+                    && crate::stdlib::sre_objects::asks_first(fast) =>
+            {
+                h_site_match as *const () as usize
             }
             Some(LeafKind::Fast(fast))
                 if in_core

@@ -140,6 +140,9 @@ const MAX_DEPTH: u32 = 200_000;
 // ---------------------------------------------------------------------------
 
 pub(crate) struct CompiledCode {
+    /// What a match at a position needs there, where that is known: worked
+    /// out at the first one asked for.
+    start: std::sync::OnceLock<Option<StartGate>>,
     pub(crate) code: Vec<u32>,
     pub(crate) groups: usize,
     /// Per code position, the index in `tables` of the Latin-1 membership
@@ -219,6 +222,33 @@ pub(crate) struct CompiledCode {
     /// match is then the subject starting with one and ending with the
     /// other (see [`dotall_shape`]).
     shape: Option<DotallShape>,
+}
+
+impl CompiledCode {
+    /// Whether no match can begin at `pos`, where `subject` has a character,
+    /// for the characters there and before it (see [`StartGate`]).
+    #[inline(always)]
+    pub(crate) fn refuses<C: SreChar>(&self, subject: &[C], pos: usize) -> bool {
+        match self.start.get() {
+            Some(gate) => gate.as_ref().is_some_and(|g| g.refuses(subject, pos)),
+            None => self.make_gate().is_some_and(|g| g.refuses(subject, pos)),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn make_gate(&self) -> Option<&StartGate> {
+        let make = || {
+            start_gate(
+                &self.code,
+                &self.table_of,
+                &self.tables,
+                &self.quick_of,
+                &self.quick_tables,
+            )
+        };
+        self.start.get_or_init(make).as_ref()
+    }
 }
 
 /// See [`CompiledCode::shape`].
@@ -356,6 +386,7 @@ pub(crate) fn register_code(code: Vec<u32>, groups: usize, is_str: Option<bool>)
     let prefix_finder = prefix_finder(&code);
     let shape = dotall_shape(&code, groups);
     let cc: &'static CompiledCode = Box::leak(Box::new(CompiledCode {
+        start: std::sync::OnceLock::new(),
         code,
         groups,
         table_of,
@@ -1154,6 +1185,92 @@ fn alternative_reqs(code: &[u32], quick_of: &[u32]) -> (Vec<u32>, Vec<(u32, u32)
     (alt_of, ranges, reqs)
 }
 
+/// What the characters around a position must be for a match to begin
+/// there, as Latin-1 tables: the one at it, when there is one, and the one
+/// before it. Both may take in characters no match begins at; a match never
+/// begins at one they leave out. Most calls of `match` in a lexer, which
+/// tries one pattern after another, end here (see [`start_gate`]).
+struct StartGate {
+    here: [u64; 4],
+    prev: [u64; 4],
+    /// Whether a match can begin at the subject's start.
+    at_beginning: bool,
+}
+
+impl StartGate {
+    /// Whether no match begins at `pos`, where `subject` has a character.
+    #[inline(always)]
+    fn refuses<C: SreChar>(&self, subject: &[C], pos: usize) -> bool {
+        let out = |t: &[u64; 4], c: C| {
+            let c = cu(c);
+            c < 256 && t[(c >> 6) as usize] & (1 << (c & 63)) == 0
+        };
+        out(&self.here, subject[pos])
+            || match pos.checked_sub(1) {
+                Some(before) => out(&self.prev, subject[before]),
+                None => !self.at_beginning,
+            }
+    }
+}
+
+/// The [`StartGate`] of `code`, unless any character would pass it: what the
+/// pattern may start with (see [`may_start`]), and the tests ahead of that
+/// which look at the character before (`^`, `(?<!\w)`).
+fn start_gate(
+    code: &[u32],
+    table_of: &[u32],
+    tables: &[[u64; 4]],
+    quick_of: &[u32],
+    quick_tables: &[QuickTable],
+) -> Option<StartGate> {
+    let any = [u64::MAX; 4];
+    let body = match code.first()? {
+        &OP_INFO => 1 + *code.get(1)? as usize,
+        _ => 0,
+    };
+    let mut g = StartGate {
+        here: may_start(code, table_of, tables, body, 0).unwrap_or(any),
+        prev: any,
+        at_beginning: true,
+    };
+    let mut pos = body;
+    loop {
+        // What the test here leaves of `prev`.
+        let mut only = any;
+        match code.get(pos) {
+            Some(&OP_MARK) => pos += 2,
+            Some(&OP_AT) => {
+                match code.get(pos + 1) {
+                    Some(&(AT_BEGINNING | AT_BEGINNING_STRING)) => only = [0; 4],
+                    Some(&AT_BEGINNING_LINE) => only = [1 << b'\n', 0, 0, 0],
+                    _ => {}
+                }
+                pos += 2;
+            }
+            Some(&kind @ (OP_ASSERT | OP_ASSERT_NOT)) => {
+                let (Some(&skip), Some(&back)) = (code.get(pos + 1), code.get(pos + 2)) else {
+                    break;
+                };
+                let q = quick_of
+                    .get(pos + 3)
+                    .and_then(|&q| quick_tables.get(q as usize));
+                // (As in `alt_gates`: with no character before, it fails.)
+                if let (1, Some(q)) = (back, q.filter(|q| q.exact && q.end_only)) {
+                    let negate = kind == OP_ASSERT_NOT;
+                    only = q.chars.map(|c| if negate { !c } else { c });
+                    g.at_beginning &= negate;
+                }
+                pos += 1 + (skip as usize).max(1);
+            }
+            _ => break,
+        }
+        for (p, o) in g.prev.iter_mut().zip(only) {
+            *p &= o;
+        }
+    }
+    (g.here != any || g.prev != any || !g.at_beginning).then_some(g)
+}
+
 /// The bytes of a membership table that holds at most three, which a
 /// search over a byte subject finds with `memchr`.
 #[derive(Clone, Copy)]
@@ -1756,6 +1873,13 @@ struct RepeatCtx {
     pattern: usize,
     last_ptr: isize,
     prev: Option<usize>,
+    /// Whether [`Matcher::max_until_recursive`] is driving this repeat (the
+    /// iterative driver bailed because the greedy maximum needs
+    /// backtracking, or its body captures): the body's flow-back to its
+    /// `MAX_UNTIL` is then the next recursive step, not a fresh repeat. (Kept
+    /// here, not for the innermost repeat alone: the tail of a repeat inside
+    /// this one's body runs on into this one's `MAX_UNTIL`.)
+    recursing: bool,
 }
 
 /// The matcher's capture marks: inline for up to 16 groups.
@@ -1831,12 +1955,6 @@ struct Matcher<'a, C: SreChar> {
     /// `"(?:[^\\"]|\\.)*"`) don't blow the recursion guard. Saved/restored
     /// across nested drivers so the innermost active body owns the signal.
     repeat_stop: Option<(usize, usize)>,
-    /// Set while the *recursive* fallback ([`Matcher::max_until_recursive`]) is
-    /// driving a repeat (the iterative driver bailed because the greedy maximum
-    /// needs backtracking). It routes the body's flow-back to that op into the
-    /// recursive per-repetition step instead of re-engaging the iterative
-    /// driver. Saved/restored so it nests with `repeat_stop`.
-    repeat_recur: Option<(usize, usize)>,
     /// What the current search has cost so far, for the prefilter's
     /// accounting: match attempts that failed, and positions stepped
     /// over one test at a time.
@@ -1957,7 +2075,6 @@ impl<'a, C: SreChar> Matcher<'a, C> {
             cur_repeat: None,
             depth: 0,
             repeat_stop: None,
-            repeat_recur: None,
             tries: 0,
             steps: 0,
             scan_from: 0,
@@ -2123,7 +2240,6 @@ impl<'a, C: SreChar> Matcher<'a, C> {
         // inside `http.cookies`' outer `(... )?`). Each is restored before we
         // leave so the enclosing driver keeps owning its own flow-back.
         let saved_stop = self.repeat_stop;
-        let saved_recur = self.repeat_recur;
 
         // Greedy phase: match the body repeatedly, looping rather than
         // recursing. `repeat_stop` makes a body iteration that flows back to
@@ -2177,7 +2293,6 @@ impl<'a, C: SreChar> Matcher<'a, C> {
                             Ok(c) => c != 0,
                             Err(e) => {
                                 self.repeat_stop = saved_stop;
-                                self.repeat_recur = saved_recur;
                                 return Err(e);
                             }
                         }
@@ -2202,7 +2317,6 @@ impl<'a, C: SreChar> Matcher<'a, C> {
                     Ok(v) => v,
                     Err(e) => {
                         self.repeat_stop = saved_stop;
-                        self.repeat_recur = saved_recur;
                         return Err(e);
                     }
                 };
@@ -2243,7 +2357,7 @@ impl<'a, C: SreChar> Matcher<'a, C> {
         // Greedy maximum didn't yield a match: every remaining possibility
         // requires backtracking. Reset to the entry state and replay through
         // the recursive engine, preserving its exact semantics (and its stack
-        // behaviour) for these non-greedy paths. `repeat_recur` makes the
+        // behaviour) for these non-greedy paths. `recursing` makes the
         // body's flow-back to this op take the recursive step (the op dispatch)
         // rather than re-engaging the iterative driver.
         self.restore(&init);
@@ -2251,9 +2365,9 @@ impl<'a, C: SreChar> Matcher<'a, C> {
         self.repeats[idx].last_ptr = saved_last;
         self.cur_repeat = Some(idx);
         self.ptr = ptr0;
-        self.repeat_recur = Some((op_pos, idx));
+        self.repeats[idx].recursing = true;
         let r = self.max_until_recursive(idx, ptr0, pat, toplevel);
-        self.repeat_recur = saved_recur;
+        self.repeats[idx].recursing = false;
         r
     }
 
@@ -3302,6 +3416,7 @@ impl<'a, C: SreChar> Matcher<'a, C> {
                         pattern: pat,
                         last_ptr: -1,
                         prev: self.cur_repeat,
+                        recursing: false,
                     };
                     let idx = self.repeats.len();
                     self.repeats.push(rep);
@@ -3325,8 +3440,7 @@ impl<'a, C: SreChar> Matcher<'a, C> {
                         .ok_or_else(|| runtime_error("internal: MAX_UNTIL without REPEAT"))?;
                     // (1) The active iterative driver's body just completed one
                     // iteration (flowed back to its own op): report it without
-                    // recursing. Checked first so it wins even when this op also
-                    // carries a stale `repeat_recur` from an outer fallback.
+                    // recursing.
                     if self.repeat_stop == Some((op_pos, idx)) {
                         self.ptr = ptr;
                         return Ok(true);
@@ -3334,17 +3448,16 @@ impl<'a, C: SreChar> Matcher<'a, C> {
                     // (2) This op is being driven by the recursive fallback
                     // (its iterative driver bailed): run the per-repetition
                     // recursive step so backtracking semantics are unchanged.
-                    if self.repeat_recur == Some((op_pos, idx)) {
+                    if self.repeats[idx].recursing {
                         return self.max_until_recursive(idx, ptr, pat, toplevel);
                     }
                     // (3) Fresh repeat. A capturing body needs the recursive
                     // engine's per-repetition mark snapshots, so route it there
-                    // (via `repeat_recur`, exactly as the iterative bail does).
+                    // (via `recursing`, exactly as the iterative bail does).
                     if self.repeat_body_has_mark(idx) {
-                        let saved_recur = self.repeat_recur;
-                        self.repeat_recur = Some((op_pos, idx));
+                        self.repeats[idx].recursing = true;
                         let r = self.max_until_recursive(idx, ptr, pat, toplevel);
-                        self.repeat_recur = saved_recur;
+                        self.repeats[idx].recursing = false;
                         return r;
                     }
                     // Non-capturing body: drive it iteratively so recursion
@@ -3411,6 +3524,7 @@ impl<'a, C: SreChar> Matcher<'a, C> {
                         pattern: usize::MAX,
                         last_ptr: -1,
                         prev: self.cur_repeat,
+                        recursing: false,
                     };
                     let idx = self.repeats.len();
                     self.repeats.push(rep);
@@ -4942,6 +5056,11 @@ pub(crate) fn exec_found<C: SreChar, R>(
     if pos > endpos {
         return Ok(None);
     }
+    // (Checked in debug builds against the matcher itself.)
+    let refused = mode != 0 && pos < endpos && cc.refuses(subject, pos);
+    if refused && !cfg!(debug_assertions) {
+        return Ok(None);
+    }
     // `(?s:A.*B)\Z` (see `dotall_shape`): the rest of the subject, if it
     // starts with `A` and ends with `B`. A search with an `A` may start
     // further on: the matcher's. (Never empty, so a match that must
@@ -4996,6 +5115,7 @@ pub(crate) fn exec_found<C: SreChar, R>(
     if !ok {
         return Ok(None);
     }
+    debug_assert!(!refused, "a match at {pos}, which the start gate refuses");
     Ok(Some(f(&Found {
         start: mstart,
         end: m.ptr,
