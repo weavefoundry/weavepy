@@ -19,6 +19,9 @@ use crate::object::{BuiltinFn, DictData, DictKey, LazyIterKind, Object, PyIterat
 use crate::types::{PyInstance, TypeObject};
 use crate::{Interpreter, LeafKind};
 
+mod quiet;
+pub(crate) use quiet::{cursor_step, dies_quietly, drops_quietly, steps_quietly};
+
 /// Which builtin adapter type a class is (or derives from).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SeqType {
@@ -307,11 +310,40 @@ impl Interpreter {
         None
     }
 
-    /// [`Self::lazy_core_next`] of an adapter's source, itself an adapter,
-    /// out of line.
+    /// The step of a `map` whose source gives its next item only by its
+    /// own step (an `enumerate`, another adapter), where neither runs code:
+    /// the item taken, and put back ahead of the source for a call that
+    /// declines after all.
+    #[cfg(feature = "jit")]
     #[inline(never)]
-    fn nested_core_next(&self, l: &Rc<PyLazyIter>) -> Option<Option<Object>> {
-        self.lazy_core_next(l)
+    fn map_taken_step(&self, func: &Object, src: &mut Object) -> Option<Option<Object>> {
+        let Some(v) = self.quiet_step(src)? else {
+            return Some(None);
+        };
+        match self.pure_callback_fn(func, std::slice::from_ref(&v), true) {
+            Some(r) => {
+                self.release_item(v);
+                Some(Some(r))
+            }
+            None => {
+                put_ahead(src, v);
+                None
+            }
+        }
+    }
+
+    /// [`Self::map_taken_step`] of `l`, a `map` over one source, for a
+    /// compiled loop: `None` where the general step goes on.
+    #[cfg(feature = "jit")]
+    pub(crate) fn map_settled_step(&self, l: &PyLazyIter) -> Option<Option<Object>> {
+        // SAFETY: nothing the step runs reaches the adapter.
+        let LazyIterKind::Map { func, iters, .. } = unsafe { l.state.peek_mut() }? else {
+            return None;
+        };
+        match iters.as_mut_slice() {
+            [src] if self.callback_settled(func) => self.map_taken_step(func, src),
+            _ => None,
+        }
     }
 
     /// Whether [`Self::pure_callback`] is likely to take every item of an
@@ -328,40 +360,10 @@ impl Interpreter {
             // SAFETY: a function's code is only replaced under the GIL, and
             // the reference ends here.
             Object::Function(f) => crate::code_is_pure_leaf(unsafe { &*f.code.as_ptr() }),
+            // (`map(type, xs)`, `map(tuple, enumerate(xs))`.)
+            Object::Type(t) => t.flags.is_builtin,
             _ => false,
         }
-    }
-
-    /// The step of an `islice` or `chain` that the plain state machines
-    /// don't take: over an adapter of its own whose step runs no code
-    /// (`islice(map(f, xs), 0, None, 2)`, nothing to skip and the stop not
-    /// reached), or over a Python iterator (see [`Self::lazy_python_item`]).
-    #[inline(never)]
-    fn lazy_wrapped_item(&self, l: &Rc<PyLazyIter>) -> Option<Option<Object>> {
-        // SAFETY: the source's step runs no code that could reach the
-        // adapter; the view ends with this call.
-        if let Some(LazyIterKind::Islice {
-            source: Object::LazyIter(inner),
-            next_idx,
-            pos,
-            stop,
-            step,
-            done: false,
-        }) = unsafe { l.state.peek_mut() }
-        {
-            if pos != next_idx || stop.is_some_and(|s| *pos >= s) {
-                return None;
-            }
-            // (Its end is the general step's, which lets the source go.)
-            let v = self.nested_core_next(inner)??;
-            *pos += 1;
-            *next_idx = next_idx.saturating_add(*step);
-            if let Some(s) = *stop {
-                *next_idx = (*next_idx).min(s);
-            }
-            return Some(Some(v));
-        }
-        self.lazy_python_item(l).map(Some)
     }
 
     /// The next item of an `islice` over an instance that iterates by a
@@ -1245,6 +1247,9 @@ impl Interpreter {
             Some(LazyIterKind::Filter { .. }) => true,
             _ => false,
         };
+        if self.quiet_drain(l, out) {
+            return Ok(true);
+        }
         // `map(f, xs)` of a leaf builtin over a list's, tuple's or range's
         // own cursor (`list(map(len, words))`), the commonest drain: taken
         // ahead of the other kinds' checks, and ended at the cursor's end
@@ -1582,6 +1587,12 @@ impl Interpreter {
                             }
                             return Ok(false);
                         }
+                        // Any other adapter's items, as far as they run no
+                        // code.
+                        Some(LazyIterKind::Chain {
+                            active: Some(Object::LazyIter(inner)),
+                            ..
+                        }) if self.quiet_source_drain(l, &inner.clone(), out) => continue,
                         _ => {
                             if chain_drain(l, out) {
                                 return Ok(true);
@@ -5266,7 +5277,6 @@ fn nested_pure_next(l: &Rc<PyLazyIter>) -> Option<Option<Object>> {
 /// one already there, emptied by the step that took `v`, is refilled, so
 /// the wrappers never nest), which gives `v` and then the source's own
 /// steps, their end as it is.
-#[cfg(feature = "jit")]
 fn put_ahead(src: &mut Object, v: Object) {
     if let Object::LazyIter(w) = &*src {
         if let LazyIterKind::Ahead {
@@ -5282,6 +5292,24 @@ fn put_ahead(src: &mut Object, v: Object) {
         item: Some(v),
         rest,
     });
+}
+
+/// [`put_ahead`] for the one source of `l`, a `map`, a `filter` or a
+/// `filterfalse`.
+#[cfg(feature = "jit")]
+#[inline(never)]
+pub(crate) fn map_put_back(l: &PyLazyIter, v: Object) {
+    match &mut *l.state.borrow_mut() {
+        LazyIterKind::Map { iters, .. } => {
+            if let Some(src) = iters.first_mut() {
+                put_ahead(src, v);
+            }
+        }
+        LazyIterKind::Filter { source, .. } | LazyIterKind::FilterFalse { source, .. } => {
+            put_ahead(source, v);
+        }
+        _ => {}
+    }
 }
 
 /// `src`, an adapter's source, past a [`LazyIterKind::Ahead`] whose item
@@ -5345,14 +5373,15 @@ pub(crate) fn callback_runs_code(func: &Object) -> bool {
             Object::Function(f) => f,
             _ => return false,
         },
-        // (Its class's Python `__call__`, whose verdict decides it.)
-        Object::Instance(_) => return !pure_callback_maybe(func),
+        // (Its class's Python `__call__`, whose verdict decides it; a class's
+        // Python `__new__`.)
+        Object::Instance(_) | Object::Type(_) => return !pure_callback_maybe(func),
         _ => return false,
     };
     // SAFETY: a function's code is only replaced under the GIL, and the
     // reference ends here.
     let code = unsafe { &*f.code.as_ptr() };
-    code.jit_hint.pure_leaf() == Some(false) && !pure_callback_maybe(func)
+    (code.jit_hint.pure_leaf() == Some(false) || code.has_varkeywords) && !pure_callback_maybe(func)
 }
 
 /// Whether `l` is a `map` or a `filter` (over anything but a generator)
@@ -7276,6 +7305,13 @@ fn chain_drain(l: &PyLazyIter, out: &mut Vec<Object>) -> bool {
             {
                 out.extend(plain_contents(v)?);
             }
+            // An iterator's items (`chain(reversed(xs), iter(ys))`). Where
+            // one declines, the rest are the chain's next step's.
+            Object::Iter(c) => {
+                while let Some(v) = quiet::cursor_step(c)? {
+                    out.push(v);
+                }
+            }
             _ => return None,
         }
         Some(())
@@ -7341,7 +7377,23 @@ fn chain_drain(l: &PyLazyIter, out: &mut Vec<Object>) -> bool {
                 }
                 *current = *stop;
             }
-            _ => return false,
+            _ => {
+                drop(c);
+                let Some(Object::Iter(c)) = &*active else {
+                    return false;
+                };
+                loop {
+                    match quiet::cursor_step(c) {
+                        Some(Some(v)) => out.push(v),
+                        Some(None) => break,
+                        None => return false,
+                    }
+                }
+                // (What it lets go of below.)
+                if !active.as_ref().is_some_and(quiet::drops_quietly) {
+                    return false;
+                }
+            }
         }
     } else if active.is_some() {
         return false;
@@ -8258,6 +8310,36 @@ pub(crate) fn plain_set_ctor(src: &Object, frozen: bool) -> Option<Object> {
     Some(obj)
 }
 
+/// The tuple, list, `str`, dict or set that an instance of a class over one
+/// iterates as: the class keeps its base's `__iter__` and `__len__` (which
+/// a caller may ask for a hint), remembered per class version.
+pub(crate) fn plain_payload(x: &Object) -> Option<&Object> {
+    let Object::Instance(inst) = x else {
+        return None;
+    };
+    let payload = inst.native.get()?;
+    let cls = inst.cls_raw();
+    if cls.native_kind.get() != 0 || cls.c_ext_ptr.get() != 0 {
+        return None;
+    }
+    let bt = crate::builtin_types::builtin_types();
+    let base = match payload {
+        Object::Tuple(_) => &bt.tuple_,
+        Object::List(_) => &bt.list_,
+        Object::Str(_) => &bt.str_,
+        Object::Dict(_) => &bt.dict_,
+        Object::Set(_) => &bt.set_,
+        Object::FrozenSet(_) => &bt.frozenset_,
+        _ => return None,
+    };
+    cls.memo_verdict(crate::types::Verdict::IterPlain, "", || {
+        ["__iter__", "__len__"].iter().all(|name| {
+            matches!(cls.lookup_with_owner(name), Some((_, owner)) if Rc::ptr_eq(&owner, base))
+        })
+    })
+    .then_some(payload)
+}
+
 /// What iterating an exact dict, set or dict view yields (`list(d)`,
 /// `tuple(d.values())`, `list(d.items())`, `list(s)`), cloned out with no
 /// code run and no iterator made, as [`Interpreter::collect_iterable`]
@@ -8276,6 +8358,14 @@ pub(crate) fn plain_contents(x: &Object) -> Option<Vec<Object>> {
             gather(s.len(), s.iter().map(|k| &k.0))
         }
         Object::FrozenSet(s) => gather(s.len(), s.iter().map(|k| &k.0)),
+        // A named tuple, or another instance of a class over a built-in
+        // container that iterates as that does: its value's.
+        Object::Instance(_) => match plain_payload(x)? {
+            Object::Tuple(t) => crate::object::cloned_vec(t),
+            Object::List(l) => crate::object::cloned_vec(unsafe { l.peek() }?),
+            Object::Str(s) => s.chars().map(Object::from_char).collect(),
+            payload => return plain_contents(payload),
+        },
         Object::DictView(view) => {
             use crate::object::DictViewKind as K;
             let d = unsafe { view.dict.peek() }?;
@@ -8559,32 +8649,53 @@ pub(crate) fn seq_cursor_pair_ended(
     xs.get(*i).is_none() || ys.get(*j).is_none()
 }
 
-/// The next item of a list's or tuple's cursor, not taken (see
-/// [`seq_cursor_skip`]); `None` for any other iterator, or at its end.
+/// The next item of a cursor that [`plain_cursor_skip`] steps past: a
+/// list's, a tuple's or a range's in line, a string's, a `bytes`' or a
+/// dict's, say, by [`cursor_peek`]. `None` at the end and for any other
+/// iterator.
+#[cfg(feature = "jit")]
 #[inline(always)]
-pub(crate) fn seq_cursor_item(c: &Rc<RefCell<crate::object::PyIterator>>) -> Option<Object> {
-    // SAFETY: a read that runs no code; the view ends with this call.
-    let (xs, i) = seq_cursor(unsafe { c.peek_mut() }?)?;
-    xs.get(*i).map(crate::clone_hot)
-}
-
-/// Step a list's or tuple's cursor past the item [`seq_cursor_item`]
-/// found.
-#[inline(always)]
-pub(crate) fn seq_cursor_skip(c: &Rc<RefCell<crate::object::PyIterator>>) {
-    // SAFETY: as above.
-    if let Some((_, i)) = unsafe { c.peek_mut() }.and_then(seq_cursor) {
-        *i += 1;
+pub(crate) fn plain_cursor_item(c: &Rc<RefCell<PyIterator>>) -> Option<Object> {
+    // SAFETY: a read that runs no code; the view ends before the next one.
+    let cur = unsafe { c.peek_mut() }?;
+    if let PyIterator::Range {
+        current,
+        stop,
+        step,
+    } = cur
+    {
+        return ((*step > 0 && current < stop) || (*step < 0 && current > stop))
+            .then_some(Object::Int(*current));
     }
+    if let Some((xs, i)) = seq_cursor(cur) {
+        return xs.get(*i).map(crate::clone_hot);
+    }
+    cursor_peek(c)
 }
 
-/// Step a list's or tuple's cursor back over the item [`seq_cursor_skip`]
-/// stepped past, nothing having run since.
+/// Whether `c` is an iterator whose items only its own step makes, which
+/// runs no code (an `enumerate`'s pairs).
 #[inline]
-pub(crate) fn seq_cursor_unskip(c: &Rc<RefCell<crate::object::PyIterator>>) {
+pub(crate) fn taken_whole(c: &Rc<RefCell<PyIterator>>) -> bool {
+    // SAFETY: a read that runs no code, ending with this call.
+    matches!(
+        unsafe { c.peek() },
+        Some(PyIterator::Enumerate { .. } | PyIterator::Shared(_))
+    )
+}
+
+/// Step a cursor past the item [`plain_cursor_item`] found.
+#[cfg(feature = "jit")]
+#[inline(always)]
+pub(crate) fn plain_cursor_skip(c: &Rc<RefCell<PyIterator>>) {
     // SAFETY: as above.
-    if let Some((_, i)) = unsafe { c.peek_mut() }.and_then(seq_cursor) {
-        *i -= 1;
+    let Some(cur) = (unsafe { c.peek_mut() }) else {
+        return;
+    };
+    if let Some((_, i)) = seq_cursor(cur) {
+        *i += 1;
+    } else {
+        cur.pure_skip();
     }
 }
 
@@ -10539,17 +10650,16 @@ pub(crate) fn vars_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>>
         return None;
     };
     let cls = inst.cls_raw();
-    if cls.forbids_dict
-        || cls.flags.is_builtin
-        || inst.native.get().is_some()
-        || cls.native_kind.get() != 0
+    if cls.native_kind.get() != 0
         || cls.is_super_proxy_type()
-        || !Interpreter::default_getattribute(cls)
+        || cls.weak_proxy.get()
+        // (`self.__dict__ = self` of a dict's subclass.)
+        || inst.dict_is_own_payload()
         // (A `__getattr__` is asked for what the lookup doesn't find, and
-        // it finds this. Every class with instance dictionaries holds the `__dict__`
-        // member descriptor; anything else under that name is the class's
-        // own.)
-        || !matches!(cls.lookup("__dict__"), Some(Object::SlotDescriptor(d)) if d.name == "__dict__")
+        // it finds this. Every class with instance dictionaries holds the
+        // `__dict__` member descriptor, a class over `ABC` or `int` among
+        // them; anything else under that name is the class's own.)
+        || !Interpreter::managed_dict_attr(cls)
     {
         return None;
     }
@@ -11476,12 +11586,27 @@ pub(crate) fn pure_callback_maybe(func: &Object) -> bool {
             Object::Function(f) => f,
             _ => return true,
         },
+        // (A class whose Python `__new__` does more than allocate.)
+        Object::Type(t) => {
+            // SAFETY: a read that runs no code, ending with the match.
+            return match unsafe { t.instance_plan.peek() } {
+                Some(Some((_, plan))) => {
+                    !matches!(plan.user_new, Some(Object::Function(_)))
+                        || plan.tuple_new.is_some()
+                        || plan.trivial_new.is_some()
+                }
+                _ => true,
+            };
+        }
         _ => return true,
     };
     // SAFETY: a function's code is only replaced under the GIL, and the
     // reference ends here.
     let code = unsafe { &*f.code.as_ptr() };
-    crate::code_is_pure_leaf(code) || crate::code_forwards(code) || crate::code_reads_part(code)
+    // (No positional call of a leaf binds a `**kwargs` dictionary.)
+    (crate::code_is_pure_leaf(code) && !code.has_varkeywords)
+        || crate::code_forwards(code)
+        || crate::code_reads_part(code)
 }
 
 /// Whether `l` is a `groupby` group's iterator.
@@ -11541,8 +11666,8 @@ impl Interpreter {
         }
     }
 
-    /// One step of a one-source `map` over a list's or tuple's cursor
-    /// with an item left, its callback run in place (a builtin's leaf
+    /// One step of a one-source `map` over a plain cursor (see
+    /// [`plain_cursor_item`]) with an item left, its callback run in place (a builtin's leaf
     /// body directly; any other as [`Self::pure_callback_fn`] runs it),
     /// for a compiled loop's `FOR_ITER`: the general quiet step's (see
     /// [`Self::lazy_core_next`]) without its layers. `None`, nothing
@@ -11562,32 +11687,32 @@ impl Interpreter {
         let (v, r);
         match &*func {
             Object::Builtin(b) => {
-                v = seq_cursor_item(c)?;
+                v = plain_cursor_item(c)?;
                 r = self
                     .leaf_call_kind(b)
                     .and_then(|k| self.leaf_builtin_call(k, b, std::slice::from_ref(&v)))
                     .and_then(Result::ok)?;
             }
             Object::Type(_) => {
-                v = seq_cursor_item(c)?;
+                v = plain_cursor_item(c)?;
                 r = self.pure_callback(func, std::slice::from_ref(&v), true)?;
             }
             Object::Function(_) => {
                 if callback_runs_code(func) {
                     return None;
                 }
-                v = seq_cursor_item(c)?;
+                v = plain_cursor_item(c)?;
                 r = self.pure_callback_fn(func, std::slice::from_ref(&v), true)?;
             }
             f => {
                 if !pure_callback_maybe(f) {
                     return None;
                 }
-                v = seq_cursor_item(c)?;
+                v = plain_cursor_item(c)?;
                 r = self.pure_callback(f, std::slice::from_ref(&v), true)?;
             }
         }
-        seq_cursor_skip(c);
+        plain_cursor_skip(c);
         Some(r)
     }
 
@@ -11876,16 +12001,34 @@ impl Interpreter {
     /// (nothing consumed) otherwise.
     fn groupby_step_pure(
         &self,
-        source: &Object,
+        source: &mut Object,
         keyfunc: &Object,
     ) -> Option<Option<(Object, Object)>> {
-        let Object::Iter(c) = source else {
-            return None;
-        };
         // (A key that takes a call skips the item's peek.)
         if matches!(keyfunc, Object::Function(_)) && !pure_callback_maybe(keyfunc) {
             return None;
         }
+        // Over another adapter (`groupby(chain(xs, ys), key)`): its item
+        // taken, and put back ahead of it for a key that declines.
+        if quiet::steps_whole(source) {
+            let Some(value) = self.quiet_step(source)? else {
+                return Some(None);
+            };
+            let key = match keyfunc {
+                Object::None => value.clone(),
+                f => match self.pure_callback(f, std::slice::from_ref(&value), true) {
+                    Some(key) => key,
+                    None => {
+                        put_ahead(source, value);
+                        return None;
+                    }
+                },
+            };
+            return Some(Some((value, key)));
+        }
+        let Object::Iter(c) = &*source else {
+            return None;
+        };
         let Some(value) = cursor_peek(c) else {
             // The source's end, which leaves the state as it is.
             return cursor_end_quietly(source).map(|_| None);
@@ -13002,7 +13145,7 @@ impl Interpreter {
             *count += 1;
             return Some((Object::Int(i), self.alloc_tuple_array([x, y])));
         }
-        let v = self.lazy_core_next(src)??;
+        let v = self.nested_core_next(src)??;
         let i = *count;
         *count += 1;
         Some((Object::Int(i), v))
@@ -13249,15 +13392,18 @@ impl Interpreter {
             | LazyIterKind::Count { .. }
             | LazyIterKind::Cycle { .. } => match lazy_hot_step(st) {
                 Some(v) => Some(Some(v)),
-                None => match itertools_pure_next(l) {
-                    None => self.lazy_wrapped_item(l),
+                None => match self.quiet_adapter(l) {
+                    None => self.lazy_python_item(l).map(Some),
                     r => r,
                 },
             },
             LazyIterKind::Zip { .. } => match lazy_pure_next(l) {
-                None => self
-                    .lazy_python_pair(l)
-                    .map(|(a, b)| Some(Object::new_tuple_array([a, b]))),
+                None => match self.quiet_adapter(l) {
+                    None => self
+                        .lazy_python_pair(l)
+                        .map(|(a, b)| Some(Object::new_tuple_array([a, b]))),
+                    r => r,
+                },
                 r => r,
             },
             LazyIterKind::Enumerate {
@@ -13277,6 +13423,18 @@ impl Interpreter {
             {
                 None
             }
+            LazyIterKind::Filter {
+                source: Object::LazyIter(_) | Object::Instance(_),
+                ..
+            }
+            | LazyIterKind::FilterFalse {
+                source: Object::LazyIter(_) | Object::Instance(_),
+                ..
+            }
+            | LazyIterKind::TakeWhile {
+                source: Object::LazyIter(_) | Object::Instance(_),
+                ..
+            } => self.quiet_adapter(l),
             LazyIterKind::Map { .. }
             | LazyIterKind::Filter { .. }
             | LazyIterKind::StarMap { .. }
@@ -13289,7 +13447,10 @@ impl Interpreter {
             | LazyIterKind::Accumulate { func: Some(_), .. } => self.lazy_core_next_rest(l),
             // (Every step calls the callable: see `calliter_step`.)
             LazyIterKind::CallIter { .. } => None,
-            _ => itertools_pure_next(l),
+            _ => match itertools_pure_next(l) {
+                None => self.quiet_adapter(l),
+                r => r,
+            },
         }
     }
 
@@ -13379,6 +13540,11 @@ impl Interpreter {
             LazyIterKind::Map { func, iters, .. } => match iters.as_slice() {
                 [src @ Object::Iter(c)] => {
                     let Some(v) = cursor_peek(c) else {
+                        // (An `enumerate`'s item is made by its step.)
+                        #[cfg(feature = "jit")]
+                        if taken_whole(c) && self.callback_settled(func) {
+                            return self.map_taken_step(func, &mut iters[0]);
+                        }
                         return cursor_end_quietly(src);
                     };
                     let r = self.pure_callback_fn(func, std::slice::from_ref(&v), true)?;
@@ -13408,20 +13574,8 @@ impl Interpreter {
                 // taken, and put back ahead of it for a call that declines
                 // after all.
                 #[cfg(feature = "jit")]
-                [Object::LazyIter(inner)] if self.callback_settled(func) => {
-                    let Some(v) = self.nested_core_next(inner)? else {
-                        return Some(None);
-                    };
-                    match self.pure_callback_fn(func, std::slice::from_ref(&v), true) {
-                        Some(r) => {
-                            self.release_item(v);
-                            Some(Some(r))
-                        }
-                        None => {
-                            put_ahead(&mut iters[0], v);
-                            None
-                        }
-                    }
+                [Object::LazyIter(_) | Object::Instance(_)] if self.callback_settled(func) => {
+                    self.map_taken_step(func, &mut iters[0])
                 }
                 _ => None,
             },
@@ -13430,6 +13584,9 @@ impl Interpreter {
                     return None;
                 };
                 let Some(v) = cursor_peek(c) else {
+                    if taken_whole(c) {
+                        return self.quiet_adapter(l);
+                    }
                     return cursor_end_quietly(source);
                 };
                 let keep = match &*func {
@@ -13574,6 +13731,41 @@ impl Interpreter {
                 *total = Some(next.clone());
                 Some(Some(next))
             }
+            // Over any other quiet source: its item taken, and put back
+            // ahead of it for a call that declines.
+            LazyIterKind::Accumulate {
+                source,
+                func: Some(f),
+                total,
+                initial: None,
+            } if quiet::steps_whole(source)
+                && pure_callback_maybe(f)
+                && total.as_ref().is_none_or(plain_value) =>
+            {
+                let Some(item) = self.quiet_step(source)? else {
+                    return Some(None);
+                };
+                let next = match &*total {
+                    None => item,
+                    Some(t) => {
+                        let args = [t.clone(), item];
+                        match self.pure_callback(f, &args, true) {
+                            Some(next) => {
+                                let [_, item] = args;
+                                self.release_item(item);
+                                next
+                            }
+                            None => {
+                                let [_, item] = args;
+                                put_ahead(source, item);
+                                return None;
+                            }
+                        }
+                    }
+                };
+                *total = Some(next.clone());
+                Some(Some(next))
+            }
             // `enumerate(x)` over a dict's, array's or deque's iterator
             // (or a file) with an item left: the item taken in place (the
             // end is the general step's).
@@ -13593,7 +13785,7 @@ impl Interpreter {
                 count,
                 count_big: None,
             } if *count < i64::MAX => {
-                let Some(v) = self.lazy_core_next(src)? else {
+                let Some(v) = self.nested_core_next(src)? else {
                     return Some(None);
                 };
                 let i = *count;

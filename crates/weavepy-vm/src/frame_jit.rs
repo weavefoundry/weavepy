@@ -5336,6 +5336,24 @@ unsafe fn op_after_reload(st: &mut State, op: records::MethodOp<'_>) {
             records::MethodOp::Rest(..) => Ok(v),
             records::MethodOp::Format => crate::format_result(v),
             records::MethodOp::ForIter | records::MethodOp::GetAttr(..) => Ok(v),
+            // (The item waits on top, for the loop's body, or for the
+            // `FOR_ITER` again without it.)
+            records::MethodOp::ForIterIf(want) => {
+                let globals = frame.globals.clone();
+                match interp.obj_truthy(&v, &globals) {
+                    Ok(b) => {
+                        interp.release(v);
+                        if b != want {
+                            if let Some(item) = frame.stack.pop() {
+                                interp.release(item);
+                            }
+                            frame.pc = *(*st.sw).last as u32;
+                        }
+                        return;
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             records::MethodOp::Str => crate::str_result(v),
             records::MethodOp::Repr => crate::repr_result(v),
             records::MethodOp::Hash => interp.normalize_hash_result(v),
@@ -5803,6 +5821,17 @@ unsafe extern "C" fn h_for_iter_site(
                 };
             }
         }
+        // (So a deque's.)
+        if let Object::Instance(inst) = &*it {
+            if let Some(v) = crate::stdlib::collections_native::deque_loop_step(inst) {
+                if let Object::Int(i) = v {
+                    (*st).out = i as u64;
+                    return 0;
+                }
+                out.write(v);
+                return 1;
+            }
+        }
         for_iter_site_rest(st, it, out, pc, site)
     }
 }
@@ -5825,7 +5854,7 @@ unsafe extern "C" fn for_iter_gen_walk(
         if let Object::Generator(g) = &*it {
             let armed = g.armed.get();
             let item = if armed == crate::gen_fast::ARMED_YF {
-                Interpreter::gen_armed_yf(g)
+                (*(*st).interp).gen_armed_yf(g)
             } else {
                 Interpreter::gen_armed_walk(g, armed)
             };
@@ -5914,6 +5943,16 @@ unsafe extern "C" fn for_iter_site_rest(
                 if let Some(r) = for_iter_map_call(&mut *st, it, out, pc as usize, &mut *site) {
                     return r;
                 }
+            } else if matches!(
+                l.state.peek(),
+                Some(
+                    crate::object::LazyIterKind::Filter { .. }
+                        | crate::object::LazyIterKind::FilterFalse { .. }
+                )
+            ) {
+                if let Some(r) = for_iter_filter_call(&mut *st, it, out, pc as usize, &mut *site) {
+                    return r;
+                }
             }
         }
         h_for_iter(st, it, out, pc)
@@ -5970,13 +6009,53 @@ unsafe fn for_iter_map_call(
         let Some(crate::object::LazyIterKind::Map { func, iters, .. }) = l.state.peek() else {
             return None;
         };
-        let [Object::Iter(c)] = iters.as_slice() else {
+        let [src] = iters.as_slice() else {
             return None;
         };
+        // (A builtin over a source that only its own step gives an item of.)
+        if matches!(func, Object::Builtin(_))
+            || matches!(func, Object::Type(t) if t.flags.is_builtin)
+        {
+            let Some(Some(r)) = (*st.interp).map_settled_step(l) else {
+                return None;
+            };
+            out.write(r);
+            return Some(1);
+        }
+        // (An `lru_cache`'s hit; a miss is the general step's.)
+        if crate::stdlib::functools_mod::is_lru_wrapper(func) {
+            return map_lru_hit(st, l, func, out);
+        }
+        // The function to call, a method's or an instance's receiver, and a
+        // partial's stored arguments, or the class to construct.
+        let nothing = Object::Unbound;
         let called;
+        let mut stored: &[Object] = &[];
+        let mut class = false;
         let (f, recv) = match func {
-            Object::Function(_) if crate::seqiter::callback_runs_code(func) => {
-                (func, &Object::Unbound)
+            Object::Function(_) if crate::seqiter::callback_runs_code(func) => (func, &nothing),
+            Object::Instance(inst) if crate::stdlib::functools_mod::is_partial_exact(func) => {
+                if !Interpreter::instance_calls_partial(inst) {
+                    return None;
+                }
+                // (The adapter holds the partial, and the partial its
+                // fields, until they've been copied onto the stack.)
+                let (f, args) =
+                    crate::stdlib::functools_mod::with_partial_call(inst, |f, args, kw| {
+                        (kw.is_empty() && matches!(f, Object::Function(_) | Object::BoundMethod(_)))
+                            .then_some((std::ptr::from_ref(f), std::ptr::from_ref(args)))
+                    })?;
+                stored = &*args;
+                match &*f {
+                    Object::BoundMethod(bm)
+                        if !bm.redispatch_descriptor
+                            && matches!(bm.function, Object::Function(_)) =>
+                    {
+                        (&bm.function, &bm.receiver)
+                    }
+                    Object::Function(_) => (&*f, &nothing),
+                    _ => return None,
+                }
             }
             // (An instance's Python `__call__`, the instance first.)
             Object::Instance(inst) => {
@@ -5994,42 +6073,372 @@ unsafe fn for_iter_map_call(
             {
                 (&bm.function, &bm.receiver)
             }
+            Object::Type(t) if !t.flags.is_builtin => {
+                class = true;
+                (func, &nothing)
+            }
             _ => return None,
         };
-        // (A generator function's call makes its generator, which no
-        // direct call does.)
-        if let Object::Function(fun) = f {
-            let code: &CodeObject = &*fun.code.as_ptr();
-            if code.is_generator || code.is_coroutine || code.is_async_generator {
-                return None;
-            }
-        }
+        let len = slot + 4 + stored.len();
         if st.sw.is_null()
             || !(*st.sw).calls_ok
             || out != it.add(1)
-            || slot + 4 > st.cap
+            || len > st.cap
             || crate::trace::any_observers_active()
         {
             return None;
         }
-        let v = crate::seqiter::seq_cursor_item(c)?;
-        let c = c.clone();
-        let at = st.stack.add(slot);
-        at.add(1).write(crate::clone_hot(f));
-        at.add(2).write(crate::clone_hot(recv));
-        at.add(3).write(v);
-        crate::seqiter::seq_cursor_skip(&c);
+        // (Nothing is taken for a call that would decline: one of a
+        // generator function, which makes its generator, of a function
+        // without native code yet, counted toward it, or a construction by
+        // a Python `__new__`.)
+        match f {
+            Object::Function(fun) => {
+                let code_rc: &Rc<CodeObject> = &*fun.code.as_ptr();
+                if code_rc.is_generator || code_rc.is_coroutine || code_rc.is_async_generator {
+                    return None;
+                }
+                let nargs = 1 + stored.len() + usize::from(!matches!(recv, Object::Unbound));
+                if direct_body(fun, code_rc, nargs).is_none() {
+                    if let Some(ext) = crate::code_vm_ext(code_rc) {
+                        ext.frame_jit.warm_switched(
+                            code_rc,
+                            ext,
+                            code_rc.varnames.len().max(nargs),
+                        );
+                    }
+                    return None;
+                }
+            }
+            Object::Type(t) => {
+                let (_, plan) = t.instance_plan.peek().and_then(Option::as_ref)?;
+                if plan.user_new.is_some() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        // (The next item of a plain cursor, stepped past; any other quiet
+        // source's by its own step.)
+        let (v, plain) = match src {
+            Object::Iter(c) if !crate::seqiter::taken_whole(c) => {
+                let v = crate::seqiter::plain_cursor_item(c)?;
+                let at = c.peek()?.pure_position();
+                crate::seqiter::plain_cursor_skip(c);
+                (v, Some((c.clone(), at)))
+            }
+            Object::Iter(_) | Object::LazyIter(_) | Object::Instance(_) => {
+                (map_source_item(st, l)?, None)
+            }
+            _ => return None,
+        };
+        let at = st.stack.add(slot + 1);
+        at.write(crate::clone_hot(f));
+        at.add(1).write(crate::clone_hot(recv));
+        for (k, x) in stored.iter().enumerate() {
+            at.add(2 + k).write(crate::clone_hot(x));
+        }
+        let argc = stored.len() + 1;
+        at.add(1 + argc).write(v);
         let op = Some(records::MethodOp::ForIter);
-        let r = direct_call_out(st, pc, slot + 1, slot + 4, site, op);
+        let r = if class {
+            let call = records::CallAt::new(pc, slot + 1, argc, None);
+            records::ctor_direct_as::<false>(st, call, len, op)
+        } else {
+            direct_call_out(st, pc, slot + 1, len, site, op)
+        };
         match r {
             Some(r) => Some(map_call_done(st, it, pc, slot, r)),
             None => {
-                // Untouched: the item goes back to the cursor.
-                crate::seqiter::seq_cursor_unskip(&c);
-                crate::release_run(at.add(1), 3);
+                // Untouched: the item goes back to its source.
+                let v = at.add(1 + argc).read();
+                crate::release_run(at, 1 + argc);
+                match plain {
+                    Some((c, from)) => {
+                        if let Some(cur) = c.peek_mut() {
+                            cur.pure_rewind(from);
+                        }
+                        crate::drop_hot(v);
+                    }
+                    None => crate::seqiter::map_put_back(l, v),
+                }
                 None
             }
         }
+    }
+}
+
+/// [`for_iter_map_call`]'s step of `l`, a `map` whose function `func` is a
+/// `functools.lru_cache` wrapper, when its cache holds the result for the
+/// source's next item: `None`, with the item back in its source, for a miss
+/// (uncounted).
+///
+/// # Safety
+///
+/// `out` takes a value.
+#[inline(never)]
+unsafe fn map_lru_hit(
+    st: &State,
+    l: &crate::object::PyLazyIter,
+    func: &Object,
+    out: *mut Object,
+) -> Option<u32> {
+    let Object::Instance(inst) = func else {
+        return None;
+    };
+    let v = map_source_item(st, l)?;
+    match crate::stdlib::functools_mod::lru_hit_if_wrapper(inst, std::slice::from_ref(&v)) {
+        Some(r) => {
+            // SAFETY: the caller's contract; the interpreter is dormant.
+            unsafe {
+                out.write(r);
+                (*st.interp.cast_mut()).release(v);
+            }
+            Some(1)
+        }
+        None => {
+            crate::seqiter::map_put_back(l, v);
+            None
+        }
+    }
+}
+
+/// The next item of the one source of `l`, a `map`, a `filter` or a
+/// `filterfalse`, by a step that runs no code; `None`, nothing taken, at
+/// the end and for any other step.
+#[inline(never)]
+fn map_source_item(st: &State, l: &crate::object::PyLazyIter) -> Option<Object> {
+    use crate::object::LazyIterKind;
+    // SAFETY: the interpreter is dormant while the helper runs, and nothing
+    // here runs code that could reach the adapter.
+    unsafe {
+        let src = match l.state.peek()? {
+            LazyIterKind::Map { iters, .. } => iters.first()?,
+            LazyIterKind::Filter { source, .. } | LazyIterKind::FilterFalse { source, .. } => {
+                source
+            }
+            _ => return None,
+        };
+        (*st.interp).quiet_step(src)?
+    }
+}
+
+/// `filter(f, xs)`'s (or `filterfalse`'s) next item at the `FOR_ITER` at
+/// `pc`, `f` a callback that runs code: each item of the source taken in
+/// turn and `f(item)` called directly, as [`for_iter_map_call`] calls a
+/// `map`'s, the item waiting under the call for the result's truth. One
+/// that the call lets through is the loop's (`1`); another is let go and
+/// the next one tried. The other results are [`for_iter_map_call`]'s: after
+/// a switch the call's operator (`crate::MethodOp::ForIterIf`) keeps the
+/// item, or lets it go and leaves the frame at the `FOR_ITER` again. `None`
+/// leaves the adapter where its general step goes on from.
+///
+/// # Safety
+///
+/// As [`h_for_iter_site`]'s.
+#[inline(never)]
+unsafe fn for_iter_filter_call(
+    st: &mut State,
+    it: *mut Object,
+    out: *mut Object,
+    pc: usize,
+    site: &mut DirectSite,
+) -> Option<u32> {
+    use crate::object::LazyIterKind;
+    // SAFETY: the caller's contract; the adapter's state is read anew after
+    // each call, which may step the same adapter.
+    unsafe {
+        let slot = it.offset_from(st.stack) as usize;
+        let Object::LazyIter(l) = &*it else {
+            return None;
+        };
+        loop {
+            let (func, want) = match l.state.peek()? {
+                LazyIterKind::Filter { func, .. } => (func, true),
+                LazyIterKind::FilterFalse { func, .. } => (func, false),
+                _ => return None,
+            };
+            let (f, recv) = match func {
+                Object::Function(f) if crate::seqiter::callback_runs_code(func) => {
+                    (f.clone(), Object::Unbound)
+                }
+                // (An instance's Python `__call__`, the instance first.)
+                Object::Instance(inst) => {
+                    let f = Interpreter::instance_call_function(inst)?;
+                    if crate::seqiter::pure_callback_maybe(func) {
+                        return None;
+                    }
+                    (f, func.clone())
+                }
+                Object::BoundMethod(bm)
+                    if !bm.redispatch_descriptor && !crate::seqiter::pure_callback_maybe(func) =>
+                {
+                    let Object::Function(f) = &bm.function else {
+                        return None;
+                    };
+                    (f.clone(), bm.receiver.clone())
+                }
+                _ => return None,
+            };
+            if st.sw.is_null()
+                || !(*st.sw).calls_ok
+                || out != it.add(1)
+                || slot + 5 > st.cap
+                || crate::trace::any_observers_active()
+            {
+                return None;
+            }
+            // (A callback without native code, a generator function's say,
+            // is the general step's.)
+            let nargs = 1 + usize::from(!matches!(recv, Object::Unbound));
+            direct_body(&f, &*f.code.as_ptr(), nargs)?;
+            let v = map_source_item(st, l)?;
+            let at = st.stack.add(slot + 1);
+            at.write(crate::clone_hot(&v));
+            at.add(1).write(Object::Function(f));
+            at.add(2).write(recv);
+            at.add(3).write(v);
+            let op = Some(records::MethodOp::ForIterIf(want));
+            let Some(r) = direct_call_out(st, pc, slot + 2, slot + 5, site, op) else {
+                // Untouched: the item goes back to its source.
+                let v = at.read();
+                crate::release_run(at.add(1), 3);
+                crate::seqiter::map_put_back(l, v);
+                return None;
+            };
+            if r != 0 {
+                return Some(filter_call_done(st, it, pc, slot, r));
+            }
+            let answer = at.add(1).read();
+            let Some(truth) =
+                crate::gen_fast::scalar_truth(&answer).or_else(|| filter_plain_truth(&answer))
+            else {
+                // Any other result's truth may run code: its frame synced,
+                // as after a switch.
+                at.add(1).write(answer);
+                return Some(filter_truth_rest(st, it, pc, slot, want));
+            };
+            let interp = &mut *st.interp.cast_mut();
+            interp.release(answer);
+            let kept = truth == want;
+            if !kept {
+                interp.release(at.read());
+            }
+            st.len = slot + 1 + usize::from(kept);
+            if (*st.maybe_dead).get() || crate::hot_gates::loop_gen() != st.snap_gen {
+                // (Something waits for a boundary: the core loop's, at the
+                // loop's body or at this instruction again.)
+                settle(st);
+                let frame = &mut *st.frame;
+                frame.stack.set_len(st.len);
+                frame.pc = (pc + usize::from(kept)) as u32;
+                let sw = &mut *st.sw;
+                *sw.last = pc;
+                sw.pending = Some(crate::CoreExit::Stop(if (*st.maybe_dead).get() {
+                    crate::LeafStop::Marked
+                } else {
+                    crate::LeafStop::Breaker
+                }));
+                return Some(FOR_SWITCHED);
+            }
+            if kept {
+                return Some(1);
+            }
+        }
+    }
+}
+
+/// The truth of a `filter` callback's result `v` that no code decides: a
+/// built-in container's or a string's.
+fn filter_plain_truth(v: &Object) -> Option<bool> {
+    match v {
+        Object::Str(_)
+        | Object::Bytes(_)
+        | Object::Tuple(_)
+        | Object::List(_)
+        | Object::Dict(_)
+        | Object::Set(_)
+        | Object::FrozenSet(_)
+        | Object::Float(_)
+        | Object::Long(_) => Some(v.is_truthy()),
+        _ => native_truth_shared(v),
+    }
+}
+
+/// [`for_iter_filter_call`]'s rest after a call that returned in place an
+/// object whose truth may run code (it waits above the item): the frame is
+/// synced and the core loop goes on, at the loop's body with the item or at
+/// the `FOR_ITER` again.
+///
+/// # Safety
+///
+/// As [`for_iter_filter_call`]'s, the call done.
+#[cold]
+#[inline(never)]
+unsafe fn filter_truth_rest(
+    st: &mut State,
+    it: *mut Object,
+    pc: usize,
+    slot: usize,
+    want: bool,
+) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let interp = &mut *st.interp.cast_mut();
+        let frame = &mut *st.frame;
+        frame.stack.set_len(slot + 3);
+        frame.pc = pc as u32 + 1;
+        settle(st);
+        let sw = &mut *st.sw;
+        let mut tmp = None;
+        let (cf, _, cshell) = sw.activation((*sw.inl).len(), &mut tmp);
+        interp.flush_lean(&mut *cf, &mut *cshell.cast::<crate::QuietShell<'_>>());
+        *sw.last = pc;
+        op_after_reload(st, records::MethodOp::ForIterIf(want));
+        if interp.drain_if_maybe_dead()
+            && crate::hot_gates::loop_gen() != st.snap_gen
+            && (*st.sw).pending.is_none()
+        {
+            (*st.sw).pending = Some(crate::CoreExit::Stop(crate::LeafStop::Breaker));
+        }
+        filter_call_done(st, it, pc, slot, RELOAD)
+    }
+}
+
+/// [`map_call_done`] for a `filter`'s call, whose item waits in the slot
+/// above the adapter (`slot`'s).
+///
+/// # Safety
+///
+/// As [`for_iter_filter_call`]'s, the call done.
+unsafe fn filter_call_done(st: &mut State, it: *mut Object, pc: usize, slot: usize, r: u32) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let stops = match r {
+            RAISED => st
+                .err
+                .as_ref()
+                .is_some_and(crate::seqiter::is_stop_iteration),
+            _ => {
+                std::ptr::eq((*st.sw).cur, st.frame)
+                    && (*st.frame).stack.len() == slot + 2
+                    && matches!(
+                        &(*st.sw).pending,
+                        Some(crate::CoreExit::Stop(crate::LeafStop::Raised(e)))
+                            if crate::seqiter::is_stop_iteration(e)
+                    )
+            }
+        };
+        // (A `StopIteration` ends the loop: the item goes, and the rest is
+        // a `map`'s end.)
+        if stops {
+            let item = it.add(1).read();
+            if r != RAISED {
+                (*st.frame).stack.set_len(slot + 1);
+            }
+            (*st.interp.cast_mut()).release(item);
+        }
+        map_call_done(st, it, pc, slot, r)
     }
 }
 
@@ -6240,10 +6649,12 @@ unsafe fn for_iter_chain(st: *mut State, it: *mut Object, out: *mut Object, pc: 
             // The move to the next list or tuple source (in the spent
             // cursor's own cell when nothing else holds it), ahead of the
             // adapters' general lanes.
-            if matches!(
-                l.state.peek(),
-                Some(crate::object::LazyIterKind::Chain { .. })
-            ) {
+            if let Some(crate::object::LazyIterKind::Chain { active, .. }) = l.state.peek() {
+                // (Another adapter, or any other iterator, is that helper's
+                // to step.)
+                if !matches!(active, None | Some(Object::Iter(_))) {
+                    return h_for_iter_lazy(st, it, out, pc);
+                }
                 if let Some(v) = crate::seqiter::chain_step(l) {
                     if let Object::Int(i) = v {
                         (*st).out = i as u64;
@@ -6321,7 +6732,7 @@ unsafe extern "C" fn h_for_iter_lazy(
                 out.write(v);
                 return 1;
             }
-            Some(None) if shared_adapter_end(l) => {
+            Some(None) if shared_adapter_end(l) || crate::seqiter::drops_quietly(&*it) => {
                 drop(it.read());
                 return 2;
             }
@@ -8191,6 +8602,10 @@ unsafe fn lazy_register_now(
         if !std::mem::take(&mut gframe.sent_consumed) {
             gframe.stack.push(Object::None);
         }
+        // (What a call of a fast step raised: the core loop takes it as its
+        // own step's, at the call; see `FrameExc::step_err`.)
+        let raised = gframe.take_step_err();
+        let raised_at = gframe.pc.wrapping_sub(1) as usize;
         let callee: *mut crate::Frame = gframe;
         let mut rec = LazyGenRec {
             gen: Rc::as_ptr(&held),
@@ -8204,6 +8619,11 @@ unsafe fn lazy_register_now(
         };
         let mut cst = lazy_state(st, callee, LazyGenRec::tagged(&mut rec), 0);
         register_lazy(&mut cst);
+        if let Some(e) = raised {
+            let sw = &mut *st.sw;
+            *sw.last = raised_at;
+            sw.pending = Some(crate::CoreExit::Stop(crate::LeafStop::Raised(e)));
+        }
         drop(held);
         LazyGen::Switched
     }
@@ -9940,6 +10360,7 @@ unsafe fn fresh_pair(st: *mut State, it: *mut Object) -> Option<(Object, Object)
                 crate::seqiter::enumerate_pure_pair(&*it)
             }
             Object::LazyIter(l) => crate::seqiter::lazy_pure_pair(l)
+                .or_else(|| (*(*st).interp).quiet_pair(l))
                 .or_else(|| (*(*st).interp).lazy_enumerate_pair(l))
                 .or_else(|| (*(*st).interp).lazy_groupby_pair(l))
                 .or_else(|| (*(*st).interp).lazy_python_pair(l)),
@@ -11213,11 +11634,21 @@ unsafe extern "C" fn k_set_add(
         if crate::builtins::set_ops_pending() {
             return 1;
         }
-        let Some(probe) = crate::object::LeafProbe::new(k) else {
-            return 1;
-        };
         let Some(m) = s.peek_mut() else {
             return 1;
+        };
+        let Some(probe) = crate::object::LeafProbe::new(k) else {
+            // (An instance whose class's `__hash__` and, where another's
+            // hash is the same, `__eq__` are functions that only read, an
+            // enumeration's member among them.)
+            let Some((hash, at)) = crate::object::leaf_instance_in_set(m, k) else {
+                return 1;
+            };
+            if at.is_none() {
+                m.insert_unique_hashed(hash, crate::object::DictKey(crate::clone_hot(k)));
+            }
+            out.write(Object::None);
+            return 0;
         };
         if m.get_index_of(&probe).is_none() {
             // (A key of another kind that may equal it: the full call's.)
@@ -11233,47 +11664,8 @@ unsafe extern "C" fn k_set_add(
     }
 }
 
-/// [`k_set_add`] of an instance key whose class's Python `__hash__`
-/// evaluates frameless ([`Interpreter::leaf_instance_hash`]): found by
-/// identity, or added when no stored key could equal it (one with an equal
-/// hash that isn't the same object would need `__eq__`: declined). `false`
-/// touches nothing.
-///
-/// # Safety
-///
-/// As `Kernel`'s.
-#[inline(never)]
-unsafe fn set_add_leaf_hashed(interp: &Interpreter, recv: *const Object, a: *const Object) -> bool {
-    // SAFETY: the caller's contract.
-    unsafe {
-        let (Object::Set(s), k @ Object::Instance(_)) = (&*recv, &*a) else {
-            return false;
-        };
-        // (As `k_set_add`: a queued mutation goes first.)
-        if crate::builtins::set_ops_pending() {
-            return false;
-        }
-        let Some(h) = interp.leaf_instance_hash(k) else {
-            return false;
-        };
-        let probe = crate::object::LeafProbe::with_hash(k, h);
-        let Some(m) = s.peek_mut() else {
-            return false;
-        };
-        if m.get_index_of(&probe).is_none() {
-            if !probe.miss_is_exact() {
-                return false;
-            }
-            // (Absent, as the probe found: the hash goes in as computed,
-            // the key's own never run under the set's borrow.)
-            m.insert_unique_hashed(h, crate::object::DictKey(crate::clone_hot(k)));
-        }
-        true
-    }
-}
-
 /// [`k_dict_get`] of an instance key whose class's Python `__hash__`
-/// evaluates frameless (as [`set_add_leaf_hashed`] hashes one): the value
+/// evaluates frameless ([`Interpreter::leaf_instance_hash`]): the value
 /// of the entry that is the same object or equal by a frameless `__eq__`
 /// (see [`Interpreter::leaf_eq_match`]), or the default (`b`, or `None`)
 /// when no stored key equals it. `None` touches nothing.
@@ -17901,6 +18293,30 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
                     return 0;
                 }
             }
+            // Likewise one read off a class (`object.__str__(self)`,
+            // `type.__instancecheck__(cls, x)`), over an empty self slot, and
+            // `cls.mro()` and `cls.__subclasses__()`, which bind the class.
+            if let (Some((ptr, ver, meta, _)), Object::Type(cls)) = (type_recv, &*top) {
+                let found = (&*s.code)
+                    .instructions
+                    .get(s.pc as usize)
+                    .and_then(|i| (&*s.code).names.get(i.arg as usize))
+                    .and_then(|name| class_native_method(cls, name));
+                if let Some((f, binds)) = found.filter(|_| droppable(&*top)) {
+                    if ver != 0 {
+                        s.type_attr = Some((ptr, ver.quiet(), meta, f.clone(), binds));
+                    }
+                    let recv = std::mem::replace(&mut *top, f);
+                    let below = if binds {
+                        recv
+                    } else {
+                        crate::drop_hot(recv);
+                        Object::Unbound
+                    };
+                    (*st).stack.add(s.len as usize).write(below);
+                    return 0;
+                }
+            }
             return step_or_leave(st, s.direct, s.pc, s.last, s.len as usize);
         }
         // A list's, dict's, set's or str's method the compile found no
@@ -18019,6 +18435,33 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
         }
         0
     }
+}
+
+/// The native method that `cls.name` is, for the method load of a class under
+/// plain `type`, and whether it binds the class: one that a built-in base
+/// defines for the object protocol, or `type`'s own `mro` or
+/// `__subclasses__`. `None` for the full load.
+#[cold]
+#[inline(never)]
+fn class_native_method(cls: &Rc<crate::types::TypeObject>, name: &str) -> Option<(Object, bool)> {
+    if !cls.metaclass_is_type()
+        || cls.c_ext_ptr.get() != 0 && !cls.flags.is_builtin
+        || crate::object::exotic_str_keys_possible()
+    {
+        return None;
+    }
+    if let Some((f, _)) = Interpreter::leaf_type_slot_wrapper(cls, name) {
+        return Some((f, false));
+    }
+    let ty = &crate::builtin_types::builtin_types().type_;
+    if !matches!(name, "mro" | "__subclasses__")
+        || Rc::ptr_eq(cls, ty)
+        || cls.is_subclass_of(ty)
+        || cls.lookup(name).is_some()
+    {
+        return None;
+    }
+    crate::type_own_method(name).map(|f| (f, true))
 }
 
 /// Fill `s`'s first cache with the builtin method the load just left on
@@ -18617,6 +19060,9 @@ pub(crate) struct AttrSite {
     /// version, when it is no property's. (The receiver's class holds it
     /// for as long as `getter`'s version stands.)
     getter_descr: Cell<(*const crate::types::PyInstance, u64)>,
+    /// Whether that is the property's getter itself, an `itemgetter` or
+    /// another instance whose class's `__call__` is native.
+    getter_calls: Cell<bool>,
     /// The C getter behind it, by the class version it was found under.
     ext_getter: Cell<(u64, Option<crate::types::ExtDirect>)>,
     /// A class receiver's attribute the site read last (see
@@ -18630,10 +19076,10 @@ pub(crate) struct AttrSite {
     /// (see [`class_poly_hit`]), and the entry the next one replaces.
     class_poly: [Cell<ClassPolyEntry>; CLASS_POLY],
     class_poly_next: Cell<u8>,
-    /// The method of an exact `list`, `dict`, `set` or `str` the site read
+    /// The method of a built-in value, or its docstring, that the site read
     /// as a value last (see [`builtin_attr_read`]): the receiver's kind
-    /// and the method.
-    builtin_attr: std::cell::RefCell<Option<(u8, Rc<crate::object::BuiltinFn>)>>,
+    /// (see [`read_kind`]) and the method.
+    builtin_attr: std::cell::RefCell<Option<(u8, Object)>>,
     /// The pure leaf getters of a property the site last read in place,
     /// latest first (see [`site_property_leaf`]): the class version each
     /// read for, the getter function and its code, and the property's
@@ -19222,7 +19668,7 @@ fn inst_dict_known(site: &AttrSite, inst: &crate::types::PyInstance) -> Option<O
         .ok()?
         .as_ref()
         .is_some_and(|m| m.cls == p && m.ver == ver && ver != 0);
-    (known && inst.native.get().is_none()).then(|| Object::Dict(inst.dict_shared()))
+    (known && crate::dict_read_is_own(inst)).then(|| Object::Dict(inst.dict_shared()))
 }
 
 /// `inst.__dict__` at `site`, where the instance's class keeps its default
@@ -19241,7 +19687,7 @@ unsafe fn inst_dict_read(site: &AttrSite, inst: &crate::types::PyInstance) -> Op
     let name: &str = code
         .names
         .get(code.instructions[site.pc as usize].arg as usize)?;
-    if name != "__dict__" || inst.native.get().is_some() {
+    if name != "__dict__" || !crate::dict_read_is_own(inst) {
         return None;
     }
     let cls = inst.cls_raw();
@@ -19485,16 +19931,9 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
         // An exact container's method read as a value (`j2lenget =
         // j2len.get` in `difflib`'s inner loop): the site's memo, ahead of
         // the checks below, none of which such a receiver meets.
-        if matches!(
-            &*at,
-            Object::List(_)
-                | Object::Dict(_)
-                | Object::Set(_)
-                | Object::Str(_)
-                | Object::ByteArray(_)
-                | Object::Bytes(_)
-                | Object::Tuple(_)
-        ) {
+        // (Whatever else holds the site's name for its kind alone was
+        // remembered by `note_value_read`.)
+        if !matches!(&*at, Object::Instance(_) | Object::Type(_)) {
             if let Some(v) = builtin_attr_read(st, site, &*at, local) {
                 if local {
                     (*st).stack.add(site.slot as usize).write(v);
@@ -19868,7 +20307,19 @@ unsafe fn attr_miss(st: *mut State, site: &AttrSite, at: *mut Object, local: boo
                 }
             }
         }
-        h_property(st, site.code, pc, slot, at, u64::from(local), site.direct)
+        let (kind, cls) = match &*at {
+            Object::Instance(inst) => (None, std::ptr::from_ref(inst.cls_raw()) as usize),
+            v => (read_kind(v), 0),
+        };
+        let r = h_property(st, site.code, pc, slot, at, u64::from(local), site.direct);
+        if r == 0 {
+            if let Some(kind) = kind {
+                note_value_read(st, site, site.slot as usize, kind);
+            } else if cls != 0 {
+                note_default_method(st, site, site.slot as usize, cls);
+            }
+        }
+        r
     }
 }
 
@@ -19902,7 +20353,7 @@ fn native_getter(
                     Rc::from_raw(descr)
                 };
                 if descr.cls_raw().attr_version.peek() == dver {
-                    return Some((b.clone(), Some(descr)));
+                    return Some((b.clone(), Some((descr, site.getter_calls.get()))));
                 }
             }
             Some(_) => {}
@@ -19920,6 +20371,11 @@ fn native_getter(
     let (b, descr) = match cls.lookup(site_name(site)?)? {
         Object::Property(p) => match &*p.fget.try_borrow().ok()? {
             Object::Builtin(b) => (b.clone(), None),
+            // (`x = property(itemgetter(0))` of a tuple's class.)
+            Object::Instance(g) => {
+                let b = Interpreter::instance_call_native(g)?;
+                (b, Some((g.clone(), true)))
+            }
             _ => return None,
         },
         Object::Instance(d) => {
@@ -19928,24 +20384,27 @@ fn native_getter(
                 return None;
             };
             of.lookup("__set__")?;
-            (b, Some(d))
+            (b, Some((d, false)))
         }
         _ => return None,
     };
     if let Ok(mut memo) = site.getter.try_borrow_mut() {
         *memo = Some((ver.quiet(), b.clone()));
         site.getter_descr.set(match &descr {
-            Some(d) => (Rc::as_ptr(d), d.cls_raw().attr_version.stamp()),
+            Some((d, _)) => (Rc::as_ptr(d), d.cls_raw().attr_version.stamp()),
             None => (std::ptr::null(), 0),
         });
+        site.getter_calls.set(matches!(descr, Some((_, true))));
     }
     Some((b, descr))
 }
 
-/// What [`native_getter`] finds.
+/// What [`native_getter`] finds: the function, and the descriptor that it
+/// is the `__get__` of, or (`true`) the property's getter that it is the
+/// `__call__` of.
 type NativeGetter = (
     Rc<crate::object::BuiltinFn>,
-    Option<Rc<crate::types::PyInstance>>,
+    Option<(Rc<crate::types::PyInstance>, bool)>,
 );
 
 /// The read at `site` of an extension type's attribute by the C getter it
@@ -20026,7 +20485,8 @@ unsafe fn native_getter_call(
         // The call's operands from the site's slot: the getter and the
         // receiver in its self slot (a local's copied, the stack's moved
         // up). A descriptor's `__get__` has the descriptor there, then the
-        // receiver and its class ([`stack_need`] leaves room for four).
+        // receiver and its class ([`stack_need`] leaves room for four); an
+        // `itemgetter`'s `__call__` that, then the receiver.
         let recv = 1 + usize::from(descr.is_some());
         if local {
             base.add(recv).write(crate::clone_hot(&*at));
@@ -20034,14 +20494,17 @@ unsafe fn native_getter_call(
             base.add(recv).write(base.read());
         }
         let mut end = slot + 2;
-        if let Some(descr) = descr {
-            let owner = match &*base.add(recv) {
-                Object::Instance(i) => Object::Type(i.cls_shared()),
-                _ => Object::None,
-            };
+        if let Some((descr, calls)) = descr {
+            end += 1;
+            if !calls {
+                let owner = match &*base.add(recv) {
+                    Object::Instance(i) => Object::Type(i.cls_shared()),
+                    _ => Object::None,
+                };
+                base.add(3).write(owner);
+                end += 1;
+            }
             base.add(1).write(Object::Instance(descr));
-            base.add(3).write(owner);
-            end += 2;
         }
         let f = Rc::as_ptr(&getter);
         base.write(Object::Builtin(getter));
@@ -21741,40 +22204,39 @@ unsafe fn builtin_attr_read(
     recv: &Object,
     local: bool,
 ) -> Option<Object> {
-    let tag = match recv {
-        Object::List(_) => 1u8,
-        Object::Dict(_) => 2,
-        Object::Set(_) => 3,
-        Object::Str(_) => 4,
-        // (`append = res.extend` of a `bytearray`: `urllib`'s unquoting.)
-        Object::ByteArray(_) => 5,
-        Object::Bytes(_) => 6,
-        Object::Tuple(_) => 7,
-        // (`next = it.__next__`, as `heapq.merge` reads it: every native
-        // iterator's methods are one table's.)
-        Object::Iter(_) => 8,
-        _ => return None,
-    };
+    let tag = read_kind(recv)?;
     // (A stack receiver's release follows the read.)
     if !local && !droppable(recv) {
         return None;
     }
-    let bind = |b: &Rc<crate::object::BuiltinFn>| {
-        if b.binds_instance {
-            Object::BoundMethod(Rc::new(crate::object::BoundMethod::new(
-                recv.clone(),
-                Object::Builtin(b.clone()),
-            )))
-        } else {
-            Object::Builtin(b.clone())
-        }
+    let bind = |v: &Object| match v {
+        Object::Builtin(b) if b.binds_instance => Object::BoundMethod(Rc::new(
+            crate::object::BoundMethod::new(recv.clone(), Object::Builtin(b.clone())),
+        )),
+        v => v.clone(),
     };
     if let Ok(memo) = site.builtin_attr.try_borrow() {
-        if let Some((t, b)) = memo.as_ref() {
+        if let Some((t, v)) = memo.as_ref() {
             if *t == tag {
-                return Some(bind(b));
+                return Some(bind(v));
             }
         }
+    }
+    if !matches!(
+        recv,
+        Object::List(_)
+            | Object::Dict(_)
+            | Object::Set(_)
+            | Object::Str(_)
+            // (`append = res.extend` of a `bytearray`: `urllib`'s unquoting.)
+            | Object::ByteArray(_)
+            | Object::Bytes(_)
+            | Object::Tuple(_)
+            // (`next = it.__next__`, as `heapq.merge` reads it: every native
+            // iterator's methods are one table's.)
+            | Object::Iter(_)
+    ) {
+        return None;
     }
     // SAFETY: the site's code is live.
     let code = unsafe { &*site.code };
@@ -21798,13 +22260,137 @@ unsafe fn builtin_attr_read(
         return None;
     }
     // SAFETY: the interpreter outlives the code it runs.
-    let Object::Builtin(b) = (unsafe { &*(*st).interp }).lookup_method(recv, name)? else {
+    let b @ Object::Builtin(_) = (unsafe { &*(*st).interp }).lookup_method(recv, name)? else {
         return None;
     };
     if let Ok(mut memo) = site.builtin_attr.try_borrow_mut() {
         *memo = Some((tag, b.clone()));
     }
     Some(bind(&b))
+}
+
+/// The kind of a value whose methods its kind and the name alone decide, for
+/// [`AttrSite::builtin_attr`]: `crate::builtins::method_memo_tag`'s, and a few
+/// more that have methods only by way of their class.
+#[inline]
+fn read_kind(recv: &Object) -> Option<u8> {
+    match recv {
+        Object::Function(f) => f
+            .attrs
+            .try_borrow()
+            .is_ok_and(|a| a.is_none())
+            .then_some(KIND_FUNCTION),
+        Object::None => Some(251),
+        Object::Property(_) => Some(KIND_PROPERTY),
+        Object::Traceback(_) => Some(253),
+        _ => crate::builtins::method_memo_tag(recv),
+    }
+}
+
+/// [`read_kind`] of a function that has no attributes of its own.
+const KIND_FUNCTION: u8 = 250;
+const KIND_PROPERTY: u8 = 252;
+
+/// Whether every value of `kind` has the same docstring: not a function or a
+/// property, which have their own, nor a native iterator or a dictionary's
+/// view, whose classes share a kind.
+fn kind_has_one_doc(kind: u8) -> bool {
+    !matches!(kind, KIND_FUNCTION | KIND_PROPERTY | 15 | 123)
+}
+
+/// Remember what the full read of the site's name off a value of `kind`
+/// (see [`read_kind`]) left at `slot`, when it is the method that every value
+/// of the kind has under the name, bound to this one, or the kind's
+/// docstring: later reads take it from the site (`5 .bit_length`,
+/// `f.write`, `f.__get__`, `[].__doc__`).
+///
+/// # Safety
+///
+/// As [`attr_miss`]'s; the stack holds a value at `slot`.
+#[cold]
+#[inline(never)]
+unsafe fn note_value_read(st: *mut State, site: &AttrSite, slot: usize, kind: u8) {
+    // SAFETY: the caller's contract; nothing below runs code.
+    let (v, interp) = unsafe { (&*(*st).stack.add(slot), &*(*st).interp) };
+    let Some(name) = site_name(site) else {
+        return;
+    };
+    // (Of these, many classes share the kind: `enumerate`'s docstring isn't
+    // a list iterator's.)
+    let mixed = |v: &Object| matches!(v, Object::Iter(_) | Object::DictView(_));
+    let kept = match v {
+        Object::BoundMethod(bm) if !bm.py_method && !bm.redispatch_descriptor => {
+            let f @ Object::Builtin(b) = &bm.function else {
+                return;
+            };
+            if !b.binds_instance || read_kind(&bm.receiver) != Some(kind) {
+                return;
+            }
+            // (Not one made for this receiver.)
+            let one = |g: Option<Object>| g.is_some_and(|g| g.is_same(f));
+            if !one(interp.lookup_method(&bm.receiver, name))
+                && (mixed(&bm.receiver)
+                    || !one(crate::builtin_slot_wrapper(
+                        &crate::builtins::class_of(&bm.receiver),
+                        name,
+                    )))
+            {
+                return;
+            }
+            f.clone()
+        }
+        // (A function's and a property's are their own.)
+        Object::Str(_) | Object::None if name == "__doc__" && kind_has_one_doc(kind) => v.clone(),
+        _ => return,
+    };
+    if let Ok(mut memo) = site.builtin_attr.try_borrow_mut() {
+        *memo = Some((kind, kept));
+    }
+}
+
+/// Remember the method that the full read of a dunder off an instance of the
+/// class at `cls`, at version `ver`, left at `slot`, bound, when it's one that
+/// a built-in base defines for every instance (`obj.__str__` of a class with
+/// no `__str__`): [`inst_builtin_bound`] answers the next time.
+///
+/// # Safety
+///
+/// As [`note_value_read`]'s.
+#[cold]
+#[inline(never)]
+unsafe fn note_default_method(st: *mut State, site: &AttrSite, slot: usize, cls: usize) {
+    // SAFETY: the caller's contract; nothing below runs code.
+    unsafe {
+        let Object::BoundMethod(bm) = &*(*st).stack.add(slot) else {
+            return;
+        };
+        let (Object::Instance(inst), f @ Object::Builtin(b)) = (&bm.receiver, &bm.function) else {
+            return;
+        };
+        let of = inst.cls_raw();
+        let Some(name) = site_name(site).filter(|n| n.starts_with("__")) else {
+            return;
+        };
+        if std::ptr::from_ref(of) as usize != cls
+            || bm.py_method
+            || bm.redispatch_descriptor
+            || !b.binds_instance
+            || of.weak_proxy.get()
+            || crate::object::exotic_str_keys_possible()
+            || !Interpreter::default_getattribute(of)
+            || of.lookup(name).is_some()
+            || !crate::builtin_slot_wrapper(&inst.cls(), name).is_some_and(|g| g.is_same(f))
+        {
+            return;
+        }
+        let ver = of.attr_version.peek();
+        if let Some(ms) = (*site.ext)
+            .method_slot(site.pc as usize)
+            .filter(|_| ver != 0)
+        {
+            ms.set_inst_builtin(ver.quiet(), b);
+        }
+    }
 }
 
 /// A plain instance's read of a property whose getter is a builtin
@@ -22613,12 +23199,20 @@ fn type_attr_resolve(
     }
     // (One that `type` has a part in, or may have.)
     let odd = !Interpreter::reads_as_any_name(name);
+    // (A method that a built-in base defines for the object protocol, which
+    // no lookup for an instance's sake finds: `str.__format__`.)
+    let wrapper = || Interpreter::leaf_type_slot_wrapper(cls, name).map(|(b, _)| b);
     let v = if name == "__doc__" {
-        cls.dict
-            .try_borrow()
-            .ok()?
-            .get(&crate::object::StrKey("__doc__"))
-            .cloned()?
+        // (A built-in class's is its name's, as `type.__doc__` reads it.)
+        if cls.flags.is_builtin {
+            crate::builtin_type_doc(&cls.name).map_or(Object::None, Object::from_static)
+        } else {
+            cls.dict
+                .try_borrow()
+                .ok()?
+                .get(&crate::object::StrKey("__doc__"))
+                .cloned()?
+        }
     } else if name == "__new__" {
         // A builtin constructor (`object.__new__`, as `copy`'s
         // `cls.__new__(cls)` reads it): the builtin itself, as a class's
@@ -22639,9 +23233,9 @@ fn type_attr_resolve(
         // (`type`'s own attributes, its data descriptors among them, take
         // these names; but a native method of `type`'s is none, see
         // `type_method_entry`.)
-        type_method_entry(cls, name)?
+        type_method_entry(cls, name).or_else(wrapper)?
     } else {
-        cls.lookup(name)?
+        cls.lookup(name).or_else(wrapper)?
     };
     // A dunder name's value is memoized only as a function (below), and
     // only a name `type` doesn't answer itself; but `__doc__`, which a
@@ -22762,6 +23356,9 @@ fn type_attr_resolve(
         // (Or a value of a type seldom kept on a class: an iterator, a
         // range, a bound method.)
         v if !odd && crate::rarer_class_value(&v) => v,
+        // (A built-in class's descriptor, which a class's read returns as it
+        // is: `OSError.errno`, `BaseException.args`.)
+        v @ (Object::Property(_) | Object::SlotDescriptor(_)) if !odd && cls.flags.is_builtin => v,
         _ => return None,
     };
     if let Ok(mut memo) = site.type_attr.try_borrow_mut() {
@@ -23934,7 +24531,9 @@ unsafe extern "C" fn h_build_set(at: *mut Object, n: u64) -> u32 {
         {
             return 1;
         }
-        if !(0..n).all(|j| native_set_item(&*at.add(j))) {
+        if !(0..n).all(|j| native_set_item(&*at.add(j)))
+            && !(0..n).all(|j| settled_set_item(&*at.add(j)))
+        {
             return match build_set_leaf(at, n) {
                 Some(()) => 0,
                 None => 1,
@@ -23959,6 +24558,23 @@ fn native_set_item(v: &Object) -> bool {
         v,
         Object::Str(_) | Object::Int(_) | Object::Bool(_) | Object::None | Object::Float(_)
     )
+}
+
+/// Whether hashing `v` and comparing it with another such item runs no code
+/// and can't fail: [`native_set_item`]'s kinds, tuples and bytes of them,
+/// functions, their bound methods (`{self.start, self.stop}`), and classes
+/// that hash by identity.
+#[inline(never)]
+fn settled_set_item(v: &Object) -> bool {
+    match v {
+        Object::Function(_) | Object::Builtin(_) => true,
+        Object::BoundMethod(bm) => {
+            !bm.redispatch_descriptor
+                && matches!(bm.function, Object::Function(_) | Object::Builtin(_))
+        }
+        Object::Type(t) => crate::object::type_hash_is_identity(t),
+        _ => native_set_item(v) || crate::seqiter::plain_hashable(v, 0),
+    }
 }
 
 /// [`h_build_set`] of up to eight items, some of them instances whose
@@ -29209,12 +29825,20 @@ unsafe fn direct_call<const CALL: bool>(
         // no closure.)
         let at = Rc::as_ptr(code_rc) as usize;
         let key = site_key(at, has_self);
-        let (native, packed) = if site.key == key {
+        let nargs = len - start - 2 + usize::from(has_self);
+        // (A site mostly passes one number of arguments, but a `partial`'s
+        // stored ones come on top of it: the defaults taken must be those
+        // of this call.)
+        let binds = |packed: usize| {
+            let declared = code_rc.arg_count as usize;
+            declared == nargs + (packed & !((CELLS_BIT | EXTENDED_BIT) as usize))
+                || (nargs > declared && code_rc.has_varargs)
+        };
+        let (native, packed) = if site.key == key && binds(site.missing as usize) {
             (site.native, site.missing as usize)
-        } else if site.alt_key == key {
+        } else if site.alt_key == key && binds(site.alt_missing as usize) {
             (site.alt_native, site.alt_missing as usize)
         } else {
-            let nargs = len - start - 2 + usize::from(has_self);
             // A leaf's compiled body costs less than evaluating it frameless:
             // one without a body evaluates in place until it gets one, as a
             // callee of compiled code that switches does. (A site that calls
@@ -31257,17 +31881,6 @@ unsafe fn call_kernel_in_place(s: &mut State, site: &BuiltinSite, lenu: usize) -
                     }
                     KERNEL_RAISED => return KERNEL_RAISED,
                     _ => {}
-                }
-                // `set.add` of an instance whose class's `__hash__` evaluates
-                // frameless (see `set_add_leaf_hashed`).
-                if site.kind == Some(K::SetAdd)
-                    && site.argc == 1
-                    && set_add_leaf_hashed(&*s.interp, recv, arg(1))
-                {
-                    crate::release_operands(&*s.interp, base.add(start), lenu - start);
-                    base.add(start).write(Object::None);
-                    s.len = start + 1;
-                    return 0;
                 }
                 // `dict.get` likewise (see `dict_get_leaf_hashed`).
                 if site.kind == Some(K::DictGet) {
@@ -34383,8 +34996,9 @@ unsafe fn direct_call_kw(
         }
         // (A site whose calls the general loop bound has the binding
         // verified, and the slot filled, here.)
-        let covered = match crate::code_call_slot(code, pc)?.hit(fp, Rc::as_ptr(code_rc)) {
-            Some((covered, _)) if own == func_id => covered,
+        let bind = crate::CallShape::kw_bind(perm, eff_argc);
+        let covered = match crate::code_call_slot(code, pc)?.hit_kw(Rc::as_ptr(code_rc), bind) {
+            Some(covered) if own == func_id => covered,
             _ => {
                 let Object::Tuple(names) = &*st.stack.add(len - 1) else {
                     return None;
@@ -35099,6 +35713,7 @@ unsafe fn spread_ctor<const TYPE_CALL: bool>(
             st,
             records::CallAt::new(pc, start, n, None),
             len,
+            None,
         ) {
             Some(r) => {
                 drop(spread);
@@ -35539,6 +36154,19 @@ unsafe extern "C" fn h_call_ex(
             return CALL_DECLINED;
         }
         let start = len - 4;
+        // A named tuple's items, or another instance's of a class over
+        // `tuple` or `list` that iterates as its value does: the value.
+        let items = st.stack.add(start + 2);
+        if matches!(&*items, Object::Instance(_)) {
+            if let Some(value @ (Object::Tuple(_) | Object::List(_))) =
+                crate::seqiter::plain_payload(&*items)
+            {
+                if droppable(&*items) {
+                    let value = crate::clone_hot(value);
+                    crate::drop_hot(std::mem::replace(&mut *items, value));
+                }
+            }
+        }
         // A `functools.lru_cache` wrapper's cache hit over a tuple or list
         // and no keywords (`_shadowed_dict_from_weakref_mro_tuple(*refs)`
         // in `inspect`), in place; a miss leaves it to the paths below.
@@ -35569,6 +36197,11 @@ unsafe extern "C" fn h_call_ex(
             if let Some(r) = spread_partial_pos(st, pc, start, &mut *site) {
                 return r;
             }
+        }
+        // An instance with a Python `__call__`, or a partial whose keywords
+        // and the call's own meet: the function it stands for.
+        if matches!(&*st.stack.add(start), Object::Instance(_) | Object::Type(_)) {
+            expand_callee(st, start);
         }
         // A warm leaf function's call over a tuple that fills its
         // parameters (`fn(*args)` in a decorator's forwarder): evaluated in
@@ -35630,6 +36263,105 @@ unsafe extern "C" fn h_call_ex(
             return r;
         }
         call_ex_general(st, pc, start)
+    }
+}
+
+/// The callee at `start` of a `CALL_FUNCTION_EX` (its self slot empty)
+/// replaced by the function its own `__call__` would call, where that
+/// needs no code of its own: an instance or a class whose class has a
+/// Python `__call__` by that function bound to it; a `functools.partial`
+/// that the lanes for one don't take (keywords on both sides, or stored
+/// keywords beside stored positionals) by its function, the stored
+/// arguments ahead of the call's. Any other callee stays as it is.
+///
+/// # Safety
+///
+/// As [`h_call_ex`]'s, with the four operands from `start`.
+#[inline(never)]
+unsafe fn expand_callee(st: &mut State, start: usize) {
+    // SAFETY: the caller's contract; nothing here runs code but the last
+    // release of a partial, which is the full call's to order.
+    unsafe {
+        let at = st.stack.add(start);
+        if !matches!(&*at.add(1), Object::Unbound) || crate::trace::any_observers_active() {
+            return;
+        }
+        let f = match &*at {
+            Object::Type(t) => match Interpreter::meta_call_function(t) {
+                Some(f @ Object::Function(_)) => f,
+                _ => return,
+            },
+            Object::Instance(inst) if crate::stdlib::functools_mod::is_partial_exact(&*at) => {
+                if Rc::strong_count(inst) >= 2 && Interpreter::instance_calls_partial(inst) {
+                    expand_partial(at, inst);
+                }
+                return;
+            }
+            Object::Instance(inst) => match Interpreter::instance_call_function(inst) {
+                Some(f) => Object::Function(f),
+                None => return,
+            },
+            _ => return,
+        };
+        let receiver = at.read();
+        at.write(Object::BoundMethod(Rc::new(
+            crate::object::BoundMethod::new(receiver, f),
+        )));
+    }
+}
+
+/// [`expand_callee`]'s partial `inst`, whose operands are at `at` (held by
+/// something else too, so that its release here frees nothing).
+///
+/// # Safety
+///
+/// As [`expand_callee`]'s.
+unsafe fn expand_partial(at: *mut Object, inst: &Rc<crate::types::PyInstance>) {
+    // SAFETY: the caller's contract; the reads and the copies run no code
+    // (a partial's keywords are strings).
+    unsafe {
+        let Object::Tuple(items) = &*at.add(2) else {
+            return;
+        };
+        let own = match &*at.add(3) {
+            Object::Unbound => None,
+            Object::Dict(d) => match d.peek() {
+                Some(d) => Some(d),
+                None => return,
+            },
+            _ => return,
+        };
+        let parts = crate::stdlib::functools_mod::with_partial_call(inst, |func, stored, kw| {
+            if !partial_target_ok(func) {
+                return None;
+            }
+            let all = (!stored.is_empty()).then(|| {
+                let mut v = Vec::with_capacity(stored.len() + items.len());
+                v.extend(stored.iter().cloned());
+                v.extend(items.iter().cloned());
+                Object::new_tuple(v)
+            });
+            let named = (!kw.is_empty()).then(|| {
+                let mut d = kw.clone();
+                for (k, v) in own.into_iter().flat_map(|own| own.iter()) {
+                    d.insert(k.clone(), v.clone());
+                }
+                crate::gc_trace::built_dict(d)
+            });
+            Some((func.clone(), all, named))
+        });
+        let Some((func, all, named)) = parts else {
+            return;
+        };
+        drop(at.replace(func));
+        // (What the new tuple and dict hold keeps the old ones' items: they
+        // free nothing else.)
+        if let Some(all) = all {
+            drop(at.add(2).replace(all));
+        }
+        if let Some(named) = named {
+            drop(at.add(3).replace(named));
+        }
     }
 }
 
@@ -36754,10 +37486,10 @@ unsafe extern "C" fn h_send(st: *mut State, pc: u64, len: u64) -> u32 {
         // An `itertools` or other native adapter (`yield from repeat(0, n)`)
         // whose next step runs no code: likewise.
         if len >= 2 {
-            if let (Object::LazyIter(l), Object::None) =
+            if let (it @ Object::LazyIter(_), Object::None) =
                 (&*st.stack.add(len - 2), &*st.stack.add(len - 1))
             {
-                match (*st.interp).lazy_core_next(l) {
+                match (*st.interp).quiet_step(it) {
                     Some(Some(v)) => {
                         st.stack.add(len - 1).write(v);
                         st.len = len;
@@ -36801,6 +37533,22 @@ unsafe extern "C" fn h_send(st: *mut State, pc: u64, len: u64) -> u32 {
                 st.stack.add(len - 1).write(v);
                 st.len = len;
                 return r;
+            }
+        }
+        // A deque's or an array's iterator, stepped as the adapters are.
+        if len >= 2 {
+            if let (it @ Object::Instance(_), Object::None) =
+                (&*st.stack.add(len - 2), &*st.stack.add(len - 1))
+            {
+                if let Some(item) = (*st.interp).quiet_step(it) {
+                    let (v, r) = match item {
+                        Some(v) => (v, SEND_YIELDED),
+                        None => (Object::None, 0),
+                    };
+                    st.stack.add(len - 1).write(v);
+                    st.len = len;
+                    return r;
+                }
             }
         }
         if len >= 2
@@ -37693,11 +38441,13 @@ unsafe extern "C" fn h_raise(st: *mut State, pc: u64, len: u64, n: u64) -> u32 {
         };
         let exc_ok = match &*st.stack.add(len - n) {
             v @ Object::Instance(_) => instance(v),
-            Object::Type(t) => {
-                t.flags.is_builtin
-                    && t.flags.is_exception
-                    && crate::exc_family_flags(t) & crate::EXC_FAM_GROUP == 0
+            // (A Python class's construction runs no code when it has no
+            // `__init__` or `__new__` of its own; an instance with a
+            // `__del__` has to be made, which `blind_raise` leaves out.)
+            Object::Type(t) if t.flags.is_builtin => {
+                t.flags.is_exception && crate::exc_family_flags(t) & crate::EXC_FAM_GROUP == 0
             }
+            Object::Type(t) => !t.instances_need_finalize() && Interpreter::raises_plainly(t),
             _ => false,
         };
         let cause_ok = n == 1 || {
@@ -47593,6 +48343,7 @@ impl<'a> Lower<'a> {
             hook: std::cell::RefCell::new(None),
             getter: std::cell::RefCell::new(None),
             getter_descr: Cell::new((std::ptr::null(), 0)),
+            getter_calls: Cell::new(false),
             ext_getter: Cell::new((0, None)),
             type_attr: std::cell::RefCell::new(None),
             meta_ok: Cell::new(0),

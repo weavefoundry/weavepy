@@ -3366,6 +3366,10 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
         let obj = args.first().ok_or_else(|| {
             crate::error::type_error("object.__hash__() takes exactly 1 argument")
         })?;
+        // (`None` hashes as its class does.)
+        if matches!(obj, Object::None) {
+            return crate::builtins::hash_object(obj);
+        }
         Ok(Object::Int(crate::object::identity_hash(obj)))
     }
     let mut dict = object_.dict.borrow_mut();
@@ -3664,35 +3668,62 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
         // `isinstance` against a runtime-checkable protocol): its managed
         // dict, as a plain read gives it.
         if name == "__dict__" {
-            if inst.native.get().is_some() || !crate::Interpreter::managed_dict_attr(cls) {
+            if !crate::dict_read_is_own(inst) || !crate::Interpreter::managed_dict_member(cls) {
                 return None;
             }
             return Some(Ok(Object::Dict(inst.dict_shared())));
         }
+        if name == "__class__"
+            && !cls.flags.is_builtin
+            && cls.dunder(crate::types::Dunder::Class).object_owner()
+            && !cls.weak_proxy.get()
+        {
+            return Some(Ok(Object::Type(inst.cls())));
+        }
         // (Dunders may be the object's or a builtin base's own.)
         if name.starts_with("__") && name.ends_with("__")
-            || inst.native.get().is_some()
+            || !crate::dict_read_is_own(inst)
             || cls.native_kind.get() != 0
             || cls.is_super_proxy_type()
             || crate::object::exotic_str_keys_possible()
         {
             return None;
         }
+        let own = |inst: &crate::types::PyInstance| inst.attr_get_str(name);
         match cls.lookup(name) {
-            Some(Object::SlotDescriptor(slot)) if slot.name == name => {
-                inst.slots.try_borrow().ok()?.get(name).cloned().map(Ok)
-            }
-            // Nothing on the class, or something the instance's own
-            // attribute shadows (a function, a plain value).
-            None
-            | Some(
-                Object::Function(_)
-                | Object::Int(_)
+            // What the instance doesn't shadow: a method, bound, or a value.
+            Some(f @ Object::Function(_)) => Some(Ok(own(inst).unwrap_or_else(|| {
+                Object::BoundMethod(Rc::new(crate::object::BoundMethod::new(args[0].clone(), f)))
+            }))),
+            Some(
+                v @ (Object::Int(_)
                 | Object::Float(_)
                 | Object::Bool(_)
                 | Object::None
-                | Object::Str(_),
-            ) => inst.attr_get_str(name).map(Ok),
+                | Object::Str(_)
+                | Object::Tuple(_)
+                | Object::List(_)
+                | Object::Dict(_)
+                | Object::Set(_)
+                | Object::FrozenSet(_)),
+            ) => Some(Ok(own(inst).unwrap_or(v))),
+            Some(Object::StaticMethod(w)) => match w.func() {
+                f @ Object::Function(_) => Some(Ok(own(inst).unwrap_or(f))),
+                _ => None,
+            },
+            Some(Object::ClassMethod(w)) => match w.func() {
+                f @ Object::Function(_) => Some(Ok(own(inst).unwrap_or_else(|| {
+                    Object::BoundMethod(Rc::new(crate::object::BoundMethod::py_method(
+                        Object::Type(inst.cls()),
+                        f,
+                    )))
+                }))),
+                _ => None,
+            },
+            Some(Object::SlotDescriptor(slot)) if slot.name == name => {
+                inst.slots.try_borrow().ok()?.get(name).cloned().map(Ok)
+            }
+            None => own(inst).map(Ok),
             Some(_) => None,
         }
     }
@@ -6978,8 +7009,28 @@ fn install_numeric_class_methods(bt: &BuiltinTypes) {
         &bt.bytes_,
         &bt.tuple_,
         &bt.frozenset_,
+        &bt.method_,
+        &bt.builtin_function_,
+        &bt.method_wrapper_,
     ] {
         install_hash(ty);
+    }
+    // The comparisons of methods: of one function, or native method, bound to
+    // one object.
+    for ty in [&bt.method_, &bt.builtin_function_, &bt.method_wrapper_] {
+        install_method(ty, "__eq__", |args| method_equality(args, false));
+        install_method(ty, "__ne__", |args| method_equality(args, true));
+    }
+    fn method_equality(args: &[Object], negated: bool) -> Result<Object, RuntimeError> {
+        let [a, b] = args else {
+            return Err(crate::error::type_error("expected 1 argument, got 0"));
+        };
+        let same_class = Rc::ptr_eq(&crate::builtins::class_of(a), &crate::builtins::class_of(b));
+        Ok(if same_class {
+            Object::Bool(a.eq_value(b) != negated)
+        } else {
+            crate::vm_singletons::not_implemented()
+        })
     }
 
     // Expose the inherited numeric coercion dunders so a subclass that does

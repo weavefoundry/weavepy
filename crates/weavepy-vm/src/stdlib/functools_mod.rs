@@ -2568,7 +2568,7 @@ fn reduce(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runtim
     };
     let mut acc = match args.get(2) {
         Some(initial) => initial.clone(),
-        None => match interp.iter_next(&it, &globals)? {
+        None => match interp.iter_next_in_place(&it, &globals)? {
             Some(first) => first,
             None => {
                 return Err(type_error(
@@ -2577,7 +2577,7 @@ fn reduce(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runtim
             }
         },
     };
-    while let Some(x) = interp.iter_next(&it, &globals)? {
+    while let Some(x) = interp.iter_next_in_place(&it, &globals)? {
         acc = step(interp, acc, x)?;
     }
     Ok(acc)

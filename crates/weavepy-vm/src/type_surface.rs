@@ -159,7 +159,11 @@ pub(crate) fn install_docs_table_surface(bt: &BuiltinTypes) {
                 None => continue,
             }
         };
-        crate::descr_registry::mark_surface_only(&entry);
+        // (`object.__getstate__` is the method itself: a plain call of it on
+        // an instance finds it as any other method.)
+        if member != "__getstate__" {
+            crate::descr_registry::mark_surface_only(&entry);
+        }
         // Register right away (not just in the final sweep): later table
         // rows resolve *through this dict entry* (`UnicodeError.__init__`
         // finds `ValueError`'s mirror), and only a recorded `objclass`

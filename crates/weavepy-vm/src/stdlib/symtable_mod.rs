@@ -715,10 +715,10 @@ impl Builder {
                 }
             }
             S::Assign { targets, value } => {
-                self.visit_expr(value);
                 for t in targets {
                     self.bind_target(t);
                 }
+                self.visit_expr(value);
             }
             S::AugAssign { target, value, .. } => {
                 // CPython visits the augmented target as a Store (DEF_LOCAL

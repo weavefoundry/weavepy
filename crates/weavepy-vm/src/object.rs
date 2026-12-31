@@ -1143,59 +1143,7 @@ impl PyFrame {
             return Some(Object::new_dict());
         }
         let mirror = self.locals_mirror.borrow().clone()?;
-        let snapshot = mirror.borrow();
-        let varnames = &self.code.varnames;
-        let cell_names: Vec<&weavepy_compiler::Name> = self
-            .code
-            .cellvars
-            .iter()
-            .chain(self.code.freevars.iter())
-            .collect();
-        // Function frames: copy the locals array into a dict so user
-        // code can read by name. Cell variables live in the cell, not
-        // the local slot.
-        let mut d = DictData::default();
-        // (The names as the interpreter's own strings, their hashes known.)
-        let key =
-            |name: &weavepy_compiler::Name| DictKey(crate::stdlib::sys::intern_code_name(name));
-        for (name, value) in varnames.iter().zip(snapshot.iter()) {
-            // Compiler-synthesized temporaries (`.retval0`,
-            // `.eg_remaining0`, …) are implementation detail —
-            // CPython keeps its equivalents on the value stack, so
-            // they never appear in `f_locals`.
-            if name.starts_with('.') {
-                continue;
-            }
-            if matches!(value, Object::Unbound) {
-                if let Some(idx) = cell_names.iter().position(|c| *c == name) {
-                    if let Some(cell) = self.cells.borrow().get(idx) {
-                        let v = cell.borrow().clone();
-                        if !matches!(v, Object::Unbound) {
-                            d.insert(key(name), v);
-                        }
-                        continue;
-                    }
-                }
-            }
-            // Unbound slots (never assigned, or `del`eted) are absent
-            // from `f_locals`; a local that *is* bound to `None`
-            // stays visible (NameError suggestions rely on this).
-            if !matches!(value, Object::Unbound) {
-                d.insert(key(name), value.clone());
-            }
-        }
-        // Cellvars not present in varnames (e.g. `__class__`).
-        for (i, name) in cell_names.iter().enumerate() {
-            if varnames.iter().any(|v| v == *name) {
-                continue;
-            }
-            if let Some(cell) = self.cells.borrow().get(i) {
-                let v = cell.borrow().clone();
-                if !matches!(v, Object::Unbound) {
-                    d.insert(key(name), v);
-                }
-            }
-        }
+        let mut d = function_locals(&self.code, &mirror.borrow(), &self.cells.borrow());
         // PEP 667: keys stored through the FrameLocalsProxy that don't
         // name a fast local land in `f_extra_locals` and are part of
         // every snapshot (`locals()`, `PyEval_GetFrameLocals`).
@@ -1929,6 +1877,81 @@ impl FrameShell {
 
 /// The interpreter call-stack spine: one shell per live activation.
 pub type FrameStack = Rc<RefCell<Vec<Rc<FrameShell>>>>;
+
+/// A function's fast locals and cells by name, as `locals()` gives them:
+/// `snapshot` its locals array, `cells` its cells and free variables.
+fn function_locals(code: &CodeObject, snapshot: &[Object], cells: &Cells) -> DictData {
+    let varnames = &code.varnames;
+    let cell_names: Vec<&weavepy_compiler::Name> =
+        code.cellvars.iter().chain(code.freevars.iter()).collect();
+    // Function frames: copy the locals array into a dict so user
+    // code can read by name. Cell variables live in the cell, not
+    // the local slot.
+    let mut d = DictData::default();
+    // (The names as the interpreter's own strings, their hashes known.)
+    let key = |name: &weavepy_compiler::Name| DictKey(crate::stdlib::sys::intern_code_name(name));
+    for (name, value) in varnames.iter().zip(snapshot.iter()) {
+        // Compiler-synthesized temporaries (`.retval0`,
+        // `.eg_remaining0`, …) are implementation detail —
+        // CPython keeps its equivalents on the value stack, so
+        // they never appear in `f_locals`.
+        if name.starts_with('.') {
+            continue;
+        }
+        if matches!(value, Object::Unbound) {
+            if let Some(idx) = cell_names.iter().position(|c| *c == name) {
+                if let Some(cell) = cells.get(idx) {
+                    let v = cell.borrow().clone();
+                    if !matches!(v, Object::Unbound) {
+                        d.insert(key(name), v);
+                    }
+                    continue;
+                }
+            }
+        }
+        // Unbound slots (never assigned, or `del`eted) are absent
+        // from `f_locals`; a local that *is* bound to `None`
+        // stays visible (NameError suggestions rely on this).
+        if !matches!(value, Object::Unbound) {
+            d.insert(key(name), value.clone());
+        }
+    }
+    // Cellvars not present in varnames (e.g. `__class__`).
+    for (i, name) in cell_names.iter().enumerate() {
+        if varnames.iter().any(|v| v == *name) {
+            continue;
+        }
+        if let Some(cell) = cells.get(i) {
+            let v = cell.borrow().clone();
+            if !matches!(v, Object::Unbound) {
+                d.insert(key(name), v);
+            }
+        }
+    }
+    d
+}
+
+/// `locals()` in the function on top of `stack`, read off its activation,
+/// which needs no frame object for that: neither one for each caller, which
+/// a call deep down paid for each time. `None` when the activation has a
+/// frame object already (names added to its `f_locals` count too), or runs
+/// a module's or a class's body, whose namespace it is.
+pub fn stack_top_locals(stack: &FrameStack) -> Option<Object> {
+    let s = stack.borrow();
+    let shell = s.last()?;
+    if shell
+        .has_materialized
+        .load(std::sync::atomic::Ordering::Relaxed)
+        || shell.class_namespace.is_some()
+        || shell.class_namespace_obj.is_some()
+        || shell.code.name == "<module>"
+    {
+        return None;
+    }
+    let locals = shell.locals.try_borrow().ok()?;
+    let d = function_locals(&shell.code, &locals, &shell.cells);
+    Some(Object::Dict(Rc::new(RefCell::new(d))))
+}
 
 /// Materialise the frame at `idx` (0 = outermost) together with
 /// everything below it, linking `back` pointers bottom-up, and return
@@ -14984,6 +15007,41 @@ impl PyIterator {
         true
     }
 
+    /// Where a cursor stands that [`Self::pure_skip`] steps, for
+    /// [`Self::pure_rewind`].
+    #[inline]
+    pub(crate) fn pure_position(&self) -> i64 {
+        match self {
+            PyIterator::List { index, .. }
+            | PyIterator::Tuple { index, .. }
+            | PyIterator::Bytes { index, .. }
+            | PyIterator::ByteArray { index, .. }
+            | PyIterator::Str { index, .. }
+            | PyIterator::DictKeys { index, .. }
+            | PyIterator::Set { index, .. } => *index as i64,
+            PyIterator::Range { current, .. } => *current,
+            PyIterator::Reversed { index, .. } => *index as i64,
+            _ => 0,
+        }
+    }
+
+    /// Step back to `at` ([`Self::pure_position`]) over the item that
+    /// [`Self::pure_skip`] stepped past, nothing having run since.
+    pub(crate) fn pure_rewind(&mut self, at: i64) {
+        match self {
+            PyIterator::List { index, .. }
+            | PyIterator::Tuple { index, .. }
+            | PyIterator::Bytes { index, .. }
+            | PyIterator::ByteArray { index, .. }
+            | PyIterator::Str { index, .. }
+            | PyIterator::DictKeys { index, .. }
+            | PyIterator::Set { index, .. } => *index = at as usize,
+            PyIterator::Range { current, .. } => *current = at,
+            PyIterator::Reversed { index, .. } => *index = at as _,
+            _ => {}
+        }
+    }
+
     /// Whether this iterator can participate in a reference cycle and so
     /// should be enrolled with the cycle GC when created (CPython tracks
     /// these `*_iterator` objects). Scalar iterators (`range`, `str`,
@@ -17491,7 +17549,7 @@ impl Object {
                     c.linetable.iter().copied().find(|l| *l > 0).unwrap_or(1)
                 };
                 format!(
-                    "<code object {} at 0x{:012x}, file \"{}\", line {}>",
+                    "<code object {} at 0x{:x}, file \"{}\", line {}>",
                     c.name,
                     Rc::as_ptr(c) as usize,
                     c.filename,

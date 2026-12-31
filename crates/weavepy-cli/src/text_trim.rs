@@ -12,7 +12,7 @@
 //! So now and then (see [`grown`], which the memory tick calls) the process
 //! releases every page of its code and its constants (the read-only part of
 //! the binary, which the file backs as it is): on Linux with
-//! `madvise(MADV_DONTNEED)`, on macOS by mapping the file over them again
+//! `madvise(MADV_DONTNEED)`, on macOS by mapping them over themselves again
 //! (as `alloc.rs` releases heap pages there, and for the same reason:
 //! nothing else takes pages out of the resident set at once). On Linux that
 //! part is larger still, since a fault there maps the sixteen pages around
@@ -20,6 +20,12 @@
 //! program is still running comes back a soft fault a page, about two
 //! microseconds each. What doesn't come back is everything the process only
 //! passed through.
+//!
+//! No descriptor is opened for it on macOS: one that is, on a thread the
+//! program knows nothing of, takes the lowest free number, which the
+//! program may have closed a moment ago and may still use by mistake. (With
+//! the executable open there, `os.fchmod(fd, 0)` made it a file that nobody
+//! could run.)
 //!
 //! A release costs the process two or three milliseconds, nearly all of it
 //! those faults (a program in the middle of its imports runs through about
@@ -191,8 +197,7 @@ static REST_DONE: AtomicBool = AtomicBool::new(false);
 
 /// Find this binary's code and constants, for [`grown`] to release as the
 /// process grows (see the module docs). Does nothing with
-/// `WEAVEPY_TEXT_TRIM=0`, or where they can't be found or the binary's file
-/// isn't what's mapped.
+/// `WEAVEPY_TEXT_TRIM=0`, or where they can't be found.
 pub(crate) fn install() {
     match std::env::var_os("WEAVEPY_TEXT_TRIM") {
         Some(v) if v == "0" => {
@@ -279,15 +284,17 @@ fn whole_pages(span: (usize, usize), page: usize) -> Option<(usize, usize)> {
 /// counting from what this one left (`events` is the runtime's count of
 /// import events now).
 fn rest(at: u64, events: usize) {
+    // (Asked here, on the program's thread: Linux tells through a file, and
+    // no other thread opens one, see the module docs.)
+    if sys::traced() {
+        return;
+    }
     let spawned = std::thread::Builder::new()
         .name("weavepy-trim".into())
         .stack_size(64 << 10)
         .spawn(move || {
             weavepy::vm::stdlib::signal_mod::keep_signals_off_this_thread();
-            if STATE.load(Ordering::Acquire) != READY
-                || sys::traced()
-                || BUSY.swap(true, Ordering::Acquire)
-            {
+            if STATE.load(Ordering::Acquire) != READY || BUSY.swap(true, Ordering::Acquire) {
                 return;
             }
             let began = std::time::Instant::now();
@@ -435,12 +442,25 @@ mod sys {
 
     extern "C" {
         fn _dyld_get_image_header(index: u32) -> *const c_void;
-        fn _NSGetExecutablePath(buf: *mut c_char, size: *mut u32) -> c_int;
         fn getsegmentdata(
             header: *const c_void,
             segment: *const c_char,
             size: *mut c_ulong,
         ) -> *mut u8;
+        fn mach_vm_remap(
+            target: u32,
+            address: *mut u64,
+            size: u64,
+            mask: u64,
+            flags: c_int,
+            source: u32,
+            source_address: u64,
+            copy: c_int,
+            protection: *mut c_int,
+            most_protection: *mut c_int,
+            inheritance: u32,
+        ) -> c_int;
+        fn mach_vm_deallocate(target: u32, address: u64, size: u64) -> c_int;
     }
 
     /// The process's resident memory: `task_info`'s `TASK_VM_INFO`, whose
@@ -533,7 +553,7 @@ mod sys {
 
     /// The executable's `__TEXT` segment (its code and constants): `None`
     /// when this code isn't in the executable (the runtime is in a library
-    /// some other program loaded), or the executable's path can't be had.
+    /// some other program loaded).
     ///
     /// (Not through `dladdr`, which reads the image's whole symbol table to
     /// name the address: megabytes of pages for the resident set.)
@@ -558,112 +578,58 @@ mod sys {
         }
         // (Not the header's own page, which the loader and unwinders read.)
         let pages = whole_pages((text + page, segment.1), page)?;
-        PATH.set((executable_path()?, text, page)).ok()?;
         let mut ranges = [(0, 0); super::RANGES];
         ranges[0] = pages;
         Some(Image { ranges })
     }
 
-    /// The executable's absolute path (taken while the process is still in
-    /// the directory it started in), where the image's first byte is mapped,
-    /// and the page size.
-    static PATH: std::sync::OnceLock<(std::ffi::CString, usize, usize)> =
-        std::sync::OnceLock::new();
-
-    /// Which file the executable is (its device and inode), once the first
-    /// release has checked that the file at [`PATH`] is the mapped image
-    /// from its first byte on: `None` if it isn't (a universal binary, whose
-    /// slice starts elsewhere in the file, or a file replaced since the
-    /// process started).
-    static FILE: std::sync::OnceLock<Option<(libc::dev_t, libc::ino_t)>> =
-        std::sync::OnceLock::new();
-
-    fn executable_path() -> Option<std::ffi::CString> {
-        let mut given = [0 as c_char; libc::PATH_MAX as usize];
-        let mut len = given.len() as u32;
-        // SAFETY: `given` has room for `len` bytes.
-        if unsafe { _NSGetExecutablePath(given.as_mut_ptr(), &raw mut len) } != 0 {
-            return None;
-        }
-        // SAFETY: NUL-terminated by the call above.
-        let path = unsafe { std::ffi::CStr::from_ptr(given.as_ptr()) };
-        if path.to_bytes().first() == Some(&b'/') {
-            return Some(path.to_owned());
-        }
-        let mut real = [0 as c_char; libc::PATH_MAX as usize];
-        // SAFETY: a NUL-terminated path, and room for `PATH_MAX` bytes.
-        if unsafe { libc::realpath(given.as_ptr(), real.as_mut_ptr()) }.is_null() {
-            return None;
-        }
-        // SAFETY: `realpath` NUL-terminated it.
-        Some(unsafe { std::ffi::CStr::from_ptr(real.as_ptr()) }.to_owned())
-    }
-
-    /// The file at `path`, open for reading, and which file it is.
-    fn open(path: &std::ffi::CStr) -> Option<(c_int, (libc::dev_t, libc::ino_t))> {
-        // SAFETY: a NUL-terminated path; `stat` has room for the result; the
-        // descriptor is ours.
-        unsafe {
-            let fd = libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
-            if fd < 0 {
-                return None;
-            }
-            let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
-            if libc::fstat(fd, stat.as_mut_ptr()) != 0 {
-                libc::close(fd);
-                return None;
-            }
-            let stat = stat.assume_init();
-            Some((fd, (stat.st_dev, stat.st_ino)))
-        }
-    }
-
-    /// Whether the file `fd` starts with the page mapped at `base`: the
-    /// image's own header and load commands (its UUID among them).
-    fn starts_with_image(fd: c_int, base: usize, page: usize) -> bool {
-        let mut first = vec![0u8; page];
-        // SAFETY: `first` has room for `page` bytes; the header's page is
-        // mapped.
-        unsafe {
-            libc::pread(fd, first.as_mut_ptr().cast(), page, 0) == page as isize
-                && first == std::slice::from_raw_parts(base as *const u8, page)
-        }
-    }
-
     /// Take the pages of `start..start + len` out of the resident set by
-    /// mapping the file over them. `false` if that can't be done, which
-    /// leaves the old mapping in place.
-    ///
-    /// (The file is opened for each release rather than held open: a
-    /// program may close or reuse any descriptor number.)
+    /// mapping them a second time and that over the first. `false` if that
+    /// can't be done, which leaves the old mapping in place.
     ///
     /// # Safety
     ///
     /// The range is whole pages of the image [`locate`] found.
     pub(super) unsafe fn release(start: usize, len: usize) -> bool {
-        let Some((path, base, page)) = PATH.get() else {
-            return false;
-        };
-        let Some((fd, which)) = open(path) else {
-            return false;
-        };
-        let known = *FILE.get_or_init(|| starts_with_image(fd, *base, *page).then_some(which));
-        // SAFETY: the caller's contract; the new mapping has the bytes the
-        // old one had, and replaces it atomically. The descriptor is ours.
-        unsafe {
-            let mapped = known == Some(which)
-                && libc::mmap(
-                    start as *mut c_void,
+        const ANYWHERE: c_int = 1;
+        const FIXED_OVERWRITE: c_int = 0x4000;
+        const INHERIT_COPY: u32 = 1;
+        let (start, len) = (start as u64, len as u64);
+        // `from`'s pages mapped at `to`, or wherever there's room: the same
+        // pages, not a copy of them.
+        let map = |from: u64, mut to: u64, flags: c_int| {
+            let (mut now, mut most) = (0, 0);
+            // SAFETY: the caller's contract; what's replaced has the bytes
+            // that replace it, in one step.
+            #[allow(deprecated)] // (`libc::mach_task_self`)
+            let r = unsafe {
+                let task = libc::mach_task_self();
+                mach_vm_remap(
+                    task,
+                    &raw mut to,
                     len,
-                    libc::PROT_READ | libc::PROT_EXEC,
-                    libc::MAP_PRIVATE | libc::MAP_FIXED,
-                    fd,
-                    (start - base) as libc::off_t,
-                ) as usize
-                    == start;
-            libc::close(fd);
-            mapped
+                    0,
+                    flags,
+                    task,
+                    from,
+                    0,
+                    &raw mut now,
+                    &raw mut most,
+                    INHERIT_COPY,
+                )
+            };
+            (r == 0).then_some(to)
+        };
+        let Some(second) = map(start, 0, ANYWHERE) else {
+            return false;
+        };
+        let mapped = map(second, start, FIXED_OVERWRITE) == Some(start);
+        // SAFETY: the second mapping is this function's own.
+        #[allow(deprecated)] // (`libc::mach_task_self`)
+        unsafe {
+            mach_vm_deallocate(libc::mach_task_self(), second, len);
         }
+        mapped
     }
 }
 

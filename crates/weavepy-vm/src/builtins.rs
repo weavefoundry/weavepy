@@ -8569,6 +8569,22 @@ fn simple_key_set(src: &Object) -> Option<crate::object::SetData> {
         }
         // A short `str`'s characters (`set(word)`).
         Object::Str(s) if s.len() <= 256 => build(&Object::str_chars(s)),
+        // A longer one's, in the order they first come.
+        Object::Str(s) => {
+            let mut seen = [false; 256];
+            let mut others = std::collections::HashSet::new();
+            let mut firsts = String::new();
+            for c in s.chars() {
+                let new = match usize::try_from(u32::from(c)) {
+                    Ok(i) if i < 256 => !std::mem::replace(&mut seen[i], true),
+                    _ => others.insert(c),
+                };
+                if new {
+                    firsts.push(c);
+                }
+            }
+            build(&Object::str_chars(&firsts))
+        }
         // A set's or frozenset's own table, hashes and all; a dict's keys
         // with their stored hashes (each differs from the rest, so none is
         // hashed or compared).
@@ -8576,6 +8592,8 @@ fn simple_key_set(src: &Object) -> Option<crate::object::SetData> {
         Object::FrozenSet(s) => Some(crate::object::SetData::clone(s)),
         Object::Dict(d) => dict_key_set(d),
         Object::DictView(v) if v.kind == crate::object::DictViewKind::Keys => dict_key_set(&v.dict),
+        // A dict's values or items (the pairs hash their fields).
+        Object::DictView(_) => build(&crate::seqiter::plain_contents(src)?),
         _ => None,
     }
 }

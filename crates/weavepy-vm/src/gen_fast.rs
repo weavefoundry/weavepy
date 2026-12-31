@@ -1037,7 +1037,7 @@ fn scalar_compare(kind: CompareKind, a: &Object, b: &Object) -> Option<bool> {
 
 /// The truth of a scalar (`None` for anything else).
 #[inline(always)]
-fn scalar_truth(v: &Object) -> Option<bool> {
+pub(crate) fn scalar_truth(v: &Object) -> Option<bool> {
     Some(match v {
         Object::Bool(b) => *b,
         Object::Int(i) => *i != 0,
@@ -1046,14 +1046,14 @@ fn scalar_truth(v: &Object) -> Option<bool> {
     })
 }
 
-/// A `SEND` of `None` to `it`, a `yield from`'s range, tuple or list
-/// iterator: `Some(Some(item))` its next item, `Some(None)` its end (a
-/// range's or tuple's, which frees nothing), `None` for the general path
-/// (another iterator, or a list's end, which detaches the list and may free
-/// a subclass's owner). Nothing here runs code.
+/// A `SEND` of `None` to `c`, a `yield from`'s native iterator:
+/// `Some(Some(item))` its next item, `Some(None)` its end (where that frees
+/// nothing), `None` for the general path (a step that runs code, or a
+/// list's end, which detaches the list and may free a subclass's owner).
+/// Nothing here runs code.
 #[inline]
-pub(crate) fn send_iter_step(it: &Rc<crate::sync::RefCell<PyIterator>>) -> Option<Option<Object>> {
-    let mut it = it.try_borrow_mut().ok()?;
+pub(crate) fn send_iter_step(c: &Rc<crate::sync::RefCell<PyIterator>>) -> Option<Option<Object>> {
+    let mut it = c.try_borrow_mut().ok()?;
     // A plain dict's entries, the dict unchanged: the checked step's item,
     // or its end (see `PyIterator::dict_step_quiet`).
     if matches!(&*it, PyIterator::DictKeys { .. }) {
@@ -1066,7 +1066,11 @@ pub(crate) fn send_iter_step(it: &Rc<crate::sync::RefCell<PyIterator>>) -> Optio
             *index += 1;
             Some(Some(v))
         }
-        _ => None,
+        // (A set's, a string's, an `enumerate`'s, ...)
+        _ => {
+            drop(it);
+            crate::seqiter::cursor_step(c)
+        }
     }
 }
 
@@ -1629,7 +1633,7 @@ impl Interpreter {
                     }
                     let top = unsafe { &mut *base.add(len - 1) };
                     match top {
-                        Object::Iter(_) => {}
+                        Object::Iter(_) | Object::LazyIter(_) => {}
                         Object::List(_) | Object::Tuple(_) | Object::Range(_) => {
                             let Ok(it) = top.make_iter() else {
                                 break None;
@@ -1659,7 +1663,7 @@ impl Interpreter {
                     // (A body delegating to a generator or anything else
                     // is the general loop's and its delegate steps': it
                     // takes no fast steps from here on.)
-                    if !matches!(unsafe { &*base.add(len - 2) }, Object::Iter(_)) {
+                    if !crate::seqiter::steps_quietly(unsafe { &*base.add(len - 2) }) {
                         no_send_steps(ext);
                         break None;
                     }
@@ -1970,8 +1974,11 @@ impl Interpreter {
                         *index += 1;
                         ForNext::Value(v)
                     }
-                    _ => ForNext::Bail,
+                    _ => self.gen_fast_for_any(top),
                 }
+            }
+            Object::LazyIter(_) | Object::Instance(_) if crate::seqiter::steps_quietly(top) => {
+                self.gen_fast_for_any(top)
             }
             // (The stack slot keeps `g` alive: the inner step runs no code
             // that could reach this frame.)
@@ -1981,6 +1988,17 @@ impl Interpreter {
                 GenNext::Exhausted(_) => ForNext::Exhausted,
                 GenNext::Declined | GenNext::Partial => ForNext::Bail,
             },
+            _ => ForNext::Bail,
+        }
+    }
+
+    /// [`Self::gen_fast_for_iter`] of any other native iterator: its next
+    /// item, or its end where letting it go runs no code.
+    #[inline(never)]
+    fn gen_fast_for_any(&self, top: &Object) -> ForNext {
+        match self.quiet_step(top) {
+            Some(Some(v)) => ForNext::Value(v),
+            Some(None) if crate::seqiter::drops_quietly(top) => ForNext::Exhausted,
             _ => ForNext::Bail,
         }
     }
@@ -2050,7 +2068,7 @@ impl Interpreter {
         let armed = g.armed.get();
         if armed == ARMED_YF {
             // SAFETY: an armed generator's flag is its own.
-            if let Some(v) = unsafe { Self::gen_armed_yf(g) } {
+            if let Some(v) = unsafe { self.gen_armed_yf(g) } {
                 return GenNext::Yielded(v);
             }
         }
@@ -2299,13 +2317,13 @@ impl Interpreter {
                     Some(Object::Generator(_)) if level < CHAIN_LEVELS => {
                         return self.gen_chain_step(g, snap_gen, dead, depth_cell, level);
                     }
-                    // Resting in a `yield from` over a range, tuple or list
-                    // iterator with an item left: the item, the frame
+                    // Resting in a `yield from` over a native iterator with
+                    // an item left: the item, the frame
                     // untouched (a `SEND` of `None` to it and the
                     // `YIELD_VALUE` after are just that). Its end, and every
                     // other iterator, take the general resume.
-                    Some(Object::Iter(it)) => {
-                        if let Some(v) = Self::yield_from_iter_item(frame, code, pc, it) {
+                    Some(it @ (Object::Iter(_) | Object::LazyIter(_) | Object::Instance(_))) => {
+                        if let Some(v) = self.yield_from_iter_item(frame, code, pc, it) {
                             // (The next one without the checks above.)
                             Self::gen_arm_yf(g, frame);
                             return GenNext::Yielded(v);
@@ -2452,7 +2470,7 @@ impl Interpreter {
         }
         if armed == ARMED_YF {
             // SAFETY: the caller's contract.
-            if let Some(v) = unsafe { Self::gen_armed_yf(g) } {
+            if let Some(v) = unsafe { self.gen_armed_yf(g) } {
                 return Some(GenNext::Yielded(v));
             }
         } else if armed >= ARMED_WALK && armed != ARMED_FRESH {
@@ -2823,7 +2841,10 @@ impl Interpreter {
     pub(crate) fn gen_arm_yf(g: &PyGenerator, frame: &Frame) {
         // (What a run of the body's native code from here takes: see
         // `gen_arm_sent`.)
-        if matches!(frame.stack.last(), Some(Object::Iter(_)))
+        if frame
+            .stack
+            .last()
+            .is_some_and(crate::seqiter::steps_quietly)
             && g.chain.get() == 0
             && !frame.sent_consumed
             && !frame.has_saved_exc_info()
@@ -2846,19 +2867,15 @@ impl Interpreter {
     /// As [`Self::gen_armed_next`]'s.
     #[cfg(feature = "jit")]
     #[inline(always)]
-    pub(crate) unsafe fn gen_armed_yf(g: &Rc<PyGenerator>) -> Option<Object> {
+    pub(crate) unsafe fn gen_armed_yf(&self, g: &Rc<PyGenerator>) -> Option<Object> {
         // SAFETY: an armed generator is suspended and nothing borrows its
         // state; the step runs no code.
         unsafe {
             match &*g.state_raw().as_ptr() {
                 GeneratorState::Suspended(frame) if !crate::trace::any_observers_active() => {
-                    match frame.stack.last() {
-                        Some(Object::Iter(it)) => {
-                            let code: &CodeObject = &*Rc::as_ptr(&frame.code);
-                            Self::yield_from_iter_item(frame, code, frame.pc as usize, it)
-                        }
-                        _ => None,
-                    }
+                    let it = frame.stack.last()?;
+                    let code: &CodeObject = &*Rc::as_ptr(&frame.code);
+                    self.yield_from_iter_item(frame, code, frame.pc as usize, it)
                 }
                 _ => None,
             }
@@ -3498,25 +3515,27 @@ impl Interpreter {
     /// it runs no code and doesn't end it (see `gen_native_next`).
     #[inline]
     pub(crate) fn yield_from_iter_item(
+        &self,
         frame: &Frame,
         code: &CodeObject,
         pc: usize,
-        it: &Rc<crate::sync::RefCell<PyIterator>>,
+        it: &Object,
     ) -> Option<Object> {
         // (A loop's iterator tops the stack at a plain yield: only a
         // `yield from`'s resume point goes on.)
         let send = crate::yield_from_resend(&code.instructions, pc)?;
-        Self::yield_from_iter_step(frame, code, send, it)
+        self.yield_from_iter_step(frame, code, send, it)
     }
 
     /// [`Self::yield_from_iter_item`] past its resume-point check (`send`
     /// is the `SEND`'s pc).
     #[inline(never)]
     fn yield_from_iter_step(
+        &self,
         frame: &Frame,
         code: &CodeObject,
         send: usize,
-        it: &Rc<crate::sync::RefCell<PyIterator>>,
+        recv: &Object,
     ) -> Option<Object> {
         use std::sync::atomic::Ordering;
         #[cfg(feature = "jit")]
@@ -3535,6 +3554,9 @@ impl Interpreter {
         {
             return None;
         }
+        let Object::Iter(it) = recv else {
+            return self.quiet_step(recv).flatten();
+        };
         // A list's item in line, the common delegate.
         // SAFETY: nothing runs code between the peeks and their last use
         // (an item's clone only counts a reference).
@@ -3558,7 +3580,10 @@ impl Interpreter {
                 *index += 1;
                 Some(v)
             }
-            _ => None,
+            _ => {
+                drop(it);
+                self.quiet_step(recv).flatten()
+            }
         }
     }
 

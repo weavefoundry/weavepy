@@ -366,6 +366,9 @@ pub(crate) enum Verdict {
     /// The class, over `list`, keeps `list`'s `__delitem__` (see
     /// `Interpreter::plain_list_part`); `name` unused.
     ListDelPlain = 45,
+    /// The class, over a built-in container or `str`, keeps the `__iter__`
+    /// and `__len__` of that (see `seqiter::plain_payload`); `name` unused.
+    IterPlain = 46,
 }
 
 pub struct AttrVersion(std::sync::atomic::AtomicU64);
@@ -2786,7 +2789,7 @@ impl TypeObject {
     /// `__slots__` of its own lays out the members it inherits, beside its
     /// instances' `__dict__`, unless a base's are served natively.)
     fn member_slot_layout(&self) -> Option<SharedSlice<DictKey>> {
-        const MAX: usize = 32;
+        const MAX: usize = 128;
         if self.flags.is_exception || self.slots_served_natively() {
             return None;
         }
@@ -2832,11 +2835,14 @@ impl TypeObject {
                     continue;
                 }
                 if !names.contains(name) {
+                    if names.len() == MAX {
+                        return None;
+                    }
                     names.push(name.clone());
                 }
             }
         }
-        (!names.is_empty() && names.len() <= MAX)
+        (!names.is_empty())
             .then(|| SharedSlice::from(names.iter().map(|n| slot_key(n)).collect::<Vec<_>>()))
     }
 
@@ -3116,20 +3122,12 @@ impl TypeObject {
         // Iterative walk with a visited set: reentrant `__bases__`
         // assignment can leave a *cycle* through the subclass registry
         // (gh-92112), which naive recursion would loop on forever.
-        let mut visited: Vec<*const TypeObject> = vec![std::ptr::from_ref::<TypeObject>(self)];
         self.getattribute_kind.set(0);
         self.setattr_kind.set(0);
-        let mut queue: Vec<Rc<TypeObject>> = self.subclasses();
-        while let Some(t) = queue.pop() {
-            let ptr = Rc::as_ptr(&t);
-            if visited.contains(&ptr) {
-                continue;
-            }
-            visited.push(ptr);
+        self.each_subclass(|t| {
             t.getattribute_kind.set(0);
             t.setattr_kind.set(0);
-            queue.extend(t.subclasses());
-        }
+        });
     }
 
     /// Advance [`Self::attr_version`] for this type and every transitive
@@ -3343,17 +3341,9 @@ impl TypeObject {
             self.subclasses_unseen_at.store(changes, Relaxed);
             return;
         }
-        let mut visited: Vec<*const TypeObject> = vec![std::ptr::from_ref::<TypeObject>(self)];
-        let mut queue: Vec<Rc<TypeObject>> = self.subclasses();
-        while let Some(t) = queue.pop() {
-            let ptr = Rc::as_ptr(&t);
-            if visited.contains(&ptr) {
-                continue;
-            }
-            visited.push(ptr);
-            move_on(&t);
-            queue.extend(t.subclasses());
-        }
+        self.each_subclass(|t| {
+            move_on(t);
+        });
         // (Each seen one moved, and moving marks nothing.)
         self.subclasses_unseen_at.store(changes, Relaxed);
     }
@@ -3420,14 +3410,7 @@ impl TypeObject {
         {
             return;
         }
-        let mut visited: Vec<*const TypeObject> = vec![std::ptr::from_ref::<TypeObject>(self)];
-        let mut queue: Vec<Rc<TypeObject>> = self.subclasses();
-        while let Some(t) = queue.pop() {
-            let ptr = Rc::as_ptr(&t);
-            if visited.contains(&ptr) {
-                continue;
-            }
-            visited.push(ptr);
+        self.each_subclass(|t| {
             let was = t.attr_version.peek().key();
             t.attr_version.bump();
             t.last_version.store(was, Relaxed);
@@ -3440,8 +3423,7 @@ impl TypeObject {
                 t.carry_bound(was);
             }
             t.mro_kind.store(0, Relaxed);
-            queue.extend(t.subclasses());
-        }
+        });
     }
 
     /// Cached MRO-membership probe behind [`Self::mro_kind`]: `known` and
@@ -3565,18 +3547,10 @@ impl TypeObject {
     /// which `__del__` (if any) an instance resolves. Mirrors
     /// [`Self::invalidate_getattribute_cache`]'s acyclic-with-visited walk.
     pub fn invalidate_finalizer_cache(&self) {
-        let mut visited: Vec<*const TypeObject> = vec![std::ptr::from_ref::<TypeObject>(self)];
         self.has_del.set(0);
-        let mut queue: Vec<Rc<TypeObject>> = self.subclasses();
-        while let Some(t) = queue.pop() {
-            let ptr = Rc::as_ptr(&t);
-            if visited.contains(&ptr) {
-                continue;
-            }
-            visited.push(ptr);
+        self.each_subclass(|t| {
             t.has_del.set(0);
-            queue.extend(t.subclasses());
-        }
+        });
     }
 
     /// Register `sub` as a direct subclass. A dead entry still holds its
@@ -3591,6 +3565,40 @@ impl TypeObject {
         }
         subs.push(Rc::downgrade(sub));
         note_seen_change();
+    }
+
+    /// Call `f` with each class below this one, to any depth, once. What
+    /// was visited is kept (a class with several bases is reached by each,
+    /// and a reentrant `__bases__` assignment can leave a cycle through
+    /// the subclass lists, gh-92112), in a set once there are many: a list
+    /// searched for each class took time by the square of their number,
+    /// 9 milliseconds for each new attribute of a class with 3,000 below.
+    fn each_subclass(&self, mut f: impl FnMut(&Rc<TypeObject>)) {
+        const FEW: usize = 16;
+        let mut few: Vec<*const TypeObject> = vec![std::ptr::from_ref::<TypeObject>(self)];
+        let mut many: std::collections::HashSet<
+            *const TypeObject,
+            std::hash::BuildHasherDefault<crate::fasthash::ObjectIdHasher>,
+        > = std::collections::HashSet::default();
+        let mut queue: Vec<Rc<TypeObject>> = self.subclasses();
+        while let Some(t) = queue.pop() {
+            let ptr = Rc::as_ptr(&t);
+            if few.len() < FEW {
+                if few.contains(&ptr) {
+                    continue;
+                }
+                few.push(ptr);
+            } else {
+                if many.is_empty() {
+                    many.extend(few.iter().copied());
+                }
+                if !many.insert(ptr) {
+                    continue;
+                }
+            }
+            f(&t);
+            queue.extend(t.subclasses());
+        }
     }
 
     /// Live direct subclasses, in registration order. Dead weak refs
@@ -5970,6 +5978,34 @@ impl SlotStorage {
             return None;
         }
         Some(std::array::from_fn(|i| &values[i]))
+    }
+
+    /// [`Self::leading_memo_hit`] without its test for unset values (the
+    /// caller matches each value it reads).
+    #[inline(always)]
+    pub fn leading_memo_raw<const N: usize>(&self, memo: &LayoutMemo) -> Option<&[Object; N]> {
+        let SlotsRef::Fixed(layout, values) = self.view() else {
+            return None;
+        };
+        if SharedSlice::word(layout) != memo.word() {
+            return None;
+        }
+        values.first_chunk()
+    }
+
+    /// [`Self::leading_memo_raw`], mutably.
+    #[inline(always)]
+    pub fn leading_memo_raw_mut<const N: usize>(
+        &mut self,
+        memo: &LayoutMemo,
+    ) -> Option<&mut [Object; N]> {
+        let SlotsMut::Fixed(layout, values) = self.view_mut() else {
+            return None;
+        };
+        if SharedSlice::word(layout) != memo.word() {
+            return None;
+        }
+        values.first_chunk_mut()
     }
 
     /// The first `N` values, mutably, when the store is laid out with

@@ -956,6 +956,62 @@ fn deque_plain_step(
     })
 }
 
+/// The items of `it` onto the deque `recv`, for as long as no step runs
+/// code: whether that was all of them. The deque's parts are held
+/// meanwhile, so a step that reads them (its own iterator's, a callback's)
+/// isn't one of those.
+fn deque_take_quietly(
+    interp: &crate::Interpreter,
+    recv: &Object,
+    it: &Object,
+) -> Result<bool, RuntimeError> {
+    if !matches!(it, Object::Iter(_) | Object::LazyIter(_)) {
+        return Ok(false);
+    }
+    /// How many items leave a bounded deque before they're let go of.
+    const TRIMMED: usize = 64;
+    loop {
+        let mut trimmed = Vec::new();
+        let mut st = receiver(std::slice::from_ref(recv), "extend")?;
+        let data = st.data.clone();
+        let mut d = data.borrow_mut();
+        let maxlen = st.maxlen();
+        let mut taken = false;
+        let ended = loop {
+            if trimmed.len() == TRIMMED {
+                break None;
+            }
+            let Some(next) = interp.quiet_step(it) else {
+                break Some(false);
+            };
+            let Some(v) = next else {
+                break Some(true);
+            };
+            taken = true;
+            d.push(v);
+            if maxlen.is_some_and(|m| d.len() - st.head() > m) {
+                let old = popleft_locked(&mut st, &mut d)?;
+                // (One whose end runs code goes now, as the deque stands.)
+                let last = !crate::seqiter::dies_quietly(&old);
+                trimmed.push(old);
+                if last {
+                    break None;
+                }
+            }
+        };
+        if taken {
+            st.bump_state();
+        }
+        drop(d);
+        drop(st);
+        // (In the order that they left.)
+        drop(trimmed);
+        if let Some(ended) = ended {
+            return Ok(ended);
+        }
+    }
+}
+
 /// `_extend_method(fallback, left)`: a deque's `extend` (or
 /// `extendleft`), which takes a list or tuple in at once (see
 /// [`deque_extend_items`]) and calls the Python function `fallback` with
@@ -1021,10 +1077,15 @@ fn deque_extend_method(args: &[Object]) -> Result<Object, RuntimeError> {
                     // is asked for an iterator.)
                     drop(receiver(std::slice::from_ref(recv), name)?);
                     let it = interp.make_iter(src, &globals)?;
-                    while let Some(item) = interp.iter_next(&it, &globals)? {
+                    loop {
+                        if !left && deque_take_quietly(interp, recv, &it)? {
+                            return Ok(Object::None);
+                        }
+                        let Some(item) = interp.iter_next(&it, &globals)? else {
+                            return Ok(Object::None);
+                        };
                         step(&[recv.clone(), item])?;
                     }
-                    return Ok(Object::None);
                 }
             }
             interp.call(&fallback, a, &[], &globals)
@@ -1501,6 +1562,40 @@ fn deque_next_fast(iterator: &crate::types::PyInstance, reverse: bool) -> Option
     Some(v)
 }
 
+/// [`deque_next_fast`]'s forward step for compiled loops, over the two
+/// remembered layouts alone: `None`, nothing touched, for an iterator of
+/// any other class or for any other case (the caller's general step asks
+/// again).
+#[inline(always)]
+pub(crate) fn deque_loop_step(it: &crate::types::PyInstance) -> Option<Object> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ver = it.cls_raw().attr_version.get();
+    if ver == 0 || ver != NATIVE_NEXT_VER.load(Relaxed) {
+        return None;
+    }
+    // SAFETY: as `deque_next_fast`'s.
+    unsafe {
+        let its = it.slots.peek_mut()?;
+        let [Object::Instance(deque), Object::Int(index), Object::Int(seen)] =
+            its.leading_memo_raw_mut(&ITER_LAYOUT)?
+        else {
+            return None;
+        };
+        let ds = deque.slots.peek()?;
+        let [Object::List(data), Object::Int(head), _, Object::Int(state)] =
+            ds.leading_memo_raw(&DEQUE_LAYOUT)?
+        else {
+            return None;
+        };
+        if state != seen || *head < 0 || *index < 0 {
+            return None;
+        }
+        let v = crate::clone_hot(data.peek()?.get(head.wrapping_add(*index) as usize)?);
+        *index += 1;
+        Some(v)
+    }
+}
+
 /// The deque iterators' native `__next__` builtins (their addresses), for
 /// [`deque_iter_rest`]'s check.
 static ITER_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1539,6 +1634,18 @@ fn steps_natively_slow(cls: &crate::types::TypeObject, ver: u64) -> bool {
     ok
 }
 
+/// Whether `it` is a deque's forward iterator whose class keeps the native
+/// `__next__` (what [`deque_for_step`] steps).
+#[inline]
+pub(crate) fn is_deque_iter(it: &crate::types::PyInstance) -> bool {
+    let cls = it.cls_raw();
+    let ver = cls.attr_version.get();
+    ver == NATIVE_NEXT_VER.load(std::sync::atomic::Ordering::Relaxed)
+        || !(foreign_next(ver)
+            || crate::gil::free_threading_enabled()
+            || !steps_natively_slow(cls, ver))
+}
+
 /// One step of a `for` loop over an instance iterator, where it is a
 /// deque's.
 pub(crate) enum DequeStep {
@@ -1558,14 +1665,10 @@ pub(crate) enum DequeStep {
 /// about).
 #[inline]
 pub(crate) fn deque_for_step(it: &crate::types::PyInstance) -> DequeStep {
-    use std::sync::atomic::Ordering::Relaxed;
-    let cls = it.cls_raw();
-    let ver = cls.attr_version.get();
-    if ver != NATIVE_NEXT_VER.load(Relaxed)
-        && (foreign_next(ver)
-            || crate::gil::free_threading_enabled()
-            || !steps_natively_slow(cls, ver))
-    {
+    if let Some(v) = deque_loop_step(it) {
+        return DequeStep::Item(v);
+    }
+    if !is_deque_iter(it) {
         return DequeStep::Other;
     }
     match deque_next_fast(it, false) {

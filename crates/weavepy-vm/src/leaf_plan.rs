@@ -2734,11 +2734,9 @@ impl Interpreter {
                     let callee = unsafe { &*fp };
                     // SAFETY: GIL-serialized raw read of the code cell.
                     let ccode: &Rc<CodeObject> = unsafe { &*callee.code.as_ptr() };
-                    // (A positional call binds no `**kwargs` dictionary.)
                     if !crate::code_nests_as_leaf(ccode)
                         || !Self::leaf_code_ok(ccode)
-                        || n != crate::leaf_arity(ccode)
-                        || ccode.has_varkeywords
+                        || !crate::leaf_binds(ccode, n)
                         || crate::recursion::current_depth() + usize::from(nest) + depth + 1
                             >= crate::recursion::recursion_limit()
                     {
@@ -3719,8 +3717,7 @@ impl Interpreter {
         if !Self::default_getattribute(cls)
             || !crate::code_is_part_leaf(fcode)
             || !Self::leaf_code_ok(fcode)
-            || crate::leaf_arity(fcode) != 1
-            || fcode.has_varkeywords
+            || !crate::leaf_binds(fcode, 1)
             || crate::recursion::current_depth() + usize::from(nest) + 1
                 >= crate::recursion::recursion_limit()
         {

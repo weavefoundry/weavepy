@@ -1297,6 +1297,9 @@ pub struct Interpreter {
     core_truth_more: ThreadCell<[Option<(u64, NativeTruth)>; 3]>,
     /// `WP_DBG_SAMPLE`: periodic frame-entry sampling to stderr.
     dbg_sample: bool,
+    /// How many native adapters deep the step in progress is, of those
+    /// that run no code (see `seqiter::quiet`).
+    quiet_depth: std::cell::Cell<u32>,
     /// What a generator returned when an adapter's lane stepped it to its
     /// end (`return 42` under `next(map(f, gen))`), kept while the flag
     /// asks for it (see [`Self::lazy_iter_step`]): the adapter's general
@@ -1593,6 +1596,7 @@ impl Default for Interpreter {
             core_truth: ThreadCell::new(None),
             core_truth_more: ThreadCell::new([None, None, None]),
             dbg_sample: crate::hot_gates::env_flags::dbg_sample(),
+            quiet_depth: std::cell::Cell::new(0),
             #[cfg(feature = "jit")]
             gen_lane_stop: (false, None),
             #[cfg(feature = "jit")]
@@ -1870,6 +1874,7 @@ impl Interpreter {
             core_truth: ThreadCell::new(None),
             core_truth_more: ThreadCell::new([None, None, None]),
             dbg_sample: crate::hot_gates::env_flags::dbg_sample(),
+            quiet_depth: std::cell::Cell::new(0),
             #[cfg(feature = "jit")]
             gen_lane_stop: (false, None),
             #[cfg(feature = "jit")]
@@ -6638,6 +6643,14 @@ impl Interpreter {
         crate::object::materialize_stack_top(&self.frame_stack)
     }
 
+    /// See [`crate::object::stack_top_locals`]. (The running activation may
+    /// wait on the pending list while a builtin it called runs: `vars()`
+    /// and `dir()` found its caller on the stack in its place.)
+    fn top_function_locals(&mut self) -> Option<Object> {
+        self.flush_pending_callers();
+        crate::object::stack_top_locals(&self.frame_stack)
+    }
+
     /// RFC 0060 — the "current frame" as seen by a C-API caller
     /// (`PyEval_GetFrameLocals` & friends reached through
     /// `ctypes.pythonapi`). CPython's ctypes is C and invisible on the
@@ -10450,8 +10463,10 @@ impl Interpreter {
         };
         let op = done.op.take();
         #[cfg(feature = "jit")]
-        let ends_loop = matches!(op, Some(MethodOp::ForIter))
-            && matches!(&result, Err(e) if crate::seqiter::is_stop_iteration(e));
+        let (loops, filters) = (
+            matches!(op, Some(MethodOp::ForIter | MethodOp::ForIterIf(_))),
+            matches!(op, Some(MethodOp::ForIterIf(_))),
+        );
         let stored = matches!(op, Some(MethodOp::Store));
         let loaded = matches!(op, Some(MethodOp::Method));
         let result = match (op, result) {
@@ -10495,8 +10510,16 @@ impl Interpreter {
                 self.obj_truthy(&v, &globals)
                     .map(|b| Object::Bool(b != invert))
             }
+            (Some(MethodOp::ForIterIf(want)), Ok(v)) => {
+                let globals = frame.globals.clone();
+                let r = self.obj_truthy(&v, &globals);
+                self.release(v);
+                r.map(|b| Object::Bool(b == want))
+            }
             (_, result) => result,
         };
+        #[cfg(feature = "jit")]
+        let ends_loop = loops && matches!(&result, Err(e) if crate::seqiter::is_stop_iteration(e));
         // A `functools.lru_cache` miss's function returned: its result is
         // stored before the caller takes it (an error stores nothing).
         if let Some(pending) = done.lru.take() {
@@ -10518,10 +10541,29 @@ impl Interpreter {
             // past the loop, as `FOR_ITER` leaves an exhausted one.
             drop(result);
             self.release(callable);
+            // (A `filter`'s item first.)
+            if filters {
+                if let Some(item) = frame.stack.pop() {
+                    self.release(item);
+                }
+            }
             if let Some(it) = frame.stack.pop() {
                 self.release(it);
             }
             frame.pc = frame_jit::for_iter_exit(&frame.code, call_pc) as u32;
+            return QuietEntry::Returned { cur_pc: call_pc };
+        }
+        #[cfg(feature = "jit")]
+        if let (true, Ok(Object::Bool(keep))) = (filters, &result) {
+            // A `filter`'s verdict: its item stays for the loop's body, or
+            // goes, the `FOR_ITER` next.
+            if !*keep {
+                if let Some(item) = frame.stack.pop() {
+                    self.release(item);
+                }
+                frame.pc = call_pc as u32;
+            }
+            self.release(callable);
             return QuietEntry::Returned { cur_pc: call_pc };
         }
         match result {
@@ -11373,14 +11415,15 @@ impl Interpreter {
         // only compared, then cloned.
         let live: &Rc<CodeObject> = unsafe { &*f.code.as_ptr() };
         let slot = code_call_slot(caller, pc);
+        let bind = CallShape::kw_bind(perm, eff_argc);
         let func_id = specialize::rc_id(f);
         if !f.defaults_maybe_overridden() {
             // (The slot matches by code: the function's own defaults still
             // cover what the names leave, as for one built from the code
             // with none, `types.FunctionType(code, globals)`.)
-            if let Some((covered, _)) = slot
-                .and_then(|s| s.hit(Rc::as_ptr(f), Rc::as_ptr(live)))
-                .filter(|&(covered, _)| specialize::kw_uncovered_have_defaults(f, live, covered))
+            if let Some(covered) = slot
+                .and_then(|s| s.hit_kw(Rc::as_ptr(live), bind))
+                .filter(|&covered| specialize::kw_uncovered_have_defaults(f, live, covered))
             {
                 return Some((live.clone(), covered));
             }
@@ -11393,6 +11436,7 @@ impl Interpreter {
                 missing: covered,
                 has_self: false,
                 simple: CallShape::code_is_simple(&code),
+                bind,
             });
         }
         Some((code, covered))
@@ -17616,6 +17660,34 @@ impl Interpreter {
                                 after_release!();
                                 continue;
                             }
+                            // (Any other native iterator, by a step that
+                            // runs no code.)
+                            // SAFETY: `len >= 2` (checked first).
+                            if let (
+                                true,
+                                it @ (Object::LazyIter(_) | Object::Instance(_)),
+                                Object::None,
+                            ) = (
+                                len >= 2 && ins.arg & GEN_SEND == 0,
+                                unsafe { &*base.add(len - 2) },
+                                unsafe { &*base.add(len - 1) },
+                            ) {
+                                if let Some(item) = self.quiet_step(it) {
+                                    let exit = item.is_none();
+                                    // SAFETY: the sent `None`'s slot (no drop
+                                    // glue owed).
+                                    unsafe {
+                                        base.add(len - 1).write(item.unwrap_or(Object::None))
+                                    };
+                                    last = pc;
+                                    pc += 1;
+                                    if exit {
+                                        pc += ins.arg as usize;
+                                    }
+                                    after_release!();
+                                    continue;
+                                }
+                            }
                             break Some(CoreExit::Stop(LeafStop::Step));
                         }
                         // A simple generator steps to its next yield in
@@ -20734,6 +20806,7 @@ impl Interpreter {
                             missing: (code.arg_count as usize).saturating_sub(eff_argc) as u32,
                             has_self,
                             simple: CallShape::code_is_simple(code),
+                            bind: 0,
                         });
                     }
                 }
@@ -21215,9 +21288,13 @@ impl Interpreter {
                 // through the full handler's dispatch; likewise
                 // `x.__reduce_ex__(4)` of a plain instance (`copy`,
                 // `pickle`), which may run `copyreg` code.
+                // (`object.__getattribute__(self, name)`, which a class's own
+                // hook comes down to, may run a property's getter.)
                 if exception_init_call(b, recv)
-                    || (matches!(b.name, ".object_reduce_ex" | ".object_reduce")
-                        && matches!(recv, Object::Instance(_)))
+                    || (matches!(
+                        b.name,
+                        ".object_reduce_ex" | ".object_reduce" | ".object_getattribute"
+                    ) && matches!(recv, Object::Instance(_)))
                 {
                     return Some(true);
                 }
@@ -22735,7 +22812,12 @@ impl Interpreter {
         // `core_bind_plain`).
         let cells =
             !code_rc.cellvars.is_empty() || !code_rc.freevars.is_empty() || !f.closure.is_empty();
-        if (missing > 0 && !Self::defaults_cover(f, missing))
+        // (The shape is one number of arguments', and a `functools.partial`
+        // adds those it stores to the site's own.)
+        let (nargs, declared) = (argc + usize::from(has_self), code_rc.arg_count as usize);
+        if missing != declared.saturating_sub(nargs)
+            || (nargs > declared && !code_rc.has_varargs)
+            || (missing > 0 && !Self::defaults_cover(f, missing))
             || (cells && !Self::call_cells_ok(f, code_rc))
             || !Self::kwonly_defaults_cover(f, code_rc)
             || !Self::lean_code_ok(code_rc)
@@ -25031,7 +25113,9 @@ impl Interpreter {
             _ => return None,
         };
         if items.len() > MAX_SPREAD {
-            return None;
+            // (Bound from the tuple itself, with no room taken on the
+            // caller's stack.)
+            return self.try_inline_call_ex_keywords(frame, shell, pc);
         }
         let (f, receiver) = match callee {
             Object::Function(f) => (f, None),
@@ -25310,11 +25394,11 @@ impl Interpreter {
                 }
             }
         }
+        let mut from = 0;
         for (i, slot) in out[npos..total].iter_mut().enumerate() {
             if matches!(slot, Object::Unbound) {
                 let name = code.varnames[npos + i].as_str();
-                let (_, d) = f.kw_defaults.iter().find(|(n, _)| n == name)?;
-                bind(slot, d);
+                bind(slot, kw_default_from(&f.kw_defaults, i, &mut from, name)?);
             }
         }
         if code.has_varargs {
@@ -25426,13 +25510,15 @@ impl Interpreter {
                 }
             }
         }
+        let mut from = 0;
         for (i, p) in out.iter_mut().enumerate().take(total).skip(npos) {
             if p.is_null() {
                 if f.defaults_maybe_overridden() && f.slot("__kwdefaults__").is_some() {
                     return None;
                 }
                 let name = code.varnames[i].as_str();
-                *p = std::ptr::from_ref(&f.kw_defaults.iter().find(|(n, _)| n == name)?.1);
+                *p =
+                    std::ptr::from_ref(kw_default_from(&f.kw_defaults, i - npos, &mut from, name)?);
             }
         }
         Some(total)
@@ -31252,6 +31338,7 @@ impl Interpreter {
                     missing: (code.arg_count as usize).saturating_sub(eff_argc) as u32,
                     has_self,
                     simple: CallShape::code_is_simple(&code),
+                    bind: 0,
                 });
             }
         }
@@ -31993,6 +32080,7 @@ impl Interpreter {
                         missing,
                         has_self,
                         simple: CallShape::code_is_simple(code_rc),
+                        bind: 0,
                     });
                 }
                 missing
@@ -34007,6 +34095,10 @@ impl Interpreter {
             boxed.stack.push(Object::None);
         }
         frame.pc = pc as u32 + 1;
+        // What a call of that step raised (see `FrameExc::step_err`), which
+        // the core loop takes as its own step's, at the call.
+        let raised = boxed.take_step_err();
+        let raised_at = boxed.pc.wrapping_sub(1) as usize;
         let gen_frame: *mut Frame = &raw mut *boxed;
         let mut act = self.inline_slot();
         debug_assert!(act.gen.is_none() && act.gen_box.is_none() && act.guard.is_none());
@@ -34042,6 +34134,10 @@ impl Interpreter {
         sw.cur = gen_frame;
         sw.scratch = usize::MAX;
         sw.last = &raw mut sw.scratch;
+        if let Some(err) = raised {
+            sw.scratch = raised_at;
+            sw.pending = Some(CoreExit::Stop(LeafStop::Raised(err)));
+        }
         Ok(())
     }
 
@@ -35362,7 +35458,7 @@ impl Interpreter {
                 Some(self.maybe_bind(recv, m))
             }
             Object::Instance(inst) if name == "__dict__" => {
-                if inst.native.get().is_some() || !Self::managed_dict_attr(inst.cls_raw()) {
+                if !dict_read_is_own(inst) || !Self::managed_dict_attr(inst.cls_raw()) {
                     return None;
                 }
                 Some(Object::Dict(inst.dict_shared()))
@@ -35443,6 +35539,17 @@ impl Interpreter {
         )
     }
 
+    /// Whether `cls` leaves `__dict__` as every class has it: its
+    /// instances' own dictionary, or none (`__slots__`). (A class over
+    /// `ABC` or `Generic`, whose `__slots__` are empty, keeps one.)
+    fn default_dict_member(cls: &TypeObject) -> bool {
+        match cls.lookup("__dict__") {
+            None => true,
+            Some(Object::SlotDescriptor(s)) => s.is_getset(),
+            _ => false,
+        }
+    }
+
     /// Whether `inst.__dict__` of a `cls` instance (one with no native
     /// value) is its own managed dict: the class keeps one, reads
     /// attributes as `object` does (a `__getattr__` isn't asked: the
@@ -35451,10 +35558,20 @@ impl Interpreter {
     pub(crate) fn managed_dict_attr(cls: &TypeObject) -> bool {
         // (The two lookups by name memoized: the interpreter asks at every
         // `x.__dict__` read, 280 instructions a read otherwise.)
-        cls.has_managed_dict()
-            && Self::default_getattribute(cls)
+        Self::default_getattribute(cls) && Self::managed_dict_member(cls)
+    }
+
+    /// [`Self::managed_dict_attr`] for a read by `object.__getattribute__`
+    /// itself, whatever the class's own hook does.
+    pub(crate) fn managed_dict_member(cls: &TypeObject) -> bool {
+        (cls.has_managed_dict() || cls.flags.is_exception && cls.flags.is_builtin)
             && cls.memo_verdict(crate::types::Verdict::ManagedDict, "", || {
-                matches!(cls.lookup("__dict__"), Some(Object::SlotDescriptor(s)) if s.is_getset())
+                match cls.lookup("__dict__") {
+                    Some(Object::SlotDescriptor(s)) => s.is_getset(),
+                    // (`BaseException`'s own isn't in its dictionary.)
+                    None => cls.flags.is_exception,
+                    Some(_) => false,
+                }
             })
     }
 
@@ -40789,7 +40906,7 @@ impl Interpreter {
     /// `operator.itemgetter`'s, ...), cached on the class under its
     /// attribute version.
     #[inline(never)]
-    fn instance_call_native(inst: &PyInstance) -> Option<Rc<crate::object::BuiltinFn>> {
+    pub(crate) fn instance_call_native(inst: &PyInstance) -> Option<Rc<crate::object::BuiltinFn>> {
         use crate::types::LeafAttrKind as K;
         let cls = inst.cls_raw();
         let key = crate::types::AttrKey::vm(crate::types::vm_key::CALL_NATIVE);
@@ -41028,8 +41145,12 @@ impl Interpreter {
     /// to a machine int: that int; `None`, nothing observable done, for
     /// anything else.
     pub(crate) fn instance_index_leaf(inst: &PyInstance, obj: &Object) -> Option<i64> {
-        if inst.native.get().is_some() {
-            return None;
+        // (An `int` subclass's instance is an index itself: no `__index__`
+        // of its class's is asked.)
+        match inst.native.get() {
+            None => {}
+            Some(Object::Int(i)) if inst.cls_raw().c_ext_ptr.get() == 0 => return Some(*i),
+            Some(_) => return None,
         }
         let f = Self::instance_dunder_function(
             inst,
@@ -44737,7 +44858,9 @@ impl Interpreter {
             Object::Type(cls) => return Self::attr_builtin_of_class(which, cls, n, value),
             _ => return Self::attr_builtin_of_value(which, obj, n, value),
         };
-        if inst.native.get().is_some() || crate::object::exotic_str_keys_possible() {
+        if inst.native.get().is_some() && (which == AttrBuiltin::Set || !reads_past_payload(inst))
+            || crate::object::exotic_str_keys_possible()
+        {
             return None;
         }
         let cls = inst.cls_raw();
@@ -45012,7 +45135,9 @@ impl Interpreter {
         name: &SharedStr,
     ) -> Option<AttrCode> {
         use ClassEntryKind as K;
-        if inst.native.get().is_some() || crate::object::exotic_str_keys_possible() {
+        if inst.native.get().is_some() && !reads_past_payload(inst)
+            || crate::object::exotic_str_keys_possible()
+        {
             return None;
         }
         let cls = inst.cls_raw();
@@ -45398,6 +45523,26 @@ impl Interpreter {
                         v @ (Object::Int(_) | Object::Long(_)) if !is_float => Some(v),
                         _ => None,
                     };
+                }
+                // A `str` subclass's instance (a `StrEnum` member's text): its
+                // text's, as a class that is no number itself has it.
+                if let Some(text @ Object::Str(_)) = inst.native.get() {
+                    let number = |name: &str| cls.lookup(name).is_some();
+                    if cls.c_ext_ptr.get() != 0
+                        || !cls.memo_verdict(
+                            crate::types::Verdict::NumConvPlain,
+                            "__trunc__",
+                            || {
+                                !(number("__int__")
+                                    || number("__float__")
+                                    || number("__index__")
+                                    || number("__trunc__"))
+                            },
+                        )
+                    {
+                        return None;
+                    }
+                    return crate::seqiter::builtin_ctor_pure(ty, std::slice::from_ref(text));
                 }
                 if let Some(p @ (Object::Int(_) | Object::Long(_) | Object::Float(_))) =
                     inst.native.get()
@@ -46469,7 +46614,7 @@ impl Interpreter {
             // `InstGetattrEntry::place`), ahead of the general read's checks,
             // which that read made.
             let cls = inst.cls_raw();
-            if inst.native.get().is_none()
+            if (inst.native.get().is_none() || reads_past_payload(inst))
                 && cls.native_kind.get() == 0
                 && !crate::object::exotic_str_keys_possible()
             {
@@ -46493,6 +46638,15 @@ impl Interpreter {
                 // the class holds.
                 if let Some(v) = Self::attr_builtin_quick(AttrBuiltin::Get, obj, name, None) {
                     return Some(v);
+                }
+                // (A property, whose getter a caller may evaluate, or
+                // another data descriptor: none is the general read's.)
+                match class_entry(cls, n) {
+                    Some(e) if e.kind == ClassEntryKind::Property => return None,
+                    Some(e) if e.kind == ClassEntryKind::Instance && e.data => {
+                        return Self::enum_getattr_value(obj, name);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -47050,6 +47204,21 @@ impl Interpreter {
                     let held = unsafe { inst.attr_peek_has(name, hash) };
                     if held != Some(false) {
                         if let Some(v) = inst.attr_get_hashed(name, hash) {
+                            // (Its place, for the quick lane: the class's
+                            // MRO, which lacks the name, has all that its
+                            // built-in value could answer.)
+                            if !name.starts_with("__")
+                                && reads_past_payload(inst)
+                                && inst.dict.published().is_none()
+                            {
+                                let known = instance_getattr_entry(cls, name);
+                                if known.is_none() {
+                                    note_instance_getattr(cls, name, InstGetattrClass::Nothing);
+                                }
+                                if known.is_none_or(|(_, place)| place == 0) {
+                                    note_instance_getattr_place(cls, name, inst);
+                                }
+                            }
                             return Some(v);
                         }
                     }
@@ -47070,7 +47239,16 @@ impl Interpreter {
                     let certain = if held == Some(false)
                         && !cls.dunder(crate::types::Dunder::GetAttr).present()
                     {
-                        payload_class_misses(payload, name)
+                        // (Which the quick lane then answers from: neither
+                        // the class nor its payload's has the name.)
+                        let misses = payload_class_misses(payload, name);
+                        if misses && !name.starts_with("__") && reads_past_payload(inst) {
+                            if instance_getattr_entry(cls, name).is_none() {
+                                note_instance_getattr(cls, name, InstGetattrClass::Nothing);
+                            }
+                            note_instance_getattr_miss(cls, name_obj);
+                        }
+                        misses
                     } else {
                         attr_certainly_missing(recv, name)
                     };
@@ -49400,7 +49578,15 @@ impl Interpreter {
                 }
             }
         }
-        match Self::leaf_class_attr(code, cls, name_idx)? {
+        let Some(attr) = Self::leaf_class_attr(code, cls, name_idx) else {
+            // (`str.__format__(str(self), spec)` of `Enum.__format__`.)
+            let (v, held) = Self::leaf_type_slot_wrapper(cls, name)?;
+            if let (Some(s), true) = (slot, held) {
+                s.set_class_value(ver.quiet(), 0, &v);
+            }
+            return Some(v);
+        };
+        match attr {
             LeafAttr::Method(f) => {
                 if let Some(s) = slot {
                     s.set(ver.quiet(), &f);
@@ -49456,6 +49642,40 @@ impl Interpreter {
             LeafAttr::Property(p) => Some(Object::Property(p)),
             LeafAttr::InstanceOnly | LeafAttr::TupleField(_) => None,
         }
+    }
+
+    /// `cls.name` of a class under plain `type`, for a dunder of the object
+    /// protocol that a built-in base defines and a lookup for an instance's
+    /// sake passes over (`object.__repr__`, `str.__format__`): the base's
+    /// method, as `load_attr_type` finds it once its other steps miss, and
+    /// whether that base's dictionary holds it. `None` for the full path.
+    #[inline(never)]
+    pub(crate) fn leaf_type_slot_wrapper(
+        cls: &Rc<TypeObject>,
+        name: &str,
+    ) -> Option<(Object, bool)> {
+        if !matches!(Self::type_dunder_class(name), Some(true) | None) && !matches!(name, "__dir__")
+            || !name.starts_with("__")
+            || cls.native_kind.get() != 0
+            || crate::capi_watchers::types_active()
+            || crate::object::exotic_str_keys_possible()
+            || !Self::type_attr_nondata(name)
+            || cls.lookup(name).is_some()
+            || unbound_gen_method_sentinel(cls, name).is_some()
+            || crate::builtins::builtin_classmethod(&cls.name, name).is_some()
+        {
+            return None;
+        }
+        let v @ Object::Builtin(_) = builtin_slot_wrapper(cls, name)? else {
+            return None;
+        };
+        let held = cls.mro.try_borrow().ok()?.iter().any(|base| {
+            base.dict.try_borrow().is_ok_and(|d| {
+                d.get(&crate::object::StrKey(name))
+                    .is_some_and(|own| own.is_same(&v))
+            })
+        });
+        Some((v, held))
     }
 
     /// The method load (`LOAD_ATTR` with the method flag) of
@@ -49715,11 +49935,19 @@ impl Interpreter {
             // Only the metaclass has it: a plain function there binds to
             // the class, as an instance's method binds to the instance
             // (`enum_class._add_member_(...)`).
+            // (`__repr__` and the like, which a built-in base of the class
+            // has too, are the full path's.)
             LeafAttr::InstanceOnly => match meta_attr {
-                LeafAttr::Method(f) => Some(Object::BoundMethod(Rc::new(BoundMethod::py_method(
-                    Object::Type(cls.clone()),
-                    Object::Function(f),
-                )))),
+                LeafAttr::Method(f)
+                    if !code.names.get(name_idx as usize).is_some_and(|n| {
+                        n.starts_with("__") && builtin_slot_wrapper(cls, n).is_some()
+                    }) =>
+                {
+                    Some(Object::BoundMethod(Rc::new(BoundMethod::py_method(
+                        Object::Type(cls.clone()),
+                        Object::Function(f),
+                    ))))
+                }
                 // (Any other metaclass entry is the full path's to build.)
                 _ => None,
             },
@@ -49874,15 +50102,11 @@ impl Interpreter {
             && inst.native.get().is_none()
             && !cls.flags.is_exception
             && (!cls.flags.is_builtin || cls.c_ext_ptr.get() != 0)
-            // (The last two have no entry in `object`'s dictionary: the full
-            // read makes them.)
+            // (The last has no entry in `object`'s dictionary: the full read
+            // makes it.)
             && !matches!(
                 name,
-                "__func__"
-                    | "__wrapped__"
-                    | "__isabstractmethod__"
-                    | "__getstate__"
-                    | "__sizeof__"
+                "__func__" | "__wrapped__" | "__isabstractmethod__" | "__sizeof__"
             )
             && Self::reads_as_any_name(name)
     }
@@ -55899,6 +56123,21 @@ impl Interpreter {
         }
     }
 
+    /// Whether `t` is a Python class whose `raise t` builds the instance
+    /// alone: an exception class with neither `__init__` nor `__new__` of
+    /// its own, under a metaclass that calls like `type`.
+    pub(crate) fn raises_plainly(t: &Rc<TypeObject>) -> bool {
+        !t.flags.is_builtin
+            && t.flags.is_exception
+            && t.native_kind.get() == 0
+            && t.c_ext_ptr.get() == 0
+            && exc_family_flags(t) & !EXC_CUSTOM_INIT == 0
+            && lookup_exception_init(t).is_none()
+            && Self::metaclass_calls_like_type(t)
+            && t.lookup_with_owner("__new__")
+                .is_none_or(|(_, owner)| owner.flags.is_builtin)
+    }
+
     /// `raise C` / `raise … from C` with an exception *class* operand:
     /// CPython's `do_raise` calls the class through the full protocol
     /// (`_PyObject_CallNoArgs`), so a user `__init__` that raises
@@ -55927,16 +56166,7 @@ impl Interpreter {
             }
             // A Python subclass with neither `__init__` nor `__new__` of its
             // own, under a metaclass that calls like `type`: likewise.
-            if !t.flags.is_builtin
-                && t.flags.is_exception
-                && t.native_kind.get() == 0
-                && t.c_ext_ptr.get() == 0
-                && exc_family_flags(t) & !EXC_CUSTOM_INIT == 0
-                && lookup_exception_init(t).is_none()
-                && Self::metaclass_calls_like_type(t)
-                && t.lookup_with_owner("__new__")
-                    .is_none_or(|(_, owner)| owner.flags.is_builtin)
-            {
+            if Self::raises_plainly(t) {
                 return Ok(self.build_exception_instance(t.clone(), &[]));
             }
         }
@@ -57856,6 +58086,17 @@ impl Interpreter {
                     // user-assigned attribute — visible through the method,
                     // which `unittest`/`functools`/`inspect` rely on.
                     //
+                    // What `method` itself has comes first (`m.__eq__`,
+                    // `m.__repr__`): it isn't the function's.
+                    if name.starts_with("__") {
+                        let own = builtin_slot_wrapper(&crate::builtins::class_of(obj), name);
+                        if let Some(f @ Object::Builtin(_)) = own {
+                            return Ok(Object::BoundMethod(Rc::new(BoundMethod::new(
+                                obj.clone(),
+                                f,
+                            ))));
+                        }
+                    }
                     // A builtin answers none of the names below, nor does
                     // its type, and `functools.wraps` of a bound builtin
                     // (`tempfile`'s file wrapper) probes them: the miss
@@ -59254,6 +59495,23 @@ impl Interpreter {
         // `__getattr__` fall-back is applied by `load_attr_instance` (the
         // override-aware wrapper) so it fires after *both* this default path
         // and any `__getattribute__` override raise `AttributeError`.
+        // (4) What only `object`'s slots supply, bound to the instance: they
+        // are attributes of every object, found before a `__getattr__` is
+        // asked.
+        if matches!(
+            name,
+            "__str__" | "__repr__" | "__format__" | "__dir__" | "__sizeof__" | "__getstate__"
+        ) {
+            if let Some(f @ (Object::Function(_) | Object::Builtin(_))) =
+                builtin_slot_wrapper(&inst.cls(), name)
+            {
+                return Ok(Object::BoundMethod(Rc::new(BoundMethod::new(
+                    instance_obj.clone(),
+                    f,
+                ))));
+            }
+        }
+
         Err(crate::error::attribute_error_named(instance_obj, name))
     }
 
@@ -59521,8 +59779,15 @@ impl Interpreter {
             return self.descriptor_get(&attr, &Object::None, &owner);
         }
 
-        // (3) Fall-through to (possibly non-data) metaclass attribute.
+        // (3) Fall-through to (possibly non-data) metaclass attribute, after
+        // a method that a built-in base defines (`object.__repr__` of a
+        // class whose metaclass has a `__repr__` too).
         if let Some(attr) = meta_attr {
+            if name.starts_with("__") && !matches!(name, "__doc__" | "__call__") {
+                if let Some(b) = builtin_slot_wrapper(ty, name) {
+                    return Ok(b);
+                }
+            }
             return self.descriptor_get(&attr, &self_as_obj, &Object::Type(meta.clone()));
         }
 
@@ -59596,21 +59861,7 @@ impl Interpreter {
                 let unbound = ty.name == "type"
                     && ty.flags.is_builtin
                     && Rc::ptr_eq(ty, &crate::builtin_types::builtin_types().type_);
-                let builtin = Object::Builtin(Rc::new(BuiltinFn {
-                    name: ".type_subclasses",
-                    binds_instance: false,
-                    call: Box::new(|args| {
-                        let Some(Object::Type(t)) = args.first() else {
-                            return Err(type_error(
-                                "unbound method type.__subclasses__() needs an argument",
-                            ));
-                        };
-                        Ok(Object::new_list(
-                            t.subclasses().into_iter().map(Object::Type).collect(),
-                        ))
-                    }),
-                    call_kw: None,
-                }));
+                let builtin = type_own_method(name).unwrap_or(Object::None);
                 if unbound {
                     return Ok(builtin);
                 }
@@ -59706,22 +59957,7 @@ impl Interpreter {
         // `type.mro(self)` during `__bases__` reassignment). The unbound
         // form `type.mro(X)` resolves against the explicit receiver.
         if name == "mro" {
-            let t = ty.clone();
-            let func = Object::Builtin(Rc::new(BuiltinFn {
-                name: "mro",
-                binds_instance: false,
-                call: Box::new(move |args| {
-                    let recv = match args.first() {
-                        Some(Object::Type(t2)) => t2.clone(),
-                        _ => t.clone(),
-                    };
-                    let mro = crate::types::TypeObject::recompute_c3(&recv)?;
-                    Ok(Object::new_list(
-                        mro.into_iter().map(Object::Type).collect(),
-                    ))
-                }),
-                call_kw: None,
-            }));
+            let func = type_own_method(name).unwrap_or(Object::None);
             // The descriptor lives on the *metaclass* (`type`), so a class
             // receiver gets a bound method — `C.mro()` takes no arguments
             // and rlcompleter completes it as `C.mro()`. Accessed on
@@ -68838,7 +69074,12 @@ impl Interpreter {
             }
             Err(e) => return Err(e),
         };
-        while let Some(x) = self.iter_next(&it, globals)? {
+        while let Some(x) = self.iter_next_in_place(&it, globals)? {
+            match seq_contains_scalar(std::slice::from_ref(&x), item) {
+                Some(true) => return Ok(true),
+                Some(false) => continue,
+                None => {}
+            }
             // CPython compares the *element* against the search target
             // (`PyObject_RichCompareBool(obj, item, Py_EQ)`), so the
             // element's `__eq__` runs first. Order matters for asymmetric
@@ -72863,11 +73104,15 @@ impl Interpreter {
             // Resting in a `yield from` over a range, tuple or list
             // iterator with an item left, sent `None`: the item, the frame
             // untouched (see `yield_from_iter_item`).
-            if let (false, None, Object::None, Some(Object::Iter(it))) =
-                (first_resume, &fold, sent, frame.stack.last())
+            if let (
+                false,
+                None,
+                Object::None,
+                Some(it @ (Object::Iter(_) | Object::LazyIter(_) | Object::Instance(_))),
+            ) = (first_resume, &fold, sent, frame.stack.last())
             {
                 if let Some(v) =
-                    Self::yield_from_iter_item(frame, &frame.code, frame.pc as usize, it)
+                    self.yield_from_iter_item(frame, &frame.code, frame.pc as usize, it)
                 {
                     return Some(Ok(v));
                 }
@@ -72914,6 +73159,7 @@ impl Interpreter {
                 && self.gil_countdown <= 1
                 && crate::hot_gates::loop_gen() == snap_gen
                 && !frame.sent_consumed
+                && !frame.has_step_err()
             {
                 self.gil_countdown = crate::gil::GIL_CHECK_INTERVAL;
                 crate::gil::yield_checkpoint();
@@ -73418,7 +73664,7 @@ impl Interpreter {
         let (Object::Type(ty), Object::Tuple(kw)) = (cls, names) else {
             return None;
         };
-        if !ty.metaclass_is_type() || crate::object::exotic_str_keys_possible() {
+        if crate::object::exotic_str_keys_possible() {
             return None;
         }
         let of;
@@ -73428,6 +73674,16 @@ impl Interpreter {
             of = crate::builtins::class_of(subject);
             &of
         };
+        // (An enumeration's metaclass checks as `type` does, and any
+        // class's own instance is one whatever the metaclass's check, which
+        // CPython doesn't ask.)
+        let meta_is_type = ty.metaclass_is_type();
+        if !meta_is_type
+            && !std::ptr::eq(scls, Rc::as_ptr(ty))
+            && !checks_like_type(ty, "__instancecheck__")
+        {
+            return None;
+        }
         if !scls.is_subclass_of(ty) {
             // (An instance may still answer through a `__class__` of its
             // own making: the full check's to ask.)
@@ -73445,8 +73701,13 @@ impl Interpreter {
             if nargs == 0 {
                 None
             } else {
+                if !meta_is_type && Self::metaclass_comes_first(ty, "__match_args__") {
+                    return None;
+                }
                 match ty.lookup("__match_args__") {
                     Some(Object::Tuple(args)) if nargs <= args.len() => Some(args),
+                    // (The metaclass may have one.)
+                    None if !meta_is_type => return None,
                     Some(_) => return None,
                     None => {
                         // A builtin's self match: `int(n)`, `str(s)`.
@@ -73546,8 +73807,14 @@ impl Interpreter {
         if let Some(found) = Self::optional_attr_quick(subject, name) {
             return Some(found);
         }
-        let read = self.leaf_getattr_property(&[subject.clone(), name.clone()])?;
-        read.ok().map(Some)
+        if let Some(read) = self.leaf_getattr_property(&[subject.clone(), name.clone()]) {
+            return read.ok().map(Some);
+        }
+        // (No instance of a class over a built-in one has the name either.)
+        let Object::Str(name) = name else {
+            return None;
+        };
+        attr_certainly_missing(subject, name).then_some(None)
     }
 
     /// `MATCH_KEYS` of the exact dict `subject` for the tuple `keys` of
@@ -73633,10 +73900,9 @@ impl Interpreter {
                     )));
                 }
                 seen.push($name.to_owned());
-                match self.load_attr(subject, $name) {
-                    Ok(v) => v,
-                    Err(e) if self.is_attribute_error(&e) => return Ok(Object::None),
-                    Err(e) => return Err(e),
+                match self.load_attr_if_any(subject, $name)? {
+                    Some(v) => v,
+                    None => return Ok(Object::None),
                 }
             }};
         }
@@ -75641,8 +75907,7 @@ impl Interpreter {
         let code: &Rc<CodeObject> = unsafe { &*f.code.as_ptr() };
         if !code_is_part_leaf(code)
             || !Self::leaf_code_ok(code)
-            || leaf_arity(code) != 2
-            || code.has_varkeywords
+            || !leaf_binds(code, 2)
             || crate::recursion::current_depth() + usize::from(nest) + 1
                 >= crate::recursion::recursion_limit()
         {
@@ -82443,10 +82708,13 @@ impl Interpreter {
                         // function scope it's a fresh dict snapshot of
                         // the locals (PEP 667).
                         // (At module scope that hands the namespace out.)
-                        let locals = match self.materialize_top_py_frame() {
-                            Some(top) => top.locals_snapshot(),
-                            None => Object::Dict(outer_globals.clone()),
-                        };
+                        let locals = self
+                            .top_function_locals()
+                            .or_else(|| {
+                                self.materialize_top_py_frame()
+                                    .map(|top| top.locals_snapshot())
+                            })
+                            .unwrap_or_else(|| Object::Dict(outer_globals.clone()));
                         if let Object::Dict(d) = &locals {
                             self.fill_deferred_spec(d);
                         }
@@ -82507,10 +82775,13 @@ impl Interpreter {
                         // comprehension locals (PEP 709): `dir()` inside
                         // `[("x" in dir()) for x in l]` at module scope
                         // must see `x` (test_listcomps).
-                        let locals = match self.materialize_top_py_frame() {
-                            Some(top) => top.locals_snapshot(),
-                            None => Object::Dict(outer_globals.clone()),
-                        };
+                        let locals = self
+                            .top_function_locals()
+                            .or_else(|| {
+                                self.materialize_top_py_frame()
+                                    .map(|top| top.locals_snapshot())
+                            })
+                            .unwrap_or_else(|| Object::Dict(outer_globals.clone()));
                         let mut names: Vec<String> = Vec::new();
                         if let Object::Dict(d) = &locals {
                             self.fill_deferred_spec(d);
@@ -94536,7 +94807,7 @@ impl Interpreter {
             }
             // (The slotted state reads `obj.__dict__`: the instance's
             // own dictionary unless the class says otherwise.)
-            if slotted && cls.lookup("__dict__").is_some() {
+            if slotted && !Self::default_dict_member(cls) {
                 return false;
             }
             let Some(default_getstate) = builtin_types()
@@ -94548,8 +94819,6 @@ impl Interpreter {
             else {
                 return false;
             };
-            // (The class lookup skips `object`'s own entry: none found is
-            // the default too.)
             match (cls.lookup("__getstate__"), &default_getstate) {
                 (None, _) => true,
                 (Some(Object::Builtin(a)), Object::Builtin(b)) => Rc::ptr_eq(&a, b),
@@ -94712,8 +94981,7 @@ impl Interpreter {
                     return false;
                 }
             }
-            no_names(cls.dict.borrow().get(&names))
-                && (!slotted || cls.lookup("__dict__").is_none())
+            no_names(cls.dict.borrow().get(&names)) && (!slotted || Self::default_dict_member(&cls))
         });
         if !hooked {
             return Ok(None);
@@ -102251,6 +102519,12 @@ pub(crate) enum MethodOp {
     /// its result is the loop's next item, and a `StopIteration` it raises
     /// ends the loop, as the adapter's exhaustion does.
     ForIter,
+    /// A `FOR_ITER`'s `filter` (`true`) or `filterfalse` callback (see
+    /// `frame_jit::for_iter_filter_call`), the item it was called on
+    /// waiting under the call: the loop's next item if the result's truth
+    /// is this, or let go, the frame at the `FOR_ITER` again. A
+    /// `StopIteration` raised there ends the loop.
+    ForIterIf(bool),
     /// A property's Python setter called for `object.__setattr__(obj,
     /// name, value)` (see `frame_jit::setattr_direct`): the call's result
     /// is `None`.
@@ -105853,6 +106127,41 @@ fn per_builtin_name(name: &str) -> bool {
     )
 }
 
+/// Whether the attributes of `inst`, an instance of a class over a built-in
+/// type that has a value of that type, are read as any other instance's are
+/// but for a name that neither its class nor its own dictionary has, which
+/// may be its value's: a number's, a string's or a container's.
+#[inline]
+pub(crate) fn reads_past_payload(inst: &PyInstance) -> bool {
+    let cls = inst.cls_raw();
+    matches!(
+        inst.native.get(),
+        Some(
+            Object::Int(_)
+                | Object::Long(_)
+                | Object::Float(_)
+                | Object::Str(_)
+                | Object::Bytes(_)
+                | Object::Tuple(_)
+                | Object::List(_)
+                | Object::Dict(_)
+                | Object::Set(_)
+                | Object::FrozenSet(_)
+        )
+    ) && cls.native_kind.get() == 0
+        && cls.c_ext_ptr.get() == 0
+        && !cls.weak_proxy.get()
+        && !inst.dict_is_own_payload()
+}
+
+/// Whether `inst.__dict__` is the instance's own dictionary wherever its
+/// class has the default member (see `Interpreter::managed_dict_attr`): there
+/// is no value under it that answers for the name.
+#[inline]
+pub(crate) fn dict_read_is_own(inst: &PyInstance) -> bool {
+    inst.native.get().is_none() || reads_past_payload(inst)
+}
+
 /// Whether a built-in subclass instance's payload is known to lack the
 /// attribute `name`: a value of a built-in type whose class an earlier
 /// full read found without it (see `Verdict::ValueAttrMissing`).
@@ -106768,10 +107077,13 @@ fn instance_getattr_found(cls: &TypeObject, name: &str) -> Option<(InstGetattrCl
 #[inline(never)]
 fn note_instance_getattr_miss(cls: &TypeObject, name: &SharedStr) {
     let ver = cls.attr_version.get();
-    let (Some((words, len)), Some(keys)) = (inst_getattr_key(name), cls.shared_keys.get()) else {
+    let Some((words, len)) = inst_getattr_key(name) else {
         return;
     };
-    let before = keys.names_before(name, SharedStr::hash_cached(name));
+    // (No instance of the class has had an attribute yet.)
+    let before = cls.shared_keys.get().map_or(0, |keys| {
+        keys.names_before(name, SharedStr::hash_cached(name))
+    });
     let _ = INST_GETATTR_MEMO.try_with(|m| {
         let slot = &m[inst_getattr_slot(ver, &words)];
         let mut e = slot.get();
@@ -107425,6 +107737,51 @@ pub(crate) fn value_slot_wrapper(obj: &Object, name: &str) -> Option<Object> {
         f @ (Object::Function(_) | Object::Builtin(_)) => Some(f),
         _ => None,
     }
+}
+
+/// `type.mro` or `type.__subclasses__` (`name`), unbound: one object each,
+/// which a class's read of the name binds to the class.
+pub(crate) fn type_own_method(name: &str) -> Option<Object> {
+    fn mro(args: &[Object]) -> Result<Object, RuntimeError> {
+        let Some(Object::Type(cls)) = args.first() else {
+            return Err(type_error("unbound method type.mro() needs an argument"));
+        };
+        let mro = crate::types::TypeObject::recompute_c3(cls)?;
+        Ok(Object::new_list(
+            mro.into_iter().map(Object::Type).collect(),
+        ))
+    }
+    fn subclasses(args: &[Object]) -> Result<Object, RuntimeError> {
+        let Some(Object::Type(cls)) = args.first() else {
+            return Err(type_error(
+                "unbound method type.__subclasses__() needs an argument",
+            ));
+        };
+        Ok(Object::new_list(
+            cls.subclasses().into_iter().map(Object::Type).collect(),
+        ))
+    }
+    thread_local! {
+        static METHODS: crate::gil::ReleaseUnderGil<[Object; 2]> =
+            crate::gil::ReleaseUnderGil::new(
+                [("mro", mro as fn(&[Object]) -> _), (".type_subclasses", subclasses)].map(
+                    |(name, call)| {
+                        Object::Builtin(Rc::new(BuiltinFn {
+                            name,
+                            binds_instance: false,
+                            call: Box::new(call),
+                            call_kw: None,
+                        }))
+                    },
+                ),
+            );
+    }
+    let at = match name {
+        "mro" => 0,
+        "__subclasses__" => 1,
+        _ => return None,
+    };
+    METHODS.try_with(|m| m[at].clone()).ok()
 }
 
 /// [`builtin_slot_wrapper`]'s walk of `ty`'s builtin bases.
@@ -114378,8 +114735,10 @@ fn lane_recv_ok(b: &crate::object::BuiltinFn, recv: &Object, via_call: bool) -> 
             // settles it.
             || (matches!(recv, Object::Instance(_)) && builtin_method_via_call(b.name))
             || exception_init_call(b, recv)
-            || (matches!(b.name, ".object_reduce_ex" | ".object_reduce")
-                && matches!(recv, Object::Instance(_))))
+            || (matches!(
+                b.name,
+                ".object_reduce_ex" | ".object_reduce" | ".object_getattribute"
+            ) && matches!(recv, Object::Instance(_))))
 }
 
 /// Whether `b` called on `recv` is `dict.__init__`, `list.__init__` or
@@ -115646,6 +116005,8 @@ struct CallShape {
     /// Whether the code's own facts let `Interpreter::core_call_simple`
     /// bind it (see [`Self::code_is_simple`]).
     simple: bool,
+    /// A `CALL_KW`'s: the binding verified (see [`Self::kw_bind`]).
+    bind: u64,
 }
 
 // SAFETY: read and written only from the dispatch loop with the GIL held
@@ -115655,6 +116016,15 @@ unsafe impl Send for CallSlot {}
 unsafe impl Sync for CallSlot {}
 
 impl CallShape {
+    /// How a keyword call binds its arguments: the slots its keywords take
+    /// (`perm`, 4 bits for each of 12) and how many positional ones come
+    /// first. One site may call the same function with more of these at one
+    /// time than at another (a `functools.partial` adds those it stores),
+    /// and a binding verified for the one says nothing of the other.
+    fn kw_bind(perm: u64, eff_argc: usize) -> u64 {
+        perm ^ ((eff_argc as u64 + 1) << 48)
+    }
+
     /// Whether a call of `code` binds its arguments to positional
     /// parameters and needs nothing else made: not a generator's or a
     /// coroutine's, with no cells, `*args`, `**kwargs`, or keyword-only
@@ -115705,6 +116075,22 @@ impl CallSlot {
             .or_else(|| self.poly_hit(func, code))
     }
 
+    /// The parameters covered by the keyword call recorded for `code` with
+    /// the binding `bind` (see [`CallShape::kw_bind`]).
+    #[inline]
+    fn hit_kw(&self, code: *const CodeObject, bind: u64) -> Option<u32> {
+        let found = |s: &CallShape| {
+            (std::ptr::eq(s.code.as_ptr(), code) && s.bind == bind).then_some(s.missing)
+        };
+        // SAFETY: see the type docs.
+        let shape = unsafe { &*self.0.get() }.as_ref()?;
+        found(shape).or_else(|| {
+            // SAFETY: as above.
+            let poly = unsafe { &*self.1.get() }.as_deref()?;
+            poly.shapes.iter().flatten().find_map(found)
+        })
+    }
+
     /// The missing parameters and the self slot's use of the shape
     /// recorded for `code`, when it's a simple one's (see
     /// [`CallShape::simple`]).
@@ -115749,13 +116135,14 @@ impl CallSlot {
 
     #[inline]
     fn set(&self, shape: CallShape) {
-        let (func, code) = (shape.func.as_ptr(), shape.code.as_ptr());
+        let (func, code, bind) = (shape.func.as_ptr(), shape.code.as_ptr(), shape.bind);
         // SAFETY: see the type docs (the old handles drop after the
         // store; dropping a weak handle runs no code).
         let old = unsafe { (*self.0.get()).replace(shape) };
         // A different live callee keeps its shape among the earlier ones.
         if let Some(old) = old.filter(|o| {
-            o.func.strong_count() > 0 && !(o.func.as_ptr() == func && o.code.as_ptr() == code)
+            o.func.strong_count() > 0
+                && !(o.func.as_ptr() == func && o.code.as_ptr() == code && o.bind == bind)
         }) {
             // SAFETY: as above.
             let poly = unsafe { &mut *self.1.get() }.get_or_insert_with(|| {
@@ -115765,7 +116152,9 @@ impl CallSlot {
                 })
             });
             let seen = poly.shapes.iter().flatten().any(|s| {
-                s.func.as_ptr() == old.func.as_ptr() && s.code.as_ptr() == old.code.as_ptr()
+                s.func.as_ptr() == old.func.as_ptr()
+                    && s.code.as_ptr() == old.code.as_ptr()
+                    && s.bind == old.bind
             });
             if !seen {
                 let i = poly.next;
@@ -120459,6 +120848,14 @@ fn trivial_new_shape(code: &CodeObject) -> Option<(u32, Option<u32>, (u32, u32),
 #[inline(always)]
 pub(crate) fn leaf_arity(code: &CodeObject) -> usize {
     code.arg_count as usize + code.kwonly_count as usize + usize::from(code.has_varkeywords)
+}
+
+/// Whether a call with `n` positional arguments alone gives a leaf running
+/// `code` all its parameters: no keyword-only parameter, which no positional
+/// argument binds, and no `**kwargs` dictionary.
+#[inline(always)]
+pub(crate) fn leaf_binds(code: &CodeObject, n: usize) -> bool {
+    n == code.arg_count as usize && code.kwonly_count == 0 && !code.has_varkeywords
 }
 
 /// Point each of `code`'s keyword-only parameters the call didn't bind
@@ -126724,6 +127121,19 @@ fn payload_eq(a: &Object, b: &Object, op: CompareKind) -> Option<bool> {
     }
 }
 
+/// `a < b`, or another ordering, of two such as [`payload_eq`] takes
+/// (`name < "id"`, a `StrEnum`'s members): their payloads', when their
+/// classes keep the base's comparisons and both compare natively.
+#[inline]
+fn payload_order(a: &Object, b: &Object, op: CompareKind, depth: u32) -> Option<bool> {
+    let holds = |o: &Object| matches!(o, Object::Instance(i) if i.native.get().is_some());
+    if !(holds(a) || holds(b)) {
+        return None;
+    }
+    let (x, y, op) = Interpreter::seq_cmp_payloads(a, b, op)?;
+    plain_compare_at(x, y, op, depth)
+}
+
 /// The payload of an instance of a subclass of `list`, `tuple`, `set`,
 /// `frozenset` or `dict` whose `__eq__` and `__ne__` are the built-in
 /// ones (not an `OrderedDict` or a `Counter`, which define their own).
@@ -126747,6 +127157,36 @@ fn inherited_eq_payload(o: &Object) -> Option<&Object> {
         && cls.dunder(Dunder::Eq).builtin_owner()
         && cls.dunder(Dunder::Ne).builtin_owner())
     .then_some(v)
+}
+
+/// How many containers down [`plain_compare`] goes by itself: the full
+/// comparison, which counts its recursion, decides anything nested deeper.
+const PLAIN_COMPARE_DEPTH: u32 = 64;
+
+/// The default of the keyword-only parameter `name`, the `i`-th of its
+/// function, in `defaults`, which holds them in the parameters' order: at
+/// its own place where every one has a default, else from where the last
+/// one was found (`from`) on. (Searched from the start for each, a call
+/// that leaves out many took time by the square of their number.)
+#[inline]
+fn kw_default_from<'a>(
+    defaults: &'a [(String, Object)],
+    i: usize,
+    from: &mut usize,
+    name: &str,
+) -> Option<&'a Object> {
+    let at = match defaults.get(i) {
+        Some((n, _)) if n == name => i,
+        _ => {
+            let (before, after) = defaults.split_at((*from).min(defaults.len()));
+            match after.iter().position(|(n, _)| n == name) {
+                Some(p) => before.len() + p,
+                None => before.iter().position(|(n, _)| n == name)?,
+            }
+        }
+    };
+    *from = at + 1;
+    Some(&defaults[at].1)
 }
 
 /// The payloads of two instances of one tuple or list subclass that keeps
@@ -126878,7 +127318,7 @@ fn plain_compare_at(a: &Object, b: &Object, op: CompareKind, depth: u32) -> Opti
         return native_seq_compare(x, y, op, depth);
     }
     if !matches!(op, CompareKind::Eq | CompareKind::NotEq) {
-        return None;
+        return payload_order(a, b, op, depth);
     }
     // Two `OrderedDict`s: as dicts, then by their orders.
     if let Some((x, y)) = crate::stdlib::collections_odict::two_odicts(a, b) {
@@ -126915,7 +127355,7 @@ fn plain_compare_at(a: &Object, b: &Object, op: CompareKind, depth: u32) -> Opti
     }
     // Two unions of plain classes (`int | None`): their members as sets.
     if let (Object::SimpleNamespace(_), Object::SimpleNamespace(_)) = (a, b) {
-        if depth > 8 {
+        if depth > PLAIN_COMPARE_DEPTH {
             return None;
         }
         if let Some(eq) = native_alias_eq(a, b, depth) {
@@ -126973,7 +127413,7 @@ fn native_dict_eq(a: &Object, b: &Object, depth: u32) -> Option<bool> {
     let (Object::Dict(x), Object::Dict(y)) = (a, b) else {
         return None;
     };
-    if depth > 8 {
+    if depth > PLAIN_COMPARE_DEPTH {
         return None;
     }
     let (xg, yg);
@@ -127111,7 +127551,7 @@ fn long_cmp_int(x: &num_bigint::BigInt, y: i64) -> std::cmp::Ordering {
 /// else the lengths), with no element able to run Python code. `None`
 /// for any other operands, or nesting past a small depth.
 fn native_seq_compare(a: &Object, b: &Object, op: CompareKind, depth: u32) -> Option<bool> {
-    if depth > 8 {
+    if depth > PLAIN_COMPARE_DEPTH {
         return None;
     }
     let (xs, ys): (&[Object], &[Object]) = match (a, b) {

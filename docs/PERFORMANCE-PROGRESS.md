@@ -12370,6 +12370,54 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 186 (2026-12-31): operations by kind of object. Four tables, each a
+    set of operations against a set of kinds (what consumes an iterator
+    against what makes one, call shapes against callees, everyday operations
+    against 23 kinds of object, and attributes against 95 of the standard
+    library's objects), showed where one pair cost many times its neighbors.
+    The common pairs had their short ways and the others didn't. All figures
+    are instructions, CPython 3.14's in parentheses.
+  - Iterators over iterators step in place: an item of `list(zip(...))` over a
+    chain 3,424 to 726 (243), over `enumerate` 4,728 to 1,446 (404), of
+    `list(map(...))` over a deque 1,960 to 832 (186), and of `yield from` over
+    a deque 4,056 to 625 (213) or a chain 1,830 to 372 (220).
+  - Calls through `map`, mappings, and partials: `map` over a function with
+    keyword defaults 5,216 to 1,614 (748), over a cached function 3,646 to
+    1,087 (675); `f(**d)` of a partial 7,880 to 2,749 (1,812), of an object
+    with `__call__` 6,745 to 2,686 (1,917), and `f(*t)` of one 3,299 to 833
+    (956).
+  - Objects of classes over built-in ones: `int(s)` of a `str` subclass's
+    object 3,914 to 670 (655), `list` of one 6,956 to 1,117 (1,191), an
+    attribute of a tuple subclass's object 7,768 to 1,352 (518), an enum
+    member added to a set 2,985 to 811 (1,218), and `f(*t)` of a named tuple
+    2,740 to 620 (1,067).
+  - Attributes that `object` or a built-in type answers: `__dict__` of an
+    exception 6,598 to 363 (414) and of a list subclass's object 5,918 to
+    384 (397); `object.__getattribute__(x, name)` of a method 8,995 to 1,187
+    (1,136) and of `__class__` 5,418 to 595 (970); and an attribute of an
+    object whose class has a `__getattribute__` of its own that ends there
+    9,896 to 3,984 (1,704). Of 1,564 reads of the standard library's
+    classes, 198 take more than 150 nanoseconds, where 389 did.
+  - `copy` and `pickle`: `__reduce_ex__` of an object with a `__getstate__`
+    61,730 to 4,920 (3,416), of a named tuple 42,443 to 10,897 (4,448), and a
+    named tuple pickled 63,623 to 32,111 (26,438).
+  - Wrong results fixed. In calls: a call site that had seen a partial could
+    give another callee that partial's defaults, a keyword-only parameter
+    could take a positional argument where one small function calls another,
+    and a keyword call could bind a partial's arguments by the wrong names.
+    Elsewhere: `yield from` over a generator that catches a call's
+    `StopIteration`; `vars()` and `dir()` inside a callback gave the caller's
+    names; `__getattr__` was asked for special methods that `object` has; a
+    metaclass's `__repr__` answered for `cls.__repr__`; `__eq__`, `__hash__`,
+    and `__repr__` of bound methods, and `None.__hash__()`; the order of
+    `symtable`'s symbols; and the `repr` of code objects.
+  - On macOS the memory trimmer opened the executable to map it again, and a
+    program that used a descriptor number after closing it could reach that
+    file, even to change its permissions. It maps the memory without a
+    descriptor now.
+  - Left: properties that go through an overridden `__getattribute__` (11,863
+    against 1,550), `max` and sorting with an `attrgetter` over objects that
+    answer in `__getattr__` (26,435 against 7,404), and `format` of flags.
   - Batch 185 (2026-12-31): costs that grow. Timing each operation with much
     else alive, and each kind of statement in ever longer functions, showed
     work that grew with something it had nothing to do with.

@@ -100,6 +100,11 @@ pub(super) enum MethodOp<'a> {
     /// A `FOR_ITER`'s `map` callback: a `StopIteration` it raises ends the
     /// loop.
     ForIter,
+    /// A `FOR_ITER`'s `filter` (`true`) or `filterfalse` callback, the item
+    /// it was called on waiting under the call: the item is the loop's if
+    /// the result's truth is this. A `StopIteration` it raises ends the
+    /// loop.
+    ForIterIf(bool),
     /// A property's setter called for `object.__setattr__(obj, name,
     /// value)`: the call's result is `None` whatever the setter returns.
     Nothing,
@@ -128,6 +133,7 @@ impl MethodOp<'_> {
             MethodOp::GetAttr(obj, name) => crate::MethodOp::GetAttr(obj.clone(), name.clone()),
             MethodOp::Method => crate::MethodOp::Method,
             MethodOp::ForIter => crate::MethodOp::ForIter,
+            MethodOp::ForIterIf(want) => crate::MethodOp::ForIterIf(want),
             MethodOp::Nothing => crate::MethodOp::Nothing,
         }
     }
@@ -1032,7 +1038,9 @@ pub(super) unsafe extern "C" fn h_direct_enter_kw(
         let own = crate::specialize::rc_id(f);
         let verified = own == func_id
             && crate::code_call_slot(code, pc)
-                .and_then(|slot| slot.hit(fp, Rc::as_ptr(code_rc)))
+                .and_then(|slot| {
+                    slot.hit_kw(Rc::as_ptr(code_rc), crate::CallShape::kw_bind(perm, n))
+                })
                 .is_some();
         if !verified
             && crate::Interpreter::kw_names_bind_cached(code, pc, f, perm, names, n).is_none()
@@ -1611,12 +1619,13 @@ unsafe extern "C" fn ctor_enter_framed(st: *mut State, slot: *mut Object, call: 
 #[inline(never)]
 pub(super) unsafe fn ctor_direct(st: &mut State, call: CallAt, len: usize) -> Option<u32> {
     // SAFETY: the caller's contract.
-    unsafe { ctor_direct_as::<false>(st, call, len) }
+    unsafe { ctor_direct_as::<false>(st, call, len, None) }
 }
 
 /// [`ctor_direct`], with `TYPE_CALL` of `type.__call__(cls, ...)` itself
 /// (a metaclass's `super().__call__(*args)`): the default construction,
-/// whatever `__call__` the class's metaclass defines.
+/// whatever `__call__` the class's metaclass defines. `op` is the operator
+/// that the call is made for, if one is (a `map`'s step).
 ///
 /// # Safety
 ///
@@ -1626,6 +1635,7 @@ pub(super) unsafe fn ctor_direct_as<const TYPE_CALL: bool>(
     st: &mut State,
     call: CallAt,
     len: usize,
+    op: Op<'_>,
 ) -> Option<u32> {
     // SAFETY: the caller's contract.
     unsafe {
@@ -1665,10 +1675,14 @@ pub(super) unsafe fn ctor_direct_as<const TYPE_CALL: bool>(
             if plan.trivial_new.is_some() {
                 if let Some(m) = interp.trivial_new_retarget(plan, ty, argc) {
                     crate::drop_hot(slot.replace(Object::Type(m)));
-                    return ctor_direct(st, call, len);
+                    return ctor_direct_as::<false>(st, call, len, op);
                 }
             }
-            return new_direct(st, call, len);
+            // (A `__new__`'s call carries no operator.)
+            return match op {
+                None => new_direct(st, call, len),
+                Some(_) => None,
+            };
         }
         // What runs on the frame alone (a store-only or leaf `__init__`, the
         // bare allocation): a lazily running activation stays lazy.
@@ -1771,7 +1785,7 @@ pub(super) unsafe fn ctor_direct_as<const TYPE_CALL: bool>(
         std::ptr::write(&raw mut (*rec.st.lazy).init_inst, Some(inst));
         rec.extra = true;
         rec.st.clean = false;
-        Some(run(st, rec_at, native, None))
+        Some(run(st, rec_at, native, op))
     }
 }
 

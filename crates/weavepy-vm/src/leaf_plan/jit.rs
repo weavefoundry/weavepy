@@ -1823,8 +1823,7 @@ unsafe extern "C" fn h_call<const EFFECT: bool>(
     let ccode: &Rc<CodeObject> = unsafe { &*callee.code.as_ptr() };
     if !crate::code_nests_as_leaf(ccode)
         || !Interpreter::leaf_code_ok(ccode)
-        || n != crate::leaf_arity(ccode)
-        || ccode.has_varkeywords
+        || !crate::leaf_binds(ccode, n)
         || crate::recursion::current_depth() + usize::from(nest) + 1
             >= crate::recursion::recursion_limit()
     {
@@ -2955,8 +2954,7 @@ impl Lower<'_> {
         let ccode = f.code();
         if !crate::code_nests_as_leaf(&ccode)
             || !Interpreter::leaf_code_ok(&ccode)
-            || crate::leaf_arity(&ccode) != usize::from(argc) + 1
-            || ccode.has_varkeywords
+            || !crate::leaf_binds(&ccode, usize::from(argc) + 1)
         {
             return None;
         }
@@ -3041,8 +3039,7 @@ impl Lower<'_> {
         let ccode = f.code();
         if !crate::code_nests_as_leaf(&ccode)
             || !Interpreter::leaf_code_ok(&ccode)
-            || crate::leaf_arity(&ccode) != usize::from(argc)
-            || ccode.has_varkeywords
+            || !crate::leaf_binds(&ccode, usize::from(argc))
         {
             return None;
         }
