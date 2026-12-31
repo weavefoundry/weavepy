@@ -1701,6 +1701,17 @@ fn low_bytes(bytes: &[u8; 8], size: usize) -> &[u8] {
 /// instances are built natively.
 static ARRAY_CLASS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Whether `i` is an instance of the `array` class itself, with the
+/// comparisons it came with.
+pub(crate) fn is_plain_array(i: &crate::types::PyInstance) -> bool {
+    use crate::types::Dunder;
+    let cls = i.cls_raw();
+    let native = |d: Dunder| cls.dunder(d).present() && !cls.dunder(d).is_function();
+    std::ptr::from_ref(cls) as usize == ARRAY_CLASS.load(std::sync::atomic::Ordering::Relaxed)
+        && native(Dunder::Eq)
+        && native(Dunder::Ne)
+}
+
 /// `memoryview(a)` of an exact numeric `array.array`: its own bytes, in its
 /// items' format.
 pub(crate) fn array_view(recv: &Object) -> Option<crate::object::PyMemoryView> {
@@ -1718,6 +1729,22 @@ pub(crate) fn array_view(recv: &Object) -> Option<crate::object::PyMemoryView> {
         *view.format.borrow_mut() = crate::shared_value::SharedStr::ascii_char(code);
         view.exporter.replace(Some(recv.clone()));
         Some(view)
+    })
+}
+
+/// `bytes(a)` of an exact numeric `array.array`: its buffer's bytes.
+pub(crate) fn array_bytes(recv: &Object) -> Option<Vec<u8>> {
+    let Object::Instance(inst) = recv else {
+        return None;
+    };
+    if std::ptr::from_ref(inst.cls_raw()) as usize
+        != ARRAY_CLASS.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return None;
+    }
+    with_array(recv, |code, buf| {
+        array_item_size(code)?;
+        Some(buf.try_borrow().ok()?.clone())
     })
 }
 
@@ -2000,6 +2027,27 @@ fn array_add_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
         Object::new_bytearray(joined)
     };
     array_over(a, va, run).map(Ok)
+}
+
+/// `a * n` (or `n * a`) of an `array` and a machine int: a new array of
+/// its items `n` times over. `None` for a result over a mebibyte, for the
+/// Python method to make or refuse.
+fn array_mul_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Instance(a), Object::Int(n)] = args else {
+        return None;
+    };
+    let slots = a.slots.try_borrow().ok()?;
+    let v = array_values(a, &slots)?;
+    let (_, buf) = array_code_buf(v)?;
+    let n = usize::try_from((*n).max(0)).ok()?;
+    let run = {
+        let items = buf.try_borrow().ok()?;
+        if items.len().checked_mul(n)? > 1 << 20 {
+            return None;
+        }
+        Object::new_bytearray(items.repeat(n))
+    };
+    array_over(a, v, run).map(Ok)
 }
 
 /// The class version [`unpack_iter_items`] last found the module's own
@@ -3766,7 +3814,7 @@ fn array_methods(args: &[Object]) -> Result<Object, RuntimeError> {
             "_array_methods() expects the array class and its iterator's",
         ));
     };
-    let table: [(&Rc<crate::types::TypeObject>, &'static str, Fast); 25] = [
+    let table: [(&Rc<crate::types::TypeObject>, &'static str, Fast); 27] = [
         (cls, "pop", array_pop_fast),
         (cls, "insert", array_insert_fast),
         (cls, "remove", array_remove_fast),
@@ -3787,6 +3835,8 @@ fn array_methods(args: &[Object]) -> Result<Object, RuntimeError> {
         (cls, "tolist", array_tolist_fast),
         (cls, "__getitem__", array_getitem_fast),
         (cls, "__add__", array_add_fast),
+        (cls, "__mul__", array_mul_fast),
+        (cls, "__rmul__", array_mul_fast),
         (cls, "__copy__", array_copy_fast),
         (cls, "__setitem__", array_setitem_fast),
         (cls, "__len__", array_len_fast),

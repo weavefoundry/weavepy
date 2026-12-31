@@ -2273,7 +2273,11 @@ impl State {
     /// `Decimal`, or an `int`.
     fn operand(&self, o: &Object) -> Option<Fin> {
         match o {
-            Object::Instance(_) => self.fin(o),
+            Object::Instance(i) if self.is_decimal(i) => self.fin_of(i),
+            // (An `int` subclass's object, an `IntEnum`'s member: its
+            // digits, whatever methods the class has, as `_decimal` reads
+            // them.)
+            Object::Instance(i) => int_fin(i.native.get()?),
             _ => int_fin(o),
         }
     }
@@ -5197,6 +5201,11 @@ pub(crate) fn is_decimal_instance(i: &PyInstance) -> bool {
     unsafe { i.class.peek() }.is_some_and(|c| c.native_kind.get() == KIND_DECIMAL)
 }
 
+/// Whether `i` is an exact `Decimal` whose class is as the module left it.
+pub(crate) fn compares_natively(i: &PyInstance) -> bool {
+    is_decimal_instance(i) && sealed_state(i).is_some()
+}
+
 /// The state of an exact, sealed `Decimal` instance.
 #[inline]
 fn sealed_state(i: &PyInstance) -> Option<&State> {
@@ -5299,7 +5308,6 @@ pub(crate) fn leaf_binop(
     a: &Object,
     b: &Object,
 ) -> Option<Result<Object, RuntimeError>> {
-    use weavepy_compiler::BinOpKind as B;
     let Object::Instance(i) = a else { return None };
     let st = state_of_cls(i.cls_raw())?;
     if !sealed(st, i.cls_raw()) {
@@ -5308,10 +5316,38 @@ pub(crate) fn leaf_binop(
     // A right operand of another class (a subclass's reflected method
     // could win) takes the full path.
     if let Object::Instance(j) = b {
-        if !st.is_decimal(j) {
+        // (One of an `int` subclass has no such claim.)
+        if !st.is_decimal(j) && !matches!(j.native.get(), Some(Object::Int(_))) {
             return None;
         }
     }
+    fin_binop(st, op, &st.fin(a)?, &st.operand(b)?)
+}
+
+/// `n OP d` for an exact `Decimal` `d` right of a plain `int` or `bool`,
+/// whose own operator answers `NotImplemented`: `d`'s reflected method's
+/// result, or `None` (full path).
+pub(crate) fn leaf_rbinop(
+    op: weavepy_compiler::BinOpKind,
+    n: &Object,
+    d: &Object,
+) -> Option<Result<Object, RuntimeError>> {
+    let Object::Instance(i) = d else { return None };
+    let st = state_of_cls(i.cls_raw())?;
+    if !sealed(st, i.cls_raw()) {
+        return None;
+    }
+    fin_binop(st, op, &int_fin(n)?, &st.fin(d)?)
+}
+
+/// `x OP y` under the current context.
+fn fin_binop(
+    st: &State,
+    op: weavepy_compiler::BinOpKind,
+    x: &Fin,
+    y: &Fin,
+) -> Option<Result<Object, RuntimeError>> {
+    use weavepy_compiler::BinOpKind as B;
     let f: fn(&Fin, &Fin, &CtxP, &mut u16) -> Option<Fin> = match op {
         B::Add => add,
         B::Sub => |x, y, c, s| add(x, &y.negated(), c, s),
@@ -5322,11 +5358,9 @@ pub(crate) fn leaf_binop(
         B::Pow => pow_op,
         _ => return None,
     };
-    let x = st.fin(a)?;
-    let y = st.operand(b)?;
     let ctx = st.resolve(None)?;
     let mut sig = 0;
-    let r = f(&x, &y, &ctx.p, &mut sig)?;
+    let r = f(x, y, &ctx.p, &mut sig)?;
     Some(Ok(st.finish(&ctx, sig, &r)?))
 }
 
@@ -5388,10 +5422,10 @@ pub(crate) fn leaf_compare(
     }
     let o = match b {
         Object::Instance(j) => {
-            if !st.is_decimal(j) {
+            if !st.is_decimal(j) && !matches!(j.native.get(), Some(Object::Int(_))) {
                 return None;
             }
-            cmp(&st.fin_of(i)?, &st.fin_of(j)?)?
+            cmp(&st.fin_of(i)?, &st.operand(b)?)?
         }
         // (An `int` or a `float`, as the methods take them.)
         Object::Int(_) | Object::Bool(_) | Object::Long(_) | Object::Float(_) => {

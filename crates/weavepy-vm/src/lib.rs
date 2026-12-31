@@ -1314,6 +1314,13 @@ pub struct Interpreter {
     /// `StopIteration` and dropped it. Cleared by whoever reads it.
     #[cfg(feature = "jit")]
     pub(crate) gen_lane_ended: bool,
+    /// An item a loop's own run of its adapter's generator (at the address)
+    /// gave, for the adapter's lane to take as the generator's (see
+    /// `seqiter::ahead_at`), and whether that lane runs now.
+    #[cfg(feature = "jit")]
+    gen_handoff: Option<(usize, Object)>,
+    #[cfg(feature = "jit")]
+    gen_ahead: bool,
     /// The GIL, held while the fields above drop (see the `Drop` impl).
     /// Last, so that it is released after every other field.
     drop_gil: crate::gil::GilScope,
@@ -1601,6 +1608,10 @@ impl Default for Interpreter {
             gen_lane_stop: (false, None),
             #[cfg(feature = "jit")]
             gen_lane_ended: false,
+            #[cfg(feature = "jit")]
+            gen_handoff: None,
+            #[cfg(feature = "jit")]
+            gen_ahead: false,
             drop_gil: crate::gil::GilScope::idle(),
         };
         // RFC 0025: publish the shared parts of this interpreter
@@ -1879,6 +1890,10 @@ impl Interpreter {
             gen_lane_stop: (false, None),
             #[cfg(feature = "jit")]
             gen_lane_ended: false,
+            #[cfg(feature = "jit")]
+            gen_handoff: None,
+            #[cfg(feature = "jit")]
+            gen_ahead: false,
             drop_gil: crate::gil::GilScope::idle(),
         }
     }
@@ -4786,7 +4801,7 @@ impl Interpreter {
     /// RFC 0061 (WS3b): fetch a recycled argument-staging vector, or
     /// allocate one. Deliberately a separate pool from
     /// [`Self::pooled_stack`] — see the `scratch_pool` field docs.
-    fn pooled_scratch(&self) -> Vec<Object> {
+    pub(crate) fn pooled_scratch(&self) -> Vec<Object> {
         self.scratch_pool
             .borrow_mut()
             .pop()
@@ -4796,7 +4811,7 @@ impl Interpreter {
     /// RFC 0061 (WS3b): return a drained argument-staging vector to
     /// the scratch pool instead of freeing it — the profile's per-call
     /// `malloc`/`free` pair for the `CALL` operand split.
-    fn recycle_scratch(&self, mut v: Vec<Object>) {
+    pub(crate) fn recycle_scratch(&self, mut v: Vec<Object>) {
         const POOL_CAP: usize = 64;
         if v.capacity() == 0 {
             return;
@@ -6198,8 +6213,10 @@ impl Interpreter {
                                 .plain()
                                 .get(cur_pc)
                                 .map(|i| (i.op, i.arg)),
-                            Some((OpCode::Reraise | OpCode::CleanupThrow, _))
-                                | Some((OpCode::RaiseVarargs, 0))
+                            Some((
+                                OpCode::Reraise | OpCode::CleanupThrow | OpCode::EndAsyncFor,
+                                _
+                            )) | Some((OpCode::RaiseVarargs, 0))
                         );
                         if crate::trace::any_observers_active() {
                             let py_frame = self.ensure_top_py_frame(&mut py_frame_slot);
@@ -7448,6 +7465,9 @@ impl Interpreter {
                     if let Some(send_ins) = frame.code.instructions.plain().get(pc - 2) {
                         if send_ins.op == OpCode::Send {
                             if let Some(delegate) = frame.stack.last() {
+                                if matches!(delegate, Object::Coroutine(c) if c.by_wrapper.get()) {
+                                    return make_coroutine_wrapper(delegate);
+                                }
                                 return delegate.clone();
                             }
                         }
@@ -9944,6 +9964,8 @@ impl Interpreter {
             InlineResume::NextCall | InlineResume::SendCall => GEN_NEXT_CALL,
             InlineResume::NextDefault => GEN_NEXT_DEFAULT,
             InlineResume::ForIter => frame.code.instructions.get(pc)?.arg,
+            #[cfg(feature = "jit")]
+            InlineResume::Ahead => GEN_AHEAD,
             InlineResume::Send => {
                 let jump = frame.code.instructions.get(pc)?.arg;
                 if jump & GEN_SEND != 0 {
@@ -9954,6 +9976,8 @@ impl Interpreter {
         };
         let send = matches!(mode, InlineResume::Send | InlineResume::SendCall);
         let n = frame.stack.len();
+        #[cfg(feature = "jit")]
+        let ahead;
         let (g, sent_none) = if mode == InlineResume::SendCall {
             match (
                 frame.stack.get(n.checked_sub(3)?),
@@ -9994,10 +10018,15 @@ impl Interpreter {
             };
             (g, true)
         } else {
-            let Some(Object::Generator(g)) = frame.stack.last() else {
-                return None;
-            };
-            (g, true)
+            match frame.stack.last() {
+                Some(Object::Generator(g)) => (g, true),
+                #[cfg(feature = "jit")]
+                Some(Object::LazyIter(l)) if mode == InlineResume::Ahead => {
+                    ahead = seqiter::ahead_run(l)?;
+                    (&ahead, true)
+                }
+                _ => return None,
+            }
         };
         // Validate and take the frame under one exclusive view. No Python
         // runs while it is held; it ends before the activation resumes.
@@ -10242,8 +10271,16 @@ impl Interpreter {
                 // `next(gen, default)`: the value takes the default's place.
                 if arg == GEN_NEXT_DEFAULT {
                     drop(frame.stack.pop());
+                } else if arg == GEN_AHEAD {
+                    ahead_deliver(frame, call_pc, Some(v));
+                    return QuietEntry::Returned { cur_pc: call_pc };
                 }
                 frame.stack.push(v);
+                QuietEntry::Returned { cur_pc: call_pc }
+            }
+            Ok(GenStep::Exhausted(v)) if arg == GEN_AHEAD => {
+                drop(v);
+                ahead_deliver(frame, call_pc, None);
                 QuietEntry::Returned { cur_pc: call_pc }
             }
             // `next(gen)`: the return value rides the StopIteration.
@@ -10477,6 +10514,7 @@ impl Interpreter {
             }
             (Some(MethodOp::Compare(arg)), Ok(v)) => self.compare_finish(frame, arg, v),
             (Some(MethodOp::Iter), Ok(v)) => iter_result(v),
+            (Some(MethodOp::Await), Ok(v)) => self.await_result(v),
             (Some(MethodOp::Truth(from_len)), Ok(v)) => truth_result(v, from_len).map(Object::Bool),
             (Some(MethodOp::Len), Ok(v)) => coerce_len_result(v).map(Object::Int),
             (Some(MethodOp::Format), Ok(v)) => format_result(v),
@@ -13831,6 +13869,23 @@ impl Interpreter {
         )
     }
 
+    /// [`Self::iter_dunder`] for `__await__`: compiled `GET_AWAITABLE`
+    /// calls it directly.
+    pub(crate) fn await_dunder(v: &Object) -> Option<Rc<crate::object::PyFunction>> {
+        let Object::Instance(inst) = v else {
+            return None;
+        };
+        let cls = inst.cls_raw();
+        if inst.native.get().is_some() || cls.native_kind.get() != 0 || cls.c_ext_ptr.get() != 0 {
+            return None;
+        }
+        Self::instance_dunder_function(
+            inst,
+            crate::types::AttrKey::vm(crate::types::vm_key::AWAIT),
+            "__await__",
+        )
+    }
+
     /// The plain Python function the class of instance `v` answers
     /// `__aiter__` with (no native payload, no native or C class): a
     /// compiled `async for` evaluates a leaf that returns the instance in
@@ -16908,7 +16963,7 @@ impl Interpreter {
                             }
                             // A natively served left operand (see
                             // `stdlib::datetime_native`), out of line.
-                            (Object::Instance(i), _) if i.cls_raw().native_kind.get() != 0 => {
+                            _ if native_pair(a, b) => {
                                 let r = match Self::core_native_binop(kind, a, b) {
                                     Some(r)
                                         if Self::core_droppable(a) && Self::core_droppable(b) =>
@@ -17320,7 +17375,7 @@ impl Interpreter {
                             }
                             // Two natively served instances (see
                             // `stdlib::datetime_native`), out of line.
-                            (Object::Instance(i), _) if i.cls_raw().native_kind.get() != 0 => {
+                            _ if native_pair(a, b) => {
                                 let r = match Self::core_native_compare(kind, a, b) {
                                     Some(Ok(r))
                                         if Self::core_droppable(a) && Self::core_droppable(b) =>
@@ -24381,16 +24436,13 @@ impl Interpreter {
         let frame = unsafe { &mut *sw.cur };
         let n = frame.stack.len();
         let callee_slot = n.checked_sub(4)?;
-        let [callee, Object::Unbound, spread, Object::Unbound] = &frame.stack[callee_slot..] else {
+        let [_, Object::Unbound, spread, _] = &frame.stack[callee_slot..] else {
             return Some(true);
         };
-        if !matches!(callee, Object::Function(_) | Object::BoundMethod(_)) {
-            return Some(true);
-        }
         let tuple = match spread {
             Object::Tuple(_) => return Some(true),
             Object::List(l) => Object::new_tuple(l.try_borrow().ok()?.clone()),
-            Object::Generator(_) => {
+            _ if Self::spreads_by_iter(spread) => {
                 let spread = frame.stack[callee_slot + 2].clone();
                 let globals = frame.globals.clone();
                 frame.pc = pc as u32 + 1;
@@ -24428,6 +24480,32 @@ impl Interpreter {
         let old = std::mem::replace(&mut frame.stack[callee_slot + 2], tuple);
         self.release(old);
         Some(true)
+    }
+
+    /// Whether a star call's items are what iterating `v` gives, any error
+    /// of it left as it is (one that can't be iterated has the call's own).
+    pub(crate) fn spreads_by_iter(v: &Object) -> bool {
+        match v {
+            Object::Generator(_)
+            | Object::Iter(_)
+            | Object::LazyIter(_)
+            | Object::Dict(_)
+            | Object::DictView(_)
+            | Object::Set(_)
+            | Object::FrozenSet(_)
+            | Object::Str(_)
+            | Object::Range(_) => true,
+            Object::Instance(i) => {
+                !i.cls_raw().flags.is_builtin
+                    && Self::instance_dunder_function(
+                        i,
+                        crate::types::AttrKey::vm(crate::types::vm_key::ITER),
+                        "__iter__",
+                    )
+                    .is_some()
+            }
+            _ => false,
+        }
     }
 
     /// The `CALL_FUNCTION_EX` at `pc` of a registered leaf builtin (its
@@ -24616,6 +24694,96 @@ impl Interpreter {
     /// [`Self::core_gen_call_ex`] on `frame` alone (see
     /// [`Self::core_ex_on_frame`]), `frame.pc` past the call.
     fn gen_ex_on_frame(&mut self, frame: &mut Frame, pc: usize) -> bool {
+        self.gen_ex_placed(frame, pc) || self.gen_ex_bound(frame, pc)
+    }
+
+    /// The generator-family function that a star call of `callee` (its self
+    /// slot empty) over `spread` and `mapping` calls, and its receiver, the
+    /// items and the keywords, when nothing about them runs code.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn gen_ex_parts<'a>(
+        callee: &'a Object,
+        spread: &'a Object,
+        mapping: &'a Object,
+    ) -> Option<(
+        &'a Rc<PyFunction>,
+        Option<&'a Object>,
+        &'a [Object],
+        Option<&'a DictData>,
+    )> {
+        let (f, head) = match callee {
+            Object::Function(f) => (f, None),
+            Object::BoundMethod(bm) if !bm.redispatch_descriptor => match &bm.function {
+                Object::Function(f) => (f, Some(&bm.receiver)),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        // SAFETY: GIL-serialized raw read of the function's code cell.
+        let code: &CodeObject = unsafe { &*f.code.as_ptr() };
+        if !(code.is_generator || code.is_coroutine || code.is_async_generator) {
+            return None;
+        }
+        // SAFETY: views that end before anything runs.
+        let (items, keywords): (&[Object], _) = unsafe {
+            (
+                match spread {
+                    Object::Tuple(t) => t,
+                    Object::List(l) => l.peek()?,
+                    _ => return None,
+                },
+                match mapping {
+                    Object::Unbound => None,
+                    Object::Dict(d) => Some(d.peek()?),
+                    _ => return None,
+                },
+            )
+        };
+        Some((f, head, items, keywords))
+    }
+
+    /// [`Self::gen_ex_on_frame`] of a function that collects arguments (an
+    /// `async` decorator's `w(*args, **kwargs)`), or of a bound method.
+    #[inline(never)]
+    fn gen_ex_bound(&mut self, frame: &mut Frame, pc: usize) -> bool {
+        let Some(callee_slot) = frame.stack.len().checked_sub(4) else {
+            return false;
+        };
+        let [callee, Object::Unbound, spread, mapping] = &frame.stack[callee_slot..] else {
+            return false;
+        };
+        let Some((f, head, items, keywords)) = Self::gen_ex_parts(callee, spread, mapping) else {
+            return false;
+        };
+        let f = f.clone();
+        let code = f.code();
+        let Some(start) = Self::generator_start_bound(&code) else {
+            return false;
+        };
+        let mut bound = self.pooled_scratch();
+        let names = keywords
+            .into_iter()
+            .flat_map(|d| d.iter().map(|(k, v)| (&k.0, v)));
+        let spread = &frame.stack[callee_slot + 2];
+        if !gen_bind(&f, &code, head, (items, Some(spread)), names, &mut bound) {
+            bound.clear();
+            self.recycle_scratch(bound);
+            return false;
+        }
+        let gen = self.start_generator_at(&f, &code, bound, start);
+        while frame.stack.len() > callee_slot {
+            if let Some(o) = frame.stack.pop() {
+                self.release(o);
+            }
+        }
+        frame.stack.push(gen);
+        frame.pc = pc as u32 + 1;
+        self.release(Object::Function(f));
+        true
+    }
+
+    /// [`Self::gen_ex_on_frame`] of a function that collects nothing.
+    fn gen_ex_placed(&mut self, frame: &mut Frame, pc: usize) -> bool {
         let n = frame.stack.len();
         let Some(callee_slot) = n.checked_sub(4) else {
             return false;
@@ -24712,8 +24880,91 @@ impl Interpreter {
     /// alone: the operands put in the order of the parameters, defaults for
     /// the ones the call leaves out, and the generator made of them as a
     /// `CALL` makes it, `frame.pc` past the call. `false` touches nothing.
-    #[inline(never)]
     pub(crate) fn gen_kw_on_frame(&mut self, frame: &mut Frame, pc: usize) -> bool {
+        self.gen_kw_placed(frame, pc) || self.gen_kw_bound(frame, pc)
+    }
+
+    /// [`Self::gen_kw_on_frame`]'s `CALL_KW` of a function that collects
+    /// arguments (`async def w(*args, **kwargs)`), or whose keywords the
+    /// places of its parameters don't take.
+    #[inline(never)]
+    fn gen_kw_bound(&mut self, frame: &mut Frame, pc: usize) -> bool {
+        let Some(ins) = frame.code.instructions.get(pc) else {
+            return false;
+        };
+        let (true, Some(Object::Tuple(names))) = (ins.op == OpCode::CallKw, frame.stack.last())
+        else {
+            return false;
+        };
+        let (argc, names) = (ins.arg as usize, names.clone());
+        let Some(callee_at) = frame.stack.len().checked_sub(names.len() + argc + 3) else {
+            return false;
+        };
+        self.gen_bound_on_frame(frame, pc, callee_at, argc, Some(&names))
+    }
+
+    /// The call at `pc` of a generator-family function of any signature,
+    /// its operands from `callee_at` up `frame`'s stack (`argc` arguments,
+    /// and with `names` the keywords' values and their names): every
+    /// parameter bound (see [`gen_bind`]) and the generator made of them in
+    /// place, `frame.pc` past the call. `false` touches nothing.
+    fn gen_bound_on_frame(
+        &mut self,
+        frame: &mut Frame,
+        pc: usize,
+        callee_at: usize,
+        argc: usize,
+        names: Option<&[Object]>,
+    ) -> bool {
+        let (f, head) = match (&frame.stack[callee_at], &frame.stack[callee_at + 1]) {
+            (Object::Function(f), Object::Unbound) => (f, None),
+            (Object::Function(f), recv) => (f, Some(recv)),
+            (Object::BoundMethod(bm), Object::Unbound) if !bm.redispatch_descriptor => {
+                match &bm.function {
+                    Object::Function(f) => (f, Some(&bm.receiver)),
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+        let f = f.clone();
+        let code = f.code();
+        let Some(start) = Self::generator_start_bound(&code) else {
+            return false;
+        };
+        let first = callee_at + 2;
+        let mut bound = self.pooled_scratch();
+        if !gen_bind(
+            &f,
+            &code,
+            head,
+            (&frame.stack[first..first + argc], None),
+            names
+                .unwrap_or_default()
+                .iter()
+                .zip(&frame.stack[first + argc..]),
+            &mut bound,
+        ) {
+            bound.clear();
+            self.recycle_scratch(bound);
+            return false;
+        }
+        let gen = self.start_generator_at(&f, &code, bound, start);
+        // The operands leave, last first; the generator takes their place.
+        while frame.stack.len() > callee_at {
+            if let Some(o) = frame.stack.pop() {
+                self.release(o);
+            }
+        }
+        frame.stack.push(gen);
+        frame.pc = pc as u32 + 1;
+        self.release(Object::Function(f));
+        true
+    }
+
+    /// [`Self::gen_kw_on_frame`] where each keyword names a parameter.
+    #[inline(never)]
+    fn gen_kw_placed(&mut self, frame: &mut Frame, pc: usize) -> bool {
         let n = frame.stack.len();
         let Some(ins) = frame.code.instructions.get(pc) else {
             return false;
@@ -33221,10 +33472,7 @@ impl Interpreter {
             },
             // A generator suspended in a `yield from` collapses its chain
             // as a `SEND` to it would (see `Self::core_iter_collapse`).
-            InlineResume::ForIter
-            | InlineResume::NextCall
-            | InlineResume::NextDefault
-            | InlineResume::SendCall => {
+            _ => {
                 // SAFETY: see `CoreSwitch`: the running activation is synced.
                 if Self::iter_may_collapse(unsafe { &*sw.cur }, mode)
                     && self.core_iter_collapse(sw, pc, mode) == SendHop::Collapsed
@@ -33377,6 +33625,11 @@ impl Interpreter {
                     _ => None,
                 }
             }
+            #[cfg(feature = "jit")]
+            InlineResume::Ahead => match stack.last()? {
+                Object::LazyIter(l) => seqiter::ahead_ref(l),
+                _ => None,
+            },
             InlineResume::Send => None,
         }
     }
@@ -33841,6 +34094,20 @@ impl Interpreter {
                 }
             }
             InlineResume::ForIter => frame.stack.push(v),
+            #[cfg(feature = "jit")]
+            InlineResume::Ahead => {
+                if let Some(Object::LazyIter(l)) = frame.stack.last() {
+                    seqiter::ahead_put(l, v);
+                }
+                frame.pc = pc as u32;
+                // SAFETY: as above.
+                unsafe { *sw.last = pc };
+                // SAFETY: the running thread's own flag.
+                if unsafe { (*sw.maybe_dead).get() } {
+                    sw.pending = Some(CoreExit::Stop(LeafStop::Marked));
+                }
+                return None;
+            }
             InlineResume::NextCall | InlineResume::NextDefault => {
                 if mode == InlineResume::NextDefault {
                     drop(frame.stack.pop());
@@ -34065,6 +34332,12 @@ impl Interpreter {
                 frame.code.instructions[pc].arg | GEN_SEND
             }
             InlineResume::ForIter => frame.code.instructions[pc].arg,
+            #[cfg(feature = "jit")]
+            InlineResume::Ahead => {
+                // (Its adapter holds it, whatever the run does to that.)
+                rec.hold = Self::resumed_gen(frame, mode).cloned();
+                GEN_AHEAD
+            }
             InlineResume::NextCall => {
                 let (g, b, a) = (frame.stack.pop(), frame.stack.pop(), frame.stack.pop());
                 let Some(Object::Generator(g)) = g else {
@@ -34469,6 +34742,7 @@ impl Interpreter {
             }
             let call_pc = done.call_pc;
             let next_default = done.exhaust_arg == GEN_NEXT_DEFAULT;
+            let ahead = done.exhaust_arg == GEN_AHEAD;
             self.lean_pending_exit(done.caller_pending);
             // SAFETY: the shell was taken above: no drop glue owed.
             unsafe { std::ptr::write(&raw mut done.act.shell, None) };
@@ -34500,7 +34774,8 @@ impl Interpreter {
             // generator resume, at its own yield, passes the value straight
             // on (its yield is the next instruction; nothing ran between).
             // SAFETY: as above.
-            let chains = self.gil_countdown > 3
+            let chains = !ahead
+                && self.gil_countdown > 3
                 && inl.last().is_some_and(|t| {
                     t.gen.is_some()
                         && t.act
@@ -34520,7 +34795,13 @@ impl Interpreter {
                 continue;
             }
             // SAFETY: as above.
-            unsafe { (*cframe).stack.push_fast(v) };
+            unsafe {
+                if ahead {
+                    ahead_deliver(&mut *cframe, call_pc, Some(v));
+                } else {
+                    (*cframe).stack.push_fast(v);
+                }
+            }
             if self.countdown_out(2) {
                 sw.pending = Some(CoreExit::Stop(LeafStop::Breaker));
                 return true;
@@ -34609,6 +34890,9 @@ impl Interpreter {
             // `next(gen, default)`: the default (atop the consumer's stack)
             // is the result.
             drop(v);
+        } else if arg == GEN_AHEAD {
+            drop(v);
+            ahead_deliver(consumer, call_pc, None);
         } else if arg & GEN_SEND != 0 {
             // `SEND`: the return value is the `yield from`/`await` result;
             // the sub-generator stays for `END_SEND`.
@@ -35353,7 +35637,9 @@ impl Interpreter {
         let recv = recv?;
         let name = code.names.get(name_idx as usize)?.as_str();
         match recv {
-            Object::Code(_) | Object::Frame(_) => Self::frame_plain_attr(recv, name, running),
+            Object::Code(_) | Object::Frame(_) | Object::File(_) => {
+                Self::frame_plain_attr(recv, name, running)
+            }
             // `x.__class__` of a builtin value: its exact type (no instance
             // or class can override it there).
             Object::Generator(_)
@@ -35391,8 +35677,8 @@ impl Interpreter {
         }
     }
 
-    /// A code object's fields and a frame's plain ones (neither type can
-    /// be subclassed, and no getter here runs Python); the full path keeps
+    /// A code object's fields, a frame's plain ones, and a stream's (none
+    /// is of a class of the program's, and no getter here runs Python); the full path keeps
     /// the deprecated `co_lnotab`, a generator frame's re-derived
     /// `f_back`, and a line-0 `f_lineno`. A live frame's line is its
     /// shell's `lasti` (see `PyFrame::live`), which is current unless its
@@ -35435,6 +35721,16 @@ impl Interpreter {
                         || fr.code.is_async_generator) =>
                 {
                     Some(fr.back_frame().map_or(Object::None, Object::Frame))
+                }
+                _ => None,
+            },
+            // A built-in stream's state (a subclass's is an instance).
+            Object::File(f) => match name {
+                "closed" => Some(Object::Bool(f.is_closed())),
+                "name" => f.name_obj(),
+                "mode" if !f.is_memory() => Some(Object::from_str(f.reported_mode())),
+                "encoding" if !f.binary && !f.is_memory() => {
+                    Some(Object::from_str(file_encoding(f)))
                 }
                 _ => None,
             },
@@ -40025,6 +40321,16 @@ impl Interpreter {
                 };
                 Some(memchr::memchr(one, hay).is_some())
             }
+            Object::ByteArray(hay) => {
+                // SAFETY: a read between two instructions that runs no
+                // code.
+                let hay = unsafe { hay.peek() }?;
+                match item {
+                    Object::Int(n) => Some(memchr::memchr(u8::try_from(*n).ok()?, hay).is_some()),
+                    Object::Bytes(part) => Some(memchr::memmem::find(hay, part).is_some()),
+                    _ => None,
+                }
+            }
             // A key whose Python `__hash__` evaluates as a pure leaf, found
             // as itself or, for a stored key of the same hash, by a
             // `__eq__` that evaluates as a pure leaf too (stored key first,
@@ -43397,6 +43703,8 @@ impl Interpreter {
             };
             return match f(std::slice::from_ref(v))? {
                 Ok(Object::Bool(b)) => Some(b),
+                // (A `__len__`'s, an array's.)
+                Ok(Object::Int(n)) if n >= 0 => Some(n != 0),
                 _ => None,
             };
         }
@@ -43568,7 +43876,7 @@ impl Interpreter {
                         NativeTruth::Bool(b, op)
                     };
                 }
-                Some(Object::Builtin(b)) if b.binds_instance && !is_len => {
+                Some(Object::Builtin(b)) if b.binds_instance => {
                     return match self.leaf_call_kind(&b) {
                         Some(LeafKind::Fast(f)) => NativeTruth::FastBool(f),
                         _ => NativeTruth::Decline,
@@ -45774,6 +46082,23 @@ impl Interpreter {
         inst: &PyInstance,
     ) -> Option<Option<Object>> {
         self.leaf_python_step_with(it, inst, true)
+    }
+
+    /// Whether [`Self::leaf_python_step`] may take the steps of `inst`, an
+    /// iterator of a Python class.
+    pub(crate) fn steps_by_leaf(inst: &PyInstance) -> bool {
+        use crate::types::{vm_key, AttrKey};
+        if seqiter_kind(inst).is_some() {
+            return true;
+        }
+        Self::instance_dunder_function(inst, AttrKey::vm(vm_key::NEXT_FN), "__next__").is_some_and(
+            |f| {
+                let code = f.code();
+                code.arg_count == 1
+                    && pure_leaf_warm(&code)
+                    && (code_is_pure_leaf(&code) || code_is_effect_leaf(&code))
+            },
+        )
     }
 
     /// [`Self::leaf_python_step`]; without `ends_land`, an exhausting
@@ -54628,8 +54953,13 @@ impl Interpreter {
                 let exc = frame.pop()?;
                 let _aiter = frame.pop()?;
                 if !is_stop_async_iteration_obj(&exc) {
-                    let py_exc = PyException::new(exc);
-                    return Err(RuntimeError::PyException(py_exc));
+                    // (A re-raise, as `RERAISE`'s: the frame has its
+                    // traceback entry.)
+                    let mut pe = Self::normalize_exception(exc, None)?;
+                    pe.suppress_tb_once = true;
+                    pe.context_settled = true;
+                    Self::sync_exc_attrs(&pe);
+                    return Err(RuntimeError::PyException(pe));
                 }
             }
             OpCode::MatchSequence => {
@@ -57636,6 +57966,8 @@ impl Interpreter {
                                     })
                             })
                         });
+                    // (The frame of one that is over is its own.)
+                    let owner = owner.filter(|g| !g.is_finished());
                     Ok(match owner {
                         Some(g) => match g.kind {
                             crate::object::CoroutineKind::Generator => Object::Generator(g),
@@ -58190,30 +58522,7 @@ impl Interpreter {
                                 if f.is_memory() {
                                     return Ok(Object::None);
                                 }
-                                // An explicit encoding echoes the caller's
-                                // exact spelling. Without one, CPython's init
-                                // config gives *stdio* streams the literal
-                                // "utf-8" (test_utf8_mode.test_stdio), while
-                                // `open()`ed files report the locale encoding
-                                // (`locale.getencoding()`, e.g. 'UTF-8' on
-                                // macOS — test_builtin
-                                // test_open_default_encoding compares them),
-                                // or "utf-8" in UTF-8 mode
-                                // (test_utf8_mode.test_io).
-                                let enc = f.encoding_name.borrow().clone().unwrap_or_else(|| {
-                                    let stdio = matches!(
-                                        &*f.backend.borrow(),
-                                        crate::object::FileBackend::Stdout(_)
-                                            | crate::object::FileBackend::Stderr(_)
-                                            | crate::object::FileBackend::Stdin
-                                    );
-                                    if stdio || crate::vm_singletons::utf8_mode() {
-                                        "utf-8".to_owned()
-                                    } else {
-                                        crate::stdlib::locale_mod::current_codeset()
-                                    }
-                                });
-                                return Ok(Object::from_str(enc));
+                                return Ok(Object::from_str(file_encoding(f)));
                             }
                         }
                         "errors" => {
@@ -60251,8 +60560,8 @@ impl Interpreter {
         kwargs: &[(String, Object)],
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<Object, RuntimeError> {
-        let mut sep = String::from(" ");
-        let mut end = String::from("\n");
+        let mut sep = std::borrow::Cow::Borrowed(" ");
+        let mut end = std::borrow::Cow::Borrowed("\n");
         let mut file: Option<Object> = None;
         let mut flush = false;
         for (k, v) in kwargs {
@@ -60269,7 +60578,7 @@ impl Interpreter {
                                 v.type_name_owned()
                             )));
                         };
-                        sep = text.to_str();
+                        sep = text.to_str().into();
                     }
                 }
                 "end" => {
@@ -60280,7 +60589,7 @@ impl Interpreter {
                                 v.type_name_owned()
                             )));
                         };
-                        end = text.to_str();
+                        end = text.to_str().into();
                     }
                 }
                 "file" => {
@@ -60299,6 +60608,52 @@ impl Interpreter {
             }
         }
 
+        // Destination: an explicit `file=`, else a reassigned `sys.stdout`;
+        // `None` means the default native sink (single joined write).
+        // CPython's `builtin_print_impl` looks it up before it makes a
+        // string of anything, and returns silently when it is `None`
+        // (`sys.stdout = None`, or a child started with fd 1 closed --
+        // test_subprocess's CLOEXEC probes print into exactly that state).
+        let out = match &file {
+            Some(_) => None,
+            None => self.current_sys_attr("stdout"),
+        };
+        if matches!(out, Some(Object::None)) {
+            return Ok(Object::None);
+        }
+        let native_stdout =
+            |f: &crate::object::PyFile| matches!(&*f.backend.borrow(), FileBackend::Stdout(_));
+        // The line of the default sink, in one string and one write.
+        // (A `WStr` argument needs the pieces below.)
+        let to_default = file.is_none()
+            && match &out {
+                None => true,
+                Some(Object::File(f)) => {
+                    native_stdout(f)
+                        && matches!(
+                            f.encoding.borrow().as_deref(),
+                            None | Some("utf-8" | "UTF-8" | "utf8")
+                        )
+                }
+                Some(_) => false,
+            };
+        if to_default && !flush && !args.iter().any(|a| matches!(a, Object::WStr(_))) {
+            let mut text = String::new();
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    text.push_str(&sep);
+                }
+                match a {
+                    Object::Str(s) => text.push_str(s),
+                    _ => text.push_str(&self.stringify(a, globals)?),
+                }
+            }
+            text.push_str(&end);
+            let _ = self.stdout.borrow_mut().write_all(text.as_bytes());
+            crate::vm_singletons::note_stdout_write(text.as_bytes());
+            return Ok(Object::None);
+        }
+
         // Render each piece as its own str object: CPython's
         // `builtin_print_impl` routes every argument, every separator, and
         // `end` through a *separate* `PyFile_WriteObject` — i.e. separate
@@ -60309,32 +60664,20 @@ impl Interpreter {
         let mut pieces: Vec<Object> = Vec::with_capacity(args.len() * 2 + 1);
         for (i, a) in args.iter().enumerate() {
             if i > 0 {
-                pieces.push(Object::from_str(sep.clone()));
+                pieces.push(Object::from_str(&*sep));
             }
             pieces.push(match a {
                 Object::Str(_) | Object::WStr(_) => a.clone(),
                 _ => Object::from_str(self.stringify(a, globals)?),
             });
         }
-        pieces.push(Object::from_str(end.clone()));
+        pieces.push(Object::from_str(&*end));
 
-        // Destination: an explicit `file=`, else a reassigned `sys.stdout`;
-        // `None` means the default native sink (single joined write).
-        // CPython's `builtin_print_impl` returns silently when the resolved
-        // destination is `None` (`sys.stdout = None`, or a child started
-        // with fd 1 closed — test_subprocess's CLOEXEC probes print into
-        // exactly that state).
-        if file.is_none() && matches!(self.current_sys_attr("stdout"), Some(Object::None)) {
-            return Ok(Object::None);
-        }
         let py_sink: Option<Object> = match &file {
             Some(f) => Some(f.clone()),
-            None => self.current_sys_attr("stdout").filter(|t| {
-                !matches!(
-                    t,
-                    Object::File(f) if matches!(&*f.backend.borrow(), FileBackend::Stdout(_))
-                )
-            }),
+            None => out
+                .clone()
+                .filter(|t| !matches!(t, Object::File(f) if native_stdout(f))),
         };
         match py_sink {
             // `print(..., file=f)` calls `f.write(...)` piece by piece so any
@@ -60388,12 +60731,8 @@ impl Interpreter {
                         _ => unreachable!("print pieces are str objects"),
                     }
                 }
-                let stdout_file = match self.current_sys_attr("stdout") {
-                    Some(Object::File(f))
-                        if matches!(&*f.backend.borrow(), FileBackend::Stdout(_)) =>
-                    {
-                        Some(f)
-                    }
+                let stdout_file = match out {
+                    Some(Object::File(f)) if native_stdout(&f) => Some(f),
                     _ => None,
                 };
                 if saw_surrogate {
@@ -69889,20 +70228,7 @@ impl Interpreter {
                 };
                 let result = (|| {
                     let it = self.call(&method, &[], &[], &fallback_globals())?;
-                    // CPython `_PyCoro_GetAwaitableIter`: the result must be
-                    // a plain iterator — a coroutine is rejected outright,
-                    // and anything without `__next__` is a non-iterator.
-                    match &it {
-                        Object::Coroutine(_) => Err(type_error("__await__() returned a coroutine")),
-                        Object::Iter(_) | Object::LazyIter(_) | Object::Generator(_) => Ok(it),
-                        Object::Instance(_) if instance_method(&it, "__next__").is_some() => Ok(it),
-                        // (An extension's own iterator.)
-                        Object::Foreign(_) if self.load_attr(&it, "__next__").is_ok() => Ok(it),
-                        other => Err(type_error(format!(
-                            "__await__() returned non-iterator of type '{}'",
-                            other.type_name_owned()
-                        ))),
-                    }
+                    self.await_result(it)
                 })();
                 match result {
                     // GET_ANEXT folds *any* conversion failure (a raising
@@ -69923,6 +70249,33 @@ impl Interpreter {
                 }
             }
             _ => Err(not_awaitable(&value)),
+        }
+    }
+
+    /// What `__await__()` returned, `it`, as an `await` drives it: a plain
+    /// iterator (CPython's `_PyCoro_GetAwaitableIter` rejects a coroutine
+    /// outright, and whatever lacks `__next__`). The `__await__()` of a
+    /// coroutine that nothing has started, held here alone, is that
+    /// coroutine, driven without the wrapper (`return
+    /// self.start().__await__()`), which `cr_await` still shows.
+    pub(crate) fn await_result(&mut self, it: Object) -> Result<Object, RuntimeError> {
+        match &it {
+            // (Settled before: the wrapper's coroutine from below.)
+            Object::Coroutine(g) if g.by_wrapper.get() && !g.is_finished() => Ok(it),
+            Object::Coroutine(_) => Err(type_error("__await__() returned a coroutine")),
+            Object::Iter(_) | Object::LazyIter(_) | Object::Generator(_) => Ok(it),
+            Object::Instance(inst) => {
+                if let Some(coro) = sole_wrapped_coroutine(inst) {
+                    return Ok(coro);
+                }
+                if instance_method(&it, "__next__").is_some() {
+                    return Ok(it);
+                }
+                Err(not_an_await_iterator(&it))
+            }
+            // (An extension's own iterator.)
+            Object::Foreign(_) if self.load_attr(&it, "__next__").is_ok() => Ok(it),
+            other => Err(not_an_await_iterator(other)),
         }
     }
 
@@ -73120,8 +73473,12 @@ impl Interpreter {
         }
         let guard = match crate::recursion::enter() {
             crate::recursion::Enter::Ok(g) => g,
+            // (The refused resume ends the generator: its frame goes, no
+            // cleanup of its run, and nothing warns that it never ran.)
             crate::recursion::Enter::Overflow => {
+                let refused = std::mem::replace(&mut *state, GeneratorState::Finished);
                 drop(state);
+                drop(refused);
                 return Some(Err(RuntimeError::PyException(
                     crate::error::PyException::new(crate::builtin_types::make_exception(
                         "RecursionError",
@@ -74480,11 +74837,9 @@ impl Interpreter {
         // `timedelta` or `Decimal`): the operation in place, as compiled
         // code's `BINARY_OP` has it (`sum`, `functools.reduce`, the
         // `operator` functions).
-        if let Object::Instance(ia) = a {
-            if probe && ia.cls_raw().native_kind.get() != 0 {
-                if let Some(r) = Self::core_native_binop(op, a, b) {
-                    return r;
-                }
+        if probe && native_pair(a, b) {
+            if let Some(r) = Self::core_native_binop(op, a, b) {
+                return r;
             }
         }
         let (dunder, rdunder) = binop_dunders(op);
@@ -75331,11 +75686,9 @@ impl Interpreter {
         }
         // A natively served pair (see `rich_compare_obj`), ahead of the
         // layers between here and there.
-        if let Object::Instance(ia) = a {
-            if ia.cls_raw().native_kind.get() != 0 {
-                if let Some(Ok(Object::Bool(r))) = Self::core_native_compare(op, a, b) {
-                    return Ok(r);
-                }
+        if native_pair(a, b) {
+            if let Some(Ok(Object::Bool(r))) = Self::core_native_compare(op, a, b) {
+                return Ok(r);
             }
         }
         // An instance against an object of another kind, whose methods
@@ -75635,11 +75988,9 @@ impl Interpreter {
         // `timedelta`s or `Decimal`s): compared in place, as compiled
         // code's `COMPARE_OP` compares them, for the native algorithms
         // (`sorted`, `max`, `in`, `bisect`, a tuple's items).
-        if let Object::Instance(ia) = a {
-            if ia.cls_raw().native_kind.get() != 0 {
-                if let Some(Ok(r @ Object::Bool(_))) = Self::core_native_compare(op, a, b) {
-                    return Ok(r);
-                }
+        if native_pair(a, b) {
+            if let Some(Ok(r @ Object::Bool(_))) = Self::core_native_compare(op, a, b) {
+                return Ok(r);
             }
         }
         // A struct sequence compares as its tuple, against a tuple or one
@@ -77661,7 +78012,10 @@ impl Interpreter {
             }
         }
         let frame_field = frame.code.instructions[pc].op == OpCode::LoadAttr
-            && matches!(frame.stack.last(), Some(Object::Frame(_) | Object::Code(_)));
+            && matches!(
+                frame.stack.last(),
+                Some(Object::Frame(_) | Object::File(_) | Object::Code(_))
+            );
         // A site cooling down after a failed load (an odd count; see
         // `specialized_load_attr`'s `Cooldown` arm) asks whether the
         // attribute is certainly missing, ahead of the getter lanes.
@@ -83723,6 +84077,18 @@ impl Interpreter {
                                     "__reduce__() takes no arguments ({} given)",
                                     args.len()
                                 )));
+                            }
+                            // (These kinds have a `__reduce__` of their own.)
+                            if matches!(
+                                &bm.receiver,
+                                Object::Set(_)
+                                    | Object::FrozenSet(_)
+                                    | Object::ByteArray(_)
+                                    | Object::Range(_)
+                                    | Object::Slice(_)
+                                    | Object::Iter(_)
+                            ) {
+                                return self.object_reduce_ex(&bm.receiver, 0, outer_globals);
                             }
                             // CPython: `object.__reduce__` == `common_reduce(self, 0)`.
                             return self.object_default_reduce(&bm.receiver, 0, outer_globals);
@@ -91628,7 +91994,7 @@ impl Interpreter {
     /// call of `f` (its code `code`) with `given` positional arguments:
     /// the `RETURN_GENERATOR` it starts past, if so.
     fn generator_start(&self, f: &PyFunction, code: &CodeObject, given: usize) -> Option<usize> {
-        if code.has_varargs {
+        if code.has_varargs || code.has_varkeywords {
             return None;
         }
         self.generator_start_spread(f, code, given)
@@ -91643,18 +92009,34 @@ impl Interpreter {
             u32::MAX => return None,
             at => (at & !GEN_MARKS) as usize - 1,
         };
-        let watched = code.has_varargs
-            || (code.is_coroutine && crate::stdlib::sys::coroutine_origin_tracking_depth() > 0)
+        (!(code.has_varargs || code.has_varkeywords) && Self::generator_unwatched(code))
+            .then_some(start)
+    }
+
+    /// Whether nothing watches a call of the generator-family `code` that
+    /// makes its generator in place, and no collection is due.
+    fn generator_unwatched(code: &CodeObject) -> bool {
+        !((code.is_coroutine && crate::stdlib::sys::coroutine_origin_tracking_depth() > 0)
             || crate::trace::eval_frame_record_active()
             || crate::trace::any_observers_active()
-            || gc_trace::auto_collect_due();
-        (!watched).then_some(start)
+            || gc_trace::auto_collect_due())
+    }
+
+    /// [`Self::generator_start`] for a caller that has bound every
+    /// parameter with [`gen_bind`], whatever they are.
+    pub(crate) fn generator_start_bound(code: &CodeObject) -> Option<usize> {
+        let ext = code_vm_ext(code)?;
+        let start = match ext.gen_start.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => Self::generator_start_scan(code, ext)?,
+            u32::MAX => return None,
+            at => (at & !GEN_MARKS) as usize - 1,
+        };
+        Self::generator_unwatched(code).then_some(start)
     }
 
     /// [`Self::generator_start`] for a caller that binds a `*args`
-    /// parameter's surplus itself (`Self::lazy_coro_bind`): such a body
-    /// starts when every positional parameter is given (its defaults stay
-    /// the full binder's to mix with a surplus).
+    /// parameter's surplus and an empty `**kwargs` itself
+    /// (`Self::lazy_coro_bind`).
     pub(crate) fn generator_start_spread(
         &self,
         f: &PyFunction,
@@ -91671,13 +92053,7 @@ impl Interpreter {
             return None;
         }
         let nargs = code.arg_count as usize;
-        if (given > nargs && !code.has_varargs)
-            || (given < nargs && code.has_varargs)
-            || (code.is_coroutine && crate::stdlib::sys::coroutine_origin_tracking_depth() > 0)
-            || crate::trace::eval_frame_record_active()
-            || crate::trace::any_observers_active()
-            || gc_trace::auto_collect_due()
-        {
+        if (given > nargs && !code.has_varargs) || !Self::generator_unwatched(code) {
             return None;
         }
         let missing = nargs.saturating_sub(given);
@@ -91688,15 +92064,12 @@ impl Interpreter {
     }
 
     /// [`Self::generator_start`]'s verdict on `code`'s shape and prologue,
-    /// remembered in its extension table: a generator-family body with
-    /// positional parameters only, and the `RETURN_GENERATOR` it starts
-    /// past.
+    /// remembered in its extension table: the `RETURN_GENERATOR` that a
+    /// generator-family body starts past.
     #[cold]
     #[inline(never)]
     fn generator_start_scan(code: &CodeObject, ext: &CodeConstObjects) -> Option<usize> {
-        let shaped = (code.is_generator || code.is_coroutine || code.is_async_generator)
-            && !(code.kwonly_count != 0 && code.has_varargs)
-            && !code.has_varkeywords;
+        let shaped = code.is_generator || code.is_coroutine || code.is_async_generator;
         // (Any other code's verdict needs no scan of its body.)
         let start = shaped
             .then(|| {
@@ -92253,6 +92626,7 @@ impl Interpreter {
                 at => (at & !GEN_MARKS) as usize - 1,
             };
             if code.has_varargs
+                || code.has_varkeywords
                 || crate::trace::eval_frame_record_active()
                 || crate::trace::any_observers_active()
                 || gc_trace::auto_collect_due()
@@ -92356,9 +92730,11 @@ impl Interpreter {
         let code_ref: &Rc<CodeObject> = unsafe { &*f.code.as_ptr() };
         let given = argc + usize::from(receiver.is_some());
         let Some(start) = self.generator_start(f, code_ref, given) else {
-            // (Keyword-only parameters that all keep their defaults.)
-            return (code_ref.kwonly_count != 0 && self.gen_kw_on_frame(frame, pc))
-                .then_some((None, false));
+            // (Keyword-only parameters that all keep their defaults, or a
+            // body that collects its arguments.)
+            return ((code_ref.kwonly_count != 0 && self.gen_kw_on_frame(frame, pc))
+                || self.gen_bound_on_frame(frame, pc, callee_at, argc, None))
+            .then_some((None, false));
         };
         let code = code_ref.clone();
         // A body without cells of its own shares the function's (see
@@ -92547,7 +92923,8 @@ impl Interpreter {
     /// # Safety
     ///
     /// `args` holds `nargs` initialized values the caller's stack forgets,
-    /// no more than `code` takes; `callable` is the function `f` names.
+    /// no more than `code` takes, or with `bound`, a value for every
+    /// parameter, isn't read; `callable` is the function `f` names.
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     pub(crate) unsafe fn lazy_coro_bind(
@@ -92562,6 +92939,7 @@ impl Interpreter {
         jump: u32,
         callable: Object,
         guard: crate::recursion::Guard,
+        bound: Option<Vec<Object>>,
     ) -> Box<InlineAct> {
         let mut boxed = match self.lazy_boxes.pop() {
             Some(boxed) => boxed,
@@ -92584,24 +92962,33 @@ impl Interpreter {
             // SAFETY: a parked box's locals are its own, and empty.
             let v = unsafe { fr.locals.storage() };
             v.reserve(nlocals);
-            // (A `*args` body's surplus moves into its tuple, which sits
-            // just past the positional parameters.)
-            let fixed = nargs.min(code.arg_count as usize);
-            // SAFETY: the caller's contract.
-            unsafe {
-                std::ptr::copy_nonoverlapping(args, v.as_mut_ptr(), fixed);
-                v.set_len(fixed);
-            }
-            let missing = code.arg_count as usize - fixed;
-            if missing > 0 {
-                v.extend(f.defaults[f.defaults.len() - missing..].iter().cloned());
-            }
-            if code.has_varargs {
-                // SAFETY: the caller's contract: the stack forgets them.
-                let surplus: Vec<Object> = (fixed..nargs)
-                    .map(|k| unsafe { args.add(k).read() })
-                    .collect();
-                v.push(Object::new_tuple(surplus));
+            if let Some(mut bound) = bound {
+                // Every parameter in its place already (see [`gen_bind`]).
+                v.append(&mut bound);
+                self.recycle_scratch(bound);
+            } else {
+                // (A `*args` body's surplus moves into its tuple, which sits
+                // just past the positional parameters.)
+                let fixed = nargs.min(code.arg_count as usize);
+                // SAFETY: the caller's contract.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(args, v.as_mut_ptr(), fixed);
+                    v.set_len(fixed);
+                }
+                let missing = code.arg_count as usize - fixed;
+                if missing > 0 {
+                    v.extend(f.defaults[f.defaults.len() - missing..].iter().cloned());
+                }
+                if code.has_varargs {
+                    // SAFETY: the caller's contract: the stack forgets them.
+                    let surplus: Vec<Object> = (fixed..nargs)
+                        .map(|k| unsafe { args.add(k).read() })
+                        .collect();
+                    v.push(Object::new_tuple(surplus));
+                }
+                if code.has_varkeywords {
+                    v.push(gc_trace::built_dict(DictData::default()));
+                }
             }
             fill_unbound(v, nlocals);
         }
@@ -92719,6 +93106,9 @@ impl Interpreter {
                 gen
             }
         };
+        if act.lazy_renamed {
+            name_lazy_coro(&gen, &callable);
+        }
         gen.track_deferred.set(true);
         // SAFETY: just made; nothing else reaches its state yet.
         let state = unsafe { &mut *gen.state().as_ptr() };
@@ -92769,6 +93159,7 @@ impl Interpreter {
         done.gen_frame = std::ptr::null_mut();
         done.act.frame = std::ptr::from_mut::<Frame>(&mut done.frame);
         done.direct = false;
+        let done_renamed = done.lazy_renamed;
         done.lazy_coro = false;
         if self.inline_pool.len() < INLINE_POOL_CAP {
             push_fast(&mut self.inline_pool, done);
@@ -92783,6 +93174,9 @@ impl Interpreter {
                 gen
             }
         };
+        if done_renamed {
+            name_lazy_coro(&gen, &callable);
+        }
         // SAFETY: just made; nothing else reaches its state yet.
         let state = unsafe { &mut *gen.state_run().as_ptr() };
         let GeneratorState::Created(boxed) = std::mem::replace(state, GeneratorState::Running)
@@ -102470,6 +102864,9 @@ pub(crate) enum MethodOp {
     /// A `GET_ITER`'s `__iter__` (see `Interpreter::iter_dunder`): its
     /// result goes through [`iter_result`].
     Iter,
+    /// A `GET_AWAITABLE`'s `__await__`: its result goes through
+    /// [`Interpreter::await_result`].
+    Await,
     /// A `STORE_ATTR`'s Python `__setattr__` or property setter, or a
     /// `STORE_SUBSCR`'s `__setitem__`, called on the store's operands (see
     /// `frame_jit::setter_call` and `frame_jit::h_setitem_dunder`): its
@@ -102574,9 +102971,11 @@ fn unreducible_base(cls: &TypeObject) -> Option<&'static str> {
 /// aside.
 fn unreducible(value: &Object) -> Option<String> {
     match value {
-        Object::Module(_) | Object::Frame(_) | Object::Cell(_) | Object::MappingProxy(_) => {
-            Some(crate::builtins::class_of(value).name.clone())
-        }
+        Object::Module(_)
+        | Object::Frame(_)
+        | Object::Cell(_)
+        | Object::MappingProxy(_)
+        | Object::Function(_) => Some(crate::builtins::class_of(value).name.clone()),
         Object::Instance(instance) => {
             let class = instance.cls();
             let base = unreducible_base(&class)?;
@@ -102831,6 +103230,9 @@ struct InlineAct {
     /// `None`, and registering makes the coroutine
     /// (`Interpreter::lazy_coro_materialize`).
     lazy_coro: bool,
+    /// With `lazy_coro`, whether the function's name or qualified name isn't
+    /// its code's (see [`name_lazy_coro`]).
+    lazy_renamed: bool,
     /// An instance operator's method, called directly: what its result
     /// owes the operator (see [`MethodOp`]).
     op: Option<MethodOp>,
@@ -103022,6 +103424,7 @@ impl InlineAct {
             direct: false,
             lazy_caller: std::ptr::null_mut(),
             lazy_coro: false,
+            lazy_renamed: false,
             op: None,
             discard: false,
             chain: None,
@@ -103144,6 +103547,28 @@ pub(crate) const GEN_SEND: u32 = 1 << 31;
 /// finishes. (Checked before [`GEN_SEND`], whose bit it has.)
 const GEN_NEXT_DEFAULT: u32 = u32::MAX - 1;
 
+/// [`InlineAct::exhaust_arg`] of a generator that a loop runs ahead of
+/// the step of its adapter (`for i, x in enumerate(gen)`; see
+/// `seqiter::ahead_at`): a yielded value goes to the adapter, atop the
+/// caller's stack, and however the generator left, the `FOR_ITER` runs
+/// again. (Checked before [`GEN_SEND`], whose bit it has.)
+pub(crate) const GEN_AHEAD: u32 = u32::MAX - 2;
+
+/// The value `v` of a generator run ahead of its adapter's step (see
+/// [`GEN_AHEAD`]), given to the adapter atop `frame`'s stack; the
+/// `FOR_ITER` at `call_pc` is next.
+#[cold]
+#[inline(never)]
+fn ahead_deliver(frame: &mut Frame, call_pc: usize, v: Option<Object>) {
+    frame.pc = call_pc as u32;
+    #[cfg(feature = "jit")]
+    if let (Some(v), Some(Object::LazyIter(l))) = (v, frame.stack.last()) {
+        seqiter::ahead_put(l, v);
+    }
+    #[cfg(not(feature = "jit"))]
+    drop(v);
+}
+
 /// How [`Interpreter::chain_step`] went.
 enum ChainStep {
     /// Nothing happened.
@@ -103189,6 +103614,10 @@ enum InlineResume {
     /// A `CALL` of a generator's or coroutine's bound `send` method with
     /// one argument: as [`Self::NextCall`], with that value sent in.
     SendCall,
+    /// `FOR_ITER` over an adapter at the top of the stack, whose generator
+    /// runs ahead of its step (see [`GEN_AHEAD`]).
+    #[cfg(feature = "jit")]
+    Ahead,
 }
 
 /// How [`Interpreter::generator_resume`] concluded.
@@ -108205,6 +108634,27 @@ pub(crate) fn gen_next_unbound() -> Object {
         .clone()
 }
 
+/// The unbound `__await__` of coroutines, as [`gen_send_unbound`] is their
+/// `send`: the sentinel `type(coro).__await__` gives.
+pub(crate) fn coro_await_unbound() -> Object {
+    static METHOD: std::sync::OnceLock<Object> = std::sync::OnceLock::new();
+    METHOD
+        .get_or_init(|| {
+            Object::Builtin(Rc::new(BuiltinFn {
+                name: ".u.gen_iter",
+                binds_instance: false,
+                call: Box::new(|_args| {
+                    Err(RuntimeError::Internal(
+                        "unbound generator method must be dispatched via Interpreter::call"
+                            .to_owned(),
+                    ))
+                }),
+                call_kw: None,
+            }))
+        })
+        .clone()
+}
+
 /// `__next__`'s arguments: none (CPython's `METH_NOARGS` wrapper).
 fn gen_next_arity(n: usize) -> Result<(), RuntimeError> {
     if n == 0 {
@@ -108260,12 +108710,74 @@ thread_local! {
     static COROUTINE_WRAPPER_TYPE: crate::gil::ReleaseUnderGil<RefCell<Option<Rc<TypeObject>>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
 }
 
+/// The `TypeError` of an `__await__()` that returned `v`.
+#[cold]
+fn not_an_await_iterator(v: &Object) -> RuntimeError {
+    type_error(format!(
+        "__await__() returned non-iterator of type '{}'",
+        v.type_name_owned()
+    ))
+}
+
+/// The coroutine of `inst`, when that is a `coroutine_wrapper` with one
+/// owner and the coroutine hasn't started; it is marked as awaited through
+/// its wrapper.
+fn sole_wrapped_coroutine(inst: &Rc<crate::types::PyInstance>) -> Option<Object> {
+    if Rc::strong_count(inst) != 1
+        || !COROUTINE_WRAPPER_TYPE.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(|t| std::ptr::eq(Rc::as_ptr(t), inst.cls_raw()))
+        })
+    {
+        return None;
+    }
+    let coro = inst
+        .dict_cell()
+        .borrow()
+        .get(&DictKey(Object::from_static("__wrapped_coro__")))
+        .cloned()?;
+    match &coro {
+        Object::Coroutine(g)
+            // SAFETY: a read between instructions.
+            if unsafe { g.state().peek() }.is_some_and(|s| matches!(s, GeneratorState::Created(_))) =>
+        {
+            g.by_wrapper.set(true);
+        }
+        _ => return None,
+    }
+    Some(coro)
+}
+
+/// The `encoding` of the text stream `f`, which isn't in memory. An
+/// explicit one echoes the caller's exact spelling. Without one, CPython's
+/// init config gives *stdio* streams the literal "utf-8"
+/// (test_utf8_mode.test_stdio), while `open()`ed files report the locale
+/// encoding (`locale.getencoding()`, e.g. 'UTF-8' on macOS: test_builtin
+/// test_open_default_encoding compares them), or "utf-8" in UTF-8 mode
+/// (test_utf8_mode.test_io).
+fn file_encoding(f: &crate::object::PyFile) -> String {
+    f.encoding_name.borrow().clone().unwrap_or_else(|| {
+        let stdio = matches!(
+            &*f.backend.borrow(),
+            crate::object::FileBackend::Stdout(_)
+                | crate::object::FileBackend::Stderr(_)
+                | crate::object::FileBackend::Stdin
+        );
+        if stdio || crate::vm_singletons::utf8_mode() {
+            "utf-8".to_owned()
+        } else {
+            crate::stdlib::locale_mod::current_codeset()
+        }
+    })
+}
+
 /// Build the `coroutine_wrapper` iterator for `coro.__await__()`.
 /// CPython returns a distinct object (not the coroutine itself) that
 /// forwards `__next__`/`send`/`throw`/`close` to the wrapped coroutine
 /// and is its own `__iter__`. The forwarding builtins reach the live
 /// interpreter through `current_interpreter_ptr`, like weakref proxies.
-fn make_coroutine_wrapper(coro: &Object) -> Object {
+pub(crate) fn make_coroutine_wrapper(coro: &Object) -> Object {
     fn wrapped_coro(args: &[Object]) -> Result<Object, RuntimeError> {
         let Some(Object::Instance(inst)) = args.first() else {
             return Err(type_error("expected coroutine_wrapper instance"));
@@ -110538,6 +111050,22 @@ pub(crate) fn percent_render_plain_value(template: &str, value: &Object) -> Opti
     percent_render_plain(template, PercentArgs::Positional(items))
 }
 
+/// Whether `a OP b` or a comparison of the two may be a natively served
+/// value's (see `stdlib::datetime_native`): one on the left, or one right
+/// of a plain number (`2 * delta`, `0 < amount`).
+#[inline(always)]
+pub(crate) fn native_pair(a: &Object, b: &Object) -> bool {
+    let served = |i: &crate::types::PyInstance| i.cls_raw().native_kind.get() != 0;
+    match (a, b) {
+        (Object::Instance(i), _) => served(i),
+        (
+            Object::Int(_) | Object::Bool(_) | Object::Float(_) | Object::Long(_),
+            Object::Instance(j),
+        ) => served(j),
+        _ => false,
+    }
+}
+
 pub(crate) fn percent_format(template: &str, value: &Object) -> Result<String, RuntimeError> {
     // The plain shape (`"warning number %d of %s" % (i, s)`).
     if let Some(out) = percent_render_plain_value(template, value) {
@@ -110668,7 +111196,7 @@ pub(crate) fn bytes_percent_simple(template: &[u8], value: &Object) -> Option<Ve
     let one;
     let args: &[Object] = match value {
         Object::Tuple(items) => &items[..],
-        Object::Int(_) | Object::Bytes(_) => {
+        Object::Int(_) | Object::Bytes(_) | Object::ByteArray(_) => {
             one = [value.clone()];
             &one
         }
@@ -110728,6 +111256,9 @@ pub(crate) fn bytes_percent_simple(template: &[u8], value: &Object) -> Option<Ve
                 write!(out, "{n:x}").ok()?;
             }
             (b's' | b'b', Object::Bytes(b)) if plain => out.extend_from_slice(b),
+            (b's' | b'b', Object::ByteArray(b)) if plain => {
+                out.extend_from_slice(&b.try_borrow().ok()?);
+            }
             _ => return None,
         }
     }
@@ -114666,6 +115197,88 @@ fn gen_kw_places<'a>(
     given + kwc == total
         || (!f.defaults_maybe_overridden()
             && (given..total).all(|i| filled >> i & 1 != 0 || gen_default(f, code, i).is_some()))
+}
+
+/// Give `gen`, a coroutine made of a lazily run body, the names of its
+/// function `callable`, which aren't its code's, as its call would have.
+#[cold]
+#[inline(never)]
+fn name_lazy_coro(gen: &PyGenerator, callable: &Object) {
+    if let Object::Function(f) = callable {
+        let (name, qualname) = f.name_objects();
+        if let Some(name) = name {
+            gen.set_name(name);
+        }
+        if let Some(qualname) = qualname {
+            gen.set_qualname(qualname);
+        }
+    }
+}
+
+/// Every parameter of the function `f` (its code `code`) bound for a call
+/// that gives `head` (a method's receiver), `items` (all of the exact tuple
+/// or list `whole`, if they are), and the keywords `named`, in the order of the locals: the positional ones, the
+/// keyword-only ones, the `*args` tuple, and the `**kwargs` dict, pushed on
+/// `out`, which is empty. `false` for a call that raises, or whose defaults
+/// may have been replaced (the full binder's), whatever `out` holds then.
+pub(crate) fn gen_bind<'a>(
+    f: &PyFunction,
+    code: &CodeObject,
+    head: Option<&Object>,
+    (items, whole): (&[Object], Option<&Object>),
+    named: impl Iterator<Item = (&'a Object, &'a Object)>,
+    out: &mut Vec<Object>,
+) -> bool {
+    let nargs = code.arg_count as usize;
+    let total = nargs + code.kwonly_count as usize;
+    let own = usize::from(head.is_some());
+    if own > nargs || (own + items.len() > nargs && !code.has_varargs) {
+        return false;
+    }
+    let taken = items.len().min(nargs - own);
+    out.reserve(total + 2);
+    out.extend(head.cloned());
+    out.extend(items[..taken].iter().cloned());
+    out.resize(total, Object::Unbound);
+    let posonly = code.posonly_count as usize;
+    let mut rest = code.has_varkeywords.then(DictData::default);
+    for (name, value) in named {
+        let Object::Str(text) = name else {
+            return false;
+        };
+        if let Some(i) = (posonly..total).find(|&i| *code.varnames[i] == **text) {
+            if !matches!(out[i], Object::Unbound) {
+                return false;
+            }
+            out[i] = value.clone();
+        } else if let Some(rest) = &mut rest {
+            rest.insert(crate::object::DictKey(name.clone()), value.clone());
+        } else {
+            return false;
+        }
+    }
+    for (i, slot) in out.iter_mut().enumerate().skip(own + taken) {
+        if matches!(slot, Object::Unbound) {
+            if f.defaults_maybe_overridden() {
+                return false;
+            }
+            let Some(v) = gen_default(f, code, i) else {
+                return false;
+            };
+            *slot = v.clone();
+        }
+    }
+    if code.has_varargs {
+        out.push(match whole {
+            // (All of a tuple's items: the tuple itself, as CPython has it.)
+            Some(all @ Object::Tuple(_)) if taken == 0 => clone_hot(all),
+            _ => Object::new_tuple(items[taken..].to_vec()),
+        });
+    }
+    if let Some(rest) = rest {
+        out.push(gc_trace::built_dict(rest));
+    }
+    true
 }
 
 /// The default of the `i`th parameter of `f` (its code `code`), positional
@@ -126568,6 +127181,70 @@ pub(crate) fn complex_binop_fast(a: &Object, b: &Object, op: BinOpKind) -> Optio
     complex_arith(ac, bc, op, mode).ok()
 }
 
+/// The arithmetic of a big int and a `float` or a `bool` at `pa` and `pb`,
+/// written to `out` with the owned operands released. `false`, touching
+/// nothing, for anything else and where the operation raises.
+///
+/// # Safety
+/// As [`wide_int_here`]'s.
+#[inline(never)]
+pub(crate) unsafe fn long_mixed_here(
+    out: *mut Object,
+    pa: *const Object,
+    pb: *const Object,
+    owned: u32,
+    op: BinOpKind,
+) -> bool {
+    use BinOpKind as B;
+    // SAFETY: the caller's contract; numbers run nothing when released.
+    unsafe {
+        // (A `bool` is an `int` to every operator beside a big one.)
+        if let (Object::Long(_), Object::Bool(b)) | (Object::Bool(b), Object::Long(_)) =
+            (&*pa, &*pb)
+        {
+            let int = Object::Int(i64::from(*b));
+            let int: *const Object = std::ptr::from_ref(&int);
+            return if matches!(&*pa, Object::Bool(_)) {
+                wide_int_here(out, int, pb, owned, op)
+            } else {
+                wide_int_here(out, pa, int, owned, op)
+            };
+        }
+        let as_float = |o: &Object| match o {
+            Object::Float(x) => Some(*x),
+            Object::Long(x) => {
+                use num_traits::ToPrimitive;
+                x.to_f64().filter(|x| x.is_finite())
+            }
+            _ => None,
+        };
+        if !matches!(
+            (&*pa, &*pb),
+            (Object::Long(_), Object::Float(_)) | (Object::Float(_), Object::Long(_))
+        ) {
+            return false;
+        }
+        let (Some(x), Some(y)) = (as_float(&*pa), as_float(&*pb)) else {
+            return false;
+        };
+        let r = match op {
+            B::Add => x + y,
+            B::Sub => x - y,
+            B::Mult => x * y,
+            B::Div if y != 0.0 => x / y,
+            _ => return false,
+        };
+        if owned & 2 != 0 {
+            drop_hot_at(out.add(1));
+        }
+        if owned & 1 != 0 {
+            drop_hot_at(out);
+        }
+        out.write(crate::object::fresh_float(r));
+        true
+    }
+}
+
 /// `+`, `-` and `*` of two complex numbers, or of one and a `float` or an
 /// `int`, at `pa` and `pb`: the result written to `out` and the owned
 /// operands released, in the box of one nothing else holds (the temporary
@@ -126590,6 +127267,7 @@ pub(crate) unsafe fn complex_here(
         let real = |o: &Object| match *o {
             Object::Float(x) => Some(x),
             Object::Int(i) => Some(i as f64),
+            Object::Bool(b) => Some(f64::from(u8::from(b))),
             _ => None,
         };
         let (re, im) = match (&*pa, &*pb) {
@@ -127025,9 +127703,13 @@ fn eq_class(o: &Object) -> Option<EqClass> {
     use crate::types::Dunder;
     Some(match o {
         Object::None | Object::Function(_) | Object::Builtin(_) => EqClass::Identity,
-        Object::Int(_) | Object::Long(_) | Object::Bool(_) | Object::Float(_) => EqClass::Value(0),
-        Object::Str(_) => EqClass::Value(1),
-        Object::Bytes(_) => EqClass::Value(2),
+        Object::Int(_)
+        | Object::Long(_)
+        | Object::Bool(_)
+        | Object::Float(_)
+        | Object::Complex(_) => EqClass::Value(0),
+        Object::Str(_) | Object::WStr(_) => EqClass::Value(1),
+        Object::Bytes(_) | Object::ByteArray(_) => EqClass::Value(2),
         Object::Tuple(_) => EqClass::Value(3),
         Object::List(_) => EqClass::Value(4),
         Object::Dict(_) => EqClass::Value(5),
@@ -127035,6 +127717,9 @@ fn eq_class(o: &Object) -> Option<EqClass> {
         // (A `SimpleNamespace`, a generic alias or a union: each compares
         // only with its own kind.)
         Object::SimpleNamespace(_) => EqClass::Value(7),
+        Object::Range(_) => EqClass::Value(8),
+        Object::Slice(_) => EqClass::Value(9),
+        Object::BoundMethod(_) => EqClass::Value(10),
         Object::Instance(i) => {
             let cls = i.cls_raw();
             if i.native.get().is_some()
@@ -127056,6 +127741,34 @@ fn eq_class(o: &Object) -> Option<EqClass> {
         _ => return None,
     })
 }
+
+/// [`eq_class`], and that of a few kinds which look at more than their own
+/// before they decline a pair: a `Decimal` ([`EQ_DECIMAL`]: any rational
+/// number), an `array` ([`EQ_ARRAY`]), and a memoryview ([`EQ_VIEW`]:
+/// whatever has a buffer). And that of `datetime`'s classes, instances that
+/// don't leave a pair to identity. Only [`plain_compare_at`] asks, which
+/// knows both sides.
+#[inline]
+fn eq_group(o: &Object) -> Option<EqClass> {
+    eq_class(o).or_else(|| match o {
+        Object::MemoryView(_) => Some(EqClass::Value(EQ_VIEW)),
+        Object::Instance(i) if crate::stdlib::decimal_native::compares_natively(i) => {
+            Some(EqClass::Value(EQ_DECIMAL))
+        }
+        Object::Instance(i) if crate::stdlib::struct_mod::is_plain_array(i) => {
+            Some(EqClass::Value(EQ_ARRAY))
+        }
+        // (A `date` against anything but another one: a `datetime` too is
+        // another kind here, as it is to `datetime.c`.)
+        Object::Instance(i) => crate::stdlib::datetime_native::plain_eq_kind(i.cls_raw())
+            .map(|kind| EqClass::Value(20 + kind)),
+        _ => None,
+    })
+}
+
+const EQ_DECIMAL: u8 = 30;
+const EQ_ARRAY: u8 = 31;
+const EQ_VIEW: u8 = 32;
 
 /// Whether `==` and `!=` of the class `t` are `type`'s own, which compare
 /// by identity: no C struct behind it, and a metaclass that keeps both.
@@ -127283,6 +127996,21 @@ fn plain_compare_at(a: &Object, b: &Object, op: CompareKind, depth: u32) -> Opti
         (Object::Int(x), Object::Long(y)) => {
             return Some(by_ord(Some(long_cmp_int(y, *x).reverse())));
         }
+        (Object::Long(x), Object::Bool(y)) => {
+            return Some(by_ord(Some(long_cmp_int(x, i64::from(*y)))));
+        }
+        (Object::Bool(x), Object::Long(y)) => {
+            return Some(by_ord(Some(long_cmp_int(y, i64::from(*x)).reverse())));
+        }
+        // (Exactly, as Python compares them; a NaN orders with nothing.)
+        (Object::Long(x), Object::Float(y)) => {
+            let ord = crate::object::bigint_cmp_f64(x, *y).ok()?;
+            return Some(by_ord((!y.is_nan()).then_some(ord)));
+        }
+        (Object::Float(x), Object::Long(y)) => {
+            let ord = crate::object::bigint_cmp_f64(y, *x).ok()?;
+            return Some(by_ord((!x.is_nan()).then_some(ord.reverse())));
+        }
         (Object::Dict(_), Object::Dict(_))
             if matches!(op, CompareKind::Eq | CompareKind::NotEq) =>
         {
@@ -127298,9 +128026,16 @@ fn plain_compare_at(a: &Object, b: &Object, op: CompareKind, depth: u32) -> Opti
         // A complex number against a number, and two ranges: equal by value.
         (
             Object::Complex(_),
-            Object::Complex(_) | Object::Int(_) | Object::Float(_) | Object::Bool(_),
+            Object::Complex(_)
+            | Object::Int(_)
+            | Object::Float(_)
+            | Object::Bool(_)
+            | Object::Long(_),
         )
-        | (Object::Int(_) | Object::Float(_) | Object::Bool(_), Object::Complex(_))
+        | (
+            Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::Long(_),
+            Object::Complex(_),
+        )
         | (Object::Range(_), Object::Range(_))
             if matches!(op, CompareKind::Eq | CompareKind::NotEq) =>
         {
@@ -127391,8 +128126,23 @@ fn plain_compare_at(a: &Object, b: &Object, op: CompareKind, depth: u32) -> Opti
             return plain_compare_at(va.unwrap_or(a), vb.unwrap_or(b), op, depth);
         }
     }
-    let same = match (eq_class(a)?, eq_class(b)?) {
+    let same = match (eq_group(a)?, eq_group(b)?) {
         (EqClass::Identity, EqClass::Identity) => a.is_same(b),
+        // (An instance may be a rational number, or have a buffer.)
+        (EqClass::Value(EQ_DECIMAL | EQ_VIEW), EqClass::Identity)
+            if matches!(b, Object::Instance(_)) =>
+        {
+            return None;
+        }
+        (EqClass::Identity, EqClass::Value(EQ_DECIMAL | EQ_VIEW))
+            if matches!(a, Object::Instance(_)) =>
+        {
+            return None;
+        }
+        (EqClass::Value(EQ_DECIMAL), EqClass::Value(0))
+        | (EqClass::Value(0), EqClass::Value(EQ_DECIMAL))
+        | (EqClass::Value(EQ_VIEW), EqClass::Value(2 | EQ_ARRAY))
+        | (EqClass::Value(2 | EQ_ARRAY), EqClass::Value(EQ_VIEW)) => return None,
         (EqClass::Identity, EqClass::Value(_)) | (EqClass::Value(_), EqClass::Identity) => false,
         // (`str` against `bytes` warns under `-b`.)
         (EqClass::Value(1), EqClass::Value(2)) | (EqClass::Value(2), EqClass::Value(1)) => {

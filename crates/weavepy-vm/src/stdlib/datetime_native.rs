@@ -774,8 +774,12 @@ const SHORTCUT_NAMES: &[(u8, &str)] = &[
 #[inline]
 fn verified(st: &State, cls: &TypeObject, kind: u8) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
+    // (Another module's kind, a `Decimal`'s: `timedelta + Decimal`.)
+    let Some(sealed) = st.sealed.get(kind as usize) else {
+        return false;
+    };
     let ver = cls.attr_version.get();
-    if st.sealed[kind as usize].load(Relaxed) == ver {
+    if sealed.load(Relaxed) == ver {
         return true;
     }
     verify_slow(st, cls, kind, ver)
@@ -1965,6 +1969,110 @@ fn td_mul(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
         i128::from(p.1) * k,
         i128::from(p.2) * k,
     )
+}
+
+/// `delta * x` of a `float` (`times`), or `delta / x` of an `int` or a
+/// `float`: the microseconds multiplied or divided exactly and rounded to
+/// the nearest, ties to even, as `_divide_and_round` rounds them. `None`
+/// where the exact value doesn't fit, or for a divisor of zero.
+fn td_scale(a: &[Object], times: bool) -> Option<Result<Object, RuntimeError>> {
+    let [x, k] = a else { return None };
+    let st = state_of(x)?;
+    let us = td_us(td_fields(inst(x, KIND_TIMEDELTA)?, st)?);
+    let (n, d) = match k {
+        Object::Float(f) => {
+            // `f` as `p / 2**q`.
+            if !f.is_finite() {
+                return None;
+            }
+            let bits = f.to_bits();
+            let biased = ((bits >> 52) & 0x7ff) as i32;
+            if biased == 0 && *f != 0.0 {
+                return None;
+            }
+            let mut p = i128::from((bits & ((1 << 52) - 1)) | 1 << 52);
+            let mut q = 1075 - biased;
+            if *f == 0.0 {
+                (p, q) = (0, 0);
+            }
+            while q > 0 && p & 1 == 0 {
+                p >>= 1;
+                q -= 1;
+            }
+            let p = if *f < 0.0 { -p } else { p };
+            let (num, den) = if q >= 0 {
+                (p, 1i128.checked_shl(q as u32).filter(|_| q < 126)?)
+            } else {
+                (
+                    p.checked_mul(1i128.checked_shl(-q as u32).filter(|_| q > -73)?)?,
+                    1,
+                )
+            };
+            if times {
+                (us.checked_mul(num)?, den)
+            } else {
+                (us.checked_mul(den)?, num)
+            }
+        }
+        _ if times => return None,
+        _ => (us, i128::from(as_int(k)?)),
+    };
+    if d == 0 {
+        return None;
+    }
+    let (n, d) = if d < 0 {
+        (n.checked_neg()?, -d)
+    } else {
+        (n, d)
+    };
+    let (mut q, r) = match (i64::try_from(n), i64::try_from(d)) {
+        (Ok(n), Ok(d)) => (i128::from(n.div_euclid(d)), i128::from(n.rem_euclid(d))),
+        _ => (n.div_euclid(d), n.rem_euclid(d)),
+    };
+    if r > d - r || (r == d - r && q & 1 == 1) {
+        q += 1;
+    }
+    new_td(st, 0, 0, q)
+}
+
+/// `delta / other`, `delta // other` and `delta % other` of two deltas,
+/// and `delta // n` of an `int`. `None` for a divisor of zero, or where a
+/// quotient needs more than a machine number.
+fn td_divide(
+    a: &[Object],
+    op: weavepy_compiler::BinOpKind,
+) -> Option<Result<Object, RuntimeError>> {
+    use weavepy_compiler::BinOpKind as B;
+    let [x, y] = a else { return None };
+    let st = state_of(x)?;
+    let n = td_us(td_fields(inst(x, KIND_TIMEDELTA)?, st)?);
+    let (d, delta) = match y {
+        Object::Instance(j) if kind_of(y) == KIND_TIMEDELTA => (td_us(td_fields(j, st)?), true),
+        _ => (i128::from(as_int(y)?), false),
+    };
+    if d == 0 {
+        return None;
+    }
+    // (Floor division: the quotient rounds down for either sign.)
+    let floor = || {
+        let (q, r) = (n / d, n % d);
+        if r != 0 && (r < 0) != (d < 0) {
+            (q - 1, r + d)
+        } else {
+            (q, r)
+        }
+    };
+    match (op, delta) {
+        (B::Div, true) => {
+            // (Both exact as floats: one correctly rounded division.)
+            let exact = |v: i128| (v.unsigned_abs() <= 1 << 53).then_some(v as f64);
+            Some(Ok(Object::Float(exact(n)? / exact(d)?)))
+        }
+        (B::FloorDiv, true) => Some(Ok(Object::Int(i64::try_from(floor().0).ok()?))),
+        (B::FloorDiv, false) => new_td(st, 0, 0, floor().0),
+        (B::Mod, true) => new_td(st, 0, 0, floor().1),
+        _ => None,
+    }
 }
 
 fn td_bool(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
@@ -3932,7 +4040,9 @@ pub(crate) fn leaf_binop(
     b: &Object,
 ) -> Option<Result<Object, RuntimeError>> {
     use weavepy_compiler::BinOpKind as B;
-    let Object::Instance(i) = a else { return None };
+    let Object::Instance(i) = a else {
+        return leaf_rbinop(op, a, b);
+    };
     let cls = i.cls_raw();
     let kind = cls.native_kind.get();
     if kind == 0 {
@@ -3948,24 +4058,75 @@ pub(crate) fn leaf_binop(
     // The right operand's reflected method wins first only when its type
     // is a proper subclass of the left's; every natively served pair has
     // exact types, so that never applies.
+    let mut other = 0;
     if let Object::Instance(j) = b {
-        let k = j.cls_raw().native_kind.get();
-        if k == 0 || !verified(st, j.cls_raw(), k) {
+        other = j.cls_raw().native_kind.get();
+        if other == 0 || !verified(st, j.cls_raw(), other) {
             return None;
         }
     }
     // SAFETY: a shallow copy the fast halves only read; never dropped.
     let args = std::mem::ManuallyDrop::new(unsafe { [std::ptr::read(a), std::ptr::read(b)] });
+    // `delta + day`: the day's reflected method, which adds as `day +
+    // delta` does.
+    if let (KIND_TIMEDELTA, B::Add, KIND_DATE | KIND_DATETIME) = (kind, op, other) {
+        // SAFETY: as above.
+        let args = std::mem::ManuallyDrop::new(unsafe { [std::ptr::read(b), std::ptr::read(a)] });
+        return if other == KIND_DATE {
+            date_add(&args[..])
+        } else {
+            dt_add(&args[..])
+        };
+    }
     match (kind, op) {
         (KIND_TIMEDELTA, B::Add) => td_add(&args[..]),
         (KIND_TIMEDELTA, B::Sub) => td_sub(&args[..]),
-        (KIND_TIMEDELTA, B::Mult) => td_mul(&args[..]),
+        (KIND_TIMEDELTA, B::Mult) => td_mul(&args[..]).or_else(|| td_scale(&args[..], true)),
+        (KIND_TIMEDELTA, B::Div) if other == 0 => td_scale(&args[..], false),
+        (KIND_TIMEDELTA, B::Div | B::FloorDiv | B::Mod) => td_divide(&args[..], op),
         (KIND_DATE, B::Add) => date_add(&args[..]),
         (KIND_DATE, B::Sub) => date_sub(&args[..]),
         (KIND_DATETIME, B::Add) => dt_add(&args[..]),
         (KIND_DATETIME, B::Sub) => dt_sub(&args[..]),
         _ => None,
     }
+}
+
+/// `a OP b` for a plain number left of a natively served value: the
+/// value's reflected method (`2 * delta`, `1 - Decimal(x)`), the number's
+/// own answering `NotImplemented`. `None` for anything else.
+fn leaf_rbinop(
+    op: weavepy_compiler::BinOpKind,
+    a: &Object,
+    b: &Object,
+) -> Option<Result<Object, RuntimeError>> {
+    let Object::Instance(j) = b else { return None };
+    let cls = j.cls_raw();
+    match cls.native_kind.get() {
+        KIND_DECIMAL => super::decimal_native::leaf_rbinop(op, a, b),
+        KIND_TIMEDELTA
+            if op == weavepy_compiler::BinOpKind::Mult
+                && matches!(a, Object::Int(_) | Object::Bool(_) | Object::Float(_))
+                && verified(state_of_cls(cls)?, cls, KIND_TIMEDELTA) =>
+        {
+            // SAFETY: a shallow copy the halves only read; never dropped.
+            let args =
+                std::mem::ManuallyDrop::new(unsafe { [std::ptr::read(b), std::ptr::read(a)] });
+            td_mul(&args[..]).or_else(|| td_scale(&args[..], true))
+        }
+        _ => None,
+    }
+}
+
+/// The kind of an instance of `cls`, a natively served `timedelta`,
+/// `date`, `time` or `datetime` class whose `==` and `!=` are the original
+/// ones: they answer their own kind only. `None` for any other class.
+pub(crate) fn plain_eq_kind(cls: &TypeObject) -> Option<u8> {
+    let kind = cls.native_kind.get();
+    if !matches!(kind, KIND_TIMEDELTA | KIND_DATE | KIND_TIME | KIND_DATETIME) {
+        return None;
+    }
+    verified(state_of_cls(cls)?, cls, kind).then_some(kind)
 }
 
 /// `a OP b` comparison for natively served operands, or `None`.
@@ -3976,7 +4137,27 @@ pub(crate) fn leaf_compare(
 ) -> Option<Result<Object, RuntimeError>> {
     use weavepy_compiler::CompareKind as C;
     let Object::Instance(i) = a else {
-        return None;
+        // (A number left of a `Decimal`, whose own comparison knows
+        // nothing of it: the `Decimal`'s, mirrored.)
+        let mirrored = match op {
+            C::Eq | C::NotEq => op,
+            C::Lt => C::Gt,
+            C::LtE => C::GtE,
+            C::Gt => C::Lt,
+            C::GtE => C::LtE,
+        };
+        return match b {
+            Object::Instance(j)
+                if j.cls_raw().native_kind.get() == KIND_DECIMAL
+                    && matches!(
+                        a,
+                        Object::Int(_) | Object::Bool(_) | Object::Long(_) | Object::Float(_)
+                    ) =>
+            {
+                super::decimal_native::leaf_compare(mirrored, b, a)
+            }
+            _ => None,
+        };
     };
     let ci = i.cls_raw();
     let kind = ci.native_kind.get();

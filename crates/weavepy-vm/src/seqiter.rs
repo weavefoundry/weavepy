@@ -20,6 +20,8 @@ use crate::types::{PyInstance, TypeObject};
 use crate::{Interpreter, LeafKind};
 
 mod quiet;
+#[cfg(feature = "jit")]
+pub(crate) use quiet::ends_quietly;
 pub(crate) use quiet::{cursor_step, dies_quietly, drops_quietly, steps_quietly};
 
 /// Which builtin adapter type a class is (or derives from).
@@ -3303,6 +3305,47 @@ pub(crate) fn chain_step(l: &PyLazyIter) -> Option<Object> {
     }
 }
 
+/// The `chain` `l` past an iterable that has ended, where that and what
+/// comes next run no code: a generator becomes the iterable at hand, and a
+/// finished generator is let go ahead of anything else. `false`, nothing
+/// touched, otherwise.
+#[cfg(feature = "jit")]
+pub(crate) fn chain_move_on(l: &PyLazyIter) -> bool {
+    // SAFETY: nothing below runs code; the view ends with this call.
+    let Some(LazyIterKind::Chain { source, active }) = (unsafe { l.state.peek_mut() }) else {
+        return false;
+    };
+    let over = match &*active {
+        None => true,
+        Some(a) if matches!(past_ahead(a), Some(Object::Generator(_))) => {
+            matches!(past_ahead(a), Some(Object::Generator(g)) if g.is_finished())
+        }
+        Some(a) => spent_cursor_droppable(a),
+    };
+    if !over {
+        return false;
+    }
+    if let Some(Object::Iter(c)) = &*source {
+        if let Some(next @ Object::Generator(_)) = cursor_peek(c) {
+            if cursor_advance(c).is_none() {
+                return false;
+            }
+            let old = active.replace(next);
+            drop(old);
+            return true;
+        }
+    }
+    if !matches!(
+        active.as_ref().and_then(past_ahead),
+        Some(Object::Generator(_))
+    ) {
+        return false;
+    }
+    let old = active.take();
+    drop(old);
+    true
+}
+
 /// The cursor over `chain`'s sources and its next one, where that is an
 /// exact list or tuple with items.
 fn chain_next_source(source: Option<&Object>) -> Option<(&Rc<RefCell<PyIterator>>, Object)> {
@@ -4963,15 +5006,21 @@ const ROW_WIDTH: usize = 6;
 /// Whether `src`, an adapter's source, is one a generator lane steps: a
 /// generator a native step may run, or (unless the adapter is itself
 /// `nested` as another's source: one level is as deep as the lanes go) an
-/// adapter with a lane of its own.
+/// adapter with a lane of its own. Run `ahead` of the adapter (see
+/// [`ahead_at`]), any generator is, and so is a waiting item.
 #[cfg(feature = "jit")]
 #[inline]
-fn gen_source(src: &Object, nested: bool) -> bool {
+fn gen_source(src: &Object, nested: bool, ahead: bool) -> bool {
     match past_ahead(src) {
-        None => false,
-        Some(Object::Generator(g)) => !crate::gen_fast::never_steps(g),
+        None => ahead,
+        Some(Object::Generator(g)) => ahead || !crate::gen_fast::never_steps(g),
         Some(Object::LazyIter(inner)) if !nested => {
-            !matches!(lazy_gen_lane(inner, true), GenLane::No | GenLane::Never)
+            let lane = if ahead {
+                lazy_gen_lane_of(inner, true, true)
+            } else {
+                lazy_gen_lane(inner, true)
+            };
+            !matches!(lane, GenLane::No | GenLane::Never)
         }
         Some(_) => false,
     }
@@ -4981,8 +5030,8 @@ fn gen_source(src: &Object, nested: bool) -> bool {
 /// reads in place, or one [`gen_source`] admits.
 #[cfg(feature = "jit")]
 #[inline]
-fn row_source(src: &Object, nested: bool) -> bool {
-    matches!(past_ahead(src), Some(Object::Iter(_))) || gen_source(src, nested)
+fn row_source(src: &Object, nested: bool, ahead: bool) -> bool {
+    matches!(past_ahead(src), Some(Object::Iter(_))) || gen_source(src, nested, ahead)
 }
 
 /// Whether `func`, a predicate, is `None`, `bool`, or a callback whose
@@ -5024,7 +5073,7 @@ pub(crate) fn lazy_gen_lane(l: &PyLazyIter, nested: bool) -> GenLane {
             return GenLane::No;
         }
     }
-    let lane = lazy_gen_lane_of(l, nested);
+    let lane = lazy_gen_lane_of(l, nested, false);
     if lane == GenLane::No {
         note_no_gen_lane(l);
     }
@@ -5112,13 +5161,15 @@ fn note_no_gen_lane(l: &PyLazyIter) {
     }
 }
 
-/// [`lazy_gen_lane`], past its quick answers.
+/// [`lazy_gen_lane`], past its quick answers; with `ahead`, the lane that
+/// takes an item a generator gave ahead of the adapter's step (see
+/// [`ahead_at`]), whatever the generator's body does.
 #[cfg(feature = "jit")]
 #[inline(never)]
-fn lazy_gen_lane_of(l: &PyLazyIter, nested: bool) -> GenLane {
+fn lazy_gen_lane_of(l: &PyLazyIter, nested: bool, ahead: bool) -> GenLane {
     let maybe = |s: &Object| matches!(s, Object::Generator(_) | Object::LazyIter(_));
     let one = |src: &Object, quiet: &dyn Fn() -> bool| {
-        if maybe(src) && gen_source(src, nested) && quiet() {
+        if maybe(src) && gen_source(src, nested, ahead) && quiet() {
             GenLane::One
         } else {
             GenLane::No
@@ -5140,7 +5191,7 @@ fn lazy_gen_lane_of(l: &PyLazyIter, nested: bool) -> GenLane {
             // (`map(f, gen, xs)`: the arguments pulled as a row.)
             its if (2..=ROW_WIDTH).contains(&its.len())
                 && its.iter().any(maybe)
-                && its.iter().all(|s| row_source(s, nested))
+                && its.iter().all(|s| row_source(s, nested, ahead))
                 && quiet_callback_maybe(func) =>
             {
                 GenLane::One
@@ -5152,9 +5203,9 @@ fn lazy_gen_lane_of(l: &PyLazyIter, nested: bool) -> GenLane {
             count,
             count_big: None,
         } if *count < i64::MAX => match source {
-            Object::Generator(g) if crate::gen_fast::never_steps(g) => GenLane::Never,
+            Object::Generator(g) if !ahead && crate::gen_fast::never_steps(g) => GenLane::Never,
             Object::Generator(_) => GenLane::Pair,
-            src if gen_source(src, nested) => GenLane::Pair,
+            src if gen_source(src, nested, ahead) => GenLane::Pair,
             _ => GenLane::No,
         },
         LazyIterKind::Zip {
@@ -5166,10 +5217,11 @@ fn lazy_gen_lane_of(l: &PyLazyIter, nested: bool) -> GenLane {
             if !iters.iter().any(maybe) {
                 return GenLane::No;
             }
-            let never =
-                |s: &Object| matches!(s, Object::Generator(g) if crate::gen_fast::never_steps(g));
+            let never = |s: &Object| {
+                !ahead && matches!(s, Object::Generator(g) if crate::gen_fast::never_steps(g))
+            };
             let plain = |s: &Object| matches!(s, Object::Generator(_) | Object::Iter(_));
-            let row = |s: &Object| row_source(s, nested);
+            let row = |s: &Object| row_source(s, nested, ahead);
             match iters.as_slice() {
                 [a, b] if plain(a) && plain(b) => {
                     if never(a) || never(b) {
@@ -5186,7 +5238,7 @@ fn lazy_gen_lane_of(l: &PyLazyIter, nested: bool) -> GenLane {
             iters, numactive, ..
         } if (2..=ROW_WIDTH).contains(&iters.len()) && *numactive == iters.len() => {
             let live = |s: &Option<Object>, f: &dyn Fn(&Object) -> bool| s.as_ref().is_some_and(f);
-            let row = |s: &Object| row_source(s, nested);
+            let row = |s: &Object| row_source(s, nested, ahead);
             if iters.iter().any(|s| live(s, &maybe)) && iters.iter().all(|s| live(s, &row)) {
                 GenLane::Row
             } else {
@@ -5328,6 +5380,301 @@ fn past_ahead(src: &Object) -> Option<&Object> {
         Some(LazyIterKind::Ahead { .. }) => None,
         _ => Some(src),
     }
+}
+
+/// Whether `src` is a generator, or an item (or none) ahead of one.
+fn over_generator(src: &Object) -> bool {
+    let Object::LazyIter(w) = src else {
+        return matches!(src, Object::Generator(_));
+    };
+    // SAFETY: a read that runs no code, ending with the match.
+    matches!(
+        unsafe { w.state.peek() },
+        Some(LazyIterKind::Ahead {
+            rest: Object::Generator(_),
+            ..
+        })
+    )
+}
+
+/// Whether `l` may be an adapter over a generator, by what earlier steps
+/// settled (see [`PyLazyIter::no_gen_lane`]).
+#[cfg(feature = "jit")]
+#[inline]
+pub(crate) fn ahead_maybe(l: &PyLazyIter) -> bool {
+    !l.no_gen_lane.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The lane that takes an item a generator gave ahead of `l`'s step (see
+/// [`ahead_at`]): [`GenLane::Never`] for an `enumerate`, a `chain` or an
+/// `islice` right over the generator, whose own step is all it takes.
+#[cfg(feature = "jit")]
+#[inline]
+pub(crate) fn ahead_lane(l: &PyLazyIter) -> GenLane {
+    // SAFETY: a read that runs no code, ending with the match.
+    match unsafe { l.state.peek() } {
+        Some(
+            LazyIterKind::Enumerate {
+                source,
+                count_big: None,
+                ..
+            }
+            | LazyIterKind::Chain {
+                active: Some(source),
+                ..
+            }
+            | LazyIterKind::Islice { source, .. },
+        ) if over_generator(source) => GenLane::Never,
+        _ => lazy_gen_lane_of(l, false, true),
+    }
+}
+
+/// Whether `l` is a `zip` whose rows [`zip_ahead`] puts together: not
+/// strict, of two to six sources, each a generator or a plain cursor, one
+/// at least a generator.
+#[cfg(feature = "jit")]
+pub(crate) fn zip_runs_ahead(l: &PyLazyIter) -> bool {
+    // SAFETY: a read that runs no code, ending with the match.
+    match unsafe { l.state.peek() } {
+        Some(LazyIterKind::Zip {
+            iters,
+            strict: false,
+            ..
+        }) => {
+            let gen = |s: &Object| matches!(s, Object::Generator(_));
+            (2..=ROW_WIDTH).contains(&iters.len())
+                && iters.iter().any(gen)
+                && iters.iter().all(|s| gen(s) || matches!(s, Object::Iter(_)))
+        }
+        _ => false,
+    }
+}
+
+/// What a `zip`'s row waits for (see [`zip_ahead`]).
+#[cfg(feature = "jit")]
+pub(crate) enum ZipAt {
+    /// This generator's next item.
+    Gen(Rc<crate::object::PyGenerator>),
+    /// Nothing: the row, two items or a tuple of more.
+    Pair(Object, Object),
+    Row(Object),
+    /// The general step.
+    No,
+}
+
+/// The step of `l`, a `zip` that [`zip_runs_ahead`], from the items it
+/// holds on: its cursors' items taken in turn, up to the row's end or a
+/// generator. What the sources before a generator gave is held while the
+/// generator runs, which only a loop's own `zip` may do: a raise drops
+/// the row, and nothing else sees the `zip` then.
+#[cfg(feature = "jit")]
+pub(crate) fn zip_ahead(l: &Rc<PyLazyIter>) -> ZipAt {
+    // SAFETY: nothing below runs code; the view ends with this call.
+    let Some(LazyIterKind::Zip {
+        iters,
+        held,
+        strict: false,
+        ..
+    }) = (unsafe { l.state.peek_mut() })
+    else {
+        return ZipAt::No;
+    };
+    let n = iters.len();
+    while let Some(src) = iters.get(held.len()) {
+        match src {
+            Object::Iter(c) => {
+                let Some(v) = cursor_peek(c) else {
+                    return ZipAt::No;
+                };
+                if cursor_advance(c).is_none() {
+                    return ZipAt::No;
+                }
+                held.push(v);
+            }
+            Object::Generator(g) if held.is_empty() || Rc::strong_count(l) == 1 => {
+                return ZipAt::Gen(g.clone());
+            }
+            _ => return ZipAt::No,
+        }
+    }
+    if held.len() != n {
+        return ZipAt::No;
+    }
+    if n == 2 {
+        let (y, x) = (held.pop(), held.pop());
+        return match (x, y) {
+            (Some(x), Some(y)) => ZipAt::Pair(x, y),
+            _ => ZipAt::No,
+        };
+    }
+    ZipAt::Row(Object::new_tuple(std::mem::take(held)))
+}
+
+/// The slot of `l` that holds the source its next step steps first, when
+/// that step does nothing before it: an adapter's source, or (unless `l`
+/// is `nested` as another's) that adapter's own. (A `zip` of the loop's
+/// own is [`zip_ahead`]'s.)
+#[cfg(feature = "jit")]
+fn ahead_slot(l: &Rc<PyLazyIter>, nested: bool) -> Option<*mut Object> {
+    let sole = Rc::strong_count(l) == 1;
+    // SAFETY: nothing here runs code; the slot is the caller's to read
+    // before anything that could reach the adapter runs.
+    let src: *mut Object = match unsafe { l.state.peek_mut() }? {
+        LazyIterKind::Map {
+            iters,
+            strict: false,
+            ..
+        } => iters.first_mut()?,
+        LazyIterKind::Zip {
+            iters,
+            strict: false,
+            held,
+            ..
+        } if held.is_empty() => iters.first_mut()?,
+        // (A raise ends it for good, which nothing sees of a loop's own.)
+        LazyIterKind::ZipLongest {
+            iters, numactive, ..
+        } if !nested && sole && *numactive == iters.len() => iters.first_mut()?.as_mut()?,
+        LazyIterKind::Islice {
+            source,
+            next_idx,
+            pos,
+            stop,
+            done: false,
+            ..
+        } if *pos <= *next_idx && stop.is_none_or(|s| *next_idx < s) => source,
+        LazyIterKind::Enumerate { source, .. }
+        | LazyIterKind::Filter { source, .. }
+        | LazyIterKind::FilterFalse { source, .. }
+        | LazyIterKind::StarMap { source, .. }
+        | LazyIterKind::TakeWhile {
+            source,
+            stopped: false,
+            ..
+        }
+        | LazyIterKind::DropWhile { source, .. }
+        | LazyIterKind::Accumulate {
+            source,
+            initial: None,
+            ..
+        }
+        | LazyIterKind::Pairwise {
+            source: Some(source),
+            old: Some(_),
+        }
+        | LazyIterKind::Chain {
+            active: Some(source),
+            ..
+        } => source,
+        _ => return None,
+    };
+    // SAFETY: as above.
+    match past_ahead(unsafe { &*src }) {
+        Some(Object::LazyIter(inner)) if !nested => ahead_slot(inner, true),
+        _ => Some(src),
+    }
+}
+
+/// Where the source that `l`'s next step steps first stands (see
+/// [`ahead_at`]).
+#[cfg(feature = "jit")]
+pub(crate) enum AheadAt {
+    /// A generator: running it is all that step does first.
+    Gen(Rc<crate::object::PyGenerator>),
+    /// An item it gave already waits ahead of it.
+    Waiting,
+    /// Anything else.
+    No,
+}
+
+/// The generator a loop's adapter steps next, for the loop to run it
+/// itself, as a loop over the generator would, and the adapter to take its
+/// item (`Interpreter::ahead_step`): the adapter's own step runs its body
+/// in a core loop of its own.
+#[cfg(feature = "jit")]
+pub(crate) fn ahead_at(l: &Rc<PyLazyIter>) -> AheadAt {
+    let Some(slot) = ahead_slot(l, false) else {
+        return AheadAt::No;
+    };
+    // SAFETY: as `ahead_slot`'s.
+    match past_ahead(unsafe { &*slot }) {
+        None => AheadAt::Waiting,
+        Some(Object::Generator(g)) => AheadAt::Gen(g.clone()),
+        Some(_) => AheadAt::No,
+    }
+}
+
+/// [`ahead_at`]'s generator (or the one a `zip`'s row waits for), where
+/// the adapter holds it.
+#[cfg(feature = "jit")]
+pub(crate) fn ahead_ref(l: &Rc<PyLazyIter>) -> Option<&Rc<crate::object::PyGenerator>> {
+    if zip_runs_ahead(l) {
+        // SAFETY: a read that runs no code; the caller's view ends before
+        // the generator runs.
+        if let Some(LazyIterKind::Zip { iters, held, .. }) = unsafe { l.state.peek() } {
+            if let Some(Object::Generator(g)) = iters.get(held.len()) {
+                return Some(g);
+            }
+        }
+        return None;
+    }
+    let slot = ahead_slot(l, false)?;
+    // SAFETY: as above.
+    match past_ahead(unsafe { &*slot }) {
+        Some(Object::Generator(g)) => Some(g),
+        _ => None,
+    }
+}
+
+/// [`ahead_ref`]'s generator, held.
+#[cfg(feature = "jit")]
+pub(crate) fn ahead_run(l: &Rc<PyLazyIter>) -> Option<Rc<crate::object::PyGenerator>> {
+    ahead_ref(l).cloned()
+}
+
+/// `v`, which the generator [`ahead_at`] (or [`zip_ahead`]) found for `l`
+/// gave, kept for the adapter's next step: ahead of the generator, or in
+/// the row the `zip` holds. (If the generator's body changed the adapter's
+/// state, `v` goes where a general step's would, nowhere.)
+#[cfg(feature = "jit")]
+pub(crate) fn ahead_put(l: &Rc<PyLazyIter>, v: Object) {
+    if zip_runs_ahead(l) {
+        if let LazyIterKind::Zip { held, .. } = &mut *l.state.borrow_mut() {
+            held.push(v);
+        }
+        return;
+    }
+    if let Some(slot) = ahead_slot(l, false) {
+        // SAFETY: as `ahead_slot`'s.
+        put_ahead(unsafe { &mut *slot }, v);
+    }
+}
+
+/// The item that waits ahead of `src` (see [`put_ahead`]), taken.
+#[cfg(feature = "jit")]
+#[inline]
+fn take_waiting(src: &Object) -> Option<Object> {
+    let Object::LazyIter(w) = src else {
+        return None;
+    };
+    // SAFETY: nothing here runs code; the view ends with the take.
+    match unsafe { w.state.peek_mut() } {
+        Some(LazyIterKind::Ahead { item, .. }) => item.take(),
+        _ => None,
+    }
+}
+
+/// What [`Interpreter::ahead_step`] made of an item.
+#[cfg(feature = "jit")]
+pub(crate) enum AheadGot {
+    /// The adapter's item, or its pair.
+    Item(Object),
+    Pair(Object, Object),
+    /// The item is gone, and the adapter wants the next one (a `filter`
+    /// turned it down).
+    More,
+    /// The general step goes on, the item waiting for it.
+    No,
 }
 
 /// Whether `func`, an adapter's callback, may run as a call that runs no
@@ -5507,6 +5854,47 @@ pub(crate) fn dict_cursor_end(cur: &mut PyIterator) -> bool {
     )
 }
 
+/// [`gen_pair_end_quiet`] for the other adapters over one generator that
+/// end with it (`map`, `filter`, `islice`, ...), and for a `zip` of any
+/// number of sources: whether `l` ends where its source just finished, and
+/// leaves the loop's stack with nothing run.
+#[cfg(feature = "jit")]
+pub(crate) fn gen_one_end_quiet(l: &Rc<PyLazyIter>) -> bool {
+    let sole = Rc::strong_count(l) == 1;
+    let finished =
+        |s: &Object| matches!(past_ahead(s), Some(Object::Generator(g)) if g.is_finished());
+    let quiet = |o: &Object| !sole || quiet::drops_quietly(o);
+    let maybe = |o: &Option<Object>| o.as_ref().is_none_or(quiet);
+    // SAFETY: nothing below runs code; the view ends with the match.
+    match unsafe { l.state.peek() } {
+        Some(LazyIterKind::Map {
+            func,
+            iters,
+            strict: false,
+        }) => matches!(iters.as_slice(), [s] if finished(s)) && quiet(func),
+        Some(
+            LazyIterKind::Filter { func, source }
+            | LazyIterKind::FilterFalse { func, source }
+            | LazyIterKind::StarMap { func, source }
+            | LazyIterKind::TakeWhile { func, source, .. }
+            | LazyIterKind::DropWhile { func, source, .. },
+        ) => finished(source) && quiet(func),
+        Some(LazyIterKind::Islice { source, .. }) => finished(source),
+        Some(LazyIterKind::Accumulate {
+            source,
+            func,
+            total,
+            initial: None,
+        }) => finished(source) && maybe(func) && maybe(total),
+        Some(LazyIterKind::Pairwise {
+            source: Some(source),
+            old,
+        }) => finished(source) && maybe(old),
+        Some(LazyIterKind::Enumerate { .. } | LazyIterKind::Zip { .. }) => gen_pair_end_quiet(l),
+        _ => false,
+    }
+}
+
 /// Whether a loop's `enumerate(gen)` or two-source `zip`, under whose
 /// step by `Interpreter::lazy_gen_pair` a source generator just finished
 /// (see `Interpreter::gen_lane_ended`), ends there and leaves the loop's
@@ -5521,7 +5909,8 @@ pub(crate) fn dict_cursor_end(cur: &mut PyIterator) -> bool {
 #[cfg(feature = "jit")]
 pub(crate) fn gen_pair_end_quiet(l: &Rc<PyLazyIter>) -> bool {
     let sole = Rc::strong_count(l) == 1;
-    let finished = |s: &Object| matches!(s, Object::Generator(g) if g.is_finished());
+    let finished =
+        |s: &Object| matches!(past_ahead(s), Some(Object::Generator(g)) if g.is_finished());
     let quiet = |s: &Object| {
         !sole
             || match s {
@@ -5656,6 +6045,7 @@ fn chain_stop_quietly(l: &PyLazyIter) -> bool {
                                         plain_value(x)
                                             || held_elsewhere(x)
                                             || matches!(x, Object::Range(_))
+                                            || matches!(x, Object::Generator(g) if g.is_finished())
                                     })
                                     || chain_sources_survive(items, active.as_ref())
                             }
@@ -8149,6 +8539,14 @@ pub(crate) fn plain_set_ctor(src: &Object, frozen: bool) -> Option<Object> {
     if frozen && matches!(src, Object::FrozenSet(_)) {
         return Some(src.clone());
     }
+    // (An instance that iterates as its built-in value does. A frozenset
+    // subclass's makes a new frozenset, not its own value.)
+    if let Some(value) = plain_payload(src) {
+        if frozen && matches!(value, Object::FrozenSet(_)) {
+            return None;
+        }
+        return plain_set_ctor(value, frozen);
+    }
     if !matches!(
         src,
         Object::Set(_)
@@ -9011,6 +9409,12 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
             return match args {
                 [Object::Str(_)] => Some(args[0].clone()),
                 [Object::Instance(inst)] => Interpreter::quick_str(inst),
+                // `str(data, "utf-8")`: `data.decode(...)`'s plain codecs
+                // (what doesn't decode raises in the full constructor).
+                [Object::Bytes(_) | Object::ByteArray(_) | Object::MemoryView(_), Object::Str(_)]
+                | [Object::Bytes(_) | Object::ByteArray(_) | Object::MemoryView(_), Object::Str(_), Object::Str(_)] => {
+                    crate::builtins::bytes_decode_leaf(args)?.ok()
+                }
                 _ => None,
             };
         }
@@ -9084,6 +9488,17 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
                         _ => return None,
                     }
                 }
+                // (A `str` subclass's object encodes as its text.)
+                [Object::Instance(s), Object::Str(_), ..] if args.len() <= 3 => {
+                    let text @ Object::Str(_) = s.native.get()? else {
+                        return None;
+                    };
+                    let mut own = args.to_vec();
+                    own[0] = text.clone();
+                    return builtin_ctor_arms(cls, &own);
+                }
+                // `bytes(a)` of an `array`: its buffer's bytes.
+                [Object::Instance(_)] => crate::stdlib::struct_mod::array_bytes(&args[0])?,
                 _ => return None,
             };
             return Some(if bytes {
@@ -9211,7 +9626,8 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
             }
             let items = crate::stdlib::struct_mod::unpack_iter_items(src)
                 .or_else(|| crate::stdlib::struct_mod::array_items(src))
-                .or_else(|| crate::stdlib::collections_native::deque_items(src))?;
+                .or_else(|| crate::stdlib::collections_native::deque_items(src))
+                .or_else(|| plain_contents(src))?;
             if !is_list {
                 return Some(Object::new_tuple(items));
             }
@@ -12174,6 +12590,7 @@ impl Interpreter {
                 cursor_advance(c)?;
                 Some(v)
             }
+            Object::LazyIter(_) => self.gen_source_item(source, true, snap_gen, dead, depth_cell),
             _ => None,
         }
     }
@@ -12186,11 +12603,12 @@ impl Interpreter {
         let direct = |s: &Object| matches!(s, Object::Generator(_)) || matches!(s, Object::Iter(_));
         // SAFETY: a read that runs no code; the view ends with the match.
         match unsafe { l.state.peek() }? {
+            // (Past what a loop ran ahead: see `ahead_at`.)
             LazyIterKind::Enumerate {
-                source: source @ Object::Generator(_),
+                source,
                 count,
                 count_big: None,
-            } if *count < i64::MAX => Some((source.clone(), None)),
+            } if *count < i64::MAX && over_generator(source) => Some((source.clone(), None)),
             LazyIterKind::Zip {
                 iters,
                 strict: false,
@@ -12263,6 +12681,110 @@ impl Interpreter {
         }
     }
 
+    /// [`Self::ahead_step`] of an `enumerate`, a `chain` or an `islice`
+    /// right over its generator.
+    #[cfg(feature = "jit")]
+    #[inline]
+    fn ahead_direct(l: &Rc<PyLazyIter>, item: Option<Object>) -> AheadGot {
+        let given = |item: Option<Object>, src: &Object| item.or_else(|| take_waiting(src));
+        // SAFETY: nothing below runs code; the view ends with the match.
+        let v = match unsafe { l.state.peek_mut() } {
+            Some(LazyIterKind::Enumerate {
+                source,
+                count,
+                count_big: None,
+            }) => {
+                let v = given(item, source);
+                if let Some(next) = count.checked_add(1) {
+                    let i = std::mem::replace(count, next);
+                    return match v {
+                        Some(v) => AheadGot::Pair(Object::Int(i), v),
+                        None => {
+                            *count = i;
+                            AheadGot::No
+                        }
+                    };
+                }
+                v
+            }
+            Some(LazyIterKind::Chain {
+                active: Some(source),
+                ..
+            }) => {
+                return given(item, source).map_or(AheadGot::No, AheadGot::Item);
+            }
+            Some(LazyIterKind::Islice {
+                source,
+                next_idx,
+                pos,
+                stop,
+                step,
+                done: false,
+            }) if *pos <= *next_idx && stop.is_none_or(|s| *next_idx < s) => {
+                let Some(v) = given(item, source) else {
+                    return AheadGot::No;
+                };
+                *pos += 1;
+                if *pos <= *next_idx {
+                    return AheadGot::More;
+                }
+                *next_idx = next_idx.saturating_add(*step);
+                if let Some(s) = stop {
+                    *next_idx = (*next_idx).min(*s);
+                }
+                return AheadGot::Item(v);
+            }
+            _ => item,
+        };
+        if let Some(v) = v {
+            ahead_put(l, v);
+        }
+        AheadGot::No
+    }
+
+    /// The step of the adapter `l`, whose [`ahead_lane`] is `lane`, on
+    /// `item`, which the generator at that address gave when the loop ran
+    /// it (see [`ahead_at`]), or on the one waiting ahead of it.
+    #[cfg(feature = "jit")]
+    pub(crate) fn ahead_step(
+        &mut self,
+        l: &Rc<PyLazyIter>,
+        lane: GenLane,
+        item: Option<(usize, Object)>,
+        snap_gen: u64,
+        dead: *const std::cell::Cell<bool>,
+        depth_cell: *const std::cell::Cell<usize>,
+    ) -> AheadGot {
+        if lane == GenLane::Never {
+            return Self::ahead_direct(l, item.map(|(_, v)| v));
+        }
+        self.gen_handoff = item;
+        self.gen_ahead = true;
+        let got = match lane {
+            GenLane::One => self
+                .lazy_gen_one(l, snap_gen, dead, depth_cell)
+                .map(AheadGot::Item),
+            GenLane::Row => self
+                .lazy_gen_row(l, snap_gen, dead, depth_cell)
+                .map(AheadGot::Item),
+            GenLane::Pair => self
+                .lazy_gen_pair(l, snap_gen, dead, depth_cell)
+                .map(|(x, y)| AheadGot::Pair(x, y)),
+            GenLane::No | GenLane::Never => None,
+        };
+        self.gen_ahead = false;
+        let left = self.gen_handoff.take();
+        match (got, left) {
+            (Some(got), None) => got,
+            (got, Some((_, v))) => {
+                ahead_put(l, v);
+                got.unwrap_or(AheadGot::No)
+            }
+            (None, None) if matches!(ahead_at(l), AheadAt::Waiting) => AheadGot::No,
+            (None, None) => AheadGot::More,
+        }
+    }
+
     /// One step of `enumerate(gen)`, or of a two-source `zip` with a
     /// generator among its sources (the other a generator or a plain
     /// cursor), from a running activation whose recursion depth is at
@@ -12294,11 +12816,16 @@ impl Interpreter {
         // adapter's own step here, one level down.
         // SAFETY: a read that runs no code; the view ends with the match.
         if let Some(LazyIterKind::Enumerate {
-            source: Object::LazyIter(inner),
+            source: source @ Object::LazyIter(inner),
             count,
             count_big: None,
         }) = unsafe { l.state.peek() }
         {
+            if over_generator(source) {
+                let source = source.clone();
+                let x = self.gen_source_item(&source, true, snap_gen, dead, depth_cell)?;
+                return Self::enumerate_counted(l, x);
+            }
             if *count == i64::MAX {
                 return None;
             }
@@ -12330,24 +12857,25 @@ impl Interpreter {
     #[inline]
     fn enumerate_counted(l: &Rc<PyLazyIter>, x: Object) -> Option<(Object, Object)> {
         let mut st = l.state.borrow_mut();
-        let LazyIterKind::Enumerate {
+        if let LazyIterKind::Enumerate {
             count,
             count_big: None,
             ..
         } = &mut *st
-        else {
-            // (The body replaced the adapter's state under the step:
-            // the general pairing's.)
-            drop(st);
-            let pair = Self::enumerate_advance(l, x);
-            let Object::Tuple(t) = &pair else {
-                return None;
-            };
-            return Some((t[0].clone(), t[1].clone()));
+        {
+            if let Some(next) = count.checked_add(1) {
+                let i = std::mem::replace(count, next);
+                return Some((Object::Int(i), x));
+            }
+        }
+        // (A count past the machine word, or a state that the body replaced
+        // under the step: the general pairing's.)
+        drop(st);
+        let pair = Self::enumerate_advance(l, x);
+        let Object::Tuple(t) = &pair else {
+            return None;
         };
-        let i = *count;
-        *count += 1;
-        Some((Object::Int(i), x))
+        Some((t[0].clone(), t[1].clone()))
     }
 
     /// One item of the adapter `l`, itself another adapter's source (see
@@ -12363,7 +12891,12 @@ impl Interpreter {
         dead: *const std::cell::Cell<bool>,
         depth_cell: *const std::cell::Cell<usize>,
     ) -> Option<Object> {
-        match lazy_gen_lane(l, true) {
+        let lane = if self.gen_ahead {
+            lazy_gen_lane_of(l, true, true)
+        } else {
+            lazy_gen_lane(l, true)
+        };
+        match lane {
             GenLane::No | GenLane::Never => None,
             GenLane::One => self.lazy_gen_one_at(l, true, snap_gen, dead, depth_cell),
             GenLane::Row => self.lazy_gen_row_at(l, true, snap_gen, dead, depth_cell),
@@ -12401,6 +12934,12 @@ impl Interpreter {
         dead: *const std::cell::Cell<bool>,
         depth_cell: *const std::cell::Cell<usize>,
     ) -> Option<Object> {
+        // (What the loop ran it for already: see `Self::ahead_step`.)
+        if let Some((of, _)) = &self.gen_handoff {
+            if *of == Rc::as_ptr(g) as usize {
+                return self.gen_handoff.take().map(|(_, v)| v);
+            }
+        }
         match self.gen_native_next(g, snap_gen, dead, depth_cell, 0) {
             crate::gen_fast::GenNext::Yielded(v) => Some(v),
             crate::gen_fast::GenNext::Exhausted(v) => {
@@ -12408,7 +12947,11 @@ impl Interpreter {
                 self.gen_lane_returned(v);
                 None
             }
-            _ => None,
+            // (Whatever a loop in its body left there isn't this step's.)
+            _ => {
+                self.gen_lane_ended = false;
+                None
+            }
         }
     }
 
@@ -12458,7 +13001,7 @@ impl Interpreter {
                     through = rest.clone();
                     &through
                 }
-                Some(LazyIterKind::Ahead { .. }) => return None,
+                Some(LazyIterKind::Ahead { .. }) => return take_waiting(src),
                 _ => src,
             },
             _ => src,
@@ -12573,6 +13116,11 @@ impl Interpreter {
                 }
                 _ => None,
             };
+            if let Some(v) = src.and_then(take_waiting) {
+                row[got].write(v);
+                got += 1;
+                continue;
+            }
             let v = match src.and_then(past_ahead) {
                 Some(Object::Iter(c)) => cursor_peek(c).and_then(|v| cursor_advance(c).map(|()| v)),
                 Some(src @ (Object::Generator(_) | Object::LazyIter(_))) => {
@@ -12725,12 +13273,32 @@ impl Interpreter {
                 active: Some(source),
                 ..
             } => {
-                let source = source.clone();
-                let v = self.gen_source_item(&source, nested, snap_gen, dead, depth_cell);
-                if v.is_none() {
+                let mut source = source.clone();
+                loop {
+                    let v = self.gen_source_item(&source, nested, snap_gen, dead, depth_cell);
+                    if v.is_some() {
+                        return v;
+                    }
                     self.gen_lane_forget();
+                    self.gen_lane_ended = false;
+                    // On to its next iterable.
+                    // SAFETY: this thread's flag.
+                    if unsafe { (*dead).get() }
+                        || crate::hot_gates::loop_gen() != snap_gen
+                        || !chain_move_on(l)
+                    {
+                        return None;
+                    }
+                    // SAFETY: a read that runs no code; the view ends with
+                    // the copy.
+                    source = match unsafe { l.state.peek() }? {
+                        LazyIterKind::Chain {
+                            active: Some(next @ Object::Generator(_)),
+                            ..
+                        } if gen_source(next, nested, self.gen_ahead) => next.clone(),
+                        _ => return chain_step(l),
+                    };
                 }
-                return v;
             }
             // `accumulate(gen)` and `accumulate(gen, f)` past any initial
             // value.

@@ -12370,6 +12370,47 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 187 (2026-12-31): calls handed on, generators under adapters, and
+    exceptions out of coroutines. Further tables, each of operations against
+    kinds (numbers, text, and buffers; 1,264 calls of the standard library;
+    wrappers that forward their arguments against 47 kinds of callee; loops
+    against adapters over generators; and 60 forms of `await`), again showed
+    pairs that cost many times their neighbors. All figures are instructions,
+    CPython 3.14's in parentheses.
+  - `f(*args, **kwargs)` runs in place for every kind of callee: a wrapper
+    around an async generator function 6,713 to 988 (816), a partial 7,662
+    to 1,497 (1,076), an object with `__call__` 5,873 to 1,078 (1,218), and
+    `str` 5,508 to 708 (1,184). Awaiting a coroutine function through a
+    decorator takes 11,567 to 4,033 (3,134), and one called with a keyword
+    argument 2,983 to 1,767 (1,402).
+  - A loop over an adapter whose generator makes calls runs that generator as
+    a plain loop does. A loop of 20 items over `enumerate` takes 47,533 to
+    31,400 (28,867), over `islice` 76,200 to 37,067 (27,992), over `chain`
+    80,333 to 38,867 (27,810), and over a tree's recursive generator under
+    `enumerate` 257,200 to 116,600 (72,112).
+  - An exception that leaves a coroutine unwinds it in place: `try: await
+    f()` that raises takes 10,617 to 3,400 (3,680), an `async for` of three
+    items, whose end is an exception, 16,300 to 8,067 (10,726), and an async
+    comprehension over the same 16,900 to 8,633 (11,317). Objects whose
+    `__await__` is a Python function: 4,833 to 2,783 (2,078) for one that
+    returns an iterator, 16,083 to 6,383 (4,263) for one that returns a
+    coroutine's `__await__()`. A plain `await f()` pays 33 more, 933.
+  - Faults fixed. Adding a `timedelta` and a `Decimal` crashed the
+    interpreter. A signal could be handled on an idle worker thread and leave
+    the main thread asleep in a system call that the signal should have
+    interrupted (CI hung on it once in a while). A `date` less a `datetime`
+    gave a `timedelta` instead of a `TypeError`; an exception out of an
+    `async for` had the loop's frame in its traceback twice and gave trace
+    functions two events; `str(view, encoding)` took views with gaps and
+    released ones; the frame of a finished generator still named it; and
+    `None.__bool__()`, `True.__index__()`, `f.__setattr__(...)`,
+    `{1}.__reduce__()`, and a few more like them were missing.
+  - Over the 1,264 calls of the standard library, WeavePy takes 0.905 times
+    CPython's instructions (geometric mean).
+  - Left: `groupby` and `pairwise` over generators that make calls (103,933
+    against 45,287 and 68,667 against 29,215), `asend` and `aclose` of an
+    async generator (15,583 against 6,923), `functools.partial(f, 3)` itself
+    (14,852 against 1,685), and `Decimal` with `Fraction`.
   - Batch 186 (2026-12-31): operations by kind of object. Four tables, each a
     set of operations against a set of kinds (what consumes an iterator
     against what makes one, call shapes against callees, everyday operations

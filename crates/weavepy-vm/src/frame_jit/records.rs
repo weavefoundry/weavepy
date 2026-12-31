@@ -59,6 +59,8 @@ pub(super) enum MethodOp<'a> {
     Compare(u32),
     /// A `GET_ITER`'s `__iter__`: its result must be an iterator.
     Iter,
+    /// A `GET_AWAITABLE`'s `__await__`.
+    Await,
     /// A `STORE_ATTR`'s setter or a `STORE_SUBSCR`'s `__setitem__`: its
     /// result is dropped.
     Store,
@@ -119,6 +121,7 @@ impl MethodOp<'_> {
             }
             MethodOp::Compare(arg) => crate::MethodOp::Compare(arg),
             MethodOp::Iter => crate::MethodOp::Iter,
+            MethodOp::Await => crate::MethodOp::Await,
             MethodOp::Store => crate::MethodOp::Store,
             MethodOp::Truth(from_len) => crate::MethodOp::Truth(from_len),
             MethodOp::Contains(invert) => crate::MethodOp::Contains(invert),
@@ -3728,7 +3731,7 @@ unsafe fn raise_unseen(st: &mut State, rec: &mut DirectRec, op: Op<'_>) -> Optio
             }
             Some(interp.spine_top_for(caller_frame)?)
         } else {
-            if !st.in_rec || st.gen_lazy {
+            if !super::runs_alone(st) {
                 return None;
             }
             // (A departed callee's shell it waits on that nothing else
@@ -3768,9 +3771,10 @@ unsafe fn raise_unseen(st: &mut State, rec: &mut DirectRec, op: Op<'_>) -> Optio
             None => {
                 shell.depart(None);
                 (*st.lazy).back_for = Some((shell.clone(), pc));
-                let caller_rec = &mut *std::ptr::from_mut(st).cast::<DirectRec>();
-                caller_rec.extra = true;
-                st.clean = false;
+                // (An awaited body's end looks for itself.)
+                if st.in_rec {
+                    mark_rare(st);
+                }
             }
         }
         drop(shell);

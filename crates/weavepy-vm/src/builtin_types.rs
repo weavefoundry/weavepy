@@ -304,6 +304,15 @@ impl BuiltinTypes {
         // `memoryview(b)` of a `bytes` or `bytearray`.
         memoryview_.pure_new.set(Some(|_, args| match args {
             [Object::Bytes(_) | Object::ByteArray(_)] => crate::builtins::b_memoryview(args).ok(),
+            [Object::MemoryView(mv)] if !mv.released.get() && !mv.restricted.get() => {
+                crate::builtins::b_memoryview(args).ok()
+            }
+            // (An `array`'s, in its items' format.)
+            [a @ Object::Instance(_)] => {
+                let view = Object::MemoryView(Rc::new(crate::stdlib::struct_mod::array_view(a)?));
+                crate::gc_trace::track_memoryview_exporter(&view, a);
+                Some(view)
+            }
             _ => None,
         }));
         let mappingproxy_ = mk("mappingproxy", vec![object_.clone()]);
@@ -3266,16 +3275,20 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
                 "can't apply this __setattr__ to {} object",
                 crate::builtins::class_of(&args[0]).name
             ))),
-            // Kinds that keep a `__dict__` of their own, which this
-            // default doesn't write.
-            other @ (Object::Function(_)
+            // Kinds that keep a `__dict__` of their own.
+            Object::Function(_)
             | Object::SimpleNamespace(_)
             | Object::StaticMethod(_)
             | Object::ClassMethod(_)
-            | Object::File(_)) => Err(crate::error::type_error(format!(
-                "object.__setattr__() requires an instance, got '{}'",
-                other.type_name()
-            ))),
+            | Object::File(_) => {
+                let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() else {
+                    return Err(dictless_setattr_error(&args[0], &name));
+                };
+                // SAFETY: as above.
+                let interp = unsafe { &mut *ptr };
+                interp.store_attr_public(&args[0], &name, args[2].clone())?;
+                Ok(Object::None)
+            }
             other => Err(dictless_setattr_error(other, &name)),
         }
     }
@@ -3342,14 +3355,20 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
                 "can't apply this __delattr__ to {} object",
                 crate::builtins::class_of(&args[0]).name
             ))),
-            other @ (Object::Function(_)
+            // Kinds that keep a `__dict__` of their own.
+            Object::Function(_)
             | Object::SimpleNamespace(_)
             | Object::StaticMethod(_)
             | Object::ClassMethod(_)
-            | Object::File(_)) => Err(crate::error::type_error(format!(
-                "object.__delattr__() requires an instance, got '{}'",
-                other.type_name()
-            ))),
+            | Object::File(_) => {
+                let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() else {
+                    return Err(dictless_setattr_error(&args[0], &name));
+                };
+                // SAFETY: as above.
+                let interp = unsafe { &mut *ptr };
+                interp.delete_attr_public(&args[0], &name)?;
+                Ok(Object::None)
+            }
             other => Err(dictless_setattr_error(other, &name)),
         }
     }
@@ -7118,6 +7137,12 @@ fn install_numeric_class_methods(bt: &BuiltinTypes) {
             ))),
         }
     }
+    install_method(&bt.none_type, "__bool__", |_| Ok(Object::Bool(false)));
+    install_method(&bt.not_implemented_type_, "__bool__", |_| {
+        Err(crate::error::type_error(
+            "NotImplemented should not be used in a boolean context",
+        ))
+    });
     install_method(&bt.int_, "__int__", self_as_int);
     install_method(&bt.int_, "__index__", self_as_int);
     install_method(&bt.float_, "__float__", self_as_float);

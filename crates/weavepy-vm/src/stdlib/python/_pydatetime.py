@@ -1326,7 +1326,8 @@ class date:
         """Subtract two dates, or a date and a timedelta."""
         if isinstance(other, timedelta):
             return self + timedelta(-other.days)
-        if isinstance(other, date):
+        # (WeavePy: `datetime.c` leaves out a datetime, a subclass.)
+        if isinstance(other, date) and not isinstance(other, datetime):
             days1 = self.toordinal()
             days2 = other.toordinal()
             return timedelta(days1 - days2)

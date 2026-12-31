@@ -610,10 +610,12 @@ fn with_pattern<R>(
 }
 
 /// [`with_pattern`] for a body that may run Python code: the state is
-/// held by its own reference, not through the class.
+/// held by its own reference, not through the class. `buffers`: nothing
+/// runs while the subject is read, so it may be a buffer.
 fn with_pattern_held<R>(
     recv: &Object,
     string: &Object,
+    buffers: bool,
     f: impl FnOnce(&State, &'static CompiledCode, i64) -> R,
 ) -> Option<R> {
     let Object::Instance(inst) = recv else {
@@ -622,7 +624,7 @@ fn with_pattern_held<R>(
     let ext = class_ext(inst)?;
     let st = ext.downcast_ref::<State>()?;
     let (cc, handle) = pattern_code(st, inst)?;
-    if !fast_subject(string, cc) {
+    if !fast_subject(string, cc) && !(buffers && fast_or_buffer_subject(string, cc)) {
         return None;
     }
     Some(f(st, cc, handle))
@@ -948,6 +950,11 @@ fn pattern_findall(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
 /// `finditer` and `scanner`: a scanner over a fast subject.
 fn pattern_scanner(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let a = exec_args(args)?;
+    // (A buffer is locked while its scanner lives, which the general
+    // path's view does.)
+    if matches!(a.string, Object::ByteArray(_) | Object::MemoryView(_)) {
+        return None;
+    }
     with_pattern(a.recv, a.string, |st, _, _| {
         let len = match a.string {
             Object::Str(s) => SharedStr::char_count(s),
@@ -1091,11 +1098,16 @@ fn sub_args(args: &[Object]) -> Option<(&Object, &Object, &Object, i64)> {
     Some((recv, repl, string, count))
 }
 
-/// Whether `repl` is a `str`/`bytes` replacement of the subject's type.
+/// Whether `repl` is a `str`/`bytes` replacement of the subject's type
+/// (a `bytes` one of a buffer's).
 fn plain_repl(repl: &Object, string: &Object) -> bool {
     matches!(
         (repl, string),
-        (Object::Str(_), Object::Str(_)) | (Object::Bytes(_), Object::Bytes(_))
+        (Object::Str(_), Object::Str(_))
+            | (
+                Object::Bytes(_),
+                Object::Bytes(_) | Object::ByteArray(_) | Object::MemoryView(_)
+            )
     )
 }
 
@@ -1167,8 +1179,12 @@ fn run_sub(
         p = en;
     }
     sink.push_span(&subject, last, e);
-    let result = if n == 0 && !matches!(sink, Sink::Parts(_)) {
-        // No replacement: CPython hands back the subject itself.
+    let result = if n == 0
+        && !matches!(sink, Sink::Parts(_))
+        && !matches!(string, Object::ByteArray(_) | Object::MemoryView(_))
+    {
+        // No replacement: CPython hands back the subject itself (a copy
+        // of a buffer's bytes).
         string.clone()
     } else {
         sink.finish(&empty_like(string))?
@@ -1205,7 +1221,7 @@ fn sub_full(args: &[Object], subn: bool) -> Option<Result<Object, RuntimeError>>
     if callable && !crate::builtins::object_is_callable(repl) {
         return None;
     }
-    with_pattern_held(recv, string, |st, cc, handle| {
+    with_pattern_held(recv, string, !callable, |st, cc, handle| {
         let filter = if callable {
             Filter::Callable(repl)
         } else if has_backslash(repl) {

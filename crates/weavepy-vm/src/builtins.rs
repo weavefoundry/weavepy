@@ -1159,6 +1159,7 @@ fn lookup_method_uncached(obj: &Object, name: &str) -> Option<Object> {
                     crate::object::IoKind::BufferedReader
                         | crate::object::IoKind::BufferedWriter
                         | crate::object::IoKind::BufferedRandom
+                        | crate::object::IoKind::BytesIO
                 ) =>
             {
                 Some(method("read1", file_read1))
@@ -2268,6 +2269,7 @@ fn num_getnewargs(self_o: &Object) -> Object {
         Object::Complex(c) => {
             Object::new_tuple_array([Object::Float(c.real), Object::Float(c.imag)])
         }
+        Object::Bool(b) => Object::new_tuple_array([Object::Int(i64::from(*b))]),
         other => Object::new_tuple_array([other.clone()]),
     }
 }
@@ -3721,7 +3723,11 @@ fn b_str(args: &[Object]) -> Result<Object, RuntimeError> {
         };
         // Any buffer decodes (`str(memoryview(b'…'), 'utf-8')`,
         // test_str.test_constructor).
-        let data = match args[0].bytes_cow() {
+        // (One contiguous run, as `PyObject_GetBuffer` with `PyBUF_SIMPLE`
+        // hands out, and a released view doesn't.)
+        let strided = matches!(&args[0], Object::MemoryView(mv)
+            if mv.released.get() || !mv.is_c_contiguous());
+        let data = match args[0].bytes_cow().filter(|_| !strided) {
             Some(v) => v,
             None => {
                 return Err(type_error(format!(
@@ -6439,8 +6445,11 @@ fn int_bit_count(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn int_conjugate(args: &[Object]) -> Result<Object, RuntimeError> {
-    let v = self_only(args, "int.conjugate")?;
-    Ok(v.clone())
+    // (`True.__index__()` is the `int`.)
+    Ok(match self_only(args, "int.conjugate")? {
+        Object::Bool(b) => Object::Int(i64::from(*b)),
+        v => v.clone(),
+    })
 }
 
 fn int_is_integer(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -17274,8 +17283,19 @@ pub(crate) fn bytes_decode_leaf(args: &[Object]) -> Option<Result<Object, Runtim
             held = b.try_borrow().ok()?;
             &held
         }
+        // (A view's run, for `str(view, "utf-8")`.)
+        Object::MemoryView(mv) if !mv.released.get() && mv.is_c_contiguous() => {
+            return mv.with_bytes(|run| decode_plain(run, rest));
+        }
         _ => return None,
     };
+    decode_plain(b, rest)
+}
+
+/// `b` decoded by the plain codec that `rest` (an encoding, and an error
+/// handler that a caller checked) names: `None` for another codec, or for
+/// bytes that it doesn't decode.
+fn decode_plain(b: &[u8], rest: &[Object]) -> Option<Result<Object, RuntimeError>> {
     // (ASCII text is copied once, straight into the result, which is born
     // knowing its length in characters.)
     let ascii = |b: &[u8]| {
@@ -17357,6 +17377,11 @@ pub(crate) fn dict_fromkeys_leaf(args: &[Object]) -> Option<Result<Object, Runti
         [] => Object::None,
         [v] => v.clone(),
         _ => return None,
+    };
+    // (An instance that iterates as its built-in value does.)
+    let keys = match crate::seqiter::plain_payload(keys) {
+        Some(value) if !matches!(value, Object::Dict(_)) => value,
+        _ => keys,
     };
     if let Object::Dict(src) = keys {
         return fromkeys_of_dict(src, &value).map(Ok);

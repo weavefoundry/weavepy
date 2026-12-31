@@ -1979,6 +1979,7 @@ fn get_main_thread_ident(_args: &[Object]) -> Result<Object, RuntimeError> {
 /// (`test_threading.test_is_alive_after_fork`).
 pub fn after_fork_in_child() {
     reset_pool_after_fork_in_child();
+    crate::stdlib::signal_mod::main_after_fork();
     let surviving = main_thread_ident_now();
     MAIN_THREAD_IDENT.store(surviving, Ordering::Release);
     for state in handle_registry()

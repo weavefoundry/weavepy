@@ -7827,20 +7827,20 @@ impl PyFunction {
         let Some(slots) = self.slots_raw.get() else {
             return false;
         };
+        // (The state last looked at, and whether it kept the names.)
         let stamp = match slots.try_borrow() {
-            Ok(s) => s.mutation_stamp(),
+            Ok(s) => s.mutation_stamp() << 1,
             Err(_) => return false,
         };
-        if stamp == self.names_kept.get() {
-            return true;
+        let known = self.names_kept.get();
+        if known & !1 == stamp && stamp != 0 {
+            return known & 1 != 0;
         }
         let (name, qualname) = self.name_objects();
         let (code_name, code_qualname) = names();
         let kept = name.is_some_and(|n| n.is_same(&code_name))
             && qualname.is_some_and(|q| q.is_same(&code_qualname));
-        if kept {
-            self.names_kept.set(stamp);
-        }
+        self.names_kept.set(stamp | u64::from(kept));
         kept
     }
 
@@ -8115,6 +8115,10 @@ pub struct PyGenerator {
     /// `CALL 0` hasn't yet handed it its iterator (its `.0`): only that
     /// call's operand stack holds it (see `Interpreter::make_genexp`).
     pub(crate) genexp_pending: crate::sync::Cell<bool>,
+    /// A coroutine that an `await` drives directly though its operand was
+    /// the `coroutine_wrapper` that `__await__()` gives: `cr_await` of the
+    /// awaiting one is a wrapper again.
+    pub(crate) by_wrapper: crate::sync::Cell<bool>,
     /// How the generator's next resume may go with none of the checks a
     /// resume makes, its last one having made them and nothing having
     /// looked at its state since (see `Interpreter::gen_armed_next`): `0`
@@ -8269,6 +8273,7 @@ impl PyGenerator {
             track_deferred: crate::sync::Cell::new(false),
             chain: crate::sync::Cell::new(0),
             genexp_pending: crate::sync::Cell::new(false),
+            by_wrapper: crate::sync::Cell::new(false),
             armed: crate::sync::Cell::new(0),
         }
     }
@@ -8323,8 +8328,10 @@ impl PyGenerator {
         gen
     }
 
+    /// Whether it's over. (A look that leaves it as it stands: a parked
+    /// chain's level, and one armed for its next resume, aren't.)
     pub fn is_finished(&self) -> bool {
-        matches!(&*self.state().borrow(), GeneratorState::Finished)
+        matches!(&*self.state_raw().borrow(), GeneratorState::Finished)
     }
 
     /// `gi_code`: the code the generator runs (`None` once a pooled
@@ -8435,6 +8442,7 @@ pub(crate) fn pooled_generator(
     m.finalize_ran.set(false);
     m.track_deferred.set(false);
     m.genexp_pending.set(false);
+    m.by_wrapper.set(false);
     m.armed.set(0);
     Ok(g)
 }
@@ -14488,7 +14496,9 @@ impl PyIterator {
                         .is_ok_and(|v| (*index as usize) < v.len())
             }
             PyIterator::Early { src, at, .. } => early_step(src, *at).is_some(),
-            PyIterator::Enumerate { inner, .. } | PyIterator::Shared(inner) => {
+            PyIterator::Enumerate { inner, .. }
+            | PyIterator::Shared(inner)
+            | PyIterator::KeepAlive { inner, .. } => {
                 inner.try_borrow().is_ok_and(|i| i.pure_ready())
             }
             // A set's next element while the set keeps its size (a change
@@ -14684,6 +14694,9 @@ impl PyIterator {
                 }
                 s.get_index(*index).map(|k| k.0.clone())
             }
+            // (A subclass's instance: its value's cursor.)
+            // SAFETY: as above.
+            PyIterator::KeepAlive { inner, .. } => unsafe { inner.peek() }?.pure_peek_general(),
             _ => None,
         }
     }
@@ -15002,6 +15015,10 @@ impl PyIterator {
                 ..
             } => *index += 1,
             PyIterator::Set { index, .. } => *index += 1,
+            // SAFETY: a step that runs no code, in a cell of its own.
+            PyIterator::KeepAlive { inner, .. } => {
+                return unsafe { inner.peek_mut() }.is_some_and(Self::pure_skip);
+            }
             _ => return false,
         }
         true
@@ -15021,6 +15038,10 @@ impl PyIterator {
             | PyIterator::Set { index, .. } => *index as i64,
             PyIterator::Range { current, .. } => *current,
             PyIterator::Reversed { index, .. } => *index as i64,
+            // SAFETY: a read that runs no code.
+            PyIterator::KeepAlive { inner, .. } => {
+                unsafe { inner.peek() }.map_or(0, Self::pure_position)
+            }
             _ => 0,
         }
     }
@@ -15038,6 +15059,12 @@ impl PyIterator {
             | PyIterator::Set { index, .. } => *index = at as usize,
             PyIterator::Range { current, .. } => *current = at,
             PyIterator::Reversed { index, .. } => *index = at as _,
+            PyIterator::KeepAlive { inner, .. } => {
+                // SAFETY: as [`Self::pure_skip`]'s.
+                if let Some(inner) = unsafe { inner.peek_mut() } {
+                    inner.pure_rewind(at);
+                }
+            }
             _ => {}
         }
     }

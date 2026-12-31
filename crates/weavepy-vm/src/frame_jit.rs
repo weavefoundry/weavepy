@@ -2514,6 +2514,7 @@ fn worth_compiling(code: &CodeObject, ext: &CodeConstObjects, at: Heat) -> bool 
             | OpCode::GetAnext
             | OpCode::GetAiter
             | OpCode::EndAsyncFor
+            | OpCode::StopIterationError
             | OpCode::StoreGlobal
             | OpCode::LoadName
             | OpCode::StoreName
@@ -4106,9 +4107,12 @@ unsafe fn number_site(st: *mut State, s: &BinopSite) -> bool {
         if matches!(&*from[0], Object::Complex(_)) || matches!(&*from[1], Object::Complex(_)) {
             return crate::complex_here(out, from[0], from[1], owned, op);
         }
-        matches!(&*from[0], Object::Int(_) | Object::Long(_))
+        if matches!(&*from[0], Object::Int(_) | Object::Long(_))
             && matches!(&*from[1], Object::Int(_) | Object::Long(_))
-            && crate::wide_int_here(out, from[0], from[1], owned, op)
+        {
+            return crate::wide_int_here(out, from[0], from[1], owned, op);
+        }
+        crate::long_mixed_here(out, from[0], from[1], owned, op)
     }
 }
 
@@ -5312,6 +5316,7 @@ unsafe fn op_after_reload(st: &mut State, op: records::MethodOp<'_>) {
             records::MethodOp::Binary(..) => Ok(v),
             records::MethodOp::Compare(arg) => interp.compare_finish(frame, arg, v),
             records::MethodOp::Iter => crate::iter_result(v),
+            records::MethodOp::Await => interp.await_result(v),
             // The store leaves nothing.
             records::MethodOp::Store => {
                 interp.release(v);
@@ -6663,6 +6668,10 @@ unsafe fn for_iter_chain(st: *mut State, it: *mut Object, out: *mut Object, pc: 
                     out.write(v);
                     return 1;
                 }
+                // (On to a generator, whose steps are that helper's.)
+                if crate::seqiter::chain_move_on(l) {
+                    return h_for_iter_lazy(st, it, out, pc);
+                }
                 // Its end, when releasing its sources runs nothing, as
                 // `h_for_iter_lazy`'s quiet stop leaves the stack.
                 if crate::seqiter::lazy_stop_quietly(l) {
@@ -6702,8 +6711,14 @@ unsafe extern "C" fn h_for_iter_lazy(
         if !(*st).sw.is_null() {
             use crate::seqiter::GenLane;
             match crate::seqiter::lazy_gen_lane(l, false) {
-                GenLane::No => {}
-                GenLane::Never => return for_iter_lane(&mut *st, it, pc),
+                GenLane::No if !crate::seqiter::ahead_maybe(l) => {}
+                none @ (GenLane::No | GenLane::Never) => {
+                    match for_iter_ahead(&mut *st, it, out, pc) {
+                        3 if none == GenLane::Never => return for_iter_lane(&mut *st, it, pc),
+                        3 => {}
+                        r => return r,
+                    }
+                }
                 lane => return for_iter_gen(&mut *st, it, out, pc, lane),
             }
         }
@@ -9350,6 +9365,8 @@ pub(crate) unsafe fn core_lazy_resume(
                     LazyGen::Switched => CoreLazy::Reload,
                 }
             }
+            // (The compiled loop's own.)
+            M::Ahead => CoreLazy::Declined,
             M::Send => match h_send_lazy(st, pc, len) {
                 None => CoreLazy::Declined,
                 Some(SEND_YIELDED) => CoreLazy::Next { len, pc: pc + 1 },
@@ -9390,6 +9407,297 @@ pub(crate) unsafe fn core_lazy_resume(
     }
 }
 
+/// What a loop's run of its adapter's generator came to (see
+/// [`run_ahead`]).
+enum AheadStep {
+    /// The adapter's item, or its pair.
+    Item(Object),
+    Pair(Object, Object),
+    /// The adapter is at its end, its release running nothing.
+    End,
+    /// The core loop goes on: the generator raised or stopped, or left the
+    /// `FOR_ITER` to run again.
+    Switched,
+    /// The adapter's general step takes it from here.
+    General,
+}
+
+/// `FOR_ITER` at `pc` of the adapter at `it` over a generator, whose body
+/// runs as the loop's own generator's would (see [`for_iter_gen_lazy`]),
+/// *ahead* of the adapter's step, which then takes the item: `enumerate`,
+/// a `zip` of generators and plain cursors, and the adapters whose lane
+/// takes one ([`crate::seqiter::ahead_lane`]), again while that wants
+/// another (a `filter`). The adapter's own step runs the body in a core
+/// loop of its own, one an item, some 1,400 to 3,600 instructions more.
+///
+/// # Safety
+///
+/// As [`for_iter_gen_lazy`]'s, `it` holding the adapter.
+#[inline(never)]
+unsafe fn run_ahead(st: &mut State, it: *mut Object, pc: usize) -> AheadStep {
+    use crate::seqiter::{self, AheadAt, GenLane, ZipAt};
+    // SAFETY: the caller's contract; the stack slot keeps the adapter
+    // alive while the loop is at its step.
+    unsafe {
+        let Object::LazyIter(l) = &*it else {
+            return AheadStep::General;
+        };
+        let zip = seqiter::zip_runs_ahead(l);
+        if (*st.maybe_dead).get() || crate::hot_gates::loop_gen() != st.snap_gen {
+            return AheadStep::General;
+        }
+        let lane = if zip {
+            GenLane::Never
+        } else {
+            match seqiter::ahead_lane(l) {
+                GenLane::No => return AheadStep::General,
+                lane => lane,
+            }
+        };
+        loop {
+            // The generator the step runs next, past an item it left.
+            let g = if zip {
+                match seqiter::zip_ahead(l) {
+                    ZipAt::Gen(g) => g,
+                    ZipAt::Pair(x, y) => return AheadStep::Pair(x, y),
+                    ZipAt::Row(row) => return AheadStep::Item(row),
+                    ZipAt::No => return AheadStep::General,
+                }
+            } else {
+                match seqiter::ahead_at(l) {
+                    AheadAt::Gen(g) => g,
+                    AheadAt::Waiting => match ahead_taken(st, l, lane, None) {
+                        Ok(step) => return step,
+                        Err(()) => continue,
+                    },
+                    AheadAt::No => return AheadStep::General,
+                }
+            };
+            if g.is_finished() {
+                drop(g);
+                if seqiter::chain_move_on(l) {
+                    continue;
+                }
+                if seqiter::gen_one_end_quiet(l) {
+                    return AheadStep::End;
+                }
+                return AheadStep::General;
+            }
+            match resume_ahead(st, it, &g, pc) {
+                LazyGen::Yielded(v) if zip => seqiter::ahead_put(l, v),
+                LazyGen::Yielded(v) => {
+                    let at = Rc::as_ptr(&g) as usize;
+                    if let Ok(step) = ahead_taken(st, l, lane, Some((at, v))) {
+                        return step;
+                    }
+                }
+                LazyGen::Returned(v) => drop(v),
+                LazyGen::Switched => {
+                    settle(st);
+                    let len = it.offset_from(st.stack) as usize + 1;
+                    let sw = &*st.sw;
+                    let frame = &*st.frame;
+                    if sw.pending.is_some()
+                        || !std::ptr::eq(sw.cur, st.frame)
+                        || frame.pc as usize != pc
+                        || frame.stack.len() != len
+                    {
+                        return AheadStep::Switched;
+                    }
+                }
+                LazyGen::No => return AheadStep::General,
+            }
+            if (*st.maybe_dead).get() || crate::hot_gates::loop_gen() != st.snap_gen {
+                return AheadStep::General;
+            }
+        }
+    }
+}
+
+/// [`run_ahead`]'s adapter `l` steps on the item its generator gave:
+/// `Err` when it wants another.
+///
+/// # Safety
+///
+/// As [`run_ahead`]'s.
+#[inline]
+unsafe fn ahead_taken(
+    st: &mut State,
+    l: &Rc<crate::object::PyLazyIter>,
+    lane: crate::seqiter::GenLane,
+    item: Option<(usize, Object)>,
+) -> Result<AheadStep, ()> {
+    use crate::seqiter::AheadGot;
+    // SAFETY: the caller's contract.
+    let interp = unsafe { &mut *st.interp.cast_mut() };
+    match interp.ahead_step(l, lane, item, st.snap_gen, st.maybe_dead, st.depth_cell) {
+        AheadGot::Item(v) => Ok(AheadStep::Item(v)),
+        AheadGot::Pair(x, y) => Ok(AheadStep::Pair(x, y)),
+        AheadGot::No => Ok(AheadStep::General),
+        AheadGot::More => Err(()),
+    }
+}
+
+/// [`run_ahead`]'s resume of its adapter's generator `g`: lazily, as
+/// [`for_iter_gen_lazy`] resumes a loop's, or else as an inline
+/// activation ([`for_iter_gen_switch`]).
+///
+/// # Safety
+///
+/// As [`run_ahead`]'s, `g` held by the caller.
+unsafe fn resume_ahead(
+    st: &mut State,
+    it: *mut Object,
+    g: &Rc<crate::object::PyGenerator>,
+    pc: usize,
+) -> LazyGen {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let len = it.offset_from(st.stack) as usize + 1;
+        if g.armed.get() == crate::gen_fast::ARMED_LAZY {
+            match lazy_armed_resume(st, g, pc, crate::GEN_AHEAD, len, pc + 1) {
+                Some(Ok(v)) => return LazyGen::Yielded(v),
+                Some(Err(ran)) => return ran,
+                None => g.armed.set(0),
+            }
+        }
+        // (A relay chain a lane's step declined: see `for_iter_gen_lazy`.)
+        let interp = &mut *st.interp.cast_mut();
+        let at = Rc::as_ptr(g) as usize;
+        let declined = interp.relay_declined.get();
+        let first = declined == at;
+        if declined != 0 {
+            interp.relay_declined.set(0);
+        }
+        if first {
+            interp.relay_skip.set(interp.relay_stop.get());
+        } else if interp.relay_skip.get() == at {
+            interp.relay_skip.set(0);
+        }
+        // (No operands leave, but the resume holds the generator, which
+        // only the adapter does.)
+        let ran = lazy_gen_resume(
+            st,
+            g,
+            std::ptr::null_mut(),
+            LazyOps::Release(it, 0),
+            pc,
+            crate::GEN_AHEAD,
+            len,
+            pc + 1,
+            None,
+        );
+        if first {
+            interp.relay_skip.set(0);
+        }
+        match ran {
+            LazyGen::Yielded(_) => {
+                arm_lazy(g);
+                return ran;
+            }
+            LazyGen::No => {}
+            _ => return ran,
+        }
+        settle(st);
+        let sw = &mut *st.sw;
+        let frame = &mut *st.frame;
+        if !std::ptr::eq(sw.cur, st.frame) {
+            return LazyGen::No;
+        }
+        frame.stack.set_len(len);
+        frame.pc = pc as u32;
+        *sw.last = st.last;
+        if !interp.core_gen_resume(sw, pc, crate::InlineResume::Ahead) {
+            return LazyGen::No;
+        }
+        // (A collapsed chain's fast step gave the item with no switch.)
+        if !std::ptr::eq(sw.cur, st.frame) {
+            run_switched_directly(st);
+        }
+        LazyGen::Switched
+    }
+}
+
+/// [`run_ahead`] for [`h_for_iter`]: its results, `3` with the adapter's
+/// general step due.
+///
+/// # Safety
+///
+/// As [`run_ahead`]'s, with `out` the free slot above `it`.
+#[inline(never)]
+unsafe fn for_iter_ahead(st: &mut State, it: *mut Object, out: *mut Object, pc: u64) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        match run_ahead(st, it, pc as usize) {
+            AheadStep::Item(v) => out.write(v),
+            AheadStep::Pair(x, y) => out.write(Object::new_tuple_array([x, y])),
+            AheadStep::End => return ahead_end(st, it, pc),
+            AheadStep::Switched => return FOR_SWITCHED,
+            AheadStep::General => return 3,
+        }
+        1
+    }
+}
+
+/// The end of [`run_ahead`]'s loop: the adapter leaves the stack.
+///
+/// # Safety
+///
+/// As [`run_ahead`]'s.
+unsafe fn ahead_end(st: &mut State, it: *mut Object, pc: u64) -> u32 {
+    // SAFETY: the caller's contract; the adapter isn't used again.
+    unsafe {
+        drop(it.read());
+        if (*st.maybe_dead).get() {
+            return for_iter_gen_marked(st, it, pc);
+        }
+        2
+    }
+}
+
+/// [`run_ahead`] for [`h_for_iter_pair`]: its results, `3` for an adapter
+/// that gives no pair of its own, and with the general step due.
+///
+/// # Safety
+///
+/// As [`h_for_iter_pair`]'s, `it` holding the adapter `l`.
+#[inline(never)]
+unsafe fn for_iter_ahead_pair(st: &mut State, it: *mut Object, out: *mut Object, pc: u64) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let Object::LazyIter(l) = &*it else {
+            return 3;
+        };
+        let pairs = match l.state.peek() {
+            Some(crate::object::LazyIterKind::Enumerate { .. }) => true,
+            Some(crate::object::LazyIterKind::Zip { iters, .. }) => iters.len() == 2,
+            _ => false,
+        };
+        if !pairs || pc == NO_PAIR_PC {
+            return 3;
+        }
+        match run_ahead(st, it, pc as usize) {
+            AheadStep::Pair(x, y) => {
+                out.write(y);
+                out.add(1).write(x);
+                0
+            }
+            // (A `zip`'s pair by its row's lane.)
+            AheadStep::Item(v) => {
+                let Object::Tuple(t) = &v else {
+                    unreachable!("a `zip`'s row");
+                };
+                out.write(t[1].clone());
+                out.add(1).write(t[0].clone());
+                0
+            }
+            AheadStep::End => ahead_end(st, it, pc),
+            AheadStep::Switched => FOR_SWITCHED,
+            AheadStep::General => 3,
+        }
+    }
+}
+
 /// `FOR_ITER` of the adapter at `it` by `lane`, the step that steps its
 /// generator in place (see [`crate::seqiter::lazy_gen_lane`]; one of
 /// `One`, `Pair` and `Row`), from a running activation: `1` the item
@@ -9416,6 +9724,7 @@ unsafe fn for_iter_gen(
     // dormant while the helper runs.
     let interp = unsafe { &mut *st.interp.cast_mut() };
     let (g, dead, depth) = (st.snap_gen, st.maybe_dead, st.depth_cell);
+    interp.gen_lane_ended = false;
     let v = match lane {
         GenLane::One => interp.lazy_gen_one(l, g, dead, depth),
         GenLane::Row => interp.lazy_gen_row(l, g, dead, depth),
@@ -9429,6 +9738,17 @@ unsafe fn for_iter_gen(
         unsafe { out.write(v) };
         return 1;
     }
+    // The end that a source generator's own makes (see `pair_lane_ended`).
+    // SAFETY: this thread's flag, as above.
+    if std::mem::take(&mut interp.gen_lane_ended)
+        && !unsafe { (*dead).get() }
+        && crate::hot_gates::loop_gen() == g
+        && crate::seqiter::gen_one_end_quiet(l)
+    {
+        // SAFETY: the iterator leaves the stack.
+        drop(unsafe { it.read() });
+        return 2;
+    }
     // (A `zip` at the end of its first plain sequence, whose release runs
     // nothing, leaves the stack as the core loop's end does.)
     if crate::seqiter::lazy_stop_quietly(l) {
@@ -9436,8 +9756,14 @@ unsafe fn for_iter_gen(
         drop(unsafe { it.read() });
         return 2;
     }
+    // Its generator's body needs a run of its own.
     // SAFETY: as above.
-    unsafe { for_iter_lane(st, it, pc) }
+    unsafe {
+        match for_iter_ahead(st, it, out, pc) {
+            3 => for_iter_lane(st, it, pc),
+            r => r,
+        }
+    }
 }
 
 /// [`h_for_iter_rest`] of a native adapter: a step that runs no code
@@ -9467,7 +9793,13 @@ unsafe fn for_iter_lazy_rest(
         match crate::seqiter::lazy_gen_lane(l, false) {
             GenLane::No => {}
             // SAFETY: as above.
-            GenLane::Never => return unsafe { for_iter_lane(st, it, pc) },
+            GenLane::Never => {
+                return match unsafe { for_iter_ahead(st, it, out, pc) } {
+                    // SAFETY: as above.
+                    3 => unsafe { for_iter_lane(st, it, pc) },
+                    r => r,
+                };
+            }
             // SAFETY: as above, the switch checked.
             lane => return unsafe { for_iter_gen(st, it, out, pc, lane) },
         }
@@ -9903,6 +10235,14 @@ unsafe extern "C" fn h_for_iter_rest(
             drop(unsafe { it.read() });
             return 2;
         }
+        // The end of a cursor over a subclass's instance that lives on
+        // (`for c in name` of a `str` subclass).
+        cur @ PyIterator::KeepAlive { .. } if crate::seqiter::ends_quietly(cur) => {
+            let _ = cur.next_value();
+            // SAFETY: as above.
+            drop(unsafe { it.read() });
+            return 2;
+        }
         _ => return 3,
     };
     if let Object::Int(i) = v {
@@ -10224,7 +10564,16 @@ unsafe extern "C" fn h_for_iter_pair(
                     use crate::seqiter::GenLane;
                     match crate::seqiter::lazy_gen_lane(l, false) {
                         GenLane::Never if pc != NO_PAIR_PC => {
-                            return for_iter_pair_gen(&mut *st, it, out, pc as usize);
+                            return match for_iter_ahead_pair(&mut *st, it, out, pc) {
+                                3 => for_iter_pair_gen(&mut *st, it, out, pc as usize),
+                                r => r,
+                            };
+                        }
+                        GenLane::No if crate::seqiter::ahead_maybe(l) => {
+                            match for_iter_ahead_pair(&mut *st, it, out, pc) {
+                                3 => {}
+                                r => return r,
+                            }
                         }
                         GenLane::Pair => {
                             let s = &mut *st;
@@ -10239,6 +10588,10 @@ unsafe extern "C" fn h_for_iter_pair(
                             if pair_lane_ended(s, l) {
                                 drop(it.read());
                                 return 2;
+                            }
+                            match for_iter_ahead_pair(s, it, out, pc) {
+                                3 => {}
+                                r => return r,
                             }
                         }
                         _ => {}
@@ -14334,9 +14687,10 @@ unsafe extern "C" fn h_binop(at: *mut Object, kind: u32) -> u32 {
             }
             // `bytes % args` with plain conversions over ints and bytes
             // (on success, everything released is one of those).
-            (Object::Bytes(t), Object::Int(_) | Object::Bytes(_) | Object::Tuple(_))
-                if kind == BinOpKind::Mod && droppable(a) && droppable(b) =>
-            {
+            (
+                Object::Bytes(t),
+                Object::Int(_) | Object::Bytes(_) | Object::ByteArray(_) | Object::Tuple(_),
+            ) if kind == BinOpKind::Mod && droppable(a) && droppable(b) => {
                 crate::bytes_percent_simple(t, b).map(Object::new_bytes)
             }
             // A short `bytes`' repetition.
@@ -14381,7 +14735,7 @@ unsafe extern "C" fn h_binop(at: *mut Object, kind: u32) -> u32 {
                     Err(_) => None,
                 }
             }
-            (Object::Instance(i), _) if i.cls_raw().native_kind.get() != 0 => {
+            (Object::Instance(_), _) | (_, Object::Instance(_)) if crate::native_pair(a, b) => {
                 match Interpreter::core_native_binop(kind, a, b) {
                     Some(Ok(r)) if droppable(a) && droppable(b) => Some(r),
                     _ => None,
@@ -14524,13 +14878,11 @@ unsafe extern "C" fn h_binop_ref(
             }
         } else {
             let kind: BinOpKind = std::mem::transmute(kind as u8);
-            match a {
-                Object::Instance(i) if i.cls_raw().native_kind.get() != 0 => {
-                    match Interpreter::core_native_binop(kind, a, b) {
-                        Some(Ok(r)) => r,
-                        _ => return 1,
-                    }
-                }
+            if !crate::native_pair(a, b) {
+                return 1;
+            }
+            match Interpreter::core_native_binop(kind, a, b) {
+                Some(Ok(r)) => r,
                 _ => return 1,
             }
         };
@@ -14555,7 +14907,7 @@ unsafe extern "C" fn h_compare(at: *mut Object, arg: u32) -> u32 {
                 Some(o) => o,
                 None => return 1,
             },
-            (Object::Instance(i), _) if i.cls_raw().native_kind.get() != 0 => {
+            _ if crate::native_pair(a, b) => {
                 let r = match Interpreter::core_native_compare(kind, a, b) {
                     Some(Ok(r)) if droppable(a) && droppable(b) => r,
                     _ => return 1,
@@ -18033,6 +18385,16 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
                 }
             }
         }
+        // `x.__class__(...)` of a built-in value: its type.
+        if !matches!(&*top, Object::Instance(_)) && droppable(&*top) {
+            let code = &*s.code;
+            let arg = code.instructions.get(s.pc as usize).map(|i| i.arg);
+            if let Some(ty) = arg.and_then(|arg| plain_class_attr(code, arg, &*top)) {
+                crate::drop_hot(std::mem::replace(&mut *top, ty));
+                (*st).stack.add(s.len as usize).write(Object::Unbound);
+                return 0;
+            }
+        }
         // `self.__class__(...)` (a call, so a method-style load), where
         // `object`'s descriptor answers: the class and an empty self slot,
         // the receiver released (see `instance_class_read`).
@@ -18065,11 +18427,15 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
                     .and_then(|i| code.names.get(i.arg as usize))
                     .map_or("", |n| n.as_str());
                 // (`gen.close()` likewise: see `h_call`'s lane; and a
-                // generator's `gen.__next__()`, see `gen_next_here`.)
+                // generator's `gen.__next__()`, see `gen_next_here`, and a
+                // coroutine's `coro.__await__()`.)
                 let next = name == "__next__" && matches!(r, Object::Generator(_));
-                if name == "send" || name == "close" || next {
-                    let coro = matches!(r, Object::Coroutine(_));
-                    let f = if next {
+                let coro = matches!(r, Object::Coroutine(_));
+                let awaits = coro && name == "__await__";
+                if name == "send" || name == "close" || next || awaits {
+                    let f = if awaits {
+                        crate::coro_await_unbound()
+                    } else if next {
                         crate::gen_next_unbound()
                     } else if name == "send" {
                         crate::gen_send_unbound(coro)
@@ -18272,6 +18638,19 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
                         return r;
                     }
                 }
+                // A method that a built-in base defines for the object
+                // protocol (`obj.__sizeof__()`), which the class's version
+                // settles: kept in the memo that `method_desc_hit` reads.
+                if let Object::Instance(inst) = &*top {
+                    if let Some(f) = default_native_method(s, inst) {
+                        let ver = inst.cls_raw().attr_version.get();
+                        s.desc = Some((ver, DESC_INSTANCE, crate::clone_hot(&f)));
+                        let recv = top.read();
+                        top.write(f);
+                        (*st).stack.add(s.len as usize).write(recv);
+                        return 0;
+                    }
+                }
             }
             // A builtin value's slot wrapper (`s.__hash__()`,
             // `xs.__iter__()`): the kind's wrapper with the value in the
@@ -18435,6 +18814,30 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
         }
         0
     }
+}
+
+/// The native method of a built-in base that a plain instance's double
+/// underscore method resolves to at the site, its class and the classes above
+/// it that Python code made defining none, and the instance holding none.
+#[cold]
+#[inline(never)]
+fn default_native_method(s: &MethodSite, inst: &Rc<crate::types::PyInstance>) -> Option<Object> {
+    let of = inst.cls_raw();
+    // SAFETY: the site's code object lives as long as the site.
+    let code = unsafe { &*s.code };
+    let arg = code.instructions.get(s.pc as usize)?.arg;
+    let name = code.names.get(arg as usize)?.as_str();
+    if !name.starts_with("__")
+        || of.weak_proxy.get()
+        || crate::object::exotic_str_keys_possible()
+        || !Interpreter::default_getattribute(of)
+        || of.lookup(name).is_some()
+        || crate::inst_may_shadow(inst, code, arg)
+    {
+        return None;
+    }
+    crate::builtin_slot_wrapper(&inst.cls(), name)
+        .filter(|f| matches!(f, Object::Builtin(b) if b.binds_instance))
 }
 
 /// The native method that `cls.name` is, for the method load of a class under
@@ -19624,7 +20027,7 @@ unsafe fn attr_miss_quick(
                 }
                 v
             }
-            Object::Frame(_) | Object::Code(_) if local || droppable(recv) => {
+            Object::Frame(_) | Object::Code(_) | Object::File(_) if local || droppable(recv) => {
                 let code = &*site.code;
                 code.names
                     .get(code.instructions[site.pc as usize].arg as usize)
@@ -21837,7 +22240,7 @@ unsafe fn attr_local_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
                     return 0;
                 }
             }
-            Object::Frame(_) | Object::Code(_) => {
+            Object::Frame(_) | Object::Code(_) | Object::File(_) => {
                 if let Some(v) = frame_code_attr(st, site, &*at) {
                     (*st).stack.add(slot).write(v);
                     return 0;
@@ -23557,7 +23960,7 @@ unsafe fn attr_stack_slow_in(st: *mut State, site: *const AttrSite, mega_tried: 
             }
         }
         match &*at {
-            Object::Frame(_) | Object::Code(_) => {
+            Object::Frame(_) | Object::Code(_) | Object::File(_) => {
                 if let Some(v) = frame_code_attr(st, site, &*at) {
                     if receiver_leaves(at, v) {
                         return read_done(st, site, slot);
@@ -24108,7 +24511,7 @@ unsafe extern "C" fn h_stack_attr(
                 crate::drop_hot(std::mem::replace(&mut *at, v));
                 return 0;
             }
-            Object::Code(_) | Object::Frame(_) => {
+            Object::Code(_) | Object::Frame(_) | Object::File(_) => {
                 let Some(v) = code
                     .names
                     .get(arg as usize)
@@ -24210,7 +24613,7 @@ unsafe extern "C" fn h_local_attr(
             Object::Function(f) => Interpreter::leaf_function_read(code, f, arg),
             // A frame's or code object's plain field (a live frame's line
             // needs the full lane, which makes its `lasti` current).
-            Object::Code(_) | Object::Frame(_) => {
+            Object::Code(_) | Object::Frame(_) | Object::File(_) => {
                 return match code
                     .names
                     .get(arg as usize)
@@ -25079,10 +25482,165 @@ unsafe fn lazy_await_to(st: &mut State, send_pc: usize, start: usize, len: usize
             return None;
         }
         let interp = &mut *st.interp.cast_mut();
-        let sw = &mut *st.sw;
-        let caller = &mut *st.frame;
         let has_self = !matches!(&*base.add(start + 1), Object::Unbound);
         let nargs = len - start - 2 + usize::from(has_self);
+        let first = if has_self { start + 1 } else { start + 2 };
+        let args = base.add(first).cast_const();
+        let Some(gen_start) = interp.generator_start_spread(f, code_rc, nargs) else {
+            // Keyword-only parameters, which keep their defaults here.
+            if code_rc.kwonly_count == 0 {
+                return None;
+            }
+            let ops = std::slice::from_raw_parts(base.add(start), len - start);
+            let head = has_self.then(|| &ops[1]);
+            let bind = LazyBind::Named(head, &ops[2..], &[], &[]);
+            return lazy_await_bound(st, send_pc, start, len, f, bind);
+        };
+        lazy_await_run(
+            st,
+            send_pc,
+            start,
+            f,
+            code_rc,
+            gen_start,
+            (args, nargs),
+            None,
+        )
+    }
+}
+
+/// What [`lazy_await_bound`] binds a coroutine function's parameters from:
+/// a receiver, the arguments, and the keywords.
+#[derive(Clone, Copy)]
+enum LazyBind<'a> {
+    /// The keywords' values and their names.
+    Named(Option<&'a Object>, &'a [Object], &'a [Object], &'a [Object]),
+    /// A star call's: the exact tuple or list, its items, and the mapping.
+    Spread(
+        Option<&'a Object>,
+        &'a Object,
+        &'a [Object],
+        Option<&'a crate::object::DictData>,
+    ),
+}
+
+/// The `await` at `send_pc` of a call at `call_pc` whose operands start at
+/// `start` (its self slot next, empty): the coroutine function that the
+/// star call over the tuple or list two up from it, and the mapping at
+/// `kw`, calls run as [`lazy_await`] runs a `CALL`'s, every operand below
+/// `end` released. `None` touched nothing.
+///
+/// # Safety
+///
+/// As [`h_call_ex`]'s, `kw` an initialized slot.
+#[inline(never)]
+unsafe fn lazy_await_spread(
+    st: &mut State,
+    call_pc: usize,
+    start: usize,
+    end: usize,
+    kw: *const Object,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let base = st.stack;
+        if !matches!(&*base.add(start + 1), Object::Unbound) {
+            return None;
+        }
+        let (f, head, items, keywords) =
+            Interpreter::gen_ex_parts(&*base.add(start), &*base.add(start + 2), &*kw)?;
+        if !(&*f.code.as_ptr()).is_coroutine {
+            return None;
+        }
+        let send_pc = crate::await_send_after(&(*st.frame).code, call_pc)?;
+        let bind = LazyBind::Spread(head, &*base.add(start + 2), items, keywords);
+        lazy_await_bound(st, send_pc, start, end, f, bind)
+    }
+}
+
+/// Whether the callee at `at` is a coroutine function, or a method bound
+/// to one, whose star call [`lazy_await_spread`] may run.
+///
+/// # Safety
+///
+/// `at` is an initialized slot.
+#[inline(always)]
+unsafe fn coroutine_callee(at: *const Object) -> bool {
+    // SAFETY: the caller's contract; GIL-serialized raw reads.
+    unsafe {
+        match &*at {
+            Object::Function(f) => (&*f.code.as_ptr()).is_coroutine,
+            Object::BoundMethod(bm) => {
+                matches!(&bm.function, Object::Function(f) if (&*f.code.as_ptr()).is_coroutine)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// [`lazy_await_to`] for a call of any other shape: every parameter of `f`
+/// bound from `bind` (see `gen_bind`), then the operands from `start` to
+/// `end` released, all they held being the parameters' too.
+///
+/// # Safety
+///
+/// As [`lazy_await_to`]'s; `f` and `bind` borrow those operands.
+#[inline(never)]
+unsafe fn lazy_await_bound(
+    st: &mut State,
+    send_pc: usize,
+    start: usize,
+    end: usize,
+    f: &Rc<crate::object::PyFunction>,
+    bind: LazyBind<'_>,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let code_rc: &Rc<CodeObject> = &*f.code.as_ptr();
+        if !code_rc.is_coroutine || code_rc.is_async_generator {
+            return None;
+        }
+        let gen_start = Interpreter::generator_start_bound(code_rc)?;
+        let args = (std::ptr::null(), 0);
+        lazy_await_run(
+            st,
+            send_pc,
+            start,
+            f,
+            code_rc,
+            gen_start,
+            args,
+            Some((bind, end)),
+        )
+    }
+}
+
+/// The run that [`lazy_await_to`] and [`lazy_await_bound`] make of `f`'s
+/// body (its code `code_rc`, which starts past the `RETURN_GENERATOR` at
+/// `gen_start`): with the `args` atop the stack, or with every parameter
+/// bound from `bound` and the operands up to its end released.
+///
+/// # Safety
+///
+/// As [`lazy_await_to`]'s.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn lazy_await_run(
+    st: &mut State,
+    send_pc: usize,
+    start: usize,
+    f: &Rc<crate::object::PyFunction>,
+    code_rc: &Rc<CodeObject>,
+    gen_start: usize,
+    args: (*const Object, usize),
+    bound: Option<(LazyBind<'_>, usize)>,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let base = st.stack;
+        let interp = &mut *st.interp.cast_mut();
+        let sw = &mut *st.sw;
+        let caller = &mut *st.frame;
         let nested = interp.recs.top();
         if interp.recs.full_at(nested)
             || !sw.calls_ok
@@ -25091,7 +25649,6 @@ unsafe fn lazy_await_to(st: &mut State, send_pc: usize, start: usize, len: usize
         {
             return None;
         }
-        let gen_start = interp.generator_start_spread(f, code_rc, nargs)?;
         let cells = f.lean_cells_ref(code_rc)?;
         let ext = crate::code_vm_ext(code_rc)?;
         let nlocals = code_rc.varnames.len();
@@ -25113,7 +25670,6 @@ unsafe fn lazy_await_to(st: &mut State, send_pc: usize, start: usize, len: usize
         if from >= ext.dispatch_len
             || !native.enters_at(from)
             || !(Interpreter::lean_gen_code_ok(code_rc) || Interpreter::lean_await_code_ok(code_rc))
-            || !f.code_names_kept(|| crate::code_gen_names(code_rc))
         {
             return None;
         }
@@ -25122,23 +25678,59 @@ unsafe fn lazy_await_to(st: &mut State, send_pc: usize, start: usize, len: usize
         if depth > crate::recursion::recursion_limit() {
             return None;
         }
+        let renamed = !f.code_names_kept(|| crate::code_gen_names(code_rc));
+        let (prebound, callable) = match bound {
+            None => (None, base.add(start).read()),
+            Some((bind, end)) => {
+                let mut out = interp.pooled_scratch();
+                let ok = match bind {
+                    LazyBind::Named(head, items, values, names) => crate::gen_bind(
+                        f,
+                        code_rc,
+                        head,
+                        (items, None),
+                        names.iter().zip(values),
+                        &mut out,
+                    ),
+                    LazyBind::Spread(head, whole, items, keywords) => crate::gen_bind(
+                        f,
+                        code_rc,
+                        head,
+                        (items, Some(whole)),
+                        keywords
+                            .into_iter()
+                            .flat_map(|d| d.iter().map(|(k, v)| (&k.0, v))),
+                        &mut out,
+                    ),
+                };
+                if !ok {
+                    interp.recycle_scratch(out);
+                    return None;
+                }
+                // (`f` and `code_rc` live on in the clone, which the
+                // activation holds.)
+                let callable = Object::Function(f.clone());
+                crate::release_run(base.add(start), end - start);
+                (Some(out), callable)
+            }
+        };
         // Committed: the arguments move into the body's frame, the callee
         // into its activation, a placeholder takes its slot, and the caller
         // rests at the `SEND` as `Interpreter::core_gen_call` leaves it.
         dc.set(depth);
         let jump = caller.code.instructions[send_pc].arg;
-        let first = if has_self { start + 1 } else { start + 2 };
         let act = interp.lazy_coro_bind(
             f,
             code_rc,
             cells,
-            base.add(first),
-            nargs,
+            args.0,
+            args.1,
             gen_start,
             send_pc,
             jump,
-            base.add(start).read(),
+            callable,
             crate::recursion::Guard::adopt(dc),
+            prebound,
         );
         base.add(start).write(Object::None);
         caller.stack.set_len(start + 1);
@@ -25147,6 +25739,9 @@ unsafe fn lazy_await_to(st: &mut State, send_pc: usize, start: usize, len: usize
         let callee = act.gen_frame;
         let act = Box::into_raw(act);
         (*act).lazy_caller = st;
+        // (A function given another name, as `functools.wraps` gives it: a
+        // coroutine made of the run takes the name from it.)
+        (*act).lazy_renamed = renamed;
         crate::burst_stats::note_call(crate::burst_stats::CALL_LAZY_AWAIT);
         let cframe = &mut *callee;
         let stack = &mut cframe.stack;
@@ -25226,7 +25821,31 @@ unsafe fn lazy_await_done(
         let cframe = &mut *callee;
         let exit = send_pc + 1 + caller.code.instructions[send_pc].arg as usize;
         if !cst.lazy.is_null() {
+            // A callee of the body's that a raise left waits on the body's
+            // shell (see `InlineAct::back_for`): nothing else holds it, or
+            // the body registers.
+            let waits = match &(*cst.lazy).back_for {
+                None => false,
+                Some((departed, _)) if Rc::strong_count(departed) > 1 => true,
+                Some(_) => {
+                    drop((*cst.lazy).back_for.take());
+                    false
+                }
+            };
+            // (As does a traceback entry of its own that still lives: see
+            // `catch_pending`.)
+            let waits = waits
+                || (*cst.lazy)
+                    .pending_tb
+                    .as_ref()
+                    .is_some_and(crate::object::PendingTb::is_held);
+            if status == RAISED {
+                if let Some(r) = lazy_await_raise(st, start, send_pc, cst) {
+                    return r;
+                }
+            }
             if status == DIRECT_RET
+                && !waits
                 && cst.len == 1
                 && !cframe.locals.is_shared()
                 && !interp.countdown_out(2)
@@ -25237,6 +25856,9 @@ unsafe fn lazy_await_done(
                 // the body or needed its coroutine.
                 let v = cst.stack.read();
                 cframe.stack.set_len(0);
+                if (*cst.lazy).pending_tb.is_some() {
+                    drop((*cst.lazy).pending_tb.take());
+                }
                 interp.lazy_coro_finish(Box::from_raw(cst.lazy));
                 st.stack.add(start + 1).write(v);
                 caller.stack.set_len(start + 2);
@@ -25264,6 +25886,7 @@ unsafe fn lazy_await_done(
                 return AWAITED;
             }
             if status == DIRECT_YIELD
+                && !waits
                 && cst.len >= 1
                 && interp.exc_info_len() == (*cst.lazy).exc_depth
                 && !interp.countdown_out(2)
@@ -25343,7 +25966,8 @@ unsafe fn lazy_await_suspend(st: &mut State, start: usize, send_pc: usize, cst: 
         cframe.stack.set_len(cst.len - 1);
         cframe.agen_yielded_value = cframe.code.instructions[cst.pc].arg == 0;
         cframe.pc = cst.pc as u32 + 1;
-        let act = Box::from_raw(std::mem::replace(&mut cst.lazy, std::ptr::null_mut()));
+        let mut act = Box::from_raw(std::mem::replace(&mut cst.lazy, std::ptr::null_mut()));
+        drop(act.pending_tb.take());
         let coro = interp.lazy_coro_suspend(act);
         st.stack.add(start).write(coro);
         st.stack.add(start + 1).write(v);
@@ -25352,6 +25976,184 @@ unsafe fn lazy_await_suspend(st: &mut State, start: usize, send_pc: usize, cst: 
         interp.gil_countdown -= 1;
         st.len = start + 2;
         AWAIT_YIELDED
+    }
+}
+
+/// The exception of class `cls` at the `SEND` at `raise_pc`, the stack
+/// `len` deep, is the end of an `async for` over the iterator at the
+/// handler's depth: that iterator gone, as `END_ASYNC_FOR` leaves it. The
+/// stack's depth past that instruction, and its pc; `None` touched nothing.
+///
+/// # Safety
+///
+/// `st` is a live state, its first `len` slots initialized, and nothing
+/// observes frames.
+unsafe fn async_for_ends(
+    st: &State,
+    len: usize,
+    raise_pc: u32,
+    cls: &crate::types::TypeObject,
+) -> Option<(usize, u32)> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let code: &CodeObject = &(*st.frame).code;
+        let handler = crate::find_handler(&code.exception_table, raise_pc)?;
+        let depth = handler.depth as usize;
+        if code.instructions.get(handler.handler as usize)?.op != OpCode::EndAsyncFor
+            || depth == 0
+            || len < depth
+            || !cls.is_subclass_of(&crate::builtin_types::builtin_types().stop_async_iteration)
+            || !droppable(&*st.stack.add(depth - 1))
+        {
+            return None;
+        }
+        crate::release_run(st.stack.add(depth), len - depth);
+        crate::drop_hot_at(st.stack.add(depth - 1));
+        Some((depth - 1, handler.handler))
+    }
+}
+
+/// The end of a lazily awaited body that never registered and that an
+/// exception leaves, no handler of its own covering the raise, while
+/// nothing observes frames: unwound here, with no coroutine made, as
+/// `records::raise_unseen` unwinds a direct call's callee. The awaiting
+/// caller goes on past its clause when that can't observe the exception
+/// (see `Interpreter::blind_catch`), and otherwise has the raise at its
+/// `SEND` (`RAISED`), or the core loop does (`RELOAD`, a finalizer or a
+/// breaker being due). `None` touched nothing.
+///
+/// # Safety
+///
+/// As [`lazy_await_done`]'s, for a `RAISED` of the body in `cst`.
+#[inline(never)]
+unsafe fn lazy_await_raise(
+    st: &mut State,
+    start: usize,
+    send_pc: usize,
+    cst: &mut State,
+) -> Option<u32> {
+    // SAFETY: the caller's contract; the activation is the box that
+    // `lazy_await_run` leaked, freed once below.
+    unsafe {
+        let act = &mut *cst.lazy;
+        if !act.lazy_coro
+            || cst.gen_lazy
+            || !cst.inl_call.is_null()
+            || cst.inl_gone
+            || cst.wait_pc != usize::MAX
+            || !cst.fold.is_null()
+            || cst.pc == 0
+            || !st.inl_call.is_null()
+            || act.owns_cells
+            || crate::trace::any_observers_active()
+            || crate::monitor::unwinds()
+        {
+            return None;
+        }
+        let fr = &mut *cst.frame;
+        let interp = &mut *st.interp.cast_mut();
+        let raise_pc = cst.pc as u32 - 1;
+        let Some(crate::RuntimeError::PyException(exc)) = &cst.err else {
+            return None;
+        };
+        let Object::Instance(inst) = &exc.instance else {
+            return None;
+        };
+        let cls: *const crate::types::TypeObject = inst.cls_raw();
+        let pending_held = act
+            .pending_tb
+            .as_ref()
+            .is_some_and(crate::object::PendingTb::is_held);
+        // (A `StopIteration` leaves a coroutine as a `RuntimeError`; a
+        // re-raise leaves with an entry it has for this frame.)
+        if (exc.suppress_tb_once && !pending_held)
+            || fr.locals.is_shared()
+            || interp.exc_info_len() != act.exc_depth
+            || (*cls).is_subclass_of(&crate::builtin_types::builtin_types().stop_iteration)
+            || handled_at(&fr.code, raise_pc, cst.err.as_ref())
+        {
+            return None;
+        }
+        let caller = &mut *st.frame;
+        let sole = Rc::strong_count(inst) == 1;
+        // The caller's clause runs first, then what the unwinding, the
+        // clause's `POP_EXCEPT` and the traceback's end would have released
+        // goes in their order.
+        if sole && act.back_for.is_none() && !pending_held {
+            let caught = interp
+                .blind_catch(
+                    caller,
+                    st.locals,
+                    st.stack,
+                    start + 1,
+                    st.cap,
+                    send_pc as u32,
+                    &*cls,
+                )
+                .or_else(|| async_for_ends(st, start + 1, send_pc as u32, &*cls));
+            if let Some((len, end)) = caught {
+                let err = cst.err.take();
+                let n = std::mem::replace(&mut cst.len, 0);
+                fr.stack.set_len(0);
+                crate::release_run(cst.stack, n);
+                if let Some(crate::RuntimeError::PyException(mut exc)) = err {
+                    let instance = std::mem::replace(&mut exc.instance, Object::None);
+                    interp.release(instance);
+                }
+                interp.lazy_coro_finish(Box::from_raw(std::mem::replace(
+                    &mut cst.lazy,
+                    std::ptr::null_mut(),
+                )));
+                caller.stack.set_len(len);
+                st.len = len;
+                st.pc = end as usize + 1;
+                st.last = end as usize;
+                st.caught = true;
+                return Some(RAISED);
+            }
+        }
+        // Committed.
+        let Some(crate::RuntimeError::PyException(mut exc)) = cst.err.take() else {
+            std::hint::unreachable_unchecked()
+        };
+        let shell = interp.unwind_unseen(fr, &mut exc, raise_pc);
+        if let Some((departed, _)) = act.back_for.take() {
+            departed.depart(Some(&shell));
+        }
+        if let Some(pending) = act.pending_tb.take() {
+            if pending_held {
+                crate::object::PendingTb::adopt(pending, &shell);
+            }
+        }
+        // A re-raise's original raise offset is the frame's line (PEP 626;
+        // see `h_reraise`).
+        if let Some(orig) = fr.exc.as_mut().and_then(|e| e.pending_lasti.take()) {
+            shell
+                .lasti
+                .store(orig, std::sync::atomic::Ordering::Relaxed);
+        }
+        // (A coroutine's frame that is over has no caller.)
+        shell.depart(None);
+        drop(shell);
+        let n = std::mem::replace(&mut cst.len, 0);
+        fr.stack.set_len(0);
+        crate::release_run(cst.stack, n);
+        interp.lazy_coro_finish(Box::from_raw(std::mem::replace(
+            &mut cst.lazy,
+            std::ptr::null_mut(),
+        )));
+        let err = crate::RuntimeError::PyException(exc);
+        if (*st.maybe_dead).get() || crate::hot_gates::loop_gen() != st.snap_gen {
+            settle(st);
+            let sw = &mut *st.sw;
+            *sw.last = send_pc;
+            sw.pending = Some(crate::CoreExit::Stop(crate::LeafStop::Raised(err)));
+            return Some(RELOAD);
+        }
+        st.err = Some(err);
+        st.len = start + 1;
+        st.pc = send_pc + 1;
+        Some(RAISED)
     }
 }
 
@@ -26293,6 +27095,46 @@ unsafe extern "C" fn h_iter_dunder(
             return CALL_DECLINED;
         };
         dunder_call(st, pc, slot, 1, f, site, Some(records::MethodOp::Iter))
+    }
+}
+
+/// [`h_iter_dunder`] for the `GET_AWAITABLE` at `pc`, which
+/// [`h_await_iter`] declined: the class's Python `__await__` called
+/// directly, what it returned as the `await` drives it at `slot` (see
+/// `Interpreter::await_result`).
+unsafe extern "C" fn h_await_dunder(
+    st: *mut State,
+    pc: u64,
+    slot: u64,
+    site: *mut DirectSite,
+) -> u32 {
+    // SAFETY: as `h_iter_dunder`'s.
+    unsafe {
+        let st = &mut *st;
+        let (pc, slot) = (pc as usize, slot as usize);
+        // (The call takes the slot above the operand for the method.)
+        if st.sw.is_null() || slot + 2 > st.cap {
+            return CALL_DECLINED;
+        }
+        let at = st.stack.add(slot);
+        let Some(f) = Interpreter::await_dunder(&*at) else {
+            return CALL_DECLINED;
+        };
+        let r = dunder_call(st, pc, slot, 1, f, site, Some(records::MethodOp::Await));
+        if r == 0 {
+            // (Settled already if the core loop's delivery did: the same
+            // answer again.)
+            match (*st.interp.cast_mut()).await_result(at.read()) {
+                Ok(v) => at.write(v),
+                Err(e) => {
+                    st.len = slot;
+                    st.pc = pc + 1;
+                    st.err = Some(e);
+                    return RAISED;
+                }
+            }
+        }
+        r
     }
 }
 
@@ -27550,7 +28392,8 @@ unsafe extern "C" fn h_property(
         };
         // A frame's or code object's plain field, a live frame's line with
         // the running activation's own instruction.
-        if matches!(&*recv, Object::Frame(_) | Object::Code(_)) && (local != 0 || droppable(&*recv))
+        if matches!(&*recv, Object::Frame(_) | Object::Code(_) | Object::File(_))
+            && (local != 0 || droppable(&*recv))
         {
             let code = &*code;
             let running = ((*st.frame).locals.identity(), pc as u32);
@@ -29472,7 +30315,7 @@ unsafe fn spread_partial_pos(
         }
         let (func, all) =
             crate::stdlib::functools_mod::with_partial_call(inst, |func, stored, kw| {
-                if !kw.is_empty() || !partial_target_ok(func) {
+                if !kw.is_empty() {
                     return None;
                 }
                 let all = (!stored.is_empty()).then(|| {
@@ -29485,9 +30328,17 @@ unsafe fn spread_partial_pos(
             })?;
         let partial = base.add(start).replace(func);
         let spread = all.map(|all| base.add(start + 2).replace(all));
-        let r = match spread_leaf(st, start) {
-            Some(r) => Some(r),
-            None => spread_direct(st, pc, start, site),
+        let r = if partial_target_ok(&*base.add(start)) {
+            match spread_leaf(st, start) {
+                Some(r) => Some(r),
+                None => spread_direct(st, pc, start, site),
+            }
+        } else {
+            // (`partial(max, 1)`, `partial(re.sub, p, r)`'s builtin.)
+            match spread_native(st, pc, start) {
+                Some(r) => Some(r),
+                None => spread_other(st, pc, start),
+            }
         };
         match r {
             Some(r) => {
@@ -29758,6 +30609,57 @@ pub(crate) fn retire_code(code: Rc<CodeObject>) {
     if crate::sync::threads_started() {
         std::mem::forget(code);
     }
+}
+
+/// Whether a handler of `code` does anything with the exception `err`
+/// raised at `pc`. (A coroutine's or generator's whole body is under one
+/// that turns a `StopIteration` into a `RuntimeError`, PEP 479's, and sends
+/// any other on as it came.)
+fn handled_at(code: &CodeObject, pc: u32, err: Option<&crate::RuntimeError>) -> bool {
+    let Some(handler) = crate::find_handler(&code.exception_table, pc) else {
+        return false;
+    };
+    let at = handler.handler as usize;
+    if !matches!(code.instructions.plain().get(at..at + 2),
+        Some([a, b]) if a.op == OpCode::StopIterationError && b.op == OpCode::Reraise)
+        || crate::find_handler(&code.exception_table, at as u32 + 1).is_some()
+    {
+        return true;
+    }
+    !matches!(err, Some(crate::RuntimeError::PyException(exc))
+        if matches!(&exc.instance, Object::Instance(i) if !stops_iteration(i, code.is_async_generator)))
+}
+
+/// Whether the exception `inst` is a `StopIteration` or, for an async
+/// generator (`agen`), a `StopAsyncIteration`: what PEP 479's handler
+/// replaces.
+fn stops_iteration(inst: &Rc<crate::types::PyInstance>, agen: bool) -> bool {
+    let bt = crate::builtin_types::builtin_types();
+    let cls = inst.cls_raw();
+    cls.is_subclass_of(&bt.stop_iteration) || agen && cls.is_subclass_of(&bt.stop_async_iteration)
+}
+
+/// `STOPITERATION_ERROR` of the exception at `at`: `0` leaves it as it is,
+/// anything else is the core loop's (PEP 479's `RuntimeError`).
+unsafe extern "C" fn h_stop_iteration_error(at: *const Object, agen: u64) -> u32 {
+    // SAFETY: the code passes its initialized top slot.
+    match unsafe { &*at } {
+        Object::Instance(inst) if !stops_iteration(inst, agen != 0) => 0,
+        _ => 1,
+    }
+}
+
+/// Whether `st`'s activation runs lazily, and is one that an exception it
+/// raises or catches needn't register: a direct call's callee (its record's)
+/// or an awaited coroutine's body ([`lazy_await`]).
+///
+/// # Safety
+///
+/// `st` is a live state.
+#[inline(always)]
+unsafe fn runs_alone(st: &State) -> bool {
+    // SAFETY: the caller's contract; a generator's is a tagged record's.
+    !st.lazy.is_null() && !st.gen_lazy && (st.in_rec || unsafe { (*st.lazy).lazy_coro })
 }
 
 /// [`register_lazy`] when `st`'s activation runs lazily: before a helper
@@ -30995,6 +31897,15 @@ unsafe extern "C" fn h_call(
                 {
                     crate::release_run(base.add(start), 2);
                     base.add(start).write(Object::None);
+                    st.len = start + 1;
+                    return 0;
+                }
+                // `coro.__await__()`: the wrapper that holds it.
+                if b.name == ".u.gen_iter" && matches!(&*base.add(start + 1), Object::Coroutine(_))
+                {
+                    let it = crate::make_coroutine_wrapper(&*base.add(start + 1));
+                    crate::release_run(base.add(start), 2);
+                    base.add(start).write(it);
                     st.len = start + 1;
                     return 0;
                 }
@@ -35464,6 +36375,19 @@ unsafe extern "C" fn h_call_kw(st: *mut State, code: *const CodeObject, pc: u64,
             if let Object::Function(f) = &ops[0] {
                 let callee: &CodeObject = &*f.code.as_ptr();
                 if callee.is_generator || callee.is_coroutine || callee.is_async_generator {
+                    if callee.is_coroutine {
+                        // (An awaited one's body runs from here.)
+                        if let (Some(send_pc), Object::Tuple(names)) =
+                            (crate::await_send_after(code, pc), &ops[len - start - 1])
+                        {
+                            let head = (!matches!(&ops[1], Object::Unbound)).then(|| &ops[1]);
+                            let (args, values) = ops[2..len - start - 1].split_at(argc);
+                            let bind = LazyBind::Named(head, args, values, names);
+                            if let Some(r) = lazy_await_bound(st, send_pc, start, len, f, bind) {
+                                return r;
+                            }
+                        }
+                    }
                     let frame = &mut *st.frame;
                     frame.stack.set_len(len);
                     let interp = &mut *st.interp.cast_mut();
@@ -35775,23 +36699,6 @@ unsafe fn spread_function(
             site.retry -= 1;
             return None;
         }
-        if matches!(&*base.add(start + 2), Object::Generator(_)) {
-            // `f(*(g(a) for a in args))`: the generator drained into the
-            // tuple CPython's handler makes of it.
-            let frame = &mut *st.frame;
-            frame.stack.set_len(start + 4);
-            frame.pc = pc as u32;
-            settle(st);
-            let sw = &mut *st.sw;
-            *sw.last = st.last;
-            let interp = &mut *st.interp.cast_mut();
-            match interp.core_spread_tuple(sw, pc) {
-                Some(true) => {}
-                // It raised: the operands are gone, the raise pending.
-                Some(false) => return Some(RELOAD),
-                None => return None,
-            }
-        }
         let n = match &*base.add(start + 2) {
             Object::Tuple(t) => t.len(),
             Object::List(l) => l.try_borrow().ok()?.len(),
@@ -35831,6 +36738,55 @@ unsafe fn spread_function(
                 base.add(start + 3).write(Object::Unbound);
                 None
             }
+        }
+    }
+}
+
+/// The spread of the `CALL_FUNCTION_EX` at `pc` (its operands from `start`),
+/// neither a tuple nor a list, made the tuple that CPython's handler makes
+/// of it first: from a container's or a wrapped sequence's items where
+/// nothing runs, or by iterating it (`f(*(g(a) for a in args))`) with the
+/// activation published. `Some` when that raised, the operands gone; with
+/// `None` the operands are as they were or hold the tuple.
+///
+/// # Safety
+///
+/// As [`h_call_ex`]'s, with the four operands from `start`.
+#[inline(never)]
+unsafe fn spread_made_tuple(st: &mut State, pc: usize, start: usize) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let at = st.stack.add(start + 2);
+        if !matches!(&*st.stack.add(start + 1), Object::Unbound)
+            || !Interpreter::spreads_by_iter(&*at)
+        {
+            return None;
+        }
+        // (One whose release here frees nothing that runs code.)
+        if droppable(&*at) {
+            let made = match &*at {
+                v @ Object::Instance(_) => match (*st.interp).wrapped_sequence(v) {
+                    Some(Object::List(l)) => l.peek().map(|xs| Object::new_tuple(xs.clone())),
+                    r => r,
+                },
+                v => crate::seqiter::plain_contents(v).map(Object::new_tuple),
+            };
+            if let Some(t) = made {
+                crate::drop_hot(std::mem::replace(&mut *at, t));
+                return None;
+            }
+        }
+        let frame = &mut *st.frame;
+        frame.stack.set_len(start + 4);
+        frame.pc = pc as u32;
+        settle(st);
+        let sw = &mut *st.sw;
+        *sw.last = st.last;
+        let interp = &mut *st.interp.cast_mut();
+        match interp.core_spread_tuple(sw, pc) {
+            // It raised: the operands are gone, the raise pending.
+            Some(false) => Some(RELOAD),
+            _ => None,
         }
     }
 }
@@ -36114,6 +37070,182 @@ unsafe fn spread_native(st: &mut State, pc: usize, start: usize) -> Option<u32> 
     }
 }
 
+/// Whether [`spread_other`] may know how to call `callee`.
+#[inline(always)]
+fn other_callee(callee: &Object) -> bool {
+    match callee {
+        Object::Instance(_) | Object::Type(_) => true,
+        Object::Builtin(b) => b.binds_instance,
+        _ => false,
+    }
+}
+
+/// The `CALL_FUNCTION_EX` at `pc` (its operands from `start`, the frame not
+/// yet synced) over an exact tuple or list, with no `**` mapping or an
+/// empty one, of a native callee that [`spread_native`] doesn't take: a
+/// builtin type's method called unbound (`str.upper`, its receiver the
+/// first item), an instance whose class's `__call__` is native
+/// (`operator.itemgetter(0)`, a `functools.partial`), an enum class over
+/// a member's value, a class with a native constructor, or a builtin type
+/// whose construction may run code (`str(obj)`). The items spread over the
+/// call's operands and it runs as a `CALL` of them would: a leaf half in
+/// place, else the body ([`native_body_here`]). A decorator's
+/// `return fn(*args, **kwargs)` over one of these left compiled code for
+/// the dispatch, at 3 to 9 times CPython's instructions. `None`, with the
+/// operands as they were, when the call doesn't qualify.
+///
+/// # Safety
+///
+/// As [`h_call_ex`]'s, `st.sw` set.
+#[inline(never)]
+unsafe fn spread_other(st: &mut State, pc: usize, start: usize) -> Option<u32> {
+    use crate::LeafKind;
+    // SAFETY: the caller's contract: four initialized operand slots, and
+    // room up to `st.cap`.
+    unsafe {
+        let base = st.stack;
+        if !matches!(&*base.add(start + 1), Object::Unbound) || crate::trace::any_observers_active()
+        {
+            return None;
+        }
+        match &*base.add(start + 3) {
+            Object::Unbound => {}
+            Object::Dict(d) if d.peek().is_some_and(|d| d.is_empty()) => {}
+            _ => return None,
+        }
+        let n = match &*base.add(start + 2) {
+            Object::Tuple(t) => t.len(),
+            Object::List(l) => l.peek()?.len(),
+            _ => return None,
+        };
+        let len = start + 2 + n;
+        if len > st.cap {
+            return None;
+        }
+        // The callee and what fills the self slot, as a `CALL`'s operands
+        // name them (`core_instance_callee`).
+        let (callee, this) = match &*base.add(start) {
+            inst @ Object::Instance(i) => (
+                Object::Builtin(Interpreter::instance_call_native(i)?),
+                inst.clone(),
+            ),
+            b @ Object::Builtin(f) if f.binds_instance && n > 0 => (b.clone(), Object::Unbound),
+            t @ Object::Type(ty) => {
+                let bt = crate::builtin_types::builtin_types();
+                // (`super()` and a class made by `type(name, bases, ns)`
+                // read the calling frame.)
+                if Rc::ptr_eq(ty, &bt.super_) || (Rc::ptr_eq(ty, &bt.type_) && n != 1) {
+                    return None;
+                }
+                // (A plain class's call is `spread_ctor`'s.)
+                if !ty.flags.is_builtin && Interpreter::plain_metaclass(ty) {
+                    return None;
+                }
+                (t.clone(), Object::Unbound)
+            }
+            _ => return None,
+        };
+        let first = if matches!(this, Object::Unbound) {
+            start + 2
+        } else {
+            start + 1
+        };
+        let callable = base.add(start).replace(callee);
+        base.add(start + 1).write(this);
+        let spread = base.add(start + 2).read();
+        let mapping = base.add(start + 3).read();
+        let items: &[Object] = match &spread {
+            Object::Tuple(t) => t,
+            Object::List(l) => &(*l.as_ptr()),
+            _ => unreachable!("checked above"),
+        };
+        for (k, v) in items.iter().enumerate() {
+            base.add(start + 2 + k).write(crate::clone_hot(v));
+        }
+        let interp = &mut *st.interp.cast_mut();
+        let args = std::slice::from_raw_parts(base.add(first), len - first);
+        // A half that runs no Python code, else how the body is reached.
+        let mut body: Option<(*const crate::object::BuiltinFn, bool)> = None;
+        let r = match &*base.add(start) {
+            Object::Builtin(b) => {
+                let r = match interp.leaf_call_kind(b) {
+                    Some(LeafKind::Fast(f)) => f(args),
+                    Some(LeafKind::Isinstance) => Interpreter::core_isinstance(args),
+                    Some(LeafKind::Opaque) => Some((b.call)(args)),
+                    Some(k) if k.runs_in_core() || matches!(k, LeafKind::ObjectNew) => {
+                        interp.leaf_builtin_call(k, b, args)
+                    }
+                    _ => None,
+                };
+                if r.is_none() {
+                    body = operator_call(b)
+                        .then_some(true)
+                        .or_else(|| {
+                            let recv = args.first()?;
+                            Interpreter::builtin_lane_of(b, Some(recv))
+                                .filter(|via| crate::lane_recv_ok(b, recv, *via))
+                        })
+                        .map(|via| (Rc::as_ptr(b), via));
+                }
+                r
+            }
+            Object::Type(t) if t.flags.is_builtin => {
+                body = Some((std::ptr::null(), true));
+                interp.leaf_type_call_released(t, args).map(Ok)
+            }
+            _ => {
+                let ops = std::slice::from_raw_parts(base.add(start), len - start);
+                Interpreter::core_native_ctor_kw(ops, n, false).map(Ok)
+            }
+        };
+        if let Some(r) = r {
+            crate::release_operands(interp, base.add(start), len - start);
+            interp.release(spread);
+            interp.release(mapping);
+            interp.release(callable);
+            return Some(match r {
+                Ok(v) => {
+                    base.add(start).write(v);
+                    st.len = start + 1;
+                    0
+                }
+                Err(e) => {
+                    st.len = start;
+                    st.pc = pc + 1;
+                    st.err = Some(e);
+                    RAISED
+                }
+            });
+        }
+        let Some((f, via_call)) = body else {
+            // Declined: the operands as they were.
+            for k in start + 1..len {
+                drop(base.add(k).read());
+            }
+            base.add(start + 1).write(Object::Unbound);
+            base.add(start + 2).write(spread);
+            base.add(start + 3).write(mapping);
+            drop(base.add(start).replace(callable));
+            return None;
+        };
+        let r = native_body_here(st, pc, start, len, f, via_call);
+        let interp = &mut *st.interp.cast_mut();
+        interp.release(spread);
+        interp.release(mapping);
+        interp.release(callable);
+        Some(r)
+    }
+}
+
+/// Whether `b` is the native `__call__` of an `operator` getter or caller,
+/// or of `functools.partial`, whose body the dispatch reaches by name.
+fn operator_call(b: &crate::object::BuiltinFn) -> bool {
+    matches!(
+        b.name,
+        ".itemgetter.__call__" | ".attrgetter.__call__" | ".methodcaller.__call__"
+    ) || crate::stdlib::functools_mod::is_partial_call(b)
+}
+
 /// Whether the running frame's operand stack moved (a lane that spread a
 /// call's arguments over it grew it past its room), the state's view of it
 /// refreshed: the compiled code, which loaded the stack's address on entry,
@@ -36167,6 +37299,12 @@ unsafe extern "C" fn h_call_ex(
                 }
             }
         }
+        // Anything else that iterates: the tuple of its items.
+        if !matches!(&*items, Object::Tuple(_) | Object::List(_)) {
+            if let Some(r) = spread_made_tuple(st, pc, start) {
+                return r;
+            }
+        }
         // A `functools.lru_cache` wrapper's cache hit over a tuple or list
         // and no keywords (`_shadowed_dict_from_weakref_mro_tuple(*refs)`
         // in `inspect`), in place; a miss leaves it to the paths below.
@@ -36198,6 +37336,14 @@ unsafe extern "C" fn h_call_ex(
                 return r;
             }
         }
+        // A native callee of another kind (`str.upper`, an `itemgetter`, an
+        // enum over a value): as a `CALL` of the items runs it.
+        let other = other_callee(&*st.stack.add(start));
+        if other && !crate::stdlib::functools_mod::is_partial_exact(&*st.stack.add(start)) {
+            if let Some(r) = spread_other(st, pc, start) {
+                return r;
+            }
+        }
         // An instance with a Python `__call__`, or a partial whose keywords
         // and the call's own meet: the function it stands for.
         if matches!(&*st.stack.add(start), Object::Instance(_) | Object::Type(_)) {
@@ -36221,6 +37367,13 @@ unsafe extern "C" fn h_call_ex(
                 if let Some(r) = ex_kw_direct(st, pc, start, start + 2, kw, true) {
                     return r;
                 }
+            }
+        }
+        // A coroutine function's that is awaited: its body run from here.
+        if coroutine_callee(st.stack.add(start)) {
+            let kw = st.stack.add(start + 3);
+            if let Some(r) = lazy_await_spread(st, pc, start, len, kw) {
+                return r;
             }
         }
         // A plain function's call over a tuple or list: a direct call.
@@ -36253,6 +37406,12 @@ unsafe extern "C" fn h_call_ex(
         // A builtin's: as a `CALL` of the items runs it.
         if let Some(r) = spread_native(st, pc, start) {
             return r;
+        }
+        // (A partial the lanes above left: its native `__call__`.)
+        if crate::stdlib::functools_mod::is_partial_exact(&*st.stack.add(start)) {
+            if let Some(r) = spread_other(st, pc, start) {
+                return r;
+            }
         }
         let frame = &mut *st.frame;
         frame.stack.set_len(len);
@@ -36662,6 +37821,33 @@ unsafe fn call_ex_general(st: &mut State, pc: usize, start: usize) -> u32 {
     }
 }
 
+/// The call's own copy of the mapping `d` it forwards (a `dict` with string
+/// keys, as the merge copies it), or no mapping for an empty one. `None`
+/// when a copy can't be made here.
+///
+/// # Safety
+///
+/// GIL-serialized; nothing here runs code.
+unsafe fn forwarded_copy(d: &crate::sync::RefCell<crate::object::DictData>) -> Option<Object> {
+    // SAFETY: the caller's contract: a read that ends with the copy.
+    let src = unsafe { d.peek() }?;
+    if src.is_empty() {
+        return Some(Object::Unbound);
+    }
+    if crate::capi_watchers::dicts_active()
+        || crate::stdlib::tracemalloc_real::is_tracking()
+        || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
+        || crate::gc_trace::auto_collect_due()
+        || !src.keys().all(|k| matches!(k.0, Object::Str(_)))
+    {
+        return None;
+    }
+    let mut data = crate::object::DictData::default();
+    let map: &mut crate::object::DictMap = &mut data;
+    *map = src.clone_with_room(5usize.saturating_sub(src.len()));
+    Some(crate::gc_trace::built_dict(data))
+}
+
 /// [`h_call_forward`] for keywords a closure captured (see
 /// `forward_deref_shape`): the `CALL_FUNCTION_EX` three on over no
 /// keywords (the cell's mapping empty) or the call's own copy of the
@@ -36694,24 +37880,8 @@ unsafe fn forward_deref_call(
         let Some(Object::Dict(d)) = frame.cells.get(i).and_then(|c| c.peek()) else {
             return CALL_DECLINED;
         };
-        let Some(src) = d.peek() else {
+        let Some(kw) = forwarded_copy(d) else {
             return CALL_DECLINED;
-        };
-        let kw = if src.is_empty() {
-            Object::Unbound
-        } else {
-            if crate::capi_watchers::dicts_active()
-                || crate::stdlib::tracemalloc_real::is_tracking()
-                || crate::stdlib::testinternalcapi_mod::reftrace_print_active()
-                || crate::gc_trace::auto_collect_due()
-                || !src.keys().all(|k| matches!(k.0, Object::Str(_)))
-            {
-                return CALL_DECLINED;
-            }
-            let mut data = crate::object::DictData::default();
-            let map: &mut crate::object::DictMap = &mut data;
-            *map = src.clone_with_room(5usize.saturating_sub(src.len()));
-            crate::gc_trace::built_dict(data)
         };
         st.stack.add(len).write(kw);
         let r = h_call_ex(st, code, pc as u64 + 3, len as u64 + 1, site);
@@ -37145,20 +38315,29 @@ unsafe extern "C" fn h_call_forward(
                 return r;
             }
         }
+        // A coroutine function's that is awaited (an `async` decorator's
+        // `return await f(*args, **kwargs)`).
+        if let (Some(at), true) = (kw, coroutine_callee(st.stack.add(start))) {
+            if let Some(r) = lazy_await_spread(st, pc + 3, start, len, at) {
+                return r;
+            }
+        }
         if len < st.cap
             && kw.is_some_and(
                 |at| matches!(&*at, Object::Dict(d) if d.try_borrow().is_ok_and(|d| d.is_empty())),
             )
         {
             st.stack.add(len).write(Object::Unbound);
+            // Any callee but a function, a bound method or a plain
+            // builtin: the call's own helper knows its lanes.
+            if other_callee(&*st.stack.add(start)) {
+                return h_call_ex(st, code, pc as u64 + 3, len as u64 + 1, site);
+            }
             // (A builtin's first, as `h_call_ex` takes it.)
             if native_callee(&*st.stack.add(start)) {
                 if let Some(r) = spread_native(st, pc + 3, start) {
                     return r;
                 }
-            }
-            if let Some(r) = spread_lru(st, pc + 3, start) {
-                return r;
             }
             // (A warm leaf the items fill, evaluated in place, as
             // `h_call_ex` runs `fn(*args)`.)
@@ -37182,9 +38361,6 @@ unsafe extern "C" fn h_call_forward(
                     return r;
                 }
             }
-            if let Some(r) = spread_partial(st, pc + 3, start) {
-                return r;
-            }
             if let Some(r) = spread_native(st, pc + 3, start) {
                 return r;
             }
@@ -37201,6 +38377,19 @@ unsafe extern "C" fn h_call_forward(
             // `Interpreter::try_leaf_call_ex`), which runs on the frame and
             // keeps a lazily running activation lazy.
             if let Some((at, Object::Dict(d))) = kw.map(|at| (at, &*at)) {
+                let callee = &*st.stack.add(start);
+                if crate::stdlib::functools_mod::is_partial_exact(callee) {
+                    // A partial's keywords and the call's meet in the
+                    // call's own copy of the mapping.
+                    if let Some(own) = forwarded_copy(d) {
+                        st.stack.add(len).write(own);
+                        return h_call_ex(st, code, pc as u64 + 3, len as u64 + 1, site);
+                    }
+                } else if matches!(callee, Object::Instance(_) | Object::Type(_)) {
+                    // (An instance's Python `__call__`, or a metaclass's.)
+                    st.stack.add(len).write(Object::Unbound);
+                    expand_callee(st, start);
+                }
                 // A compiled callee (or a plain class's `__init__`): bound
                 // from `kwargs` itself and run directly.
                 let r = if matches!(&*st.stack.add(start), Object::Type(_)) {
@@ -38634,9 +39823,7 @@ unsafe extern "C" fn h_reraise(st: *mut State, pc: u64, len: u64, k: u64) -> u32
             // frame: a handler here takes it, and so does the shell its
             // unwinding or registration gives it (`records::raise_unseen`,
             // `Interpreter::resolve_pending_tb`).
-            let lazy = !st.lazy.is_null()
-                && st.in_rec
-                && !st.gen_lazy
+            let lazy = runs_alone(st)
                 && st.inl_call.is_null()
                 && st.wait_pc == usize::MAX
                 && st.fold.is_null();
@@ -38783,13 +39970,10 @@ unsafe extern "C" fn h_catch(st: *mut State) -> u32 {
         // raise: its call's end unwinds it as it stands (see
         // `records::raise_unseen`).
         let leaves = |st: &State| {
-            !st.lazy.is_null()
-                && st.in_rec
-                && !st.gen_lazy
+            runs_alone(st)
                 && st.inl_call.is_null()
                 && st.pc != 0
-                && crate::find_handler(&(&*st.frame).code.exception_table, st.pc as u32 - 1)
-                    .is_none()
+                && !handled_at(&(&*st.frame).code, st.pc as u32 - 1, st.err.as_ref())
         };
         if leaves(st) {
             return RAISED;
@@ -38832,9 +40016,7 @@ unsafe extern "C" fn h_catch(st: *mut State) -> u32 {
             }
         }
         // A record's callee that runs lazily catches without registering.
-        if !st.lazy.is_null()
-            && st.in_rec
-            && !st.gen_lazy
+        if runs_alone(st)
             && st.inl_call.is_null()
             && st.wait_pc == usize::MAX
             && st.fold.is_null()
@@ -38905,7 +40087,9 @@ unsafe fn pending_entry(st: &mut State, line: u32, raise_pc: u32) -> crate::obje
         };
         // The record's return goes through its rare fields from here (see
         // `records::DirectRec::extra_allows_clean`).
-        records::mark_rare(st);
+        if st.in_rec {
+            records::mark_rare(st);
+        }
         crate::object::PyTraceback::new_pending(pending, line, raise_pc)
     }
 }
@@ -38970,13 +40154,10 @@ unsafe fn catch_seen(st: &mut State, exc: Object, again: &mut bool) -> Result<()
             }
             if !ready {
                 if lazy {
-                    let act = &*st.lazy;
-                    if !st.in_rec
-                        || st.gen_lazy
+                    if !runs_alone(st)
                         || st.wait_pc != usize::MAX
                         || !st.fold.is_null()
-                        || act.lazy_coro
-                        || act.chain.is_some()
+                        || (*st.lazy).chain.is_some()
                         || frame.py_frame.is_some()
                     {
                         break;
@@ -39094,11 +40275,7 @@ unsafe fn catch_pending(
     unsafe {
         let frame = &mut *st.frame;
         let act = &mut *st.lazy;
-        if act.lazy_coro
-            || act.chain.is_some()
-            || frame.py_frame.is_some()
-            || crate::trace::any_observers_active()
-        {
+        if act.chain.is_some() || frame.py_frame.is_some() || crate::trace::any_observers_active() {
             return Err(err);
         }
         let crate::RuntimeError::PyException(mut exc) = err else {
@@ -41404,7 +42581,7 @@ fn native_at(code: &CodeObject, pc: usize) -> bool {
         OpCode::Reraise | OpCode::WithExceptStart => true,
         // An `async for`'s step (`h_anext`), start and end.
         OpCode::GetAnext => crate::anext_send_exit(code, pc).is_some(),
-        OpCode::GetAiter | OpCode::EndAsyncFor => true,
+        OpCode::GetAiter | OpCode::EndAsyncFor | OpCode::StopIterationError => true,
         // A module global's store (`h_store_global`).
         OpCode::StoreGlobal => true,
         // A module scope's names (`h_global`, `h_store_name`).
@@ -42251,6 +43428,41 @@ impl<'a> Lower<'a> {
             pc,
         });
         block
+    }
+
+    /// After an operand's own helper returned `r`: on anything but `0`,
+    /// `helper` (as [`h_iter_dunder`]) calls the operand's method directly
+    /// (it can raise or switch), leaving at `out` when it declines. The
+    /// block returned, not yet switched to, goes on with the result at
+    /// stack slot `s`.
+    fn dunder_or_out(&mut self, pc: usize, s: usize, r: Value, out: Block, helper: usize) -> Block {
+        let dunder = self.b.create_block();
+        let ok = self.b.create_block();
+        self.b.ins().brif(r, dunder, &[], ok, &[]);
+        self.b.switch_to_block(dunder);
+        let site: Box<DirectSite> = Box::default();
+        let site_at = self
+            .b
+            .ins()
+            .iconst(self.ptr, std::ptr::from_ref::<DirectSite>(&site) as i64);
+        self.direct_sites.push(site);
+        let pcv = self.b.ins().iconst(types::I64, pc as i64);
+        let slotv = self.b.ins().iconst(types::I64, s as i64);
+        let d = self
+            .call(helper, &[self.st, pcv, slotv, site_at], true)
+            .expect("returns");
+        let other = self.b.create_block();
+        self.b.ins().brif(d, other, &[], ok, &[]);
+        self.b.switch_to_block(other);
+        let declined = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::Equal, d, i64::from(CALL_DECLINED));
+        let leave = self.b.create_block();
+        self.b.ins().brif(declined, out, &[], leave, &[]);
+        self.b.switch_to_block(leave);
+        self.leave(d);
+        ok
     }
 
     /// Return a helper's status `r` from the native code, a raise first
@@ -43547,36 +44759,7 @@ impl<'a> Lower<'a> {
                 let raisable =
                     !self.inlining() && self.vs.iter().all(|i| matches!(i, Item::Mem(_)));
                 if raisable && crate::instance_site(self.ext, pc) {
-                    let dunder = self.b.create_block();
-                    let ok = self.b.create_block();
-                    self.b.ins().brif(r, dunder, &[], ok, &[]);
-                    self.b.switch_to_block(dunder);
-                    let site: Box<DirectSite> = Box::default();
-                    let site_at = self
-                        .b
-                        .ins()
-                        .iconst(self.ptr, std::ptr::from_ref::<DirectSite>(&site) as i64);
-                    self.direct_sites.push(site);
-                    let pcv = self.b.ins().iconst(types::I64, pc as i64);
-                    let slotv = self.b.ins().iconst(types::I64, s as i64);
-                    let d = self
-                        .call(
-                            h_iter_dunder as *const () as usize,
-                            &[self.st, pcv, slotv, site_at],
-                            true,
-                        )
-                        .expect("returns");
-                    let other = self.b.create_block();
-                    self.b.ins().brif(d, other, &[], ok, &[]);
-                    self.b.switch_to_block(other);
-                    let declined = self
-                        .b
-                        .ins()
-                        .icmp_imm(IntCC::Equal, d, i64::from(CALL_DECLINED));
-                    let leave = self.b.create_block();
-                    self.b.ins().brif(declined, out, &[], leave, &[]);
-                    self.b.switch_to_block(leave);
-                    self.leave(d);
+                    let ok = self.dunder_or_out(pc, s, r, out, h_iter_dunder as *const () as usize);
                     self.b.switch_to_block(ok);
                 } else {
                     self.branch_out(r, out);
@@ -43603,7 +44786,18 @@ impl<'a> Lower<'a> {
                     .call(h_await_iter as *const () as usize, &[self.st, at, k], true)
                     .expect("returns");
                 let out = self.exit_with(pc, &[], INTERP);
-                self.branch_out(r, out);
+                // An instance whose class's `__await__` is a Python function
+                // that isn't a generator's: called directly.
+                if ins.op == OpCode::GetAwaitable
+                    && !self.inlining()
+                    && self.vs.iter().all(|i| matches!(i, Item::Mem(_)))
+                {
+                    let ok =
+                        self.dunder_or_out(pc, s, r, out, h_await_dunder as *const () as usize);
+                    self.b.switch_to_block(ok);
+                } else {
+                    self.branch_out(r, out);
+                }
                 // (A replaced instance's release may queue a finalizer.)
                 self.set_last(pc);
                 self.check_released(pc + 1);
@@ -43721,6 +44915,23 @@ impl<'a> Lower<'a> {
                 let at = self.slot_addr(self.depth - 1);
                 let r = self
                     .call(h_get_aiter as *const () as usize, &[self.st, at], true)
+                    .expect("returns");
+                let out = self.exit_with(pc, &[], INTERP);
+                self.branch_out(r, out);
+                self.set_last(pc);
+                true
+            }
+            OpCode::StopIterationError if self.depth >= 1 && !self.inlining() => {
+                let s = self.top_to_mem();
+                let at = self.slot_addr(s);
+                let agen = i64::from(self.code.is_async_generator);
+                let agen = self.b.ins().iconst(types::I64, agen);
+                let r = self
+                    .call(
+                        h_stop_iteration_error as *const () as usize,
+                        &[at, agen],
+                        true,
+                    )
                     .expect("returns");
                 let out = self.exit_with(pc, &[], INTERP);
                 self.branch_out(r, out);
@@ -50483,22 +51694,14 @@ impl<'a> Lower<'a> {
         Some((helper, at))
     }
 
-    /// After a `CALL`'s helper returned `r`: the result in place on `0`
-    /// (the callee and `argc` operands gone), the core loop's on anything
-    /// else.
-    fn called(&mut self, pc: usize, argc: usize, r: Value) -> bool {
-        let out = self.exit_with(pc, &[], INTERP);
-        let ran = self.b.create_block();
-        let other = self.b.create_block();
-        self.b.ins().brif(r, other, &[], ran, &[]);
-        // Raised or switched: the core loop takes it from the state.
-        self.b.switch_to_block(other);
+    /// The statuses of the call at `pc` (its operands from `start`, `r` its
+    /// helper's answer) that only an awaited one gives.
+    fn await_statuses(&mut self, pc: usize, start: usize, r: Value) {
         // `await f(...)` of a coroutine function: a coroutine the call
         // started and that returned goes on at the await's `END_SEND`
         // (see `gen_call_done`).
         if let Some(send_pc) = crate::await_send_after(self.code, pc) {
             let exit = send_pc + 1 + self.code.instructions[send_pc].arg as usize;
-            let start = self.depth - argc - 2;
             if self.depths.get(exit).copied() == Some(start as i64 + 2) {
                 let awaited = self.b.create_block();
                 let rest = self.b.create_block();
@@ -50529,6 +51732,19 @@ impl<'a> Lower<'a> {
                 self.b.switch_to_block(rest);
             }
         }
+    }
+
+    /// After a `CALL`'s helper returned `r`: the result in place on `0`
+    /// (the callee and `argc` operands gone), the core loop's on anything
+    /// else.
+    fn called(&mut self, pc: usize, argc: usize, r: Value) -> bool {
+        let out = self.exit_with(pc, &[], INTERP);
+        let ran = self.b.create_block();
+        let other = self.b.create_block();
+        self.b.ins().brif(r, other, &[], ran, &[]);
+        // Raised or switched: the core loop takes it from the state.
+        self.b.switch_to_block(other);
+        self.await_statuses(pc, self.depth - argc - 2, r);
         let declined = self
             .b
             .ins()
@@ -50649,6 +51865,7 @@ impl<'a> Lower<'a> {
         let other = self.b.create_block();
         self.b.ins().brif(r, other, &[], ran, &[]);
         self.b.switch_to_block(other);
+        self.await_statuses(pc, start, r);
         let declined = self
             .b
             .ins()
@@ -50702,6 +51919,7 @@ impl<'a> Lower<'a> {
         let other = self.b.create_block();
         self.b.ins().brif(r, other, &[], ran, &[]);
         self.b.switch_to_block(other);
+        self.await_statuses(pc + 3, (after as usize).saturating_sub(1), r);
         let declined = self
             .b
             .ins()
@@ -50749,6 +51967,7 @@ impl<'a> Lower<'a> {
         let other = self.b.create_block();
         self.b.ins().brif(r, other, &[], ran, &[]);
         self.b.switch_to_block(other);
+        self.await_statuses(pc, (after as usize).saturating_sub(1), r);
         let declined = self
             .b
             .ins()

@@ -40,7 +40,7 @@ fn items_quiet(items: &[Object]) -> bool {
 
 /// Whether `cur` has no item left, and the step that finds that out runs
 /// no code, whatever it lets go of.
-fn ends_quietly(cur: &PyIterator) -> bool {
+pub(crate) fn ends_quietly(cur: &PyIterator) -> bool {
     match cur {
         PyIterator::List {
             items,
@@ -71,6 +71,15 @@ fn ends_quietly(cur: &PyIterator) -> bool {
         }
         PyIterator::Range { .. } | PyIterator::Str { .. } | PyIterator::Bytes { .. } => {
             cur.plain_at_end()
+        }
+        // (A subclass's instance that something else holds too.)
+        PyIterator::KeepAlive { inner, owner } => {
+            owner.as_ref().is_none_or(|o| {
+                o.strong_word().is_some_and(|w| {
+                    // SAFETY: a counted variant's word, live while `o` is.
+                    unsafe { &*w }.load(std::sync::atomic::Ordering::Relaxed) > 1
+                })
+            }) && unsafe { inner.peek() }.is_some_and(ends_quietly)
         }
         _ => false,
     }
@@ -304,7 +313,10 @@ pub(super) fn steps_whole(it: &Object) -> bool {
     match it {
         Object::LazyIter(_) => true,
         Object::Iter(c) => super::taken_whole(c),
-        Object::Instance(_) => steps_quietly(it),
+        Object::Instance(inst) => {
+            steps_quietly(it)
+                || (!inst.cls_raw().flags.is_builtin && Interpreter::steps_by_leaf(inst))
+        }
         _ => false,
     }
 }
@@ -333,7 +345,14 @@ impl Interpreter {
                 r => r,
             },
             Object::LazyIter(l) => self.nested_core_next(l),
-            Object::Instance(inst) => instance_step(inst),
+            Object::Instance(inst) => match instance_step(inst) {
+                // (A Python `__next__` that evaluates frameless; an end that
+                // would store is the full call's.)
+                None if !(inst.cls_raw().flags.is_builtin || steps_quietly(it)) => {
+                    self.leaf_python_step_with(it, inst, false)
+                }
+                r => r,
+            },
             _ => None,
         }
     }

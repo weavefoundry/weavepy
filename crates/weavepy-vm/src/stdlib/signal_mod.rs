@@ -85,10 +85,95 @@ pub fn set_vm_main_thread() {
     // types already coincide.
     let bits = unsafe { libc::pthread_self() } as usize;
     VM_MAIN_PTHREAD.store(bits as i64, Ordering::Release);
+    note_main_mask();
+}
+
+/// The signals below 64 that the VM main thread blocks, a bit each, as of
+/// its last change of its mask here.
+#[cfg(unix)]
+static MAIN_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The signals on their way from the thread that the kernel gave them to
+/// (see [`pass_to_main`]).
+#[cfg(unix)]
+static PASSED: [AtomicBool; TRIP_SLOTS] = [const { AtomicBool::new(false) }; TRIP_SLOTS];
+
+/// The calling thread, the VM's main one, has the signal mask that
+/// [`MAIN_BLOCKS`] records.
+#[cfg(unix)]
+fn note_main_mask() {
+    // SAFETY: only reads the mask, into a set of its own.
+    let blocks = unsafe {
+        let mut now: libc::sigset_t = std::mem::zeroed();
+        libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &raw mut now);
+        (1..64).fold(0_u64, |bits, sig| {
+            bits | u64::from(libc::sigismember(&raw const now, sig) == 1) << sig
+        })
+    };
+    MAIN_BLOCKS.store(blocks, Ordering::Release);
+}
+
+/// The kernel gave a signal for the process to a thread that isn't the VM's
+/// main one, as it may give one to any thread that doesn't block it (a
+/// worker's, or one of the pool's at rest): the main thread, which could be
+/// asleep in the call that the signal is to interrupt, gets it too, unless
+/// it blocks it. (CPython's main thread is the process's first, which the
+/// kernel tries first.)
+#[cfg(unix)]
+fn pass_to_main(sig: usize) {
+    let main = VM_MAIN_PTHREAD.load(Ordering::Acquire);
+    // SAFETY: async-signal-safe calls; the main thread outlives the others
+    // (a forked child's is set anew before it runs on).
+    unsafe {
+        if main != 0
+            && main != libc::pthread_self() as usize as i64
+            && sig < 64
+            && MAIN_BLOCKS.load(Ordering::Acquire) >> sig & 1 == 0
+            && !PASSED[sig].swap(true, Ordering::AcqRel)
+        {
+            libc::pthread_kill(main as usize as libc::pthread_t, sig as libc::c_int);
+        }
+    }
+}
+
+/// Whether this signal, `sig` on the calling thread, is the main thread's
+/// copy of one that [`pass_to_main`] passed on, which is counted already.
+#[cfg(unix)]
+fn is_passed_copy(sig: usize) -> bool {
+    // SAFETY: async-signal-safe.
+    let here = unsafe { libc::pthread_self() } as usize as i64;
+    here == VM_MAIN_PTHREAD.load(Ordering::Acquire) && PASSED[sig].swap(false, Ordering::AcqRel)
+}
+
+/// Where the calling thread's `errno` is.
+#[cfg(unix)]
+fn errno_at() -> *mut libc::c_int {
+    // SAFETY: always valid for the calling thread.
+    unsafe {
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        return libc::__error();
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd")))]
+        return libc::__errno_location();
+    }
 }
 
 #[cfg(not(unix))]
 pub fn set_vm_main_thread() {}
+
+/// The calling thread, alone in a forked child, is its main one, and no
+/// signal is on its way to it (see [`pass_to_main`]).
+#[cfg(unix)]
+pub fn main_after_fork() {
+    for passed in &PASSED {
+        passed.store(false, Ordering::Release);
+    }
+    if VM_MAIN_PTHREAD.load(Ordering::Acquire) != 0 {
+        set_vm_main_thread();
+    }
+}
+
+#[cfg(not(unix))]
+pub fn main_after_fork() {}
 
 /// Deliver `sig` to the VM main thread via `pthread_kill`, reproducing a
 /// single-threaded process's `kill(getpid(), sig)`. Returns the raw
@@ -171,11 +256,18 @@ enum OsDisposition {
 #[cfg(unix)]
 extern "C" fn handler_trampoline(signum: libc::c_int) {
     let s = signum as i32;
+    // What it interrupts keeps its `errno`.
+    // SAFETY: the calling thread's own.
+    let errno = unsafe { errno_at().read() };
     if s >= 1 && (s as usize) < TRIP_SLOTS {
+        if is_passed_copy(s as usize) {
+            return;
+        }
         TRIPPED[s as usize].store(true, Ordering::Release);
         ANY_TRIPPED.store(true, Ordering::Release);
         // Lock-free atomic RMW — async-signal-safe (RFC 0059 WS2).
         crate::hot_gates::set(crate::hot_gates::SIGNALS);
+        pass_to_main(s as usize);
     }
     let fd = WAKEUP_FD.load(Ordering::Relaxed);
     if fd >= 0 {
@@ -200,6 +292,8 @@ extern "C" fn handler_trampoline(signum: libc::c_int) {
             }
         }
     }
+    // SAFETY: as above.
+    unsafe { errno_at().write(errno) };
 }
 
 /// Read `errno` inside the async-signal-safe handler. `__errno_location`
@@ -1344,6 +1438,9 @@ fn pthread_sigmask(args: &[Object]) -> Result<Object, RuntimeError> {
         return Err(crate::error::io_error_to_py(
             &std::io::Error::from_raw_os_error(rc),
         ));
+    }
+    if crate::gil::is_main_thread() {
+        note_main_mask();
     }
     Ok(sigset_to_pyset(&old))
 }
