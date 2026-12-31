@@ -112,6 +112,10 @@ pub struct WeakRefSlot {
     /// Callback/getter storage for an exact native wrapper, selected before
     /// registration. Legacy refs and all proxies/subclasses keep dictionaries.
     pub(crate) fixed_wrapper: bool,
+    /// Whether another `ref(x)` or `proxy(x)` gives this slot's wrapper: it
+    /// has no callback, and its class is the kind's own. Set before
+    /// registration; at most one such slot of a kind lives for a referent.
+    pub(crate) shared: bool,
     /// Cached `id(referent)` so the weakref's `__hash__`
     /// remains stable across the referent's life.
     pub identity_hash: i64,
@@ -265,6 +269,7 @@ impl WeakRefSlot {
             target: RefCell::new(Some(WeakTarget::new(&target))),
             has_callback,
             fixed_wrapper: false,
+            shared: false,
             identity_hash: target_id as i64,
             dead: AtomicBool::new(false),
             kind,
@@ -378,11 +383,7 @@ pub struct WeakRefRegistry {
 struct RegistryInner {
     /// Each referent's slots stay in registration order. Weak ownership
     /// lets a slot die when no Python reference holds its wrapper.
-    slots: std::collections::HashMap<
-        ObjectId,
-        Vec<Weak<WeakRefSlot>>,
-        BuildHasherDefault<ObjectIdHasher>,
-    >,
+    slots: std::collections::HashMap<ObjectId, Watchers, BuildHasherDefault<ObjectIdHasher>>,
     /// Bumped on every register call. Used as a cheap
     /// "version" counter so cache-invalidation paths can know
     /// when to re-scan.
@@ -397,6 +398,47 @@ struct RegistryInner {
     /// shrink`]; stale bits merely cost the map lookup they'd have paid
     /// anyway.
     filter: IdFilter,
+}
+
+/// The slots watching one referent.
+#[derive(Default)]
+struct Watchers {
+    /// All of them in registration order, dead ones among them: they leave
+    /// when the list is full (and at the filters' rebuilds), so that a
+    /// registration costs the same however many there are.
+    list: Vec<Weak<WeakRefSlot>>,
+    /// The ones that another request shares (see [`WeakRefSlot::shared`]),
+    /// by their kind: `weakref.ref(x)` finds its reference here, however
+    /// many others watch `x`.
+    shared: [Weak<WeakRefSlot>; 3],
+}
+
+impl Watchers {
+    fn add(&mut self, slot: &Arc<WeakRefSlot>) {
+        if self.list.len() == self.list.capacity() {
+            self.prune();
+        }
+        self.list.push(Arc::downgrade(slot));
+        if slot.shared {
+            if let Some(place) = self.shared.get_mut(usize::from(slot.kind)) {
+                *place = Arc::downgrade(slot);
+            }
+        }
+    }
+
+    /// Drop the dead slots, and the room of a list that lost most of them.
+    fn prune(&mut self) {
+        self.list.retain(|w| w.strong_count() > 0);
+        if self.list.capacity() > 8 && self.list.len() < self.list.capacity() / 4 {
+            self.list.shrink_to(self.list.len() * 2);
+        }
+    }
+
+    /// Whether the slots that are left are none, the dead ones dropped.
+    fn is_spent(&mut self) -> bool {
+        self.prune();
+        self.list.is_empty()
+    }
 }
 
 /// Fixed-size bit set keyed by a multiplicative hash of the object id.
@@ -447,9 +489,7 @@ impl WeakRefRegistry {
         // RFC 0065 (WS4): publish to the lock-free miss-filter before
         // the registration becomes observable (we hold the borrow).
         WEAKREF_FILTER.insert(slot.target_id);
-        let entry = g.slots.entry(slot.target_id).or_default();
-        entry.retain(|w| w.strong_count() > 0);
-        entry.push(Arc::downgrade(&slot));
+        g.slots.entry(slot.target_id).or_default().add(&slot);
     }
 
     /// Walk all slots watching `id`, clear them, and return the
@@ -466,7 +506,7 @@ impl WeakRefRegistry {
         if g.slots.is_empty() || !g.filter.may_contain(id) {
             return Vec::new();
         }
-        g.slots.remove(&id).unwrap_or_default()
+        g.slots.remove(&id).unwrap_or_default().list
     }
 
     fn clear_entries(entries: Vec<Weak<WeakRefSlot>>) -> Vec<(Arc<WeakRefSlot>, Option<Object>)> {
@@ -495,8 +535,17 @@ impl WeakRefRegistry {
         }
         g.slots
             .get(&id)
-            .map(|v| v.iter().filter(|w| w.strong_count() > 0).count())
+            .map(|v| v.list.iter().filter(|w| w.strong_count() > 0).count())
             .unwrap_or(0)
+    }
+
+    /// Whether a live weakref targets `id`: `count(id) > 0`.
+    pub fn is_watched(&self, id: ObjectId) -> bool {
+        let g = self.inner.borrow();
+        g.filter.may_contain(id)
+            && g.slots
+                .get(&id)
+                .is_some_and(|v| v.list.iter().any(|w| w.strong_count() > 0))
     }
 
     /// The ids whose referent died without clearing its slots: the kinds
@@ -510,7 +559,8 @@ impl WeakRefRegistry {
         g.slots
             .iter()
             .filter(|(_, v)| {
-                v.iter()
+                v.list
+                    .iter()
                     .filter_map(Weak::upgrade)
                     .any(|slot| slot.target_died())
             })
@@ -524,22 +574,16 @@ impl WeakRefRegistry {
     pub fn collect_strong(&self, id: ObjectId) -> Vec<Arc<WeakRefSlot>> {
         let g = self.inner.borrow();
         match g.slots.get(&id) {
-            Some(list) => list.iter().filter_map(|w| w.upgrade()).collect(),
+            Some(v) => v.list.iter().filter_map(|w| w.upgrade()).collect(),
             None => Vec::new(),
         }
     }
 
-    /// The first live slot watching `id` that `pick` maps to a value,
-    /// searched in place (no list of the slots built). `pick` runs under
-    /// the registry's borrow, so it must not reach the registry.
-    pub fn find_strong<T>(
-        &self,
-        id: ObjectId,
-        mut pick: impl FnMut(&WeakRefSlot) -> Option<T>,
-    ) -> Option<T> {
+    /// The slot of `kind` watching `id` that requests share, while it lives
+    /// (see [`WeakRefSlot::shared`]).
+    pub fn find_shared(&self, id: ObjectId, kind: u8) -> Option<Arc<WeakRefSlot>> {
         let g = self.inner.borrow();
-        let list = g.slots.get(&id)?;
-        list.iter().find_map(|w| w.upgrade().and_then(|s| pick(&s)))
+        g.slots.get(&id)?.shared.get(usize::from(kind))?.upgrade()
     }
 
     /// Total number of registered weakrefs across all ids.
@@ -547,7 +591,7 @@ impl WeakRefRegistry {
         let g = self.inner.borrow();
         g.slots
             .values()
-            .map(|v| v.iter().filter(|w| w.strong_count() > 0).count())
+            .map(|v| v.list.iter().filter(|w| w.strong_count() > 0).count())
             .sum()
     }
 
@@ -564,10 +608,7 @@ impl WeakRefRegistry {
         if stale <= g.slots.len().saturating_mul(4) {
             return;
         }
-        g.slots.retain(|_, v| {
-            v.retain(|w| w.strong_count() > 0);
-            !v.is_empty()
-        });
+        g.slots.retain(|_, v| !v.is_spent());
         let RegistryInner { slots, filter, .. } = &mut *g;
         filter.clear();
         for id in slots.keys() {
@@ -580,10 +621,7 @@ impl WeakRefRegistry {
     /// a GC pass.
     pub fn shrink(&self) {
         let mut g = self.inner.borrow_mut();
-        g.slots.retain(|_, v| {
-            v.retain(|w| w.strong_count() > 0);
-            !v.is_empty()
-        });
+        g.slots.retain(|_, v| !v.is_spent());
         // Empty or much smaller registries should release their old table.
         g.slots.shrink_to_fit();
         // Rebuild the pre-filter from the surviving ids so bits for
@@ -622,7 +660,8 @@ impl WeakRefRegistry {
         selected
             .into_iter()
             .filter_map(|(id, v)| {
-                v.iter()
+                v.list
+                    .iter()
                     .filter_map(Weak::upgrade)
                     .find_map(|s| s.target.borrow().as_ref()?.upgrade())
                     .map(|t| (*id, t))
@@ -732,6 +771,11 @@ pub fn count_for(id: ObjectId) -> usize {
     with_registry(|r| r.count(id))
 }
 
+/// Whether a live weakref targets `id`.
+pub fn is_watched(id: ObjectId) -> bool {
+    WEAKREF_FILTER.may_contain(id) && with_registry(|r| r.is_watched(id))
+}
+
 /// The death hook every weakly referenceable object's `Drop` calls with
 /// its own id: clear the slots watching it and queue their callbacks for
 /// the next safe point, as CPython's `tp_dealloc` does. One relaxed load
@@ -781,14 +825,14 @@ pub fn collect_for(id: ObjectId) -> Vec<Arc<WeakRefSlot>> {
     with_registry(|r| r.collect_strong(id))
 }
 
-/// [`WeakRefRegistry::find_strong`] on the current thread's registry.
-pub fn find_for<T>(id: ObjectId, pick: impl FnMut(&WeakRefSlot) -> Option<T>) -> Option<T> {
+/// [`WeakRefRegistry::find_shared`] on the process's registry.
+pub fn shared_for(id: ObjectId, kind: u8) -> Option<Arc<WeakRefSlot>> {
     // (An id never registered has no slots: `weakref.ref(x)` of an object
     // with no ref yet, the usual case, skips the registry's borrow.)
     if !WEAKREF_FILTER.may_contain(id) {
         return None;
     }
-    with_registry(|r| r.find_strong(id, pick))
+    with_registry(|r| r.find_shared(id, kind))
 }
 
 /// Allocate a fresh synthetic object id. Used for objects that
@@ -936,6 +980,40 @@ mod tests {
         assert!(last.upgrade().is_none());
         assert_eq!(reg.count(64), 0);
         assert!(reg.notify_clear(64).is_empty());
+    }
+
+    #[test]
+    fn many_watchers_register_at_a_constant_cost_and_the_shared_one_is_found() {
+        let reg = WeakRefRegistry::new();
+        let new = |shared: bool| {
+            let mut slot = WeakRefSlot::new(8, Object::Int(1), !shared, kind::REF);
+            slot.shared = shared;
+            Arc::new(slot)
+        };
+        let kept: Vec<_> = (0..100).map(|_| new(false)).collect();
+        for slot in &kept {
+            reg.register(slot.clone());
+        }
+        assert!(reg.find_shared(8, kind::REF).is_none());
+        let shared = new(true);
+        reg.register(shared.clone());
+        // Slots that die at once leave the list as it fills again.
+        for _ in 0..10_000 {
+            reg.register(new(false));
+        }
+        assert!(reg.inner.borrow().slots[&8].list.len() <= 256);
+        assert!(reg
+            .find_shared(8, kind::REF)
+            .is_some_and(|s| Arc::ptr_eq(&s, &shared)));
+        assert!(reg.find_shared(8, kind::PROXY).is_none());
+        assert_eq!(reg.count(8), 101);
+        assert!(reg.is_watched(8) && !reg.is_watched(9));
+        drop(shared);
+        assert!(reg.find_shared(8, kind::REF).is_none());
+        let cleared = reg.notify_clear(8);
+        assert_eq!(cleared.len(), 100);
+        assert!(Arc::ptr_eq(&cleared[0].0, &kept[99]));
+        assert!(!reg.is_watched(8));
     }
 
     #[test]

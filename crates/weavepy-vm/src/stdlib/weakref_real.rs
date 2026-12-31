@@ -1896,13 +1896,12 @@ fn find_cached_wrapper(target_id: ObjectId, kind_tag: u8) -> Option<Object> {
         kind::CALLABLE_PROXY => Rc::as_ptr(&callable_proxy_type()) as usize,
         _ => REF_TYPE_ADDR.load(std::sync::atomic::Ordering::Relaxed),
     };
-    reg::find_for(target_id, |slot| {
-        if slot.kind != kind_tag || slot.is_dead() || slot.has_callback {
-            return None;
-        }
-        let inst = slot.py_ref.borrow().as_ref().and_then(|w| w.upgrade())?;
-        (std::ptr::from_ref(inst.cls_raw()) as usize == base).then_some(Object::Instance(inst))
-    })
+    let slot = reg::shared_for(target_id, kind_tag)?;
+    if slot.is_dead() {
+        return None;
+    }
+    let inst = slot.py_ref.borrow().as_ref().and_then(|w| w.upgrade())?;
+    (std::ptr::from_ref(inst.cls_raw()) as usize == base).then_some(Object::Instance(inst))
 }
 
 /// `_weakref.proxy(obj, callback=None)` — returns a delegating
@@ -2002,6 +2001,12 @@ fn make_ref_object_with_class(
     let fixed_wrapper = exact && cfg!(target_pointer_width = "64");
     let mut slot = WeakRefSlot::new(target_id, target.clone(), callback.is_some(), kind_tag);
     slot.fixed_wrapper = fixed_wrapper;
+    slot.shared = callback.is_none()
+        && match kind_tag {
+            kind::PROXY => Rc::ptr_eq(&class, &proxy_type()),
+            kind::CALLABLE_PROXY => Rc::ptr_eq(&class, &callable_proxy_type()),
+            _ => exact,
+        };
     let slot = Arc::new(slot);
     register(slot.clone());
 

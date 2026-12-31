@@ -4224,6 +4224,9 @@ class Context(object):
                 return self._set_signal_dict(name, value)
             elif name == '_ignored_flags':
                 return object.__setattr__(self, name, value)
+            elif type(self) is not Context:
+                # (A subclass has a dictionary of its own.)
+                return object.__setattr__(self, name, value)
             else:
                 raise AttributeError(
                     "'decimal.Context' object has no attribute '%s'" % name)
@@ -4233,7 +4236,7 @@ class Context(object):
             _context_changed()
 
     def __delattr__(self, /, name):
-        raise AttributeError("%s cannot be deleted" % name)
+        raise AttributeError("context attributes cannot be deleted")
 
     # Support for pickling, copy, and deepcopy
     def __reduce__(self, /):

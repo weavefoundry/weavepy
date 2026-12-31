@@ -83,15 +83,18 @@ class _PendingMemo(dict):
     a temporary the dump memoized (an instance's default state), which
     nothing can refer to again; it takes a placeholder of its own."""
 
-    __slots__ = ("_objs",)
+    # (`_more` is the native engine's, for the pickler's next dumps, which
+    # add what they memoize to `_objs`; it is of no use once that is gone.)
+    __slots__ = ("_objs", "_more")
 
     def __init__(self, objs):
         self._objs = objs
+        self._more = None
 
     def _fill(self):
         objs = self._objs
         if objs is not None:
-            self._objs = None
+            self._objs = self._more = None
             put = dict.__setitem__
             for index, obj in enumerate(objs):
                 if obj is None:
@@ -103,7 +106,7 @@ class _PendingMemo(dict):
         return dict.copy(self._fill())
 
     def clear(self):
-        self._objs = None
+        self._objs = self._more = None
         dict.clear(self)
 
 
@@ -837,7 +840,7 @@ else:
     else:
         if _native_dumps is not None:
             _native_dump = _make_lane("dump", _native_dumps, Pickler,
-                                      tuple(_PICKLER_HOOKS))
+                                      tuple(_PICKLER_HOOKS), _PendingMemo)
         if _native_loads is not None:
             _native_load = _make_lane("load", _native_loads, Unpickler, ())
         del _make_lane

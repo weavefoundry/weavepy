@@ -107,6 +107,9 @@ except ImportError:
                 return False
         return True
 _struct_unpack = _struct.unpack
+_range_error = _struct_core._array_range_error
+# Raises BufferError while a view of an array's bytes keeps their number.
+_check_resize = _struct_core._array_check_resize
 _struct_error = _struct.error
 
 
@@ -341,7 +344,11 @@ class array:
         tc = self._typecode
         if tc in _UNICODE_TYPECODES:
             if not isinstance(value, str) or len(value) != 1:
-                raise TypeError('array item must be a unicode character')
+                raise TypeError(
+                    'array item must be a unicode character, not %s'
+                    % ('a string of length %d' % len(value)
+                       if isinstance(value, str) else type(value).__name__)
+                )
             return value
         if tc in _INT_TYPECODES:
             if not isinstance(value, int):
@@ -355,16 +362,8 @@ class array:
                 if not isinstance(value, int):
                     raise TypeError('__index__ returned non-int')
             lo, hi = _INT_RANGES[tc]
-            if value < lo:
-                if lo == 0:
-                    raise OverflowError(
-                        "can't convert negative value to unsigned int"
-                    )
-                raise OverflowError('signed integer is less than minimum')
-            if value > hi:
-                raise OverflowError('signed integer is greater than maximum'
-                                    if lo != 0 else
-                                    'unsigned integer is greater than maximum')
+            if not lo <= value <= hi:
+                _range_error(tc, int(value))
             return value
         # float typecodes
         if isinstance(value, float):
@@ -388,10 +387,13 @@ class array:
         value = self._coerce(value)
         if self._typecode in _UNICODE_TYPECODES:
             return _struct.pack(self._fmt, ord(value))
-        try:
-            return _struct.pack(self._fmt, value)
-        except (OverflowError, _struct.error):
-            raise OverflowError('array item out of range') from None
+        if self._fmt == 'f':
+            # (One too large for a C float is infinite there.)
+            try:
+                return _struct.pack('f', value)
+            except OverflowError:
+                return _struct.pack('f', value * float('inf'))
+        return _struct.pack(self._fmt, value)
 
     def _unpack(self, index):
         off = index * self._itemsize
@@ -400,20 +402,24 @@ class array:
             return chr(value)
         return value
 
-    def _normalize_index(self, index):
+    def _whole_index(self, index):
+        """A subscript as an int that C can index with."""
         if not isinstance(index, int):
             toindex = getattr(type(index), '__index__', None)
             if toindex is None:
-                raise TypeError(
-                    "'%s' object cannot be interpreted as an integer"
-                    % type(index).__name__
-                )
+                raise TypeError('array indices must be integers')
             index = toindex(index)
+        if not -0x8000000000000000 <= index <= 0x7fffffffffffffff:
+            raise IndexError("cannot fit 'int' into an index-sized integer")
+        return index
+
+    def _normalize_index(self, index, words='array index out of range'):
+        index = self._whole_index(index)
         n = len(self)
         if index < 0:
             index += n
         if index < 0 or index >= n:
-            raise IndexError('array index out of range')
+            raise IndexError(words)
         return index
 
     # -- mutating sequence API ------------------------------------------
@@ -433,9 +439,12 @@ class array:
             except (OverflowError, _struct_error):
                 packed = None
             if packed is not None:
+                _check_resize(self._buf)
                 self._buf += packed
                 return
-        self._buf += self._pack(value)
+        packed = self._pack(value)
+        _check_resize(self._buf)
+        self._buf += packed
 
     def extend(self, iterable):
         if isinstance(iterable, array):
@@ -443,6 +452,7 @@ class array:
                 raise TypeError(
                     "can only extend with array of same kind"
                 )
+            _check_resize(self._buf)
             self._buf += iterable._buf
             return
         for v in iterable:
@@ -460,23 +470,35 @@ class array:
         elif index > n:
             index = n
         off = index * self._itemsize
+        _check_resize(self._buf)
         self._buf[off:off] = packed
 
     def pop(self, index=-1):
         if len(self) == 0:
             raise IndexError('pop from empty array')
-        index = self._normalize_index(index)
+        if not hasattr(type(index), '__index__'):
+            raise TypeError(
+                "'%s' object cannot be interpreted as an integer"
+                % type(index).__name__
+            )
+        index = self._normalize_index(index, 'pop index out of range')
         value = self._unpack(index)
         off = index * self._itemsize
+        _check_resize(self._buf)
         del self._buf[off:off + self._itemsize]
         return value
 
     def remove(self, value):
-        idx = self.index(value)
+        try:
+            idx = self.index(value)
+        except ValueError:
+            raise ValueError('array.remove(x): x not in array') from None
         off = idx * self._itemsize
+        _check_resize(self._buf)
         del self._buf[off:off + self._itemsize]
 
     def clear(self):
+        _check_resize(self._buf)
         del self._buf[:]
 
     def reverse(self):
@@ -520,6 +542,9 @@ class array:
                 if stop < 0:
                     stop += n
                 stop = min(stop, n)
+        if type(value) is float and value != value:
+            # (Each item read is an object of its own, which no NaN equals.)
+            raise ValueError('array.index(x): x not in array')
         try:
             return self.tolist().index(value, start, max(stop, 0))
         except ValueError:
@@ -553,6 +578,7 @@ class array:
                 ) from None
         if len(data) % self._itemsize:
             raise ValueError('bytes length not a multiple of item size')
+        _check_resize(self._buf)
         self._buf += data
 
     def tobytes(self):
@@ -572,12 +598,14 @@ class array:
             except (OverflowError, _struct_error):
                 packed = None
             if packed is not None:
+                _check_resize(self._buf)
                 self._buf += packed
                 return
         # All-or-nothing: pack into a scratch buffer first.
         scratch = bytearray()
         for v in seq:
             scratch += self._pack(v)
+        _check_resize(self._buf)
         self._buf += scratch
 
     def fromfile(self, fp, n):
@@ -677,9 +705,7 @@ class array:
             if step == 1:
                 # (A run of items is a run of bytes.)
                 return _like(self, buf[start * size:stop * size] if stop > start else bytearray())
-            chunks = []
-            for i in range(start, stop, step):
-                chunks.append(bytes(buf[i * size:(i + 1) * size]))
+            chunks = [buf[i * size:(i + 1) * size] for i in range(start, stop, step)]
             return _like(self, bytearray(b''.join(chunks)))
         return self._unpack(self._normalize_index(key))
 
@@ -702,48 +728,51 @@ class array:
                     except (OverflowError, _struct_error):
                         pass
         elif isinstance(key, slice):
+            if not isinstance(value, array):
+                raise TypeError(
+                    'can only assign array (not "%s") to array slice'
+                    % type(value).__name__
+                )
+            if value._typecode != self._typecode:
+                raise TypeError("bad argument type for built-in operation")
             start, stop, step = key.indices(len(self))
-            if isinstance(value, array):
-                if value._typecode != self._typecode:
-                    raise TypeError("bad argument type for built-in operation")
-                if step == 1:
-                    # (A run of items is a run of bytes; a bytearray
-                    # stored into itself is copied first.)
-                    lo = start * size
-                    hi = max(stop, start) * size
-                    self._buf[lo:hi] = value._buf
-                    return
-            indices = list(range(start, stop, step))
-            if isinstance(value, array):
-                packed = [bytes(value._buf[i * size:(i + 1) * size])
-                          for i in range(len(value))]
-            else:
-                packed = [self._pack(v) for v in value]
+            places = range(start, stop, step)
+            data = value._buf
+            if not data or len(data) != len(places) * size:
+                _check_resize(self._buf)
             if step == 1:
-                lo = start * size
-                hi = lo + len(indices) * size
-                self._buf[lo:hi] = b''.join(packed)
+                # (A run of items is a run of bytes; a bytearray stored into
+                # itself is copied first.)
+                self._buf[start * size:max(stop, start) * size] = data
+            elif not data:
+                # (As CPython's: an empty array takes the items away.)
+                del self[key]
+            elif len(data) != len(places) * size:
+                raise ValueError(
+                    "attempt to assign array of size %d to extended "
+                    "slice of size %d" % (len(data) // size, len(places))
+                )
             else:
-                if len(packed) != len(indices):
-                    raise ValueError(
-                        "attempt to assign sequence of size %d to extended "
-                        "slice of size %d" % (len(packed), len(indices))
-                    )
-                for i, chunk in zip(indices, packed):
-                    self._buf[i * size:(i + 1) * size] = chunk
+                data = bytes(data)
+                for n, i in enumerate(places):
+                    self._buf[i * size:(i + 1) * size] = \
+                        data[n * size:(n + 1) * size]
             return
-        # Pack the value *before* bounds-checking the index: the value's
-        # __index__/__float__ can mutate the array (gh-142555), and CPython
-        # re-checks the size afterwards, so a shrunken array raises
-        # IndexError rather than writing out of bounds.
+        # The index is checked before the value is converted and again after:
+        # the value's __index__/__float__ can mutate the array (gh-142555),
+        # and a shrunken one raises IndexError rather than writing out of
+        # bounds.
+        key = self._whole_index(key)
+        self._normalize_index(key, 'array assignment index out of range')
         packed = self._pack(value)
-        index = self._normalize_index(key)
+        index = self._normalize_index(key, 'array assignment index out of range')
         self._buf[index * size:(index + 1) * size] = packed
 
     def __delitem__(self, key):
         size = self._itemsize
         if isinstance(key, slice):
             start, stop, step = key.indices(len(self))
+            _check_resize(self._buf)
             if step == 1:
                 # (A run of items is a run of bytes.)
                 if stop > start:
@@ -753,7 +782,8 @@ class array:
             for i in sorted(indices, reverse=True):
                 del self._buf[i * size:(i + 1) * size]
             return
-        index = self._normalize_index(key)
+        index = self._normalize_index(key, 'array assignment index out of range')
+        _check_resize(self._buf)
         del self._buf[index * size:(index + 1) * size]
 
     def __contains__(self, value):
@@ -767,7 +797,11 @@ class array:
 
     def __iadd__(self, other):
         if not isinstance(other, array) or other._typecode != self._typecode:
-            raise TypeError("can only extend array with array of same kind")
+            if isinstance(other, array):
+                raise TypeError("can only extend with array of same kind")
+            raise TypeError('can only extend array with array (not "%s")'
+                            % type(other).__name__)
+        _check_resize(self._buf)
         self._buf += other._buf
         return self
 
@@ -797,6 +831,8 @@ class array:
 
     def __imul__(self, n):
         n = self._repeat_count(n)
+        if self._buf and n != 1:
+            _check_resize(self._buf)
         try:
             self._buf *= n
         except (OverflowError, MemoryError):

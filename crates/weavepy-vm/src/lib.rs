@@ -6889,7 +6889,7 @@ impl Interpreter {
     /// frame holds (CPython `frame_clear`). Clearing the frame of a
     /// *created* (never-started) generator finalizes the generator;
     /// executing and suspended frames raise `RuntimeError` (gh-79932).
-    fn frame_clear(&mut self, py: &Rc<PyFrame>) -> Result<Object, RuntimeError> {
+    pub(crate) fn frame_clear(&mut self, py: &Rc<PyFrame>) -> Result<Object, RuntimeError> {
         // `on_stack` counts live activations across *all* threads'
         // call stacks — a frame currently executing in another OS
         // thread (reached via a traceback object or
@@ -21200,7 +21200,12 @@ impl Interpreter {
                 // Calling a method body on any receiver is what the full
                 // handler's dispatch does for these names, and for an
                 // extension type's method (which checks its receiver).
-                if native_call_ic_safe(b.name) || is_extension_fn(b.name) {
+                // (`frame.clear()` may run finalizers, which look up the
+                // stack: these lanes have the caller wait on it.)
+                if native_call_ic_safe(b.name)
+                    || is_extension_fn(b.name)
+                    || matches!(recv, Object::Frame(_))
+                {
                     return Some(false);
                 }
                 // `super().__init__(...)` in an exception class's own
@@ -24738,6 +24743,11 @@ impl Interpreter {
             let locals: &[Object] = frame.locals.slots();
             let mapping = match local.and_then(|i| locals.get(i)) {
                 Some(Object::Dict(d)) => Object::Dict(d.clone()),
+                // (A dict subclass's that iterates as `dict` does: its dict.)
+                Some(m @ Object::Instance(_)) => match Self::plain_dict_payload(m) {
+                    Some(d) => Object::Dict(d.clone()),
+                    None => return false,
+                },
                 _ => return false,
             };
             // (`[callee, NULL, tuple]` before the mapping goes on.)
@@ -29545,6 +29555,8 @@ impl Interpreter {
                 if !Self::core_droppable(c) {
                     return None;
                 }
+                // (A list subclass's instance: its own list.)
+                let c = Self::plain_list_part(c).unwrap_or(c);
                 let removed_ok = |v: &Object| scalar(v) || Self::core_droppable(v);
                 // (A slice's run, released with the other removals.)
                 let mut run_items: Vec<Object> = Vec::new();
@@ -40891,7 +40903,7 @@ impl Interpreter {
     /// The native `__next__` of `inst`'s class that runs no Python code
     /// (as [`instance_native_dunder`] admits one), remembered per class
     /// version. `None` for a Python `__next__`, or none.
-    fn instance_native_next(inst: &PyInstance) -> Option<Rc<crate::object::BuiltinFn>> {
+    pub(crate) fn instance_native_next(inst: &PyInstance) -> Option<Rc<crate::object::BuiltinFn>> {
         use crate::types::{vm_key, AttrKey, LeafAttrKind as K};
         let cls = inst.cls_raw();
         let key = AttrKey::vm(vm_key::NEXT_NATIVE);
@@ -57529,20 +57541,10 @@ impl Interpreter {
                     })
                 }
                 "clear" => {
-                    let fr = fr.clone();
-                    Ok(Object::Builtin(Rc::new(BuiltinFn {
-                        name: "frame.clear",
-                        binds_instance: false,
-                        call: Box::new(move |_args| {
-                            let ptr = crate::vm_singletons::current_interpreter_ptr().ok_or_else(
-                                || RuntimeError::Internal("no running interpreter".to_owned()),
-                            )?;
-                            // SAFETY: published by the enclosing VM frame.
-                            let interp = unsafe { &mut *ptr };
-                            interp.frame_clear(&fr)
-                        }),
-                        call_kw: None,
-                    })))
+                    let clear = self.lookup_method(obj, name);
+                    clear
+                        .map(|m| self.maybe_bind(obj, m))
+                        .ok_or_else(|| RuntimeError::Internal("frame.clear".to_owned()))
                 }
                 _ => Err(attribute_error(format!(
                     "'frame' object has no attribute '{}'",
@@ -57689,18 +57691,20 @@ impl Interpreter {
                     if let Some(v) = crate::descr_registry::builtin_self_value(obj) {
                         return Ok(v);
                     }
-                    if builtin_text_signature_for(obj, b.name)
-                        .is_some_and(|s| s.starts_with("($module"))
-                    {
-                        let known = crate::descr_registry::module_of(obj).or_else(|| {
-                            let key = crate::object::StrKey(builtin_docs_key(b.name));
-                            let own = matches!(
-                                self.builtins.borrow().get(&key),
-                                Some(Object::Builtin(entry)) if Rc::ptr_eq(entry, b)
-                            );
-                            own.then_some("builtins")
-                        });
-                        if let Some(module) = known.and_then(|m| self.cache.get(m)) {
+                    // (The module first, which costs a lookup or two; the
+                    // signature may have to be searched for.)
+                    let known = crate::descr_registry::module_of(obj).or_else(|| {
+                        let key = crate::object::StrKey(builtin_docs_key(b.name));
+                        let own = matches!(
+                            self.builtins.borrow().get(&key),
+                            Some(Object::Builtin(entry)) if Rc::ptr_eq(entry, b)
+                        );
+                        own.then_some("builtins")
+                    });
+                    if let Some(module) = known.and_then(|m| self.cache.get(m)) {
+                        let marked = builtin_text_signature_for(obj, b.name)
+                            .is_some_and(|s| s.starts_with("($module"));
+                        if marked {
                             return Ok(module);
                         }
                     }
@@ -66745,17 +66749,35 @@ impl Interpreter {
         {
             return None;
         }
-        let part = |o: &Object| match o {
-            Object::List(_)
-            | Object::Tuple(_)
-            | Object::Str(_)
-            | Object::Bytes(_)
-            | Object::Int(_) => Some(o.clone()),
-            _ => Self::plain_seq_payload(o).cloned(),
-        };
+        fn part(o: &Object) -> Option<&Object> {
+            match o {
+                Object::List(_)
+                | Object::Tuple(_)
+                | Object::Str(_)
+                | Object::Bytes(_)
+                | Object::Int(_) => Some(o),
+                _ => Interpreter::plain_seq_payload(o),
+            }
+        }
         let (x, y) = (part(a)?, part(b)?);
+        // (The usual pairs at once; the general helper copies its operands
+        // and tests them as numbers first. An empty one's sum is the other,
+        // which is a payload here, not an exact value of its own: its copy.)
+        match (x, y, op) {
+            (Object::Str(p), Object::Str(q), BinOpKind::Add) => {
+                return Some(Ok(Object::Str(
+                    crate::shared_value::SharedStr::concat_pair(p, q),
+                )));
+            }
+            (Object::Tuple(p), Object::Tuple(q), BinOpKind::Add)
+                if !p.is_empty() && !q.is_empty() =>
+            {
+                return Self::core_seq_concat(x, y).map(Ok);
+            }
+            _ => {}
+        }
         matches!(
-            (&x, &y, op),
+            (x, y, op),
             (Object::List(_), Object::List(_), BinOpKind::Add)
                 | (Object::Tuple(_), Object::Tuple(_), BinOpKind::Add)
                 | (Object::Str(_), Object::Str(_), BinOpKind::Add)
@@ -66771,7 +66793,7 @@ impl Interpreter {
                     BinOpKind::Mult
                 )
         )
-        .then(|| binary_op(&x, &y, op))
+        .then(|| binary_op(x, y, op))
     }
 
     /// `a | b`, `a & b`, `a - b` or `a ^ b` where an operand is an
@@ -66848,6 +66870,27 @@ impl Interpreter {
             ["__iter__", fwd, refl].iter().all(|name| {
                 matches!((cls.lookup(name), base.lookup(name)), (Some(a), Some(b)) if a.is_same(&b))
             })
+        })
+        .then_some(payload)
+    }
+
+    /// The list of an instance of a class over `list` that keeps `list`'s
+    /// `__delitem__`: `del obj[i]` and `del obj[a:b]` are the list's.
+    fn plain_list_part(v: &Object) -> Option<&Object> {
+        let Object::Instance(inst) = v else {
+            return None;
+        };
+        let payload @ Object::List(_) = inst.native.get()? else {
+            return None;
+        };
+        let cls = inst.cls_raw();
+        if cls.native_kind.get() != 0 || cls.c_ext_ptr.get() != 0 {
+            return None;
+        }
+        cls.memo_verdict(crate::types::Verdict::ListDelPlain, "", || {
+            let list = &crate::builtin_types::builtin_types().list_;
+            matches!((cls.lookup("__delitem__"), list.lookup("__delitem__")),
+                (Some(a), Some(b)) if a.is_same(&b))
         })
         .then_some(payload)
     }
@@ -72891,7 +72934,7 @@ impl Interpreter {
             return;
         }
         let id = Rc::as_ptr(gen) as usize as u64;
-        if crate::weakref_registry::count_for(id) > 0 {
+        if crate::weakref_registry::is_watched(id) {
             return;
         }
         gc_trace::untrack_generator(gen);
@@ -126238,8 +126281,12 @@ pub(crate) unsafe fn core_plain_compare(at: *mut Object, op: CompareKind) -> Opt
         }
         _ => None,
     };
-    // Two named tuples of one class: their payloads, ahead of the probes.
-    let payloads = same_class_seq_payloads(a, b).and_then(|(x, y)| native_seq_compare(x, y, op, 0));
+    // Two named tuples of one class, or a string, tuple or list against an
+    // instance of a class over one (`name == "id"` of SQLAlchemy's
+    // `quoted_name`): their payloads, ahead of the probes.
+    let payloads = same_class_seq_payloads(a, b)
+        .and_then(|(x, y)| native_seq_compare(x, y, op, 0))
+        .or_else(|| payload_eq(a, b, op));
     let r = if let Some(r) = payloads {
         r
     } else if let Some(r) = identical(a, b) {
@@ -126418,6 +126465,34 @@ fn inherited_eq_value(o: &Object) -> Option<&Object> {
         && cls.dunder(Dunder::Eq).builtin_owner()
         && cls.dunder(Dunder::Ne).builtin_owner())
     .then_some(v)
+}
+
+/// `a == b` or `a != b` of a string, tuple or list and an instance of a
+/// class over one that inherits its comparisons, or of two such instances:
+/// their payloads, when both are of one kind and compare natively.
+fn payload_eq(a: &Object, b: &Object, op: CompareKind) -> Option<bool> {
+    fn part(o: &Object) -> Option<&Object> {
+        match o {
+            Object::Str(_) | Object::Tuple(_) | Object::List(_) => Some(o),
+            Object::Instance(i) => match i.native.get()? {
+                Object::Str(_) => inherited_eq_value(o),
+                Object::Tuple(_) | Object::List(_) => inherited_eq_payload(o),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    if !matches!(op, CompareKind::Eq | CompareKind::NotEq)
+        || !(matches!(a, Object::Instance(_)) || matches!(b, Object::Instance(_)))
+    {
+        return None;
+    }
+    match (part(a)?, part(b)?) {
+        (x @ Object::Str(_), y @ Object::Str(_)) => native_scalar_compare(x, y, op),
+        (x @ Object::Tuple(_), y @ Object::Tuple(_))
+        | (x @ Object::List(_), y @ Object::List(_)) => native_seq_compare(x, y, op, 0),
+        _ => None,
+    }
 }
 
 /// The payload of an instance of a subclass of `list`, `tuple`, `set`,

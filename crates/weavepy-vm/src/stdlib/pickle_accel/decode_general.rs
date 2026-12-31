@@ -16,7 +16,7 @@ use super::{BUILD, GLOBAL, NEWOBJ, STACK_GLOBAL};
 use crate::error::{type_error, RuntimeError};
 use crate::object::{DictKey, Object};
 use crate::shared_value::{SharedSlice, SharedStr};
-use crate::sync::Rc;
+use crate::sync::{Rc, RefCell};
 use crate::types::TypeObject;
 use crate::Interpreter;
 use num_bigint::BigInt;
@@ -58,6 +58,8 @@ struct Heights {
     marks: Vec<usize>,
     memo: Vec<bool>,
     memo_len: usize,
+    /// How many slots earlier loads filled, before [`Self::memo`]'s.
+    base: usize,
 }
 
 impl Heights {
@@ -86,6 +88,9 @@ impl Heights {
         if self.height <= self.fence() {
             return None;
         }
+        let Some(slot) = slot.checked_sub(self.base) else {
+            return Some(());
+        };
         if slot >= self.memo.len() {
             // (A pickler numbers its slots in turn. A stream that skips
             // ahead by more is not worth a table here.)
@@ -102,18 +107,25 @@ impl Heights {
 
     fn get(&mut self, slot: usize) -> Option<()> {
         self.height += 1;
+        let Some(slot) = slot.checked_sub(self.base) else {
+            return Some(());
+        };
         self.memo.get(slot).copied().filter(|&set| set).map(drop)
     }
 }
 
 /// Whether [`run`] can take the whole stream: the instructions it uses.
-fn scan(data: &[u8], proto: u8, start: usize) -> Option<Opcodes> {
+/// (`base` slots of the memo are filled already.)
+fn scan(data: &[u8], proto: u8, start: usize, base: usize) -> Option<Opcodes> {
     let mut opcodes = Opcodes([false; 256]);
     if start != 0 {
         opcodes.insert(0x80);
     }
     let mut reader = Reader::new(data, start);
-    let mut at = Heights::default();
+    let mut at = Heights {
+        base,
+        ..Heights::default()
+    };
     loop {
         let opcode = reader.byte()?;
         opcodes.insert(opcode);
@@ -124,7 +136,7 @@ fn scan(data: &[u8], proto: u8, start: usize) -> Option<Opcodes> {
             }
             0x95 => reader.frame()?,
             b'(' => at.marks.push(at.height),
-            0x94 => at.put(at.memo_len)?,
+            0x94 => at.put(base + at.memo_len)?,
             b'q' => at.put(usize::from(reader.byte()?))?,
             b'r' => at.put(usize::try_from(reader.u32()?).ok()?)?,
             b'p' => at.put(reader.slot_line()?)?,
@@ -260,20 +272,24 @@ fn integer_line(opcode: u8, line: &[u8]) -> Option<Object> {
 }
 
 /// `data`'s value and the memo's, when the scan takes the stream and `validate` its
-/// instructions; `None` before any code has run.
+/// instructions; `None` before any code has run. `base` is the memo an
+/// unpickler's earlier loads left: a slot of it that the stream fills again
+/// changes there, and the values given are those that come after it.
 pub(super) fn decode_general(
     interp: &mut Interpreter,
     data: &[u8],
     fix_imports: bool,
     validate: impl FnOnce(&Opcodes) -> bool,
     context: &dyn Fn() -> Option<DecodeContext>,
+    base: Option<&Rc<RefCell<Vec<Object>>>>,
 ) -> Option<Result<(Object, Vec<Object>), RuntimeError>> {
     let (proto, start) = match data {
         [0x80, proto @ 2..=5, _, ..] => (*proto, 2),
         [] | [0x80, ..] => return None,
         _ => (0, 0),
     };
-    let opcodes = scan(data, proto, start)?;
+    let base_len = base.map_or(0, |base| base.borrow().len());
+    let opcodes = scan(data, proto, start, base_len)?;
     if !validate(&opcodes) {
         return None;
     }
@@ -285,6 +301,8 @@ pub(super) fn decode_general(
         marks: Vec::new(),
         memo: Vec::with_capacity(16),
         memo_len: 0,
+        base: base.cloned(),
+        base_len,
         proto,
         fix_imports,
         plain: Vec::new(),
@@ -330,8 +348,11 @@ struct Machine<'a> {
     context: DecodeContext,
     stack: Vec<Object>,
     marks: Vec<usize>,
+    /// The slots after those of [`Self::base`].
     memo: Vec<Option<Object>>,
     memo_len: usize,
+    base: Option<Rc<RefCell<Vec<Object>>>>,
+    base_len: usize,
     proto: u8,
     fix_imports: bool,
     plain: Vec<Known>,
@@ -340,6 +361,11 @@ struct Machine<'a> {
 impl Machine<'_> {
     fn put(&mut self, slot: usize) -> Option<()> {
         let value = self.stack.last()?.clone();
+        let Some(slot) = slot.checked_sub(self.base_len) else {
+            let old = std::mem::replace(self.base.as_ref()?.borrow_mut().get_mut(slot)?, value);
+            drop(old);
+            return Some(());
+        };
         if slot >= self.memo.len() {
             self.memo.resize(slot + 1, None);
         }
@@ -350,7 +376,11 @@ impl Machine<'_> {
     }
 
     fn get(&mut self, slot: usize) -> Option<()> {
-        self.stack.push(self.memo.get(slot)?.clone()?);
+        let value = match slot.checked_sub(self.base_len) {
+            Some(slot) => self.memo.get(slot)?.clone()?,
+            None => self.base.as_ref()?.borrow().get(slot)?.clone(),
+        };
+        self.stack.push(value);
         Some(())
     }
 
@@ -371,7 +401,7 @@ impl Machine<'_> {
             }
             0x94 | b'q' | b'r' | b'p' => {
                 let slot = match opcode {
-                    0x94 => self.memo_len,
+                    0x94 => self.base_len + self.memo_len,
                     b'q' => usize::from(reader.byte()?),
                     b'r' => usize::try_from(reader.u32()?).ok()?,
                     _ => reader.slot_line()?,

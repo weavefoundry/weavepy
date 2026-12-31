@@ -169,13 +169,13 @@ def pack(format, /, *v):
         raise error(str(e)) from None
 
 
-# The public `pack` packs plain values natively and calls the function
-# above for anything else (coercions, and every error).
-pack = _impl._native_pack(pack)
+# The public `pack` packs plain values natively, or raises `error` for those
+# that don't fit, and calls the function above for anything else.
+pack = _impl._native_pack(pack, error)
 
-# Likewise `unpack`: a `bytes` buffer is read natively; anything else
-# (another buffer, every error) goes through the function above.
-unpack = _impl._native_unpack(unpack)
+# Likewise `unpack`: a `bytes` buffer is read natively; any other buffer goes
+# through the function above.
+unpack = _impl._native_unpack(unpack, error)
 
 # And `unpack_from`: a `bytes`, `bytearray` or `memoryview` buffer with a
 # plain offset is read where its bytes are.

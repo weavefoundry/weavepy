@@ -727,14 +727,38 @@ pub(crate) fn method_memo_tag(obj: &Object) -> Option<u8> {
         Object::MappingProxyObj(_) => 122,
         // (`isdisjoint`, whatever the view is of.)
         Object::DictView(_) => 123,
+        // (`clear`, its one method.)
+        Object::Frame(_) => 124,
         _ => return None,
     };
     Some(tag)
 }
 
+/// The name of a frame's `clear`.
+const FRAME_CLEAR: &str = ".clear";
+
+/// `frame.clear()`.
+fn frame_clear(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [Object::Frame(frame), rest @ ..] = args else {
+        return Err(type_error("unbound method frame.clear() needs an argument"));
+    };
+    if !rest.is_empty() {
+        return Err(type_error(format!(
+            "frame.clear() takes no arguments ({} given)",
+            rest.len()
+        )));
+    }
+    let ptr = crate::vm_singletons::current_interpreter_ptr()
+        .ok_or_else(|| RuntimeError::Internal("no running interpreter".to_owned()))?;
+    // SAFETY: published by the enclosing VM frame.
+    let interp = unsafe { &mut *ptr };
+    interp.frame_clear(frame)
+}
+
 /// [`lookup_method`] without the memo: a fresh method object.
 fn lookup_method_uncached(obj: &Object, name: &str) -> Option<Object> {
     let f: Option<BuiltinFn> = match obj {
+        Object::Frame(_) => (name == "clear").then(|| method(FRAME_CLEAR, frame_clear)),
         Object::Str(_) => match name {
             "upper" => Some(method("upper", str_upper)),
             "lower" => Some(method("lower", str_lower)),
@@ -18634,7 +18658,88 @@ fn set_algebra_fast(
 }
 
 fn set_union_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
-    set_algebra_fast(args, crate::setalg::union, Some(crate::setalg::union_many))
+    let algebra = set_algebra_fast(args, crate::setalg::union, Some(crate::setalg::union_many));
+    if algebra.is_some() {
+        return algebra;
+    }
+    // Sets with sequences, ranges and dicts of plain values.
+    let [first @ (Object::Set(_) | Object::FrozenSet(_)), rest @ ..] = args else {
+        return None;
+    };
+    if set_ops_pending() || !rest.iter().all(|o| plain_source_len(o).is_some()) {
+        return None;
+    }
+    let room = rest.first().and_then(plain_source_len).unwrap_or(0);
+    let mut out = crate::setalg::with_set(first, |s| s.clone_with_room(room.min(128)))?;
+    for o in rest {
+        add_plain_items(&mut out, o)?;
+    }
+    Some(Ok(set_result_like(args.first(), out)))
+}
+
+/// How many items `o` has, when [`add_plain_items`] can read them.
+fn plain_source_len(o: &Object) -> Option<usize> {
+    // SAFETY: lengths read with no code run.
+    unsafe {
+        match o {
+            Object::Tuple(t) => Some(t.len()),
+            Object::List(l) => l.peek().map(Vec::len),
+            Object::Set(s) => s.peek().map(|s| s.len()),
+            Object::FrozenSet(s) => Some(s.len()),
+            Object::Dict(d) => d.peek().map(|d| d.len()),
+            Object::DictView(v) if !matches!(v.kind, crate::object::DictViewKind::Items) => {
+                v.dict.peek().map(|d| d.len())
+            }
+            Object::Range(r) => usize::try_from(range_len_i128(r)).ok(),
+            Object::Str(s) if s.is_ascii() => Some(s.len()),
+            _ => None,
+        }
+    }
+}
+
+/// Add to `out` the items of a sequence, set, range, dict or dict view that
+/// hash and compare natively: no code runs. `None` at an item whose place
+/// needs Python, the ones before it added.
+fn add_plain_items(out: &mut crate::object::SetData, src: &Object) -> Option<()> {
+    let mut add = |v: &Object| {
+        let probe = crate::object::LeafProbe::new(v)?;
+        out.insert_probe_if(&probe, crate::object::LeafProbe::miss_is_exact, || {
+            DictKey(v.clone())
+        })
+        .map(|_| ())
+    };
+    // SAFETY: guard-free views of the sources, each ended before anything
+    // could borrow it (nothing here runs code).
+    unsafe {
+        match src {
+            Object::Tuple(t) => t.iter().try_for_each(&mut add),
+            Object::List(l) => l.peek()?.iter().try_for_each(&mut add),
+            Object::Set(o) => o.peek()?.iter().try_for_each(|k| add(&k.0)),
+            Object::FrozenSet(o) => o.iter().try_for_each(|k| add(&k.0)),
+            Object::Dict(d) => d.peek()?.keys().try_for_each(|k| add(&k.0)),
+            Object::DictView(v) => {
+                let d = v.dict.peek()?;
+                match v.kind {
+                    crate::object::DictViewKind::Keys => d.keys().try_for_each(|k| add(&k.0)),
+                    crate::object::DictViewKind::Values => d.values().try_for_each(&mut add),
+                    crate::object::DictViewKind::Items => None,
+                }
+            }
+            Object::Range(r) => {
+                let (mut at, step) = (i64::try_from(r.start).ok()?, i64::try_from(r.step).ok()?);
+                i64::try_from(r.stop).ok()?;
+                for _ in 0..range_len_i128(r) {
+                    add(&Object::Int(at))?;
+                    at = at.wrapping_add(step);
+                }
+                Some(())
+            }
+            Object::Str(s) if s.is_ascii() => s
+                .bytes()
+                .try_for_each(|b| add(&Object::Str(crate::shared_value::SharedStr::ascii_char(b)))),
+            _ => None,
+        }
+    }
 }
 
 fn set_intersection_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
@@ -18678,8 +18783,8 @@ fn set_add_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     Some(Ok(Object::None))
 }
 
-/// `s.update(*others)`'s leaf half: a plain set from tuples, lists, sets
-/// and frozensets of values that hash and compare natively, inserted in
+/// `s.update(*others)`'s leaf half: a plain set from sequences, sets, dicts
+/// and ranges of values that hash and compare natively, inserted in
 /// place (no code runs, so no snapshot is needed). `None`, touching
 /// nothing, for anything else.
 fn set_update_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
@@ -18689,15 +18794,8 @@ fn set_update_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     if set_ops_pending() {
         return None;
     }
-    // SAFETY: guard-free views of the sources, each ended before anything
-    // could borrow it (nothing below runs code).
-    let plain = |o: &Object| unsafe {
-        match o {
-            Object::Tuple(_) | Object::FrozenSet(_) => true,
-            Object::List(l) => l.peek().is_some(),
-            Object::Set(o) => !Rc::ptr_eq(o, s) && o.peek().is_some(),
-            _ => false,
-        }
+    let plain = |o: &Object| {
+        !matches!(o, Object::Set(o) if Rc::ptr_eq(o, s)) && plain_source_len(o).is_some()
     };
     if !rest.iter().all(plain) {
         return None;
@@ -18708,34 +18806,13 @@ fn set_update_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     // the way to a dozen keys. Capped: a long run of equal items needs
     // none of it.)
     if b.is_empty() {
-        let n = match rest.first() {
-            Some(Object::Tuple(t)) => t.len(),
-            // SAFETY: as above.
-            Some(Object::List(l)) => unsafe { l.peek() }.map_or(0, |l| l.len()),
-            _ => 0,
-        };
+        let n = rest.first().and_then(plain_source_len).unwrap_or(0);
         b.reserve(n.min(128));
     }
     // An item whose place needs Python code ends this: the full method
     // starts over, and finds the ones added so far in place.
-    let mut add = |v: &Object| {
-        let probe = crate::object::LeafProbe::new(v)?;
-        b.insert_probe_if(&probe, crate::object::LeafProbe::miss_is_exact, || {
-            DictKey(v.clone())
-        })
-        .map(|_| ())
-    };
     for o in rest {
-        // SAFETY: as above.
-        unsafe {
-            match o {
-                Object::Tuple(t) => t.iter().try_for_each(&mut add)?,
-                Object::List(l) => l.peek()?.iter().try_for_each(&mut add)?,
-                Object::Set(o) => o.peek()?.iter().try_for_each(|k| add(&k.0))?,
-                Object::FrozenSet(o) => o.iter().try_for_each(|k| add(&k.0))?,
-                _ => {}
-            }
-        }
+        add_plain_items(&mut b, o)?;
     }
     Some(Ok(Object::None))
 }
@@ -18850,16 +18927,16 @@ fn set_union_body(args: &[Object]) -> Result<Object, RuntimeError> {
             return Ok(set_result_like(args.first(), out));
         }
     }
-    let mut out = crate::object::SetData::default();
-    if let Some(first) = args.first() {
-        for k in set_iter_items(first)? {
-            out.insert(k);
-        }
-    }
-    for other in args.iter().skip(1) {
-        for k in set_iter_items(other)? {
-            out.insert(k);
-        }
+    let table = args
+        .first()
+        .and_then(|first| crate::setalg::with_set(first, crate::object::SetData::clone));
+    let known = usize::from(table.is_some());
+    let mut out = table.unwrap_or_default();
+    for other in args.iter().skip(known) {
+        each_operand_item(other, |v| {
+            out.insert(set_insert_key(v)?);
+            Ok(true)
+        })?;
     }
     Ok(set_result_like(args.first(), out))
 }

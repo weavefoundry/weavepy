@@ -45,13 +45,14 @@ fn interp<'a>() -> Result<&'a mut Interpreter, RuntimeError> {
     Ok(unsafe { &mut *ptr })
 }
 
-/// `make_lane(kind, native, cls, hooks)`: `try_dump(pickler, obj)` (`kind`
+/// `make_lane(kind, native, cls, hooks[, pending])`: `try_dump(pickler, obj)` (`kind`
 /// "dump") or `try_load(unpickler)` ("load") over the native `try_dumps` /
 /// `try_loads` (`native`) made for the accelerator class `cls`. `hooks`
 /// names what a subclass of the pickler class must leave alone for the
-/// engine to stand in for its `dump`.
+/// engine to stand in for its `dump`, and `pending` is the class of the
+/// memo that a dump leaves.
 pub(super) fn make_lane(args: &[Object]) -> Result<Object, RuntimeError> {
-    let [Object::Str(kind), Object::Builtin(native), Object::Type(cls), Object::Tuple(hooks)] =
+    let [Object::Str(kind), Object::Builtin(native), Object::Type(cls), Object::Tuple(hooks), pending @ ..] =
         args
     else {
         return Ok(Object::None);
@@ -66,6 +67,10 @@ pub(super) fn make_lane(args: &[Object]) -> Result<Object, RuntimeError> {
     let lane = Lane {
         native: native.clone(),
         cls: Rc::downgrade(cls),
+        pending: match pending {
+            [Object::Type(pending)] => Rc::downgrade(pending),
+            _ => Weak::new(),
+        },
         hooks,
         approved: Cell::new(0),
         approved_version: Cell::new(0),
@@ -99,6 +104,8 @@ pub(super) fn make_lane(args: &[Object]) -> Result<Object, RuntimeError> {
 struct Lane {
     native: Rc<BuiltinFn>,
     cls: Weak<TypeObject>,
+    /// `_PendingMemo`, for a pickler.
+    pending: Weak<TypeObject>,
     hooks: HashSet<String>,
     /// The subclass last found to add nothing the engine reads, and its
     /// version then (a base's change advances it too).
@@ -149,7 +156,9 @@ impl Lane {
     }
 
     /// `pickler.dump(obj)`'s bytes and the objects it memoized, in memo
-    /// order, for a pickler as its constructor left it: an empty memo, no
+    /// order (or None, for a dump after the first, whose objects its memo
+    /// has been given), for a pickler as its constructor or an earlier dump
+    /// here left it: a memo nobody has asked for or set, no
     /// `fast` mode, no out-of-band buffers, no instance hooks, and a
     /// `dispatch_table` of its own only as a plain dict (which replaces
     /// `copyreg.dispatch_table`). `None` when the pure engine must run.
@@ -166,12 +175,21 @@ impl Lane {
             memo_attr!(inst, "_buffer_callback"),
             memo_attr!(inst, "proto"),
         );
-        let (Some(Object::Dict(memo)), Some(fast), Some(Object::None), Some(proto)) = state else {
+        let (Some(memo), Some(fast), Some(Object::None), Some(proto)) = state else {
             return Ok(Object::None);
         };
-        let empty = memo.try_borrow().is_ok_and(|m| m.is_empty());
-        if !empty
-            || !matches!(fast, Object::Int(0) | Object::Bool(false))
+        // (Empty, or as the engine's own dumps left it.)
+        let more = match &memo {
+            Object::Dict(memo) if memo.try_borrow().is_ok_and(|m| m.is_empty()) => None,
+            Object::Instance(memo) if std::ptr::eq(memo.cls_raw(), self.pending.as_ptr()) => {
+                match self.further(memo) {
+                    Some(more) => Some(more),
+                    None => return Ok(Object::None),
+                }
+            }
+            _ => return Ok(Object::None),
+        };
+        if !matches!(fast, Object::Int(0) | Object::Bool(false))
             || !matches!(proto, Object::Int(_))
             || memo_attr!(inst, "_file_write").is_none()
             || memo_attr!(inst, "persistent_id").is_some()
@@ -188,6 +206,29 @@ impl Lane {
         let Some(fix @ Object::Bool(_)) = memo_attr!(inst, "fix_imports") else {
             return Ok(Object::None);
         };
+        if let Some((Object::Builtin(more), objs)) = more {
+            let args = [
+                obj.clone(),
+                Object::Type(cls),
+                proto,
+                fix,
+                Object::None,
+                table,
+            ];
+            return Ok(match (more.call)(&args)? {
+                data @ Object::Bytes(_) => {
+                    // (A reduction that looked at the memo made a plain
+                    // dict of it: the whole list again, for a new one.)
+                    let pending = match &memo {
+                        Object::Instance(memo) => memo.slot_get("_objs"),
+                        _ => None,
+                    };
+                    let kept = pending.is_some_and(|now| now.is_same(&objs));
+                    Object::new_tuple_array([data, if kept { Object::None } else { objs }])
+                }
+                _ => Object::None,
+            });
+        }
         (self.native.call)(&[
             obj.clone(),
             Object::Type(cls),
@@ -199,9 +240,25 @@ impl Lane {
         ])
     }
 
+    /// The function for a pickler's dumps after its first (see
+    /// `super::DumpEngine::more`), which its memo, a `_PendingMemo`
+    /// nobody has looked into, keeps; and that memo's objects.
+    fn further(&self, memo: &PyInstance) -> Option<(Object, Object)> {
+        let Some(objs @ Object::List(_)) = memo.slot_get("_objs") else {
+            return None;
+        };
+        if let Some(more @ Object::Builtin(_)) = memo.slot_get("_more") {
+            return Some((more, objs));
+        }
+        let more = (self.native.call)(std::slice::from_ref(&objs)).ok()?;
+        memo.slot_set("_more", more.clone());
+        Some((more, objs))
+    }
+
     /// `unpickler.load()` for an unpickler of exactly the accelerator
-    /// class as its constructor left it (an empty memo, no out-of-band
-    /// buffers, no instance hooks): `(value, memo, protocol)` when the
+    /// class as its constructor or an earlier load here left it (a memo
+    /// nobody has asked for or set, no out-of-band buffers, no instance
+    /// hooks): `(value, memo, protocol)` when the
     /// engine decoded the next pickle of its file, the memo in slot order; the
     /// bytes it took from the file when the pure engine must go on from
     /// them; `None` with nothing read.
@@ -212,10 +269,13 @@ impl Lane {
         if !Rc::ptr_eq(&inst.cls(), &cls) {
             return Ok(Object::None);
         }
-        let empty = match memo_attr!(inst, "_weavepy_memo") {
-            Some(Object::Dict(d)) => d.try_borrow().is_ok_and(|d| d.is_empty()),
-            Some(Object::List(l)) => l.try_borrow().is_ok_and(|l| l.is_empty()),
-            _ => false,
+        // (A list is what the engine's own loads left, in slot order.)
+        let memo = match memo_attr!(inst, "_weavepy_memo") {
+            Some(Object::Dict(d)) if d.try_borrow().is_ok_and(|d| d.is_empty()) => {
+                Object::Bool(true)
+            }
+            Some(memo @ Object::List(_)) => memo,
+            _ => return Ok(Object::None),
         };
         let state = (
             memo_attr!(inst, "_file_read"),
@@ -234,9 +294,7 @@ impl Lane {
         else {
             return Ok(Object::None);
         };
-        if !empty
-            || memo_attr!(inst, "persistent_load").is_some()
-            || memo_attr!(inst, "find_class").is_some()
+        if memo_attr!(inst, "persistent_load").is_some() || memo_attr!(inst, "find_class").is_some()
         {
             return Ok(Object::None);
         }
@@ -253,7 +311,7 @@ impl Lane {
             encoding,
             errors,
             Object::None,
-            Object::Bool(true),
+            memo,
         ])?;
         Ok(match (&decoded, &prefix) {
             // (With the protocol the stream declared, which the unpickler

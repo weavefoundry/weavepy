@@ -784,10 +784,12 @@ fn make_loads(args: &[Object]) -> Result<Object, RuntimeError> {
         binds_instance: false,
         call: Box::new(move |args| {
             // (A seventh argument, `True`: the memo comes back too, for an
-            // unpickler object.)
-            let (args, keep_memo) = match args {
-                [args @ .., Object::Bool(keep)] if args.len() == 6 => (args, *keep),
-                args => (args, false),
+            // unpickler object. Or the list that is its memo so far, which
+            // the load's own values are added to.)
+            let (args, keep_memo, base) = match args {
+                [args @ .., Object::Bool(keep)] if args.len() == 6 => (args, *keep, None),
+                [args @ .., Object::List(base)] if args.len() == 6 => (args, true, Some(base)),
+                args => (args, false, None),
             };
             let [data, Object::Type(class), Object::Bool(fix_imports), Object::Str(encoding), Object::Str(errors), Object::None] =
                 args
@@ -806,8 +808,8 @@ fn make_loads(args: &[Object]) -> Result<Object, RuntimeError> {
             // Streams like the last one, which the first decoder declined,
             // go to the general one at once, a few at a time.
             if ahead(&general_next) {
-                if let Some(loaded) = load_generally(data, &guard, &context, *fix_imports) {
-                    return Ok(loaded_result(loaded?, keep_memo));
+                if let Some(loaded) = load_generally(data, &guard, &context, *fix_imports, base) {
+                    return Ok(loaded_result(loaded?, keep_memo, base));
                 }
             }
             // A one-element tuple distinguishes a decoded None from a
@@ -819,6 +821,7 @@ fn make_loads(args: &[Object]) -> Result<Object, RuntimeError> {
                     &context,
                     keep_memo,
                     *fix_imports,
+                    base.cloned(),
                 ),
                 // Decoding runs no Python code, so the borrow is safe.
                 Object::ByteArray(data) => decode_for(
@@ -827,18 +830,19 @@ fn make_loads(args: &[Object]) -> Result<Object, RuntimeError> {
                     &context,
                     keep_memo,
                     *fix_imports,
+                    base.cloned(),
                 ),
                 _ => None,
             };
             if decoded.is_none() {
-                if let Some(loaded) = load_generally(data, &guard, &context, *fix_imports) {
+                if let Some(loaded) = load_generally(data, &guard, &context, *fix_imports, base) {
                     general_next.store(AHEAD, std::sync::atomic::Ordering::Relaxed);
-                    return Ok(loaded_result(loaded?, keep_memo));
+                    return Ok(loaded_result(loaded?, keep_memo, base));
                 }
             }
             Ok(match decoded {
                 None => Object::None,
-                Some(loaded) => loaded_result(loaded, keep_memo),
+                Some(loaded) => loaded_result(loaded, keep_memo, base),
             })
         }),
         call_kw: None,
@@ -1022,76 +1026,200 @@ fn make_dumps(args: &[Object]) -> Result<Object, RuntimeError> {
     };
     // Without the `sys`, `builtins`, `pickle`, and `copyreg` modules, only
     // built-in data is encoded natively.
-    let instances = DumpsInstances::new(modules);
-    let general_next = std::sync::atomic::AtomicU8::new(0);
+    let engine = Rc::new(DumpEngine {
+        guard,
+        instances: DumpsInstances::new(modules),
+        general_next: std::sync::atomic::AtomicU8::new(0),
+    });
     Ok(Object::Builtin(Rc::new(BuiltinFn {
         name: "try_dumps",
         binds_instance: false,
         call: Box::new(move |args| {
             // (Two more arguments for a pickler object: whether the memo
-            // comes back too, and the pickler's own `dispatch_table`.)
-            let (args, export, table) = match args {
+            // comes back too, and the pickler's own `dispatch_table`. Or,
+            // for one that has dumped before, the list of what it has
+            // memoized: then a function for this dump and the ones to come
+            // comes back, see [`DumpEngine::more`].)
+            match args {
                 [args @ .., Object::Bool(export), table] if args.len() == 5 => {
-                    let table = match table {
-                        Object::None => None,
-                        Object::Dict(table) => Some(table.clone()),
-                        _ => return Ok(Object::None),
+                    let Some(call) = DumpCall::new(args, *export, table) else {
+                        return Ok(Object::None);
                     };
-                    (args, *export, table)
+                    engine.dump(&call, &mut None)
                 }
-                args => (args, false, None),
-            };
-            let [value, Object::Type(class), protocol, Object::Bool(fix_imports), Object::None] =
-                args
-            else {
-                return Ok(Object::None);
-            };
-            let protocol = match protocol {
-                Object::None => 5,
-                Object::Int(value) if *value < 0 => 5,
-                Object::Int(value @ 0..=5) => *value as u8,
-                _ => return Ok(Object::None),
-            };
-            if !guard.holds(class) {
-                return Ok(Object::None);
+                [Object::List(objs)] => Ok(DumpEngine::more(&engine, objs)),
+                args => match DumpCall::new(args, false, &Object::None) {
+                    Some(call) => engine.dump(&call, &mut None),
+                    None => Ok(Object::None),
+                },
             }
-            // (Made once, as for the unpickler.)
-            let made = std::cell::OnceCell::new();
-            let context = || made.get_or_init(|| instances.as_ref()?.context()).clone();
-            let general = || {
-                let table = table.clone();
-                dump_generally(value, protocol, *fix_imports, &context, export, table)
-            };
-            let encoded = if protocol >= 4 && ahead(&general_next) {
-                general()?
-            } else {
-                match encode::encode_for(
-                    value,
-                    protocol,
-                    *fix_imports,
-                    &context,
-                    export,
-                    table.clone(),
-                ) {
-                    None if protocol >= 4 => {
-                        general_next.store(AHEAD, std::sync::atomic::Ordering::Relaxed);
-                        general()?
-                    }
-                    encoded => encoded,
-                }
-            };
-            Ok(match encoded {
-                None => Object::None,
-                Some((data, memo)) if export => {
-                    let memo = Object::new_list(memo);
-                    crate::gc_trace::track(&memo);
-                    Object::new_tuple_array([Object::Bytes(SharedSlice::from(data)), memo])
-                }
-                Some((data, _)) => Object::Bytes(SharedSlice::from(data)),
-            })
         }),
         call_kw: None,
     })))
+}
+
+/// The native encoder with what it was made for: the pickler class it
+/// stands in for, and the modules an instance's reduction looks at.
+struct DumpEngine {
+    guard: PicklerGuard,
+    instances: Option<DumpsInstances>,
+    general_next: std::sync::atomic::AtomicU8,
+}
+
+/// The arguments of `try_dumps`.
+struct DumpCall<'a> {
+    value: &'a Object,
+    class: &'a Rc<TypeObject>,
+    protocol: u8,
+    fix_imports: bool,
+    export: bool,
+    table: Option<Rc<RefCell<DictData>>>,
+}
+
+impl<'a> DumpCall<'a> {
+    fn new(args: &'a [Object], export: bool, table: &Object) -> Option<Self> {
+        let table = match table {
+            Object::None => None,
+            Object::Dict(table) => Some(table.clone()),
+            _ => return None,
+        };
+        let [value, Object::Type(class), protocol, Object::Bool(fix_imports), Object::None] = args
+        else {
+            return None;
+        };
+        let protocol = match protocol {
+            Object::None => 5,
+            Object::Int(value) if *value < 0 => 5,
+            Object::Int(value @ 0..=5) => *value as u8,
+            _ => return None,
+        };
+        Some(Self {
+            value,
+            class,
+            protocol,
+            fix_imports: *fix_imports,
+            export,
+            table,
+        })
+    }
+}
+
+/// A pickler object's memo between its dumps (see [`DumpEngine::more`]).
+#[derive(Default)]
+struct Dumped {
+    kept: encode::Kept,
+    /// A dump took the general engine: so do the ones after it.
+    general: bool,
+}
+
+impl DumpEngine {
+    /// The pickle `call` asks for (with `export`, and the values it
+    /// memoized), or None. `dumped` is a pickler's memo, taken out: it
+    /// comes back only from a dump that goes through.
+    fn dump(
+        &self,
+        call: &DumpCall<'_>,
+        dumped: &mut Option<Dumped>,
+    ) -> Result<Object, RuntimeError> {
+        if !self.guard.holds(call.class) {
+            return Ok(Object::None);
+        }
+        let more = dumped.is_some();
+        let Dumped {
+            mut kept,
+            mut general,
+        } = dumped.take().unwrap_or_default();
+        // (Made once, as for the unpickler.)
+        let made = std::cell::OnceCell::new();
+        let context = || {
+            made.get_or_init(|| self.instances.as_ref()?.context())
+                .clone()
+        };
+        let encoded = if general || (!more && call.protocol >= 4 && ahead(&self.general_next)) {
+            dump_generally(call, &context, more.then_some(kept))?
+        } else {
+            match encode::encode_for(
+                call.value,
+                call.protocol,
+                call.fix_imports,
+                &context,
+                call.export,
+                call.table.clone(),
+                more.then(|| std::mem::take(&mut kept)),
+            ) {
+                None if call.protocol >= 4 => {
+                    if more {
+                        return Ok(Object::Bool(false));
+                    }
+                    self.general_next
+                        .store(AHEAD, std::sync::atomic::Ordering::Relaxed);
+                    general = true;
+                    dump_generally(call, &context, None)?
+                }
+                encoded => encoded,
+            }
+        };
+        Ok(match encoded {
+            None => Object::None,
+            Some((data, memo, kept)) if call.export => {
+                *dumped = kept.map(|kept| Dumped { kept, general });
+                let memo = Object::new_list(memo);
+                crate::gc_trace::track(&memo);
+                Object::new_tuple_array([Object::Bytes(SharedSlice::from(data)), memo])
+            }
+            Some((data, ..)) => Object::Bytes(SharedSlice::from(data)),
+        })
+    }
+
+    /// `more(obj, cls, protocol, fix_imports, None, dispatch_table)`: the
+    /// further dumps of a pickler that has memoized `objs`: the bytes of the
+    /// one asked for, `objs` extended with what it memoized; None where the
+    /// Python pickler must run. The function keeps the pickler's memo, by
+    /// identity, over the objects that `objs` holds (weakly, so that no
+    /// cycle through the pickler hides from the collector).
+    fn more(engine: &Rc<Self>, objs: &Rc<RefCell<Vec<Object>>>) -> Object {
+        let (engine, objs) = (engine.clone(), Rc::downgrade(objs));
+        let state: RefCell<Option<Dumped>> = RefCell::new(None);
+        Object::Builtin(Rc::new(BuiltinFn {
+            name: "more",
+            binds_instance: false,
+            call: Box::new(move |args| {
+                let ([args @ .., table], Some(objs)) = (args, objs.upgrade()) else {
+                    return Ok(Object::None);
+                };
+                let Some(call) = DumpCall::new(args, true, table) else {
+                    return Ok(Object::None);
+                };
+                let mut dumped = state.try_borrow_mut().ok().and_then(|mut s| s.take());
+                let mut general = false;
+                loop {
+                    let fits = |d: &Dumped| d.kept.is_of(&objs.borrow());
+                    if !dumped.as_ref().is_some_and(fits) {
+                        let Some(kept) = encode::Kept::over(&objs.borrow()) else {
+                            return Ok(Object::None);
+                        };
+                        dumped = Some(Dumped { kept, general });
+                    }
+                    match engine.dump(&call, &mut dumped)? {
+                        // (Turned down with the memo spent: made again, for
+                        // the general engine.)
+                        Object::Bool(false) if !general => general = true,
+                        Object::Tuple(made) => {
+                            if let Object::List(new) = &made[1] {
+                                objs.borrow_mut().append(&mut new.borrow_mut());
+                            }
+                            if let Ok(mut state) = state.try_borrow_mut() {
+                                *state = dumped;
+                            }
+                            return Ok(made[0].clone());
+                        }
+                        _ => return Ok(Object::None),
+                    }
+                }
+            }),
+            call_kw: None,
+        }))
+    }
 }
 
 /// How many calls go straight to the general engine after one that had to.
@@ -1108,10 +1236,19 @@ fn ahead(next: &std::sync::atomic::AtomicU8) -> bool {
     left != 0
 }
 
-/// What `try_loads` returns for a decoded value: it alone, or with the memo.
-fn loaded_result((value, memo): (Object, Vec<Object>), keep_memo: bool) -> Object {
+/// What `try_loads` returns for a decoded value: it alone, or with the memo
+/// (`base`, an unpickler's so far, and the load's own after it).
+fn loaded_result(
+    (value, mut memo): (Object, Vec<Object>),
+    keep_memo: bool,
+    base: Option<&Rc<RefCell<Vec<Object>>>>,
+) -> Object {
     if !keep_memo {
         return Object::new_tuple_array([value]);
+    }
+    if let Some(base) = base {
+        base.borrow_mut().append(&mut memo);
+        return Object::new_tuple_array([value, Object::List(base.clone())]);
     }
     let memo = Object::new_list(memo);
     crate::gc_trace::track(&memo);
@@ -1124,13 +1261,10 @@ fn loaded_result((value, memo): (Object, Vec<Object>), keep_memo: bool) -> Objec
 #[cold]
 #[inline(never)]
 fn dump_generally(
-    value: &Object,
-    protocol: u8,
-    fix_imports: bool,
+    call: &DumpCall<'_>,
     context: &dyn Fn() -> Option<encode::InstanceContext>,
-    export: bool,
-    table: Option<Rc<RefCell<DictData>>>,
-) -> Result<Option<(Vec<u8>, Vec<Object>)>, RuntimeError> {
+    prior: Option<encode::Kept>,
+) -> Result<Option<encode::Encoded>, RuntimeError> {
     let (Some(interp), Some(resolved)) =
         (crate::vm_singletons::current_interpreter_ptr(), context())
     else {
@@ -1140,12 +1274,13 @@ fn dump_generally(
     let interp = unsafe { &mut *interp };
     encode::general::encode_general(
         interp,
-        value,
-        protocol,
-        fix_imports,
+        call.value,
+        call.protocol,
+        call.fix_imports,
         resolved,
-        export,
-        table,
+        call.export,
+        call.table.clone(),
+        prior,
     )
     .map(Some)
 }
@@ -1160,6 +1295,7 @@ fn load_generally(
     guard: &UnpicklerGuard,
     context: &dyn Fn() -> Option<DecodeContext>,
     fix_imports: bool,
+    base: Option<&Rc<RefCell<Vec<Object>>>>,
 ) -> Option<Result<(Object, Vec<Object>), RuntimeError>> {
     let interp = crate::vm_singletons::current_interpreter_ptr()?;
     // SAFETY: published by the enclosing VM frame on this thread.
@@ -1168,12 +1304,12 @@ fn load_generally(
     match data {
         // (`data` keeps the bytes, which don't change.)
         Object::Bytes(bytes) => {
-            decode_general::decode_general(interp, bytes, fix_imports, validate, context)
+            decode_general::decode_general(interp, bytes, fix_imports, validate, context, base)
         }
         // (The code that runs may change a bytearray: a copy.)
         Object::ByteArray(bytes) => {
             let copy = bytes.borrow().to_vec();
-            decode_general::decode_general(interp, &copy, fix_imports, validate, context)
+            decode_general::decode_general(interp, &copy, fix_imports, validate, context, base)
         }
         _ => None,
     }
@@ -1469,7 +1605,10 @@ struct PlainClass {
 
 impl PlainClass {
     fn resolve(context: &DecodeContext, module: &str, name: &str) -> Option<Self> {
-        let class = classes::resolve_global(&context.modules, module, name)?;
+        Self::of(classes::resolve_global(&context.modules, module, name)?)
+    }
+
+    fn of(class: Rc<TypeObject>) -> Option<Self> {
         let has_dict = classes::plain_layout(&class, classes::DECODE_HOOKS)?;
         if !classes::benign_metaclass(&class) {
             return None;
@@ -1532,6 +1671,10 @@ struct Decoder<'c> {
     /// `fix_imports`, which renames a class a stream below protocol 3
     /// names.
     fix_imports: bool,
+    /// The memo an unpickler object's earlier loads left, whose slots come
+    /// before [`Self::memo`]'s, and how many it has.
+    base: Option<Rc<RefCell<Vec<Object>>>>,
+    base_len: usize,
 }
 
 /// INT's or LONG's argument as the pickler writes it: plain decimal digits
@@ -1679,9 +1822,12 @@ impl<'c> Decoder<'c> {
         keep_memo: bool,
         proto: u8,
         fix_imports: bool,
+        base: Option<Rc<RefCell<Vec<Object>>>>,
     ) -> Self {
         Self {
             keep_memo,
+            base_len: base.as_ref().map_or(0, |base| base.borrow().len()),
+            base,
             proto,
             fix_imports,
             opcodes: Opcodes([false; 256]),
@@ -1833,7 +1979,7 @@ impl<'c> Decoder<'c> {
     /// that builds a value.
     #[inline(never)]
     fn memoize_put(&mut self, reader: &mut Reader<'_>, stack: &[Entry]) -> Option<()> {
-        if reader.next_put(self.memo.len()) {
+        if reader.next_put(self.base_len + self.memo.len()) {
             reader.pos += 2;
             self.opcode(b'q');
             self.memoize(stack.last()?)?;
@@ -1843,12 +1989,35 @@ impl<'c> Decoder<'c> {
 
     /// GET: push the value of memo slot `slot`.
     #[inline]
-    fn push_memo(&self, stack: &mut Vec<Entry>, slot: usize) -> Option<()> {
+    fn push_memo(&mut self, stack: &mut Vec<Entry>, slot: usize) -> Option<()> {
+        let Some(slot) = slot.checked_sub(self.base_len) else {
+            return self.push_base(stack, slot);
+        };
         let (value, node) = self.memo.get(slot)?;
         if *node == SPENT {
             return None;
         }
         push_entry!(stack, clone_value(value), *node);
+        Some(())
+    }
+
+    /// [`Self::push_memo`] for a value an earlier load left. It takes no
+    /// items here, whatever it is: a [`LEAF`], unless a class to make an
+    /// instance of.
+    #[inline(never)]
+    fn push_base(&mut self, stack: &mut Vec<Entry>, slot: usize) -> Option<()> {
+        let value = clone_value(self.base.as_ref()?.borrow().get(slot)?);
+        let mut node = LEAF;
+        if let Object::Type(class) = &value {
+            let known = |c: &PlainClass| Rc::ptr_eq(&c.class, class);
+            if self.classes.iter().any(known) {
+                node = CLASS;
+            } else if let Some(class) = PlainClass::of(class.clone()) {
+                push(&mut self.classes, class)?;
+                node = CLASS;
+            }
+        }
+        push_entry!(stack, value, node);
         Some(())
     }
 
@@ -2575,7 +2744,7 @@ impl<'c> Decoder<'c> {
                     b'r' => usize::try_from(reader.u32()?).ok()?,
                     _ => reader.slot_line()?,
                 };
-                if slot != self.memo.len() {
+                if slot != self.base_len + self.memo.len() {
                     return None;
                 }
                 self.memoize(top(&*stack, &*marks)?)?;
@@ -2661,20 +2830,23 @@ fn decode(
     validate: impl FnOnce(&Opcodes) -> bool,
     context: &dyn Fn() -> Option<DecodeContext>,
 ) -> Option<Object> {
-    decode_for(data, validate, context, false, true).map(|(root, _)| root)
+    decode_for(data, validate, context, false, true, None).map(|(root, _)| root)
 }
 
 /// The value the pickle `data` holds, built with no Python code run, once
 /// `validate` accepts the opcodes it used. With `keep_memo` (an unpickler
 /// object's load), the memo's values too, in slot order, as the
 /// unpickler's memo holds them after the load. `fix_imports` is the
-/// unpickler's, for a stream below protocol 3 that names a class.
+/// unpickler's, for a stream below protocol 3 that names a class. `base`
+/// is the memo that unpickler's earlier loads left; the values given are
+/// those that come after it.
 fn decode_for(
     data: &[u8],
     validate: impl FnOnce(&Opcodes) -> bool,
     context: &dyn Fn() -> Option<DecodeContext>,
     keep_memo: bool,
     fix_imports: bool,
+    base: Option<Rc<RefCell<Vec<Object>>>>,
 ) -> Option<(Object, Vec<Object>)> {
     // A PROTO header of protocol 2 or later, or (protocols 0 and 1) none.
     let proto = match data {
@@ -2683,7 +2855,7 @@ fn decode_for(
         _ => 0,
     };
     let mut scratch = Scratch::take();
-    let mut decoder = Decoder::new(context, &mut scratch, keep_memo, proto, fix_imports);
+    let mut decoder = Decoder::new(context, &mut scratch, keep_memo, proto, fix_imports, base);
     let result = decoder
         .parse(data, &mut scratch.stack, &mut scratch.marks)
         // The code of the Python functions that the stream's instructions

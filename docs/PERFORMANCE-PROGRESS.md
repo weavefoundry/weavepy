@@ -12370,6 +12370,49 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 183 (2026-12-30): CPython's own tests were timed on both
+    interpreters, module by module, to find what's many times slower here.
+    What stood out is now within one to three times CPython's cost.
+  - One `Pickler` that dumps many objects costs 1 to 5 times CPython's time,
+    and one `Unpickler` that loads them 1 to 2 times, where they cost 7 to 52
+    times. The native engine keeps the memo from call to call, where only a
+    pickler's first call went to it.
+  - Text with `\r\n` or `\r` line ends, read by lines over a byte stream,
+    costs about twice CPython's time where it cost 6 to 11 times.
+  - Weak references to one object that many hold no longer slow each new one
+    down: with 16,000 of them, 0.46 microseconds each where it was 30.8.
+  - `array`: slices with a step are read, stored, and deleted natively
+    (reading one, 1,932 instructions; CPython: 879), arrays of characters are
+    as fast as arrays of numbers (an item read, 320 instructions where it cost
+    4,513; 377), and a value out of range is refused for a fifth of what it
+    cost (3,047; 2,047).
+  - `struct.error` costs half of what it did, `threading.local()` a ninth
+    less to make and a third less for a subclass, and `frame.clear()`, which
+    `assertRaises` calls for each frame, runs in place: `assertRaises` costs
+    15% to 25% less.
+  - Dictionaries keyed by built-in functions and bound methods, the operators
+    of lists, tuples, and dictionaries with objects of their subclasses, and
+    methods that pass their arguments on to a dictionary's (SQLAlchemy's
+    `immutabledict`) run in place, for a fifth to a half of the cost.
+  - `set.update` and `set.union` add the items of ranges, dictionaries, dict
+    views, and text in place.
+  - `platform.platform()` costs twice CPython's time where it cost 87 times:
+    it asks `os.confstr`, which was missing, and ran a program instead.
+  - Faults fixed: the hash of a bound method called its object's `__hash__`;
+    `os.confstr` was missing; `array('f')` refused what C stores as infinity,
+    and `array('L').append` numbers past the largest signed one; an array's
+    errors had words of their own, and it converted a value before it looked
+    at the index; a list was accepted for an array's slice; an array with a
+    view out couldn't have items taken away, but some could be added;
+    `struct.error` showed a `ValueError` as its context; `frame.clear` had no
+    `__self__`; a `readline` of a `TextIOWrapper` or `BufferedReader`
+    subclass wasn't asked for the lines of a loop; objects of `BytesIO`,
+    `StringIO`, and `FileIO` subclasses in a reference cycle were never freed;
+    `threading.local` objects had no weak references; and a subclass of
+    `decimal.Context` couldn't have attributes.
+  - Left: pickling a function below protocol 4 (5.7 times CPython's cost),
+    `Counter` comparisons (3.3 times), and `gb2312` with an error handler of
+    one's own (17 times).
   - Batch 182 (2026-12-30): the interpreter runs code that isn't compiled yet
     for less. That's what most of a program's first runs are made of.
   - Taking apart a named tuple, or any object of a `tuple` subclass, costs 503

@@ -51,34 +51,16 @@ _get_ident = _thread.get_ident
 __all__ = ["local"]
 
 
-# Registry of every live ``_localimpl`` so the native teardown can evict a
-# dead thread's slots. CPython relies on a per-thread ``ref(thread,
+# A weak reference to every live ``_localimpl``, so the native teardown can
+# evict a dead thread's slots. CPython relies on a per-thread ``ref(thread,
 # thread_deleted)``; WeavePy keys on idents and drives eviction via
-# ``_clear_thread``.
-_locals_lock = _thread.allocate_lock()
-_all_impls = {}
+# ``_clear_thread``. (Each reference's callback is the set's own ``discard``:
+# one native step, which needs none of this module's globals when the module
+# is being cleared at interpreter teardown.)
+_impl_refs = set()
 # Idents of threads that have (or had) a namespace in some ``local``: the
 # native teardown skips ``_clear_thread`` for a thread not listed here.
 _idents = {}
-
-
-def _register_impl(impl):
-    key = id(impl)
-
-    def _drop(_ref, key=key, lock=_locals_lock, impls=_all_impls):
-        # Default-bound so the callback still works while this module's
-        # globals are being blanked at interpreter teardown (the
-        # ``_PyModule_ClearDict`` step of a sub-interpreter's ``close()``),
-        # when ``_locals_lock`` and ``_all_impls`` already read as None.
-        with lock:
-            impls.pop(key, None)
-
-    try:
-        ref = _weakref.ref(impl, _drop)
-    except TypeError:
-        return
-    with _locals_lock:
-        _all_impls[key] = ref
 
 
 def _clear_thread(thread_ident):
@@ -95,9 +77,7 @@ def _clear_thread(thread_ident):
     """
     cleared = 0
     _idents.pop(thread_ident, None)
-    with _locals_lock:
-        refs = list(_all_impls.values())
-    for ref in refs:
+    for ref in list(_impl_refs):
         impl = ref()
         if impl is None:
             continue
@@ -147,7 +127,7 @@ def _slot(self, impl):
 
 
 class local:
-    __slots__ = ('_local__impl',)
+    __slots__ = ('_local__impl', '__weakref__')
 
     def __new__(cls, /, *args, **kw):
         if (args or kw) and (cls.__init__ is object.__init__):
@@ -160,9 +140,10 @@ class local:
         # a first touch from inside it mustn't run ``__init__`` again
         # (CPython's ``local_new`` and ``_threading_local`` do the same).
         ident = _get_ident()
-        impl.dicts[ident] = {}
+        impl.dicts[ident] = dct = {}
         _idents[ident] = None
-        _register_impl(impl)
+        _impl_refs.add(_weakref.ref(impl, _impl_refs.discard))
+        _native.remember(self, dct)
         return self
 
     def _local__namespace(self):

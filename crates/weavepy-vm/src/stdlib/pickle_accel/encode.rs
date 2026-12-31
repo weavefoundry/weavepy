@@ -278,9 +278,10 @@ struct Encoder<'a> {
     // While only one thread runs, nothing else can mutate the graph,
     // so the values stay alive and unpinned.
     pins: Option<Vec<Object>>,
-    // Memo positions taken by the default state's temporary tuple and
-    // dictionary, to which no later object can refer.
-    anonymous: u32,
+    // Memo positions less entries of `memo`: those taken by the default
+    // state's temporary tuple and dictionary, to which no later object can
+    // refer, less the second names of [`Kept::over`].
+    anonymous: i64,
     // The memoized values in memo order, for a pickler object that keeps
     // its memo between dumps (`None` for an anonymous position).
     export: Option<Vec<Object>>,
@@ -412,6 +413,72 @@ impl MemoTable {
     }
 }
 
+/// What a pickler object keeps of its memo from one dump to the next: the
+/// table over the objects its dumps memoized, which `objs`, the pickler's
+/// own list of them, keeps alive.
+#[derive(Default)]
+pub(super) struct Kept {
+    memo: MemoTable,
+    anonymous: i64,
+}
+
+impl Kept {
+    /// Whether the table is of `objs`, as it stands after a dump that
+    /// went through.
+    pub(super) fn is_of(&self, objs: &[Object]) -> bool {
+        self.memo.len as i64 + self.anonymous == objs.len() as i64
+    }
+
+    /// The table over `objs`, made afresh.
+    #[cold]
+    pub(super) fn over(objs: &[Object]) -> Option<Self> {
+        let mut memo = MemoTable::default();
+        for (index, value) in objs.iter().enumerate() {
+            if matches!(value, Object::None) {
+                continue;
+            }
+            // (A string that the pickler might have made is met again by
+            // either name.)
+            for id in [Some(identity(value)), made_identity(value)] {
+                let Some(id) = id else { continue };
+                if let Err(slot) = memo.find(id)? {
+                    memo.insert(slot, id, u32::try_from(index).ok()?);
+                }
+            }
+        }
+        let anonymous = i64::try_from(objs.len()).ok()? - i64::try_from(memo.len).ok()?;
+        Some(Self { memo, anonymous })
+    }
+}
+
+/// The string that a memo position of a kept memo stands for when the
+/// pickler made it for a `bytes` object: the interned one.
+fn made_string(id: i64) -> Object {
+    let text = match LATIN1_CHAR - id {
+        byte @ 0..=255 => char::from(byte as u8).to_string(),
+        _ => "latin1".to_owned(),
+    };
+    Object::Str(crate::stdlib::sys::intern_shared(&text.as_str().into()))
+}
+
+/// The identity under which [`made_string`]'s string was memoized, if
+/// `value` is one.
+fn made_identity(value: &Object) -> Option<i64> {
+    let Object::Str(text) = value else {
+        return None;
+    };
+    let id = if text.as_ref() == "latin1" {
+        LATIN1_NAME
+    } else {
+        let mut chars = text.chars();
+        match (chars.next(), chars.next()) {
+            (Some(ch), None) if u32::from(ch) < 256 => LATIN1_CHAR - i64::from(u32::from(ch)),
+            _ => return None,
+        }
+    };
+    matches!(made_string(id), Object::Str(made) if made.as_ptr() == text.as_ptr()).then_some(id)
+}
+
 /// `id(value)` for the kinds of value the encoder memoizes.
 #[inline]
 fn identity(value: &Object) -> i64 {
@@ -467,9 +534,7 @@ fn slot_state(
 
 impl Encoder<'_> {
     fn next_index(&self) -> Option<u32> {
-        u32::try_from(self.memo.len)
-            .ok()?
-            .checked_add(self.anonymous)
+        u32::try_from(self.memo.len as i64 + self.anonymous).ok()
     }
 
     #[inline]
@@ -536,7 +601,7 @@ impl Encoder<'_> {
         }
         if let Some(export) = &mut self.export {
             export.try_reserve(1).ok()?;
-            export.push(Object::None);
+            export.push(id.map_or(Object::None, made_string));
         }
         self.put(index)
     }
@@ -1306,11 +1371,17 @@ impl Encoder<'_> {
     }
 }
 
+/// A pickle, the values its dump memoized (see [`encode_for`]), and the
+/// pickler's memo when there was one before.
+pub(super) type Encoded = (Vec<u8>, Vec<Object>, Option<Kept>);
+
 /// `value`'s protocol-`protocol` pickle. With `export` (a pickler object's
 /// dump), the values the dump memoized too, in memo order (`None` for a
 /// position no later object can refer to: an instance's temporary state),
 /// as the pickler's memo holds them after the dump; `table` is a pickler's
 /// own `dispatch_table`, consulted in place of `copyreg.dispatch_table`.
+/// `prior` is a pickler's memo so far, which comes back with what this dump
+/// adds (the values given are those alone).
 pub(super) fn encode_for(
     value: &Object,
     protocol: u8,
@@ -1318,7 +1389,8 @@ pub(super) fn encode_for(
     context: &dyn Fn() -> Option<InstanceContext>,
     export: bool,
     table: Option<Rc<RefCell<DictData>>>,
-) -> Option<(Vec<u8>, Vec<Object>)> {
+    prior: Option<Kept>,
+) -> Option<Encoded> {
     encode_with_context(
         value,
         protocol,
@@ -1327,6 +1399,7 @@ pub(super) fn encode_for(
         context,
         export,
         table,
+        prior,
     )
 }
 
@@ -1340,8 +1413,9 @@ fn encode_with_headroom(value: &Object, protocol: u8, python_headroom: usize) ->
         &|| None,
         false,
         None,
+        None,
     )
-    .map(|(data, _)| data)
+    .map(|(data, _, _)| data)
 }
 
 fn encode_with_context(
@@ -1352,7 +1426,8 @@ fn encode_with_context(
     context: &dyn Fn() -> Option<InstanceContext>,
     export: bool,
     table: Option<Rc<RefCell<DictData>>>,
-) -> Option<(Vec<u8>, Vec<Object>)> {
+    prior: Option<Kept>,
+) -> Option<Encoded> {
     if protocol > 5 {
         return None;
     }
@@ -1361,7 +1436,11 @@ fn encode_with_context(
     // last two output sizes: a `dumps` loop, even one that alternates
     // between two values, then neither regrows the table nor copies the
     // output as it doubles.
-    let memo = SPARE_MEMO.with(std::cell::Cell::take).unwrap_or_default();
+    let keeps = prior.is_some();
+    let Kept { memo, anonymous } = prior.unwrap_or_else(|| Kept {
+        memo: SPARE_MEMO.with(std::cell::Cell::take).unwrap_or_default(),
+        anonymous: 0,
+    });
     let (last, before) = OUTPUT_HINT.with(std::cell::Cell::get);
     let hint = last.max(before);
     let mut encoder = Encoder {
@@ -1374,7 +1453,7 @@ fn encode_with_context(
         fix_imports,
         memo,
         pins: crate::sync::threads_started().then(Vec::new),
-        anonymous: 0,
+        anonymous,
         export: export.then(Vec::new),
         table,
         active: Vec::new(),
@@ -1401,15 +1480,24 @@ fn encode_with_context(
         Some(())
     })();
     let mut memo = std::mem::take(&mut encoder.memo);
-    if memo.entries.len() <= MAX_SPARE_MEMO {
-        memo.clear();
-        SPARE_MEMO.with(|spare| spare.set(Some(memo)));
-    }
+    let kept = if keeps {
+        Some(Kept {
+            memo,
+            anonymous: encoder.anonymous,
+        })
+    } else {
+        if memo.entries.len() <= MAX_SPARE_MEMO {
+            memo.clear();
+            SPARE_MEMO.with(|spare| spare.set(Some(memo)));
+        }
+        None
+    };
     done?;
     OUTPUT_HINT.with(|h| h.set((encoder.writer.output.len(), last)));
     Some((
         encoder.writer.output,
         encoder.export.take().unwrap_or_default(),
+        kept,
     ))
 }
 

@@ -1189,6 +1189,8 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             Object::Builtin(install),
         );
         register(&mut d, "_array_methods", array_methods);
+        register(&mut d, "_array_range_error", array_raise_range);
+        register(&mut d, "_array_check_resize", array_check_resize);
         register(&mut d, "_unpack_iterator_methods", unpack_iterator_methods);
         register(&mut d, "_native_iter_unpack", b_native_iter_unpack);
         register(&mut d, "_all_exact", all_exact);
@@ -1552,8 +1554,48 @@ fn array_item_size(typecode: u8) -> Option<usize> {
         b'i' | b'I' | b'f' => 4,
         b'l' | b'L' => std::mem::size_of::<std::ffi::c_long>(),
         b'q' | b'Q' | b'd' => 8,
+        b'w' => 4,
+        // (C's `wchar_t`.)
+        b'u' => WCHAR,
         _ => return None,
     })
+}
+
+/// The bytes of a `'u'` array's items.
+const WCHAR: usize = if cfg!(windows) { 2 } else { 4 };
+
+/// The character in an item of a unicode array: `None` for one no text
+/// holds (half of a surrogate pair, a code past the last), which the
+/// Python method has.
+fn array_char(raw: &[u8]) -> Option<Object> {
+    let code = match raw.len() {
+        2 => u32::from(u16::from_ne_bytes(raw.try_into().ok()?)),
+        _ => u32::from_ne_bytes(raw.try_into().ok()?),
+    };
+    let mut utf8 = [0; 4];
+    let text: &str = char::from_u32(code)?.encode_utf8(&mut utf8);
+    Some(Object::Str(
+        crate::shared_value::SharedStr::small(text)
+            .unwrap_or_else(|| crate::shared_value::SharedStr::with_count(text, 1)),
+    ))
+}
+
+/// Whether every item in a unicode array's buffer is a character (see
+/// [`array_char`]); true of any other array's.
+fn array_all_chars(typecode: u8, buf: &[u8]) -> bool {
+    match (typecode, WCHAR) {
+        (b'u', 2) => buf
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|raw| !(0xd800..0xe000).contains(&u16::from_ne_bytes(*raw))),
+        (b'w' | b'u', _) => buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|raw| char::from_u32(u32::from_ne_bytes(*raw)).is_some()),
+        _ => true,
+    }
 }
 
 /// The item packed in `raw` (its typecode's size, native order), when it
@@ -1579,6 +1621,7 @@ fn array_item_read(typecode: u8, raw: &[u8]) -> Option<Object> {
         b'I' | b'L' | b'Q' => Object::Int(unsigned(raw)?),
         b'f' => Object::Float(f64::from(f32::from_ne_bytes(raw.try_into().ok()?))),
         b'd' => Object::Float(f64::from_ne_bytes(raw.try_into().ok()?)),
+        b'w' | b'u' => return array_char(raw),
         _ => return None,
     })
 }
@@ -1591,11 +1634,9 @@ fn array_item_write(typecode: u8, value: &Object, out: &mut [u8; 8]) -> Option<u
     let size = array_item_size(typecode)?;
     match (typecode, value) {
         (b'f', Object::Float(v)) => {
-            let narrow = *v as f32;
-            if narrow.is_infinite() && v.is_finite() {
-                return None;
-            }
-            out[..4].copy_from_slice(&narrow.to_ne_bytes());
+            // (One too large for a C `float` is infinite there, as C
+            // converts it.)
+            out[..4].copy_from_slice(&(*v as f32).to_ne_bytes());
         }
         (b'd', Object::Float(v)) => out.copy_from_slice(&v.to_ne_bytes()),
         // An int (or bool) stored in a float array: its `float()`, as the
@@ -1607,6 +1648,19 @@ fn array_item_write(typecode: u8, value: &Object, out: &mut [u8; 8]) -> Option<u
             };
             return array_item_write(typecode, &Object::Float(v), out);
         }
+        (b'w' | b'u', Object::Str(s)) => {
+            let mut chars = s.chars();
+            let (Some(c), None) = (chars.next(), chars.next()) else {
+                return None;
+            };
+            let code = u32::from(c);
+            if size == 2 {
+                out[..2].copy_from_slice(&u16::try_from(code).ok()?.to_ne_bytes());
+            } else {
+                out[..4].copy_from_slice(&code.to_ne_bytes());
+            }
+        }
+        (b'w' | b'u', _) => return None,
         (_, Object::Bool(b)) => {
             return array_item_write(typecode, &Object::Int(i64::from(*b)), out);
         }
@@ -1623,6 +1677,10 @@ fn array_item_write(typecode: u8, value: &Object, out: &mut [u8; 8]) -> Option<u
                 return None;
             }
             out[..size].copy_from_slice(low_bytes(&v.to_ne_bytes(), size));
+        }
+        // (The upper half of an unsigned 64-bit item's range.)
+        (b'L' | b'Q', Object::Long(v)) if size == 8 => {
+            out.copy_from_slice(&num_traits::ToPrimitive::to_u64(&**v)?.to_ne_bytes());
         }
         _ => return None,
     }
@@ -1785,12 +1843,17 @@ fn array_pure_new(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Option
         | Object::Tuple(_)
         | Object::Bytes(_)
         | Object::ByteArray(_)
+        | Object::Str(_)
         | Object::Instance(_))] => (code, Some(items)),
         _ => return None,
     };
     let [typecode] = *code.as_bytes() else {
         return None;
     };
+    // (`'u'` warns.)
+    if typecode == b'u' {
+        return None;
+    }
     let size = array_item_size(typecode)?;
     if Rc::as_ptr(cls) as usize != ARRAY_CLASS.load(std::sync::atomic::Ordering::Relaxed)
         || crate::trace::any_watchers_active()
@@ -1828,6 +1891,12 @@ fn array_pure_new(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Option
     match items {
         Some(Object::List(items)) => pack_all(&items.try_borrow().ok()?)?,
         Some(Object::Tuple(items)) => pack_all(items)?,
+        Some(Object::Str(text)) if typecode == b'w' => {
+            buf.reserve(text.len() * size);
+            for c in text.chars() {
+                buf.extend_from_slice(&u32::from(c).to_ne_bytes());
+            }
+        }
         // Whole items' bytes, as `frombytes` takes them (a ragged length
         // is the method's error to raise).
         Some(Object::Bytes(data)) if data.len() % size == 0 => buf = data.to_vec(),
@@ -1853,6 +1922,7 @@ fn array_pure_new(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Option
     // (`_KINDS` and `_INT_RANGES`: an int's range by width and sign.)
     let (kind, lo, hi) = match typecode {
         b'f' | b'd' => (1, Object::Int(0), Object::Int(0)),
+        b'w' => (2, Object::Int(0), Object::Int(0)),
         _ => {
             let shift = 64 - 8 * size as u32;
             if typecode.is_ascii_lowercase() {
@@ -1872,9 +1942,16 @@ fn array_pure_new(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Option
             }
         }
     };
+    // (`struct`'s code for an item: its own, or a C `unsigned int`'s for a
+    // character.)
+    let format = if typecode == b'w' {
+        Object::from_static("I")
+    } else {
+        Object::Str(code.clone())
+    };
     let values = [
         Object::Str(code.clone()),
-        Object::Str(code.clone()),
+        format,
         Object::Int(size as i64),
         Object::new_bytearray(buf),
         Object::Int(kind),
@@ -2130,10 +2207,15 @@ fn array_matches(
     value: &Object,
     mut on_match: impl FnMut(usize) -> bool,
 ) -> Option<()> {
-    if !matches!(value, Object::Int(_) | Object::Float(_) | Object::Bool(_)) {
+    let (typecode, buf) = array_instance_parts(recv)?;
+    // (Text in an array of characters, a number in one of numbers.)
+    if !match value {
+        Object::Int(_) | Object::Float(_) | Object::Bool(_) => !matches!(typecode, b'w' | b'u'),
+        Object::Str(_) => matches!(typecode, b'w' | b'u'),
+        _ => false,
+    } {
         return None;
     }
-    let (typecode, buf) = array_instance_parts(recv)?;
     let size = array_item_size(typecode)?;
     let buf = buf.try_borrow().ok()?;
     // (A caller's answer counts only when the whole scan settles: an
@@ -2505,7 +2587,12 @@ fn array_delitem_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
             }
             (at as usize * size, at as usize * size + size)
         }
-        Object::Slice(sl) => array_byte_run(sl, len, size)?,
+        Object::Slice(sl) => match array_byte_run(sl, len, size) {
+            Some(run) => run,
+            None => {
+                return array_drop_places_fast(&buf, sl, size).map(|()| Ok(Object::None));
+            }
+        },
         _ => return None,
     };
     array_drain(&buf, lo, hi)?;
@@ -2569,6 +2656,9 @@ fn array_items_equal(a: &Object, b: &Object) -> Option<bool> {
     }
     array_item_size(typecode)?;
     let (x, y) = (x.try_borrow().ok()?, y.try_borrow().ok()?);
+    if !array_all_chars(typecode, &x) || !array_all_chars(typecode, &y) {
+        return None;
+    }
     Some(match typecode {
         b'f' => {
             let (p, q) = (x.as_chunks::<4>().0, y.as_chunks::<4>().0);
@@ -2629,6 +2719,8 @@ fn array_num(typecode: u8, raw: &[u8]) -> Option<ArrayNum> {
         b'Q' => Int(u64::from_ne_bytes(raw.try_into().ok()?).into()),
         b'f' => Float(f32::from_ne_bytes(raw.try_into().ok()?).into()),
         b'd' => Float(f64::from_ne_bytes(raw.try_into().ok()?)),
+        b'u' if WCHAR == 2 => Int(u16::from_ne_bytes(raw.try_into().ok()?).into()),
+        b'w' | b'u' => Int(u32::from_ne_bytes(raw.try_into().ok()?).into()),
         _ => return None,
     })
 }
@@ -2648,6 +2740,9 @@ fn array_order(args: &[Object], op: u8) -> Option<Result<Object, RuntimeError>> 
     }
     let size = array_item_size(typecode)?;
     let (x, y) = (x.try_borrow().ok()?, y.try_borrow().ok()?);
+    if !array_all_chars(typecode, &x) || !array_all_chars(typecode, &y) {
+        return None;
+    }
     let decide = |ord: Option<std::cmp::Ordering>| {
         use std::cmp::Ordering::{Greater, Less};
         Some(Ok(Object::Bool(match (op, ord) {
@@ -3065,6 +3160,8 @@ fn array_item_at(typecode: u8, buf: &[u8], index: usize) -> Option<Option<Object
         b'Q' => Object::Int(i64::try_from(item!(u64)).ok()?),
         b'f' => Object::Float(f64::from(item!(f32))),
         b'd' => Object::Float(item!(f64)),
+        b'u' if WCHAR == 2 => array_char(&item!(u16).to_ne_bytes())?,
+        b'w' | b'u' => array_char(&item!(u32).to_ne_bytes())?,
         _ => return None,
     }))
 }
@@ -3132,6 +3229,151 @@ fn array_getitem_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     .map(Ok)
 }
 
+/// CPython's error for an int that an item of the array's typecode can't
+/// hold: the conversions of its setters have their own words.
+fn array_range_error(typecode: u8, value: &Object) -> Option<RuntimeError> {
+    use num_traits::{Signed, ToPrimitive};
+    // (Whether it's below zero, and its value as a C `long` and as an
+    // `unsigned long`, where it has them.)
+    let (negative, long, ulong) = match value {
+        Object::Int(v) => (*v < 0, Some(*v), u64::try_from(*v).ok()),
+        Object::Long(v) => (v.is_negative(), v.to_i64(), v.to_u64()),
+        _ => return None,
+    };
+    const NO_LONG: &str = "Python int too large to convert to C long";
+    let side = |v: i64, name: &str| {
+        let end = if v < 0 {
+            "less than minimum"
+        } else {
+            "greater than maximum"
+        };
+        format!("{name} is {end}")
+    };
+    let words = match (typecode, long) {
+        (b'b' | b'B' | b'h' | b'H' | b'i' | b'l', None) => NO_LONG.to_owned(),
+        (b'l', _) => NO_LONG.to_owned(),
+        (b'b', Some(v)) if i16::try_from(v).is_err() => side(v, "signed short integer"),
+        (b'b', Some(v)) => side(v, "signed char"),
+        (b'B', Some(v)) => side(v, "unsigned byte integer"),
+        (b'h', Some(v)) => side(v, "signed short integer"),
+        (b'H', Some(v)) if i32::try_from(v).is_err() => side(v, "signed integer"),
+        (b'H', Some(v)) => side(v, "unsigned short"),
+        (b'i', Some(v)) => side(v, "signed integer"),
+        (b'I' | b'L', _) if negative => "can't convert negative value to unsigned int".to_owned(),
+        (b'I', _) if ulong.is_some() => "unsigned int is greater than maximum".to_owned(),
+        (b'I' | b'L', _) => "Python int too large to convert to C unsigned long".to_owned(),
+        (b'Q', _) if negative => "can't convert negative int to unsigned".to_owned(),
+        (b'q' | b'Q', _) => "int too big to convert".to_owned(),
+        _ => return None,
+    };
+    Some(crate::error::overflow_error(words))
+}
+
+/// `_array_range_error(typecode, value)`: raises [`array_range_error`].
+fn array_raise_range(args: &[Object]) -> Result<Object, RuntimeError> {
+    let error = match args {
+        [Object::Str(code), value] => match code.as_bytes() {
+            [typecode] => array_range_error(*typecode, value),
+            _ => None,
+        },
+        _ => None,
+    };
+    Err(error.unwrap_or_else(|| crate::error::overflow_error("array item out of range")))
+}
+
+/// `_array_check_resize(buffer)`: raises CPython's `BufferError` while a
+/// view of the array's `bytearray` is exported.
+fn array_check_resize(args: &[Object]) -> Result<Object, RuntimeError> {
+    match args {
+        [Object::ByteArray(buf)] if crate::object::bytearray_is_exported(buf) => Err(
+            crate::error::buffer_error("cannot resize an array that is exporting buffers"),
+        ),
+        _ => Ok(Object::None),
+    }
+}
+
+/// Where the items of an extended slice are, of `n`: the first, the step
+/// to the next, and how many. `None` for bounds that run code.
+fn array_slice_places(sl: &crate::object::PySlice, n: usize) -> Option<(i64, i64, usize)> {
+    if ![&sl.start, &sl.stop, &sl.step]
+        .iter()
+        .all(|v| matches!(v, Object::None | Object::Int(_)))
+    {
+        return None;
+    }
+    let (start, _, step, count) = crate::adjust_slice(n as i64, sl).ok()?;
+    Some((start, step, count as usize))
+}
+
+/// `a[i:j:k] = b` for another array of the same typecode, or `a` itself,
+/// with as many items as the slice.
+fn array_store_places_fast(
+    recv: &Object,
+    sl: &crate::object::PySlice,
+    value: &Object,
+) -> Option<()> {
+    let (typecode, buf) = array_parts(recv)?;
+    let (other_code, other) = array_parts(value)?;
+    if typecode != other_code {
+        return None;
+    }
+    let size = array_item_size(typecode)?;
+    // (Read first: it may be the array stored to.)
+    let source = other.try_borrow().ok()?.clone();
+    let mut target = buf.try_borrow_mut().ok()?;
+    let (start, step, count) = array_slice_places(sl, target.len() / size)?;
+    if step == 1 || count != source.len() / size {
+        return None;
+    }
+    let mut at = start;
+    for item in source.chunks_exact(size) {
+        let lo = usize::try_from(at).ok()? * size;
+        target.get_mut(lo..lo + size)?.copy_from_slice(item);
+        at += step;
+    }
+    Some(())
+}
+
+/// `del a[i:j:k]`, while no view of the array is exported: the items that
+/// stay moved down over those that go.
+fn array_drop_places_fast(
+    buf: &Rc<RefCell<Vec<u8>>>,
+    sl: &crate::object::PySlice,
+    size: usize,
+) -> Option<()> {
+    if crate::object::bytearray_is_exported(buf) {
+        return None;
+    }
+    let mut buf = buf.try_borrow_mut().ok()?;
+    let (start, step, count) = array_slice_places(sl, buf.len() / size)?;
+    if count == 0 {
+        return Some(());
+    }
+    // (From the lowest up, whichever way the slice goes.)
+    let first = if step < 0 {
+        start + (count as i64 - 1) * step
+    } else {
+        start
+    };
+    let (first, step) = (
+        usize::try_from(first).ok()?,
+        usize::try_from(step.unsigned_abs()).ok()?,
+    );
+    let mut to = first * size;
+    for k in 0..count {
+        let from = (first + k * step + 1) * size;
+        let until = if k + 1 == count {
+            buf.len()
+        } else {
+            from + (step - 1) * size
+        };
+        buf.copy_within(from..until, to);
+        to += until - from;
+    }
+    buf.truncate(to);
+    Some(())
+}
+
 /// `a[i:j] = b` for another array of the same typecode: the run's bytes
 /// replaced by `b`'s, in place when the lengths match, and otherwise only
 /// while no view of `a` is exported.
@@ -3145,7 +3387,7 @@ fn array_store_run_fast(recv: &Object, sl: &crate::object::PySlice, value: &Obje
     let source = other.try_borrow().ok()?;
     let mut target = buf.try_borrow_mut().ok()?;
     let (lo, hi) = array_byte_run(sl, target.len(), size)?;
-    if hi - lo == source.len() {
+    if hi - lo == source.len() && !source.is_empty() {
         target[lo..hi].copy_from_slice(&source);
     } else {
         // (The export registry doesn't read the buffer: checking under the
@@ -3163,19 +3405,24 @@ fn array_store_run_fast(recv: &Object, sl: &crate::object::PySlice, value: &Obje
 /// [`array_store_run_fast`]).
 fn array_setitem_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     if let [recv, Object::Slice(sl), value @ Object::Instance(_)] = args {
-        return array_store_run_fast(recv, sl, value).map(|()| Ok(Object::None));
+        return array_store_run_fast(recv, sl, value)
+            .or_else(|| array_store_places_fast(recv, sl, value))
+            .map(|()| Ok(Object::None));
     }
     let [recv, Object::Int(index), value] = args else {
         return None;
     };
     with_array(recv, |typecode, buf| {
         let mut packed = [0u8; 8];
-        let size = array_item_write(typecode, value, &mut packed)?;
+        let size = array_item_size(typecode)?;
         let mut buf = buf.try_borrow_mut().ok()?;
         let n = (buf.len() / size) as i64;
         let at = if *index < 0 { *index + n } else { *index };
         if !(0..n).contains(&at) {
             return None;
+        }
+        if array_item_write(typecode, value, &mut packed).is_none() {
+            return array_range_error(typecode, value).map(Err);
         }
         let off = at as usize * size;
         buf[off..off + size].copy_from_slice(&packed[..size]);
@@ -3183,17 +3430,19 @@ fn array_setitem_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     })
 }
 
-/// `a.append(v)` for a plain value the item holds, while no view of the
-/// array is exported (a resize under one is refused by the Python method).
+/// `a.append(v)` for a plain value: added, or refused with CPython's error
+/// (one the item can't hold, or while a view of the array is exported).
 fn array_append_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let [recv, value] = args else {
         return None;
     };
     let (typecode, buf) = array_parts(recv)?;
     let mut packed = [0u8; 8];
-    let size = array_item_write(typecode, value, &mut packed)?;
+    let Some(size) = array_item_write(typecode, value, &mut packed) else {
+        return array_range_error(typecode, value).map(Err);
+    };
     if crate::object::bytearray_is_exported(&buf) {
-        return None;
+        return Some(array_check_resize(&[Object::ByteArray(buf)]));
     }
     buf.try_borrow_mut()
         .ok()?
@@ -3756,20 +4005,49 @@ fn pack_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     Some(Ok(Object::new_bytes(bytes)))
 }
 
-/// `_native_pack(python_pack)`: the public `struct.pack`, which packs
-/// plain values in place (see [`pack_fast`]) and calls the Python
-/// function `python_pack` for anything else.
-fn b_native_pack(args: &[Object]) -> Result<Object, RuntimeError> {
-    let [fallback] = args else {
-        return Err(type_error("_native_pack() takes the Python pack"));
+/// The core's answer `r` as the public functions give it: a `ValueError`
+/// of its own is a `struct.error` (`error`) with the same words.
+fn as_struct_error(
+    error: &Rc<crate::types::TypeObject>,
+    r: Result<Object, RuntimeError>,
+) -> Result<Object, RuntimeError> {
+    let Err(RuntimeError::PyException(e)) = &r else {
+        return r;
     };
-    let fallback = fallback.clone();
+    if e.type_name() != "ValueError" {
+        return r;
+    }
+    let words = Object::from_str(e.message());
+    let interp = crate::builtins::reentrant_interp()?;
+    let error = interp.build_exception_instance(error.clone(), &[words]);
+    Err(RuntimeError::PyException(crate::error::PyException::new(
+        error,
+    )))
+}
+
+/// `_native_pack(python_pack, error)`: the public `struct.pack`, which packs
+/// plain values in place (see [`pack_fast`]), raises `error` for those that
+/// don't fit, and calls the Python function `python_pack` for anything
+/// else.
+fn b_native_pack(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [fallback, Object::Type(error)] = args else {
+        return Err(type_error(
+            "_native_pack() takes the Python pack and struct.error",
+        ));
+    };
+    let (fallback, error) = (fallback.clone(), error.clone());
     let b = Rc::new(BuiltinFn {
         name: "pack",
         binds_instance: false,
         call: Box::new(move |a: &[Object]| match pack_fast(a) {
             Some(r) => r,
             None => {
+                if matches!(a.first(), Some(Object::Str(_))) {
+                    match b_pack_plain(a) {
+                        Ok(Object::None) => {}
+                        r => return as_struct_error(&error, r),
+                    }
+                }
                 let interp = crate::builtins::reentrant_interp()?;
                 let globals = interp.builtins_dict();
                 interp.call(&fallback, a, &[], &globals)
@@ -3798,20 +4076,26 @@ fn unpack_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     Some(Ok(vals))
 }
 
-/// `_native_unpack(python_unpack)`: the public `struct.unpack`, which
-/// reads a `bytes` buffer in place (see [`unpack_fast`]) and calls the
-/// Python function `python_unpack` for anything else.
+/// `_native_unpack(python_unpack, error)`: the public `struct.unpack`, which
+/// reads a `bytes` buffer in place (see [`unpack_fast`]), raises `error`
+/// for one of another size, and calls the Python function `python_unpack`
+/// for anything else.
 fn b_native_unpack(args: &[Object]) -> Result<Object, RuntimeError> {
-    let [fallback] = args else {
-        return Err(type_error("_native_unpack() takes the Python unpack"));
+    let [fallback, Object::Type(error)] = args else {
+        return Err(type_error(
+            "_native_unpack() takes the Python unpack and struct.error",
+        ));
     };
-    let fallback = fallback.clone();
+    let (fallback, error) = (fallback.clone(), error.clone());
     let b = Rc::new(BuiltinFn {
         name: "unpack",
         binds_instance: false,
         call: Box::new(move |a: &[Object]| match unpack_fast(a) {
             Some(r) => r,
             None => {
+                if matches!(a, [Object::Str(_), Object::Bytes(_)]) {
+                    return as_struct_error(&error, b_unpack(a));
+                }
                 let interp = crate::builtins::reentrant_interp()?;
                 let globals = interp.builtins_dict();
                 interp.call(&fallback, a, &[], &globals)

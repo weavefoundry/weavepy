@@ -1027,10 +1027,13 @@ fn wrap_memory_stream(cls: &Rc<crate::types::TypeObject>, file: Rc<PyFile>) -> O
     if cls.flags.is_builtin {
         Object::File(file)
     } else {
-        Object::Instance(Rc::new(crate::types::PyInstance::with_native(
+        let inst = Object::Instance(Rc::new(crate::types::PyInstance::with_native(
             cls.clone(),
             Object::File(file),
-        )))
+        )));
+        // (Its attributes may lead back to it.)
+        crate::gc_trace::track(&inst);
+        inst
     }
 }
 
@@ -1968,10 +1971,10 @@ fn tw_line_try(inst: &crate::types::PyInstance, open: bool) -> Result<Object, Tw
             other if open || stream_open(other) => {}
             other => return Some(Err(TwMiss::Ask(other.clone()))),
         }
-        let universal = match at.get(&d, TwHot::Newline)? {
-            Object::None => true,
-            Object::Str(s) if s.is_empty() => true,
-            Object::Str(s) if &**s == "\n" => false,
+        let (universal, translated) = match at.get(&d, TwHot::Newline)? {
+            Object::None => (true, true),
+            Object::Str(s) if s.is_empty() => (true, false),
+            Object::Str(s) if &**s == "\n" => (false, false),
             _ => return None,
         };
         let pos = usize::try_from(*pos).ok()?;
@@ -1981,16 +1984,23 @@ fn tw_line_try(inst: &crate::types::PyInstance, open: bool) -> Result<Object, Tw
         } else {
             memchr::memchr(b'\n', rest)
         }?;
-        if rest[end] != b'\n' {
+        // (A carriage return that ends the text may be half of a `\r\n`.)
+        let (width, kind) = match (rest[end], rest.get(end + 1)) {
+            (b'\n', _) => (1, SEEN_LF),
+            (_, Some(b'\n')) => (2, SEEN_CRLF),
+            (_, Some(_)) => (1, SEEN_CR),
+            (_, None) => return None,
+        };
+        if universal && !matches!(at.get(&d, TwHot::Seen)?, Object::Int(seen) if seen & kind != 0) {
             return None;
         }
-        if universal
-            && !matches!(at.get(&d, TwHot::Seen)?, Object::Int(seen) if seen & SEEN_LF != 0)
-        {
-            return None;
-        }
-        let end = pos + end + 1;
-        let line = Object::Str(SharedStr::from(text.get(pos..end)?));
+        let stop = pos + end;
+        let end = stop + width;
+        let line = Object::Str(if translated && kind != SEEN_LF {
+            SharedStr::concat(&[text.get(pos..stop)?, "\n"])
+        } else {
+            SharedStr::from(text.get(pos..end)?)
+        });
         let at = at.of(&d, TwHot::DecPos)?;
         *d.map_mut_value_store().get_index_mut(at)?.1 = Object::Int(end as i64);
         Some(Ok(line))
@@ -2972,7 +2982,27 @@ fn iobase_readlines(args: &[Object]) -> Result<Object, RuntimeError> {
     let iter = interp.iter_object(me.clone())?;
     let mut lines: Vec<Object> = Vec::new();
     let mut total: i64 = 0;
-    while let Some(line) = interp.iter_next_object(iter.clone())? {
+    // (A text file that is its own iterator, with the built-in
+    // `__next__`, gives the lines it has decoded in place.)
+    let text = match (&me, &iter) {
+        (Object::Instance(a), Object::Instance(b))
+            if Rc::ptr_eq(a, b)
+                && (is_text_wrapper(a)
+                    || crate::Interpreter::instance_native_next(a).is_some()
+                        && !overrides_readline(a)) =>
+        {
+            Some(a.clone())
+        }
+        _ => None,
+    };
+    loop {
+        let ready = text.as_deref().and_then(tw_line_ready);
+        let Some(line) = (match ready {
+            Some(line) => Some(line),
+            None => interp.iter_next_object(iter.clone())?,
+        }) else {
+            break;
+        };
         if hint > 0 {
             total += match &line {
                 Object::Str(s) => s.chars().count() as i64,
@@ -3952,6 +3982,19 @@ fn translate_universal(s: &str, max_chars: Option<usize>) -> (std::borrow::Cow<'
     let (taken, len) = take_chars(s, max_chars);
     if memchr::memchr(b'\r', taken.as_bytes()).is_none() {
         return (std::borrow::Cow::Borrowed(taken), len);
+    }
+    if max_chars.is_none() {
+        // (What lies between two carriage returns is copied whole.)
+        let mut out = String::with_capacity(len);
+        let mut rest = taken;
+        while let Some(at) = memchr::memchr(b'\r', rest.as_bytes()) {
+            out.push_str(&rest[..at]);
+            out.push('\n');
+            let after = &rest[at + 1..];
+            rest = after.strip_prefix('\n').unwrap_or(after);
+        }
+        out.push_str(rest);
+        return (std::borrow::Cow::Owned(out), len);
     }
     let mut out = String::with_capacity(len);
     let mut out_count = 0usize;
@@ -5129,11 +5172,42 @@ fn tw_iter(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn tw_next(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let Some(line) = own_readline(args) {
+        let line = line?;
+        return match &line {
+            Object::Str(s) if s.is_empty() => Err(crate::error::stop_iteration()),
+            Object::Str(_) | Object::WStr(_) => Ok(line),
+            other => Err(crate::error::os_error(format!(
+                "readline() should have returned an str object, not '{}'",
+                other.type_name()
+            ))),
+        };
+    }
     let line = tw_readline(args)?;
     match &line {
         Object::Str(s) if s.is_empty() => Err(crate::error::stop_iteration()),
         _ => Ok(line),
     }
+}
+
+/// Whether `inst`, a stream of a subclass, has a `readline` of its own,
+/// which a line of iteration comes from.
+#[cold]
+fn overrides_readline(inst: &crate::types::PyInstance) -> bool {
+    !matches!(inst.cls().lookup("readline"), Some(Object::Builtin(_)))
+}
+
+/// The next line of a stream whose class overrides `readline`, by that
+/// method, as CPython's `tp_iternext` asks for it. `None` for a stream of a
+/// built-in class, or of a subclass that leaves the method alone.
+fn own_readline(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [me @ Object::Instance(inst), ..] = args else {
+        return None;
+    };
+    if inst.cls_raw().flags.is_builtin || !overrides_readline(inst) {
+        return None;
+    }
+    Some(py_call(me, "readline", &[]))
 }
 
 fn tw_enter(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -6494,7 +6568,7 @@ fn bw_readline(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn bw_next(args: &[Object]) -> Result<Object, RuntimeError> {
-    let line = bw_readline(args)?;
+    let line = own_readline(args).unwrap_or_else(|| bw_readline(args))?;
     if obj_is_empty(&line) {
         return Err(crate::error::stop_iteration());
     }

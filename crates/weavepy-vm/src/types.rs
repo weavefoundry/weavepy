@@ -363,6 +363,9 @@ pub(crate) enum Verdict {
     /// C makes the instances of the class, one made from a spec, with its own
     /// `tp_new` and `tp_init` (see [`TypeObject::built_by_c`]); `name` unused.
     BuiltByC = 44,
+    /// The class, over `list`, keeps `list`'s `__delitem__` (see
+    /// `Interpreter::plain_list_part`); `name` unused.
+    ListDelPlain = 45,
 }
 
 pub struct AttrVersion(std::sync::atomic::AtomicU64);

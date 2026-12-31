@@ -1,8 +1,8 @@
 //! The signatures that `inspect.signature` reads from the native functions,
 //! as CPython's have them. `tools/gen_text_signatures.py` writes the file.
 
-use crate::object::Object;
-use crate::sync::Rc;
+use crate::object::{BuiltinFn, Object};
+use crate::sync::{Rc, Weak};
 use crate::types::TypeObject;
 
 /// Sorted lines, each a module, a qualified name, and the signature. (One
@@ -67,14 +67,43 @@ pub(crate) fn of_function(f: &Object, name: &str) -> Option<&'static str> {
             return Some(found);
         }
     }
-    match owner(f) {
+    searched(f, || match owner(f) {
         Some((class, name)) => of_method(&class, &name),
         None => of_module_function("builtins", name),
-    }
+    })
 }
 
-/// The class that has the native function `f`, and under which name. (Only
-/// an introspecting program asks, so no table is kept of them.)
+/// What `search` finds for `f`, remembered: it goes through every class, and
+/// a program that asks about a function (pickling one does, for its
+/// `__self__`) asks again.
+fn searched(f: &Object, search: impl FnOnce() -> Option<&'static str>) -> Option<&'static str> {
+    const MOST: usize = 256;
+    type Seen = std::collections::HashMap<usize, (Weak<BuiltinFn>, Option<&'static str>)>;
+    thread_local! {
+        static SEEN: std::cell::RefCell<Seen> = std::cell::RefCell::default();
+    }
+    let Object::Builtin(b) = f else {
+        return search();
+    };
+    // (The weak reference keeps the address from another function.)
+    let key = Rc::as_ptr(b) as usize;
+    let seen = SEEN.try_with(|s| Some(s.try_borrow().ok()?.get(&key)?.1));
+    if let Ok(Some(found)) = seen {
+        return found;
+    }
+    let found = search();
+    let _ = SEEN.try_with(|s| {
+        if let Ok(mut seen) = s.try_borrow_mut() {
+            if seen.len() >= MOST {
+                seen.clear();
+            }
+            seen.insert(key, (Rc::downgrade(b), found));
+        }
+    });
+    found
+}
+
+/// The class that has the native function `f`, and under which name.
 fn owner(f: &Object) -> Option<(Rc<TypeObject>, String)> {
     let is_it = |v: &Object| match v {
         Object::Builtin(_) => v.is_same(f),

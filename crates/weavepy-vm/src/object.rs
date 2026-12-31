@@ -4863,10 +4863,19 @@ impl<'a> LeafProbe<'a> {
             }
             // Kinds that hash and compare by identity alone.
             Object::Function(_)
+            | Object::Builtin(_)
             | Object::Generator(_)
             | Object::Coroutine(_)
             | Object::AsyncGenerator(_)
             | Object::Module(_) => identity_hash(key),
+            // A method bound to a plain object (`callbacks[obj.on_event]`):
+            // by the object that it's bound to and its function.
+            Object::BoundMethod(m)
+                if matches!(m.receiver, Object::Instance(_) | Object::Type(_))
+                    && matches!(m.function, Object::Function(_)) =>
+            {
+                identity_hash(key)
+            }
             _ => return None,
         })
     }
@@ -5267,6 +5276,15 @@ impl LeafProbe<'_> {
             }
             (Object::Type(a), Object::Type(b)) if Rc::ptr_eq(a, b) => true,
             (Object::Function(a), Object::Function(b)) => Rc::ptr_eq(a, b),
+            (Object::Builtin(a), Object::Builtin(b)) => Rc::ptr_eq(a, b),
+            (Object::BoundMethod(a), Object::BoundMethod(b))
+                if matches!(
+                    (&a.function, &b.function),
+                    (Object::Function(_), Object::Function(_))
+                ) =>
+            {
+                a.function.is_same(&b.function) && a.receiver.is_same(&b.receiver)
+            }
             (Object::Generator(a), Object::Generator(b))
             | (Object::Coroutine(a), Object::Coroutine(b))
             | (Object::AsyncGenerator(a), Object::AsyncGenerator(b)) => Rc::ptr_eq(a, b),
@@ -19085,8 +19103,17 @@ pub(crate) fn identity_hash(obj: &Object) -> i64 {
         // same object hash (and compare) equal. Built-in functions are
         // materialized fresh per access; hash their *name* so the hash
         // agrees with `eq_value`.
+        // The receiver hashes as the object that it is, whatever its own
+        // `__hash__`, which CPython doesn't call either.
         Object::BoundMethod(r) => {
-            let self_h = py_hash_value(&r.receiver).unwrap_or_else(|| identity_hash(&r.receiver));
+            let self_h = match &r.receiver {
+                o @ (Object::List(_) | Object::Dict(_) | Object::Set(_) | Object::ByteArray(_)) => {
+                    pointer_hash(std::ptr::without_provenance(o.payload_addr().unwrap_or(0)))
+                }
+                Object::Instance(i) => rot(Rc::as_ptr(i).cast()),
+                o @ (Object::Type(_) | Object::Module(_) | Object::Foreign(_)) => identity_hash(o),
+                o => py_hash_value(o).unwrap_or_else(|| identity_hash(o)),
+            };
             let func_h = match &r.function {
                 Object::Builtin(b) => py_hash_bytes_slice(b.name.as_bytes()),
                 f => py_hash_value(f).unwrap_or_else(|| identity_hash(f)),

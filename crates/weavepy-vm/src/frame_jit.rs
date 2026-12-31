@@ -116,6 +116,10 @@ const CHAIN: u32 = 7;
 /// frame JIT takes it anyway (see `Slot::try_compile`).
 const LEFT_TO_TIER2: u32 = 16;
 
+/// The most pairs of a dictionary display that compiled code builds at once:
+/// the compiler sets the items of one past 15 one by one.
+const MAX_NATIVE_MAP: u32 = 16;
+
 /// The native work of tier 2's loops in a code object, as a multiple of
 /// the interpreting done between them, under which the frame JIT takes
 /// the code (see `Slot::try_compile`): the interpreted share gains about
@@ -17714,6 +17718,7 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
             | Object::Range(_)
             | Object::MemoryView(_)
             | Object::DictView(_)
+            | Object::Frame(_)
             | Object::Iter(_) => crate::builtins::method_memo_tag(&*top),
             _ => None,
         };
@@ -24068,7 +24073,8 @@ unsafe extern "C" fn h_map_into(at: *mut Object, n: u64) -> u32 {
         }
         // (Once: a stamped access, as every dict store makes.)
         let m: &mut crate::object::DictMap = &mut t;
-        let mut replaced = [const { std::mem::MaybeUninit::<Object>::uninit() }; 8];
+        let mut replaced =
+            [const { std::mem::MaybeUninit::<Object>::uninit() }; MAX_NATIVE_MAP as usize];
         let mut r = 0;
         for j in 0..n {
             let (k, v) = (key(j), key(j).add(1));
@@ -24102,6 +24108,45 @@ unsafe extern "C" fn h_map_into(at: *mut Object, n: u64) -> u32 {
     0
 }
 
+/// The dictionary of the `n` pairs from `at` up, at `at`, when their keys are
+/// `str`s and `int`s with different hashes: the pairs move there. `false`,
+/// untouched, for any other. (`ROOM`, `n` or more, is a size of its own for
+/// the usual few pairs.)
+///
+/// # Safety
+///
+/// `at` begins `2n` initialized stack slots, `n` above zero.
+#[inline(always)]
+unsafe fn lay_display<const ROOM: usize>(at: *mut Object, n: usize) -> bool {
+    // SAFETY: the caller's contract; the pairs are read out only once every
+    // one of them goes into the table.
+    unsafe {
+        let mut hashes = [0i64; ROOM];
+        for j in 0..n {
+            let h = match &*at.add(2 * j) {
+                Object::Str(s) => crate::shared_value::SharedStr::hash_cached(s),
+                Object::Int(i) => crate::object::py_hash_long_i64(*i),
+                _ => return false,
+            };
+            if hashes[..j].contains(&h) {
+                return false;
+            }
+            hashes[j] = h;
+        }
+        let map = crate::dictmap::DictMap::from_unique_hashed(n, |j| {
+            (
+                hashes[j],
+                crate::object::DictKey(at.add(2 * j).read()),
+                at.add(2 * j + 1).read(),
+            )
+        });
+        at.write(crate::gc_trace::born_dict(
+            crate::object::DictData::from_map_for(0, map),
+        ));
+        true
+    }
+}
+
 /// `BUILD_MAP` of the `n` key/value pairs at `at` into a dict at `at`, as
 /// the leaf arm builds it: only for keys whose hashing and equality are
 /// native (`str`, `int`, `bool`, `None`). `0` built, anything else
@@ -24126,35 +24171,12 @@ unsafe extern "C" fn h_build_map(st: *mut State, at: *mut Object, n: u64) -> u32
         // `str` and `int` keys with different hashes, as nearly every
         // display has: no two are equal, so the entries are laid down in
         // order.
-        const ROOM: usize = 8;
-        if n <= ROOM {
-            let mut hashes = [0i64; ROOM];
-            let mut j = 0;
-            while j < n {
-                let h = match &*at.add(2 * j) {
-                    Object::Str(s) => crate::shared_value::SharedStr::hash_cached(s),
-                    Object::Int(i) => crate::object::py_hash_long_i64(*i),
-                    _ => break,
-                };
-                if hashes[..j].contains(&h) {
-                    break;
-                }
-                hashes[j] = h;
-                j += 1;
-            }
-            if j == n {
-                let map = crate::dictmap::DictMap::from_unique_hashed(n, |j| {
-                    (
-                        hashes[j],
-                        crate::object::DictKey(at.add(2 * j).read()),
-                        at.add(2 * j + 1).read(),
-                    )
-                });
-                at.write(crate::gc_trace::born_dict(
-                    crate::object::DictData::from_map_for(0, map),
-                ));
-                return 0;
-            }
+        if n <= 8 && lay_display::<8>(at, n)
+            || n > 8
+                && n <= MAX_NATIVE_MAP as usize
+                && lay_display::<{ MAX_NATIVE_MAP as usize }>(at, n)
+        {
+            return 0;
         }
         // Keys that are natively served values (a `date`, a `datetime`, a
         // `Decimal`) or instances whose `__hash__` is a pure leaf (a frozen
@@ -24166,7 +24188,7 @@ unsafe extern "C" fn h_build_map(st: *mut State, at: *mut Object, n: u64) -> u32
         // (A tuple key too: its cached hash, or one of plain items, calls
         // no code; with every hash distinct no two keys are compared.)
         if (0..n).any(|j| matches!(&*at.add(2 * j), Object::Instance(_) | Object::Tuple(_))) {
-            let mut hashes = [0i64; 8];
+            let mut hashes = [0i64; MAX_NATIVE_MAP as usize];
             if n > hashes.len() {
                 return 1;
             }
@@ -36323,6 +36345,28 @@ unsafe fn spread_native_kw(
     }
 }
 
+/// Where the dict that a call's `**local` merges is: `local` itself, or the
+/// dict of an instance of a `dict` subclass that iterates as `dict` does (see
+/// `Interpreter::plain_dict_payload`), which nothing writes through this.
+///
+/// # Safety
+///
+/// `local` is a live local of the running activation.
+unsafe fn forwarded_dict(local: *mut Object) -> *mut Object {
+    // SAFETY: the caller's contract; an instance's payload stays put for as
+    // long as it lives.
+    unsafe {
+        if let Object::Instance(inst) = &*local {
+            if Interpreter::plain_dict_payload(&*local).is_some() {
+                if let Some(d) = inst.native.get() {
+                    return std::ptr::from_ref(d).cast_mut();
+                }
+            }
+        }
+        local
+    }
+}
+
 /// `f(*args, **kwargs)`'s forwarding run (see `forward_call_shape`)
 /// opening at the `BUILD_MAP` at `pc` on a stack `len` deep, as the core
 /// loop's arm runs it (`Interpreter::core_call_forward`), the frame synced
@@ -36356,18 +36400,22 @@ unsafe extern "C" fn h_call_forward(
         // No keywords to forward (`**kwargs` empty): the spread's direct
         // call (see `spread_direct`), the call's own `CALL_FUNCTION_EX`
         // three on.
-        let kw = (&*code).instructions.get(pc + 1).map(|i| i.arg as usize);
+        // (`**mapping` of a dict subclass that iterates as `dict` does: its
+        // dict, which is what the merge reads.)
+        let kw = (&*code)
+            .instructions
+            .get(pc + 1)
+            .map(|i| forwarded_dict(st.locals.add(i.arg as usize)));
         // An extension's: straight to its C function.
-        if let (Some(k), true) = (kw, ext_callee(&*st.stack.add(start))) {
-            let at = st.locals.add(k);
+        if let (Some(at), true) = (kw, ext_callee(&*st.stack.add(start))) {
             if let Some(r) = spread_ext(st, pc + 3, start, at, false) {
                 return r;
             }
         }
         if len < st.cap
-            && kw.is_some_and(|k| {
-                matches!(&*st.locals.add(k), Object::Dict(d) if d.try_borrow().is_ok_and(|d| d.is_empty()))
-            })
+            && kw.is_some_and(
+                |at| matches!(&*at, Object::Dict(d) if d.try_borrow().is_ok_and(|d| d.is_empty())),
+            )
         {
             st.stack.add(len).write(Object::Unbound);
             // (A builtin's first, as `h_call_ex` takes it.)
@@ -36394,10 +36442,9 @@ unsafe extern "C" fn h_call_forward(
             // went through the core loop's forwarding call and left its
             // caller's native state (4,100 instructions against CPython's
             // 1,700).
-            if let (Some(k), Object::Function(_) | Object::BoundMethod(_)) =
+            if let (Some(at), Object::Function(_) | Object::BoundMethod(_)) =
                 (kw, &*st.stack.add(start))
             {
-                let at = st.locals.add(k);
                 if let Some(r) = ex_kw_direct(st, pc + 3, start, start + 2, at, false) {
                     return r;
                 }
@@ -36420,10 +36467,9 @@ unsafe extern "C" fn h_call_forward(
             // a callee that only reads it (a frameless leaf, see
             // `Interpreter::try_leaf_call_ex`), which runs on the frame and
             // keeps a lazily running activation lazy.
-            if let Some(Object::Dict(d)) = kw.map(|k| &*st.locals.add(k)) {
+            if let Some((at, Object::Dict(d))) = kw.map(|at| (at, &*at)) {
                 // A compiled callee (or a plain class's `__init__`): bound
                 // from `kwargs` itself and run directly.
-                let at = st.locals.add(kw.unwrap_or_default());
                 let r = if matches!(&*st.stack.add(start), Object::Type(_)) {
                     records::ctor_ex_direct(st, pc + 3, start, start + 2, at, false, len, pc)
                 } else {
@@ -38632,12 +38678,12 @@ unsafe extern "C" fn h_extend_to_tuple(at: *mut Object) -> u32 {
     }
 }
 
-/// Whether the `BUILD_MAP` at `pc` of `code` makes 1 to 8 pairs that the
+/// Whether the `BUILD_MAP` at `pc` of `code` makes 1 to 16 pairs that the
 /// next instruction, a plain `DICT_UPDATE`, merges into the dict below
 /// them (`{**d, "k": v}`): one step through [`h_map_into`].
 fn fused_map_update_at(code: &CodeObject, pc: usize) -> bool {
     let op = |pc: usize| code.instructions.get(pc).map(|i| (i.op, i.arg));
-    matches!(op(pc), Some((OpCode::BuildMap, 1..=8)))
+    matches!(op(pc), Some((OpCode::BuildMap, 1..=MAX_NATIVE_MAP)))
         && matches!(op(pc + 1), Some((OpCode::DictUpdate, 0)))
         && pc + 2 < code.instructions.len()
 }
@@ -40593,7 +40639,7 @@ fn native_at(code: &CodeObject, pc: usize) -> bool {
     let ins = code.instructions[pc];
     match ins.op {
         OpCode::BuildTuple => (1..=MAX_NATIVE_TUPLE as u32).contains(&ins.arg),
-        OpCode::BuildMap => (0..=8).contains(&ins.arg),
+        OpCode::BuildMap => (0..=MAX_NATIVE_MAP).contains(&ins.arg),
         OpCode::ConvertValue | OpCode::FormatValue | OpCode::BuildString => {
             fstring_native(ins.op, ins.arg)
         }
@@ -42563,7 +42609,7 @@ impl<'a> Lower<'a> {
             {
                 return self.call_forward(pc)
             }
-            OpCode::BuildMap if (0..=8).contains(&ins.arg) => {
+            OpCode::BuildMap if (0..=MAX_NATIVE_MAP).contains(&ins.arg) => {
                 return self.build_map(pc, ins.arg as usize)
             }
             // PEP 709: the local's value (`Unbound` included) moves onto

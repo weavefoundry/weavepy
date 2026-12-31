@@ -144,6 +144,21 @@ pub fn build(cache: &ModuleCache) -> Rc<PyModule> {
             DictKey(Object::from_static("getcwdb")),
             builtin("getcwdb", os_getcwdb),
         );
+        #[cfg(any(target_vendor = "apple", all(target_os = "linux", target_env = "gnu")))]
+        {
+            d.insert(
+                DictKey(Object::from_static("confstr")),
+                builtin("confstr", os_confstr),
+            );
+            let mut names = DictData::default();
+            for (name, id) in confstr_names() {
+                names.insert(DictKey(Object::from_str(name)), Object::Int(id.into()));
+            }
+            d.insert(
+                DictKey(Object::from_static("confstr_names")),
+                Object::Dict(Rc::new(RefCell::new(names))),
+            );
+        }
         d.insert(
             DictKey(Object::from_static("strerror")),
             builtin("strerror", os_strerror),
@@ -2747,6 +2762,93 @@ impl FileId {
 /// `os.strerror(code)` — the OS message for an `errno`. The Rust formatter
 /// appends `" (os error N)"`, which CPython's bare `strerror` does not, so
 /// trim it back to just the message.
+/// The names `os.confstr` knows, with the system's numbers for them.
+#[cfg(any(target_vendor = "apple", all(target_os = "linux", target_env = "gnu")))]
+fn confstr_names() -> impl Iterator<Item = (String, libc::c_int)> {
+    // (`libc` has these for Apple's systems only in part, and for Linux not
+    // at all: the numbers of <unistd.h> and of glibc's <bits/confname.h>.)
+    #[cfg(target_vendor = "apple")]
+    let (first, lfs, xbs5) = (&[("CS_PATH", 1)][..], None, 20);
+    #[cfg(not(target_vendor = "apple"))]
+    let (first, lfs, xbs5) = (
+        &[
+            ("CS_PATH", 0),
+            ("CS_GNU_LIBC_VERSION", 2),
+            ("CS_GNU_LIBPTHREAD_VERSION", 3),
+        ][..],
+        Some(1000),
+        1100,
+    );
+    const KINDS: [&str; 4] = ["CFLAGS", "LDFLAGS", "LIBS", "LINTFLAGS"];
+    let named = |base: libc::c_int, of: &'static [&'static str]| {
+        let each = of
+            .iter()
+            .flat_map(|of| KINDS.iter().map(move |k| format!("CS_{of}_{k}")));
+        (base..).zip(each).map(|(id, name)| (name, id))
+    };
+    let xbs5 = named(
+        xbs5,
+        &[
+            "XBS5_ILP32_OFF32",
+            "XBS5_ILP32_OFFBIG",
+            "XBS5_LP64_OFF64",
+            "XBS5_LPBIG_OFFBIG",
+        ],
+    );
+    let lfs = lfs.map(|base| named(base, &["LFS", "LFS64"]));
+    let first = first.iter().map(|&(name, id)| (name.to_owned(), id));
+    first.chain(lfs.into_iter().flatten()).chain(xbs5)
+}
+
+/// `os.confstr(name)`: a string the system is configured with, or None.
+#[cfg(any(target_vendor = "apple", all(target_os = "linux", target_env = "gnu")))]
+fn os_confstr(args: &[Object]) -> Result<Object, RuntimeError> {
+    extern "C" {
+        fn confstr(name: libc::c_int, buf: *mut libc::c_char, len: libc::size_t) -> libc::size_t;
+    }
+    let id = match args {
+        [Object::Int(n)] => *n as libc::c_int,
+        [Object::Bool(b)] => libc::c_int::from(*b),
+        [Object::Str(s)] => confstr_names()
+            .find(|(name, _)| name.as_str() == &**s)
+            .map(|(_, id)| id)
+            .ok_or_else(|| value_error("unrecognized configuration name"))?,
+        [_] => {
+            return Err(type_error(
+                "configuration names must be strings or integers",
+            ))
+        }
+        _ => {
+            return Err(type_error(format!(
+                "confstr() takes exactly one argument ({} given)",
+                args.len()
+            )))
+        }
+    };
+    let mut buf = vec![0u8; 256];
+    loop {
+        // SAFETY: errno is this thread's own; `confstr` writes at most the
+        // length it is given, and says how much the value needs.
+        let need = unsafe {
+            *errno_location() = 0;
+            confstr(id, buf.as_mut_ptr().cast(), buf.len())
+        };
+        if need == 0 {
+            let err = std::io::Error::last_os_error();
+            return match err.raw_os_error() {
+                None | Some(0) => Ok(Object::None),
+                Some(_) => Err(crate::error::io_error_to_py(&err)),
+            };
+        }
+        if need <= buf.len() {
+            // (Less the zero byte that ends it.)
+            buf.truncate(need - 1);
+            return Ok(Object::from_str(String::from_utf8_lossy(&buf)));
+        }
+        buf.resize(need, 0);
+    }
+}
+
 fn os_strerror(args: &[Object]) -> Result<Object, RuntimeError> {
     let code = match args.first().and_then(Object::as_i64) {
         Some(c) => c,

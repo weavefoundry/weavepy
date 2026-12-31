@@ -8,7 +8,7 @@
 //! has run any code it can't hand the object back, so it raises what the
 //! pickler would, with the same notes.
 
-use super::{classes, extend, identity, ClassPlan, Encoder, Framer, MemoTable};
+use super::{classes, extend, identity, ClassPlan, Encoded, Encoder, Framer, Kept};
 use crate::builtin_types::builtin_types;
 use crate::error::{type_error, PyException, RuntimeError};
 use crate::fasthash::FxHashMap;
@@ -132,7 +132,7 @@ struct General<'a, 'c> {
 /// `value`'s protocol-`protocol` pickle (4 or 5), running whatever code its
 /// reduction does, and with `export` the values it memoized, as
 /// [`super::encode_for`] gives them; `table` is a pickler's own dispatch
-/// table. `Err` holds what the pickler raises.
+/// table, and `prior` its memo so far. `Err` holds what the pickler raises.
 pub(in crate::stdlib::pickle_accel) fn encode_general(
     interp: &mut Interpreter,
     value: &Object,
@@ -141,17 +141,20 @@ pub(in crate::stdlib::pickle_accel) fn encode_general(
     resolved: super::InstanceContext,
     export: bool,
     table: Option<Rc<RefCell<DictData>>>,
-) -> Result<(Vec<u8>, Vec<Object>), RuntimeError> {
+    prior: Option<Kept>,
+) -> Result<Encoded, RuntimeError> {
+    let keeps = prior.is_some();
+    let prior = prior.unwrap_or_default();
     let modules = resolved.modules.clone();
     let mut general = General {
         enc: Encoder {
             writer: Framer::default(),
             protocol,
             fix_imports,
-            memo: MemoTable::default(),
+            memo: prior.memo,
             // (The code that runs may drop anything already written.)
             pins: (!export).then(Vec::new),
-            anonymous: 0,
+            anonymous: prior.anonymous,
             // (Which pins them too.)
             export: export.then(Vec::new),
             table,
@@ -175,7 +178,11 @@ pub(in crate::stdlib::pickle_accel) fn encode_general(
     general.enc.writer.commit(true);
     general.enc.publish_slot_name_caches();
     let memo = general.enc.export.take().unwrap_or_default();
-    Ok((general.enc.writer.output, memo))
+    let kept = keeps.then(|| Kept {
+        memo: std::mem::take(&mut general.enc.memo),
+        anonymous: general.enc.anonymous,
+    });
+    Ok((general.enc.writer.output, memo, kept))
 }
 
 impl General<'_, '_> {
