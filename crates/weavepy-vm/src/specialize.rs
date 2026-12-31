@@ -124,6 +124,9 @@ pub fn attempt_specialize_compare_op(a: &Object, b: &Object, _op: CompareKind) -
 /// have to keep running through the generic path.
 pub fn attempt_specialize_load_attr(obj: &Object, name: &str) -> InlineCache {
     match obj {
+        Object::Module(m) if !crate::object::module_reads_plainly(m) => {
+            InlineCache::Cooldown(COOLDOWN)
+        }
         Object::Module(m) => {
             let dict = m.dict.borrow();
             if let Some(idx) = dict.index_of_key_str(name) {

@@ -586,8 +586,8 @@ fn os_fork(_args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 /// Mark `fd` as one that a new program doesn't inherit: one call, as
-/// CPython's, where `fcntl` takes two.
-#[cfg(unix)]
+/// CPython's, where `fcntl` takes two. (Linux makes its descriptors so.)
+#[cfg(all(unix, not(target_os = "linux")))]
 pub(crate) fn close_on_exec(fd: libc::c_int) {
     // SAFETY: both only change the descriptor's flags; an error changes
     // nothing.

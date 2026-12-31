@@ -1,7 +1,8 @@
 //! `os.statvfs` and `os.fstatvfs`, a file system's sizes and limits, which
 //! `multiprocessing`'s shared memory and `shutil.disk_usage` ask for; and
 //! `os.chown`, `os.fchown`, and `os.lchown`, a file's owner, which `tarfile`
-//! sets when root unpacks an archive.
+//! sets when root unpacks an archive; and Linux's `os.copy_file_range`, with
+//! which `shutil` copies files (some file systems then share their blocks).
 
 use crate::error::{
     io_error_to_py, io_error_to_py_path, overflow_error, type_error, value_error, RuntimeError,
@@ -46,6 +47,11 @@ pub(super) fn install(d: &mut DictData) {
     add("ST_RDONLY", Object::Int(libc::ST_RDONLY as i64));
     add("ST_NOSUID", Object::Int(libc::ST_NOSUID as i64));
     #[cfg(target_os = "linux")]
+    add(
+        "copy_file_range",
+        builtin_kw("copy_file_range", copy_file_range),
+    );
+    #[cfg(target_os = "linux")]
     for (name, flag) in [
         ("ST_NODEV", libc::ST_NODEV),
         ("ST_NOEXEC", libc::ST_NOEXEC),
@@ -58,6 +64,89 @@ pub(super) fn install(d: &mut DictData) {
         ("ST_RELATIME", libc::ST_RELATIME),
     ] {
         add(name, Object::Int(flag as i64));
+    }
+}
+
+/// `os.copy_file_range(src, dst, count, offset_src=None, offset_dst=None)`.
+#[cfg(target_os = "linux")]
+fn copy_file_range(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+    const NAMES: [&str; 5] = ["src", "dst", "count", "offset_src", "offset_dst"];
+    if args.len() + kwargs.len() > NAMES.len() {
+        return Err(type_error(format!(
+            "copy_file_range() takes at most 5 arguments ({} given)",
+            args.len() + kwargs.len()
+        )));
+    }
+    let mut bound: [Option<&Object>; 5] = std::array::from_fn(|i| args.get(i));
+    for (key, value) in kwargs {
+        let Some(at) = NAMES.iter().position(|name| name == key) else {
+            return Err(type_error(format!(
+                "copy_file_range() got an unexpected keyword argument '{key}'"
+            )));
+        };
+        if bound[at].replace(value).is_some() {
+            return Err(type_error(format!(
+                "argument for copy_file_range() given by name ('{key}') and position ({})",
+                at + 1
+            )));
+        }
+    }
+    let whole = |at: usize| match bound[at] {
+        None => Err(type_error(format!(
+            "copy_file_range() missing required argument '{}' (pos {})",
+            NAMES[at],
+            at + 1
+        ))),
+        Some(value) => crate::builtins::coerce_index_i64(value),
+    };
+    let descriptor = |at: usize| {
+        libc::c_int::try_from(whole(at)?)
+            .map_err(|_| overflow_error("Python int too large to convert to C int"))
+    };
+    let offset = |at: usize| match bound[at] {
+        None | Some(Object::None) => Ok(None),
+        Some(_) => whole(at).map(Some),
+    };
+    let (src, dst) = (descriptor(0)?, descriptor(1)?);
+    let count = usize::try_from(whole(2)?)
+        .map_err(|_| value_error("negative value for 'count' not allowed"))?;
+    let (from, to) = (offset(3)?, offset(4)?);
+    let at = |offset: &mut Option<i64>| {
+        offset
+            .as_mut()
+            .map_or(std::ptr::null_mut(), std::ptr::from_mut)
+    };
+    loop {
+        // (The system writes the places that it got to; a call that a signal
+        // broke off starts again from the first ones.)
+        let (mut from, mut to) = (from, to);
+        let (from, to) = (at(&mut from), at(&mut to));
+        let (from, to) = (from as usize, to as usize);
+        let copied = crate::gil::allow_threads_then(|| {
+            // SAFETY: descriptors and places in this frame.
+            let n = unsafe {
+                libc::copy_file_range(
+                    src,
+                    from as *mut libc::off64_t,
+                    dst,
+                    to as *mut libc::off64_t,
+                    count,
+                    0,
+                )
+            };
+            if n < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(n)
+            }
+        });
+        match copied {
+            Ok(n) => return Ok(Object::Int(n as i64)),
+            Err(e) if e.raw_os_error() == Some(libc::EINTR) => {
+                crate::stdlib::os::service_pending_signals()?;
+            }
+            Err(e) => return Err(io_error_to_py(&e)),
+        }
     }
 }
 

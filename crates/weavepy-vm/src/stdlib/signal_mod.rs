@@ -362,6 +362,24 @@ pub fn die_via_sigint() {
 #[cfg(not(unix))]
 pub fn die_via_sigint() {}
 
+/// The highest of the system's signals.
+#[cfg(target_os = "linux")]
+const MAX_INHERITED: i32 = 64;
+#[cfg(all(unix, not(target_os = "linux")))]
+const MAX_INHERITED: i32 = 31;
+
+/// Whether `sig` is ignored.
+#[cfg(unix)]
+fn starts_ignored(sig: i32) -> bool {
+    // SAFETY: a query into a zeroed result of its own (the system refuses
+    // numbers that it doesn't know).
+    unsafe {
+        let mut now: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(sig, std::ptr::null(), &raw mut now) == 0
+            && now.sa_sigaction == libc::SIG_IGN
+    }
+}
+
 /// Install SIGINT's startup disposition (the `default_int_handler`
 /// trampoline) the way CPython does during interpreter init — *before* any
 /// `import signal`. Without this, a script that never imports `signal` (e.g.
@@ -377,7 +395,17 @@ pub fn install_startup_dispositions() {
     // Seed the handler table (SIGINT -> default_int_handler) and arm the
     // kernel trampoline so a tripped SIGINT is serviced by the dispatch loop.
     let _ = handlers();
-    set_os_disposition(SIGINT, OsDisposition::Trip);
+    // What the process was started with is what `getsignal` says: `nohup`
+    // ignores SIGHUP, and a shell SIGINT for a program in the background,
+    // which stays ignored.
+    for sig in 1..=MAX_INHERITED {
+        if starts_ignored(sig) {
+            set_handler(sig, Object::Int(1));
+        }
+    }
+    if !starts_ignored(SIGINT) {
+        set_os_disposition(SIGINT, OsDisposition::Trip);
+    }
 
     // CPython's `_PySignal_Init` ignores SIGPIPE and SIGXFSZ at startup so
     // a write to a closed pipe / past RLIMIT_FSIZE returns EPIPE / EFBIG

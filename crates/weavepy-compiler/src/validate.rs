@@ -65,6 +65,8 @@ struct Scope {
     /// Parameter names of a function scope.
     params: Vec<String>,
     directives: Vec<Directive>,
+    /// Each name's first in `directives`.
+    directive_at: crate::fxhash::HashMap<String, usize>,
     /// Names bound in this scope: parameters plus body assignments
     /// for functions; the parameter names themselves for
     /// [`ScopeKind::TypeParams`]. Consulted when resolving `nonlocal`
@@ -88,6 +90,7 @@ impl Scope {
             kind,
             params: Vec::new(),
             directives: Vec::new(),
+            directive_at: crate::fxhash::HashMap::default(),
             bound: crate::fxhash::HashSet::default(),
             used: crate::fxhash::HashSet::default(),
             assigned: crate::fxhash::HashSet::default(),
@@ -96,7 +99,14 @@ impl Scope {
     }
 
     fn directive_for(&self, name: &str) -> Option<&Directive> {
-        self.directives.iter().find(|d| d.name == name)
+        self.directive_at.get(name).map(|&at| &self.directives[at])
+    }
+
+    fn add_directive(&mut self, directive: Directive) {
+        self.directive_at
+            .entry(directive.name.clone())
+            .or_insert(self.directives.len());
+        self.directives.push(directive);
     }
 }
 
@@ -441,7 +451,7 @@ impl Validator<'_> {
                             ));
                         }
                     } else {
-                        self.scope_mut().directives.push(Directive {
+                        self.scope_mut().add_directive(Directive {
                             name: n.clone(),
                             span,
                             is_global: true,
@@ -492,7 +502,7 @@ impl Validator<'_> {
                             ));
                         }
                     } else {
-                        self.scope_mut().directives.push(Directive {
+                        self.scope_mut().add_directive(Directive {
                             name: n.clone(),
                             span,
                             is_global: false,

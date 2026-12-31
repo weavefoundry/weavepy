@@ -803,9 +803,22 @@ impl Reader<'_> {
     fn body(&mut self, module: &Module) -> Option<crate::CodeBody> {
         let n = self.len()?;
         let mut instructions = Vec::with_capacity(n);
-        for _ in 0..n {
-            let op = OpCode::from_u8(self.byte()?)?;
-            instructions.push(Instruction::new(op, self.u32()?));
+        // (Nearly every argument takes one byte: those instructions are read
+        // two bytes at a time.)
+        while instructions.len() < n {
+            let pairs = self.bytes[self.pos..].as_chunks::<2>().0;
+            let before = instructions.len();
+            instructions.extend(pairs.iter().take(n - before).map_while(|pair| {
+                match (OpCode::from_u8(pair[0]), pair[1]) {
+                    (Some(op), arg @ 0..0x80) => Some(Instruction::new(op, u32::from(arg))),
+                    _ => None,
+                }
+            }));
+            self.pos += 2 * (instructions.len() - before);
+            if instructions.len() < n {
+                let op = OpCode::from_u8(self.byte()?)?;
+                instructions.push(Instruction::new(op, self.u32()?));
+            }
         }
         let n = self.len()?;
         let mut constants = Vec::with_capacity(n);

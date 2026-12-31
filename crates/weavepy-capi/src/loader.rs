@@ -434,7 +434,7 @@ pub fn load_extension_module(
     // none. SAFETY: plain field replacement through the shared handle
     // under the GIL, before the module is published — same pattern as
     // `_imp._fix_co_filename`.
-    if module.filename.is_none() {
+    if module.filename.is_none() || module.made_by_hand() {
         unsafe {
             let f = std::ptr::addr_of!(module.filename).cast_mut();
             *f = Some(path.display().to_string());

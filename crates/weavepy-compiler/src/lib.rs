@@ -3043,6 +3043,8 @@ enum Binding {
 struct Compiler {
     co: CodeObject,
     constant_index: intern::InternIndex,
+    /// [`CodeObject::const_identifiers`], to look names up in.
+    const_identifiers: HashSet<String>,
     name_index: intern::InternIndex,
     /// The same for `co.varnames`: a function with many locals (generated
     /// code, a `namedtuple`'s constructor of a few thousand fields) looks
@@ -3503,6 +3505,7 @@ impl Compiler {
         Self {
             co,
             constant_index: intern::InternIndex::default(),
+            const_identifiers: HashSet::default(),
             name_index: intern::InternIndex::default(),
             var_index: intern::InternIndex::default(),
             kind,
@@ -10166,7 +10169,8 @@ impl Compiler {
     /// Record an identifier that reaches `co_consts` as a string (see
     /// [`CodeObject::const_identifiers`]).
     fn note_identifier_const(&mut self, name: &str) {
-        if !self.co.const_identifiers().iter().any(|n| n == name) {
+        if !self.const_identifiers.contains(name) {
+            self.const_identifiers.insert(name.to_owned());
             self.co
                 .rare
                 .get_mut()

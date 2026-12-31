@@ -2428,7 +2428,7 @@ mod tests {
             TypeObject::new_user("WeakrefTarget", vec![], DictData::default()).unwrap(),
         );
         let r = c_new_ref(target.clone(), None).unwrap();
-        crate::weakref_registry::sweep_dead_targets();
+        crate::weakref_registry::sweep_dead_targets(true);
         let live = ref_type_call(std::slice::from_ref(&r)).unwrap();
         assert!(live.is_same(&target));
         let id = id_of(&target);

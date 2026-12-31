@@ -1028,6 +1028,7 @@ fn bind_type_attr(t: &weavepy_vm::sync::Rc<weavepy_vm::types::TypeObject>, raw: 
 /// property's getter may raise.
 fn attr_of_namespace(o: &Object, key: &str) -> Option<Object> {
     match o {
+        Object::Module(m) if !weavepy_vm::object::module_reads_plainly(m) => None,
         Object::Module(_) | Object::Type(_) => attr_lookup(o, key),
         _ => None,
     }

@@ -2601,7 +2601,7 @@ impl GcState {
         self.collecting.store(false, Ordering::Release);
         // Referents without a death hook (see `weakref_registry`) are
         // noticed here.
-        crate::weakref_registry::sweep_dead_targets();
+        crate::weakref_registry::sweep_dead_targets(gen + 1 == N_GENERATIONS);
         crate::weakref_registry::maybe_rebuild_filters();
         collected
     }
@@ -5275,7 +5275,7 @@ pub fn collect_upto(upto: usize) -> usize {
 /// workers without the teardown risk of a full collection.
 pub fn fire_dead_weakrefs() {
     with_state(|s| s.fire_dead_weakrefs());
-    crate::weakref_registry::sweep_dead_targets();
+    crate::weakref_registry::sweep_dead_targets(true);
 }
 
 #[cfg(test)]

@@ -15369,6 +15369,7 @@ impl Interpreter {
             .dict
             .try_borrow()
             .ok()
+            .filter(|_| crate::object::module_reads_plainly(m))
             .and_then(|d| d.get(&crate::object::StrKey(name)).cloned())
         else {
             return CoreAttr::Decline;
@@ -36473,7 +36474,7 @@ impl Interpreter {
         let IC::LoadAttrModule { module_id, key_idx } = code.caches.get(pc as u32) else {
             return None;
         };
-        if specialize::rc_id(&m.dict) != module_id {
+        if specialize::rc_id(&m.dict) != module_id || !crate::object::module_reads_plainly(m) {
             return None;
         }
         // SAFETY: a read between two instructions (see `GilCell::peek`).
@@ -48321,7 +48322,9 @@ impl Interpreter {
                 }
             }
             (IC::LoadAttrModule { module_id, key_idx }, Object::Module(m)) => {
-                if specialize::rc_id(&m.dict) != module_id {
+                if specialize::rc_id(&m.dict) != module_id
+                    || !crate::object::module_reads_plainly(m)
+                {
                     return None;
                 }
                 let dict = m.dict.try_borrow().ok()?;
@@ -56485,6 +56488,8 @@ impl Interpreter {
             // (copy.copy probes `__reduce_ex__` exactly this way).
             let override_owns_lookup = match obj {
                 Object::Instance(i) => self.user_getattribute(&i.cls()).is_some(),
+                Object::Module(m) => crate::object::module_class(m)
+                    .is_some_and(|cls| self.user_getattribute(&cls).is_some()),
                 _ => false,
             };
             if !matches!(obj, Object::Type(_))
@@ -57024,144 +57029,15 @@ impl Interpreter {
                 ))),
             },
             Object::Module(m) => {
-                if let Some(v) = m.dict.borrow().get(&crate::object::StrKey(name)) {
-                    return Ok(v.clone());
-                }
-                // A module re-classed via `m.__class__ = ModuleSubclass`
-                // (RFC 0076 WS5) resolves misses through the class:
-                // methods and class attributes bind like instance
-                // attribute access, then the class's own `__getattr__`
-                // runs (torch's `ConfigModule.__getattr__` serves the
-                // config entries deleted from the module dict).
-                if let Some(cls) = crate::object::module_class(m) {
-                    if name == "__class__" {
-                        return Ok(Object::Type(cls));
-                    }
-                    if !matches!(name, "__dict__" | "__name__" | "__annotations__") {
-                        if let Some(v) = cls.lookup(name) {
-                            return self.descriptor_get(&v, obj, &Object::Type(cls.clone()));
-                        }
-                        if name != "__getattr__" {
-                            if let Some(ga) = cls.lookup("__getattr__") {
-                                let g = self.builtins.clone();
-                                return self.call(
-                                    &ga,
-                                    &[obj.clone(), Object::from_str(name)],
-                                    &[],
-                                    &g,
-                                );
-                            }
-                        }
-                    }
-                }
-                match name {
-                    "__name__" => return Ok(Object::from_str(&m.name)),
-                    // CPython: `__file__` is a plain dict entry; a module
-                    // without one raises AttributeError. (mypyc's
-                    // `CPyImport_SetModuleFile` probes exactly this to decide
-                    // whether to derive `__file__` for a compiled module,
-                    // and test_capi.test_run's `PyRun_SimpleFile` legs
-                    // `del __main__.__file__` and expect `hasattr` to say
-                    // so.) Every module builder seeds the dict entry from
-                    // `PyModule::filename`, so there is no fallback here.
-                    "__dict__" => {
-                        self.fill_deferred_spec(&m.dict);
-                        return Ok(Object::Dict(m.dict.clone()));
-                    }
-                    // CPython `module_get_annotations` (PEP 649 shape):
-                    // a stored dict wins; else a callable `__annotate__`
-                    // in the namespace is called with `VALUE` and the
-                    // result cached — unless the module is still
-                    // initializing (`__spec__._initializing`), when the
-                    // partial result is returned uncached; else an empty
-                    // dict is created and cached (test_module
-                    // `test_lazy_create_annotations`).
-                    "__annotations__" => {
-                        return crate::builtins::module_annotations_get_dict(&m.dict);
-                    }
-                    // `module_get_annotate`: `None` is stored on first read.
-                    "__annotate__" => {
-                        return Ok(crate::builtins::module_annotate_get_dict(&m.dict));
-                    }
-                    _ => {}
-                }
-                // RFC 0053 WS2 — `__spec__`/`__loader__` synthesize lazily
-                // for modules the Rust importer built (it runs long before
-                // `importlib` is importable, so it cannot construct PEP 451
-                // specs eagerly). The pair is cached back into the module
-                // dict, so this fires at most once per module.
-                if matches!(name, "__spec__" | "__loader__") {
-                    if let Some((spec, loader)) = self.ensure_module_spec(m) {
-                        return Ok(if name == "__spec__" { spec } else { loader });
-                    }
-                }
-                // PEP 562: a module-level `__getattr__(name)` is consulted
-                // for any attribute missing from the module namespace.
-                // Used by e.g. `calendar.January` (deprecation shim) and
-                // many lazy-import stdlib modules.
-                if !matches!(name, "__getattr__" | "__loader__" | "__spec__") {
-                    let getattr = m
-                        .dict
-                        .borrow()
-                        .get(&DictKey(Object::from_str("__getattr__")))
-                        .cloned();
-                    if let Some(getattr) = getattr {
-                        let globals = m.dict.clone();
-                        return self.call(&getattr, &[Object::from_str(name)], &[], &globals);
-                    }
-                }
-                // CPython `_Py_module_getattro_impl`'s miss diagnostics:
-                // a module file shadowing a same-named stdlib module gets
-                // the "consider renaming" hint; a miss during the module
-                // body's execution names the circular import; a miss on a
-                // submodule that is itself mid-import names that instead
-                // (test_import shadowing + CircularImportTests).
-                let origin = self.module_spec_file_origin(m);
-                let origin = origin.as_deref();
-                let shadow = self.module_shadowing(origin);
-                let shadow_stdlib = shadow && self.module_shadowing_stdlib(m)?;
-                let msg = if shadow_stdlib {
-                    format!(
-                        "module '{}' has no attribute '{}' (consider renaming '{}' \
-                         since it has the same name as the standard library module \
-                         named '{}' and prevents importing that standard library module)",
-                        m.name,
-                        name,
-                        origin.unwrap_or("?"),
-                        m.name
-                    )
-                } else if self.cache.is_initializing(&m.name) {
-                    if shadow {
-                        format!(
-                            "module '{}' has no attribute '{}' (consider renaming '{}' \
-                             if it has the same name as a library you intended to import)",
-                            m.name,
-                            name,
-                            origin.unwrap_or("?")
-                        )
-                    } else if let Some(o) = origin {
-                        format!(
-                            "partially initialized module '{}' from '{}' has no \
-                             attribute '{}' (most likely due to a circular import)",
-                            m.name, o, name
-                        )
-                    } else {
-                        format!(
-                            "partially initialized module '{}' has no attribute '{}' \
-                             (most likely due to a circular import)",
-                            m.name, name
-                        )
-                    }
-                } else if self.cache.is_initializing(&format!("{}.{}", m.name, name)) {
-                    format!(
-                        "cannot access submodule '{}' of module '{}' \
-                         (most likely due to a circular import)",
-                        name, m.name
-                    )
+                let cls = if crate::object::module_reads_plainly(m) {
+                    None
                 } else {
-                    format!("module '{}' has no attribute '{}'", m.name, name)
+                    crate::object::module_class(m)
                 };
-                Err(attribute_error(msg))
+                match cls {
+                    None => self.load_attr_module(m, name),
+                    Some(cls) => self.load_attr_classed_module(m, &cls, obj, name),
+                }
             }
             Object::SimpleNamespace(d) => {
                 if let Some(v) = d.borrow().get(&crate::object::StrKey(name)) {
@@ -58474,6 +58350,282 @@ impl Interpreter {
         )
     }
 
+    /// An attribute of the module `m`: its namespace's, or what a module
+    /// makes up or asks its `__getattr__` for.
+    fn load_attr_module(
+        &mut self,
+        m: &Rc<crate::object::PyModule>,
+        name: &str,
+    ) -> Result<Object, RuntimeError> {
+        if let Some(v) = m.dict.borrow().get(&crate::object::StrKey(name)) {
+            return Ok(v.clone());
+        }
+        match name {
+            // CPython: `__name__` and `__file__` are plain dict
+            // entries; a module
+            // without one raises AttributeError. (mypyc's
+            // `CPyImport_SetModuleFile` probes exactly this to decide
+            // whether to derive `__file__` for a compiled module,
+            // and test_capi.test_run's `PyRun_SimpleFile` legs
+            // `del __main__.__file__` and expect `hasattr` to say
+            // so.) Every module builder seeds the dict entry from
+            // `PyModule::filename`, so there is no fallback here.
+            "__dict__" => {
+                self.fill_deferred_spec(&m.dict);
+                return Ok(Object::Dict(m.dict.clone()));
+            }
+            // CPython `module_get_annotations` (PEP 649 shape):
+            // a stored dict wins; else a callable `__annotate__`
+            // in the namespace is called with `VALUE` and the
+            // result cached — unless the module is still
+            // initializing (`__spec__._initializing`), when the
+            // partial result is returned uncached; else an empty
+            // dict is created and cached (test_module
+            // `test_lazy_create_annotations`).
+            "__annotations__" => {
+                return crate::builtins::module_annotations_get_dict(&m.dict);
+            }
+            // `module_get_annotate`: `None` is stored on first read.
+            "__annotate__" => {
+                return Ok(crate::builtins::module_annotate_get_dict(&m.dict));
+            }
+            _ => {}
+        }
+        // RFC 0053 WS2 — `__spec__`/`__loader__` synthesize lazily
+        // for modules the Rust importer built (it runs long before
+        // `importlib` is importable, so it cannot construct PEP 451
+        // specs eagerly). The pair is cached back into the module
+        // dict, so this fires at most once per module.
+        if matches!(name, "__spec__" | "__loader__") {
+            if let Some((spec, loader)) = self.ensure_module_spec(m) {
+                return Ok(if name == "__spec__" { spec } else { loader });
+            }
+        }
+        // PEP 562: a module-level `__getattr__(name)` is consulted
+        // for any attribute missing from the module namespace.
+        // Used by e.g. `calendar.January` (deprecation shim) and
+        // many lazy-import stdlib modules.
+        if !matches!(name, "__getattr__" | "__loader__" | "__spec__") {
+            let getattr = m
+                .dict
+                .borrow()
+                .get(&DictKey(Object::from_str("__getattr__")))
+                .cloned();
+            if let Some(getattr) = getattr {
+                let globals = m.dict.clone();
+                return self.call(&getattr, &[Object::from_str(name)], &[], &globals);
+            }
+        }
+        // CPython `_Py_module_getattro_impl`'s miss diagnostics:
+        // a module file shadowing a same-named stdlib module gets
+        // the "consider renaming" hint; a miss during the module
+        // body's execution names the circular import; a miss on a
+        // submodule that is itself mid-import names that instead
+        // (test_import shadowing + CircularImportTests).
+        // (The name is the namespace's, which may have changed or
+        // gone.)
+        let shown = m
+            .dict
+            .borrow()
+            .get(&crate::object::StrKey("__name__"))
+            .and_then(crate::builtins::text_of)
+            .map(Object::to_str);
+        let Some(shown) = shown else {
+            return Err(attribute_error(format!("module has no attribute '{name}'")));
+        };
+        let origin = self.module_spec_file_origin(m);
+        let origin = origin.as_deref();
+        let shadow = self.module_shadowing(origin);
+        let shadow_stdlib = shadow && self.module_shadowing_stdlib(m)?;
+        let msg = if shadow_stdlib {
+            format!(
+                "module '{}' has no attribute '{}' (consider renaming '{}' \
+                 since it has the same name as the standard library module \
+                 named '{}' and prevents importing that standard library module)",
+                shown,
+                name,
+                origin.unwrap_or("?"),
+                shown
+            )
+        } else if self.cache.is_initializing(&shown) {
+            if shadow {
+                format!(
+                    "module '{}' has no attribute '{}' (consider renaming '{}' \
+                     if it has the same name as a library you intended to import)",
+                    shown,
+                    name,
+                    origin.unwrap_or("?")
+                )
+            } else if let Some(o) = origin {
+                format!(
+                    "partially initialized module '{}' from '{}' has no \
+                     attribute '{}' (most likely due to a circular import)",
+                    shown, o, name
+                )
+            } else {
+                format!(
+                    "partially initialized module '{}' has no attribute '{}' \
+                     (most likely due to a circular import)",
+                    shown, name
+                )
+            }
+        } else if self.cache.is_initializing(&format!("{}.{}", shown, name)) {
+            format!(
+                "cannot access submodule '{}' of module '{}' \
+                 (most likely due to a circular import)",
+                name, shown
+            )
+        } else {
+            format!("module '{}' has no attribute '{}'", shown, name)
+        };
+        Err(attribute_error(msg))
+    }
+
+    /// An attribute of the module `m` whose `__class__` was set to `cls`:
+    /// the class's `__getattribute__`, if it has one, then its
+    /// `__getattr__`, as for any object of a Python class.
+    fn load_attr_classed_module(
+        &mut self,
+        m: &Rc<crate::object::PyModule>,
+        cls: &Rc<TypeObject>,
+        obj: &Object,
+        name: &str,
+    ) -> Result<Object, RuntimeError> {
+        if name == "__class__" {
+            return Ok(Object::Type(cls.clone()));
+        }
+        let result = if let Some(getattribute) = self.user_getattribute(cls) {
+            let bound =
+                Object::BoundMethod(Rc::new(BoundMethod::dispatch(obj.clone(), getattribute)));
+            let g = self.builtins.clone();
+            self.call(&bound, &[Object::from_str(name)], &[], &g)
+        } else {
+            self.classed_module_default(m, cls, obj, name)
+        };
+        match result {
+            Err(e) if name != "__getattr__" && self.is_attribute_error(&e) => {
+                match cls.lookup("__getattr__") {
+                    Some(getattr) => self.call_getattr_hook(obj, getattr, name),
+                    None => Err(e),
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// `ModuleType.__getattribute__(m, name)` where `m`'s class is `cls`: a
+    /// data descriptor of the class, the namespace, the class's other
+    /// attributes, and what [`Self::load_attr_module`] has besides.
+    fn classed_module_default(
+        &mut self,
+        m: &Rc<crate::object::PyModule>,
+        cls: &Rc<TypeObject>,
+        obj: &Object,
+        name: &str,
+    ) -> Result<Object, RuntimeError> {
+        let of_class = if matches!(
+            name,
+            "__dict__" | "__name__" | "__annotations__" | "__annotate__"
+        ) {
+            None
+        } else {
+            cls.lookup(name)
+        };
+        if let Some(v) = of_class {
+            if !self.is_data_descriptor(&v) {
+                if let Some(own) = m.dict.borrow().get(&crate::object::StrKey(name)) {
+                    return Ok(own.clone());
+                }
+            }
+            return self.descriptor_get(&v, obj, &Object::Type(cls.clone()));
+        }
+        self.load_attr_module(m, name)
+    }
+
+    /// `object.__setattr__(m, name, value)` for a module, or its
+    /// `__delattr__` (`None`): what a class's own override passes on.
+    pub(crate) fn generic_store_module(
+        &mut self,
+        m: &Rc<crate::object::PyModule>,
+        obj: &Object,
+        name: &str,
+        value: Option<Object>,
+    ) -> Result<(), RuntimeError> {
+        if let ("__class__", Some(value)) = (name, &value) {
+            return self.store_attr(obj, name, value.clone());
+        }
+        if !crate::object::module_reads_plainly(m) {
+            if let Some(cls) = crate::object::module_class(m) {
+                if let Some(done) = self.classed_module_store(&cls, obj, name, value.as_ref()) {
+                    return done;
+                }
+            }
+        }
+        let key = DictKey(Object::from_str(name));
+        let old = match value {
+            Some(value) => m.dict.borrow_mut().insert(key, value),
+            None => {
+                let old = m.dict.borrow_mut().shift_remove(&key);
+                if old.is_none() {
+                    return Err(attribute_error(format!(
+                        "'{}' object has no attribute '{name}'",
+                        obj.type_name_owned()
+                    )));
+                }
+                old
+            }
+        };
+        if let Some(old) = old {
+            self.release(old);
+        }
+        Ok(())
+    }
+
+    /// Store `value` as the attribute `name` of the re-classed module `obj`,
+    /// or delete that (`None`), by a property or another data descriptor of
+    /// its class `cls`; `None` when the class has none of that name.
+    fn classed_module_store(
+        &mut self,
+        cls: &Rc<TypeObject>,
+        obj: &Object,
+        name: &str,
+        value: Option<&Object>,
+    ) -> Option<Result<(), RuntimeError>> {
+        if builtin_types().module_.lookup(name).is_some() {
+            return None;
+        }
+        let attr = cls.lookup(name)?;
+        let (call, args) = match &attr {
+            Object::Property(prop) => {
+                let (f, what) = match value {
+                    Some(_) => (prop.fset(), "setter"),
+                    None => (prop.fdel(), "deleter"),
+                };
+                if matches!(f, Object::None) {
+                    return Some(Err(crate::builtins::property_unreachable_error(
+                        prop, obj, what,
+                    )));
+                }
+                (f, vec![obj.clone()])
+            }
+            Object::Instance(d) => {
+                let of = d.cls();
+                let method = of.lookup(if value.is_some() {
+                    "__set__"
+                } else {
+                    "__delete__"
+                })?;
+                let bound = Object::BoundMethod(Rc::new(BoundMethod::new(attr.clone(), method)));
+                (bound, vec![obj.clone()])
+            }
+            _ => return None,
+        };
+        let mut args = args;
+        args.extend(value.cloned());
+        let g = self.builtins.clone();
+        Some(self.call(&call, &args, &[], &g).map(drop))
+    }
+
     /// A user-defined `__getattribute__` override, if any. Returns `None`
     /// when the class uses the default `object.__getattribute__` (resolved as
     /// the `.object_getattribute` sentinel installed on `object`).
@@ -58508,6 +58660,12 @@ impl Interpreter {
             // `return object.__getattribute__(self, attr)` — that would
             // recurse forever); go straight to the default type lookup.
             Object::Type(ty) => self.load_attr_type(&ty.clone(), name),
+            Object::Module(m) if !crate::object::module_reads_plainly(m) => {
+                match crate::object::module_class(m) {
+                    Some(cls) => self.classed_module_default(m, &cls, recv, name),
+                    None => self.load_attr(recv, name),
+                }
+            }
             // A GenericAlias proxies attribute reads to `__origin__` in
             // its *tp_getattro* (`ga_getattro`) — but the generic
             // `object.__getattribute__` bypasses that, so `__doc__`
@@ -77361,7 +77519,9 @@ impl Interpreter {
             }
             IC::LoadAttrModule { module_id, key_idx } => {
                 if let Object::Module(m) = &receiver {
-                    if specialize::rc_id(&m.dict) == module_id {
+                    if specialize::rc_id(&m.dict) == module_id
+                        && crate::object::module_reads_plainly(m)
+                    {
                         let hit = {
                             let dict = m.dict.borrow();
                             match dict.get_index(key_idx as usize) {
@@ -79076,6 +79236,12 @@ impl Interpreter {
                             return Ok(());
                         }
                     }
+                    if let Some(done) = self.classed_module_store(&cls, obj, name, Some(&value)) {
+                        return done;
+                    }
+                }
+                if name == "__dict__" {
+                    return Err(attribute_error("readonly attribute"));
                 }
                 // The `builtins` module's dict *is* the interpreter's
                 // ambient lookup namespace (RFC 0052 WS5), so no
@@ -79788,9 +79954,7 @@ impl Interpreter {
             // getset: the namespace stays mutable but the attribute itself
             // can't be reassigned (test_set_dict).
             if inst.cls().is_subclass_of(&builtin_types().module_) {
-                return Err(attribute_error(
-                    "attribute '__dict__' of 'module' objects is not writable".to_owned(),
-                ));
+                return Err(attribute_error("readonly attribute"));
             }
             // A dict *subclass* instance is accepted too (CPython only
             // checks `PyDict_Check`; `self.__dict__ = self` for a dict
@@ -80230,6 +80394,12 @@ impl Interpreter {
                             return Ok(());
                         }
                     }
+                    if let Some(done) = self.classed_module_store(&cls, obj, name, None) {
+                        return done;
+                    }
+                }
+                if name == "__dict__" {
+                    return Err(attribute_error("readonly attribute"));
                 }
                 let removed = m
                     .dict
@@ -80242,8 +80412,7 @@ impl Interpreter {
                     Ok(())
                 } else {
                     Err(attribute_error(format!(
-                        "module '{}' has no attribute '{}'",
-                        m.name, name
+                        "'module' object has no attribute '{name}'"
                     )))
                 }
             }
@@ -80441,9 +80610,7 @@ impl Interpreter {
             // Module subclasses inherit the read-only `module.__dict__`
             // getset — deletion is rejected (test_set_dict).
             if inst.cls().is_subclass_of(&builtin_types().module_) {
-                return Err(attribute_error(
-                    "attribute '__dict__' of 'module' objects is not writable".to_owned(),
-                ));
+                return Err(attribute_error("readonly attribute"));
             }
             // A dict something else holds too (`d = obj.__dict__`, a
             // shared-state class's, a dict subclass's own payload) keeps
@@ -87556,6 +87723,9 @@ impl Interpreter {
                     );
                     *tb.next.borrow_mut() = next;
                     return Ok(Object::Traceback(Rc::new(tb)));
+                }
+                "module" if Rc::ptr_eq(&cls, &builtin_types().module_) => {
+                    return crate::builtin_types::new_module(args, kwargs);
                 }
                 // `types.MethodType(func, obj)` — bind `func` to `obj`,
                 // producing a callable bound method (CPython `method`).
@@ -96485,6 +96655,10 @@ impl Interpreter {
     /// through to the ordinary missing-attribute path, and a later
     /// read retries.
     pub(crate) fn ensure_module_spec(&mut self, module: &Rc<PyModule>) -> Option<(Object, Object)> {
+        // (One that Python code made has what that code gave it.)
+        if module.made_by_hand() {
+            return None;
+        }
         // While `importlib` (or its bootstrap halves) is mid-execution,
         // synthesizing a spec would import `_weave_spec` →
         // `importlib.machinery` re-entrantly — *before*
@@ -96936,6 +97110,20 @@ impl Interpreter {
                 )));
             }
             let module = factory(&self.cache);
+            // (Every module has these of its own, as `PyModule_New` gives
+            // them; not every factory says so.)
+            {
+                let mut dict = module.dict.borrow_mut();
+                for (key, value) in [
+                    ("__name__", Object::from_str(full)),
+                    ("__doc__", Object::None),
+                    ("__package__", Object::from_static("")),
+                ] {
+                    if dict.get(&crate::object::StrKey(key)).is_none() {
+                        dict.insert(DictKey(Object::from_static(key)), value);
+                    }
+                }
+            }
             // RFC 0040 — attribute every native builtin in the freshly built
             // module to that module so `fn.__module__` reports the module
             // rather than the default `"builtins"`. CPython's C functions
@@ -97730,7 +97918,7 @@ impl Interpreter {
             .get(&crate::object::StrKey("__spec__"))
             .cloned();
         let Some(spec) = spec else {
-            return m.filename.clone();
+            return m.filename.clone().filter(|_| !m.made_by_hand());
         };
         if matches!(spec, Object::None) {
             return None;
@@ -97858,6 +98046,14 @@ impl Interpreter {
     fn import_from(&mut self, module: &Object, name: &str) -> Result<Object, RuntimeError> {
         match module {
             Object::Module(m) => {
+                // (One with a class of its own is asked, as CPython asks
+                // any module: a lazy one loads itself then.)
+                if !crate::object::module_reads_plainly(m) {
+                    match self.load_attr(module, name) {
+                        Err(e) if self.is_attribute_error(&e) => {}
+                        done => return done,
+                    }
+                }
                 if let Some(v) = m.dict.borrow().get(&crate::object::StrKey(name)) {
                     return Ok(v.clone());
                 }
@@ -98033,7 +98229,13 @@ impl Interpreter {
         // doctest does `from decimal import *` after `import_fresh_module`
         // planted such an object in `sys.modules`).
         let (ns, mod_display): (Rc<RefCell<DictData>>, String) = match module {
-            Object::Module(m) => (m.dict.clone(), m.name.clone()),
+            Object::Module(m) => {
+                if !crate::object::module_reads_plainly(m) {
+                    // (A lazy module loads itself when it's read.)
+                    self.load_attr(module, "__dict__")?;
+                }
+                (m.dict.clone(), m.name.clone())
+            }
             Object::Instance(inst) => {
                 let name = match inst
                     .dict_cell()
@@ -120113,11 +120315,11 @@ fn code_fast_pairs<'a>(code: &CodeObject, ext: Option<&'a CodeConstObjects>) -> 
     let Some(ext) = ext else { return &[] };
     ext.fast_pairs.get_or_init(|| {
         let no_pairs = crate::hot_gates::env_flags::no_pairs();
-        let ops = &code.instructions;
+        let ops: &[weavepy_compiler::Instruction] = &code.instructions;
         let mut any = false;
         let mut kinds = vec![0u8; ops.len()];
-        for pc in 0..ops.len() {
-            if ops[pc].op != OpCode::LoadFast {
+        for (pc, ins) in ops.iter().enumerate() {
+            if ins.op != OpCode::LoadFast {
                 continue;
             }
             let kind = match ops.get(pc + 1).map(|i| i.op) {
@@ -120463,6 +120665,23 @@ fn body_pcs_until(
     k
 }
 
+/// Whether the instruction after one of `op` isn't on each of a body's paths.
+fn ends_first_run(op: OpCode) -> bool {
+    matches!(
+        op,
+        OpCode::ReturnValue
+            | OpCode::RaiseVarargs
+            | OpCode::Reraise
+            | OpCode::JumpForward
+            | OpCode::JumpBackward
+            | OpCode::PopJumpIfFalse
+            | OpCode::PopJumpIfTrue
+            | OpCode::PopJumpIfNone
+            | OpCode::PopJumpIfNotNone
+            | OpCode::ForIter
+    )
+}
+
 /// [`code_is_pure_leaf`]'s first answer for `code`, recorded in `ext`.
 #[cold]
 #[inline(never)]
@@ -120573,6 +120792,15 @@ fn code_pure_leaf_decide(code: &CodeObject, ext: &CodeConstObjects) -> bool {
     // guarded by `if bad: raise ...` still evaluates frameless.)
     // (A structural body has at most 128 instructions: its pcs gather on
     // the stack, and a body with no raise needs no raise analysis.)
+    // Every path starts with the instructions up to the first jump: one of
+    // them that no leaf has settles most functions' answer (a loop, a
+    // `yield`, a `with`) before any path is walked.
+    let structural = structural
+        && code
+            .instructions
+            .iter()
+            .take_while(|i| !ends_first_run(i.op))
+            .all(|i| pure_op(i) || matches!(i.op, OpCode::StoreAttr | OpCode::StoreSubscr));
     let mut buf = [0u8; LEAF_BODY_MAX];
     let pcs: &[u8] = if structural {
         let k = body_pcs_small(code, &mut buf);
@@ -128817,11 +129045,12 @@ assert loop(2000) == 1999000
                             .is_none()
                     );
                     drop(guard);
-                    let Object::Instance(tail) = &tail else {
-                        panic!("expected Python module")
+                    // (A module that `ModuleType` made is the native kind too.)
+                    let Object::Module(tail) = &tail else {
+                        panic!("expected native module")
                     };
-                    let guard = tail.dict.get().unwrap().borrow_mut();
-                    let tail_object = Object::Instance(tail.clone());
+                    let guard = tail.dict.borrow_mut();
+                    let tail_object = Object::Module(tail.clone());
                     assert!(unsafe {
                         crate::tier2::cached_chain_peek_for_test(&tail_object, &code, pc + 1)
                     }
@@ -128859,12 +129088,17 @@ assert loop(2000) == 1999000
                     );
                     crate::object::set_module_class(
                         module,
-                        Object::Type(builtin_types().module_.clone()),
+                        Object::Type(builtin_types().object_.clone()),
                     );
                     assert!(
                         unsafe { crate::tier2::cached_chain_peek_for_test(root, &code, pc) }
                             .is_none(),
                         "an assigned module class must revoke the borrowed cache"
+                    );
+                    // (The stock class again, for what follows.)
+                    crate::object::set_module_class(
+                        module,
+                        Object::Type(builtin_types().module_.clone()),
                     );
                 }
                 let mutations = format!("# MODULE CHAIN MUTATIONS:{mutations}");

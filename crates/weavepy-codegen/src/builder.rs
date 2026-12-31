@@ -1,6 +1,6 @@
 //! Building a [`Function`], with Cranelift's `FunctionBuilder` names.
 
-use crate::fxhash::FxHashMap as HashMap;
+use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::ir::{
     condcodes::{FloatCC, IntCC},
@@ -23,6 +23,13 @@ pub struct FunctionBuilder<'a> {
     var_types: Vec<Type>,
     defs: Vec<crate::ssa::Defs>,
     reads: Vec<(Value, Block, Variable)>,
+    /// Whether definitions in the current block may stand anywhere in a
+    /// variable's list: the block was left and taken up again, or got one
+    /// while another was current. Only the last can be the block's
+    /// otherwise.
+    scattered: bool,
+    /// The blocks that got a definition while another was current.
+    defined_early: HashSet<Block>,
     /// The integer constants made so far, by type and value: one
     /// definition serves every use (code generation rematerializes a
     /// constant where it's used, whatever block defines it).
@@ -43,6 +50,8 @@ impl<'a> FunctionBuilder<'a> {
             var_types: Vec::new(),
             defs: Vec::new(),
             reads: Vec::new(),
+            scattered: false,
+            defined_early: HashSet::default(),
             consts: HashMap::default(),
             // (A type that no integer constant has.)
             recent: [(types::F64, 0, Value(0)); RECENT],
@@ -63,6 +72,10 @@ impl<'a> FunctionBuilder<'a> {
 
     /// [`Self::def_var`] at the end of `b`, which `var` was declared after.
     pub fn def_var_in(&mut self, b: Block, var: Variable, v: Value) {
+        if self.cur != Some(b) {
+            self.scattered = true;
+            self.defined_early.insert(b);
+        }
         let defs = &mut self.defs[var.index()];
         match defs.last_mut() {
             Some(last) if last.0 == b => last.1 = v,
@@ -72,8 +85,9 @@ impl<'a> FunctionBuilder<'a> {
 
     pub fn use_var(&mut self, var: Variable) -> Value {
         let b = self.cur.expect("a read outside a block");
-        // (The last in the block, which is nearly always the last of all.)
-        if let Some(&(_, v)) = self.defs[var.index()].iter().rev().find(|d| d.0 == b) {
+        let defs = &self.defs[var.index()];
+        let near = if self.scattered { defs.len() } else { 1 };
+        if let Some(&(_, v)) = defs.iter().rev().take(near).find(|d| d.0 == b) {
             return v;
         }
         let ty = self.var_types[var.index()];
@@ -107,6 +121,8 @@ impl<'a> FunctionBuilder<'a> {
 
     pub fn switch_to_block(&mut self, block: Block) {
         let data = &mut self.func.dfg.blocks[block.index()];
+        self.scattered = data.inserted
+            || (!self.defined_early.is_empty() && self.defined_early.contains(&block));
         if !data.inserted {
             data.inserted = true;
             self.func.layout.push(block);

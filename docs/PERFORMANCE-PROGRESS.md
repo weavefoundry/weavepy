@@ -12370,6 +12370,50 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 185 (2026-12-31): costs that grow. Timing each operation with much
+    else alive, and each kind of statement in ever longer functions, showed
+    work that grew with something it had nothing to do with.
+  - `subprocess`: a program starts without a copy of this process's memory
+    tables, as CPython does it (`vfork` on Linux, `posix_spawn` on macOS). On
+    Linux, `subprocess.run` takes 1,295 microseconds where it took 2,545
+    (CPython 3.14: 1,319), and in a process with 200 threads and 300 MB 1,553
+    where it took 10,685 (1,378).
+  - Compiling long modules and functions takes time in proportion to their
+    length. At 16,000 of a kind in one file, in microseconds each: annotated
+    functions 24 where it took 1,183 (CPython: 39), generator expressions 18
+    (567; 24), lambdas 9 (348; 14), `try` 20 (224; 22), `with` 23 (188; 25),
+    `global` names 4 (27; 6), keyword calls 4 (24; 10).
+  - Tier 2 compiles long functions in proportion too, on the program's own
+    thread. A function of 400 loops cost 860 milliseconds and takes 24, and
+    one of about 1,300 crashed or used up the memory. Each way out of the
+    machine code stored every local and every loop's own state: now it stores
+    what changed since the frame last had it, and a function of many loops
+    saves its locals between them. Three hundred calls of a function of 1,600
+    loops with a variable each cost 26,556 microseconds a loop and now 269
+    (CPython: 31, for want of anything to compile).
+  - A collection of the youngest objects skips weak references that nobody
+    asked to be told about: a program with many of them paid about a
+    millisecond a time.
+  - Process pools on Linux start from a fork server, as CPython 3.14's do;
+    `ProcessPoolExecutor` with four workers takes 388 milliseconds where it
+    took 617 to 687 (301).
+  - Modules that `importlib` or `ModuleType` makes are the same kind that
+    `import` makes: an attribute that one lacks costs 1,015 instructions where
+    it cost 11,281 (793), and storing one 378 where it cost 3,252 (538).
+  - Faults fixed: generic classes failed after
+    `importlib.import_module("_typing")`; a signal that the parent ignores
+    was reported as `SIG_DFL`, and Ctrl-C reached background jobs whose shell
+    had told them to ignore it; the `repr` of a module without a `__name__`;
+    `ModuleType(name=...)`; and names that were missing: `os.defpath`,
+    `os.copy_file_range`, `lzma.PRESET_EXTREME`, `codecs.BOM`,
+    `select.PIPE_BUF`, and members of `symtable.SymbolTableType`. A module
+    whose `__class__` is a subclass of `ModuleType` wasn't asked through that
+    class's `__getattribute__`, properties, and data descriptors for names
+    that the module has.
+  - Left: closures over thousands of names (109 microseconds each at 16,000;
+    CPython, which grows as well, 86); `raise` in a function of hundreds of
+    handlers, which looks through them in turn; and a first run of a
+    program's code, which costs two to three times a later one.
   - Batch 184 (2026-12-30): programs whose threads and processes wait for
     each other, and servers with many connections. Counting instructions had
     hidden most of this, because the time went to idle waits, copied pages,

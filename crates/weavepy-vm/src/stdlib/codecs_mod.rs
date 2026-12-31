@@ -111,7 +111,8 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
 
         d.insert(
             DictKey(Object::from_static("BOM")),
-            Object::new_bytes(vec![0xEF, 0xBB, 0xBF]),
+            // (UTF-16's, in this machine's byte order.)
+            Object::new_bytes(0xFEFF_u16.to_ne_bytes()),
         );
         d.insert(
             DictKey(Object::from_static("BOM_UTF8")),

@@ -93,7 +93,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         );
         d.insert(
             DictKey(Object::from_static("PRESET_EXTREME")),
-            Object::Int(i64::from(0x8000_0000_u32) | 6),
+            Object::Int(i64::from(0x8000_0000_u32)),
         );
         d.insert(
             DictKey(Object::from_static("LZMACompressor")),

@@ -152,7 +152,15 @@ impl Loops {
         // What each such parameter is, outside its loop.
         let mut was: Table<Value> = (0..f.dfg.values.len() as u32).map(Value).collect();
         let mut uses = Table::of(0u32, f.dfg.values.len());
-        for (head, latches, body) in bodies.iter().rev() {
+        // The loops each hot block is in, by position: a bit each.
+        const _: () = assert!(MAX_LOOPS <= u128::BITS as usize);
+        let mut within = vec![0u128; hot.len()];
+        for (k, (_, _, body)) in bodies.iter().enumerate() {
+            for &p in body {
+                within[p as usize] |= 1 << k;
+            }
+        }
+        for (k, (head, latches, body)) in bodies.iter().enumerate().rev() {
             let params = &f.dfg.blocks[head.index()].params;
             if params.is_empty() {
                 continue;
@@ -192,12 +200,23 @@ impl Loops {
                 self.through[params[i].index()] = true;
                 back.iter().for_each(|at| idle[at + i] = true);
             }
-            // The edges in from the loop around it.
-            for &b in hot.iter().filter(|b| !latches.contains(b)) {
+            // The edges in from the loop around it. (A block with two of them
+            // is listed twice in a row.)
+            let h = an.pos[head.index()] as usize;
+            let mut before = NONE;
+            for &p in &an.preds[an.pred_at[h] as usize..an.pred_at[h + 1] as usize] {
+                let Some(&b) = hot.get(p as usize) else {
+                    continue;
+                };
+                if std::mem::replace(&mut before, p) == p || latches.contains(&b) {
+                    continue;
+                }
+                // Whether a loop holds both `b` and this one.
+                let around = within[p as usize] & within[h] & !(1 << k) != 0;
                 for at in into(b) {
                     for &i in &found {
                         idle[at + i] = true;
-                        if self.around(bodies, hot, *head, b) {
+                        if around {
                             was[params[i].index()] = was[an.use_vals[at + i].index()];
                         }
                     }
@@ -205,21 +224,6 @@ impl Loops {
             }
         }
         idle
-    }
-
-    /// Whether a loop holds both `b` and the loop `head` heads.
-    #[allow(clippy::unused_self)]
-    fn around(
-        &self,
-        bodies: &[(Block, Vec<Block>, Vec<u32>)],
-        hot: &[Block],
-        head: Block,
-        b: Block,
-    ) -> bool {
-        bodies.iter().any(|(h, _, body)| {
-            let has = |x: Block| body.iter().any(|&p| hot[p as usize] == x);
-            *h != head && has(b) && has(head)
-        })
     }
 
     /// Each loop's register pressure, and whether it calls.

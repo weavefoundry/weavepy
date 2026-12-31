@@ -1944,6 +1944,7 @@ fn analyze_once(
     // boundary values is simply not OSR-enterable.
     let mut osr_entries: Vec<OsrEntry> = Vec::new();
     let mut osr_seen: HashSet<usize> = HashSet::default();
+    let mut unassigned: Option<UnassignedReads> = None;
     for (i, ins) in code.instructions.iter().enumerate() {
         if matches!(ins.op, OpCode::JumpBackward) {
             let t = backward_target(i, ins.arg).ok_or(JitVerdict::BadJumpTarget)?;
@@ -1959,7 +1960,9 @@ fn analyze_once(
                     osr_entries.push(OsrEntry {
                         pc: t as u32,
                         block: bid,
-                        unassigned_reads: entry_unassigned_reads(&blocks, bid),
+                        unassigned_reads: unassigned
+                            .get_or_insert_with(|| UnassignedReads::new(&blocks, n_locals))
+                            .of(bid),
                     });
                 }
             }
@@ -1989,7 +1992,9 @@ fn analyze_once(
                     resume_entries.push(OsrEntry {
                         pc: (i + 1) as u32,
                         block: bid,
-                        unassigned_reads: entry_unassigned_reads(&blocks, bid),
+                        unassigned_reads: unassigned
+                            .get_or_insert_with(|| UnassignedReads::new(&blocks, n_locals))
+                            .of(bid),
                     });
                 }
             }
@@ -3849,130 +3854,169 @@ fn block_index_at(raw: &[RawBlock], pc: usize) -> usize {
     raw.iter().position(|b| b.start == pc).unwrap_or(0)
 }
 
-/// RFC 0073 WS1 — the local slots that MAY be read before being
-/// written on some native path from `entry` (the complement of
-/// per-entry definite assignment). Forward dataflow over the compiled
-/// CFG: the definitely-assigned set meets by intersection at joins;
-/// `StoreLocal` generates, `LoadLocal` of an unassigned slot records.
-/// Loop terminators (`ForRange`/`ForList`/`ForIter`) write their
-/// `var_slot` on the *body* edge only. `Yield` ends the native path
-/// (locals are written back; re-entry re-validates). Lets the
-/// embedder admit an *unbound* object-lane local at this OSR entry
-/// when its slot is not reported: the seeded `Unbound` pin is
-/// provably overwritten before any native read.
-fn entry_unassigned_reads(blocks: &[TBlock], entry: BlockId) -> Vec<u32> {
-    // `ins[b]` = definitely-assigned at block entry (None = unvisited).
-    let mut ins: Vec<Option<HashSet<u32>>> = vec![None; blocks.len()];
-    let mut reads: HashSet<u32> = HashSet::default();
-    ins[entry] = Some(HashSet::default());
-    let mut work: Vec<usize> = vec![entry];
-    while let Some(b) = work.pop() {
-        let mut cur = ins[b].clone().unwrap_or_default();
-        for s in &blocks[b].stmts {
-            match s.op {
-                TOp::LoadLocal(slot) => {
-                    if !cur.contains(&slot) {
-                        reads.insert(slot);
+/// RFC 0073 WS1 — for every block, the local slots that MAY be read
+/// before being written on some native path from it: those live where it
+/// starts. `StoreLocal` defines a slot, `LoadLocal` reads it, and a loop's
+/// terminator (`ForRange`/`ForList`/`ForIter`) defines its `var_slot` on
+/// the *body* edge only. `Yield` ends the native path (locals are written
+/// back; re-entry re-validates). Lets the embedder admit an *unbound*
+/// object-lane local at an OSR entry when its slot is not reported: the
+/// seeded `Unbound` pin is provably overwritten before any native read.
+///
+/// One walk for all the entries: each block has a row of `words` words,
+/// a bit a slot.
+struct UnassignedReads {
+    live: Vec<u64>,
+    words: usize,
+}
+
+impl UnassignedReads {
+    fn new(blocks: &[TBlock], n_locals: u32) -> Self {
+        let words = (n_locals as usize).div_ceil(64).max(1);
+        let bit = |slot: u32| (slot as usize / 64, 1u64 << (slot % 64));
+        // What each block reads before it writes it, and what it writes.
+        let mut live = vec![0u64; blocks.len() * words];
+        let mut writes = vec![0u64; blocks.len() * words];
+        let mut preds: Vec<Vec<u32>> = vec![Vec::new(); blocks.len()];
+        for (b, block) in blocks.iter().enumerate() {
+            for s in &block.stmts {
+                match s.op {
+                    TOp::LoadLocal(slot) => {
+                        let (w, m) = bit(slot);
+                        if writes[b * words + w] & m == 0 {
+                            live[b * words + w] |= m;
+                        }
+                    }
+                    TOp::StoreLocal(slot) => {
+                        let (w, m) = bit(slot);
+                        writes[b * words + w] |= m;
+                    }
+                    _ => {}
+                }
+            }
+            for (t, _) in edges(&block.term) {
+                preds[t].push(b as u32);
+            }
+        }
+        let mut waiting = vec![true; blocks.len()];
+        let mut work: Vec<usize> = (0..blocks.len()).collect();
+        let mut row = vec![0u64; words];
+        while let Some(t) = work.pop() {
+            waiting[t] = false;
+            for &b in &preds[t] {
+                let b = b as usize;
+                let mut changed = false;
+                for (to, defs) in edges(&blocks[b].term) {
+                    if to != t {
+                        continue;
+                    }
+                    row.copy_from_slice(&live[t * words..(t + 1) * words]);
+                    for slot in defs {
+                        let (w, m) = bit(slot);
+                        row[w] &= !m;
+                    }
+                    for (w, &r) in row.iter().enumerate() {
+                        let at = b * words + w;
+                        let more = r & !writes[at];
+                        changed |= more & !live[at] != 0;
+                        live[at] |= more;
                     }
                 }
-                TOp::StoreLocal(slot) => {
-                    cur.insert(slot);
+                if changed && !waiting[b] {
+                    waiting[b] = true;
+                    work.push(b);
                 }
-                _ => {}
             }
         }
-        // (What a `ForLists` defines on its body edge, the first.)
-        let mut more: Vec<u32> = Vec::new();
-        // (successor, extra defs on that edge)
-        let succs: [Option<(BlockId, [Option<u32>; 2])>; 2] = match blocks[b].term {
-            TTerm::Jump(t) => [Some((t, [None, None])), None],
-            TTerm::BranchFalse {
-                target,
-                fallthrough,
-            }
-            | TTerm::BranchTrue {
-                target,
-                fallthrough,
-            } => [
-                Some((target, [None, None])),
-                Some((fallthrough, [None, None])),
-            ],
-            TTerm::ForRange {
-                var_slot,
-                body,
-                exit,
-                ..
-            }
-            | TTerm::ForList {
-                var_slot,
-                body,
-                exit,
-                ..
-            }
-            | TTerm::ForIter {
-                var_slot,
-                body,
-                exit,
-                ..
-            } => [
-                Some((body, [Some(var_slot), None])),
-                Some((exit, [None, None])),
-            ],
-            TTerm::ForLists {
-                n,
-                var_slots,
-                count,
-                body,
-                exit,
-                ..
-            } => {
-                for &v in &var_slots[..usize::from(n)] {
-                    more.push(v);
-                }
-                more.extend(count.map(|c| c.0));
-                [Some((body, [None, None])), Some((exit, [None, None]))]
-            }
-            // RFC 0074 WS3 — the pair loop defines both variables on
-            // its body edge.
-            TTerm::ForIterPair {
-                var1_slot,
-                var2_slot,
-                body,
-                exit,
-                ..
-            } => [
-                Some((body, [Some(var1_slot), Some(var2_slot)])),
-                Some((exit, [None, None])),
-            ],
-            TTerm::Return | TTerm::ReturnNone | TTerm::Yield { .. } | TTerm::Deopt { .. } => {
-                [None, None]
-            }
-        };
-        for (edge, (t, extra)) in succs.into_iter().flatten().enumerate() {
-            let mut out = cur.clone();
-            let more = if edge == 0 { &more[..] } else { &[] };
-            for v in extra.into_iter().flatten().chain(more.iter().copied()) {
-                out.insert(v);
-            }
-            let changed = match &mut ins[t] {
-                None => {
-                    ins[t] = Some(out);
-                    true
-                }
-                Some(prev) => {
-                    let before = prev.len();
-                    prev.retain(|s| out.contains(s));
-                    prev.len() != before
-                }
-            };
-            if changed {
-                work.push(t);
-            }
-        }
+        Self { live, words }
     }
-    let mut v: Vec<u32> = reads.into_iter().collect();
-    v.sort_unstable();
-    v
+
+    /// The slots of `entry`, ascending.
+    fn of(&self, entry: BlockId) -> Vec<u32> {
+        let row = &self.live[entry * self.words..(entry + 1) * self.words];
+        let mut out = Vec::new();
+        for (w, &bits) in row.iter().enumerate() {
+            let mut bits = bits;
+            while bits != 0 {
+                out.push((w * 64) as u32 + bits.trailing_zeros());
+                bits &= bits - 1;
+            }
+        }
+        out
+    }
+}
+
+/// The successors of a terminator, each with the local slots its edge
+/// defines.
+fn edges(term: &TTerm) -> impl Iterator<Item = (BlockId, impl Iterator<Item = u32> + use<>)> {
+    const NONE: [Option<u32>; MAX_ZIP + 1] = [None; MAX_ZIP + 1];
+    let mut defs = NONE;
+    let (first, second) = match *term {
+        TTerm::Jump(t) => (Some(t), None),
+        TTerm::BranchFalse {
+            target,
+            fallthrough,
+        }
+        | TTerm::BranchTrue {
+            target,
+            fallthrough,
+        } => (Some(target), Some(fallthrough)),
+        TTerm::ForRange {
+            var_slot,
+            body,
+            exit,
+            ..
+        }
+        | TTerm::ForList {
+            var_slot,
+            body,
+            exit,
+            ..
+        }
+        | TTerm::ForIter {
+            var_slot,
+            body,
+            exit,
+            ..
+        } => {
+            defs[0] = Some(var_slot);
+            (Some(body), Some(exit))
+        }
+        TTerm::ForLists {
+            n,
+            var_slots,
+            count,
+            body,
+            exit,
+            ..
+        } => {
+            for (def, &slot) in defs.iter_mut().zip(&var_slots[..usize::from(n)]) {
+                *def = Some(slot);
+            }
+            defs[MAX_ZIP] = count.map(|c| c.0);
+            (Some(body), Some(exit))
+        }
+        // RFC 0074 WS3 — the pair loop defines both variables on its body
+        // edge.
+        TTerm::ForIterPair {
+            var1_slot,
+            var2_slot,
+            body,
+            exit,
+            ..
+        } => {
+            defs[0] = Some(var1_slot);
+            defs[1] = Some(var2_slot);
+            (Some(body), Some(exit))
+        }
+        TTerm::Return | TTerm::ReturnNone | TTerm::Yield { .. } | TTerm::Deopt { .. } => {
+            (None, None)
+        }
+    };
+    [first.map(|t| (t, defs)), second.map(|t| (t, NONE))]
+        .into_iter()
+        .flatten()
+        .map(|(t, defs)| (t, defs.into_iter().flatten()))
 }
 
 /// Whether the compiled CFG contains any cycle (RFC 0070 WS2 —

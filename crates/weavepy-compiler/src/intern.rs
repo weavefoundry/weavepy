@@ -119,6 +119,11 @@ pub(crate) fn constant_hash(value: &Constant) -> u64 {
                 v.name.hash(state);
                 v.qualname.hash(state);
                 v.instructions.len().hash(state);
+                // (Functions of one name, and the annotations' and the
+                // expressions', which all have the same, differ in where
+                // they are.)
+                v.linetable.iter().find(|&&line| line > 0).hash(state);
+                v.coltable.last().map(|c| (c.col, c.end_col)).hash(state);
             }
             Constant::Slice(v) => {
                 hash(&v.0, state);

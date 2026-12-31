@@ -98,6 +98,9 @@ pub struct WeakRefSlot {
     /// alive: the referent dies by reference count, and its `Drop` (or the
     /// collector's sweep, for kinds without one) clears the slot.
     pub target: RefCell<Option<WeakTarget>>,
+    /// The referent is of a kind whose death nobody hears of (a set, a
+    /// bytearray, a generator): collections look whether it's dead.
+    silent: bool,
     /// Whether a callback was supplied at creation. The callback
     /// *object* itself lives in the user-visible wrapper's traced slots
     /// or dictionary (under `__callback__`), never here: the wrapper is
@@ -253,6 +256,22 @@ impl WeakTarget {
         }
     }
 
+    /// Whether the referent's `Drop` clears its slots itself, by
+    /// [`on_death`].
+    fn tells_its_death(target: &Object) -> bool {
+        matches!(
+            target,
+            Object::Instance(_)
+                | Object::Type(_)
+                | Object::Function(_)
+                | Object::BoundMethod(_)
+                | Object::Module(_)
+                | Object::FrozenSet(_)
+                | Object::File(_)
+                | Object::MemoryView(_)
+        )
+    }
+
     /// Whether the referent has died.
     pub fn is_dead(&self) -> bool {
         match self {
@@ -266,6 +285,7 @@ impl WeakRefSlot {
     pub fn new(target_id: ObjectId, target: Object, has_callback: bool, kind: u8) -> Self {
         Self {
             target_id,
+            silent: !WeakTarget::tells_its_death(&target),
             target: RefCell::new(Some(WeakTarget::new(&target))),
             has_callback,
             fixed_wrapper: false,
@@ -398,6 +418,10 @@ struct RegistryInner {
     /// shrink`]; stale bits merely cost the map lookup they'd have paid
     /// anyway.
     filter: IdFilter,
+    /// The referents that don't tell of their death (see
+    /// [`WeakRefSlot::silent`]): all that a young collection has to look at,
+    /// however many others are watched. Some may be gone from `slots`.
+    silent: std::collections::HashSet<ObjectId, BuildHasherDefault<ObjectIdHasher>>,
 }
 
 /// The slots watching one referent.
@@ -489,6 +513,9 @@ impl WeakRefRegistry {
         // RFC 0065 (WS4): publish to the lock-free miss-filter before
         // the registration becomes observable (we hold the borrow).
         WEAKREF_FILTER.insert(slot.target_id);
+        if slot.silent {
+            g.silent.insert(slot.target_id);
+        }
         g.slots.entry(slot.target_id).or_default().add(&slot);
     }
 
@@ -552,20 +579,36 @@ impl WeakRefRegistry {
     /// with no death hook (`set`, `bytearray`, `SimpleNamespace`, code
     /// objects), or a death that found the registry busy. Their slots are cleared by
     /// [`sweep_dead_targets`].
-    fn dead_target_ids(&self) -> Vec<ObjectId> {
-        let Ok(g) = self.inner.try_borrow() else {
+    fn dead_target_ids(&self, all: bool) -> Vec<ObjectId> {
+        let Ok(mut g) = self.inner.try_borrow_mut() else {
             return Vec::new();
         };
-        g.slots
-            .iter()
-            .filter(|(_, v)| {
-                v.list
-                    .iter()
-                    .filter_map(Weak::upgrade)
-                    .any(|slot| slot.target_died())
-            })
-            .map(|(id, _)| *id)
-            .collect()
+        let died = |v: &Watchers| {
+            v.list
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|slot| slot.target_died())
+        };
+        if all || UNHEARD.swap(false, Ordering::AcqRel) {
+            return g
+                .slots
+                .iter()
+                .filter(|(_, v)| died(v))
+                .map(|(id, _)| *id)
+                .collect();
+        }
+        let RegistryInner { slots, silent, .. } = &mut *g;
+        let mut dead = Vec::new();
+        silent.retain(|id| match slots.get(id) {
+            Some(v) => {
+                if died(v) {
+                    dead.push(*id);
+                }
+                true
+            }
+            None => false,
+        });
+        dead
     }
 
     /// Snapshot the live weakrefs targeting `id` as
@@ -697,6 +740,10 @@ static REGISTRY: std::sync::LazyLock<WeakRefRegistry> =
 static WEAKREF_FILTER: crate::hot_filter::RebuildableBloom =
     crate::hot_filter::RebuildableBloom::new();
 
+/// A referent's death found the registry busy: the next collection looks at
+/// all of them.
+static UNHEARD: AtomicBool = AtomicBool::new(false);
+
 /// Rebuild the weakref miss filters from the live registrations when
 /// most of the ids registered since the last rebuild have died (a
 /// collection's maintenance tick). Dead entries leave the registry first.
@@ -793,6 +840,7 @@ fn on_death_slow(id: ObjectId) {
     // `sweep_dead_targets`.
     let entries = {
         let Ok(mut g) = REGISTRY.inner.try_borrow_mut() else {
+            UNHEARD.store(true, Ordering::Release);
             return;
         };
         WeakRefRegistry::take_entries(&mut g, id)
@@ -810,9 +858,11 @@ fn on_death_slow(id: ObjectId) {
 }
 
 /// Clear the slots of referents that died without their death hook
-/// clearing them, and queue the callbacks. Run by every collection.
-pub fn sweep_dead_targets() -> usize {
-    let ids = REGISTRY.dead_target_ids();
+/// clearing them, and queue the callbacks. Run by every collection: over
+/// `all` referents by a full one, and else over those of the kinds that need
+/// it.
+pub fn sweep_dead_targets(all: bool) -> usize {
+    let ids = REGISTRY.dead_target_ids(all);
     for &id in &ids {
         queue_callbacks(notify_clear(id));
     }

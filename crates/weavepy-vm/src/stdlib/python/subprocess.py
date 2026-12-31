@@ -119,8 +119,8 @@ except ImportError:
 # CPython exposes these as module-level toggles consulted by `_execute_child`
 # and, crucially, by `multiprocessing.util.spawnv_passfds` (which forwards
 # `subprocess._USE_VFORK` as the final `allow_vfork` argument to
-# `_posixsubprocess.fork_exec`). They must exist as attributes even though our
-# native `fork_exec` performs a plain fork/exec regardless of the flag.
+# `_posixsubprocess.fork_exec`, which copies no memory of this process either
+# way when nothing asks for a hook in the child).
 _USE_POSIX_SPAWN = False
 _USE_VFORK = True
 
@@ -838,6 +838,15 @@ class Popen:
 
         fds_to_keep = set(int(fd) for fd in pass_fds)
         errpipe_read, errpipe_write = os.pipe()
+        # errpipe_write must not be in the low fds 0, 1, or 2, which the
+        # child's own streams take.
+        if errpipe_write < 3:
+            low_fds_to_close = []
+            while errpipe_write < 3:
+                low_fds_to_close.append(errpipe_write)
+                errpipe_write = os.dup(errpipe_write)
+            for low_fd in low_fds_to_close:
+                os.close(low_fd)
         fds_to_keep.add(errpipe_write)
 
         try:

@@ -12180,6 +12180,7 @@ unsafe extern "C" fn h_container(
             let found = m
                 .dict
                 .peek()
+                .filter(|_| crate::object::module_reads_plainly(m))
                 .and_then(|d| d.get(&crate::object::StrKey(name)).map(crate::clone_hot));
             let Some(v) = found else {
                 return u64::MAX;

@@ -240,6 +240,16 @@ impl Block {
         self.slots[pos] = instr;
     }
 
+    /// [`Self::insert_instruction`] of each of `instrs`, in front of the rest.
+    fn insert_first(&mut self, instrs: &[CfgInstr]) {
+        let used = self.used;
+        for _ in instrs {
+            self.next_instr();
+        }
+        self.slots.copy_within(..used, instrs.len());
+        self.slots[..instrs.len()].copy_from_slice(instrs);
+    }
+
     fn instrs(&self) -> &[CfgInstr] {
         &self.slots[..self.used]
     }
@@ -653,14 +663,15 @@ fn build(co: &mut CodeObject, input: &BuildInput<'_>) -> Cfg {
     }
     // A `SETUP_*` stand-in pushes the handler whose range opens right
     // behind it.
+    let mut by_start: Vec<usize> = (0..table.len()).collect();
+    by_start.sort_unstable_by_key(|&idx| (table[idx].start, table[idx].end, idx));
     let setup_target = |i: usize| -> Option<usize> {
         let next = i + 1;
-        table
-            .iter()
-            .enumerate()
-            .filter(|(_, h)| h.start as usize == next)
-            .min_by_key(|(_, h)| h.end)
-            .map(|(idx, _)| idx)
+        let at = by_start.partition_point(|&idx| (table[idx].start as usize) < next);
+        by_start
+            .get(at)
+            .copied()
+            .filter(|&idx| table[idx].start as usize == next)
     };
 
     // Block leaders: entry, jump targets, handler entries, the
@@ -694,10 +705,14 @@ fn build(co: &mut CodeObject, input: &BuildInput<'_>) -> Cfg {
     }
     // END_ASYNC_FOR is a jump whose target is the SEND of the dance it
     // handles: find it through the range whose handler it is.
+    let mut by_handler: Vec<usize> = (0..table.len()).collect();
+    by_handler.sort_unstable_by_key(|&idx| (table[idx].handler, idx));
     let eaf_target = |i: usize| -> Option<usize> {
-        table
+        let at = by_handler.partition_point(|&idx| (table[idx].handler as usize) < i);
+        by_handler[at..]
             .iter()
-            .filter(|h| h.handler as usize == i)
+            .map(|&idx| &table[idx])
+            .take_while(|h| h.handler as usize == i)
             .find_map(|h| {
                 (h.start as usize..(h.end as usize).min(n)).find(|&k| instrs[k].op == OpCode::Send)
             })
@@ -744,6 +759,7 @@ fn build(co: &mut CodeObject, input: &BuildInput<'_>) -> Cfg {
 
     // Handler identities.
     let mut handler_ids: Vec<HandlerId> = Vec::with_capacity(table.len());
+    let mut id_of = crate::fxhash::HashMap::default();
     for h in &table {
         let info = HandlerInfo {
             block: block_of[(h.handler as usize).min(n)],
@@ -753,17 +769,12 @@ fn build(co: &mut CodeObject, input: &BuildInput<'_>) -> Cfg {
         // One identity per handler block (CPython's `i_except` is the
         // block pointer); the compiler-side depth is only a fallback
         // for a handler no `SETUP_*` stand-in reaches.
-        let id = match cfg
-            .handlers
-            .iter()
-            .position(|x| x.block == info.block && x.lasti == info.lasti)
-        {
-            Some(id) => id,
-            None => {
-                cfg.handlers.push(info);
-                cfg.handlers.len() - 1
-            }
-        };
+        let id = *id_of
+            .entry((info.block, info.lasti))
+            .or_insert(cfg.handlers.len());
+        if id == cfg.handlers.len() {
+            cfg.handlers.push(info);
+        }
         handler_ids.push(id);
     }
     for hid in &cfg.handlers {
@@ -795,9 +806,20 @@ fn build(co: &mut CodeObject, input: &BuildInput<'_>) -> Cfg {
         cfg.blocks[entry].slots[0].except = None;
     }
     let mut last_yield_depth1 = false;
+    // How many ranges open at an instruction, less those that end there.
+    let mut opens = Vec::new();
+    if instrs.iter().any(|ins| ins.op == OpCode::YieldValue) {
+        opens = vec![0i32; n + 1];
+        for h in table.iter().filter(|h| h.start < h.end) {
+            opens[(h.start as usize).min(n)] += 1;
+            opens[(h.end as usize).min(n)] -= 1;
+        }
+    }
+    let mut covering = 0;
     let is_module = co.name == "<module>";
     let mut seen_resume = false;
     for i in 0..n {
+        covering += opens.get(i).copied().unwrap_or(0);
         if skip[i] {
             continue;
         }
@@ -901,11 +923,7 @@ fn build(co: &mut CodeObject, input: &BuildInput<'_>) -> Cfg {
             // active at the yield — the PEP 479 wrap alone in a
             // generator function, or (a generator lambda has no wrap)
             // the `yield from` send-dance's own `CLEANUP_THROW` handler.
-            let depth = table
-                .iter()
-                .filter(|h| (h.start as usize) <= i && i < h.end as usize)
-                .count();
-            last_yield_depth1 = depth == 1;
+            last_yield_depth1 = covering == 1;
         }
         let blk = &mut cfg.blocks[b];
         let off = blk.next_instr();
@@ -949,18 +967,17 @@ impl Cfg {
         // Handlers whose block push has been seen (materialised
         // `SETUP_*` targets count through `target`; the rest once).
         let mut handler_pushed = vec![false; self.handlers.len()];
-        for &b in &chain {
-            for k in 0..self.blocks[b].used {
-                let instr = self.blocks[b].slots[k];
-                if is_block_push(instr.op) {
-                    if let Some(t) = instr.target {
-                        for (h, info) in self.handlers.iter().enumerate() {
-                            if info.block == t {
-                                handler_pushed[h] = true;
-                            }
-                        }
+        if !self.handlers.is_empty() {
+            let mut pushed = vec![false; self.blocks.len()];
+            for &b in &chain {
+                for instr in self.blocks[b].instrs() {
+                    if let Some(t) = instr.target.filter(|_| is_block_push(instr.op)) {
+                        pushed[t] = true;
                     }
                 }
+            }
+            for (seen, info) in handler_pushed.iter_mut().zip(&self.handlers) {
+                *seen = pushed[info.block];
             }
         }
         while let Some(b) = stack.pop() {
@@ -2426,27 +2443,31 @@ impl Cfg {
             // slot), then the rest in `co_cellvars` order — CPython's
             // `fixed` offsets sorted ascending.
             let nlocals = co.varnames.len();
-            let mut fixed: Vec<(usize, usize)> = (0..ncellvars)
-                .map(|i| {
-                    let slot = co
-                        .varnames
-                        .iter()
-                        .position(|v| *v == co.cellvars[i])
-                        .unwrap_or(nlocals + i);
-                    (slot, i)
-                })
+            let slots: crate::fxhash::HashMap<&str, usize> = co
+                .varnames
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(slot, v)| (v.as_str(), slot))
+                .collect();
+            let mut fixed: Vec<(usize, usize)> = co
+                .cellvars
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (slots.get(c.as_str()).copied().unwrap_or(nlocals + i), i))
                 .collect();
             fixed.sort_unstable();
-            for (ncellsused, (_, oldindex)) in fixed.into_iter().enumerate() {
-                let make_cell = CfgInstr {
+            let make_cells: Vec<CfgInstr> = fixed
+                .into_iter()
+                .map(|(_, oldindex)| CfgInstr {
                     op: OpCode::MakeCell,
                     arg: oldindex as u32,
                     loc: NO_LOCATION,
                     target: None,
                     except: None,
-                };
-                self.blocks[entry].insert_instruction(ncellsused, make_cell);
-            }
+                })
+                .collect();
+            self.blocks[entry].insert_first(&make_cells);
         }
         let nfreevars = co.freevars.len();
         if nfreevars > 0 {

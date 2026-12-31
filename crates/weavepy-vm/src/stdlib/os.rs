@@ -185,13 +185,13 @@ pub fn build(cache: &ModuleCache) -> Rc<PyModule> {
             Object::Type(dir_entry_type()),
         );
         // `os.defpath` — default search path for `exec*p*`/`spawn*p*`; CPython
-        // hard-codes `:/bin:/usr/bin` on POSIX, `.;C:\\bin` on Windows.
+        // hard-codes `/bin:/usr/bin` on POSIX, `.;C:\\bin` on Windows.
         d.insert(
             DictKey(Object::from_static("defpath")),
             Object::from_static(if cfg!(windows) {
                 ".;C:\\bin"
             } else {
-                ":/bin:/usr/bin"
+                "/bin:/usr/bin"
             }),
         );
         d.insert(
@@ -5871,7 +5871,7 @@ fn os_readinto(args: &[Object]) -> Result<Object, RuntimeError> {
 /// signal handlers only run there) and when nothing is pending. Used by the
 /// blocking `os` syscalls so an `EINTR` runs the handler before retrying.
 #[cfg(unix)]
-fn service_pending_signals() -> Result<(), RuntimeError> {
+pub(super) fn service_pending_signals() -> Result<(), RuntimeError> {
     if !crate::gil::is_main_thread() || !crate::stdlib::signal_mod::signals_pending() {
         return Ok(());
     }

@@ -2797,45 +2797,109 @@ fn install_super_methods(super_: &Rc<TypeObject>) {
     );
 }
 
+/// `module.__init__`'s arguments, `self` left out: the name (a `str`) and
+/// the documentation.
+fn module_init_args(
+    args: &[Object],
+    kwargs: &[(String, Object)],
+) -> Result<(Object, Object), RuntimeError> {
+    if args.len() + kwargs.len() > 2 {
+        return Err(crate::error::type_error(format!(
+            "module.__init__() takes at most 2 arguments ({} given)",
+            args.len() + kwargs.len()
+        )));
+    }
+    let mut bound = [args.first().cloned(), args.get(1).cloned()];
+    for (key, value) in kwargs {
+        let at = match key.as_str() {
+            "name" => 0,
+            "doc" => 1,
+            other => {
+                return Err(crate::error::type_error(format!(
+                    "module.__init__() got an unexpected keyword argument '{other}'"
+                )))
+            }
+        };
+        if bound[at].is_some() {
+            return Err(crate::error::type_error(format!(
+                "argument for module.__init__() given by name ('{key}') and position ({})",
+                at + 1
+            )));
+        }
+        bound[at] = Some(value.clone());
+    }
+    let [name, doc] = bound;
+    let name = match name {
+        Some(name) if crate::builtins::text_of(&name).is_some() => name,
+        Some(other) => {
+            return Err(crate::error::type_error(format!(
+                "module.__init__() argument 'name' must be str, not {}",
+                other.type_name()
+            )))
+        }
+        None => {
+            return Err(crate::error::type_error(
+                "module.__init__() missing required argument 'name' (pos 1)".to_owned(),
+            ))
+        }
+    };
+    Ok((name, doc.unwrap_or(Object::None)))
+}
+
+/// What `module.__init__` leaves in a module's namespace.
+fn fill_module_dict(dict: &mut DictData, name: Object, doc: Object) {
+    dict.insert(DictKey(Object::from_static("__name__")), name);
+    dict.insert(DictKey(Object::from_static("__doc__")), doc);
+    dict.insert(DictKey(Object::from_static("__package__")), Object::None);
+    dict.insert(DictKey(Object::from_static("__loader__")), Object::None);
+    dict.insert(DictKey(Object::from_static("__spec__")), Object::None);
+}
+
+/// `types.ModuleType(name, doc=None)`: a module like the ones that the
+/// import system makes itself, so that `importlib.import_module` (whose
+/// loader calls this) and a plain `import` give the same kind of object.
+/// (An object of a subclass is an instance of that class.)
+pub(crate) fn new_module(
+    args: &[Object],
+    kwargs: &[(String, Object)],
+) -> Result<Object, RuntimeError> {
+    let (name, doc) = module_init_args(args, kwargs)?;
+    let text = crate::builtins::text_of(&name).map_or_else(String::new, Object::to_str);
+    let mut dict = DictData::default();
+    fill_module_dict(&mut dict, name, doc);
+    let module = Object::Module(Rc::new(crate::object::PyModule {
+        name: text,
+        filename: Some(crate::object::PyModule::MADE_BY_HAND.to_owned()),
+        dict: Rc::new(RefCell::new(dict)),
+    }));
+    crate::gc_trace::track(&module);
+    Ok(module)
+}
+
 fn install_module_init(module_: &Rc<TypeObject>) {
     use crate::object::BuiltinFn;
     fn module_init(args: &[Object]) -> Result<Object, RuntimeError> {
-        let inst = match args.first() {
-            Some(Object::Instance(i)) => i.clone(),
+        module_init_kw(args, &[])
+    }
+    fn module_init_kw(
+        args: &[Object],
+        kwargs: &[(String, Object)],
+    ) -> Result<Object, RuntimeError> {
+        match args.first() {
+            Some(Object::Instance(inst)) => {
+                let (name, doc) = module_init_args(&args[1..], kwargs)?;
+                fill_module_dict(&mut inst.dict_cell().borrow_mut(), name, doc);
+            }
+            Some(Object::Module(module)) => {
+                let (name, doc) = module_init_args(&args[1..], kwargs)?;
+                fill_module_dict(&mut module.dict.borrow_mut(), name, doc);
+            }
             _ => {
                 return Err(crate::error::type_error(
                     "module.__init__() requires a module instance".to_owned(),
                 ))
             }
-        };
-        if args.len() > 3 {
-            return Err(crate::error::type_error(format!(
-                "module.__init__() takes at most 2 arguments ({} given)",
-                args.len() - 1
-            )));
         }
-        let name = match args.get(1) {
-            Some(name) if crate::builtins::text_of(name).is_some() => {
-                crate::plain_args::plain(name)
-            }
-            Some(_) => {
-                return Err(crate::error::type_error(
-                    "module.__init__() argument 1 must be str".to_owned(),
-                ))
-            }
-            None => {
-                return Err(crate::error::type_error(
-                    "module.__init__() missing required argument: 'name' (pos 1)".to_owned(),
-                ))
-            }
-        };
-        let doc = args.get(2).cloned().unwrap_or(Object::None);
-        let mut dict = inst.dict_cell().borrow_mut();
-        dict.insert(DictKey(Object::from_static("__name__")), name);
-        dict.insert(DictKey(Object::from_static("__doc__")), doc);
-        dict.insert(DictKey(Object::from_static("__package__")), Object::None);
-        dict.insert(DictKey(Object::from_static("__loader__")), Object::None);
-        dict.insert(DictKey(Object::from_static("__spec__")), Object::None);
         Ok(Object::None)
     }
     module_.dict.borrow_mut().insert(
@@ -2844,17 +2908,17 @@ fn install_module_init(module_: &Rc<TypeObject>) {
             name: "__init__",
             binds_instance: true,
             call: crate::plain_args::call("__init__", module_init),
-            call_kw: None,
+            call_kw: Some(crate::plain_args::call_kw("__init__", module_init_kw)),
         })),
     );
 }
 
-/// CPython `moduleobject.c` surface on the module *type*. Imported
-/// modules are `Object::Module` and take the native fast paths in
-/// `lib.rs` (`load_attr`'s Module arm, the `Object::Module` repr arm);
-/// modules built *from Python* — `types.ModuleType('foo')` and module
-/// subclasses — are plain `Object::Instance`s of this class and reach
-/// the same behavior through the generic protocol instead
+/// CPython `moduleobject.c` surface on the module *type*. Modules are
+/// `Object::Module` and take the native fast paths in `lib.rs`
+/// (`load_attr`'s Module arm, the `Object::Module` repr arm); objects of
+/// a module *subclass*, and what `ModuleType.__new__` alone makes, are
+/// plain `Object::Instance`s and reach the same behavior through the
+/// generic protocol instead
 /// (test_module's repr/getattr/annotations matrix).
 fn install_module_methods(module_: &Rc<TypeObject>) {
     use crate::object::{BuiltinFn, PyProperty};
@@ -3169,9 +3233,17 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
             // plain dict insert (CPython `module_setattro` ends in the
             // generic dict write too).
             Object::Module(m) => {
-                m.dict
-                    .borrow_mut()
-                    .insert(DictKey(Object::from_str(name)), args[2].clone());
+                let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() else {
+                    let old = m
+                        .dict
+                        .borrow_mut()
+                        .insert(DictKey(Object::from_str(name)), args[2].clone());
+                    drop(old);
+                    return Ok(Object::None);
+                };
+                // SAFETY: as above.
+                let interp = unsafe { &mut *ptr };
+                interp.generic_store_module(m, &args[0], &name, Some(args[2].clone()))?;
                 Ok(Object::None)
             }
             Object::Foreign(_) => {
@@ -3251,6 +3323,15 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
                 // SAFETY: as above.
                 let interp = unsafe { &mut *ptr };
                 interp.generic_set_attr_foreign(&args[0], &name, None)?;
+                Ok(Object::None)
+            }
+            Object::Module(m) => {
+                let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() else {
+                    return Err(dictless_setattr_error(&args[0], &name));
+                };
+                // SAFETY: as above.
+                let interp = unsafe { &mut *ptr };
+                interp.generic_store_module(m, &args[0], &name, None)?;
                 Ok(Object::None)
             }
             // Carlo Verre hack guard (see `object_setattr`): the base

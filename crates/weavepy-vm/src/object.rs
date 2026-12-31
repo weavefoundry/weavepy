@@ -4437,10 +4437,27 @@ pub struct PyModule {
     pub dict: Rc<RefCell<DictData>>,
 }
 
+impl PyModule {
+    /// The `filename` of a module that a call of `ModuleType` made: it isn't
+    /// a built-in, and what its namespace lacks it doesn't have.
+    pub const MADE_BY_HAND: &'static str = "";
+
+    /// Whether a call of `ModuleType` made this module.
+    pub fn made_by_hand(&self) -> bool {
+        self.filename.as_deref() == Some(Self::MADE_BY_HAND)
+    }
+}
+
 /// A dying PyModule clears the weak references watching it.
 impl Drop for PyModule {
     fn drop(&mut self) {
-        crate::weakref_registry::on_death(std::ptr::from_ref(self) as usize as u64);
+        let at = std::ptr::from_ref(self) as usize;
+        crate::weakref_registry::on_death(at as u64);
+        if module_classes_possible() {
+            // (The next module at this address has a class of its own.)
+            let class = MODULE_CLASS.write().remove(&at);
+            drop(class);
+        }
     }
 }
 
@@ -4460,17 +4477,41 @@ impl fmt::Debug for PyModule {
 /// this side registry keyed by `Rc` identity. Process-global: modules
 /// cross threads through the import cache, and a worker thread's
 /// `torch._dynamo` import must observe the class the main thread set.
-/// Modules are effectively immortal (the import cache pins them), so
-/// stale-key reuse is not a practical concern.
+/// A dying module takes its entry along.
 static MODULE_CLASS: std::sync::LazyLock<
     parking_lot::RwLock<std::collections::HashMap<usize, Object>>,
 > = std::sync::LazyLock::new(|| parking_lot::RwLock::new(std::collections::HashMap::new()));
 
 /// Record `m.__class__ = cls`. The caller validates that `cls` is a
-/// `ModuleType` subclass.
+/// `ModuleType` subclass (or `ModuleType` itself, which ends an earlier
+/// assignment, as `importlib.util.LazyLoader` does once the module is
+/// loaded).
 pub fn set_module_class(m: &Rc<PyModule>, cls: Object) {
-    MODULE_CLASSES_SET.store(true, std::sync::atomic::Ordering::Release);
-    MODULE_CLASS.write().insert(Rc::as_ptr(m) as usize, cls);
+    let at = Rc::as_ptr(m) as usize;
+    let plain = matches!(&cls, Object::Type(t)
+        if Rc::ptr_eq(t, &crate::builtin_types::builtin_types().module_));
+    let old = if plain {
+        MODULE_CLASS.write().remove(&at)
+    } else {
+        MODULE_CLASSES_SET.store(true, std::sync::atomic::Ordering::Release);
+        MODULE_CLASS.write().insert(at, cls)
+    };
+    drop(old);
+    // (What sites remember of the module's names, they check by its
+    // dictionary's stamp: the class may answer for them now.)
+    if let Ok(mut d) = m.dict.try_borrow_mut() {
+        let _ = d.map_mut_atomic_store();
+    }
+}
+
+/// Whether reading `m`'s attributes is reading its dictionary: it has no
+/// class of its own, which might have a `__getattribute__` or a property.
+#[inline]
+pub fn module_reads_plainly(m: &PyModule) -> bool {
+    !module_classes_possible()
+        || !MODULE_CLASS
+            .read()
+            .contains_key(&(std::ptr::from_ref(m) as usize))
 }
 
 /// Whether any module ever got a class of its own (see
@@ -17510,6 +17551,7 @@ impl Object {
                 Some(path) if *path == format!("<frozen {}>", m.name) => {
                     format!("<module '{}' (frozen)>", m.name)
                 }
+                Some(_) if m.made_by_hand() => format!("<module '{}'>", m.name),
                 Some(path) => format!("<module '{}' from '{}'>", m.name, path),
                 None => format!("<module '{}' (built-in)>", m.name),
             },

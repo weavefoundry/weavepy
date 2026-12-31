@@ -1,7 +1,8 @@
 //! `_posixsubprocess` — the CPython-faithful `fork_exec` primitive (RFC
 //! 0040 WS2) behind the verbatim `subprocess.Popen` driver.
 //!
-//! `fork_exec(...)` forks and, in the child, performs only
+//! `fork_exec(...)` starts a child (by `fork`, or without a copy of this
+//! process where it can) and, in the child, performs only
 //! async-signal-safe work: it dups the pipe ends onto stdin/stdout/
 //! stderr, restores signal dispositions, optionally `setsid`/`setpgid`/
 //! drops privileges/`chdir`s, runs an optional `preexec_fn`, closes the
@@ -206,8 +207,8 @@ fn errno() -> i32 {
 /// env_list, p2cread, p2cwrite, c2pread, c2pwrite, errread, errwrite,
 /// errpipe_read, errpipe_write, restore_signals, call_setsid,
 /// pgid_to_set, gid, extra_groups, uid, child_umask, preexec_fn)` —
-/// CPython 3.14's `_posixsubprocess.fork_exec` (3.13's trailing
-/// `allow_vfork` is gone: 3.14 dropped the vfork path).
+/// CPython 3.14's `_posixsubprocess.fork_exec` (without the `allow_vfork`
+/// that 3.13 took last).
 #[cfg(unix)]
 fn fork_exec(args: &[Object]) -> Result<Object, RuntimeError> {
     if args.len() != 22 {
@@ -225,9 +226,9 @@ fn fork_exec(args: &[Object]) -> Result<Object, RuntimeError> {
     let p2cread = opt_int(Some(&args[6])).unwrap_or(-1) as i32;
     let p2cwrite = opt_int(Some(&args[7])).unwrap_or(-1) as i32;
     let c2pread = opt_int(Some(&args[8])).unwrap_or(-1) as i32;
-    let mut c2pwrite = opt_int(Some(&args[9])).unwrap_or(-1) as i32;
+    let c2pwrite = opt_int(Some(&args[9])).unwrap_or(-1) as i32;
     let errread = opt_int(Some(&args[10])).unwrap_or(-1) as i32;
-    let mut errwrite = opt_int(Some(&args[11])).unwrap_or(-1) as i32;
+    let errwrite = opt_int(Some(&args[11])).unwrap_or(-1) as i32;
     let errpipe_read = opt_int(Some(&args[12])).unwrap_or(-1) as i32;
     let errpipe_write = opt_int(Some(&args[13])).unwrap_or(-1) as i32;
     let restore_signals = truthy(Some(&args[14]));
@@ -312,190 +313,564 @@ fn fork_exec(args: &[Object]) -> Result<Object, RuntimeError> {
         ),
     };
 
-    let has_preexec = !matches!(preexec_fn, Object::None);
+    let mut exec_ptrs = exec_ptrs;
+    exec_ptrs.push(std::ptr::null());
+    let child = Child {
+        argv: argv_ptrs.as_ptr(),
+        execs: &exec_ptrs[..exec_ptrs.len() - 1],
+        envp: envp_ptrs.as_ref().map(|p| p.as_ptr()),
+        cwd: cwd_c.as_deref(),
+        pipes: Pipes {
+            p2cread,
+            p2cwrite,
+            c2pread,
+            c2pwrite,
+            errread,
+            errwrite,
+            errpipe_read,
+            errpipe_write,
+        },
+        close_fds,
+        keep: &keep,
+        restore_signals,
+        call_setsid,
+        pgid_to_set,
+        groups: groups.as_deref(),
+        gid,
+        uid,
+        umask: child_umask,
+        preexec_fn: (!matches!(preexec_fn, Object::None)).then_some(preexec_fn),
+    };
+    if let Some(pid) = child.start_without_fork() {
+        return Ok(Object::Int(i64::from(pid)));
+    }
 
     // ---- fork ----
     // SAFETY: `fork(2)`. The child runs only the async-signal-safe sequence
-    // below (the lone exception, `preexec_fn`, mirrors CPython's documented
-    // "unsafe" contract) and always `exec`s or `_exit`s.
+    // of `Child::exec` (the lone exception, `preexec_fn`, mirrors CPython's
+    // documented "unsafe" contract) and always `exec`s or `_exit`s.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return Err(crate::error::io_error_to_py(
             &std::io::Error::last_os_error(),
         ));
     }
-    if pid > 0 {
-        // Parent.
-        return Ok(Object::Int(i64::from(pid)));
+    if pid == 0 {
+        // SAFETY: the forked child.
+        unsafe { child.exec(None) }
+    }
+    Ok(Object::Int(i64::from(pid)))
+}
+
+/// The descriptors of a child's pipes, -1 for those it doesn't have.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct Pipes {
+    p2cread: i32,
+    p2cwrite: i32,
+    c2pread: i32,
+    c2pwrite: i32,
+    errread: i32,
+    errwrite: i32,
+    errpipe_read: i32,
+    errpipe_write: i32,
+}
+
+/// What a child does before its program runs, made ready by the parent: the
+/// child allocates nothing.
+#[cfg(unix)]
+struct Child<'a> {
+    /// The program's arguments, ending in a null pointer.
+    argv: *const *const libc::c_char,
+    /// The files to try, one after the other.
+    execs: &'a [*const libc::c_char],
+    /// The environment, ending in a null pointer; `None` for the parent's.
+    envp: Option<*const *const libc::c_char>,
+    cwd: Option<&'a std::ffi::CStr>,
+    pipes: Pipes,
+    close_fds: bool,
+    keep: &'a [i32],
+    restore_signals: bool,
+    call_setsid: bool,
+    pgid_to_set: i64,
+    groups: Option<&'a [libc::gid_t]>,
+    gid: Option<i64>,
+    uid: Option<i64>,
+    umask: i64,
+    preexec_fn: Option<&'a Object>,
+}
+
+#[cfg(unix)]
+impl Child<'_> {
+    /// Start the child without a copy of this process, where the system has
+    /// a way to and the child asks for nothing that needs a copy. `fork`
+    /// copies the tables of all of the parent's memory, and then each page
+    /// that the parent writes to next: 8 milliseconds in a program of 300
+    /// MB, where the child throws the copy away at once.
+    ///
+    /// `None` if it wasn't started: `fork` it is, which also finds the words
+    /// for whatever went wrong.
+    fn start_without_fork(&self) -> Option<libc::pid_t> {
+        // (As CPython has it: the C library changes a process's owner by
+        // signals to its threads, which in memory shared with the parent
+        // would be the parent's; and `preexec_fn` is Python code.)
+        if self.preexec_fn.is_some()
+            || self.uid.is_some()
+            || self.gid.is_some()
+            || self.groups.is_some()
+        {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        return self.start_in_shared_memory();
+        #[cfg(target_os = "macos")]
+        return self.spawn();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        None
     }
 
-    // ---- Child (pid == 0) ----
-    unsafe {
-        // Do NOT reset the signal mask here. CPython's `child_exec`
-        // (`_posixsubprocess.c`) leaves the inherited mask untouched, and
-        // `multiprocessing.resource_tracker._launch` relies on exactly that:
-        // it `pthread_sigmask(SIG_BLOCK, {SIGINT, SIGTERM})` *right before*
-        // forking so the tracker child inherits those blocked (bpo-33613).
-        // That keeps a signal racing in during the child's startup *pending*
-        // until `resource_tracker.main()` installs `SIG_IGN` and unblocks —
-        // without it, an early `SIGINT`/`SIGTERM` (still `SIG_DFL` until the
-        // VM arms its dispositions) kills the tracker, and the test's
-        // `os.kill(tracker_pid, SIGINT)` (`test_resource_tracker_sigint`,
-        // `should_die=False`) would then leak a REGISTER and surface a
-        // spurious "resource_tracker: process died unexpectedly" warning.
-        // The child inherits the forking (VM) thread's mask, which the VM
-        // restored to the process's inherited mask at startup, so a plain
-        // `subprocess.Popen` child still starts with the usual (empty) mask.
+    /// `vfork`, but for the stack, which is the child's own (as glibc's
+    /// `posix_spawn` does it): the child runs in the parent's memory while
+    /// the calling thread waits for its `exec` or its end.
+    #[cfg(target_os = "linux")]
+    fn start_in_shared_memory(&self) -> Option<libc::pid_t> {
+        /// Room for `close_open_fds_via_dir`'s buffers several times over.
+        const STACK: usize = 256 << 10;
 
-        // make_inheritable: clear CLOEXEC on every fd we promised to keep
-        // (pass_fds + the std pipe ends) so they survive the coming exec.
-        // errpipe_write is the exception — it stays CLOEXEC so the parent reads
-        // EOF on a successful exec (test_pass_fds_inheritable).
-        for &fd in &keep {
-            if fd != errpipe_write {
-                clear_cloexec(fd);
+        struct Start<'a> {
+            child: &'a Child<'a>,
+            mask: libc::sigset_t,
+        }
+        extern "C" fn run(start: *mut libc::c_void) -> libc::c_int {
+            // SAFETY: the caller's `Start`, which waits below for the child.
+            unsafe {
+                let start = &*start.cast::<Start<'_>>();
+                start.child.exec(Some(&start.mask))
             }
         }
 
-        // Close the parent's ends of the pipes inside the child so it can't
-        // accidentally hold them open (and so the relocation dups below can
-        // reclaim the freed low-numbered slots).
-        if p2cwrite != -1 {
-            libc::close(p2cwrite);
-        }
-        if c2pread != -1 {
-            libc::close(c2pread);
-        }
-        if errread != -1 {
-            libc::close(errread);
-        }
-        if errpipe_read != -1 {
-            libc::close(errpipe_read);
-        }
-
-        // #12607 / issue32270: when a child fd we still need sits on 0/1/2, the
-        // dup2() sequence below would clobber it before use. Relocate it above
-        // the std range first (and mark the copy CLOEXEC so it doesn't leak).
-        if c2pwrite == 0 {
-            c2pwrite = libc::dup(c2pwrite);
-            if c2pwrite < 0 {
-                child_report(errpipe_write, b"OSError", errno(), b"");
+        // SAFETY: a new mapping of this function's own. The child uses it
+        // and `start` only until its `exec` or `_exit`, and the kernel
+        // returns to this thread after that. No signal's handler runs in the
+        // child, where it would act on the parent's memory: all signals are
+        // blocked until it has no handlers.
+        unsafe {
+            let stack = libc::mmap(
+                std::ptr::null_mut(),
+                STACK,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_STACK,
+                -1,
+                0,
+            );
+            if stack == libc::MAP_FAILED {
+                return None;
             }
-            set_cloexec(c2pwrite);
-        }
-        while errwrite == 0 || errwrite == 1 {
-            errwrite = libc::dup(errwrite);
-            if errwrite < 0 {
-                child_report(errpipe_write, b"OSError", errno(), b"");
-            }
-            set_cloexec(errwrite);
-        }
-
-        // Dup the (possibly relocated) pipe ends onto 0/1/2. When a source is
-        // already the target, dup2 is a no-op that would *keep* CLOEXEC, so we
-        // clear it by hand (issue #10806).
-        if p2cread == 0 {
-            clear_cloexec(0);
-        } else if p2cread != -1 && libc::dup2(p2cread, 0) == -1 {
-            child_report(errpipe_write, b"OSError", errno(), b"");
-        }
-        if c2pwrite == 1 {
-            clear_cloexec(1);
-        } else if c2pwrite != -1 && libc::dup2(c2pwrite, 1) == -1 {
-            child_report(errpipe_write, b"OSError", errno(), b"");
-        }
-        if errwrite == 2 {
-            clear_cloexec(2);
-        } else if errwrite != -1 && libc::dup2(errwrite, 2) == -1 {
-            child_report(errpipe_write, b"OSError", errno(), b"");
-        }
-
-        // chdir(cwd) — report as the special "noexec:chdir" message.
-        if let Some(c) = &cwd_c {
-            if libc::chdir(c.as_ptr()) != 0 {
-                child_report(errpipe_write, b"OSError", errno(), b"noexec:chdir");
-            }
-        }
-
-        if child_umask >= 0 {
-            libc::umask(child_umask as libc::mode_t);
-        }
-
-        if restore_signals {
-            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-            libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
-        }
-
-        if call_setsid {
-            libc::setsid();
-        }
-        if pgid_to_set >= 0 && libc::setpgid(0, pgid_to_set as libc::pid_t) != 0 {
-            child_report(errpipe_write, b"OSError", errno(), b"noexec:setpgid");
-        }
-
-        if let Some(ref groups) = groups {
-            let ptr = if groups.is_empty() {
-                std::ptr::null()
-            } else {
-                groups.as_ptr()
+            let mut start = Start {
+                child: self,
+                mask: std::mem::zeroed(),
             };
-            if libc::setgroups(groups.len() as _, ptr) != 0 {
-                child_report(errpipe_write, b"OSError", errno(), b"noexec:setgroups");
-            }
+            let mut all: libc::sigset_t = std::mem::zeroed();
+            libc::sigfillset(&raw mut all);
+            let pid = if libc::pthread_sigmask(libc::SIG_BLOCK, &raw const all, &raw mut start.mask)
+                == 0
+            {
+                // (Without the GIL: to find the program may take its time.)
+                let pid = crate::gil::allow_threads_then(|| {
+                    libc::clone(
+                        run,
+                        stack.cast::<u8>().add(STACK).cast(),
+                        libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD,
+                        (&raw mut start).cast(),
+                    )
+                });
+                libc::pthread_sigmask(
+                    libc::SIG_SETMASK,
+                    &raw const start.mask,
+                    std::ptr::null_mut(),
+                );
+                pid
+            } else {
+                -1
+            };
+            libc::munmap(stack, STACK);
+            (pid > 0).then_some(pid)
         }
-        if let Some(g) = gid {
-            if libc::setgid(g as libc::gid_t) != 0 {
-                child_report(errpipe_write, b"OSError", errno(), b"noexec:setgid");
-            }
-        }
-        if let Some(u) = uid {
-            if libc::setuid(u as libc::uid_t) != 0 {
-                child_report(errpipe_write, b"OSError", errno(), b"noexec:setuid");
-            }
-        }
+    }
 
-        // preexec_fn (NOT async-signal-safe; matches CPython's contract).
-        if has_preexec {
-            if let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() {
-                let interp = &mut *ptr;
-                if interp.call_object(preexec_fn.clone(), &[], &[]).is_err() {
-                    child_report(
-                        errpipe_write,
-                        b"SubprocessError",
-                        0,
-                        b"Exception occurred in preexec_fn.",
-                    );
+    /// The system's own way to start a program, for a child that it can
+    /// describe. It says only that something failed, not what: `None` then,
+    /// for `fork` to say.
+    #[cfg(target_os = "macos")]
+    fn spawn(&self) -> Option<libc::pid_t> {
+        use std::ptr::null_mut;
+        type Actions = libc::posix_spawn_file_actions_t;
+        extern "C" {
+            fn posix_spawn_file_actions_addinherit_np(
+                actions: *mut Actions,
+                fd: libc::c_int,
+            ) -> libc::c_int;
+            fn _NSGetEnviron() -> *mut *mut *mut libc::c_char;
+        }
+        /// In the system's headers, but not in `libc`.
+        const POSIX_SPAWN_SETSID: libc::c_int = 0x0400;
+
+        /// The attributes and the actions, released on every way out.
+        struct Plan(libc::posix_spawnattr_t, Actions);
+        impl Drop for Plan {
+            fn drop(&mut self) {
+                // SAFETY: both were initialized.
+                unsafe {
+                    libc::posix_spawnattr_destroy(&raw mut self.0);
+                    libc::posix_spawn_file_actions_destroy(&raw mut self.1);
                 }
             }
         }
 
-        // Close inherited fds (>= 3) except fds_to_keep — *after* preexec_fn so
-        // any descriptors it opened (e.g. a dup2 target) are swept too
-        // (test_close_fds_after_preexec).
-        if close_fds {
-            close_open_fds(3, &keep);
+        let pipes = self.pipes;
+        // Its new standard streams mustn't lie in each other's way, a mask
+        // for files has no place here, and a session's leader can't change
+        // its group.
+        if self.umask >= 0
+            || pipes.c2pwrite == 0
+            || matches!(pipes.errwrite, 0 | 1)
+            || self.call_setsid && self.pgid_to_set >= 0
+        {
+            return None;
         }
-
-        // Exec loop over the candidate executables.
-        let mut saved_errno = 0i32;
-        for &path in &exec_ptrs {
-            if let Some(env) = &envp_ptrs {
-                libc::execve(path, argv_ptrs.as_ptr(), env.as_ptr());
-            } else {
-                libc::execv(path, argv_ptrs.as_ptr());
-            }
-            let e = errno();
-            if e != libc::ENOENT && e != libc::ENOTDIR && saved_errno == 0 {
-                saved_errno = e;
-            }
-        }
-        let report_errno = if saved_errno != 0 {
-            saved_errno
-        } else {
-            errno()
+        // The first of the files that's there: a system call each, where an
+        // attempt costs a process.
+        let absolute = |p: *const libc::c_char| {
+            // SAFETY: a string that `fork_exec` keeps.
+            unsafe { *p == b'/' as libc::c_char }
         };
-        child_report(errpipe_write, b"OSError", report_errno, b"");
+        if self.cwd.is_some() && !self.execs.iter().all(|&p| absolute(p)) {
+            return None; // (relative to the new directory)
+        }
+        // SAFETY: as above.
+        let program = self
+            .execs
+            .iter()
+            .copied()
+            .find(|&p| unsafe { libc::access(p, libc::X_OK) } == 0)?;
+
+        // SAFETY: the C interface: everything passed lives until the end of
+        // this function, and `actions` and `attributes` are initialized
+        // first.
+        unsafe {
+            let (mut attributes, mut actions) = (null_mut(), null_mut());
+            if libc::posix_spawnattr_init(&raw mut attributes) != 0 {
+                return None;
+            }
+            if libc::posix_spawn_file_actions_init(&raw mut actions) != 0 {
+                libc::posix_spawnattr_destroy(&raw mut attributes);
+                return None;
+            }
+            let mut plan = Plan(attributes, actions);
+            let (attributes, actions) = (&raw mut plan.0, &raw mut plan.1);
+            let mut ok = true;
+
+            let mut flags = 0;
+            if self.close_fds {
+                flags |= libc::POSIX_SPAWN_CLOEXEC_DEFAULT;
+            } else {
+                for fd in [
+                    pipes.p2cwrite,
+                    pipes.c2pread,
+                    pipes.errread,
+                    pipes.errpipe_read,
+                ] {
+                    if fd >= 0 {
+                        ok &= libc::posix_spawn_file_actions_addclose(actions, fd) == 0;
+                    }
+                }
+            }
+            for &fd in self.keep {
+                if fd != pipes.errpipe_write {
+                    ok &= posix_spawn_file_actions_addinherit_np(actions, fd) == 0;
+                }
+            }
+            for (from, to) in [(pipes.p2cread, 0), (pipes.c2pwrite, 1), (pipes.errwrite, 2)] {
+                // (The pipe for errors may lie there, when the parent's own
+                // stream is closed. It isn't the child's.)
+                let ours = to == pipes.errpipe_read || to == pipes.errpipe_write;
+                ok &= if from == to || from < 0 && self.close_fds && !ours && is_open(to) {
+                    posix_spawn_file_actions_addinherit_np(actions, to) == 0
+                } else {
+                    from < 0 || libc::posix_spawn_file_actions_adddup2(actions, from, to) == 0
+                };
+            }
+            if let Some(cwd) = self.cwd {
+                type AddChdir =
+                    unsafe extern "C" fn(*mut Actions, *const libc::c_char) -> libc::c_int;
+                // (Not on the oldest systems that programs are built for.)
+                let add = libc::dlsym(
+                    libc::RTLD_DEFAULT,
+                    c"posix_spawn_file_actions_addchdir_np".as_ptr(),
+                );
+                if add.is_null() {
+                    return None;
+                }
+                let add = std::mem::transmute::<*mut libc::c_void, AddChdir>(add);
+                ok &= add(actions, cwd.as_ptr()) == 0;
+            }
+            if self.restore_signals {
+                flags |= libc::POSIX_SPAWN_SETSIGDEF;
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&raw mut set);
+                libc::sigaddset(&raw mut set, libc::SIGPIPE);
+                libc::sigaddset(&raw mut set, libc::SIGXFSZ);
+                ok &= libc::posix_spawnattr_setsigdefault(attributes, &raw const set) == 0;
+            }
+            if self.call_setsid {
+                flags |= POSIX_SPAWN_SETSID;
+            }
+            if self.pgid_to_set >= 0 {
+                flags |= libc::POSIX_SPAWN_SETPGROUP;
+                ok &= libc::posix_spawnattr_setpgroup(attributes, self.pgid_to_set as libc::pid_t)
+                    == 0;
+            }
+            ok &= libc::posix_spawnattr_setflags(attributes, flags as libc::c_short) == 0;
+            if !ok {
+                return None;
+            }
+
+            let envp = match self.envp {
+                Some(envp) => envp.cast::<*mut libc::c_char>(),
+                None => (*_NSGetEnviron()).cast_const(),
+            };
+            let argv = self.argv.cast::<*mut libc::c_char>();
+            let mut pid: libc::pid_t = 0;
+            let started = crate::gil::allow_threads_then(|| {
+                libc::posix_spawn(&raw mut pid, program, actions, attributes, argv, envp)
+            });
+            (started == 0).then_some(pid)
+        }
     }
+
+    /// The child's part, up to its program's start or its end. With `mask`,
+    /// it runs in its parent's memory, with all signals blocked: they get
+    /// their defaults, and then the mask.
+    ///
+    /// # Safety
+    /// Called only in a new child, whose parent keeps what `self` points to.
+    unsafe fn exec(&self, mask: Option<&libc::sigset_t>) -> ! {
+        let Pipes {
+            p2cread,
+            p2cwrite,
+            c2pread,
+            mut c2pwrite,
+            errread,
+            mut errwrite,
+            errpipe_read,
+            errpipe_write,
+        } = self.pipes;
+        unsafe {
+            // Do NOT reset the signal mask here. CPython's `child_exec`
+            // (`_posixsubprocess.c`) leaves the inherited mask untouched, and
+            // `multiprocessing.resource_tracker._launch` relies on exactly that:
+            // it `pthread_sigmask(SIG_BLOCK, {SIGINT, SIGTERM})` *right before*
+            // forking so the tracker child inherits those blocked (bpo-33613).
+            // That keeps a signal racing in during the child's startup *pending*
+            // until `resource_tracker.main()` installs `SIG_IGN` and unblocks —
+            // without it, an early `SIGINT`/`SIGTERM` (still `SIG_DFL` until the
+            // VM arms its dispositions) kills the tracker, and the test's
+            // `os.kill(tracker_pid, SIGINT)` (`test_resource_tracker_sigint`,
+            // `should_die=False`) would then leak a REGISTER and surface a
+            // spurious "resource_tracker: process died unexpectedly" warning.
+            // The child inherits the forking (VM) thread's mask, which the VM
+            // restored to the process's inherited mask at startup, so a plain
+            // `subprocess.Popen` child still starts with the usual (empty) mask.
+
+            // make_inheritable: clear CLOEXEC on every fd we promised to keep
+            // (pass_fds + the std pipe ends) so they survive the coming exec.
+            // errpipe_write is the exception — it stays CLOEXEC so the parent reads
+            // EOF on a successful exec (test_pass_fds_inheritable).
+            for &fd in self.keep {
+                if fd != errpipe_write {
+                    clear_cloexec(fd);
+                }
+            }
+
+            // Close the parent's ends of the pipes inside the child so it can't
+            // accidentally hold them open (and so the relocation dups below can
+            // reclaim the freed low-numbered slots).
+            if p2cwrite != -1 {
+                libc::close(p2cwrite);
+            }
+            if c2pread != -1 {
+                libc::close(c2pread);
+            }
+            if errread != -1 {
+                libc::close(errread);
+            }
+            if errpipe_read != -1 {
+                libc::close(errpipe_read);
+            }
+
+            // #12607 / issue32270: when a child fd we still need sits on 0/1/2, the
+            // dup2() sequence below would clobber it before use. Relocate it above
+            // the std range first (and mark the copy CLOEXEC so it doesn't leak).
+            if c2pwrite == 0 {
+                c2pwrite = libc::dup(c2pwrite);
+                if c2pwrite < 0 {
+                    child_report(errpipe_write, b"OSError", errno(), b"");
+                }
+                set_cloexec(c2pwrite);
+            }
+            while errwrite == 0 || errwrite == 1 {
+                errwrite = libc::dup(errwrite);
+                if errwrite < 0 {
+                    child_report(errpipe_write, b"OSError", errno(), b"");
+                }
+                set_cloexec(errwrite);
+            }
+
+            // Dup the (possibly relocated) pipe ends onto 0/1/2. When a source is
+            // already the target, dup2 is a no-op that would *keep* CLOEXEC, so we
+            // clear it by hand (issue #10806).
+            if p2cread == 0 {
+                clear_cloexec(0);
+            } else if p2cread != -1 && libc::dup2(p2cread, 0) == -1 {
+                child_report(errpipe_write, b"OSError", errno(), b"");
+            }
+            if c2pwrite == 1 {
+                clear_cloexec(1);
+            } else if c2pwrite != -1 && libc::dup2(c2pwrite, 1) == -1 {
+                child_report(errpipe_write, b"OSError", errno(), b"");
+            }
+            if errwrite == 2 {
+                clear_cloexec(2);
+            } else if errwrite != -1 && libc::dup2(errwrite, 2) == -1 {
+                child_report(errpipe_write, b"OSError", errno(), b"");
+            }
+
+            // chdir(cwd) — report as the special "noexec:chdir" message.
+            if let Some(c) = self.cwd {
+                if libc::chdir(c.as_ptr()) != 0 {
+                    child_report(errpipe_write, b"OSError", errno(), b"noexec:chdir");
+                }
+            }
+
+            if self.umask >= 0 {
+                libc::umask(self.umask as libc::mode_t);
+            }
+
+            if self.restore_signals {
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+                libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
+            }
+
+            if let Some(mask) = mask {
+                drop_signal_handlers(mask);
+                let e = libc::pthread_sigmask(libc::SIG_SETMASK, mask, std::ptr::null_mut());
+                if e != 0 {
+                    child_report(errpipe_write, b"OSError", e, b"noexec");
+                }
+            }
+
+            if self.call_setsid {
+                libc::setsid();
+            }
+            if self.pgid_to_set >= 0 && libc::setpgid(0, self.pgid_to_set as libc::pid_t) != 0 {
+                child_report(errpipe_write, b"OSError", errno(), b"noexec:setpgid");
+            }
+
+            if let Some(groups) = self.groups {
+                let ptr = if groups.is_empty() {
+                    std::ptr::null()
+                } else {
+                    groups.as_ptr()
+                };
+                if libc::setgroups(groups.len() as _, ptr) != 0 {
+                    child_report(errpipe_write, b"OSError", errno(), b"noexec:setgroups");
+                }
+            }
+            if let Some(g) = self.gid {
+                if libc::setgid(g as libc::gid_t) != 0 {
+                    child_report(errpipe_write, b"OSError", errno(), b"noexec:setgid");
+                }
+            }
+            if let Some(u) = self.uid {
+                if libc::setuid(u as libc::uid_t) != 0 {
+                    child_report(errpipe_write, b"OSError", errno(), b"noexec:setuid");
+                }
+            }
+
+            // preexec_fn (NOT async-signal-safe; matches CPython's contract).
+            if let Some(preexec_fn) = self.preexec_fn {
+                if let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() {
+                    let interp = &mut *ptr;
+                    if interp.call_object(preexec_fn.clone(), &[], &[]).is_err() {
+                        child_report(
+                            errpipe_write,
+                            b"SubprocessError",
+                            0,
+                            b"Exception occurred in preexec_fn.",
+                        );
+                    }
+                }
+            }
+
+            // Close inherited fds (>= 3) except fds_to_keep — *after* preexec_fn so
+            // any descriptors it opened (e.g. a dup2 target) are swept too
+            // (test_close_fds_after_preexec).
+            if self.close_fds {
+                close_open_fds(3, self.keep);
+            }
+
+            // Exec loop over the candidate executables.
+            let mut saved_errno = 0i32;
+            for &path in self.execs {
+                if let Some(envp) = self.envp {
+                    libc::execve(path, self.argv, envp);
+                } else {
+                    libc::execv(path, self.argv);
+                }
+                let e = errno();
+                if e != libc::ENOENT && e != libc::ENOTDIR && saved_errno == 0 {
+                    saved_errno = e;
+                }
+            }
+            let report_errno = if saved_errno != 0 {
+                saved_errno
+            } else {
+                errno()
+            };
+            child_report(errpipe_write, b"OSError", report_errno, b"");
+        }
+    }
+}
+
+/// Give the signals that have handlers their defaults, but for those that
+/// `mask` keeps blocked: `exec` does that for them.
+///
+/// # Safety
+/// Called only in a new child.
+#[cfg(unix)]
+unsafe fn drop_signal_handlers(mask: &libc::sigset_t) {
+    // (The system refuses some of the numbers, which is fine.)
+    for sig in 1..=64 {
+        unsafe {
+            if libc::sigismember(mask, sig) == 1 {
+                continue;
+            }
+            let mut now: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(sig, std::ptr::null(), &raw mut now) == 0
+                && now.sa_sigaction != libc::SIG_IGN
+                && now.sa_sigaction != libc::SIG_DFL
+            {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+        }
+    }
+}
+
+/// Whether `fd` is open.
+#[cfg(target_os = "macos")]
+fn is_open(fd: i32) -> bool {
+    // SAFETY: takes no pointers.
+    unsafe { libc::fcntl(fd, libc::F_GETFD) >= 0 }
 }
 
 /// Clear the close-on-exec flag on `fd` (async-signal-safe).
@@ -539,10 +914,35 @@ unsafe fn set_cloexec(fd: i32) {
 /// Called only in the forked child.
 #[cfg(unix)]
 unsafe fn close_open_fds(start: i32, keep: &[i32]) {
+    #[cfg(target_os = "linux")]
+    if unsafe { close_ranges(start, keep) } {
+        return;
+    }
     if unsafe { close_open_fds_via_dir(start, keep) } {
         return;
     }
     unsafe { close_open_fds_brute_force(start, keep) };
+}
+
+/// [`close_open_fds`] by `close_range(2)`, a call for each gap between the
+/// descriptors to keep; `false` where the kernel has none (before 5.9).
+///
+/// # Safety
+/// Called only in the forked child.
+#[cfg(target_os = "linux")]
+unsafe fn close_ranges(start: i32, keep: &[i32]) -> bool {
+    let mut from = start;
+    loop {
+        let kept = keep.iter().copied().filter(|&k| k >= from).min();
+        let last = kept.map_or(i32::MAX, |k| k - 1);
+        if last >= from && unsafe { libc::syscall(libc::SYS_close_range, from, last, 0) } != 0 {
+            return false;
+        }
+        match kept {
+            Some(k) if k < i32::MAX => from = k + 1,
+            _ => return true,
+        }
+    }
 }
 
 /// Parse a NUL-terminated ASCII fd-number directory entry name (e.g.

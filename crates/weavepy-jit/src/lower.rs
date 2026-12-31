@@ -20,7 +20,7 @@ use weavepy_codegen::{
 use crate::engine::{FieldAt, InlineMethod, InlineTerm};
 use crate::ir::{
     AdapterKind, ArithKind, AttrSiteMeta, BlockId, BufKind, BufSrc, CmpKind, IntRound, MathFunc,
-    MethodRet, RangeStep, SliceOrigin, StrMethod, TFunc, TOp, TStmt, TTerm, Turns,
+    MethodRet, RangeStep, SliceOrigin, StrMethod, TBlock, TFunc, TOp, TStmt, TTerm, Turns,
 };
 use crate::runtime::{self, JitFrame, JitStatus, SlotTag};
 use crate::value::JitType;
@@ -60,6 +60,7 @@ pub(crate) struct LeafTarget {
 
 /// A list step that keeps a pin of its own for the element (see
 /// [`own_steps`]).
+#[derive(Clone, Copy)]
 pub(crate) struct OwnStep {
     block: usize,
     /// Which of the loop's lists it steps, and the variable it sets.
@@ -435,6 +436,12 @@ struct Lowerer<'a, 'b> {
     /// [`assigned_slots`]): a local it never assigns still holds the
     /// frame's own value, so exits and calls don't write it back.
     assignable: Vec<bool>,
+    /// By local slot, the pcs an exit writes it back at (see
+    /// [`slot_spans`]).
+    slot_spans: Vec<(u32, u32)>,
+    unsaved: Unsaved,
+    /// See [`own_steps`].
+    own_steps: Vec<OwnStep>,
     /// The slot each local's variable stands for, by variable index.
     var_slots: Vec<u32>,
     /// Set when the body assigned a local [`assigned_slots`] missed: the
@@ -522,66 +529,270 @@ fn row_window(elem: JitType, rest: &[TStmt]) -> Option<usize> {
     None
 }
 
+/// The span of a slot that is no loop's own.
+const ALWAYS: (u32, u32) = (0, u32::MAX);
+
+/// Where an exit's reader wants each local slot: a loop's own (the numbers
+/// or the list it is at) from the loop's first pc to its last, where the
+/// interpreter's stack holds the iterator they stand for, and any other
+/// everywhere.
+fn slot_spans(tfunc: &TFunc) -> Vec<(u32, u32)> {
+    let mut out = vec![ALWAYS; tfunc.n_locals as usize];
+    let mut own = |slot: u32, from: u32, to: u32| {
+        if let Some(span) = out.get_mut(slot as usize) {
+            *span = if *span == ALWAYS {
+                (from, to)
+            } else {
+                (span.0.min(from), span.1.max(to))
+            };
+        }
+    };
+    for l in &tfunc.range_loops {
+        own(l.cur_slot, l.live_from, l.live_to);
+        own(l.stop_slot, l.live_from, l.live_to);
+        if let RangeStep::Slot(step) = l.step {
+            own(step, l.live_from, l.live_to);
+        }
+    }
+    for l in &tfunc.list_loops {
+        for k in 0..l.kind.lists() {
+            let slot = AdapterKind::list_slot(l.seq_slot, k);
+            own(slot, l.live_from, l.live_to);
+        }
+        own(l.idx_slot, l.live_from, l.live_to);
+    }
+    for l in &tfunc.iter_loops {
+        own(l.iter_slot, l.live_from, l.live_to);
+    }
+    out
+}
+
 /// Which local slots `tfunc`'s body assigns after the entry loads them:
 /// every operation and loop step that defines a local's variable (see
 /// [`Lowerer::def_local`], which checks the list).
 fn assigned_slots(tfunc: &TFunc) -> Vec<bool> {
     let mut out = vec![false; tfunc.n_locals as usize];
-    let mut mark = |slot: u32| {
-        if let Some(a) = out.get_mut(slot as usize) {
-            *a = true;
-        }
-    };
     for b in &tfunc.blocks {
-        for st in &b.stmts {
-            match st.op {
-                TOp::StoreLocal(slot)
-                | TOp::IterCapture {
-                    iter_slot: slot, ..
-                }
-                | TOp::DictIterNew { iter_slot: slot } => mark(slot),
-                _ => {}
+        each_assigned(b, |slot| {
+            if let Some(a) = out.get_mut(slot as usize) {
+                *a = true;
             }
-        }
-        match b.term {
-            TTerm::ForRange {
-                cur_slot, var_slot, ..
-            } => {
-                mark(cur_slot);
-                mark(var_slot);
+        });
+    }
+    out
+}
+
+/// The local slots `b` assigns, its loop step's included.
+fn each_assigned(b: &TBlock, mut mark: impl FnMut(u32)) {
+    for st in &b.stmts {
+        match st.op {
+            TOp::StoreLocal(slot)
+            | TOp::IterCapture {
+                iter_slot: slot, ..
             }
-            TTerm::ForList {
-                idx_slot, var_slot, ..
-            } => {
-                mark(idx_slot);
-                mark(var_slot);
-            }
-            TTerm::ForLists {
-                seq_slot,
-                n,
-                var_slots,
-                count,
-                ..
-            } => {
-                mark(seq_slot + 1);
-                var_slots[..usize::from(n)].iter().for_each(|&v| mark(v));
-                if let Some((var, _)) = count {
-                    mark(var);
-                }
-            }
-            TTerm::ForIter { var_slot, .. } => mark(var_slot),
-            TTerm::ForIterPair {
-                var1_slot,
-                var2_slot,
-                ..
-            } => {
-                mark(var1_slot);
-                mark(var2_slot);
-            }
+            | TOp::DictIterNew { iter_slot: slot } => mark(slot),
             _ => {}
         }
     }
-    out
+    match b.term {
+        TTerm::ForRange {
+            cur_slot, var_slot, ..
+        } => {
+            mark(cur_slot);
+            mark(var_slot);
+        }
+        TTerm::ForList {
+            idx_slot, var_slot, ..
+        } => {
+            mark(idx_slot);
+            mark(var_slot);
+        }
+        TTerm::ForLists {
+            seq_slot,
+            n,
+            var_slots,
+            count,
+            ..
+        } => {
+            mark(seq_slot + 1);
+            var_slots[..usize::from(n)].iter().for_each(|&v| mark(v));
+            if let Some((var, _)) = count {
+                mark(var);
+            }
+        }
+        TTerm::ForIter { var_slot, .. } => mark(var_slot),
+        TTerm::ForIterPair {
+            var1_slot,
+            var2_slot,
+            ..
+        } => {
+            mark(var1_slot);
+            mark(var2_slot);
+        }
+        _ => {}
+    }
+}
+
+/// Which locals the frame's buffer may not have as they are: those assigned
+/// since native code was entered, which loads them all from it. Exits and
+/// calls store those alone.
+///
+/// In a function of many loops, one after the other ([`MANY_LOOPS`]), all
+/// are stored on the way into each loop that is inside no other, and those
+/// that the loop assigns are loaded again there, as they are where native
+/// code is entered at the loop. Every exit would store the locals of all the
+/// loops before it otherwise, and every value would live from the entry on:
+/// both were most of the code there was.
+#[derive(Default)]
+struct Unsaved {
+    /// Where each block starts, a bit a slot, `words` words a block.
+    at: Vec<u64>,
+    words: usize,
+    /// Per block, the outermost loop at whose way in it stands: all are
+    /// stored at its end.
+    saves: Vec<Option<u32>>,
+    /// Per block, the outermost loop it's in, if they're many.
+    within: Vec<Option<u32>>,
+    /// What each outermost loop assigns, as `at`.
+    assigns: Vec<u64>,
+    /// Here, as the block that is being lowered goes on.
+    now: Vec<u64>,
+}
+
+/// How many loops inside no other make [`Unsaved`] store locals ahead of
+/// each.
+const MANY_LOOPS: u32 = 12;
+
+impl Unsaved {
+    fn new(tfunc: &TFunc) -> Self {
+        let targets = |b: &TBlock| b.term.successors().into_iter().flatten();
+        let nb = tfunc.blocks.len();
+        let words = (tfunc.n_locals as usize).div_ceil(64).max(1);
+        // The blocks a jump goes back over: the loops' (and no fewer).
+        let mut depth = vec![0i32; nb + 1];
+        for (p, b) in tfunc.blocks.iter().enumerate() {
+            for t in targets(b) {
+                if t <= p {
+                    depth[t] += 1;
+                    depth[p + 1] -= 1;
+                }
+            }
+        }
+        let mut open = 0;
+        let mut loops = 0u32;
+        let mut within: Vec<Option<u32>> = depth[..nb]
+            .iter()
+            .map(|d| {
+                loops += u32::from(open == 0 && *d > 0);
+                open += d;
+                (open > 0).then(|| loops - 1)
+            })
+            .collect();
+        if loops < MANY_LOOPS {
+            within.fill(None);
+            loops = 0;
+        }
+        let saves: Vec<Option<u32>> = tfunc
+            .blocks
+            .iter()
+            .zip(&within)
+            .map(|(b, inside)| {
+                // (A loop's own step assigns after that.)
+                let plain = matches!(
+                    b.term,
+                    TTerm::Jump(_) | TTerm::BranchFalse { .. } | TTerm::BranchTrue { .. }
+                );
+                if plain && inside.is_none() {
+                    targets(b).find_map(|t| within[t])
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut own = vec![0u64; nb * words];
+        for (b, block) in tfunc.blocks.iter().enumerate() {
+            each_assigned(block, |slot| {
+                if slot < tfunc.n_locals {
+                    own[b * words + slot as usize / 64] |= 1 << (slot % 64);
+                }
+            });
+        }
+        let mut assigns = vec![0u64; loops as usize * words];
+        for (b, l) in within.iter().enumerate() {
+            if let Some(l) = l {
+                for w in 0..words {
+                    assigns[*l as usize * words + w] |= own[b * words + w];
+                }
+            }
+        }
+        let mut at = vec![0u64; nb * words];
+        // (The entry itself gives these their value: that of a local that
+        // isn't bound.)
+        for &slot in &tfunc.unset_locals {
+            at[tfunc.entry_block * words + slot as usize / 64] |= 1 << (slot % 64);
+        }
+        let mut waiting = vec![true; nb];
+        let mut work: Vec<usize> = (0..nb).rev().collect();
+        while let Some(b) = work.pop() {
+            waiting[b] = false;
+            if saves[b].is_some() {
+                continue;
+            }
+            for t in targets(&tfunc.blocks[b]) {
+                let mut more = false;
+                for w in 0..words {
+                    let out = at[b * words + w] | own[b * words + w];
+                    more |= out & !at[t * words + w] != 0;
+                    at[t * words + w] |= out;
+                }
+                if more && !std::mem::replace(&mut waiting[t], true) {
+                    work.push(t);
+                }
+            }
+        }
+        Self {
+            at,
+            words,
+            saves,
+            within,
+            assigns,
+            now: vec![0; words],
+        }
+    }
+
+    /// Lowering goes on with block `b`.
+    fn enter(&mut self, b: usize) {
+        self.now
+            .copy_from_slice(&self.at[b * self.words..(b + 1) * self.words]);
+    }
+
+    fn assigned(&mut self, slot: u32) {
+        if let Some(w) = self.now.get_mut(slot as usize / 64) {
+            *w |= 1 << (slot % 64);
+        }
+    }
+
+    fn slots(&self) -> Vec<usize> {
+        Self::listed(&self.now)
+    }
+
+    /// What the outermost loop `l` assigns.
+    fn assigned_in(&self, l: u32) -> Vec<usize> {
+        let l = l as usize * self.words;
+        Self::listed(&self.assigns[l..l + self.words])
+    }
+
+    fn listed(words: &[u64]) -> Vec<usize> {
+        let mut out = Vec::new();
+        for (w, &bits) in words.iter().enumerate() {
+            let mut bits = bits;
+            while bits != 0 {
+                out.push(w * 64 + bits.trailing_zeros() as usize);
+                bits &= bits - 1;
+            }
+        }
+        out
+    }
 }
 
 /// A list-lane local's items pointer and length, kept in variables from
@@ -1284,7 +1495,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         uses.sort_by_key(|u| std::cmp::Reverse(u.4));
         uses.truncate(MAX_KEPT_FIELDS);
         let none = self.b.ins().iconst(self.ptr_ty, 0);
-        let mut own: Vec<u32> = own_steps(self.tfunc).iter().map(|s| s.var).collect();
+        let mut own: Vec<u32> = self.own_steps.iter().map(|s| s.var).collect();
         own.sort_unstable();
         own.dedup();
         let kept = own_kept(self.tfunc);
@@ -1772,6 +1983,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             miss_redirect: None,
             rows: Vec::new(),
             assignable: Vec::new(),
+            slot_spans: Vec::new(),
+            unsaved: Unsaved::default(),
+            own_steps: Vec::new(),
             var_slots: Vec::new(),
             unlisted_assignment: false,
             called_leaf: false,
@@ -1792,6 +2006,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
         self.b.def_var(var, v);
         let slot = self.var_slots.get(var.index()).copied();
+        if let Some(slot) = slot {
+            self.unsaved.assigned(slot);
+        }
         // (A value loaded before this no longer names the local.)
         self.local_of.retain(|_, s| Some(*s) != slot);
         if let Some(&kept) = slot.as_ref().and_then(|s| self.char_pins.get(s)) {
@@ -1960,6 +2177,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         // Declare + initialise a variable per managed local.
         self.vars = vec![None; self.tfunc.n_locals as usize];
         self.assignable = assigned_slots(self.tfunc);
+        self.slot_spans = slot_spans(self.tfunc);
+        self.own_steps = own_steps(self.tfunc);
+        self.unsaved = Unsaved::new(self.tfunc);
         let entered_once =
             self.tfunc.osr_entries.is_empty() && self.tfunc.resume_entries.is_empty();
         for slot in 0..self.tfunc.local_types.len() {
@@ -2004,7 +2224,15 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     .icmp_imm(IntCC::Equal, entry_pc, i64::from(e.pc));
                 let next = self.b.create_block();
                 let target = self.cl_blocks[e.block];
-                self.b.ins().brif(hit, target, &[], next, &[]);
+                if let Some(l) = self.unsaved.within[e.block] {
+                    let load = self.b.create_block();
+                    self.b.ins().brif(hit, load, &[], next, &[]);
+                    self.b.switch_to_block(load);
+                    self.reload_locals(l);
+                    self.b.ins().jump(target, &[]);
+                } else {
+                    self.b.ins().brif(hit, target, &[], next, &[]);
+                }
                 self.b.switch_to_block(next);
             }
             for e in &self.tfunc.resume_entries {
@@ -2039,6 +2267,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             let cl = self.cl_blocks[bi];
             self.b.switch_to_block(cl);
             self.block = bi;
+            self.unsaved.enter(bi);
             self.vstack.clear();
             let params: Vec<Value> = self.b.block_params(cl).to_vec();
             for (v, &ty) in params.iter().zip(&self.tfunc.blocks[bi].entry_stack) {
@@ -2238,6 +2467,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             self.vstack[k].0 = self.keep_pin(v);
         }
         self.enter_loops();
+        self.save_locals(bi);
         match block.term {
             TTerm::Return => self.emit_return(),
             TTerm::ReturnNone => self.emit_return_none(),
@@ -3517,7 +3747,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let (callee, _) = self.pop();
         let snapshot = self.vstack.clone();
 
-        self.writeback_locals();
+        self.writeback_locals(pc);
         self.store_call_site_pc(pc);
 
         let sig = self.call_dyn_helper_sig();
@@ -3602,7 +3832,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let (pin, _) = self.pop();
         let snapshot = self.vstack.clone();
 
-        self.writeback_locals();
+        self.writeback_locals(pc);
 
         let sig = self.list_helper_sig();
         let helper = self
@@ -3661,7 +3891,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.b.ins().store(trusted, tagv, self.call_tags_base, 0);
         let snapshot = self.vstack.clone();
 
-        self.writeback_locals();
+        self.writeback_locals(pc);
 
         let sig = self.list_helper_sig();
         let helper = self
@@ -3758,7 +3988,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         snapshot_full: &[(Value, JitType)],
     ) {
         let snapshot = self.vstack.clone();
-        self.writeback_locals();
+        self.writeback_locals(pc);
         let sig = self.list_helper_sig();
         let helper = self.b.ins().iconst(self.ptr_ty, helper_addr as i64);
         let argv = self.b.ins().iconst(types::I64, i64::from(arg));
@@ -3809,7 +4039,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
         let snapshot = self.vstack.clone();
 
-        self.writeback_locals();
+        self.writeback_locals(pc);
 
         let sig = self.list_helper_sig();
         let helper = self.b.ins().iconst(self.ptr_ty, helper_addr as i64);
@@ -3864,7 +4094,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let (pin, _) = self.pop();
         let snapshot = self.vstack.clone();
 
-        self.writeback_locals();
+        self.writeback_locals(pc);
         // The native read reuses this exact instruction's inline cache.
         self.store_call_site_pc(pc);
 
@@ -3925,7 +4155,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.b.ins().store(trusted, tagv, self.call_tags_base, 0);
         let snapshot = self.vstack.clone();
 
-        self.writeback_locals();
+        self.writeback_locals(pc);
         // The native store reuses this exact instruction's inline cache.
         self.store_call_site_pc(pc);
 
@@ -3979,7 +4209,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let (lhs, _) = self.pop();
         let snapshot = self.vstack.clone();
 
-        self.writeback_locals();
+        self.writeback_locals(pc);
 
         let sig = self.quad_helper_sig();
         let helper = self
@@ -4931,10 +5161,14 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let mut got = Vec::with_capacity(steps.len());
         // The steps' own pins (see [`own_steps`]), and what is known of
         // their instances after them.
-        let own_steps: Vec<OwnStep> = own_steps(self.tfunc)
-            .into_iter()
-            .filter(|s| s.block == self.block)
-            .collect();
+        let own_steps: Vec<OwnStep> = {
+            let all = &self.own_steps;
+            let first = all.partition_point(|s| s.block < self.block);
+            let here = all[first..].iter();
+            here.take_while(|s| s.block == self.block)
+                .copied()
+                .collect()
+        };
         let mut after: Vec<(usize, Value, Value, Value)> = Vec::new();
         for (at, &(seq_slot, var_slot, elem, buf)) in steps.iter().enumerate() {
             let seq_var = self.vars[seq_slot as usize].expect("managed list seq");
@@ -5444,7 +5678,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
 
         if writeback {
-            self.writeback_locals();
+            self.writeback_locals(pc);
         }
         self.store_call_site_pc(pc);
 
@@ -5699,7 +5933,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let (pin, _) = self.pop();
         let snapshot = self.vstack.clone();
 
-        self.writeback_locals();
+        self.writeback_locals(pc);
 
         let sig = self.call_method_helper_sig();
         let helper = self
@@ -7152,7 +7386,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let args: Vec<(Value, JitType)> = self.vstack[base..].to_vec();
         self.vstack.truncate(base);
         let snapshot = self.vstack.clone();
-        self.writeback_locals();
+        self.writeback_locals(pc);
         self.store_call_site_pc(pc);
 
         let sig = self.self_sig();
@@ -7351,7 +7585,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let base = self.vstack.len() - n;
         let args: Vec<(Value, JitType)> = self.vstack[base..].to_vec();
         self.vstack.truncate(base);
-        self.writeback_locals();
+        self.writeback_locals(pc);
         self.store_call_site_pc(pc);
 
         let sig = self.self_sig();
@@ -7432,7 +7666,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let args: Vec<(Value, JitType)> = self.vstack[base..].to_vec();
         self.vstack.truncate(base);
         let recv = self.pop();
-        self.writeback_locals();
+        self.writeback_locals(pc);
         self.store_call_site_pc(pc);
 
         let direct_b = self.b.create_block();
@@ -8633,7 +8867,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         // Keep the frame's local slots observably current across the
         // call (`sys._getframe`, tracebacks through this frame, and the
         // Raised/Boxed exits below all read them).
-        self.writeback_locals();
+        self.writeback_locals(pc);
         self.store_call_site_pc(pc);
 
         let sig = self.call_py_sig();
@@ -9090,16 +9324,55 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     /// Store the locals the body assigns back to the frame (the others
     /// still hold the values the entry loaded: reading one here would only
     /// keep it live to every exit and call).
-    fn writeback_locals(&mut self) {
-        let trusted = MemFlags::trusted();
-        for slot in 0..self.vars.len() {
-            if let Some(var) = self.vars[slot] {
-                if !self.assignable.get(slot).copied().unwrap_or(true) {
-                    continue;
-                }
+    ///
+    /// A loop's own slots are read back where the loop runs alone, at `pc`
+    /// within its span: elsewhere they are left out. (A function of a
+    /// hundred loops stored all their slots at each one's every exit.)
+    fn writeback_locals(&mut self, pc: u32) {
+        for slot in self.unsaved.slots() {
+            let (from, to) = self.slot_spans.get(slot).copied().unwrap_or(ALWAYS);
+            if (from..to).contains(&pc) {
+                self.store_local(slot);
+            }
+        }
+    }
+
+    fn store_local(&mut self, slot: usize) {
+        if let Some(var) = self.vars.get(slot).copied().flatten() {
+            if self.assignable.get(slot).copied().unwrap_or(true) {
                 let v = self.b.use_var(var);
                 let off = (slot as i32) * 8;
-                self.b.ins().store(trusted, v, self.locals_base, off);
+                self.b
+                    .ins()
+                    .store(MemFlags::trusted(), v, self.locals_base, off);
+            }
+        }
+    }
+
+    /// On the way out of block `bi`, if a loop follows that
+    /// [`Unsaved::saves`] is about: store every local the frame doesn't have
+    /// as it is.
+    fn save_locals(&mut self, bi: usize) {
+        if let Some(l) = self.unsaved.saves[bi] {
+            for slot in self.unsaved.slots() {
+                self.store_local(slot);
+            }
+            self.unsaved.now.fill(0);
+            self.reload_locals(l);
+        }
+    }
+
+    /// Load the locals that the outermost loop `l` assigns from the frame,
+    /// which has them as they are.
+    fn reload_locals(&mut self, l: u32) {
+        for slot in self.unsaved.assigned_in(l) {
+            if let (Some(var), Some(ty)) = (self.vars[slot], self.tfunc.local_types[slot]) {
+                let off = (slot as i32) * 8;
+                let v =
+                    self.b
+                        .ins()
+                        .load(Self::cl_ty(ty), MemFlags::trusted(), self.locals_base, off);
+                self.b.def_var(var, v);
             }
         }
     }
@@ -9108,7 +9381,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     /// `deopt_pc = pc`, and return `status`.
     fn emit_exit(&mut self, pc: u32, snapshot: &[(Value, JitType)], status: JitStatus) {
         let trusted = MemFlags::trusted();
-        self.writeback_locals();
+        self.writeback_locals(pc);
         // Spill the abstract stack bottom-to-top.
         for (idx, (val, ty)) in snapshot.iter().enumerate() {
             let voff = (idx as i32) * 8;

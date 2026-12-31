@@ -1347,13 +1347,18 @@ fn accept_parts(
     // subsequent `recv()` drains the buffered data then sees EOF.
     // `_test_multiprocessing`'s `WithProcessesTestListenerClient.test_issue14725`
     // exercises exactly this race (child writes, closes, exits; parent accepts).
-    let (new_sock, addr) = blocking_socket_io(&state, POLL_IN, |sock| sock.accept_raw())?;
+    // (On Linux `accept` is one call that also does the next step's work.)
+    #[cfg(target_os = "linux")]
+    let accept = |sock: &Socket| sock.accept();
+    #[cfg(not(target_os = "linux"))]
+    let accept = |sock: &Socket| sock.accept_raw();
+    let (new_sock, addr) = blocking_socket_io(&state, POLL_IN, accept)?;
     // PEP 446: accepted descriptors are non-inheritable. `F_SETFD` acts on the
     // descriptor-table entry (not the connection), so it succeeds even for a
     // peer-closed connection; ignore any error to stay non-fatal regardless.
     // `set_cloexec` is a POSIX (`FD_CLOEXEC`) helper; non-inheritability is
     // handled differently on Windows, so the call is Unix-only.
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "linux")))]
     crate::stdlib::os_process::close_on_exec(std::os::unix::io::AsRawFd::as_raw_fd(&new_sock));
     let (family, kind, proto) = {
         let s = state.borrow();

@@ -1810,9 +1810,11 @@ impl CacheTable {
     #[cold]
     #[inline(never)]
     fn allocate(&self) -> &[CacheSlot] {
-        let storage: Box<[CacheSlot]> = (0..self.len)
-            .map(|_| CacheSlot::new(InlineCache::Empty))
-            .collect();
+        // SAFETY: a slot is integers alone, and all zeros is `Empty` (see
+        // `InlineCache::encode`, and the check below).
+        const _: () = assert!(InlineCache::Empty.encode() == 0);
+        let storage: Box<[CacheSlot]> =
+            unsafe { Box::<[CacheSlot]>::new_zeroed_slice(self.len).assume_init() };
         let allocation = Box::into_raw(storage).cast::<CacheSlot>();
         let slots = match self.slots.compare_exchange(
             std::ptr::null_mut(),

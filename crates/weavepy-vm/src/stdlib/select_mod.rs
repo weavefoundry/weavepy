@@ -56,6 +56,13 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
 
         // `poll` event flags — the host's real `poll(2)` values, so the
         // masks we hand `selectors` round-trip through `libc::poll`.
+        // What a pipe takes in one piece (`subprocess` writes a child's
+        // input in pieces of this size).
+        #[cfg(unix)]
+        d.insert(
+            DictKey(Object::from_static("PIPE_BUF")),
+            Object::Int(libc::PIPE_BUF as i64),
+        );
         for (name, val) in poll_constants() {
             d.insert(DictKey(Object::from_str(name)), Object::Int(val));
         }
