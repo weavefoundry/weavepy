@@ -802,6 +802,7 @@ fn make_loads(args: &[Object]) -> Result<Object, RuntimeError> {
             {
                 return Ok(Object::None);
             }
+            data.check_simple_buffer()?;
             // (Made once: no code runs between the attempts that ask.)
             let made = std::cell::OnceCell::new();
             let context = || made.get_or_init(|| instances.as_ref()?.context()).clone();
@@ -832,6 +833,17 @@ fn make_loads(args: &[Object]) -> Result<Object, RuntimeError> {
                     *fix_imports,
                     base.cloned(),
                 ),
+                // (What `multiprocessing` hands over.)
+                Object::MemoryView(view) if plain_view(view) => view.with_bytes(|data| {
+                    decode_for(
+                        data,
+                        |opcodes| guard.holds(opcodes),
+                        &context,
+                        keep_memo,
+                        *fix_imports,
+                        base.cloned(),
+                    )
+                }),
                 _ => None,
             };
             if decoded.is_none() {
@@ -1285,6 +1297,12 @@ fn dump_generally(
     .map(Some)
 }
 
+/// Whether `view`'s bytes can be read as they lie (any other view is the
+/// unpickler's to refuse).
+fn plain_view(view: &crate::object::PyMemoryView) -> bool {
+    !view.released.get() && view.is_c_contiguous()
+}
+
 /// What the stream `data` holds, and the memo's values, by the unpickler
 /// that calls the interpreter; `None` where that too leaves it to the
 /// Python one, before any code has run.
@@ -1309,6 +1327,10 @@ fn load_generally(
         // (The code that runs may change a bytearray: a copy.)
         Object::ByteArray(bytes) => {
             let copy = bytes.borrow().to_vec();
+            decode_general::decode_general(interp, &copy, fix_imports, validate, context, base)
+        }
+        Object::MemoryView(view) if plain_view(view) => {
+            let copy = view.to_bytes();
             decode_general::decode_general(interp, &copy, fix_imports, validate, context, base)
         }
         _ => None,

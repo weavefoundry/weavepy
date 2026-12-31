@@ -33,6 +33,7 @@ use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
 
+use crate::gil_lock::GilMutexGuard;
 use crate::sync::GilLock;
 
 /// Bit flags packed into [`EvalBreaker::flags`].
@@ -243,7 +244,7 @@ impl GilState {
     /// an atomic read and write: C code that gives the GIL up around a short
     /// call does this each time.
     #[inline]
-    fn guard(self: &Arc<Self>, lock: parking_lot::ReentrantMutexGuard<'_, ()>) -> GilGuard {
+    fn guard(self: &Arc<Self>, lock: GilMutexGuard<'_>) -> GilGuard {
         let turn = self.switch_number.load(Ordering::Relaxed).wrapping_add(1);
         // (A thread in [`maybe_yield_gil`] that waits to see its lock taken
         // counted itself before it gave the lock up.)
@@ -271,8 +272,7 @@ impl GilState {
         // on, or is stored in the returned guard, so that its lock
         // outlives every guard, and (b) the guard's Drop releases before
         // the Arc is.
-        let lock: parking_lot::ReentrantMutexGuard<'static, ()> =
-            unsafe { std::mem::transmute(lock) };
+        let lock: GilMutexGuard<'static> = unsafe { std::mem::transmute(lock) };
         GilGuard {
             own: self.unless_global(),
             _lock_guard: Some(lock),
@@ -282,7 +282,7 @@ impl GilState {
 
     /// Take the lock, however long that takes.
     #[inline]
-    fn lock_long(&self) -> parking_lot::ReentrantMutexGuard<'_, ()> {
+    fn lock_long(&self) -> GilMutexGuard<'_> {
         // (Most of the time nobody else has it.)
         match self.lock.try_lock() {
             Some(g) => g,
@@ -291,7 +291,7 @@ impl GilState {
     }
 
     #[cold]
-    fn lock_waiting(&self) -> parking_lot::ReentrantMutexGuard<'_, ()> {
+    fn lock_waiting(&self) -> GilMutexGuard<'_> {
         self.breaker.add_waiter();
         // (A thread that lets another go on, by a lock's release or a
         // queue's item, as a rule waits itself soon after.)
@@ -429,7 +429,7 @@ pub struct GilGuard {
     /// Holds the underlying parking_lot guard. `None` only
     /// briefly while `allow_threads` is borrowing it out —
     /// or permanently for a free-threaded (`lock_free`) guard.
-    _lock_guard: Option<parking_lot::ReentrantMutexGuard<'static, ()>>,
+    _lock_guard: Option<GilMutexGuard<'static>>,
     /// RFC 0076 WS11: a guard handed out under `-X gil=0` holds no
     /// lock and must skip the holder/depth bookkeeping on drop.
     lock_free: bool,
@@ -461,8 +461,7 @@ impl GilGuard {
             .holder
             .store(current_thread_id(), Ordering::Release);
         // SAFETY: as in `GilState::guard`.
-        let static_guard: parking_lot::ReentrantMutexGuard<'static, ()> =
-            unsafe { std::mem::transmute(new_guard) };
+        let static_guard: GilMutexGuard<'static> = unsafe { std::mem::transmute(new_guard) };
         self._lock_guard = Some(static_guard);
         // Returning from a blocking release is a fresh contiguous hold:
         // restart the switch-interval clock (CPython gives a thread that

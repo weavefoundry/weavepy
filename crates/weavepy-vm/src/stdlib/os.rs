@@ -961,6 +961,8 @@ pub fn build(cache: &ModuleCache) -> Rc<PyModule> {
             }
         }
 
+        #[cfg(unix)]
+        super::posix_files::install(&mut d);
         // `os.supports_follow_symlinks` must hold the *function objects* that
         // honour `follow_symlinks=` — `shutil.copystat`/`copy2` and `tempfile`
         // test membership (`fn in os.supports_follow_symlinks`) and fall back to
@@ -970,7 +972,7 @@ pub fn build(cache: &ModuleCache) -> Rc<PyModule> {
         // faithfully implement).
         // `link` joined for CPython 3.14 (`linkat(AT_SYMLINK_FOLLOW)`, POSIX).
         #[cfg(unix)]
-        let follow_names: &[&str] = &["stat", "chmod", "utime", "link"];
+        let follow_names: &[&str] = &["stat", "chmod", "chown", "utime", "link"];
         #[cfg(not(unix))]
         let follow_names: &[&str] = &["stat", "chmod", "utime"];
         let follow_objs: Vec<Object> = follow_names
@@ -994,6 +996,7 @@ pub fn build(cache: &ModuleCache) -> Rc<PyModule> {
             // `mkfifo`/`mknod` go through `mkfifoat`/`mknodat` (3.14 os.mkfifo).
             let dir_fd_objs: Vec<Object> = [
                 "open", "stat", "lstat", "unlink", "remove", "rmdir", "mkdir", "mkfifo", "mknod",
+                "chown",
             ]
             .iter()
             .filter_map(|n| d.get(&DictKey(Object::from_static(n))).cloned())
@@ -1005,7 +1008,7 @@ pub fn build(cache: &ModuleCache) -> Rc<PyModule> {
             // `utime` joined for RFC 0075 WS9 (futimens over a raw fd —
             // gunicorn's worker heartbeat); test_os asserts the fd form
             // raises TypeError exactly when utime is *absent* here.
-            let fd_objs: Vec<Object> = ["scandir", "listdir", "utime"]
+            let fd_objs: Vec<Object> = ["scandir", "listdir", "utime", "statvfs", "chown"]
                 .iter()
                 .filter_map(|n| d.get(&DictKey(Object::from_static(n))).cloned())
                 .collect();
@@ -3380,7 +3383,7 @@ fn stat_result_from_libc_stat(st: &libc::stat) -> Object {
 /// integer descriptor. A non-int, non-`None` value is a `TypeError` like
 /// CPython's `dir_fd` converter.
 #[cfg(unix)]
-fn dir_fd_arg(kwargs: &[(String, Object)]) -> Result<Option<libc::c_int>, RuntimeError> {
+pub(super) fn dir_fd_arg(kwargs: &[(String, Object)]) -> Result<Option<libc::c_int>, RuntimeError> {
     match kwargs.iter().find(|(k, _)| k == "dir_fd").map(|(_, v)| v) {
         None | Some(Object::None) => Ok(None),
         // A `bool` descriptor warns ("bool is used as a file descriptor"),
@@ -5736,11 +5739,6 @@ fn os_read(args: &[Object]) -> Result<Object, RuntimeError> {
     };
     #[cfg(unix)]
     {
-        // (Not zeroed: `read(2)` writes what it returns, and the bytes
-        // object copies that much. `subprocess` reads its error pipe with
-        // a 50,000-byte request that usually returns nothing.)
-        let mut buf: Vec<u8> = Vec::with_capacity(n);
-        let ptr = buf.as_mut_ptr();
         // Release the GIL across the (possibly blocking) read so peer threads
         // run. Without this a single blocking `os.read` — e.g. a
         // `multiprocessing.Pool` result-handler thread parked on its outqueue
@@ -5750,25 +5748,26 @@ fn os_read(args: &[Object]) -> Result<Object, RuntimeError> {
         // `os_write` and CPython's `Py_BEGIN_ALLOW_THREADS` around `read(2)`.
         // Honour PEP 475: on `EINTR` run the tripped Python signal handler
         // before retrying (a handler that raises abandons the read).
-        loop {
+        // (The room isn't zeroed: `read(2)` writes what it returns.
+        // `subprocess` reads its error pipe with a 50,000-byte request that
+        // usually returns nothing.)
+        Object::bytes_read_with(n, |ptr| loop {
+            // SAFETY: there is room for `n` bytes at `ptr`.
             let r = crate::gil::allow_threads_then(|| unsafe { libc::read(fd, ptr.cast(), n) });
-            if r < 0 {
-                // Carry errno so callers see the right subclass — e.g.
-                // `BlockingIOError` (EAGAIN) on a non-blocking fd and
-                // `BrokenPipeError` (EPIPE). `subprocess.communicate` relies on
-                // this when draining pipes through a selector loop.
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::EINTR) {
-                    service_pending_signals()?;
-                    continue;
-                }
-                return Err(crate::error::io_error_to_py(&err));
+            if let Ok(got) = usize::try_from(r) {
+                return Ok(got);
             }
-            // SAFETY: `read(2)` initialized the first `r` (at most `n`)
-            // bytes of the allocation.
-            unsafe { buf.set_len(r as usize) };
-            return Ok(Object::new_bytes(buf));
-        }
+            // Carry errno so callers see the right subclass — e.g.
+            // `BlockingIOError` (EAGAIN) on a non-blocking fd and
+            // `BrokenPipeError` (EPIPE). `subprocess.communicate` relies on
+            // this when draining pipes through a selector loop.
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                service_pending_signals()?;
+                continue;
+            }
+            return Err(crate::error::io_error_to_py(&err));
+        })
     }
     // Windows: the CRT's `_read` on the fd (CPython's `os_read_impl` →
     // `_Py_read`). The count parameter is 32-bit, so clamp a larger request
@@ -5886,24 +5885,46 @@ fn service_pending_signals() -> Result<(), RuntimeError> {
     Ok(())
 }
 
+/// The bytes of `data` where they lie, if they can't change or move while
+/// another thread runs: a `bytes` object's, or those of a live, contiguous
+/// view of one.
+pub(crate) fn fixed_bytes(data: &Object) -> Option<&[u8]> {
+    match data {
+        Object::Bytes(b) => Some(b),
+        Object::MemoryView(mv) if !mv.released.get() && mv.is_c_contiguous() => {
+            let crate::object::MemoryViewBuffer::Bytes(b) = &mv.buffer else {
+                return None;
+            };
+            let start = mv.start.get();
+            b.get(start..start.checked_add(mv.len.get())?)
+        }
+        _ => None,
+    }
+}
+
 fn os_write(args: &[Object]) -> Result<Object, RuntimeError> {
     let fd = match args.first() {
         Some(Object::Int(i)) => *i as i32,
         _ => return Err(type_error("write() arg must be int")),
     };
-    let data = match args.get(1) {
-        Some(Object::Bytes(b)) => b.to_vec(),
-        Some(Object::ByteArray(b)) => b.borrow().clone(),
-        // `subprocess.communicate(memoryview(...))` slices its input buffer
-        // and hands the resulting memoryview straight to `os.write`; CPython
-        // accepts any buffer-protocol object here, so materialise the view.
-        Some(Object::MemoryView(mv)) => mv.to_bytes(),
+    let data: std::borrow::Cow<'_, [u8]> = match args.get(1) {
+        // (`subprocess.communicate(memoryview(...))` slices its input buffer
+        // and hands the resulting memoryview straight to `os.write`, and
+        // `multiprocessing` does the same with a stream's.)
+        Some(data) if fixed_bytes(data).is_some() => {
+            std::borrow::Cow::Borrowed(fixed_bytes(data).unwrap_or_default())
+        }
+        Some(Object::ByteArray(b)) => b.borrow().clone().into(),
+        Some(view @ Object::MemoryView(mv)) => {
+            view.check_simple_buffer()?;
+            mv.to_bytes().into()
+        }
         // CPython's `os.write` accepts *any* buffer-protocol object and rejects
         // only non-buffers like `str` (`test_os.FileTests.test_write`). Route
         // `array.array`, PEP 688 `__buffer__` exporters, and bytes/bytearray
         // subclasses through the shared buffer-view extractor
         // (`test_io.test_array_writes`).
-        Some(other) => crate::builtins::bytes_argview(other)?,
+        Some(other) => crate::builtins::bytes_argview(other)?.into(),
         None => return Err(type_error("write() takes exactly 2 positional arguments")),
     };
     #[cfg(unix)]
@@ -6708,11 +6729,16 @@ fn os_chmod(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runt
                 )
             };
             if rc != 0 {
-                return Err(path_io_err(
-                    &std::io::Error::last_os_error(),
-                    args.first(),
-                    &p,
-                ));
+                let e = std::io::Error::last_os_error();
+                // (Linux has no mode of its own for a link: `shutil` goes on
+                // without one where it's told so.)
+                #[allow(unreachable_patterns)]
+                if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EOPNOTSUPP)) {
+                    return Err(crate::error::not_implemented_error(
+                        "chmod: follow_symlinks unavailable on this platform",
+                    ));
+                }
+                return Err(path_io_err(&e, args.first(), &p));
             }
             return Ok(Object::None);
         }

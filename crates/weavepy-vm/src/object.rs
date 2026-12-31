@@ -10321,6 +10321,24 @@ impl PyFile {
         true
     }
 
+    /// The stream holds just what `data` does, which was written to it a
+    /// moment ago: `getvalue()` hands back that object (as CPython's stream,
+    /// which shares its buffer, needs no copy).
+    pub(crate) fn mem_bytes_hold(&self, data: &SharedSlice<u8>) {
+        // SAFETY: guard-free views, each dropped at once (nothing here runs
+        // code).
+        unsafe {
+            let Some(FileBackend::MemBytes { data: buf, .. }) = self.backend.peek() else {
+                return;
+            };
+            if buf.peek().is_some_and(|b| b.len() == data.len()) {
+                if let Some(m) = self.mem_value.peek_mut() {
+                    *m = Some(data.clone());
+                }
+            }
+        }
+    }
+
     /// `StringIO.read(n)` (all with `None`) when the characters to read
     /// are ASCII with no `\r` (so no newline translation or surrogate
     /// bridge touches them): the `str` copied from the buffer, the position
@@ -20428,6 +20446,25 @@ impl Object {
             return Object::Bytes(table[usize::from(*b)].clone());
         }
         Object::Bytes(SharedSlice::from(v))
+    }
+
+    /// The `bytes` that a call reads: `read` writes at most `room` bytes at the
+    /// pointer it is given and says how many. When it fills the room (a
+    /// message of a known length, a file's next block), the bytes stay where
+    /// they were written; a shorter result is copied out.
+    pub(crate) fn bytes_read_with<E>(
+        room: usize,
+        read: impl FnOnce(*mut u8) -> Result<usize, E>,
+    ) -> Result<Self, E> {
+        let mut got = Ok(0);
+        // SAFETY: `read` initializes the first `got` bytes. When that isn't
+        // all of them, only those are read before the slice goes.
+        let whole = unsafe { SharedSlice::<u8>::build_uninit(room, |dst| got = read(dst)) };
+        let got = got?.min(room);
+        if got == room && got > 1 {
+            return Ok(Object::Bytes(whole));
+        }
+        Ok(Self::new_bytes(&whole[..got]))
     }
 
     /// The `bytes` of `head` followed by `tail`, each copied once into the

@@ -39222,49 +39222,54 @@ pub(crate) mod background {
             let spawned = std::thread::Builder::new()
                 .name("weavepy-jit".into())
                 .stack_size(16 << 20)
-                .spawn(move || loop {
-                    hold_for_fork();
-                    let (units, job) = match rx.try_recv() {
-                        Ok(next) => next,
-                        Err(mpsc::TryRecvError::Empty) => {
-                            idle(false);
-                            // (Blocked on the queue it holds nothing.)
-                            ACTIVE.store(false, Ordering::SeqCst);
-                            let mut next = rx.recv_timeout(IDLE_GRACE);
-                            ACTIVE.store(true, Ordering::SeqCst);
-                            hold_for_fork();
-                            if matches!(next, Err(mpsc::RecvTimeoutError::Timeout)) {
-                                // The burst is over.
-                                idle(true);
+                .spawn(move || {
+                    crate::stdlib::signal_mod::keep_signals_off_this_thread();
+                    loop {
+                        hold_for_fork();
+                        let (units, job) = match rx.try_recv() {
+                            Ok(next) => next,
+                            Err(mpsc::TryRecvError::Empty) => {
+                                idle(false);
+                                // (Blocked on the queue it holds nothing.)
                                 ACTIVE.store(false, Ordering::SeqCst);
-                                next = rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected);
+                                let mut next = rx.recv_timeout(IDLE_GRACE);
                                 ACTIVE.store(true, Ordering::SeqCst);
                                 hold_for_fork();
-                            }
-                            match next {
-                                Ok(next) => next,
-                                Err(_) => {
+                                if matches!(next, Err(mpsc::RecvTimeoutError::Timeout)) {
+                                    // The burst is over.
+                                    idle(true);
                                     ACTIVE.store(false, Ordering::SeqCst);
-                                    return;
+                                    next =
+                                        rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected);
+                                    ACTIVE.store(true, Ordering::SeqCst);
+                                    hold_for_fork();
+                                }
+                                match next {
+                                    Ok(next) => next,
+                                    Err(_) => {
+                                        ACTIVE.store(false, Ordering::SeqCst);
+                                        return;
+                                    }
                                 }
                             }
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                ACTIVE.store(false, Ordering::SeqCst);
+                                return;
+                            }
+                        };
+                        lag();
+                        // (A panic fails the one compile, not the worker.)
+                        let codes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            generate(units)
+                        }))
+                        .unwrap_or(None);
+                        if let Ok(mut out) = job.out.lock() {
+                            *out = codes;
                         }
-                        Err(mpsc::TryRecvError::Disconnected) => {
-                            ACTIVE.store(false, Ordering::SeqCst);
-                            return;
+                        job.done.store(true, Ordering::Release);
+                        if job.gen == FORK_GEN.load(Ordering::Relaxed) {
+                            IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
                         }
-                    };
-                    lag();
-                    // (A panic fails the one compile, not the worker.)
-                    let codes =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| generate(units)))
-                            .unwrap_or(None);
-                    if let Ok(mut out) = job.out.lock() {
-                        *out = codes;
-                    }
-                    job.done.store(true, Ordering::Release);
-                    if job.gen == FORK_GEN.load(Ordering::Relaxed) {
-                        IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
                     }
                 });
             if spawned.is_err() {

@@ -76,6 +76,7 @@ x509-parser           = { workspace = true }
 
 # RFC 0024 — real OS threads, GIL, cycle GC, weakrefs.
 parking_lot           = { workspace = true }
+parking_lot_core      = { workspace = true }
 crossbeam-channel     = { workspace = true }
 crossbeam-utils       = { workspace = true }
 

@@ -2503,6 +2503,12 @@ impl TypeObject {
                 0 => None,
                 ext => Some(crate::foreign::type_flags(ext)),
             };
+            #[cfg(target_os = "linux")]
+            if crate::stdlib::select_mod::is_epoll_class(b) {
+                return Err(type_error(
+                    "type 'select.epoll' is not an acceptable base type",
+                ));
+            }
             const BASETYPE: u64 = 1 << 10;
             if fl.is_some_and(|fl| fl != 0 && fl & BASETYPE == 0) {
                 return Err(type_error(format!(

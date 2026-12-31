@@ -122,6 +122,8 @@ pub mod os_process;
 #[cfg(windows)]
 pub mod overlapped_mod;
 #[cfg(unix)]
+mod posix_files;
+#[cfg(unix)]
 pub mod posixsubprocess_mod;
 #[cfg(unix)]
 pub mod pwd_mod;

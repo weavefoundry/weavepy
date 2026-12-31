@@ -491,6 +491,7 @@ fn os_fork(_args: &[Object]) -> Result<Object, RuntimeError> {
     // the address space is snapshotted. The child then never observes
     // partially initialized modules (test_fork1
     // test_threaded_import_lock_fork).
+    ready_child_hooks();
     crate::stdlib::imp_mod::import_lock_acquire();
     // The frame JIT's worker stands still across the fork, holding no
     // allocator lock for the child to inherit.
@@ -536,9 +537,10 @@ fn os_fork(_args: &[Object]) -> Result<Object, RuntimeError> {
         let cur = crate::vm_singletons::current_worker_thread_id();
         crate::thread_registry::registry().reset_after_fork_in_child(cur);
         // Every other OS thread vanished with the fork, so the infra-thread
-        // baseline shrinks to this lone survivor. Re-sample it so a *nested*
-        // fork in the child judges "multi-threaded" against the right floor.
-        capture_thread_baseline();
+        // baseline shrinks to this lone survivor, for a *nested* fork in the
+        // child to judge "multi-threaded" against the right floor.
+        THREAD_BASELINE.store(1, std::sync::atomic::Ordering::Release);
+        THREAD_BASELINE_SET.store(true, std::sync::atomic::Ordering::Release);
         // gh-110395: a `kqueue` control descriptor is not inherited across
         // `fork(2)`. Close every live kqueue object in the child (before the
         // Python `after_in_child` handlers run) so it observes `kq.closed`,
@@ -581,6 +583,22 @@ fn os_fork(_args: &[Object]) -> Result<Object, RuntimeError> {
         }
     }
     Ok(Object::Int(i64::from(pid)))
+}
+
+/// Mark `fd` as one that a new program doesn't inherit: one call, as
+/// CPython's, where `fcntl` takes two.
+#[cfg(unix)]
+pub(crate) fn close_on_exec(fd: libc::c_int) {
+    // SAFETY: both only change the descriptor's flags; an error changes
+    // nothing.
+    unsafe {
+        if libc::ioctl(fd, libc::FIOCLEX as _) != 0 {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
 }
 
 /// Baseline count of WeavePy *infrastructure* OS threads — the parked
@@ -1349,7 +1367,7 @@ fn os_wait4(args: &[Object]) -> Result<Object, RuntimeError> {
 #[allow(clippy::cast_lossless)]
 fn build_rusage(ru: &libc::rusage) -> Object {
     let tv = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1_000_000.0;
-    Object::new_tuple_array([
+    super::resource_mod::rusage_object(vec![
         Object::Float(tv(ru.ru_utime)),
         Object::Float(tv(ru.ru_stime)),
         Object::Int(ru.ru_maxrss as i64),
@@ -1991,6 +2009,88 @@ pub(super) fn register_at_fork_kw(
     Ok(Object::None)
 }
 
+/// Decode the functions that the after-in-child hooks run, before the fork:
+/// a child that decoded them (as every child would, for the parent never
+/// calls them) wrote to a hundred pages it shares with the parent, each of
+/// which the system copies. The functions are found by the names that the
+/// hooks use, in their modules; one missed is decoded by the child.
+#[cfg(unix)]
+fn ready_child_hooks() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    /// How many hooks there were when this last looked.
+    static READY: AtomicUsize = AtomicUsize::new(0);
+    /// The most functions it prepares.
+    const MOST: usize = 48;
+
+    fn function_of(o: &Object) -> Option<Rc<crate::object::PyFunction>> {
+        match o {
+            Object::Function(f) => Some(f.clone()),
+            Object::BoundMethod(m) => match &m.function {
+                Object::Function(f) => Some(f.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() else {
+        return;
+    };
+    // SAFETY: published by the active builtin call on this thread; nothing
+    // below runs Python code.
+    let interp = unsafe { &*ptr };
+    let mut todo: Vec<Rc<crate::object::PyFunction>> = {
+        let hooks = interp.atfork_handlers.borrow();
+        let n = hooks.after_in_child.len();
+        if READY.swap(n, Ordering::Relaxed) == n {
+            return;
+        }
+        hooks
+            .after_in_child
+            .iter()
+            .filter_map(function_of)
+            .collect()
+    };
+    let mut done = std::collections::HashSet::new();
+    while let Some(f) = todo.pop() {
+        let code = f.code();
+        if done.len() >= MOST || !done.insert(Rc::as_ptr(&code) as usize) {
+            continue;
+        }
+        crate::code_vm_ext(&code);
+        let Ok(globals) = f.globals.try_borrow() else {
+            continue;
+        };
+        let named = |d: &DictData, name: &str| d.get(&DictKey(Object::from_str(name))).cloned();
+        for name in &code.names {
+            match named(&globals, name) {
+                Some(found @ Object::Function(_)) => todo.extend(function_of(&found)),
+                // (`for x in _dangling`, `with _lock:`)
+                Some(Object::Instance(inst)) => {
+                    for special in ["__iter__", "__enter__", "__exit__"] {
+                        let method = inst.cls().lookup(special);
+                        todo.extend(method.as_ref().and_then(function_of));
+                    }
+                }
+                Some(_) => {}
+                // An attribute's: a method of one of the module's classes.
+                None => {
+                    for class in globals.values() {
+                        let Object::Type(class) = class else {
+                            continue;
+                        };
+                        if class.flags.is_builtin {
+                            continue;
+                        }
+                        let method = class.dict.try_borrow().ok().and_then(|d| named(&d, name));
+                        todo.extend(method.as_ref().and_then(function_of));
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 fn run_atfork(phase: AtForkPhase) {
     // `PyOS_BeforeFork`/`PyOS_AfterFork_*` run the *current*
@@ -2012,7 +2112,10 @@ fn run_atfork(phase: AtForkPhase) {
             return;
         }
         for h in handlers {
-            let _ = interp.call_object(h, &[], &[]);
+            if let Err(err) = interp.call_object(h.clone(), &[], &[]) {
+                // As CPython's: reported, and the next hook runs.
+                interp.write_unraisable_msg(&err, &h, &h.repr(), None);
+            }
         }
     }
 }

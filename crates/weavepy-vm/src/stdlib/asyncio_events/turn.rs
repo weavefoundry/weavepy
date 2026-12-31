@@ -150,6 +150,9 @@ enum Kind {
     /// `selectors.KqueueSelector`.
     #[cfg(unix)]
     Kqueue,
+    /// `selectors.EpollSelector`.
+    #[cfg(unix)]
+    Epoll,
 }
 
 type PlacesMemo = std::cell::Cell<Places>;
@@ -818,7 +821,7 @@ mod unix {
     }
 
     /// The selector's class keeps `selectors`' own `select`, over a poll
-    /// object or a kqueue.
+    /// object, an epoll object, or a kqueue.
     fn selector_kind(cls: &TypeObject) -> Option<Kind> {
         let int = |name| match cls.lookup(name) {
             Some(Object::Int(i)) => Some(i),
@@ -828,6 +831,11 @@ mod unix {
             && finds_stock(cls, "select", "_PollLikeSelector.select", "selectors")
         {
             return Some(Kind::Poll(int("_EVENT_READ")?, int("_EVENT_WRITE")?));
+        }
+        if cls.name == "EpollSelector"
+            && finds_stock(cls, "select", "EpollSelector.select", "selectors")
+        {
+            return Some(Kind::Epoll);
         }
         (cls.name == "KqueueSelector"
             && finds_stock(cls, "select", "KqueueSelector.select", "selectors"))
@@ -935,6 +943,10 @@ mod unix {
                     _ => return None,
                 };
                 crate::stdlib::select_mod::kqueue_events(&poller, max, timeout)?
+            }
+            Kind::Epoll => {
+                let max = map.borrow().len().max(1);
+                crate::stdlib::select_mod::epoll_events(&poller, max, timeout)?
             }
             Kind::Loop => return None,
         };

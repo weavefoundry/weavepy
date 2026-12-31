@@ -36,7 +36,9 @@ use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use parking_lot::{Condvar, Mutex, ReentrantMutex};
+use parking_lot::{Condvar, Mutex};
+
+use crate::gil_lock::{GilMutex, GilMutexGuard};
 
 // ---------------------------------------------------------------------------
 // RFC 0025 — drop-in replacements for `std::rc::Rc`, `std::rc::Weak`,
@@ -1483,7 +1485,7 @@ impl<T: ?Sized> GilCell<T> {
                     self.owner.store(me, Ordering::Release);
                     return;
                 }
-                std::thread::yield_now();
+                give_way();
             }
         }
     }
@@ -2054,6 +2056,16 @@ impl<T: ?Sized> Drop for RefMut<'_, T> {
 // ---------------------------------------------------------------------------
 // RFC 0024 — real cross-thread synchronisation primitives.
 // ---------------------------------------------------------------------------
+
+/// Let whoever has the lock go on. (`sched_yield` lasts a whole time slice on
+/// a busy Mac, 10 ms, for which the caller's priority drops.)
+fn give_way() {
+    if cfg!(target_vendor = "apple") {
+        std::thread::sleep(Duration::from_micros(20));
+    } else {
+        std::thread::yield_now();
+    }
+}
 
 /// How long a waiter watches for a lock to come free before it sleeps: about
 /// what falling asleep and being woken take. (Two threads that hand work to
@@ -2887,7 +2899,7 @@ impl RealBarrier {
 /// themselves want to assert "the GIL is held"; using a non-
 /// reentrant mutex would deadlock the second nested acquisition.
 #[derive(Debug)]
-pub struct GilLock(ReentrantMutex<()>);
+pub struct GilLock(GilMutex);
 
 impl Default for GilLock {
     fn default() -> Self {
@@ -2897,14 +2909,14 @@ impl Default for GilLock {
 
 impl GilLock {
     pub fn new() -> Self {
-        Self(ReentrantMutex::new(()))
+        Self(GilMutex::new(()))
     }
 
-    pub fn lock(&self) -> parking_lot::ReentrantMutexGuard<'_, ()> {
+    pub fn lock(&self) -> GilMutexGuard<'_> {
         self.0.lock()
     }
 
-    pub fn try_lock(&self) -> Option<parking_lot::ReentrantMutexGuard<'_, ()>> {
+    pub fn try_lock(&self) -> Option<GilMutexGuard<'_>> {
         self.0.try_lock()
     }
 
@@ -2913,10 +2925,7 @@ impl GilLock {
         self.0.is_owned_by_current_thread()
     }
 
-    pub fn try_lock_for(
-        &self,
-        timeout: std::time::Duration,
-    ) -> Option<parking_lot::ReentrantMutexGuard<'_, ()>> {
+    pub fn try_lock_for(&self, timeout: std::time::Duration) -> Option<GilMutexGuard<'_>> {
         self.0.try_lock_for(timeout)
     }
 }

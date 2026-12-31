@@ -22357,6 +22357,10 @@ pub(crate) fn file_readlines(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::new_list(lines))
 }
 
+/// The smallest write that a `BytesIO` holding nothing else keeps as its
+/// value (see `PyFile::mem_bytes_hold`).
+const HELD_WRITE: usize = 256;
+
 /// `f.write(data)` when the write only appends to a buffer: text or bytes
 /// into a file's buffer that already holds writes, text onto the end of a
 /// `StringIO`, or text to standard output's shared buffer. `None` for
@@ -22371,8 +22375,19 @@ fn file_write_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
             }
             f.stdout_write_pure(s).map(|r| r.map(|()| count()))
         }
-        [Object::File(f), Object::Bytes(b)] => (f.write_bytes_pure(b) || f.mem_bytes_append(b))
-            .then(|| Ok(Object::Int(b.len() as i64))),
+        [Object::File(f), Object::Bytes(b)] => {
+            if !f.write_bytes_pure(b) {
+                if !f.mem_bytes_append(b) {
+                    return None;
+                }
+                // (A whole message in one write, as `multiprocessing` reads
+                // one: what `getvalue()` would copy.)
+                if b.len() >= HELD_WRITE {
+                    f.mem_bytes_hold(b);
+                }
+            }
+            Some(Ok(Object::Int(b.len() as i64)))
+        }
         // (A buffer's bytes, read in place, into a `BytesIO`: the stream's
         // own buffer is refused by the append, which can't borrow it.)
         [Object::File(f), Object::ByteArray(b)] => {

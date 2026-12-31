@@ -2557,6 +2557,7 @@ dependencies = [
  "num-rational",
  "num-traits",
  "parking_lot",
+ "parking_lot_core",
  "pkcs8",
  "regex",
  "regex-automata",

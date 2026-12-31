@@ -12370,6 +12370,45 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 184 (2026-12-30): programs whose threads and processes wait for
+    each other, and servers with many connections. Counting instructions had
+    hidden most of this, because the time went to idle waits, copied pages,
+    and system calls.
+  - Linux has `select.epoll`, which was missing: `selectors` fell back to
+    `poll`, which looks at every connection on every turn of an event loop.
+    One line there and back over `asyncio` streams takes 98 microseconds
+    beside 300 idle connections where it took 448 (CPython: 132), and 102
+    beside 3,000 where it took 3,636 (126).
+  - A thread that waits for the interpreter's lock sleeps at once. The lock
+    spun first with `sched_yield`, which on a busy Mac gives the processor
+    away for 10 milliseconds: beside 20 busy processes, four small jobs in
+    threads take 3 milliseconds where they took 32 (CPython: 147), and four
+    larger ones 43 where they took 102 (128).
+  - `multiprocessing`: a message received is unpickled in place (2,708
+    instructions where it cost 22,680; CPython: 3,105), one of 20 kilobytes
+    isn't copied on its way (39,090; 99,674; 23,445), and a free lock is
+    taken without giving up the interpreter's lock (2,868; 4,797; 1,997). On
+    the Mac, a process that waits for a lock wakes when it's freed, where it
+    looked every half a millisecond.
+  - `os.fork`: the parent decodes the code of the hooks that run in the child
+    before its first fork, where every child decoded it, and copied the pages
+    that this touched (a seventh less of a child's start).
+  - New sockets, and those set not to block, take half the system calls.
+  - Faults fixed: `os.statvfs` was missing, so that `shutil.disk_usage`
+    failed, as did `multiprocessing.Value` and `Array` on Linux; `os.chown`
+    was missing, so that root couldn't unpack a tar archive; `shutil.copy2`
+    of a symbolic link failed on Linux; a signal could land on the JIT's or
+    the memory trimmer's thread and leave the main thread asleep in its call;
+    `time.monotonic` had a clock of its own, which another process couldn't
+    compare with; `os.wait3` and `os.wait4` gave a plain tuple; `os.write`,
+    `socket.send`, and `pickle.loads` took views with gaps; an error in a hook
+    of `os.register_at_fork` wasn't reported; `SemLock.acquire` took any
+    number of arguments; and a negative descriptor was passed on to `poll`.
+  - Tried and left alone: compiling later. Short commands take 1.33 times
+    CPython's time (the geometric mean of 12), and turning the JITs off
+    changes that by less than 1%: their work is on another thread.
+  - Left: a forked child's start takes about twice CPython's, for the pages
+    that it writes to.
   - Batch 183 (2026-12-30): CPython's own tests were timed on both
     interpreters, module by module, to find what's many times slower here.
     What stood out is now within one to three times CPython's cost.

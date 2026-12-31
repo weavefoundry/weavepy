@@ -43,7 +43,9 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, ToSocketAddrs};
 use std::time::Duration;
 
-use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+#[cfg(not(unix))]
+use socket2::{Domain, Protocol, Type};
+use socket2::{SockAddr, Socket};
 
 use crate::error::{
     blocking_io_error, io_error_to_py, os_error, os_error_with_errno, overflow_error,
@@ -1104,12 +1106,7 @@ fn sock_init_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
                 proto = 0;
             }
             (
-                Socket::new(
-                    Domain::from(family),
-                    Type::from(kind),
-                    Some(Protocol::from(proto)),
-                )
-                .map_err(|e| io_error_to_py(&e))?,
+                open_socket(family, kind, proto).map_err(|e| io_error_to_py(&e))?,
                 true,
             )
         }
@@ -1142,8 +1139,8 @@ fn sock_init_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
         (*default_timeout().lock()).map(Duration::from_secs_f64)
     };
     if timeout.is_some() {
-        let _ = inner.set_nonblocking(true);
-        mirror_timeout_sockopts(&inner, timeout);
+        let _ = set_nonblocking(&inner, true);
+        mirror_timeout_sockopts(&inner, None, timeout);
     }
     let state = Rc::new(RefCell::new(SocketState {
         inner: Some(inner),
@@ -1357,7 +1354,7 @@ fn accept_parts(
     // `set_cloexec` is a POSIX (`FD_CLOEXEC`) helper; non-inheritability is
     // handled differently on Windows, so the call is Unix-only.
     #[cfg(unix)]
-    let _ = new_sock.set_cloexec(true);
+    crate::stdlib::os_process::close_on_exec(std::os::unix::io::AsRawFd::as_raw_fd(&new_sock));
     let (family, kind, proto) = {
         let s = state.borrow();
         (s.family, s.kind, s.proto)
@@ -1487,7 +1484,14 @@ fn errno_of_exception(p: &crate::error::PyException) -> Option<i64> {
 /// converter — `str` is *not* bytes-like ("a bytes-like object is required,
 /// not 'str'", testSendtoErrors), and arbitrary buffer exporters work via
 /// `tobytes()`.
-fn send_data_arg(arg: Option<&Object>) -> Result<Vec<u8>, RuntimeError> {
+fn send_data_arg(arg: Option<&Object>) -> Result<std::borrow::Cow<'_, [u8]>, RuntimeError> {
+    // (Read where they lie when nothing can change them meanwhile.)
+    if let Some(bytes) = arg.and_then(super::os::fixed_bytes) {
+        return Ok(std::borrow::Cow::Borrowed(bytes));
+    }
+    if let Some(data) = arg {
+        data.check_simple_buffer()?;
+    }
     match arg {
         Some(Object::Str(_)) | Some(Object::WStr(_)) => Err(type_error(
             "a bytes-like object is required, not 'str'".to_string(),
@@ -1496,6 +1500,7 @@ fn send_data_arg(arg: Option<&Object>) -> Result<Vec<u8>, RuntimeError> {
             .ok()
             .filter(|_| !matches!(o, Object::Str(_)))
             .or_else(|| buffer_protocol_bytes(o))
+            .map(std::borrow::Cow::Owned)
             .ok_or_else(|| {
                 type_error(format!(
                     "a bytes-like object is required, not '{}'",
@@ -1611,13 +1616,13 @@ fn sock_recv(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(Object::Int(_)) => return Err(value_error("negative buffersize in recv")),
         _ => return Err(type_error("recv: bufsize must be int")),
     };
-    let mut buf: Vec<std::mem::MaybeUninit<u8>> = vec![std::mem::MaybeUninit::uninit(); bufsize];
-    let n = blocking_socket_io(&state, POLL_IN, |sock| sock.recv(&mut buf))?;
-    let initialised: Vec<u8> = buf[..n]
-        .iter()
-        .map(|m| unsafe { m.assume_init() })
-        .collect();
-    Ok(Object::new_bytes(initialised))
+    Object::bytes_read_with(bufsize, |ptr| {
+        // SAFETY: there is room for `bufsize` bytes at `ptr`.
+        let buf = unsafe {
+            std::slice::from_raw_parts_mut(ptr.cast::<std::mem::MaybeUninit<u8>>(), bufsize)
+        };
+        blocking_socket_io(&state, POLL_IN, |sock| sock.recv(buf))
+    })
 }
 
 fn sock_recv_into(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -1647,8 +1652,10 @@ fn sock_recv_into(args: &[Object]) -> Result<Object, RuntimeError> {
     let n = blocking_socket_io(&state, POLL_IN, |sock| sock.recv(&mut buf))?;
     {
         let mut bytes = dst.borrow_mut();
-        for i in 0..n {
-            bytes[start + i] = unsafe { buf[i].assume_init() };
+        let into = &mut bytes[start..start + n];
+        // SAFETY: the call wrote the first `n` bytes of `buf`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(buf.as_ptr().cast::<u8>(), into.as_mut_ptr(), n);
         }
     }
     Ok(Object::Int(n as i64))
@@ -1661,15 +1668,15 @@ fn sock_recvfrom(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(Object::Int(_)) => return Err(value_error("negative buffersize in recvfrom")),
         _ => return Err(type_error("recvfrom: bufsize must be int")),
     };
-    let mut buf = vec![std::mem::MaybeUninit::<u8>::uninit(); bufsize];
-    let (n, addr) = blocking_socket_io(&state, POLL_IN, |sock| sock.recv_from(&mut buf))?;
-    let initialised: Vec<u8> = buf[..n]
-        .iter()
-        .map(|m| unsafe { m.assume_init() })
-        .collect();
+    let mut buf = Vec::<u8>::with_capacity(bufsize);
+    let (n, addr) = blocking_socket_io(&state, POLL_IN, |sock| {
+        sock.recv_from(&mut buf.spare_capacity_mut()[..bufsize])
+    })?;
+    // SAFETY: the call wrote the first `n` bytes.
+    unsafe { buf.set_len(n) };
     let family = state.borrow().family;
     Ok(Object::new_tuple_array([
-        Object::new_bytes(initialised),
+        Object::new_bytes(buf),
         sockaddr_to_tuple(&addr, family),
     ]))
 }
@@ -1701,8 +1708,10 @@ fn sock_recvfrom_into(args: &[Object]) -> Result<Object, RuntimeError> {
     let (n, addr) = blocking_socket_io(&state, POLL_IN, |sock| sock.recv_from(&mut buf))?;
     {
         let mut bytes = dst.borrow_mut();
-        for i in 0..n {
-            bytes[start + i] = unsafe { buf[i].assume_init() };
+        let into = &mut bytes[start..start + n];
+        // SAFETY: the call wrote the first `n` bytes of `buf`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(buf.as_ptr().cast::<u8>(), into.as_mut_ptr(), n);
         }
     }
     let family = state.borrow().family;
@@ -2272,17 +2281,74 @@ fn cmsg_data_bytes(obj: &Object) -> Result<Vec<u8>, RuntimeError> {
 /// `O_NONBLOCK` the kernel never consults `SO_*TIMEO`, so this is
 /// invisible to socket semantics. Failures (macOS EINVAL on a
 /// peer-closed AF_UNIX socket) are ignored.
-fn mirror_timeout_sockopts(sock: &Socket, timeout: Option<Duration>) {
+///
+/// `before` is the timeout that the socket had: on Unix the options are
+/// cleared only where some socket of the process may have set them (two
+/// system calls for each socket made otherwise, an event loop's every one).
+fn mirror_timeout_sockopts(sock: &Socket, before: Option<Duration>, timeout: Option<Duration>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    /// Whether any socket had a timeout for its options to mirror.
+    static MIRRORED: AtomicBool = AtomicBool::new(false);
     let d = match timeout {
         Some(d) if !d.is_zero() => Some(d),
         _ => None,
     };
+    if d.is_some() {
+        MIRRORED.store(true, Ordering::Relaxed);
+    } else if cfg!(unix) && before.is_none_or(|t| t.is_zero()) && !MIRRORED.load(Ordering::Relaxed)
+    {
+        return;
+    }
     let _ = sock.set_read_timeout(d);
     // (Windows can't be asked whether a socket blocks: `_ssl` tells one that
     // doesn't by a timeout for writes alone.)
     #[cfg(windows)]
     let d = d.or(timeout.map(|_| Duration::from_millis(1)));
     let _ = sock.set_write_timeout(d);
+}
+
+/// `socket(2)`, not inherited by new programs. (`socket2`'s also sets
+/// `SO_NOSIGPIPE` on Apple's systems, which CPython leaves alone: the
+/// process ignores `SIGPIPE`.)
+#[cfg(unix)]
+fn open_socket(family: i32, kind: i32, proto: i32) -> std::io::Result<Socket> {
+    use std::os::unix::io::FromRawFd;
+    #[cfg(target_os = "linux")]
+    let kind = kind | libc::SOCK_CLOEXEC;
+    // SAFETY: takes no pointers.
+    let fd = unsafe { libc::socket(family, kind, proto) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[cfg(not(target_os = "linux"))]
+    crate::stdlib::os_process::close_on_exec(fd);
+    // SAFETY: a fresh descriptor that nothing else owns.
+    Ok(unsafe { Socket::from_raw_fd(fd) })
+}
+
+#[cfg(not(unix))]
+fn open_socket(family: i32, kind: i32, proto: i32) -> std::io::Result<Socket> {
+    Socket::new(
+        Domain::from(family),
+        Type::from(kind),
+        Some(Protocol::from(proto)),
+    )
+}
+
+/// `O_NONBLOCK` on or off: one call, as CPython's, where `fcntl` takes two.
+fn set_nonblocking(sock: &Socket, on: bool) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut on = libc::c_int::from(on);
+        // SAFETY: `FIONBIO` reads one `int`.
+        if unsafe { libc::ioctl(sock.as_raw_fd(), libc::FIONBIO as _, &raw mut on) } == 0 {
+            return Ok(());
+        }
+        Err(std::io::Error::last_os_error())
+    }
+    #[cfg(not(unix))]
+    sock.set_nonblocking(on)
 }
 
 fn sock_setblocking(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -2295,9 +2361,8 @@ fn sock_setblocking(args: &[Object]) -> Result<Object, RuntimeError> {
     {
         let s_borrow = state.borrow();
         let sock = s_borrow.inner.as_ref().ok_or_else(closed_socket_error)?;
-        sock.set_nonblocking(!flag)
-            .map_err(|e| io_error_to_py(&e))?;
-        mirror_timeout_sockopts(sock, (!flag).then_some(Duration::ZERO));
+        set_nonblocking(sock, !flag).map_err(|e| io_error_to_py(&e))?;
+        mirror_timeout_sockopts(sock, s_borrow.timeout, (!flag).then_some(Duration::ZERO));
     }
     {
         let mut s = state.borrow_mut();
@@ -2353,9 +2418,8 @@ fn sock_settimeout(args: &[Object]) -> Result<Object, RuntimeError> {
     {
         let s_borrow = state.borrow();
         let sock = s_borrow.inner.as_ref().ok_or_else(closed_socket_error)?;
-        sock.set_nonblocking(timeout.is_some())
-            .map_err(|e| io_error_to_py(&e))?;
-        mirror_timeout_sockopts(sock, timeout);
+        set_nonblocking(sock, timeout.is_some()).map_err(|e| io_error_to_py(&e))?;
+        mirror_timeout_sockopts(sock, s_borrow.timeout, timeout);
     }
     {
         let mut s = state.borrow_mut();
@@ -4504,16 +4568,22 @@ fn plain_sock_type(kind: i32) -> i32 {
 fn unix_socketpair(family: i32, sock_type: i32, proto: i32) -> Result<Object, RuntimeError> {
     use std::os::unix::io::FromRawFd;
     let mut fds = [0 as libc::c_int; 2];
-    let rc = unsafe { libc::socketpair(family, sock_type, proto, fds.as_mut_ptr()) };
+    // PEP 446: like every descriptor Python creates, the pair is
+    // non-inheritable (InheritanceTest.test_socketpair); on Linux from the
+    // start.
+    #[cfg(target_os = "linux")]
+    let asked = sock_type | libc::SOCK_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let asked = sock_type;
+    let rc = unsafe { libc::socketpair(family, asked, proto, fds.as_mut_ptr()) };
     if rc != 0 {
         return Err(io_error_to_py(&std::io::Error::last_os_error()));
     }
     let make = |fd: libc::c_int| -> Object {
         // SAFETY: `fd` is a fresh, owned descriptor from `socketpair(2)`.
         let sock = unsafe { Socket::from_raw_fd(fd) };
-        // PEP 446: like every descriptor Python creates, the pair is
-        // non-inheritable (InheritanceTest.test_socketpair).
-        let _ = sock.set_cloexec(true);
+        #[cfg(not(target_os = "linux"))]
+        crate::stdlib::os_process::close_on_exec(fd);
         let state = Rc::new(RefCell::new(SocketState {
             inner: Some(sock),
             family,

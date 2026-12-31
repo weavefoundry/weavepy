@@ -69,6 +69,7 @@ pub mod frozen_table;
 pub mod gc_trace;
 mod gen_fast;
 pub mod gil;
+pub mod gil_lock;
 pub mod hot_filter;
 pub mod hot_gates;
 pub mod import;
@@ -121745,7 +121746,7 @@ pub(crate) fn compact_generator_frame(gen: &PyGenerator) {
 }
 
 #[inline]
-fn code_vm_ext(code: &CodeObject) -> Option<&CodeConstObjects> {
+pub(crate) fn code_vm_ext(code: &CodeObject) -> Option<&CodeConstObjects> {
     // The warm read — one acquire load of the cached thin pointer — is
     // what the dispatch loop pays per activation, so the table's
     // construction lives out of line: inlining it here cost 4-7% on

@@ -348,7 +348,7 @@ const TIMEOUT_MAX_SECS: f64 = 9_223_372_036.0;
 /// The hidden slot a lock instance lays out: its keeper (see [`keeper`]).
 const LOCK_SLOT: &str = "__wp_lock__";
 
-fn lock_layout() -> &'static crate::shared_value::SharedSlice<DictKey> {
+pub(crate) fn lock_layout() -> &'static crate::shared_value::SharedSlice<DictKey> {
     static LAYOUT: OnceLock<crate::shared_value::SharedSlice<DictKey>> = OnceLock::new();
     LAYOUT.get_or_init(|| vec![crate::types::slot_key(LOCK_SLOT)].into())
 }
@@ -361,7 +361,7 @@ static RLOCK_KEEPER: &str = "_thread.RLock state";
 /// The builtin that owns a lock instance's native lock: called, it
 /// answers the lock's address. It lives only in the instance's hidden
 /// slot, which no attribute access reaches.
-fn keeper<T: Send + Sync + 'static>(name: &'static str, lock: Arc<T>) -> Object {
+pub(crate) fn keeper<T: Send + Sync + 'static>(name: &'static str, lock: Arc<T>) -> Object {
     let addr = Arc::as_ptr(&lock) as usize;
     Object::Builtin(Rc::new(BuiltinFn {
         name,
@@ -377,7 +377,7 @@ fn keeper<T: Send + Sync + 'static>(name: &'static str, lock: Arc<T>) -> Object 
 /// The native lock of `obj`, an instance whose hidden slot holds a keeper
 /// named `name`. The instance never lets go of its keeper (no attribute
 /// access reaches the slot), so the lock lives as long as `obj` does.
-fn held<'a, T: 'static>(obj: &'a Object, name: &'static str) -> Option<&'a T> {
+pub(crate) fn held<'a, T: 'static>(obj: &'a Object, name: &'static str) -> Option<&'a T> {
     let Object::Instance(inst) = obj else {
         return None;
     };
@@ -435,7 +435,10 @@ fn rlock_of<'a>(args: &'a [Object], method: &str) -> Result<&'a RealRLock, Runti
 }
 
 /// A type-level lock method.
-fn lock_method(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeError>) -> Object {
+pub(crate) fn lock_method(
+    name: &'static str,
+    body: fn(&[Object]) -> Result<Object, RuntimeError>,
+) -> Object {
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: true,
@@ -445,7 +448,7 @@ fn lock_method(name: &'static str, body: fn(&[Object]) -> Result<Object, Runtime
 }
 
 /// A type-level lock method that takes keywords.
-fn lock_method_kw(
+pub(crate) fn lock_method_kw(
     name: &'static str,
     body: fn(&[Object], &[(String, Object)]) -> Result<Object, RuntimeError>,
 ) -> Object {

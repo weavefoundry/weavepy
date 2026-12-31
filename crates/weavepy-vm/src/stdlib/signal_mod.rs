@@ -299,6 +299,23 @@ pub fn block_async_signals_current_thread() {
     }
 }
 
+/// Block the asynchronous signals on the calling thread, one of the
+/// runtime's own helpers (the compiler's, say): a signal that the kernel
+/// handed to it would set the flag, but leave the program's thread asleep in
+/// the call that the signal should have interrupted.
+#[cfg(unix)]
+pub fn keep_signals_off_this_thread() {
+    // SAFETY: `set` is filled in before it is read.
+    unsafe {
+        let set = async_signal_set();
+        libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, std::ptr::null_mut());
+    }
+}
+
+/// No-op on non-Unix targets.
+#[cfg(not(unix))]
+pub fn keep_signals_off_this_thread() {}
+
 /// Restore the process's inherited signal mask on the calling thread — the
 /// counterpart of [`block_async_signals_current_thread`]. The VM thread calls
 /// this at startup so it becomes the deterministic delivery target for every

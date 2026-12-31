@@ -283,6 +283,7 @@ fn rest(at: u64, events: usize) {
         .name("weavepy-trim".into())
         .stack_size(64 << 10)
         .spawn(move || {
+            weavepy::vm::stdlib::signal_mod::keep_signals_off_this_thread();
             if STATE.load(Ordering::Acquire) != READY
                 || sys::traced()
                 || BUSY.swap(true, Ordering::Acquire)

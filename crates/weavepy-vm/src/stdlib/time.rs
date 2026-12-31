@@ -8,9 +8,8 @@
 
 use crate::sync::Rc;
 use crate::sync::RefCell;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[cfg(not(unix))]
 #[cfg(not(unix))]
 use chrono::Local;
 use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
@@ -19,23 +18,82 @@ use crate::error::{type_error, RuntimeError};
 use crate::import::ModuleCache;
 use crate::object::{BuiltinFn, DictData, DictKey, Object, PyModule};
 
-/// Process-wide origin of `time.monotonic()` / `time.perf_counter()`.
-/// One clock for every thread: a per-thread origin made readings from
-/// two threads disagree by however long the second thread's first call
-/// came after the first's (a `threading.Thread` started 200 ms in read
-/// ~0 where the main thread read ~0.2), which breaks every cross-thread
-/// deadline (`Condition.wait(timeout)` bookkeeping, `queue.Queue.get`,
-/// `concurrent.futures.wait`) and any elapsed-time comparison across
-/// threads. CPython reads one `mach_absolute_time()`/`CLOCK_MONOTONIC`.
-static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+/// The clock of `time.monotonic()` and `time.perf_counter()`, in
+/// nanoseconds: the system's own reading, as CPython's is, so that readings
+/// of two threads or two processes compare, and a program's first one is
+/// far from zero (`monotonic() - 0 > interval` holds). Read as directly as
+/// the system lets it be: `clock_gettime` (which `Instant` calls) costs a
+/// third more than `mach_absolute_time` does.
+#[cfg(target_vendor = "apple")]
+#[allow(deprecated)]
+fn monotonic_nanos() -> i64 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    // The clock's ticks to nanoseconds: the numerator in the high half, the
+    // denominator in the low one, 0 until they're asked for.
+    static SCALE: AtomicU64 = AtomicU64::new(0);
+    #[cold]
+    fn scale() -> u64 {
+        let mut info = libc::mach_timebase_info { numer: 1, denom: 1 };
+        // SAFETY: fills in the struct it's given.
+        let failed = unsafe { libc::mach_timebase_info(&raw mut info) } != 0;
+        let packed = if failed || info.denom == 0 {
+            (1 << 32) | 1
+        } else {
+            (u64::from(info.numer) << 32) | u64::from(info.denom)
+        };
+        SCALE.store(packed, Relaxed);
+        packed
+    }
+    // SAFETY: reads a clock.
+    let ticks = unsafe { libc::mach_absolute_time() };
+    let scale = match SCALE.load(Relaxed) {
+        0 => scale(),
+        known => known,
+    };
+    let (numer, denom) = (scale >> 32, scale & 0xffff_ffff);
+    if numer == denom {
+        return ticks as i64;
+    }
+    (ticks / denom * numer + ticks % denom * numer / denom) as i64
+}
 
-fn monotonic_elapsed() -> Duration {
-    EPOCH.get_or_init(Instant::now).elapsed()
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn monotonic_nanos() -> i64 {
+    cpu_clock_ns(libc::CLOCK_MONOTONIC)
+}
+
+#[cfg(windows)]
+fn monotonic_nanos() -> i64 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn QueryPerformanceCounter(count: *mut i64) -> i32;
+        fn QueryPerformanceFrequency(frequency: *mut i64) -> i32;
+    }
+    static FREQUENCY: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let frequency = *FREQUENCY.get_or_init(|| {
+        let mut n = 0;
+        // SAFETY: fills in the number it's given (it can't fail since
+        // Windows XP).
+        unsafe { QueryPerformanceFrequency(&raw mut n) };
+        n.max(1)
+    });
+    let mut ticks = 0;
+    // SAFETY: as above.
+    unsafe { QueryPerformanceCounter(&raw mut ticks) };
+    let nanos = i128::from(ticks) * 1_000_000_000 / i128::from(frequency);
+    nanos as i64
+}
+
+#[cfg(not(any(unix, windows)))]
+fn monotonic_nanos() -> i64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = EPOCH.get_or_init(std::time::Instant::now);
+    start.elapsed().as_nanos() as i64
 }
 
 /// `time.monotonic()`'s value.
 pub(crate) fn monotonic_secs() -> f64 {
-    monotonic_elapsed().as_secs_f64()
+    monotonic_nanos() as f64 / 1e9
 }
 
 /// Whether `f` is `time.monotonic` itself.
@@ -461,7 +519,16 @@ fn time_get_clock_info(args: &[Object]) -> Result<Object, RuntimeError> {
         _ => return Err(type_error("get_clock_info() argument must be a str")),
     };
     let (implementation, monotonic, adjustable) = match name.as_str() {
-        "monotonic" | "perf_counter" => ("mach_absolute_time()", true, false),
+        "monotonic" | "perf_counter" => {
+            let clock = if cfg!(target_vendor = "apple") {
+                "mach_absolute_time()"
+            } else if cfg!(windows) {
+                "QueryPerformanceCounter()"
+            } else {
+                "clock_gettime(CLOCK_MONOTONIC)"
+            };
+            (clock, true, false)
+        }
         "time" => ("clock_gettime(CLOCK_REALTIME)", false, true),
         "process_time" => ("clock_gettime(CLOCK_PROCESS_CPUTIME_ID)", true, false),
         "thread_time" => ("clock_gettime(CLOCK_THREAD_CPUTIME_ID)", true, false),
@@ -509,16 +576,15 @@ fn time_get_clock_info(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn time_monotonic(_args: &[Object]) -> Result<Object, RuntimeError> {
-    let elapsed = monotonic_elapsed();
-    Ok(Object::Float(elapsed.as_secs_f64()))
+    Ok(Object::Float(monotonic_secs()))
 }
 
 fn time_monotonic_ns(_args: &[Object]) -> Result<Object, RuntimeError> {
-    let elapsed = monotonic_elapsed();
-    Ok(Object::Int(elapsed.as_nanos() as i64))
+    Ok(Object::Int(monotonic_nanos()))
 }
 
-/// CPU time consumed, in nanoseconds, from the requested POSIX clock.
+/// The requested POSIX clock's reading (CPU time consumed, or the
+/// monotonic clock), in nanoseconds.
 /// Non-Unix targets fall back to the monotonic wall clock (the closest
 /// available upper bound; the Windows CI lane only runs the Rust tests).
 #[cfg(unix)]
@@ -541,7 +607,7 @@ fn process_time_ns_value() -> i64 {
     }
     #[cfg(not(unix))]
     {
-        monotonic_elapsed().as_nanos() as i64
+        monotonic_nanos()
     }
 }
 
@@ -552,7 +618,7 @@ fn thread_time_ns_value() -> i64 {
     }
     #[cfg(not(unix))]
     {
-        monotonic_elapsed().as_nanos() as i64
+        monotonic_nanos()
     }
 }
 
