@@ -58,7 +58,9 @@ requirements = "six"
 probe = "probes/six_probe.py"
 
 [packages.attrs]
-requirements = "attrs"
+# Pinned to the version whose tests the row runs (`source` below): a newer
+# attrs drops names that these tests import (26.2.0 did).
+requirements = "attrs==26.1.0"
 probe = "probes/attrs_probe.py"
 
 [packages.attrs.selftest]
@@ -130,7 +132,8 @@ deselect = [
 timeout_seconds = 1200
 
 [packages.jinja2]
-requirements = "jinja2 markupsafe"
+# Pinned to the version whose tests the row runs.
+requirements = "jinja2==3.1.6 markupsafe"
 probe = "probes/jinja2_probe.py"
 
 [packages.jinja2.selftest]
