@@ -119,8 +119,7 @@ except ImportError:
 if _HAVE_NATIVE:
     _islice_core = _n.islice_core
     _repeat_core = _n.repeat_core
-    _tee_core = _n.tee_core
-    _tee_native = getattr(_n, "tee_native", None)
+    _tee_native = _n.tee_native
     _count_core = _n.count_core
     _cycle_core = _n.cycle_core
     _chain_core = _n.chain_core
@@ -726,7 +725,6 @@ else:
 
     _islice_core = _PyIsliceCore
     _repeat_core = _PyRepeatCore
-    _tee_core = _PyTeeCore
     _count_core = _PyCountCore
     _cycle_core = _PyCycleCore
     _chain_core = _PyChainCore
@@ -1988,73 +1986,62 @@ class batched:
 # tee
 # ---------------------------------------------------------------------------
 
-class _tee_dataobject:
-    """Data container shared by the branches of one ``tee()`` call.
+if _HAVE_NATIVE:
+    class _tee_dataobject:
+        """teedataobject(iterable, values, next, /)
+--
 
-    Pickling two branches of the same tee in one dump must reconnect
-    them to a single shared buffer on load — sharing happens through
-    this object (pickle's memo deduplicates it), like CPython's
-    ``itertools._tee_dataobject``.
-    """
+Data container common to multiple tee objects."""
 
-    def __init__(self, source):
-        self.source = source
-        self.buffer = []
-        self.busy = False
+    # (The branches of a `tee` are native adapters over a chain of blocks of
+    # items, each let go once every branch has passed it.)
+    class _tee:
+        """Iterator wrapped to make it copyable."""
 
-    def __reduce__(self):
-        _pickle_deprecated()
-        return (_tee_dataobject_reconstruct, (self.source, self.buffer))
+        def __new__(cls, iterable, /):
+            return _tee_native(iterable, 1, _tee, _tee_dataobject)[0]
 
+        __iter__ = _n._iter_self
+        __next__ = _n._core_next
+        __copy__ = _n.tee_copy
+else:
+    class _tee_dataobject:
+        """Data container common to multiple tee objects."""
 
-def _tee_dataobject_reconstruct(source, buffer):
-    data = _tee_dataobject(source)
-    data.buffer = buffer
-    return data
+        def __init__(self, source):
+            self.source = source
+            self.buffer = []
+            self.busy = False
 
+    class _tee:
+        """Iterator wrapped to make it copyable."""
 
-class _tee:
-    """Iterator wrapped to make it copyable."""
+        def __new__(cls, iterable, /):
+            it = iter(iterable)
+            self = object.__new__(cls)
+            if isinstance(it, _tee):
+                self._core = _PyTeeCore(*it._core.state())
+            else:
+                self._core = _PyTeeCore(_tee_dataobject(it), 0)
+            return self
 
-    def __new__(cls, iterable):
-        if isinstance(iterable, _tee):
-            return iterable.__copy__()
-        self = object.__new__(cls)
-        self._data = _tee_dataobject(iter(iterable))
-        self._core = _tee_core(self._data, 0)
-        return self
+        def __iter__(self):
+            return self
 
-    @classmethod
-    def _from_data(cls, data, index):
-        self = object.__new__(cls)
-        self._data = data
-        self._core = _tee_core(data, index)
-        return self
+        def __next__(self):
+            return next(self._core)
 
-    def __iter__(self):
-        return self
+        def __copy__(self):
+            return type(self)(self)
 
-    def __next__(self):
-        return next(self._core)
-
-    def __copy__(self):
-        data, index = _core_state(self._core)
-        return type(self)._from_data(data, index)
-
-    def __reduce__(self):
-        _pickle_deprecated()
-        data, index = _core_state(self._core)
-        return (type(self), ((),), (data, index))
-
-    def __setstate__(self, state):
-        _pickle_deprecated()
-        if not (isinstance(state, tuple) and len(state) == 2):
-            raise TypeError("state is not a 2-tuple")
-        data, index = state
-        if not isinstance(data, _tee_dataobject):
-            raise TypeError("state is not a _tee_dataobject")
-        self._data = data
-        self._core = _tee_core(data, _as_int(index))
+    def _tee_native(iterable, n, tee_cls, data_cls):
+        n = _as_int(n)
+        if n < 0:
+            raise ValueError("n must be >= 0")
+        if n == 0:
+            return ()
+        first = tee_cls(iterable)
+        return (first, *[tee_cls(first) for _ in range(n - 1)])
 
 
 # The exact classes above build native adapters when called (WeavePy's
@@ -2071,38 +2058,15 @@ if _HAVE_NATIVE and hasattr(_n, "_core_next"):
                   "dropwhile", "takewhile", "filterfalse", "starmap", "groupby",
                   "_grouper", "islice", "pairwise", "zip_longest", "product",
                   "permutations", "combinations", "combinations_with_replacement",
-                  "batched", "_tee"):
+                  "batched"):
         _cls = globals().get(_name)
         _f = getattr(_cls, "__dict__", {}).get("__next__")
         _c = getattr(_f, "__code__", None)
         if _c is not None and _c.co_names == ("next", "_core"):
             _cls.__next__ = _n._core_next
     del _name, _cls, _f, _c
-    # (`_tee` instances are their own iterators, natively.)
-    if hasattr(_n, "_iter_self"):
-        _tee.__iter__ = _n._iter_self
 
 
-def tee(iterable, n=2):
-    """tee(iterable, n=2) --> tuple of n independent iterators."""
-    # (Branches over a fresh shared buffer, built natively; a tee's own
-    # copies and any other shape are made by `_tee_general`, whose loop
-    # kept here would hold this body back from compiling.)
-    if _HAVE_NATIVE and _tee_native is not None:
-        result = _tee_native(iterable, n, _tee, _tee_dataobject)
-        if result is not None:
-            return result
-    return _tee_general(iterable, n)
-
-
-def _tee_general(iterable, n):
-    n = _as_int(n)
-    if n < 0:
-        raise ValueError("n must be >= 0")
-    if n == 0:
-        return ()
-    first = _tee(iterable)
-    result = [first]
-    for _ in range(n - 1):
-        result.append(_tee(first))
-    return tuple(result)
+def tee(iterable, n=2, /):
+    """Returns a tuple of n independent iterators."""
+    return _tee_native(iterable, n, _tee, _tee_dataobject)

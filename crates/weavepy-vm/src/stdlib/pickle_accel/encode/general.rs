@@ -1,7 +1,7 @@
 //! The pickler for what the speculative encoder declines: objects whose
 //! reduction runs Python code (`__reduce_ex__`, `__getstate__`, a
 //! `dispatch_table` entry), functions and classes by name, sets, and
-//! cycles, at protocols 4 and 5.
+//! cycles, at every protocol.
 //!
 //! This follows `Modules/_pickle.c`: one recursive `save` that writes as it
 //! goes and calls the interpreter where the C pickler calls Python. Once it
@@ -129,10 +129,11 @@ struct General<'a, 'c> {
     buffer_class: Option<Option<Object>>,
 }
 
-/// `value`'s protocol-`protocol` pickle (4 or 5), running whatever code its
+/// `value`'s protocol-`protocol` pickle, running whatever code its
 /// reduction does, and with `export` the values it memoized, as
 /// [`super::encode_for`] gives them; `table` is a pickler's own dispatch
-/// table, and `prior` its memo so far. `Err` holds what the pickler raises.
+/// table, and `prior` its memo so far. `Err` holds what the pickler raises;
+/// `None` leaves the pickle to the Python pickler, before any code has run.
 pub(in crate::stdlib::pickle_accel) fn encode_general(
     interp: &mut Interpreter,
     value: &Object,
@@ -142,13 +143,26 @@ pub(in crate::stdlib::pickle_accel) fn encode_general(
     export: bool,
     table: Option<Rc<RefCell<DictData>>>,
     prior: Option<Kept>,
-) -> Result<Encoded, RuntimeError> {
+) -> Result<Option<Encoded>, RuntimeError> {
+    // (What the protocols for Python 2 write by, when it isn't as made.)
+    if protocol < 3
+        && (resolved.encode.is_none()
+            || resolved.reverse.is_none()
+            || (protocol < 2 && resolved.reconstructor.is_none()))
+    {
+        return Ok(None);
+    }
+    let legacy = protocol < 4;
     let keeps = prior.is_some();
     let prior = prior.unwrap_or_default();
     let modules = resolved.modules.clone();
     let mut general = General {
         enc: Encoder {
-            writer: Framer::default(),
+            writer: Framer {
+                output: Vec::new(),
+                frame_start: legacy.then_some(super::UNFRAMED),
+                legacy,
+            },
             protocol,
             fix_imports,
             memo: prior.memo,
@@ -172,7 +186,9 @@ pub(in crate::stdlib::pickle_accel) fn encode_general(
         plans: FxHashMap::default(),
         buffer_class: None,
     };
-    written(extend(&mut general.enc.writer.output, &[0x80, protocol]))?;
+    if protocol >= 2 {
+        written(extend(&mut general.enc.writer.output, &[0x80, protocol]))?;
+    }
     general.save(value)?;
     written(general.enc.writer.write(b"."))?;
     general.enc.writer.commit(true);
@@ -182,7 +198,7 @@ pub(in crate::stdlib::pickle_accel) fn encode_general(
         memo: std::mem::take(&mut general.enc.memo),
         anonymous: general.enc.anonymous,
     });
-    Ok((general.enc.writer.output, memo, kept))
+    Ok(Some((general.enc.writer.output, memo, kept)))
 }
 
 impl General<'_, '_> {
@@ -198,6 +214,40 @@ impl General<'_, '_> {
         pickle_error(&self.modules, "PicklingError", message)
     }
 
+    /// A value that holds no others, as the speculative encoder writes it.
+    #[inline]
+    fn save_leaf(&mut self, value: &Object) -> Done {
+        if self.enc.protocol < 4 {
+            self.leaf_fits(value)?;
+            if let (Object::Long(number), true) = (value, self.enc.protocol < 2) {
+                if number.bits() > 14_000 {
+                    // (Its `repr` raises past the limit on digits.)
+                    let digits = self.interp.repr_object(value)?;
+                    return self.write(format!("L{digits}L\n").as_bytes());
+                }
+            }
+        }
+        written(self.enc.save(value, 0))
+    }
+
+    /// Protocols below 4 have no eight-byte lengths.
+    fn leaf_fits(&self, value: &Object) -> Done {
+        let (kind, length, needed) = match value {
+            Object::Str(text) => ("string", text.len(), 4),
+            Object::Bytes(data) if self.enc.protocol == 3 => ("bytes object", data.len(), 4),
+            _ => return Ok(()),
+        };
+        if self.enc.protocol == 0 || u32::try_from(length).is_ok() {
+            return Ok(());
+        }
+        Err(raised(
+            "OverflowError",
+            format!(
+                "serializing a {kind} larger than 4 GiB requires pickle protocol {needed} or higher"
+            ),
+        ))
+    }
+
     fn save(&mut self, value: &Object) -> Done {
         match value {
             Object::None
@@ -206,12 +256,12 @@ impl General<'_, '_> {
             | Object::Long(_)
             | Object::Float(_)
             | Object::Str(_)
-            | Object::Bytes(_) => return written(self.enc.save(value, 0)),
+            | Object::Bytes(_) => return self.save_leaf(value),
             _ => {}
         }
         self.enc.writer.commit(false);
         if matches!(value, Object::Tuple(items) if items.is_empty()) {
-            return self.write(b")");
+            return self.write(if self.enc.protocol == 0 { b"(t" } else { b")" });
         }
         if let Some(index) = self.enc.memo.get(identity(value)) {
             return written(self.enc.get(index));
@@ -232,9 +282,25 @@ impl General<'_, '_> {
         match value {
             Object::List(items) => self.save_list(value, items),
             Object::Dict(items) => {
-                self.write(b"}")?;
+                self.write(if self.enc.protocol == 0 { b"(d" } else { b"}" })?;
                 self.memoize(value)?;
                 self.save_dict_items(value, items)
+            }
+            Object::Set(_) | Object::FrozenSet(_) if self.enc.protocol < 4 => {
+                // `set(items)`, with a list of them.
+                let (kind, items): (_, Vec<Object>) = match value {
+                    Object::FrozenSet(items) => (
+                        &builtin_types().frozenset_,
+                        items.iter().map(|k| k.0.clone()).collect(),
+                    ),
+                    Object::Set(items) => (
+                        &builtin_types().set_,
+                        items.borrow().iter().map(|k| k.0.clone()).collect(),
+                    ),
+                    _ => unreachable!(),
+                };
+                let args = Object::new_tuple(vec![Object::new_list(items)]);
+                self.save_reduce(&[Object::Type(kind.clone()), args], value)
             }
             Object::Tuple(items) => self.save_tuple(value, items),
             Object::Set(items) => {
@@ -268,6 +334,25 @@ impl General<'_, '_> {
                     vec![Object::new_bytes(&data)]
                 };
                 self.save_reduce(&[kind, Object::new_tuple(args)], value)
+            }
+            Object::WStr(points) if self.enc.protocol == 0 => {
+                // (As [`Framer::raw_unicode`], a surrogate escaped.)
+                let mut text = String::from("V");
+                for &point in points.iter() {
+                    match char::from_u32(point) {
+                        Some(ch)
+                            if point < 256 && !matches!(ch, '\\' | '\0' | '\n' | '\r' | '\x1a') =>
+                        {
+                            text.push(ch);
+                        }
+                        _ if point >= 0x1_0000 => text.push_str(&format!("\\U{point:08x}")),
+                        _ => text.push_str(&format!("\\u{point:04x}")),
+                    }
+                }
+                text.push('\n');
+                let text: Vec<u8> = text.chars().map(|ch| ch as u8).collect();
+                self.write(&text)?;
+                self.memoize(value)
             }
             Object::WStr(points) => {
                 // UTF-8 with the surrogates passed.
@@ -320,7 +405,7 @@ impl General<'_, '_> {
     }
 
     fn save_tuple(&mut self, value: &Object, items: &[Object]) -> Done {
-        let short = items.len() <= 3;
+        let short = items.len() <= 3 && self.enc.protocol >= 2;
         if !short {
             self.write(b"(")?;
         }
@@ -334,16 +419,19 @@ impl General<'_, '_> {
             // they go, and it is read back.
             if short {
                 self.write(&b"000"[..items.len()])?;
+            } else if self.enc.protocol == 0 {
+                // (Protocol 0 has no POP_MARK: the mark goes as one more.)
+                self.write(&vec![b'0'; items.len() + 1])?;
             } else {
                 self.write(b"1")?;
             }
             return written(self.enc.get(index));
         }
         self.write(&[match items.len() {
+            _ if !short => b't',
             1 => 0x85,
             2 => 0x86,
-            3 => 0x87,
-            _ => b't',
+            _ => 0x87,
         }])?;
         self.memoize(value)
     }
@@ -361,7 +449,8 @@ impl General<'_, '_> {
         let Some(item) = items.get(index) else {
             return Ok(None);
         };
-        if written(self.enc.save_leaf(item, 0))? {
+        // (Below protocol 4 a leaf may raise, with a note then.)
+        if self.enc.protocol >= 4 && written(self.enc.save_leaf(item, 0))? {
             Ok(Some(None))
         } else {
             Ok(Some(Some(item.clone())))
@@ -369,13 +458,15 @@ impl General<'_, '_> {
     }
 
     fn save_list(&mut self, value: &Object, items: &Rc<RefCell<Vec<Object>>>) -> Done {
-        self.write(b"]")?;
+        // (Protocol 0 has no EMPTY_LIST, and no APPENDS.)
+        let text = self.enc.protocol == 0;
+        self.write(if text { b"(l" } else { b"]" })?;
         self.memoize(value)?;
         let length = items.borrow().len();
         if length == 0 {
             return Ok(());
         }
-        let single = length == 1;
+        let single = length == 1 || text;
         let mut index = 0;
         // (As `batch_list_exact`, which reads the list as it stands.)
         loop {
@@ -394,7 +485,7 @@ impl General<'_, '_> {
                 index += 1;
             }
             self.write(if single { b"a" } else { b"e" })?;
-            if single || index >= items.borrow().len() {
+            if (single && !text) || index >= items.borrow().len() {
                 return Ok(());
             }
         }
@@ -417,9 +508,14 @@ impl General<'_, '_> {
         if length == 0 {
             return Ok(());
         }
-        let single = length == 1;
+        // (Protocol 0 has no SETITEMS.)
+        let text = self.enc.protocol == 0;
+        let single = length == 1 || text;
         let mut index = 0;
         loop {
+            if text && index >= length {
+                return Ok(());
+            }
             if !single {
                 self.write(b"(")?;
             }
@@ -431,7 +527,8 @@ impl General<'_, '_> {
                         None => break,
                         Some((key, item)) => {
                             // (Two leaves are written where they lie.)
-                            if matches!(key.0, Object::Str(_) | Object::Int(_))
+                            if self.enc.protocol >= 4
+                                && matches!(key.0, Object::Str(_) | Object::Int(_))
                                 && matches!(
                                     item,
                                     Object::None
@@ -466,7 +563,7 @@ impl General<'_, '_> {
                     "dictionary changed size during iteration",
                 ));
             }
-            if count != BATCH {
+            if count != BATCH && !text {
                 return Ok(());
             }
         }
@@ -538,6 +635,9 @@ impl General<'_, '_> {
         let Some(plan) = self.plan(&class) else {
             return Ok(false);
         };
+        if self.enc.protocol < 2 && !plan.slot_names.is_empty() {
+            return Ok(false);
+        }
         let dict = instance.dict.get_shared();
         if let Some(dict) = &dict {
             let dict = dict.borrow();
@@ -569,11 +669,20 @@ impl General<'_, '_> {
         dict: Option<Rc<RefCell<DictData>>>,
         slots: &[(Object, Object)],
     ) -> Done {
-        written(self.enc.save_class(class, plan, 0))?;
-        self.enc.writer.commit(false);
-        self.write(b")")?;
-        self.write(&[0x81])?;
-        self.memoize(value)?;
+        if self.enc.protocol < 2 {
+            // (No slots: the instance as `copyreg._reduce_ex` rebuilds it.)
+            let id = identity(value);
+            written(
+                self.enc
+                    .save_instance_reconstructed(value, id, class, plan, None, 0),
+            )?;
+        } else {
+            written(self.enc.save_class(class, plan, 0))?;
+            self.enc.writer.commit(false);
+            self.write(b")")?;
+            self.write(&[0x81])?;
+            self.memoize(value)?;
+        }
         let note = || format!("when serializing {} state", class_label(class));
         if slots.is_empty() {
             let Some(dict) = dict else {
@@ -779,9 +888,13 @@ impl General<'_, '_> {
         };
         let label = |what: &str| format!("when serializing {} {what}", type_label(value));
 
-        let name = match attribute(self.interp, function, "__name__")? {
-            Some(Object::Str(name)) => name.to_string(),
-            _ => String::new(),
+        let name = if self.enc.protocol < 2 {
+            String::new()
+        } else {
+            match attribute(self.interp, function, "__name__")? {
+                Some(Object::Str(name)) => name.to_string(),
+                _ => String::new(),
+            }
         };
         if name == "__newobj_ex__" {
             let [class, args, kwargs] = &items_of_args[..] else {
@@ -790,6 +903,7 @@ impl General<'_, '_> {
                     items_of_args.len()
                 )));
             };
+            self.check_is_class(class, "__newobj_ex__")?;
             if tuple_items(args).is_none() {
                 return Err(self.error(format!(
                     "second argument to __newobj_ex__() must be a tuple, not {}",
@@ -809,16 +923,24 @@ impl General<'_, '_> {
                     type_label(kwargs)
                 )));
             }
-            self.check_class(class, value, "__newobj_ex__")?;
-            noted(self.save(class), || label("class"))?;
-            noted(self.save(args), || label("__new__ arguments"))?;
-            noted(self.save(kwargs), || label("__new__ arguments"))?;
-            self.write(&[0x92])?;
+            if self.enc.protocol >= 4 {
+                noted(self.save(class), || label("class"))?;
+                noted(self.save(args), || label("__new__ arguments"))?;
+                noted(self.save(kwargs), || label("__new__ arguments"))?;
+                self.write(&[0x92])?;
+            } else {
+                let made = self.partial_new(class, args, kwargs)?;
+                noted(self.save(&made), || label("reconstructor"))?;
+                noted(self.save(&Object::new_tuple(Vec::new())), || {
+                    label("reconstructor")
+                })?;
+                self.write(b"R")?;
+            }
         } else if name == "__newobj__" {
             let [class, rest @ ..] = &items_of_args[..] else {
                 return Err(self.error("__newobj__ expected at least 1 argument, got 0".to_owned()));
             };
-            self.check_class(class, value, "__newobj__")?;
+            self.check_class(class, value)?;
             noted(self.save(class), || label("class"))?;
             let rest = Object::new_tuple(rest.to_vec());
             noted(self.save(&rest), || label("__new__ arguments"))?;
@@ -859,13 +981,61 @@ impl General<'_, '_> {
         self.write(b"0")
     }
 
+    /// `functools.partial(class.__new__, class, *args, **kwargs)`, which a
+    /// protocol below 4 calls in place of NEWOBJ_EX.
+    fn partial_new(
+        &mut self,
+        class: &Object,
+        args: &Object,
+        kwargs: &Object,
+    ) -> Result<Object, RuntimeError> {
+        let mut given = vec![
+            self.interp.load_attr_public(class, "__new__")?,
+            class.clone(),
+        ];
+        given.extend(tuple_items(args).unwrap_or_default());
+        let named = match kwargs {
+            Object::Dict(named) => Some(named.clone()),
+            Object::Instance(instance) => match instance.native.get() {
+                Some(Object::Dict(named)) => Some(named.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let mut pairs = Vec::new();
+        for (key, value) in named.iter().flat_map(|named| {
+            named
+                .borrow()
+                .iter()
+                .map(|(k, v)| (k.0.clone(), v.clone()))
+                .collect::<Vec<_>>()
+        }) {
+            let Object::Str(key) = key else {
+                return Err(type_error("keywords must be strings"));
+            };
+            pairs.push((key.to_string(), value));
+        }
+        let Some(partial) = pickle_attribute(&self.modules, "partial") else {
+            return Err(type_error("the pickle module was torn down"));
+        };
+        self.interp.call_object(partial, &given, &pairs)
+    }
+
+    /// The first argument of `function` has to be a class.
+    fn check_is_class(&self, class: &Object, function: &str) -> Done {
+        if matches!(class, Object::Type(_)) {
+            return Ok(());
+        }
+        Err(self.error(format!(
+            "first argument to {function}() must be a class, not {}",
+            type_label(class)
+        )))
+    }
+
     /// The class that `__newobj__`'s arguments start with, checked against
     /// the object being saved.
-    fn check_class(&mut self, class: &Object, value: &Object, function: &str) -> Done {
-        if !matches!(class, Object::Type(_)) && attribute(self.interp, class, "__new__")?.is_none()
-        {
-            return Err(self.error(format!("first argument to {function}() has no __new__")));
-        }
+    fn check_class(&mut self, class: &Object, value: &Object) -> Done {
+        self.check_is_class(class, "__newobj__")?;
         let own = self.interp.load_attr_public(value, "__class__")?;
         if !own.is_same(class) {
             let (own, class) = (
@@ -873,7 +1043,7 @@ impl General<'_, '_> {
                 self.interp.repr_object(class)?,
             );
             return Err(self.error(format!(
-                "first argument to {function}() must be {own}, not {class}"
+                "first argument to __newobj__() must be {own}, not {class}"
             )));
         }
         Ok(())
@@ -882,6 +1052,17 @@ impl General<'_, '_> {
     /// The list items an iterator gives, in batches (`batch_list`).
     fn save_items_from(&mut self, items: &Object, value: &Object) -> Done {
         let mut index = 0usize;
+        while self.enc.protocol == 0 {
+            // (One at a time: no APPENDS.)
+            let Some(item) = self.interp.iter_next_object(items.clone())? else {
+                return Ok(());
+            };
+            noted(self.save(&item), || {
+                format!("when serializing {} item {index}", type_label(value))
+            })?;
+            self.write(b"a")?;
+            index += 1;
+        }
         loop {
             let Some(first) = self.interp.iter_next_object(items.clone())? else {
                 return Ok(());
@@ -916,6 +1097,13 @@ impl General<'_, '_> {
 
     /// The dictionary items an iterator gives, in batches (`batch_dict`).
     fn save_pairs_from(&mut self, pairs: &Object, value: &Object) -> Done {
+        while self.enc.protocol == 0 {
+            let Some((key, item)) = self.next_pair(pairs)? else {
+                return Ok(());
+            };
+            self.save_pair(value, &key, &item)?;
+            self.write(b"s")?;
+        }
         loop {
             let Some(first) = self.next_pair(pairs)? else {
                 return Ok(());
@@ -972,9 +1160,92 @@ impl General<'_, '_> {
             (_, Object::Str(name)) => Object::Str(crate::stdlib::sys::intern_shared(&name)),
             (_, module) => module,
         };
+        if self.enc.protocol < 4 {
+            return self.save_global_legacy(value, &module, &name);
+        }
         self.save(&module)?;
         self.save(&name)?;
         self.write(&[0x93])?;
+        self.memoize(value)
+    }
+
+    /// The object `name` (dotted: `getattr` calls) of `module` below
+    /// protocol 4: GLOBAL, for Python 2 below protocol 3 if asked.
+    fn save_global_legacy(&mut self, value: &Object, module: &Object, name: &Object) -> Done {
+        let protocol = self.enc.protocol;
+        let dotted = text_of(name).unwrap_or_default();
+        let mut steps = dotted.split('.');
+        let first = steps.next().unwrap_or_default().to_owned();
+        let steps: Vec<Object> = steps.map(Object::from_str).collect();
+        if !steps.is_empty() {
+            let getattr = {
+                let builtins = self.interp.builtins_dict();
+                let found = builtins.borrow().get(&StrKey("getattr")).cloned();
+                found.ok_or_else(|| type_error("the builtins module was torn down"))?
+            };
+            for _ in &steps {
+                self.save(&getattr)?;
+                if protocol < 2 {
+                    self.write(b"(")?;
+                }
+            }
+        }
+        // (A name with surrogates stays as it is, for the error.)
+        let mut spelled = [
+            text_of(module).map_or_else(|| module.clone(), Object::from_str),
+            text_of(name).map_or_else(|| name.clone(), |_| Object::from_str(&first)),
+        ];
+        if protocol < 3 && self.enc.fix_imports {
+            if let ([Object::Str(module), Object::Str(name)], Some(context)) =
+                (&spelled, &self.enc.resolved)
+            {
+                let renamed =
+                    super::python2_name(context, module, name, &mut |module: &str, name: &str| {
+                        [Object::from_str(module), Object::from_str(name)]
+                    });
+                let Some(renamed) = renamed else {
+                    return Err(raised(
+                        "RuntimeError",
+                        "_compat_pickle's mappings should hold pairs of strings",
+                    ));
+                };
+                spelled = renamed;
+            }
+        }
+        self.write(b"c")?;
+        for (part, kind) in spelled.iter().zip(["module", "global"]) {
+            match part {
+                Object::Str(text) if protocol == 3 || text.is_ascii() => {
+                    let text = text.clone();
+                    self.write(text.as_bytes())?;
+                }
+                _ => {
+                    let shown = self.interp.repr_object(part)?;
+                    let error = self.error(format!(
+                        "can't pickle {kind} identifier {shown} using pickle protocol {protocol}"
+                    ));
+                    // What encoding it says is the error's context.
+                    let points = crate::stdlib::codecs_engine::str_codepoints(part);
+                    let encoded = points.map_or(Ok(Vec::new()), |points| {
+                        if protocol == 3 {
+                            crate::stdlib::codecs_engine::utf8_encode(&points, "strict")
+                        } else {
+                            crate::stdlib::codecs_engine::ascii_encode(&points, "strict")
+                        }
+                    });
+                    return Err(match encoded {
+                        Ok(_) => error,
+                        Err(why) => crate::stdlib::io::chain_context(error, why),
+                    });
+                }
+            }
+            self.write(b"\n")?;
+        }
+        for step in &steps {
+            self.save(step)?;
+            self.write(if protocol < 2 { b"t" } else { &[0x86] })?;
+            self.write(b"R")?;
+        }
         self.memoize(value)
     }
 
@@ -1014,6 +1285,19 @@ fn is_str(value: &Object) -> bool {
             )
         }
         _ => false,
+    }
+}
+
+/// The text of a string or of a string subclass's instance, unless it has
+/// surrogates.
+fn text_of(value: &Object) -> Option<String> {
+    match value {
+        Object::Str(text) => Some(text.to_string()),
+        Object::Instance(instance) => match instance.native.get() {
+            Some(Object::Str(text)) => Some(text.to_string()),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

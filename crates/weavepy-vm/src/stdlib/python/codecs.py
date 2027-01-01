@@ -47,6 +47,8 @@ latin_1_encode = _codecs.latin_1_encode
 latin_1_decode = _codecs.latin_1_decode
 raw_unicode_escape_encode = _codecs.raw_unicode_escape_encode
 raw_unicode_escape_decode = _codecs.raw_unicode_escape_decode
+escape_decode = _codecs.escape_decode
+escape_encode = _codecs.escape_encode
 unicode_escape_encode = _codecs.unicode_escape_encode
 unicode_escape_decode = _codecs.unicode_escape_decode
 readbuffer_encode = _codecs.readbuffer_encode
@@ -329,122 +331,6 @@ def _alias_resolve(encoding):
 # by CPython's `gencodec.py` and map bytes<->Unicode through a 256-entry table
 # using exactly these. WeavePy serves the common encodings natively, so these
 # faithful pure-Python equivalents only drive the on-demand frozen codepages.
-
-
-def escape_decode(data, errors="strict"):
-    """Decode Python string-literal escapes in a bytes object.
-
-    CPython exposes this from `_codecs` (re-exported by `codecs` via its
-    star-import); `pickle` uses it to load protocol-0 STRING opcodes
-    (`test_datetime.test_compat_unpickle` round-trips Python-2 pickles
-    through it). Returns `(decoded_bytes, consumed_length)`.
-    """
-    if isinstance(data, str):
-        data = data.encode("latin-1")
-    data = bytes(data)
-    simple = {
-        0x5C: 0x5C,  # backslash
-        0x27: 0x27,  # '
-        0x22: 0x22,  # "
-        0x61: 0x07,  # \a
-        0x62: 0x08,  # \b
-        0x66: 0x0C,  # \f
-        0x6E: 0x0A,  # \n
-        0x72: 0x0D,  # \r
-        0x74: 0x09,  # \t
-        0x76: 0x0B,  # \v
-    }
-    out = bytearray()
-    i = 0
-    n = len(data)
-    first_invalid = None  # deferred DeprecationWarning message
-    while i < n:
-        c = data[i]
-        if c != 0x5C:
-            out.append(c)
-            i += 1
-            continue
-        i += 1
-        if i >= n:
-            raise ValueError("Trailing \\ in string")
-        c = data[i]
-        i += 1
-        if c == 0x0A:
-            pass  # line continuation: swallowed
-        elif c in simple:
-            out.append(simple[c])
-        elif 0x30 <= c <= 0x37:
-            # Octal escape: up to three digits.
-            v = c - 0x30
-            for _ in range(2):
-                if i < n and 0x30 <= data[i] <= 0x37:
-                    v = (v << 3) + (data[i] - 0x30)
-                    i += 1
-                else:
-                    break
-            if v > 0o377 and first_invalid is None:
-                first_invalid = (
-                    'b"\\%o" is an invalid octal escape sequence. '
-                    'Such sequences will not work in the future. ' % v)
-            out.append(v & 0xFF)
-        elif c == 0x78:  # \xHH
-            hexdig = b"0123456789abcdefABCDEF"
-            if i + 2 <= n and data[i] in hexdig and data[i + 1] in hexdig:
-                out.append(int(data[i:i + 2], 16))
-                i += 2
-            else:
-                if errors == "strict":
-                    raise ValueError(
-                        "invalid \\x escape at position %d" % (i - 2))
-                elif errors == "replace":
-                    out.append(0x3F)  # '?'
-                elif errors != "ignore":
-                    raise ValueError(
-                        "decoding error; unknown error handling code: %s"
-                        % errors)
-                # CPython skips the (single) hexdigit of a truncated escape.
-                if i < n and data[i] in hexdig:
-                    i += 1
-        else:
-            # Unknown escape: kept verbatim (backslash included), with a
-            # DeprecationWarning for the first one (CPython
-            # `_PyBytes_DecodeEscape2`).
-            if first_invalid is None:
-                first_invalid = (
-                    'b"\\%s" is an invalid escape sequence. '
-                    'Such sequences will not work in the future. ' % chr(c))
-            out.append(0x5C)
-            out.append(c)
-    if first_invalid is not None:
-        import warnings
-        warnings.warn(first_invalid, DeprecationWarning, stacklevel=2)
-    return bytes(out), n
-
-
-def escape_encode(data, errors="strict"):
-    """Inverse of `escape_decode`: bytes → Python-literal escaped bytes."""
-    # CPython's `escape_encode` takes exactly `bytes` (`O!` converter):
-    # even `bytearray` is a TypeError.
-    if type(data) is not bytes:
-        raise TypeError(
-            "escape_encode() argument 'data' must be bytes, not %s"
-            % type(data).__name__)
-    out = bytearray()
-    for c in bytes(data):
-        if c in (0x27, 0x5C):  # ' and backslash
-            out.append(0x5C)
-            out.append(c)
-        elif c == 0x09:
-            out += b"\\t"
-        elif c == 0x0A:
-            out += b"\\n"
-        elif c == 0x0D:
-            out += b"\\r"
-        elif c < 0x20 or c >= 0x7F:
-            out += ("\\x%02x" % c).encode("ascii")
-        else:
-            out.append(c)
-    return bytes(out), len(data)
 
 
 def make_identity_dict(rng):

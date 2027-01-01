@@ -178,8 +178,11 @@ command = "tests -W ignore::pytest.PytestUnknownMarkWarning"
 # `dt.astimezone()` and `tz.gettz("")`/tzlocal disagree on tzname() —
 # WeavePy's local-zone name resolution diverges from CPython before
 # time_t 0.
+# The other is the calendar's: dateutil takes a two-digit year as the nearest
+# to now, which for "76" is 2076 from 2027 on (on CPython too).
 deselect = [
     "tests/property/test_tz_prop.py::test_gettz_returns_local",
+    "tests/test_parser.py::test_parser[7-4-76-expected_datetime42-random format]",
 ]
 timeout_seconds = 2400
 

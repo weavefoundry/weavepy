@@ -632,34 +632,27 @@ impl Interpreter {
                 }
                 Some(Some(Object::new_tuple(row)))
             }
-            LazyIterKind::TeeBranch {
-                shared,
-                index,
-                data,
-            } => {
-                // SAFETY: as above.
-                let sh = unsafe { shared.peek_mut() }?;
-                if sh.busy {
+            LazyIterKind::TeeBranch { block, index } => {
+                if *index == crate::object::TEE_BLOCK && !super::tee_moves_on(block, index) {
                     return None;
                 }
                 // SAFETY: as above.
-                let buf = unsafe { sh.buffer.peek_mut() }?;
-                let v = match buf.get(*index) {
+                let LazyIterKind::TeeBlock {
+                    source,
+                    items,
+                    busy: false,
+                    ..
+                } = unsafe { block.state.peek_mut() }?
+                else {
+                    return None;
+                };
+                let v = match items.get(*index) {
                     Some(v) => v.clone(),
                     None => {
-                        let Some(src) = sh.source.as_ref() else {
+                        let Some(v) = self.quiet_step(source)? else {
                             return Some(None);
                         };
-                        let Some(v) = self.quiet_step(src)? else {
-                            // (The data object holds the same source.)
-                            if !matches!(src, Object::LazyIter(_)) {
-                                return None;
-                            }
-                            let old = crate::stdlib::itertools_mod::tee_data_end_source(data);
-                            drop((old, sh.source.take()));
-                            return Some(None);
-                        };
-                        buf.push(v.clone());
+                        items.push(v.clone());
                         v
                     }
                 };

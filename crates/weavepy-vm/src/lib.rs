@@ -70813,8 +70813,7 @@ impl Interpreter {
                 done: bool,
             },
             Tee {
-                shared: Rc<RefCell<crate::object::TeeShared>>,
-                data: Object,
+                block: Rc<crate::object::PyLazyIter>,
                 index: usize,
             },
             Count {
@@ -70907,15 +70906,12 @@ impl Interpreter {
                     step: *step,
                     done: *done,
                 },
-                LazyIterKind::TeeBranch {
-                    shared,
-                    data,
-                    index,
-                } => Snap::Tee {
-                    shared: shared.clone(),
-                    data: data.clone(),
+                LazyIterKind::TeeBranch { block, index } => Snap::Tee {
+                    block: block.clone(),
                     index: *index,
                 },
+                // (No iterator: it only holds a tee's items.)
+                LazyIterKind::TeeBlock { .. } => return Ok(None),
                 LazyIterKind::Count { current, step } => Snap::Count {
                     current: current.clone(),
                     step: step.clone(),
@@ -71429,52 +71425,63 @@ impl Interpreter {
                 Ok(Some(Object::new_tuple(batch)))
             }
             Snap::Tee {
-                shared,
-                data,
-                index,
+                mut block,
+                mut index,
             } => {
-                let value = {
-                    let sh = shared.borrow();
-                    let buf = sh.buffer.borrow();
-                    buf.get(index).cloned()
+                use crate::object::TEE_BLOCK;
+                if index >= TEE_BLOCK {
+                    let Some(next) = crate::seqiter::tee_next_block(&block) else {
+                        return Ok(None);
+                    };
+                    index = 0;
+                    let old = match &mut *l.state.borrow_mut() {
+                        LazyIterKind::TeeBranch { block, index } => {
+                            *index = 0;
+                            std::mem::replace(block, next.clone())
+                        }
+                        _ => return Ok(None),
+                    };
+                    // (The last reference to the block may be the branch's:
+                    // its items go with it.)
+                    drop(std::mem::replace(&mut block, next));
+                    drop(old);
+                }
+                // The shared item, or the source to ask for a fresh one.
+                let ready = match &mut *block.state.borrow_mut() {
+                    LazyIterKind::TeeBlock {
+                        source,
+                        items,
+                        busy,
+                        ..
+                    } => match items.get(index) {
+                        Some(v) => Ok(v.clone()),
+                        None if *busy => {
+                            return Err(crate::error::runtime_error(
+                                "cannot re-enter the tee iterator",
+                            ))
+                        }
+                        None => {
+                            *busy = true;
+                            Err(source.clone())
+                        }
+                    },
+                    _ => return Ok(None),
                 };
-                let value = match value {
-                    Some(v) => v,
-                    None => {
-                        // Need to pull a fresh element from the source.
-                        let source = {
-                            let mut sh = shared.borrow_mut();
-                            let src = match sh.source.clone() {
-                                None => return Ok(None),
-                                Some(_) if sh.busy => {
-                                    return Err(crate::error::runtime_error(
-                                        "cannot re-enter the tee iterator",
-                                    ))
-                                }
-                                Some(src) => src,
-                            };
-                            sh.busy = true;
-                            src
-                        };
+                let value = match ready {
+                    Ok(v) => v,
+                    Err(source) => {
                         let pulled = self.iter_next(&source, globals);
-                        let mut sh = shared.borrow_mut();
-                        sh.busy = false;
-                        match pulled {
-                            Ok(Some(v)) => {
-                                sh.buffer.borrow_mut().push(v.clone());
-                                v
+                        if let LazyIterKind::TeeBlock { items, busy, .. } =
+                            &mut *block.state.borrow_mut()
+                        {
+                            *busy = false;
+                            if let Ok(Some(v)) = &pulled {
+                                items.push(v.clone());
                             }
-                            Ok(None) => {
-                                sh.source = None;
-                                drop(sh);
-                                // Mirror the exhaustion onto the Python
-                                // `_tee_dataobject` so its `__reduce__`
-                                // (and other branches created from it)
-                                // observe `source is None`.
-                                drop(crate::stdlib::itertools_mod::tee_data_end_source(&data));
-                                return Ok(None);
-                            }
-                            Err(e) => return Err(e),
+                        }
+                        match pulled? {
+                            Some(v) => v,
+                            None => return Ok(None),
                         }
                     }
                 };
@@ -95138,6 +95145,8 @@ impl Interpreter {
             if let Some(reduced) = self.reduce_newobj_hooked(recv, globals)? {
                 return Ok(reduced);
             }
+        } else if matches!(recv, Object::LazyIter(it) if it.is_tee()) {
+            return Err(type_error("cannot pickle '_tee' object"));
         }
         let helper_name = if proto >= 2 {
             "_reduce_newobj"
@@ -101032,7 +101041,7 @@ fn strided_slice(len: usize, s: &PySlice) -> Option<(i64, i64, usize)> {
     let len = len as i64;
     let step = match s.step {
         Object::None => 1,
-        Object::Int(i) if i != 0 => i,
+        Object::Int(i) if i != 0 => i.max(-i64::MAX),
         _ => return None,
     };
     let (lower, upper) = if step < 0 { (-1, len - 1) } else { (0, len) };
@@ -101057,7 +101066,7 @@ pub(crate) fn slice_indices(len: usize, s: &PySlice) -> Result<Vec<usize>, Runti
     let len = len as i64;
     let step = match &s.step {
         Object::None => 1i64,
-        Object::Int(i) => *i,
+        Object::Int(i) => (*i).max(-i64::MAX),
         _ => return Err(type_error("slice indices must be integers or None")),
     };
     if step == 0 {
@@ -101321,7 +101330,7 @@ fn bytes_delete_strided(data: &mut Vec<u8>, start: i64, step: i64, count: i64) {
 pub(crate) fn adjust_slice(len: i64, s: &PySlice) -> Result<(i64, i64, i64, i64), RuntimeError> {
     let step = match &s.step {
         Object::None => 1i64,
-        Object::Int(i) => *i,
+        Object::Int(i) => (*i).max(-i64::MAX),
         _ => return Err(type_error("slice indices must be integers or None")),
     };
     if step == 0 {
@@ -101637,7 +101646,7 @@ pub(crate) fn ascii_run_slice(s: &SharedStr, slc: &PySlice) -> Option<Object> {
 pub(crate) fn str_subscript_slice(s: &SharedStr, slc: &PySlice) -> Result<Object, RuntimeError> {
     let step = match &slc.step {
         Object::None => 1i64,
-        Object::Int(i) => *i,
+        Object::Int(i) => (*i).max(-i64::MAX),
         _ => {
             return Err(type_error(
                 "slice indices must be integers or None or have an __index__ method",
@@ -101806,7 +101815,7 @@ pub(crate) fn slice_seq<T: Clone + 'static>(
     let len = seq.len() as i64;
     let step = match &s.step {
         Object::None => 1i64,
-        Object::Int(i) => *i,
+        Object::Int(i) => (*i).max(-i64::MAX),
         _ => {
             return Err(type_error(
                 "slice indices must be integers or None or have an __index__ method",
@@ -102991,6 +103000,7 @@ fn unreducible(value: &Object) -> Option<String> {
                 class.name.clone()
             })
         }
+        Object::LazyIter(it) if it.is_tee() => Some("itertools._tee".to_owned()),
         _ => None,
     }
 }

@@ -1847,7 +1847,7 @@ fn array_slice_fast(recv: &Object, sl: &crate::object::PySlice) -> Option<Object
             for _ in 0..count {
                 let lo = usize::try_from(at).ok()? * size;
                 out.extend_from_slice(buf.get(lo..lo + size)?);
-                at += step;
+                at = at.wrapping_add(step);
             }
             Object::new_bytearray(out)
         }
@@ -3377,7 +3377,7 @@ fn array_store_places_fast(
     for item in source.chunks_exact(size) {
         let lo = usize::try_from(at).ok()? * size;
         target.get_mut(lo..lo + size)?.copy_from_slice(item);
-        at += step;
+        at = at.wrapping_add(step);
     }
     Some(())
 }

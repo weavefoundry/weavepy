@@ -1147,7 +1147,7 @@ impl DumpEngine {
             made.get_or_init(|| self.instances.as_ref()?.context())
                 .clone()
         };
-        let encoded = if general || (!more && call.protocol >= 4 && ahead(&self.general_next)) {
+        let encoded = if general || (!more && ahead(&self.general_next)) {
             dump_generally(call, &context, more.then_some(kept))?
         } else {
             match encode::encode_for(
@@ -1159,7 +1159,7 @@ impl DumpEngine {
                 call.table.clone(),
                 more.then(|| std::mem::take(&mut kept)),
             ) {
-                None if call.protocol >= 4 => {
+                None => {
                     if more {
                         return Ok(Object::Bool(false));
                     }
@@ -1294,7 +1294,6 @@ fn dump_generally(
         call.table.clone(),
         prior,
     )
-    .map(Some)
 }
 
 /// Whether `view`'s bytes can be read as they lie (any other view is the

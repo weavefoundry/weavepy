@@ -3360,6 +3360,31 @@ fn rd_take(v: &mut Vec<u8>, n: usize) {
     }
 }
 
+/// Move the read-ahead `v`'s first unread byte by `by`, back over bytes
+/// already taken or on over unread ones: `false`, with nothing moved, when
+/// that leaves the buffer (or nothing in it is unread, which is when its
+/// taken bytes are gone).
+fn rd_move(v: &mut Vec<u8>, by: i64) -> bool {
+    let at = rd_start(v);
+    if at >= v.len() {
+        return false;
+    }
+    let Some(to) = i64::try_from(at).ok().and_then(|at| at.checked_add(by)) else {
+        return false;
+    };
+    match usize::try_from(to) {
+        Ok(to) if to >= RD_HEAD && to < v.len() => {
+            v[..RD_HEAD].copy_from_slice(&(to as u64).to_le_bytes());
+            true
+        }
+        Ok(to) if to == v.len() => {
+            rd_clear(v);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Append `data` to the read-ahead `v`, the taken bytes dropped first once
 /// they outweigh the unread ones.
 fn rd_push(v: &mut Vec<u8>, data: &[u8]) {
@@ -6190,6 +6215,8 @@ fn bw_read_unlocked(
     let mut got = chunks.len();
     let wanted = bufsize.max(n);
     let mut last_none = false;
+    // Where the last fill starts in `chunks`.
+    let mut last_fill = 0;
     while got < n {
         match bw_fill_raw(target, wanted)? {
             None => {
@@ -6198,6 +6225,7 @@ fn bw_read_unlocked(
             }
             Some(c) if c.is_empty() => break,
             Some(c) => {
+                last_fill = got;
                 got += c.len();
                 chunks.extend_from_slice(&c);
             }
@@ -6205,7 +6233,16 @@ fn bw_read_unlocked(
     }
     let take = n.min(chunks.len());
     let out = chunks[..take].to_vec();
-    rdbuf_set(inst, &chunks[take..]);
+    if take < chunks.len() {
+        // The last fill whole, as CPython's buffer keeps it, so that a seek
+        // back over what this read takes of it needn't ask the raw stream.
+        rdbuf_set(inst, &chunks[last_fill..]);
+        if let Some(b) = rd_cell(inst) {
+            rd_take(&mut b.borrow_mut(), take - last_fill);
+        }
+    } else {
+        rdbuf_set(inst, &[]);
+    }
     if chunks.is_empty() {
         return Ok(if last_none { None } else { Some(Vec::new()) });
     }
@@ -6667,7 +6704,7 @@ fn bw_raw_close(target: &RawTarget) -> Result<(), RuntimeError> {
 /// Python's `except` sees `e.__context__` even though the close error already
 /// carries a traceback from the raw stream's Python `close` frame
 /// (`test_close_error_on_close`).
-fn chain_context(primary: RuntimeError, context: RuntimeError) -> RuntimeError {
+pub(crate) fn chain_context(primary: RuntimeError, context: RuntimeError) -> RuntimeError {
     match (primary, context) {
         (RuntimeError::PyException(mut p), RuntimeError::PyException(c)) => {
             if p.context.is_none() {
@@ -6796,16 +6833,45 @@ fn bw_seek(args: &[Object]) -> Result<Object, RuntimeError> {
             return Err(unsupported_op("File or stream is not seekable."));
         }
     }
+    // A place that the read-ahead holds is a move within it, as CPython's:
+    // a raw stream that decompresses starts over to go back at all, so that
+    // listing a `tar.bz2`, a seek per member, decompressed it once for each.
+    let mut raw_at = None;
+    if whence != 2 && rdbuf_len(&inst) > 0 {
+        let at = bw_raw_tell(&bw_target(&inst)?)?;
+        raw_at = Some(at);
+        // (Looked up after `tell`, which can run code.)
+        if let Some(ahead) = rd_cell(&inst) {
+            let mut ahead = ahead.borrow_mut();
+            let here = at - rd_unread(&ahead).len() as i64;
+            let by = if whence == 0 {
+                offset.checked_sub(here)
+            } else {
+                Some(offset)
+            };
+            if let Some(by) = by {
+                if rd_move(&mut ahead, by) {
+                    // (A character device's place doesn't move as it is
+                    // read.)
+                    return Ok(Object::Int((here + by).max(0)));
+                }
+            }
+        }
+    }
     // Flush pending writes before repositioning.
     if bw_is_writer(clsname) {
         let wt = bw_writer_target(&inst)?;
         bw_flush_unlocked(&inst, &wt)?;
+        raw_at = None;
     }
     let target = bw_target(&inst)?;
     let buffered = rdbuf_len(&inst) as i64;
     rdbuf_set(&inst, &[]);
     let pos = if whence == 1 {
-        let cur = bw_raw_tell(&target)?;
+        let cur = match raw_at {
+            Some(at) => at,
+            None => bw_raw_tell(&target)?,
+        };
         bw_raw_seek(&target, cur - buffered + offset, 0)?
     } else {
         bw_raw_seek(&target, offset, whence)?

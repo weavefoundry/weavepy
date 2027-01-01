@@ -2512,6 +2512,11 @@ impl TypeObject {
                     "type 'select.epoll' is not an acceptable base type",
                 ));
             }
+            if crate::stdlib::itertools_mod::is_exact_tee(b) {
+                return Err(type_error(
+                    "type 'itertools._tee' is not an acceptable base type",
+                ));
+            }
             const BASETYPE: u64 = 1 << 10;
             if fl.is_some_and(|fl| fl != 0 && fl & BASETYPE == 0) {
                 return Err(type_error(format!(

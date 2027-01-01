@@ -77,8 +77,25 @@ enum Shape {
     Other,
 }
 
-/// [`Shape`] of `cls`, but for the tables a program registers classes in.
-fn shape(cls: &Rc<TypeObject>) -> Shape {
+/// `hooks` without the one the other of the two copies asks for: a class's
+/// `__copy__` says nothing of its deep copies, nor its `__deepcopy__` of
+/// its shallow ones (`own` is the name of the hook this copy asks for).
+fn asked<'a>(hooks: &[&'a str], own: &str) -> Vec<&'a str> {
+    hooks
+        .iter()
+        .copied()
+        .filter(|&name| name == own || !matches!(name, "__copy__" | "__deepcopy__"))
+        .collect()
+}
+
+/// The hook `copy.copy` asks a class for.
+const SHALLOW: &str = "__copy__";
+/// The hook `copy.deepcopy` asks a value for.
+const DEEP: &str = "__deepcopy__";
+
+/// [`Shape`] of `cls`, but for the tables a program registers classes in,
+/// for the copy that asks for the hook `own` ([`SHALLOW`] or [`DEEP`]).
+fn shape(cls: &Rc<TypeObject>, own: &str) -> Shape {
     if !classes::ambient_state_is_plain() {
         return Shape::Other;
     }
@@ -91,9 +108,10 @@ fn shape(cls: &Rc<TypeObject>) -> Shape {
     }
     // (Pure functions of the class's attributes: memoized. A metaclass's
     // own can change without the class's version moving.)
-    if cls.memo_verdict(Verdict::PlainCopy, "", || {
-        (classes::plain_layout(cls, HOOKS).is_some() && (no_slots(cls) || slots_copy(cls)))
-            || dataclass_slots(cls)
+    if cls.memo_verdict(Verdict::PlainCopy, own, || {
+        ((classes::plain_layout(cls, &asked(HOOKS, own)).is_some()
+            && (no_slots(cls) || slots_copy(cls)))
+            || dataclass_slots(cls, own))
             // `object.__new__` refuses a class with abstract methods.
             && match cls.lookup("__abstractmethods__") {
                 None => true,
@@ -123,7 +141,7 @@ fn shape(cls: &Rc<TypeObject>) -> Shape {
     }) {
         return Shape::Itself;
     }
-    if cls.memo_verdict(Verdict::ValueCopy, "", || copies_by_value(cls)) && meta_ok(cls) {
+    if cls.memo_verdict(Verdict::ValueCopy, own, || copies_by_value(cls, own)) && meta_ok(cls) {
         return Shape::Value;
     }
     Shape::Other
@@ -187,7 +205,7 @@ fn slots_copy(cls: &TypeObject) -> bool {
 
 /// Whether `cls` is a frozen dataclass with slots, whose `__getstate__` and
 /// `__setstate__`, the ones `dataclasses` gives it, name all its slots.
-fn dataclass_slots(cls: &Rc<TypeObject>) -> bool {
+fn dataclass_slots(cls: &Rc<TypeObject>, own: &str) -> bool {
     let stock = |name: &str, qualname: &str| {
         matches!(
             cls.lookup(name),
@@ -199,11 +217,8 @@ fn dataclass_slots(cls: &Rc<TypeObject>) -> bool {
     {
         return false;
     }
-    let hooks: Vec<&str> = HOOKS
-        .iter()
-        .copied()
-        .filter(|name| !matches!(*name, "__getstate__" | "__setstate__"))
-        .collect();
+    let mut hooks = asked(HOOKS, own);
+    hooks.retain(|name| !matches!(*name, "__getstate__" | "__setstate__"));
     // (No `__dict__`, whose values the state leaves out.)
     if classes::plain_layout(cls, &hooks) != Some(false) {
         return false;
@@ -256,9 +271,9 @@ fn is_fraction(cls: &TypeObject) -> bool {
 /// `__reduce__`) takes them apart, with nothing of the program's called. A
 /// named tuple's generated `__new__` and `__getnewargs__` count as
 /// `tuple`'s.
-fn copies_by_value(cls: &Rc<TypeObject>) -> bool {
+fn copies_by_value(cls: &Rc<TypeObject>, own: &str) -> bool {
     let bt = crate::builtin_types::builtin_types();
-    let Some(base) = classes::plain_layout_over(cls, VALUE_HOOKS) else {
+    let Some(base) = classes::plain_layout_over(cls, &asked(VALUE_HOOKS, own)) else {
         return false;
     };
     let is = |t: &Rc<TypeObject>| Rc::ptr_eq(&base, t);
@@ -471,7 +486,7 @@ impl Deep<'_> {
         let shape = if registered(self.tables, cls)? {
             Shape::Other
         } else {
-            shape(cls)
+            shape(cls, DEEP)
         };
         if self.shapes.len() < 32 {
             self.shapes.push((at, shape));
@@ -799,7 +814,7 @@ fn shallow(x: &Object, tables: &[Object]) -> Option<Object> {
         _ => return None,
     };
     let cls = inst.cls();
-    let shape = shape(&cls);
+    let shape = shape(&cls, SHALLOW);
     if registered(tables, &cls)? {
         return None;
     }

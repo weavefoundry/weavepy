@@ -6516,31 +6516,69 @@ fn cursor_rest_values(
     }
 }
 
-/// A tee's source found at its end by a pure pull: a plain cursor whose
-/// release runs no code, stepped past its end and let go, by the shared
-/// state and by the `_tee_dataobject` (`data.source = None`), as the
-/// general step leaves them. `None`, nothing done, for any other source.
-fn tee_source_end(source: &mut Option<Object>, data: &Object) -> Option<()> {
-    let src = source.as_ref()?;
+/// Whether `src`, a tee's source, is a plain cursor at its end, which a
+/// step past it (made here) finds with no code run.
+fn tee_source_ends(src: &Object) -> bool {
     let Object::Iter(c) = src else {
-        return None;
+        return false;
     };
     // SAFETY: a read that runs no code; the view ends with the test.
-    if !unsafe { c.peek() }.is_some_and(|it| it.plain_at_end()) {
-        return None;
-    }
-    // (The step past the end lets a list cursor's sequence go, and the
-    // cursor may be the last owner of a tuple's: either releases quietly.
-    // The data object's reference, which goes too, is the same cursor.)
-    if !crate::stdlib::itertools_mod::tee_data_source_is(data, src) || !quiet_cursor_items(c) {
-        return None;
+    if !unsafe { c.peek() }.is_some_and(|it| it.plain_at_end()) || !quiet_cursor_items(c) {
+        return false;
     }
     exhaust_cursor(src);
-    let src = source.take();
-    let old = crate::stdlib::itertools_mod::tee_data_end_source(data);
-    drop(src);
-    drop(old);
-    Some(())
+    true
+}
+
+/// A `tee` branch at the end of the block it reads moved on to the next
+/// one: `false`, with nothing done, when letting go of the old block may
+/// run code (it holds an item's last reference, and the item is no plain
+/// value).
+pub(crate) fn tee_moves_on(block: &mut Rc<PyLazyIter>, index: &mut usize) -> bool {
+    if Rc::strong_count(block) == 1 {
+        // SAFETY: a view that runs no code, ending with this block; only
+        // items that die quietly are dropped under it.
+        let st = unsafe { block.state.peek_mut() };
+        if let Some(LazyIterKind::TeeBlock { items, next, .. }) = st {
+            if !items.iter().all(quiet::dies_quietly) {
+                return false;
+            }
+            // (The last branch here: the block itself serves again.)
+            if next.0.is_none() {
+                items.clear();
+                *index = 0;
+                return true;
+            }
+        }
+    }
+    let Some(next) = tee_next_block(block) else {
+        return false;
+    };
+    *block = next;
+    *index = 0;
+    true
+}
+
+/// The block after `block`, a full one, made if this is the first branch
+/// to get there.
+pub(crate) fn tee_next_block(block: &Rc<PyLazyIter>) -> Option<Rc<PyLazyIter>> {
+    let mut st = block.state.try_borrow_mut().ok()?;
+    let LazyIterKind::TeeBlock { source, next, .. } = &mut *st else {
+        return None;
+    };
+    if let Some(next) = &next.0 {
+        return Some(next.clone());
+    }
+    let mut made = PyLazyIter::new(LazyIterKind::TeeBlock {
+        source: source.clone(),
+        items: Vec::with_capacity(crate::object::TEE_BLOCK),
+        next: crate::object::TeeLink(None),
+        busy: false,
+    });
+    made.cls.clone_from(&block.cls);
+    let made = Rc::new(made);
+    next.0 = Some(made.clone());
+    Some(made)
 }
 
 /// A source whose sequence another owner keeps (or that holds only
@@ -7936,39 +7974,33 @@ pub(crate) fn itertools_pure_next(l: &PyLazyIter) -> Option<Option<Object>> {
                 }
             }
         }
-        // A tee branch: the shared buffer's next item, or one pulled from
+        // A tee branch: the shared block's next item, or one pulled from
         // a source whose step runs no code (its end, and any other
         // source, take the general step).
-        LazyIterKind::TeeBranch {
-            shared,
-            index,
-            data,
-        } => {
-            // SAFETY: as above (distinct cells).
-            let sh = unsafe { shared.peek_mut() }?;
-            if sh.busy {
+        LazyIterKind::TeeBranch { block, index } => {
+            if *index == crate::object::TEE_BLOCK && !tee_moves_on(block, index) {
                 return None;
             }
-            // SAFETY: as above.
-            let buf = unsafe { sh.buffer.peek_mut() }?;
-            let item = match buf.get(*index) {
+            // SAFETY: as above (distinct cells).
+            let LazyIterKind::TeeBlock {
+                source,
+                items,
+                busy: false,
+                ..
+            } = unsafe { block.state.peek_mut() }?
+            else {
+                return None;
+            };
+            let item = match items.get(*index) {
                 Some(v) => v.clone(),
-                None => {
-                    // (A branch past the buffer of an exhausted source
-                    // ends; so does the pull that finds a plain cursor's
-                    // end, which lets the source go as the general step
-                    // does, `data.source` too.)
-                    let Some(src) = sh.source.as_ref() else {
-                        return Some(None);
-                    };
-                    if let Some(v) = ready_next(src) {
-                        buf.push(v.clone());
+                None => match ready_next(source) {
+                    Some(v) => {
+                        items.push(v.clone());
                         v
-                    } else {
-                        tee_source_end(&mut sh.source, data)?;
-                        return Some(None);
                     }
-                }
+                    None if tee_source_ends(source) => return Some(None),
+                    None => return None,
+                },
             };
             *index += 1;
             Some(Some(item))

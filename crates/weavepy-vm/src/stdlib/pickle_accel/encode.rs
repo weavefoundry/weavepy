@@ -51,14 +51,6 @@ struct Framer {
     legacy: bool,
 }
 
-/// The memo identity of the string `"latin1"` that names the codec of a
-/// `bytes` object below protocol 3 (one object in the pickler, so written
-/// once), and of the one-character string for byte 0 (CPython keeps one
-/// string per Latin-1 character; byte `b`'s is `LATIN1_CHAR - b`). No
-/// object's address is negative.
-const LATIN1_NAME: i64 = -1;
-const LATIN1_CHAR: i64 = -2;
-
 impl Framer {
     #[inline(always)]
     fn write(&mut self, data: &[u8]) -> Option<()> {
@@ -212,16 +204,6 @@ fn legacy_global(
     module: &str,
     name: &str,
 ) -> Option<Vec<u8>> {
-    fn pair(value: &Object) -> Option<(&str, &str)> {
-        let Object::Tuple(pair) = value else {
-            return None;
-        };
-        let mut pair = pair.iter();
-        match (pair.next(), pair.next(), pair.next()) {
-            (Some(Object::Str(m)), Some(Object::Str(n)), None) => Some((m.as_ref(), n.as_ref())),
-            _ => None,
-        }
-    }
     if name.contains('.') {
         return None;
     }
@@ -242,27 +224,43 @@ fn legacy_global(
         Some(())
     };
     if protocol < 3 && fix_imports {
-        let [names, imports] = context.reverse.as_ref()?;
-        let names = names.borrow();
-        let mut renamed = None;
-        for (key, value) in names.iter() {
-            if pair(&key.0)? == (module, name) {
-                renamed = Some(pair(value)?);
-                break;
-            }
-        }
-        match renamed {
-            Some((module, name)) => spell(module, name)?,
-            None => match classes::pure_get(&imports.borrow(), module)? {
-                Some(Object::Str(mapped)) => spell(mapped.as_ref(), name)?,
-                Some(_) => return None,
-                None => spell(module, name)?,
-            },
-        }
+        python2_name(context, module, name, &mut spell)??;
     } else {
         spell(module, name)?;
     }
     Some(out)
+}
+
+/// `spell` given the module and name by which Python 2 knows `module.name`,
+/// as `_compat_pickle` maps them; `None` where its tables aren't as made.
+fn python2_name<R>(
+    context: &InstanceContext,
+    module: &str,
+    name: &str,
+    spell: &mut dyn FnMut(&str, &str) -> R,
+) -> Option<R> {
+    fn pair(value: &Object) -> Option<(&str, &str)> {
+        let Object::Tuple(pair) = value else {
+            return None;
+        };
+        let mut pair = pair.iter();
+        match (pair.next(), pair.next(), pair.next()) {
+            (Some(Object::Str(m)), Some(Object::Str(n)), None) => Some((m.as_ref(), n.as_ref())),
+            _ => None,
+        }
+    }
+    let [names, imports] = context.reverse.as_ref()?;
+    for (key, value) in names.borrow().iter() {
+        if pair(&key.0)? == (module, name) {
+            let (module, name) = pair(value)?;
+            return Some(spell(module, name));
+        }
+    }
+    match classes::pure_get(&imports.borrow(), module)? {
+        Some(Object::Str(mapped)) => Some(spell(mapped.as_ref(), name)),
+        Some(_) => None,
+        None => Some(spell(module, name)),
+    }
 }
 
 struct Encoder<'a> {
@@ -437,46 +435,14 @@ impl Kept {
             if matches!(value, Object::None) {
                 continue;
             }
-            // (A string that the pickler might have made is met again by
-            // either name.)
-            for id in [Some(identity(value)), made_identity(value)] {
-                let Some(id) = id else { continue };
-                if let Err(slot) = memo.find(id)? {
-                    memo.insert(slot, id, u32::try_from(index).ok()?);
-                }
+            let id = identity(value);
+            if let Err(slot) = memo.find(id)? {
+                memo.insert(slot, id, u32::try_from(index).ok()?);
             }
         }
         let anonymous = i64::try_from(objs.len()).ok()? - i64::try_from(memo.len).ok()?;
         Some(Self { memo, anonymous })
     }
-}
-
-/// The string that a memo position of a kept memo stands for when the
-/// pickler made it for a `bytes` object: the interned one.
-fn made_string(id: i64) -> Object {
-    let text = match LATIN1_CHAR - id {
-        byte @ 0..=255 => char::from(byte as u8).to_string(),
-        _ => "latin1".to_owned(),
-    };
-    Object::Str(crate::stdlib::sys::intern_shared(&text.as_str().into()))
-}
-
-/// The identity under which [`made_string`]'s string was memoized, if
-/// `value` is one.
-fn made_identity(value: &Object) -> Option<i64> {
-    let Object::Str(text) = value else {
-        return None;
-    };
-    let id = if text.as_ref() == "latin1" {
-        LATIN1_NAME
-    } else {
-        let mut chars = text.chars();
-        match (chars.next(), chars.next()) {
-            (Some(ch), None) if u32::from(ch) < 256 => LATIN1_CHAR - i64::from(u32::from(ch)),
-            _ => return None,
-        }
-    };
-    matches!(made_string(id), Object::Str(made) if made.as_ptr() == text.as_ptr()).then_some(id)
 }
 
 /// `id(value)` for the kinds of value the encoder memoizes.
@@ -586,24 +552,15 @@ impl Encoder<'_> {
         }
     }
 
-    /// Memoize a string the pickler makes for a `bytes` object below
-    /// protocol 3, just written: under `id` when it is one of the strings
-    /// that pickler would meet again, else at a position nothing refers to.
-    fn memoize_made(&mut self, id: Option<i64>) -> Option<()> {
-        let index = self.next_index()?;
-        match id {
-            Some(id) => {
-                if let Err(slot) = self.memo.find(id)? {
-                    self.memo.insert(slot, id, index);
-                }
-            }
-            None => self.anonymous += 1,
+    /// A string that others may hold too, below protocol 4.
+    fn shared_text(&mut self, text: &crate::shared_value::SharedStr) -> Option<()> {
+        let value = Object::Str(text.clone());
+        let id = identity(&value);
+        if let Some(index) = self.memo.get(id) {
+            return self.get(index);
         }
-        if let Some(export) = &mut self.export {
-            export.try_reserve(1).ok()?;
-            export.push(id.map_or(Object::None, made_string));
-        }
-        self.put(index)
+        self.text(text)?;
+        self.memoize(&value, id)
     }
 
     /// A string as a protocol below 4 writes one, unmemoized.
@@ -663,25 +620,19 @@ impl Encoder<'_> {
             if self.protocol < 2 {
                 self.writer.write(b"(")?;
             }
-            let made = match bytes {
-                [byte] => Some(LATIN1_CHAR - i64::from(*byte)),
-                _ => None,
-            };
-            match made.and_then(|id| self.memo.get(id)) {
-                Some(index) => self.get(index)?,
-                None => {
+            // (The text is one string of the interpreter's when the value is
+            // a byte long, as is the codec's name.)
+            match bytes {
+                [byte] => {
+                    self.shared_text(&crate::shared_value::small_table()[usize::from(*byte)])?
+                }
+                _ => {
                     let text: String = bytes.iter().map(|&byte| char::from(byte)).collect();
                     self.text(&text)?;
-                    self.memoize_made(made)?;
+                    self.memoize_anonymous()?;
                 }
             }
-            match self.memo.get(LATIN1_NAME) {
-                Some(index) => self.get(index)?,
-                None => {
-                    self.text("latin1")?;
-                    self.memoize_made(Some(LATIN1_NAME))?;
-                }
-            }
+            self.shared_text(&crate::stdlib::sys::intern_static("latin1"))?;
             self.writer
                 .write(&[if self.protocol >= 2 { 0x86 } else { b't' }])?;
             self.memoize_anonymous()?;

@@ -95,6 +95,8 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         );
         register(&mut d, "unicode_escape_encode", b_unicode_escape_encode);
         register(&mut d, "unicode_escape_decode", b_unicode_escape_decode);
+        register(&mut d, "escape_decode", b_escape_decode);
+        register(&mut d, "escape_encode", b_escape_encode);
 
         // RFC 0063 WS6 — Windows-only code-page codecs, exactly the surface
         // CPython's `_codecs` grows on win32 (`encodings/mbcs.py` and
@@ -229,6 +231,143 @@ fn arg_bytes_or_str_utf8(args: &[Object], idx: usize, name: &str) -> Result<Vec<
         Some(Object::Str(s)) => Ok(s.as_bytes().to_vec()),
         _ => arg_bytes(args, idx, name).map(std::borrow::Cow::into_owned),
     }
+}
+
+/// `escape_decode(data, errors=None, /)`: `data` with a bytes literal's
+/// escapes undone (`_PyBytes_DecodeEscape2`), and its length.
+fn b_escape_decode(args: &[Object]) -> Result<Object, RuntimeError> {
+    let data = arg_bytes_or_str_utf8(args, 0, "escape_decode")?;
+    let errors = arg_errors(args, 1);
+    let mut out = Vec::with_capacity(data.len());
+    // The first escape that isn't one, warned of at the end: the byte after
+    // its backslash, or an octal one's value past a byte.
+    let mut invalid: Option<u32> = None;
+    let mut i = 0;
+    while let Some(at) = memchr::memchr(b'\\', &data[i..]) {
+        out.extend_from_slice(&data[i..i + at]);
+        i += at + 1;
+        let Some(&c) = data.get(i) else {
+            return Err(value_error("Trailing \\ in string"));
+        };
+        i += 1;
+        match c {
+            b'\n' => {}
+            b'\\' | b'\'' | b'"' => out.push(c),
+            b'b' => out.push(8),
+            b'f' => out.push(12),
+            b't' => out.push(b'\t'),
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b'v' => out.push(11),
+            b'a' => out.push(7),
+            b'0'..=b'7' => {
+                let mut v = u32::from(c - b'0');
+                for _ in 0..2 {
+                    match data.get(i) {
+                        Some(&d @ b'0'..=b'7') => {
+                            v = (v << 3) + u32::from(d - b'0');
+                            i += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                if v > 0xFF && invalid.is_none() {
+                    invalid = Some(v);
+                }
+                out.push((v & 0xFF) as u8);
+            }
+            b'x' => {
+                let digit = |k: usize| data.get(k).and_then(|&d| char::from(d).to_digit(16));
+                if let (Some(high), Some(low)) = (digit(i), digit(i + 1)) {
+                    out.push(((high << 4) + low) as u8);
+                    i += 2;
+                    continue;
+                }
+                match errors.as_str() {
+                    "strict" => {
+                        return Err(value_error(format!(
+                            "invalid \\x escape at position {}",
+                            i - 2
+                        )))
+                    }
+                    "replace" => out.push(b'?'),
+                    "ignore" => {}
+                    other => {
+                        return Err(value_error(format!(
+                            "decoding error; unknown error handling code: {other}"
+                        )))
+                    }
+                }
+                if digit(i).is_some() {
+                    i += 1;
+                }
+            }
+            _ => {
+                if invalid.is_none() {
+                    invalid = Some(u32::from(c));
+                }
+                out.extend_from_slice(&[b'\\', c]);
+            }
+        }
+    }
+    out.extend_from_slice(&data[i..]);
+    if let Some(v) = invalid {
+        let (shown, kind) = if v > 0xFF {
+            (format!("{v:o}"), "octal escape")
+        } else {
+            (char::from(v as u8).to_string(), "escape")
+        };
+        emit_deprecation(&format!(
+            "b\"\\{shown}\" is an invalid {kind} sequence. \
+             Such sequences will not work in the future. "
+        ))?;
+    }
+    Ok(Object::new_tuple_array([
+        Object::new_bytes(out),
+        Object::Int(data.len() as i64),
+    ]))
+}
+
+/// `escape_encode(data, errors=None, /)`: `data` as a bytes literal's
+/// inside spells it, and its length.
+fn b_escape_encode(args: &[Object]) -> Result<Object, RuntimeError> {
+    let data = match args.first() {
+        Some(Object::Bytes(b)) => b,
+        Some(other) => {
+            return Err(type_error(format!(
+                "escape_encode() argument 1 must be bytes, not {}",
+                other.type_name_owned()
+            )))
+        }
+        None => {
+            return Err(type_error(
+                "escape_encode expected at least 1 argument, got 0",
+            ))
+        }
+    };
+    let mut out = Vec::with_capacity(data.len());
+    for &c in data.iter() {
+        match c {
+            b'\'' | b'\\' => out.extend_from_slice(&[b'\\', c]),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b' '..=b'~' => out.push(c),
+            _ => {
+                let hex = b"0123456789abcdef";
+                out.extend_from_slice(&[
+                    b'\\',
+                    b'x',
+                    hex[usize::from(c >> 4)],
+                    hex[usize::from(c & 15)],
+                ]);
+            }
+        }
+    }
+    Ok(Object::new_tuple_array([
+        Object::new_bytes(out),
+        Object::Int(data.len() as i64),
+    ]))
 }
 
 fn arg_errors(args: &[Object], idx: usize) -> String {

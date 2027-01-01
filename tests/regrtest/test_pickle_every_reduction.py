@@ -245,11 +245,24 @@ def outline(v):
 
 class Reductions(unittest.TestCase):
     def test_same_bytes_and_values(self):
-        for proto in (3, 4, 5):
+        for proto in range(6):
             for name, value in values().items():
                 with self.subTest(name=name, proto=proto):
+                    try:
+                        wanted = pickle._dumps(value, proto)
+                    except TypeError as error:
+                        # (__slots__ without __getstate__.)
+                        self.assertLess(proto, 2)
+                        with self.assertRaises(TypeError) as caught:
+                            pickle.dumps(value, proto)
+                        self.assertEqual(str(caught.exception), str(error))
+                        continue
                     data = pickle.dumps(value, proto)
-                    self.assertEqual(data, pickle._dumps(value, proto))
+                    self.assertEqual(data, wanted)
+                    if proto < 3:
+                        self.assertEqual(
+                            pickle.dumps(value, proto, fix_imports=False),
+                            pickle._dumps(value, proto, fix_imports=False))
                     want = outline(value)
                     self.assertEqual(outline(pickle.loads(data)), want)
                     self.assertEqual(outline(pickle._loads(data)), want)
@@ -283,6 +296,39 @@ class Reductions(unittest.TestCase):
         at = f.seek(0, 2)
         p.dump(value)
         self.assertEqual(f.tell() - at, first)
+
+    def test_one_memo_at_every_protocol(self):
+        value = [Color.RED, 'text', function, {1: Plain(a=1)}, {2}]
+        for proto in range(6):
+            f = io.BytesIO()
+            g = io.BytesIO()
+            p, q = pickle.Pickler(f, proto), pickle._Pickler(g, proto)
+            for item in (value, value[0], [value, value[3]], Color.BLUE):
+                p.dump(item)
+                q.dump(item)
+                self.assertEqual(f.getvalue(), g.getvalue())
+
+    def test_cycles_at_every_protocol(self):
+        items = []
+        items.append(items)
+        entries = {}
+        entries[1] = entries
+        node = Plain()
+        node.me = node
+        pair = ([],)
+        pair[0].append(pair)
+        many = ([], 1, 2, 3)
+        many[0].append(many)
+        holder = Plain()
+        holder.members = {holder}
+        for proto in range(6):
+            for value in (items, entries, node, pair, many, holder):
+                data = pickle.dumps(value, proto)
+                self.assertEqual(data, pickle._dumps(value, proto))
+            r = pickle.loads(pickle.dumps(pair, proto))
+            self.assertIs(r[0][0], r)
+            r = pickle.loads(pickle.dumps(many, proto))
+            self.assertIs(r[0][0], r)
 
     def test_cycles(self):
         items = []
@@ -355,7 +401,7 @@ class Reductions(unittest.TestCase):
 
 class Refusals(unittest.TestCase):
     def fails(self, value, error, text, notes=None):
-        for proto in (4, 5):
+        for proto in range(6):
             with self.assertRaises(error) as caught:
                 pickle.dumps(value, proto)
             self.assertIn(text, str(caught.exception))
@@ -405,6 +451,38 @@ class Refusals(unittest.TestCase):
                 raise ZeroDivisionError('z')
 
         self.fails([Raises()], ZeroDivisionError, 'z')
+
+    def test_names_no_protocol_spells(self):
+        import sys
+        import types
+        for protocol, name in ((0, 'caf\xe9'), (1, 'caf\xe9'),
+                               (2, 'caf\xe9'), (3, 'x\udbff')):
+            for where in ('module', 'global')[:1 if protocol == 3 else 2]:
+                with self.subTest(protocol=protocol, where=where):
+                    def obj():
+                        pass
+                    module = name if where == 'module' else 'plain_name'
+                    obj.__module__ = module
+                    obj.__qualname__ = obj.__name__ = (
+                        name if where == 'global' else 'obj')
+                    sys.modules[module] = types.SimpleNamespace(
+                        **{obj.__name__: obj})
+                    try:
+                        with self.assertRaises(pickle.PicklingError) as cm:
+                            pickle.dumps(obj, protocol)
+                    finally:
+                        del sys.modules[module]
+                    self.assertEqual(
+                        str(cm.exception),
+                        "can't pickle %s identifier %r using pickle "
+                        "protocol %d" % (where, name, protocol))
+                    why = cm.exception.__context__
+                    self.assertIs(type(why), UnicodeEncodeError)
+                    self.assertEqual(
+                        (why.encoding, why.object, why.start, why.end),
+                        ('utf-8' if protocol == 3 else 'ascii', name,
+                         len(name) - 1, len(name)))
+                    self.assertIsNone(cm.exception.__cause__)
 
     def test_streams_that_end_early(self):
         for name in ('mix', 'data', 'ordered', 'aware'):

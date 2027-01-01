@@ -1433,7 +1433,7 @@ fn install_proxy_forwarding(td: &mut DictData) {
         // CPython's `proxy_iternext` checks `PyIter_Check` on the referent
         // first and raises its own message (test_proxy_bad_next).
         let is_iterator = match &target {
-            Object::Iter(_) | Object::Generator(_) => true,
+            Object::Iter(_) | Object::Generator(_) | Object::LazyIter(_) => true,
             Object::Instance(inst) => inst.cls().lookup("__next__").is_some(),
             _ => false,
         };
@@ -2157,6 +2157,13 @@ pub(crate) fn supports_weakref(target: &Object) -> bool {
         // (test_code.CodeWeakRefTest).
         | Object::Code(_)
         | Object::SimpleNamespace(_) => return true,
+        // (The one adapter with a weak reference list: `itertools._tee`.)
+        Object::LazyIter(l) => {
+            return matches!(
+                l.state.try_borrow().as_deref(),
+                Ok(crate::object::LazyIterKind::TeeBranch { .. })
+            )
+        }
         // Everything else — numbers, `str`/`bytes`, `tuple`/`list`/`dict`/
         // `range`, slices, the descriptor and internal frame/
         // code/iterator types — has no weak-reference support, exactly like

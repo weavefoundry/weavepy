@@ -12370,6 +12370,43 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 188 (2026-12-31): what CPython's own test suite showed. Timing its
+    318 quick test modules on both interpreters, test by test, led to
+    operations that no table here had: old pickle protocols, `tee`, seeks in
+    buffered files, and copies of deep trees. All figures are instructions,
+    CPython 3.14's in parentheses.
+  - Pickling at protocols 0 to 3 is native for what protocols 4 and 5 already
+    were: an enum member 109,914 to 26,605 (14,448), a `UUID` 192,346 to
+    66,047 (37,098), a `datetime` 191,795 to 43,968 (28,291), a `Decimal`
+    115,810 to 25,529 (16,053), an exception 106,099 to 25,644 (16,391), an
+    `OrderedDict` 151,586 to 35,357 (28,895), and a class 44,045 to 17,473
+    (10,442). Protocol 5 takes what it did.
+  - `itertools.tee` keeps its items in blocks that its iterators share, as
+    CPython does: `list(zip(a, b))` of a pair over eight items takes 60,576
+    to 15,900 (6,646), and 200,000 items that one iterator read, dropped, 263
+    milliseconds to 45 (30).
+  - A seek that stays within what a buffered reader holds no longer empties
+    it: a seek and a read of ten bytes takes 8,533 to 4,559 (1,493), and
+    reading 300 files of a tar archive through bz2, which seeks back once a
+    member and decompressed it again each time, 2,608 milliseconds to 59
+    (40).
+  - `codecs.escape_decode` and `escape_encode` are native: 15,348 to 1,388
+    (1,220) and 10,742 to 1,273 (1,245). So is `functools.partial` of a
+    function, 1,900 (1,384), or of another partial, 2,328 (1,596).
+  - `copy.deepcopy` of objects whose class has a `__copy__` alone, as an XML
+    element's does, is native: a tree of 4,000 elements takes 79 milliseconds
+    to 7.7 (2.7).
+  - Faults fixed. What a `tee` held stayed alive when one of its iterators
+    was dropped, and for good when it was part of a reference cycle; a `tee`
+    of an iterator that goes on after its `StopIteration` ended for good;
+    `codecs.escape_decode` read a string's non-ASCII characters as Latin-1,
+    not UTF-8; and a read from a file whose place doesn't move, such as
+    `/dev/urandom`, could repeat bytes after a seek.
+  - The ecosystem rows in CI leave out one of `dateutil`'s own tests, which
+    takes a year of two digits and, with 2027, fails on CPython too.
+  - Left: a `tee` and two loops over its 20 items (24,711 against 7,126), a
+    seek and a small read (3 times), copies of XML trees more than 66 deep,
+    and pickles of an enum member or a `UUID` at old protocols (1.8 times).
   - Batch 187 (2026-12-31): calls handed on, generators under adapters, and
     exceptions out of coroutines. Further tables, each of operations against
     kinds (numbers, text, and buffers; 1,264 calls of the standard library;

@@ -388,10 +388,47 @@ fn with_partial_fields<R>(
 /// stores them.
 const PARTIAL_SLOTS: [&str; 5] = ["_func", "_args", "_keywords", "_phcount", "_merger"];
 
+/// What `partial(func, *rest, **kw)` stores when `func` is a `partial` of
+/// its own (of `cls` or a subclass): that one's function, its positionals
+/// before `rest`, and its keywords under `kw`'s. The three come back as
+/// they were for any other callable; `None` for a partial that stores a
+/// `Placeholder`, which the Python `__new__` merges.
+fn flattened<'a>(
+    cls: &Rc<crate::types::TypeObject>,
+    func: &'a Object,
+    rest: &'a [Object],
+    kw: DictData,
+) -> Option<(
+    std::borrow::Cow<'a, Object>,
+    std::borrow::Cow<'a, [Object]>,
+    DictData,
+)> {
+    use std::borrow::Cow;
+    let inst = match func {
+        Object::Instance(i) if i.cls_raw().is_subclass_of(cls) => i,
+        _ => return Some((Cow::Borrowed(func), Cow::Borrowed(rest), kw)),
+    };
+    with_partial_call(inst, |f, args, keywords| {
+        let mut all = Vec::with_capacity(args.len() + rest.len());
+        all.extend_from_slice(args);
+        all.extend_from_slice(rest);
+        let kw = if keywords.is_empty() {
+            kw
+        } else {
+            let mut both = keywords.clone();
+            for (k, v) in kw.iter() {
+                both.insert(k.clone(), v.clone());
+            }
+            both
+        };
+        Some((Cow::Owned(f.clone()), Cow::Owned(all), kw))
+    })
+}
+
 /// `partial.__new__(cls, func, /, *args, **keywords)` for the common
-/// shape: a callable that isn't itself a partial, and no `Placeholder`.
-/// Everything else (merging a partial's arguments, placeholders, and
-/// every error) runs the pure-Python `__new__`.
+/// shape: a callable (a partial's own call is taken over: see
+/// [`flattened`]), and no `Placeholder`. Everything else (placeholders,
+/// and every error) runs the pure-Python `__new__`.
 fn partial_new(
     reg: &PartialReg,
     args: &[Object],
@@ -413,7 +450,6 @@ fn partial_new(
         [Object::Type(sub), func, rest @ ..] => {
             sub.is_subclass_of(&cls)
                 && crate::builtins::object_is_callable(func)
-                && !matches!(func, Object::Instance(i) if i.cls().is_subclass_of(&cls))
                 && !rest.iter().any(|a| a.is_same(placeholder))
                 && !kwargs.iter().any(|(_, v)| v.is_same(placeholder))
         }
@@ -430,12 +466,16 @@ fn partial_new(
     for (k, v) in kwargs {
         kw.insert(DictKey(Object::from_str(k.clone())), v.clone());
     }
-    Ok(build_partial(reg, &cls, sub, &args[1], &args[2..], kw))
+    let Some((func, rest, kw)) = flattened(&cls, &args[1], &args[2..], kw) else {
+        let globals = interp.builtins_dict();
+        return interp.call(py_new, args, kwargs, &globals);
+    };
+    Ok(build_partial(reg, &cls, sub, &func, &rest, kw))
 }
 
 /// `partial(func, *args)` of the exact class, from its constructor hook:
-/// as [`partial_new`] builds the common shape (a callable that isn't a
-/// partial, no `Placeholder`), anything else left to the call.
+/// as [`partial_new`] builds the common shape (a callable, no
+/// `Placeholder`), anything else left to the call.
 fn partial_pure_new(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Option<Object> {
     let reg = cls.native_ext.get()?.downcast_ref::<PartialReg>()?;
     let own = reg.cls.upgrade()?;
@@ -446,19 +486,12 @@ fn partial_pure_new(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Opti
         return None;
     };
     if !crate::builtins::object_is_callable(func)
-        || matches!(func, Object::Instance(i) if i.cls().is_subclass_of(&own))
         || rest.iter().any(|a| a.is_same(&reg.placeholder))
     {
         return None;
     }
-    Some(build_partial(
-        reg,
-        &own,
-        cls,
-        func,
-        rest,
-        DictData::default(),
-    ))
+    let (func, rest, kw) = flattened(&own, func, rest, DictData::default())?;
+    Some(build_partial(reg, &own, cls, &func, &rest, kw))
 }
 
 /// `partial(func, *args, **keywords)` of the exact class with keywords
@@ -482,7 +515,6 @@ pub(crate) fn partial_pure_new_kw(
     }
     let (func, rest, vals) = (&all[0], &all[1..argc], &all[argc..]);
     if !crate::builtins::object_is_callable(func)
-        || matches!(func, Object::Instance(i) if i.cls().is_subclass_of(&own))
         || rest.iter().chain(vals).any(|a| a.is_same(&reg.placeholder))
     {
         return None;
@@ -494,7 +526,8 @@ pub(crate) fn partial_pure_new_kw(
         }
         kw.insert(DictKey(k.clone()), v.clone());
     }
-    Some(build_partial(reg, &own, cls, func, rest, kw))
+    let (func, rest, kw) = flattened(&own, func, rest, kw)?;
+    Some(build_partial(reg, &own, cls, &func, &rest, kw))
 }
 
 /// The sentinel parameter list that marks a class whose pure constructor

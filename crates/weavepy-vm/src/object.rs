@@ -13418,6 +13418,14 @@ impl PyLazyIter {
         )
     }
 
+    /// Whether this is a branch of an `itertools.tee`.
+    pub fn is_tee(&self) -> bool {
+        matches!(
+            self.state.try_borrow().as_deref(),
+            Ok(LazyIterKind::TeeBranch { .. })
+        )
+    }
+
     /// Visit every object the adapter keeps alive (the cycle GC's
     /// `tp_traverse`).
     pub fn gc_referents(&self, visit: &mut dyn FnMut(&Object)) {
@@ -13436,7 +13444,21 @@ impl PyLazyIter {
                 visit(selectors);
             }
             LazyIterKind::Repeat { obj, .. } => visit(obj),
-            LazyIterKind::TeeBranch { data, .. } => visit(data),
+            LazyIterKind::TeeBranch { block, .. } => visit(&Object::LazyIter(block.clone())),
+            LazyIterKind::TeeBlock {
+                source,
+                items,
+                next,
+                ..
+            } => {
+                visit(source);
+                for item in items {
+                    visit(item);
+                }
+                if let Some(next) = &next.0 {
+                    visit(&Object::LazyIter(next.clone()));
+                }
+            }
             LazyIterKind::Count { current, step } => {
                 visit(current);
                 visit(step);
@@ -13563,6 +13585,7 @@ impl PyLazyIter {
             LazyIterKind::Islice { .. } => "islice",
             LazyIterKind::Repeat { .. } => "repeat",
             LazyIterKind::TeeBranch { .. } => "_tee",
+            LazyIterKind::TeeBlock { .. } => "_tee_dataobject",
             LazyIterKind::Count { .. } => "count",
             LazyIterKind::Cycle { .. } => "cycle",
             LazyIterKind::Chain { .. } => "chain",
@@ -13587,20 +13610,29 @@ impl PyLazyIter {
     }
 }
 
-/// Buffer shared by the branches of one `tee()` call. `buffer` aliases
-/// the storage of the Python-level `_tee_dataobject.buffer` list, so
-/// items appended natively stay visible to `__reduce__` on the Python
-/// side. Dropping a multi-million-cell buffer is a plain `Vec` drop —
-/// iterative, never recursing down a linked chain.
-#[derive(Debug)]
-pub struct TeeShared {
-    /// `None` once the source is exhausted.
-    pub source: Option<Object>,
-    pub buffer: Rc<RefCell<Vec<Object>>>,
-    /// Guards the source pull: CPython's tee raises RuntimeError when
-    /// one branch re-enters the shared source while another branch is
-    /// already inside it.
-    pub busy: bool,
+/// How many items a block of a `tee` holds (CPython's `LINKCELLS`).
+pub const TEE_BLOCK: usize = 57;
+
+/// The block after another in a `tee`'s chain of them, once a branch has
+/// gone past the first. Dropping a chain nobody walks any more frees its
+/// blocks one after another, never one inside another.
+#[derive(Debug, Default)]
+pub struct TeeLink(pub Option<Rc<PyLazyIter>>);
+
+impl Drop for TeeLink {
+    fn drop(&mut self) {
+        let mut next = self.0.take();
+        while let Some(block) = next {
+            next = if Rc::strong_count(&block) == 1 {
+                match block.state.try_borrow_mut().as_deref_mut() {
+                    Ok(LazyIterKind::TeeBlock { next, .. }) => next.0.take(),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -13621,13 +13653,21 @@ pub enum LazyIterKind {
     /// Core of `itertools.repeat`: yield `obj` forever (`times` None)
     /// or `times` more times.
     Repeat { obj: Object, times: Option<i64> },
-    /// One branch of `itertools.tee`. `data` is the Python
-    /// `_tee_dataobject` the branch reports through `lazy_state` (for
-    /// pickling); the hot path reads `shared` directly.
-    TeeBranch {
-        shared: Rc<RefCell<TeeShared>>,
-        data: Object,
-        index: usize,
+    /// One branch of `itertools.tee`: the [`Self::TeeBlock`] it reads and
+    /// its next item's place there ([`TEE_BLOCK`] once it's done with it).
+    TeeBranch { block: Rc<PyLazyIter>, index: usize },
+    /// Some of the items that the branches of one `tee` share (CPython's
+    /// `teedataobject`), itself held as an adapter so that the cycle
+    /// collector meets it as one object, however many branches read it.
+    /// Each branch holds the block it reads and a full block the next, so
+    /// that items every branch has passed are let go.
+    TeeBlock {
+        source: Object,
+        items: Vec<Object>,
+        next: TeeLink,
+        /// The source is being asked for an item: another branch that asks
+        /// meanwhile is an error.
+        busy: bool,
     },
     /// `itertools.count(current, step)` — values can be any numeric
     /// type (float, Decimal, Fraction), stepping goes through the
