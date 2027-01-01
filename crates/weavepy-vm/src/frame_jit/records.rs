@@ -3727,7 +3727,11 @@ unsafe fn raise_unseen(st: &mut State, rec: &mut DirectRec, op: Op<'_>) -> Optio
         // the way (as `Interpreter::attr_hook_context` gives them): the
         // receiver, held across the unwinding.
         let ins = caller_frame.code.instructions.get(pc as usize)?;
-        let hook = if ins.op == weavepy_compiler::OpCode::LoadAttr && fr.code.arg_count == 2 {
+        let loads = matches!(
+            ins.op,
+            weavepy_compiler::OpCode::LoadAttr | weavepy_compiler::OpCode::LoadMethodAttr
+        );
+        let hook = if loads && fr.code.arg_count == 2 {
             match fr.locals.slots().first() {
                 Some(recv @ Object::Instance(_)) => caller_frame
                     .code

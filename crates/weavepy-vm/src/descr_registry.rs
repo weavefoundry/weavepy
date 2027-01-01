@@ -233,7 +233,7 @@ static SURFACE_ONLY: LazyLock<parking_lot::RwLock<HashSet<usize>>> =
     LazyLock::new(|| parking_lot::RwLock::new(HashSet::default()));
 
 /// The default-allocator `__new__` builtins (`make_default_new` /
-/// `make_owned_new`), by identity. Several *real* constructing builtins
+/// `make_typed_new`), by identity. Several *real* constructing builtins
 /// are also named `__new__` (`mappingproxy`, exception groups, struct
 /// sequences…), so the instantiation path cannot key on the name alone
 /// now that the allocators are stored as raw builtins.

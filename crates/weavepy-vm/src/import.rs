@@ -745,21 +745,23 @@ pub fn resolve_relative(
     //   bits = package.rsplit('.', level - 1)
     //   if len(bits) < level: raise ImportError
     //   base = bits[0]
-    //
-    // Rust's `rsplitn(n, '.')` matches Python's `rsplit('.', n - 1)`:
-    // it yields *at most* `n` parts, rightmost first. The leftmost
-    // chunk (the base we want) is therefore the last element.
-    let parts: Vec<&str> = pkg.rsplitn(level as usize, '.').collect();
-    if parts.len() < level as usize {
-        return Err("attempted relative import beyond top-level package");
+    let mut base = pkg;
+    for _ in 1..level {
+        let Some((parent, _)) = base.rsplit_once('.') else {
+            return Err("attempted relative import beyond top-level package");
+        };
+        base = parent;
     }
-    let base = parts.last().copied().unwrap_or("");
     let resolved = if name.is_empty() {
         base.to_owned()
     } else if base.is_empty() {
         name.to_owned()
     } else {
-        format!("{base}.{name}")
+        let mut s = String::with_capacity(base.len() + 1 + name.len());
+        s.push_str(base);
+        s.push('.');
+        s.push_str(name);
+        s
     };
     if resolved.is_empty() {
         Err("relative import produced empty module name")

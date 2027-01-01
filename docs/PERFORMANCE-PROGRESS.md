@@ -12370,6 +12370,49 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 194 (2027-01-01): what 24 more packages showed (OpenTelemetry,
+    GitPython, griffe, Rich, cibuildwheel, pre-commit, protobuf's Python
+    code, and others). Calls that were fast through one spelling were slow
+    through another. All figures are instructions, CPython 3.14's in
+    parentheses.
+  - A class bound by a module's `import` is called differently: the
+    compiler emits a plain attribute read and a call, not a method call.
+    Cached class methods through such a name (Rich's `Style.parse`) take
+    6,526 to 1,917 (1,660), static ones 5,155 to 992 (1,318), and cached
+    methods of an imported object 15,694 to 1,907 (2,103). Through an
+    instance, a cached class method takes 15,389 to 3,226 (3,620).
+  - Calls of what a property returns (`self.handler(x)`) run the getter
+    natively at the method load: 4,627 to 671 (1,773). Getters with cell
+    variables of their own are called from compiled code as well: 11,484
+    to 3,391 (2,607). So are method loads that only `__getattr__` answers.
+  - Operators with an instance of a `str` or `int` subclass read its value
+    in place: `in` a string 19,794 to 2,237 (3,295), and `"%s"` 10,899 to
+    3,360 (4,933). Comparisons in which the left operand's `__eq__` gives
+    way to the right one's take 13,831 to 3,777 (4,409), and a call of a
+    named tuple's field 8,150 to 1,140 (2,730).
+  - A decorator that is a bound method takes 8,997 to 2,611 (2,542). A
+    relative import within a function takes 6,416 to 3,714 (7,281), and
+    `T.__new__(cls, x)` of a built-in type about a third of what it did.
+  - A loop over `chain.from_iterable` of a generator runs the generator
+    itself between the iterables, as it does one under `enumerate`: 23,240
+    to 13,046 (7,636), and `any` of a generator expression over such a
+    chain of 26 lists 198,366 to 119,295 (49,583).
+  - Over the 24 packages' workloads, WeavePy now takes 1.01 times
+    CPython's instructions and 1.49 times its cycles.
+  - Fixed: `del d[k]` for a `k` of an `int` subclass with a `__hash__` or
+    `__eq__` of its own looked for the plain number, and so could delete
+    another key's entry, or accept a key that can't be hashed. Reads of a
+    `MappingProxyType` did the same, and the `KeyError` of either named
+    the plain number.
+  - Fixed: a loop over a temporary object of a class over `tuple`, `list`,
+    `dict`, or a set ran its `__del__` before the loop, not after it.
+  - Fixed: `"{a[0]}".format(a=obj)` refused an object whose class defines
+    `__getitem__` in Python; `del f.__doc__` and `del f.__module__`
+    raised; an error raised while star arguments were iterated or `**`
+    mappings merged was replaced by "must be an iterable" or "must be a
+    mapping"; a `__slots__` member that isn't set didn't ask
+    `__getattr__`; `property` took a fifth argument, and `staticmethod`
+    and `classmethod` any number of them.
   - Batch 193 (2027-01-01): ints past a machine word, and sums of what
     isn't a machine number. Every operator on an int of more than 128 bits
     went through the big-int library, which makes a new vector for each

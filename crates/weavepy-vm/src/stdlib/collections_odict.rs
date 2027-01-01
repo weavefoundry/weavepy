@@ -557,25 +557,36 @@ pub(crate) fn exact_view_entries(view: &PyInstance) -> Option<Vec<Object>> {
     if !native_iter(vcls, kind + 1) {
         return None;
     }
-    let keys = exact_keys(&od)?;
     if kind == 0 {
-        return Some(keys);
+        return exact_keys(&od);
     }
+    let order = exact_order(&od)?;
     let Some(Object::Dict(main)) = od.native.get() else {
         return None;
     };
-    let m = main.try_borrow().ok()?;
-    keys.into_iter()
-        .map(|k| {
-            let probe = crate::object::LeafProbe::new(&k)?;
-            let v = m.get(&probe)?.clone();
-            Some(if kind == 1 {
-                v
-            } else {
-                Object::new_tuple_array([k, v])
-            })
-        })
-        .collect()
+    let (order, m) = (order.try_borrow().ok()?, main.try_borrow().ok()?);
+    let mut out = Vec::with_capacity(order.len());
+    for k in order.keys() {
+        let probe = crate::object::LeafProbe::new(&k.0)?;
+        let v = m.get(&probe)?.clone();
+        out.push(if kind == 1 {
+            v
+        } else {
+            Object::new_tuple_array([k.0.clone(), v])
+        });
+    }
+    Some(out)
+}
+
+/// What iterating `inst` yields when it is an exact `OrderedDict` or a
+/// view of one (see [`exact_keys`] and [`exact_view_entries`]), read with
+/// no code run. `None` for anything else.
+pub(crate) fn plain_items(inst: &PyInstance) -> Option<Vec<Object>> {
+    match inst.cls_raw().collections_kind.get() {
+        KIND_ODICT => exact_keys(inst),
+        KIND_ODICT_VIEW => exact_view_entries(inst),
+        _ => None,
+    }
 }
 
 /// The version token of the `OrderedDict` class last found by
@@ -591,6 +602,16 @@ static PURE_INIT_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// in order, as its iterator gives them (cloning them runs no code).
 /// `None` for anything else.
 pub(crate) fn exact_keys(inst: &PyInstance) -> Option<Vec<Object>> {
+    let order = exact_order(inst)?;
+    let order = order.try_borrow().ok()?;
+    let mut out = Vec::with_capacity(order.len());
+    out.extend(order.keys().map(|k| k.0.clone()));
+    Some(out)
+}
+
+/// The order of `inst`'s keys, for [`exact_keys`]: `None` for anything but
+/// an exact `OrderedDict` that iterates natively.
+fn exact_order(inst: &PyInstance) -> Option<Rc<RefCell<DictData>>> {
     let cls = inst.cls_raw();
     if cls.collections_kind.get() != KIND_ODICT || inst.native.get().is_none() {
         return None;
@@ -604,14 +625,7 @@ pub(crate) fn exact_keys(inst: &PyInstance) -> Option<Vec<Object>> {
     if !kept || inst.slots.try_borrow_mut().is_err() {
         return None;
     }
-    let order = order_of(inst);
-    let keys = order
-        .try_borrow()
-        .ok()?
-        .keys()
-        .map(|k| k.0.clone())
-        .collect();
-    Some(keys)
+    Some(order_of(inst))
 }
 
 /// `OrderedDict.__iter__(self)`.

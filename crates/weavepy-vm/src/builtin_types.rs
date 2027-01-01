@@ -1052,6 +1052,10 @@ impl BuiltinTypes {
         for ty in [&map_, &filter_, &zip_] {
             ty.pure_new.set(Some(crate::seqiter::seq_ctor_pure));
         }
+        property_.pure_new.set(Some(crate::builtins::property_pure));
+        for ty in [&staticmethod_, &classmethod_] {
+            ty.pure_new.set(Some(crate::builtins::method_wrapper_pure));
+        }
         let bt = BuiltinTypes {
             object_: object_.clone(),
             type_: type_.clone(),
@@ -1999,12 +2003,11 @@ pub(crate) fn object_new(args: &[Object]) -> Result<Object, RuntimeError> {
     use crate::types::PyInstance;
     let cls = match args.first() {
         Some(Object::Type(t)) => t.clone(),
-        _ => {
-            return Err(crate::error::type_error(
-                "object.__new__(): first arg must be a class".to_owned(),
-            ))
-        }
+        _ => new_wrapper_class(&builtin_types().object_, args)?.clone(),
     };
+    if args.len() > 1 && Rc::ptr_eq(&cls, &builtin_types().object_) {
+        return Err(crate::error::type_error("object() takes no arguments"));
+    }
     // `object.__new__(cls)` of a class its memoized construction plan
     // proved plain: the allocation every check below would reach.
     if args.len() == 1 {
@@ -2250,7 +2253,10 @@ fn make_default_new() -> Object {
     let obj = Object::Builtin(Rc::new(BuiltinFn {
         name: "__new__",
         binds_instance: false,
-        call: Box::new(object_new),
+        call: Box::new(|args| {
+            new_wrapper_class(&builtin_types().object_, args)?;
+            object_new(args)
+        }),
         // CPython's `object.__new__(cls, *args, **kwargs)` ignores excess
         // arguments when `cls` overrides `__init__` but not `__new__`
         // (`tp_new_wrapper` → `excess_args` rules): `Future.__new__(Future,
@@ -6509,40 +6515,10 @@ fn install_value_type_new(bt: &BuiltinTypes) {
         &bt.set_,
         &bt.frozenset_,
     ] {
-        // `int.__new__` carries its owner so the `tp_new_wrapper` safety
-        // check can reject `int.__new__(bool, 0)` (bool's tp_new differs
-        // from int's in CPython) while `bool.__new__(bool, 0)` still works.
-        let wrapper = if Rc::ptr_eq(ty, &bt.int_) {
-            make_owned_new("int")
-        } else {
-            make_default_new()
-        };
+        let (wrapper, fast) = make_typed_new(bt, ty);
         register_new_metadata(&wrapper, ty);
-        // `str.__new__(cls, s)`, `tuple.__new__(cls, t)` and
-        // `int.__new__(cls, n)` of a value already of the type (a
-        // subclass's `super().__new__(cls, value)`, as `email`'s `Terminal`
-        // tokens make): the allocation, which runs no code for these.
-        if let Object::Builtin(b) = &wrapper {
-            if Rc::ptr_eq(ty, &bt.str_) {
-                crate::leaf_builtins::register_fast(b, |args| match args {
-                    [Object::Type(_), Object::Str(_)] => Some(object_new(args)),
-                    _ => None,
-                });
-            } else if Rc::ptr_eq(ty, &bt.tuple_) {
-                crate::leaf_builtins::register_fast(b, |args| match args {
-                    [Object::Type(_), Object::Tuple(_)] => Some(object_new(args)),
-                    _ => None,
-                });
-            } else if Rc::ptr_eq(ty, &bt.int_) {
-                crate::leaf_builtins::register_fast(b, |args| match args {
-                    [Object::Type(cls), Object::Int(_)]
-                        if !(cls.flags.is_builtin && cls.name == "bool") =>
-                    {
-                        Some(object_new(args))
-                    }
-                    _ => None,
-                });
-            }
+        if let (Object::Builtin(b), Some(fast)) = (&wrapper, fast) {
+            crate::leaf_builtins::register_fast(b, fast);
         }
         ty.dict
             .borrow_mut()
@@ -6568,51 +6544,57 @@ fn register_new_metadata(wrapper: &Object, ty: &Rc<TypeObject>) {
     crate::descr_registry::set_builtin_module(wrapper, Object::None);
 }
 
-/// Like [`make_default_new`], but the wrapper knows which built-in type it
-/// was installed on, mirroring CPython's `tp_new_wrapper` "staticbase"
-/// check: calling `A.__new__(B, …)` when `B` overrides `A`'s `tp_new`
-/// raises "A.__new__(B) is not safe, use B.__new__()". Only the
-/// `int`/`bool` pair matters among WeavePy's built-ins (bool is the one
-/// built-in subclass with its own constructor semantics).
-fn make_owned_new(owner: &'static str) -> Object {
-    use crate::object::BuiltinFn;
-    fn reject_bool(owner: &str, args: &[Object]) -> Result<(), RuntimeError> {
-        if owner == "int" {
-            if let Some(Object::Type(cls)) = args.first() {
-                if cls.flags.is_builtin && cls.name == "bool" {
-                    return Err(crate::error::type_error(
-                        "int.__new__(bool) is not safe, use bool.__new__()".to_owned(),
-                    ));
-                }
+/// A built-in type's own `__new__`, and its half that runs no code. The
+/// wrapper knows its type, for the checks of CPython's `tp_new_wrapper`
+/// (`dict.__new__(SomeList)` is refused) and to build a subclass's value as
+/// the type would.
+#[allow(clippy::type_complexity)]
+fn make_typed_new(
+    bt: &BuiltinTypes,
+    ty: &Rc<TypeObject>,
+) -> (
+    Object,
+    Option<fn(&[Object]) -> Option<Result<Object, RuntimeError>>>,
+) {
+    macro_rules! of {
+        ($($kind:literal)*) => {
+            match seed_kinds(bt).iter().position(|k| Rc::ptr_eq(k, ty)) {
+                $(Some($kind) => (typed_new_of::<$kind>(), Some(typed_new_fast::<$kind>)),)*
+                // (`bool`, which has no subclasses.)
+                _ => (typed_new_of::<BOOL_KIND>(), None),
             }
-        }
-        Ok(())
+        };
     }
-    let owner2 = owner;
-    // Raw builtin, like `make_default_new` — CPython type dicts hold the
+    of!(0 1 2 3 4 5 6 7 8 9 10)
+}
+
+/// `bool`'s number beside [`seed_kinds`]'s.
+const BOOL_KIND: usize = 11;
+
+/// The type whose `__new__` has the number `kind`.
+fn kind_type(bt: &BuiltinTypes, kind: usize) -> &Rc<TypeObject> {
+    seed_kinds(bt).get(kind).copied().unwrap_or(&bt.bool_)
+}
+
+/// Whether the values of [`seed_kinds`]'s `kind` are filled by `__init__`:
+/// its `__new__` takes any arguments and ignores them.
+fn kind_fills_later(kind: usize) -> bool {
+    matches!(kind, 4 | 8..=10)
+}
+
+/// The wrapper of [`make_typed_new`].
+fn typed_new_of<const K: usize>() -> Object {
+    use crate::object::BuiltinFn;
+    // Raw builtin, like `make_default_new`: CPython type dicts hold the
     // bare `PyCFunction`, never a staticmethod wrapper.
     let obj = Object::Builtin(Rc::new(BuiltinFn {
         name: "__new__",
         binds_instance: false,
-        call: Box::new(move |args| {
-            reject_bool(owner, args)?;
-            object_new(args)
-        }),
-        // `int.__new__(cls, x, base=…)` — the argument clinic exposes
-        // `base` by keyword (pickletester's ComplexNewObjEx round-trips
-        // through NEWOBJ_EX exactly this way).
-        call_kw: Some(Box::new(move |args, kwargs| {
-            reject_bool(owner2, args)?;
-            if kwargs.is_empty() {
-                return object_new(args);
-            }
-            if let Some(res) = int_new_kw(args, kwargs) {
-                return res;
-            }
-            Err(crate::error::type_error(
-                "__new__() takes no keyword arguments".to_owned(),
-            ))
-        })),
+        call: Box::new(|args| typed_new::<K>(args, &[])),
+        // (By keyword: `int.__new__(cls, x, base=…)`, `str.__new__(cls, b,
+        // encoding=…)`; pickletester's ComplexNewObjEx goes through
+        // NEWOBJ_EX exactly this way.)
+        call_kw: Some(Box::new(typed_new::<K>)),
     }));
     crate::descr_registry::mark_default_new(&obj);
     // CPython `object.__new__`'s clinic string — `inspect.signature(
@@ -6623,38 +6605,111 @@ fn make_owned_new(owner: &'static str) -> Object {
     obj
 }
 
-/// `int.__new__(cls, …, base=…)`: forward the keyword form to the real int
-/// constructor, then re-wrap in `cls` when it's a strict subclass (CPython
-/// `long_new` → `long_subtype_new`). Returns `None` when `cls` isn't an
-/// int-family user type (the caller falls back to its arity policy).
-fn int_new_kw(
+/// The class that `of.__new__` (`of` a built-in type) is called for, its
+/// first argument, as CPython's `tp_new_wrapper` checks it.
+fn new_wrapper_class<'a>(
+    of: &Rc<TypeObject>,
+    args: &'a [Object],
+) -> Result<&'a Rc<TypeObject>, RuntimeError> {
+    let name = of.name.as_str();
+    let cls = match args.first() {
+        Some(Object::Type(cls)) => cls,
+        None => {
+            return Err(crate::error::type_error(format!(
+                "{name}.__new__(): not enough arguments"
+            )))
+        }
+        Some(x) => {
+            return Err(crate::error::type_error(format!(
+                "{name}.__new__(X): X is not a type object ({})",
+                x.type_name()
+            )))
+        }
+    };
+    if !Rc::ptr_eq(cls, of) && !cls.is_subclass_of(of) {
+        return Err(crate::error::type_error(format!(
+            "{name}.__new__({0}): {0} is not a subtype of {name}",
+            cls.name
+        )));
+    }
+    Ok(cls)
+}
+
+/// `T.__new__(cls, ...)` for the built-in type `T` numbered `K`.
+fn typed_new<const K: usize>(
     args: &[Object],
     kwargs: &[(String, Object)],
-) -> Option<Result<Object, RuntimeError>> {
-    use crate::types::PyInstance;
-    let Some(Object::Type(cls)) = args.first() else {
-        return None;
-    };
+) -> Result<Object, RuntimeError> {
     let bt = builtin_types();
-    if !cls.is_subclass_of(&bt.int_) {
-        return None;
+    let of = kind_type(bt, K);
+    let cls = new_wrapper_class(of, args)?;
+    if kind_fills_later(K) {
+        // (`dict.__new__(dict, x)` is an empty dict.)
+        let builtin = cls.flags.is_builtin;
+        let other = builtin && kwargs.is_empty() && !Rc::ptr_eq(cls, of);
+        return object_new(if other { args } else { &args[..1] });
     }
-    if cls.flags.is_builtin && !Rc::ptr_eq(cls, &bt.int_) {
-        // bool (and any other builtin int-family type) rejects kwargs.
-        return None;
+    // `bool`'s own constructor makes its two values only.
+    if K == 0 && Rc::ptr_eq(cls, &bt.bool_) {
+        return Err(crate::error::type_error(
+            "int.__new__(bool) is not safe, use bool.__new__()",
+        ));
     }
-    let ptr = crate::vm_singletons::current_interpreter_ptr()?;
+    if kwargs.is_empty() {
+        return object_new(args);
+    }
+    let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() else {
+        return object_new(args);
+    };
     // SAFETY: published by an enclosing VM frame still live on this
     // thread; the GIL keeps the access exclusive.
     let interp = unsafe { &mut *ptr };
-    let v = match interp.type_call_default(&bt.int_, &args[1..], kwargs) {
-        Ok(v) => v,
-        Err(e) => return Some(Err(e)),
-    };
-    if Rc::ptr_eq(cls, &bt.int_) {
-        return Some(Ok(v));
+    let v = interp.type_call_default(of, &args[1..], kwargs)?;
+    if cls.flags.is_builtin {
+        return Ok(v);
     }
-    let inst = Object::Instance(Rc::new(PyInstance::with_native(cls.clone(), v)));
+    let inst = Object::Instance(Rc::new(crate::types::PyInstance::with_native(
+        cls.clone(),
+        v,
+    )));
+    crate::gc_trace::track(&inst);
+    Ok(inst)
+}
+
+/// [`typed_new`] of a class written in Python, its value one of the type
+/// already or none (a subclass's `super().__new__(cls, value)`, as
+/// `email`'s `Terminal` tokens make): the allocation, which runs no code.
+/// `None` touched nothing.
+fn typed_new_fast<const K: usize>(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Type(cls), rest @ ..] = args else {
+        return None;
+    };
+    if cls.flags.is_builtin || !cls.is_subclass_of(kind_type(builtin_types(), K)) {
+        return None;
+    }
+    let native = match (K, rest) {
+        (0, [v @ (Object::Int(_) | Object::Long(_))])
+        | (1, [v @ Object::Float(_)])
+        | (2, [v @ Object::Complex(_)])
+        | (3, [v @ Object::Str(_)])
+        | (5, [v @ Object::Bytes(_)])
+        | (6, [v @ Object::Tuple(_)])
+        | (7, [v @ Object::FrozenSet(_)]) => v.clone(),
+        (0, []) => Object::Int(0),
+        (1, []) => Object::Float(0.0),
+        (1, [Object::Int(n)]) => Object::Float(*n as f64),
+        (3, []) => Object::from_static(""),
+        (6, []) => Object::new_tuple(Vec::new()),
+        (4 | 7, []) => return Some(object_new(args)),
+        (8, _) => Object::new_list(Vec::new()),
+        (9, _) => Object::new_set_from(Vec::<Object>::new()),
+        (10, _) => Object::Dict(Rc::new(RefCell::new(DictData::default()))),
+        _ => return None,
+    };
+    let inst = Object::Instance(Rc::new(crate::types::PyInstance::with_native(
+        cls.clone(),
+        native,
+    )));
     crate::gc_trace::track(&inst);
     Some(Ok(inst))
 }

@@ -4572,6 +4572,15 @@ unsafe extern "C" fn h_compare_site(st: *mut State, site: *const BinopSite) -> u
             u32::from(r)
         };
         let kind: CompareKind = std::mem::transmute((s.arg & !COMPARE_OP_TO_BOOL_FLAG) as u8);
+        // (`d.get(key) == condition`: a built-in value's comparison leaves
+        // the pair to the instance's own method, so the operands trade
+        // places for it.)
+        let deferred = s.dunder
+            && matches!(&*at.add(1), Object::Instance(_))
+            && Interpreter::compare_deferred(&*at, &*at.add(1), kind);
+        if deferred {
+            std::ptr::swap(at, at.add(1));
+        }
         // An instance's own method first, where the site has seen
         // instances (no plain shape answers for one that has a method).
         if matches!(&*at, Object::Foreign(_)) || s.dunder && matches!(&*at, Object::Instance(_)) {
@@ -4591,9 +4600,12 @@ unsafe extern "C" fn h_compare_site(st: *mut State, site: *const BinopSite) -> u
                 crate::object_compare_note(&*s.code, s.pc as usize);
                 return left(st, s.pc + 1, s.pc, s.slot as usize + 1);
             }
-            if let Some(f) = Interpreter::compare_instance_dunder(&*at, &*at.add(1), kind) {
+            if let Some(f) = Interpreter::compare_instance_dunder(&*at, &*at.add(1), kind)
+                .or_else(|| Interpreter::compare_payload_dunder(&*at, &*at.add(1), kind))
+            {
+                let payload = has_payload(&*at);
                 // (The site's method, for a later compile to lower in line.)
-                if let Some(ext) = crate::code_vm_ext(&*s.code) {
+                if let (false, Some(ext)) = (deferred, crate::code_vm_ext(&*s.code)) {
                     if !crate::dunder_known(ext, s.pc as usize) {
                         crate::compare_note(ext, s.pc as usize, &f, &*at, &*at.add(1));
                     }
@@ -4606,6 +4618,7 @@ unsafe extern "C" fn h_compare_site(st: *mut State, site: *const BinopSite) -> u
                 // answers the same: CPython's identity fallback (see
                 // `compare_scalar_declines`).
                 if r == 3
+                    && !payload
                     && matches!(kind, CompareKind::Eq | CompareKind::NotEq)
                     && crate::compare_scalar_declines(&*at.add(1))
                 {
@@ -4718,6 +4731,13 @@ unsafe extern "C" fn h_compare_site(st: *mut State, site: *const BinopSite) -> u
         }
         left(st, s.pc, s.last, s.slot as usize + 2)
     }
+}
+
+/// Whether `x` is an instance of a subclass of a built-in type, with that
+/// type's value in it.
+#[inline(always)]
+fn has_payload(x: &Object) -> bool {
+    matches!(x, Object::Instance(i) if i.native.get().is_some())
 }
 
 /// Whether `a` and `b` are two exact tuples, lists or dicts, whose
@@ -5246,6 +5266,7 @@ unsafe fn compare_method(
                     // and `!=` come down to identity, and the two aren't
                     // one object.
                     v if matches!(kind, CompareKind::Eq | CompareKind::NotEq)
+                        && !has_payload(&*at)
                         && crate::compare_scalar_declines(&*at.add(1))
                         && v.is_same(&crate::vm_singletons::not_implemented()) =>
                     {
@@ -7386,6 +7407,14 @@ unsafe fn for_iter_chain(st: *mut State, it: *mut Object, out: *mut Object, pc: 
                 // to step.)
                 if !matches!(active, None | Some(Object::Iter(_))) {
                     return h_for_iter_lazy(st, it, out, pc);
+                }
+                // (Its iterables given by a generator, which the loop runs:
+                // `chain.from_iterable(f(x) for x in xs)`.)
+                if crate::seqiter::chain_of_generator(l) && !(*st).sw.is_null() {
+                    return match for_iter_ahead(&mut *st, it, out, pc) {
+                        3 => for_iter_lane(&mut *st, it, pc),
+                        r => r,
+                    };
                 }
                 if let Some(v) = crate::seqiter::chain_step(l) {
                     if let Object::Int(i) = v {
@@ -10162,7 +10191,7 @@ enum AheadStep {
 /// As [`for_iter_gen_lazy`]'s, `it` holding the adapter.
 #[inline(never)]
 unsafe fn run_ahead(st: &mut State, it: *mut Object, pc: usize) -> AheadStep {
-    use crate::seqiter::{self, AheadAt, GenLane, ZipAt};
+    use crate::seqiter::{self, AheadAt, ChainAt, GenLane, ZipAt};
     // SAFETY: the caller's contract; the stack slot keeps the adapter
     // alive while the loop is at its step.
     unsafe {
@@ -10173,7 +10202,11 @@ unsafe fn run_ahead(st: &mut State, it: *mut Object, pc: usize) -> AheadStep {
         if (*st.maybe_dead).get() || crate::hot_gates::loop_gen() != st.snap_gen {
             return AheadStep::General;
         }
-        let lane = if zip {
+        // `chain.from_iterable(f(x) for x in xs)`: the generator gives the
+        // chain's iterables, not its items.
+        let chained = !zip && seqiter::chain_of_generator(l);
+        let mut iterable = None;
+        let lane = if zip || chained {
             GenLane::Never
         } else {
             match seqiter::ahead_lane(l) {
@@ -10182,6 +10215,41 @@ unsafe fn run_ahead(st: &mut State, it: *mut Object, pc: usize) -> AheadStep {
             }
         };
         loop {
+            if chained {
+                let g = match seqiter::chain_at(l, iterable.take()) {
+                    ChainAt::Item(v) => return AheadStep::Item(v),
+                    ChainAt::End => return AheadStep::End,
+                    ChainAt::Other => return AheadStep::General,
+                    ChainAt::Inner => None,
+                    ChainAt::Run(g) => Some(g),
+                    ChainAt::Spent(spent) => {
+                        (*st.interp.cast_mut()).release(spent);
+                        if (*st.maybe_dead).get() {
+                            return AheadStep::General;
+                        }
+                        continue;
+                    }
+                };
+                if let Some(g) = g {
+                    match resume_ahead(st, it, &g, pc) {
+                        LazyGen::Yielded(v) => iterable = Some(v),
+                        LazyGen::Returned(v) => drop(v),
+                        LazyGen::Switched => {
+                            if !ahead_here(st, it, pc) {
+                                return AheadStep::Switched;
+                            }
+                        }
+                        LazyGen::No => return AheadStep::General,
+                    }
+                    if (*st.maybe_dead).get() || crate::hot_gates::loop_gen() != st.snap_gen {
+                        if let Some(v) = iterable {
+                            seqiter::ahead_put(l, v);
+                        }
+                        return AheadStep::General;
+                    }
+                    continue;
+                }
+            }
             // The generator the step runs next, past an item it left.
             let g = if zip {
                 match seqiter::zip_ahead(l) {
@@ -10220,15 +10288,7 @@ unsafe fn run_ahead(st: &mut State, it: *mut Object, pc: usize) -> AheadStep {
                 }
                 LazyGen::Returned(v) => drop(v),
                 LazyGen::Switched => {
-                    settle(st);
-                    let len = it.offset_from(st.stack) as usize + 1;
-                    let sw = &*st.sw;
-                    let frame = &*st.frame;
-                    if sw.pending.is_some()
-                        || !std::ptr::eq(sw.cur, st.frame)
-                        || frame.pc as usize != pc
-                        || frame.stack.len() != len
-                    {
+                    if !ahead_here(st, it, pc) {
                         return AheadStep::Switched;
                     }
                 }
@@ -10238,6 +10298,27 @@ unsafe fn run_ahead(st: &mut State, it: *mut Object, pc: usize) -> AheadStep {
                 return AheadStep::General;
             }
         }
+    }
+}
+
+/// Whether the loop's own activation, at its `FOR_ITER` at `pc` of the
+/// adapter at `it`, is what runs after a generator's run that switched: the
+/// generator gave its item, or ended.
+///
+/// # Safety
+///
+/// As [`run_ahead`]'s.
+unsafe fn ahead_here(st: &mut State, it: *mut Object, pc: usize) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe {
+        settle(st);
+        let len = it.offset_from(st.stack) as usize + 1;
+        let sw = &*st.sw;
+        let frame = &*st.frame;
+        sw.pending.is_none()
+            && std::ptr::eq(sw.cur, st.frame)
+            && frame.pc as usize == pc
+            && frame.stack.len() == len
     }
 }
 
@@ -17678,7 +17759,10 @@ unsafe extern "C" fn h_note_global_attr(
                 };
                 if matches!(
                     &*m.val,
-                    Object::Unbound | Object::ClassMethod(_) | Object::Module(_)
+                    Object::Unbound
+                        | Object::ClassMethod(_)
+                        | Object::StaticMethod(_)
+                        | Object::Module(_)
                 ) {
                     return;
                 }
@@ -18673,6 +18757,9 @@ pub(crate) struct MethodSite {
     /// The class version at which the site last loaded through a Python
     /// descriptor's `__get__` (`0`: never).
     descr_ver: u64,
+    /// The class version at which the class's Python `__getattr__` answers
+    /// the site's name ([`method_hook`]; `0`: never seen to).
+    hook_ver: u64,
     /// The site's standing as one that loads a method for more receiver
     /// classes than its caches hold (see [`method_mega`]), as
     /// [`AttrSite::mega`], and the loads its caches missed before that.
@@ -18686,6 +18773,11 @@ pub(crate) struct MethodSite {
     /// answered the load with the class itself missing the name (`0`:
     /// never), as [`AttrSite::py_hook`].
     py_hook: u64,
+    /// The properties whose getters the site last called, one per class
+    /// version they were found under ([`method_getter`]), and where the
+    /// next goes.
+    prop: [Option<(u64, Rc<crate::object::PyProperty>)>; 2],
+    prop_next: bool,
 }
 
 /// The loads a method site's caches miss before its megamorphic lane
@@ -18922,10 +19014,158 @@ unsafe fn method_descr(st: *mut State, s: &mut MethodSite) -> Option<u32> {
     }
 }
 
+/// A method load (`obj.attr(...)`) of a property of the instance's class
+/// (see `Interpreter::plain_getter`): its getter's value in the receiver's
+/// slot under an empty self slot, as the full handler leaves a value that
+/// isn't a plain method. A warm pure leaf is evaluated in place, any other
+/// getter called directly. (Each such load left compiled code: 5,000
+/// instructions for `self.fn(x)` against CPython's 1,400.) `None` touched
+/// nothing.
+///
+/// # Safety
+///
+/// As [`method_descr`]'s.
+#[inline(never)]
+unsafe fn method_getter(st: *mut State, s: &mut MethodSite) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let st = &mut *st;
+        let (pc, slot) = (s.pc as usize, s.len as usize - 1);
+        let base = st.stack.add(slot);
+        let Object::Instance(inst) = &*base else {
+            return None;
+        };
+        let ver = inst.cls_raw().attr_version.peek();
+        let known = s
+            .prop
+            .iter()
+            .flatten()
+            .find(|(held, _)| ver != 0 && ver == *held);
+        let getter = match known {
+            Some((_, prop)) => match &*prop.fget.as_ptr() {
+                Object::Function(f) if Interpreter::getter_code_ok(&*f.code.as_ptr()) => f.clone(),
+                _ => return None,
+            },
+            _ => {
+                let code = &*s.code;
+                let (prop, f) = Interpreter::plain_getter(code, inst, code.instructions[pc].arg)?;
+                if ver != 0 {
+                    s.prop[usize::from(s.prop_next)] = Some((ver.quiet(), prop));
+                    s.prop_next = !s.prop_next;
+                }
+                f
+            }
+        };
+        let gcode: &Rc<CodeObject> = &*getter.code.as_ptr();
+        if crate::code_is_pure_leaf(gcode)
+            && crate::pure_leaf_warm(gcode)
+            && crate::recursion::current_depth() < crate::recursion::recursion_limit()
+            && droppable(&*base)
+        {
+            if let Some(v) = (*st.interp).leaf_getter_eval(gcode, &getter, base) {
+                crate::drop_hot(std::mem::replace(&mut *base, v));
+                base.add(1).write(Object::Unbound);
+                return Some(0);
+            }
+        }
+        // (An inlined body's site numbers its pc and slots its own way.)
+        if s.direct.is_null()
+            || st.sw.is_null()
+            || !std::ptr::eq(Rc::as_ptr(&(*st.frame).code), s.code)
+        {
+            return None;
+        }
+        base.add(1).write(base.read());
+        base.write(Object::Function(getter));
+        let op = Some(records::MethodOp::Method);
+        let r = direct_call_out(st, pc, slot, slot + 2, &mut *s.direct, op);
+        match r {
+            Some(0) => {
+                base.add(1).write(Object::Unbound);
+                // (A receiver only the load held died with the call.)
+                if (*st.maybe_dead).get() {
+                    return Some(left_marked(st, s.pc, slot + 2));
+                }
+            }
+            None => {
+                let f = base.read();
+                base.write(base.add(1).read());
+                warm_hook(&f);
+            }
+            _ => {}
+        }
+        r
+    }
+}
+
+/// A method load of an instance whose class lacks the site's name (as the
+/// caller knows) and answers it with a `__getattr__` written in Python
+/// (`self.dispatch.before_attach(x)`): the hook called directly, as
+/// [`hook_call`] calls it for a read, its value in the receiver's slot
+/// under an empty self slot. `None` touched nothing.
+///
+/// # Safety
+///
+/// As [`method_descr`]'s.
+#[inline(never)]
+unsafe fn method_hook(st: *mut State, s: &mut MethodSite) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let st = &mut *st;
+        // (An inlined body's site numbers its pc and slots its own way.)
+        if s.direct.is_null()
+            || st.sw.is_null()
+            || !std::ptr::eq(Rc::as_ptr(&(*st.frame).code), s.code)
+        {
+            return None;
+        }
+        let (pc, slot) = (s.pc as usize, s.len as usize - 1);
+        let base = st.stack.add(slot);
+        let Object::Instance(inst) = &*base else {
+            return None;
+        };
+        let code = &*s.code;
+        let arg = code.instructions[pc].arg;
+        let name = code.names.get(arg as usize)?;
+        if !Interpreter::getattr_hook_inst_misses(inst, name) {
+            return None;
+        }
+        let hook = plain_hook(inst)?;
+        let name = crate::code_name_str(code, arg, name);
+        base.add(1).write(base.read());
+        base.write(Object::Function(hook));
+        base.add(2).write(name);
+        let op = Some(records::MethodOp::Method);
+        let r = direct_call_out(st, pc, slot, slot + 3, &mut *s.direct, op);
+        match r {
+            Some(0) => {
+                base.add(1).write(Object::Unbound);
+                // (A receiver only the load held died with the call.)
+                if (*st.maybe_dead).get() {
+                    return Some(left_marked(st, s.pc, slot + 2));
+                }
+            }
+            None => {
+                drop(base.add(2).read());
+                let f = base.read();
+                base.write(base.add(1).read());
+                warm_hook(&f);
+            }
+            _ => {}
+        }
+        r
+    }
+}
+
 /// [`MethodSite::own`]'s names for a `__slots__` member (`self._fn(...)`
 /// of a callable a slot holds), at its position in the class's slot
 /// layout: a data descriptor, which no instance entry shadows.
 const OWN_SLOT: u64 = 2;
+
+/// [`MethodSite::own`]'s names for a named tuple's field that holds a
+/// callable (`check.fn(...)`), at its index in the tuple the instance is:
+/// a data descriptor, too.
+const OWN_FIELD: u64 = 3;
 
 /// A `staticmethod` or `classmethod` (or cached-method wrapper) the site
 /// loaded last, while the class version holds and the instance can't
@@ -19006,6 +19246,11 @@ unsafe fn method_own_hit(
         let v = if keys == OWN_SLOT {
             // (The class's version settles its layout.)
             inst.laid_out_slot(idx as usize)
+        } else if keys == OWN_FIELD {
+            match inst.native.get() {
+                Some(Object::Tuple(t)) => t.get(idx as usize),
+                _ => None,
+            }
         } else if keys == OWN_PUBLISHED {
             // (Its entry at the position, by the site's name.)
             let code = &*s.code;
@@ -19137,6 +19382,25 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
                         (*st).stack.add(s.len as usize).write(Object::Unbound);
                         return 0;
                     }
+                }
+            }
+        }
+        // Likewise by one that isn't a leaf, called directly.
+        if s.hook_ver != 0 {
+            if let Object::Instance(inst) = &*top {
+                if inst.cls_raw().attr_version.peek() == s.hook_ver {
+                    if let Some(r) = method_hook(st, s) {
+                        return r;
+                    }
+                }
+            }
+        }
+        // Or a property the site called the getter of last.
+        if let (Object::Instance(inst), [Some(_), _]) = (&*top, &s.prop) {
+            let ver = inst.cls_raw().attr_version.peek();
+            if s.prop.iter().flatten().any(|(held, _)| ver == *held) {
+                if let Some(r) = method_getter(st, s) {
+                    return r;
                 }
             }
         }
@@ -19308,7 +19572,24 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
                 // as its `__get__` binds it (the call's probe takes the
                 // instance as its first argument), kept in the memo above.
                 // Likewise an extension's function object (one of Cython's).
-                if let Some(w) = lru_method_attr(s, inst).or_else(|| {
+                // (Under a `classmethod` or a `staticmethod` the class goes
+                // in the self slot, or nothing.)
+                let held = lru_method_attr(s, inst);
+                if let (Some((w, binds @ (DESC_CLASS | DESC_UNBOUND))), true) =
+                    (&held, droppable(&*top))
+                {
+                    let ver = inst.cls_raw().attr_version.get();
+                    s.desc = Some((ver, *binds, w.clone()));
+                    if method_desc_hit(st, s, top, inst) {
+                        return 0;
+                    }
+                    s.desc = None;
+                }
+                let held = match held {
+                    Some((w, DESC_INSTANCE)) => Some(w),
+                    _ => None,
+                };
+                if let Some(w) = held.or_else(|| {
                     let code = &*s.code;
                     let i = code.instructions.get(s.pc as usize)?;
                     Interpreter::ext_method_object(code, &*top, i.arg)
@@ -19335,6 +19616,12 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
                 // slot descriptor, which no instance entry shadows): the
                 // value and an empty self slot, its position for the next
                 // time.
+                if let Some(i) = tuple_field_position(s, inst) {
+                    s.own = (inst.cls_raw().attr_version.get(), OWN_FIELD, i);
+                    if method_own_hit(st, s, top, inst) {
+                        return 0;
+                    }
+                }
                 if let Some(i) = slot_member_position(s, inst) {
                     if let (Some(v), true) = (inst.laid_out_slot(i as usize), droppable(&*top)) {
                         let v = crate::clone_hot(v);
@@ -19376,6 +19663,13 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
                         (*st).stack.add(s.len as usize).write(Object::Unbound);
                         return 0;
                     }
+                    if settled {
+                        let held = std::mem::replace(&mut s.hook_ver, ver);
+                        if let Some(r) = method_hook(st, s) {
+                            return r;
+                        }
+                        s.hook_ver = held;
+                    }
                 }
                 Some(inst.clone())
             }
@@ -19397,6 +19691,9 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
             let instance = recv.is_some();
             if instance {
                 drop(recv);
+                if let Some(r) = method_getter(st, s) {
+                    return r;
+                }
                 if let Some(r) = method_descr(st, s) {
                     if r != CALL_DECLINED {
                         return r;
@@ -19497,8 +19794,12 @@ unsafe fn method_slow(st: *mut State, site: *mut MethodSite) -> u32 {
                 Object::Type(t) if Rc::as_ptr(t) as usize == ptr => Some(true),
                 _ => None,
             };
-            if let (Some(binds), Object::Builtin(_) | Object::Function(_)) = (binds, callable) {
-                if builtin || class_method_plain(s, ptr, binds) {
+            let cached = crate::stdlib::functools_mod::is_lru_wrapper(callable);
+            if let (Some(binds), true) = (
+                binds,
+                cached || matches!(callable, Object::Builtin(_) | Object::Function(_)),
+            ) {
+                if (builtin && !cached) || class_method_plain(s, ptr, binds) {
                     s.type_attr = Some((ptr, ver.quiet(), meta, callable.clone(), binds));
                 }
             }
@@ -19667,6 +19968,31 @@ unsafe fn note_builtin_method(st: *mut State, s: &mut MethodSite) {
     }
 }
 
+/// The index of the named tuple field that the method site `s` loads from
+/// `inst`, whose class resolves the name to the field's descriptor under
+/// its default attribute lookup. `None` for any other name.
+fn tuple_field_position(s: &MethodSite, inst: &crate::types::PyInstance) -> Option<u32> {
+    let cls = inst.cls_raw();
+    if !matches!(inst.native.get(), Some(Object::Tuple(_)))
+        || cls.attr_version.peek() == 0
+        || crate::object::exotic_str_keys_possible()
+        || !Interpreter::default_getattribute(cls)
+    {
+        return None;
+    }
+    // SAFETY: the site's code is live (the caller's code runs it).
+    let code = unsafe { &*s.code };
+    let name = code
+        .names
+        .get(code.instructions[s.pc as usize].arg as usize)?;
+    match cls.lookup(name)? {
+        Object::Instance(d) => {
+            u32::try_from(crate::stdlib::collections_native::tuplegetter_index(&d)?).ok()
+        }
+        _ => None,
+    }
+}
+
 /// The position in `inst`'s class's slot layout of the `__slots__` member
 /// the method site `s` loads, when the class resolves the name to that
 /// member's descriptor under its default attribute lookup. `None` for any
@@ -19765,12 +20091,14 @@ const DESC_INSTANCE: u8 = 2;
 
 /// A `functools.lru_cache` wrapper that the class of `inst` holds under the
 /// method load's name (a method cached per call), where the instance can't
-/// shadow it and the class keeps the default lookup: the wrapper.
+/// shadow it and the class keeps the default lookup: the wrapper, and what
+/// goes in the self slot (`DESC_CLASS` for one under a `classmethod`,
+/// nothing for one under a `staticmethod`).
 ///
 /// # Safety
 ///
 /// `s` is a live site of running code.
-unsafe fn lru_method_attr(s: &MethodSite, inst: &crate::types::PyInstance) -> Option<Object> {
+unsafe fn lru_method_attr(s: &MethodSite, inst: &crate::types::PyInstance) -> Option<(Object, u8)> {
     let cls = inst.cls_raw();
     if cls.attr_version.peek() == s.desc_miss || !Interpreter::default_getattribute(cls) {
         return None;
@@ -19781,8 +20109,12 @@ unsafe fn lru_method_attr(s: &MethodSite, inst: &crate::types::PyInstance) -> Op
     if crate::inst_may_shadow(inst, code, arg) {
         return None;
     }
-    let w = cls.lookup(code.names.get(arg as usize)?)?;
-    crate::stdlib::functools_mod::is_lru_wrapper(&w).then_some(w)
+    let (w, binds) = match cls.lookup(code.names.get(arg as usize)?)? {
+        Object::ClassMethod(m) => (m.func(), DESC_CLASS),
+        Object::StaticMethod(m) => (m.func(), DESC_UNBOUND),
+        w => (w, DESC_INSTANCE),
+    };
+    crate::stdlib::functools_mod::is_lru_wrapper(&w).then_some((w, binds))
 }
 
 /// The class (of `type`'s own metaclass) or bound method the instance's
@@ -20256,6 +20588,13 @@ pub(crate) struct AttrSite {
     /// nothing to do at the site (two: a site reading two classes in turn
     /// keeps both answers).
     no_prop: [Cell<u64>; 2],
+    /// A property whose getter no method slot keeps, as one with cells of
+    /// its own, that the site called directly last: the class version it
+    /// was found under, the getter, and the property's getter cell (which
+    /// the class holds while its version stands).
+    /// (One per class, and where the next goes.)
+    called: [Cell<(u64, *const crate::object::PyFunction, *const Object)>; 2],
+    called_next: Cell<bool>,
     /// The tags of the classes [`Self::prop_leaf`]'s entries are for (see
     /// `crate::class_tag`; `0`, none).
     prop_tag: [Cell<u32>; PROP_LEAVES],
@@ -23719,6 +24058,12 @@ unsafe fn class_poly_hit(
             recv.clone(),
             crate::clone_hot(&v),
         ))),
+        Object::Instance(_) if crate::stdlib::functools_mod::is_lru_wrapper(&v) => {
+            Object::BoundMethod(Rc::new(crate::object::BoundMethod::new(
+                recv.clone(),
+                crate::clone_hot(&v),
+            )))
+        }
         Object::StaticMethod(w) => w.func(),
         Object::ClassMethod(w) => Object::BoundMethod(Rc::new(
             crate::object::BoundMethod::py_method(Object::Type(inst.cls()), w.func()),
@@ -23801,7 +24146,8 @@ unsafe fn class_poly_note(site: &AttrSite, inst: &crate::types::PyInstance, v: &
         && matches!(
             v,
             Object::Function(_) | Object::Builtin(_) | Object::BoundMethod(_)
-        );
+        )
+        || crate::stdlib::functools_mod::is_lru_wrapper(v);
     if !plain && !bound {
         return;
     }
@@ -23838,6 +24184,14 @@ unsafe fn class_poly_note(site: &AttrSite, inst: &crate::types::PyInstance, v: &
             }
             (Some(w @ Object::StaticMethod(sm)), _) if sm.func().is_same(v) => w,
             (Some(w @ Object::ClassMethod(_)), Object::BoundMethod(_)) => w,
+            // (A method under `functools.lru_cache`.)
+            (Some(w @ Object::Instance(_)), Object::BoundMethod(bm))
+                if crate::stdlib::functools_mod::is_lru_wrapper(w)
+                    && !bm.redispatch_descriptor
+                    && bm.function.is_same(w) =>
+            {
+                w
+            }
             // A native method the class's own descriptor bound to this
             // instance (see `inst_builtin_bound`, which remembers one
             // class's for the site).
@@ -23942,8 +24296,19 @@ fn memo_value(val: &Object, cls: &Rc<crate::types::TypeObject>) -> Object {
         Object::ClassMethod(cm) => Object::BoundMethod(Rc::new(
             crate::object::BoundMethod::py_method(Object::Type(cls.clone()), cm.func()),
         )),
+        Object::StaticMethod(w) => w.func(),
         v => crate::clone_hot(v),
     }
+}
+
+/// Whether `entry`, a class or static method, is over a function or a
+/// `functools.lru_cache` wrapper.
+fn over_callable(entry: &Object) -> bool {
+    let f = match entry {
+        Object::ClassMethod(w) | Object::StaticMethod(w) => w.func(),
+        _ => return false,
+    };
+    matches!(f, Object::Function(_)) || crate::stdlib::functools_mod::is_lru_wrapper(&f)
 }
 
 /// `inst.__class__` at `site`, where `object`'s descriptor is what answers
@@ -24429,6 +24794,9 @@ fn type_attr_resolve(
     // method, as `classmethod.__get__` makes), or a native static method's
     // function (`str.maketrans`). Owned, as a builtin is.
     let v = match v {
+        // (Over a function or an `lru_cache` wrapper: held below, borrowed.)
+        e @ Object::ClassMethod(_) if !odd && over_callable(&e) => e,
+        e @ Object::StaticMethod(_) if !odd && over_callable(&e) => e,
         Object::ClassMethod(cm) => {
             if !matches!(cm.func(), Object::Builtin(_)) {
                 return None;
@@ -24509,9 +24877,12 @@ fn type_attr_resolve(
         // whole miss chain (some 600 instructions, 1,100 through a
         // global's class).
         Object::Instance(i)
+            // (Or that reads through a class as itself, for all its
+            // `__get__`: `C.method` under `functools.lru_cache`.)
             if !odd
                 && i.cls_raw().attr_version.peek() != 0
-                && i.cls_raw().lookup("__get__").is_none() =>
+                && (i.cls_raw().lookup("__get__").is_none()
+                    || crate::stdlib::functools_mod::reads_as_itself(&i)) =>
         {
             val_ver = i.cls_raw().attr_version.peek().quiet();
             Object::Instance(i)
@@ -24526,6 +24897,8 @@ fn type_attr_resolve(
         // (A built-in class's descriptor, which a class's read returns as it
         // is: `OSError.errno`, `BaseException.args`.)
         v @ (Object::Property(_) | Object::SlotDescriptor(_)) if !odd && cls.flags.is_builtin => v,
+        // (A class or static method over one of `over_callable`'s.)
+        v @ (Object::ClassMethod(_) | Object::StaticMethod(_)) => v,
         _ => return None,
     };
     if let Ok(mut memo) = site.type_attr.try_borrow_mut() {
@@ -24541,7 +24914,10 @@ fn type_attr_resolve(
             val_ver,
         });
     }
-    Some(v)
+    Some(match v {
+        Object::ClassMethod(_) | Object::StaticMethod(_) => memo_value(&v, cls),
+        v => v,
+    })
 }
 
 /// Whether a class read of the dunder `name` may be memoized: `type`
@@ -27874,7 +28250,7 @@ unsafe extern "C" fn h_iter_dunder(
         if st.sw.is_null() || slot + 2 > st.cap {
             return CALL_DECLINED;
         }
-        let Some(f) = Interpreter::iter_dunder(&*st.stack.add(slot)) else {
+        let Some(f) = Interpreter::own_iter_dunder(&*st.stack.add(slot)) else {
             return CALL_DECLINED;
         };
         dunder_call(st, pc, slot, 1, f, site, Some(records::MethodOp::Iter))
@@ -29264,6 +29640,19 @@ unsafe fn getter_first(
         let Object::Instance(inst) = &*at else {
             return None;
         };
+        let ver = inst.cls_raw().attr_version.peek();
+        for (held, f, cell) in site.called.iter().map(Cell::get) {
+            if held == 0
+                || ver != held
+                || !matches!(&*cell, Object::Function(g) if std::ptr::eq(Rc::as_ptr(g), f))
+            {
+                continue;
+            }
+            let getter = crate::MethodSlot::held(f);
+            let (pc, slot) = (site.pc as usize, site.slot as usize);
+            let local = u64::from(local);
+            return property_call(&mut *st, pc, slot, at, local, site.direct, getter);
+        }
         let ms = (*site.ext).method_slot(site.pc as usize)?;
         if !ms.holds_getter() {
             return None;
@@ -29339,6 +29728,38 @@ unsafe fn property_call(
     }
 }
 
+/// The `__getattr__` that `inst`'s class has, when it's a plain function
+/// of `(self, name)`.
+fn plain_hook(inst: &Rc<crate::types::PyInstance>) -> Option<Rc<crate::object::PyFunction>> {
+    let hook = Interpreter::instance_dunder_function(
+        inst,
+        crate::types::AttrKey::vm(crate::types::vm_key::GETATTR_FN),
+        "__getattr__",
+    )?;
+    let code = hook.code();
+    let plain = code.arg_count == 2
+        && code.kwonly_count == 0
+        && !code.has_varargs
+        && !code.has_varkeywords
+        && !code.is_generator
+        && !code.is_coroutine
+        && !code.is_async_generator;
+    drop(code);
+    plain.then_some(hook)
+}
+
+/// Counts a call that the hook `f` (or getter) declined for having no native
+/// code yet toward its compile.
+fn warm_hook(f: &Object) {
+    if let Object::Function(f) = f {
+        let code = f.code();
+        if let Some(ext) = crate::code_vm_ext(&code) {
+            ext.frame_jit
+                .warm_switched(&code, ext, code.varnames.len().max(2));
+        }
+    }
+}
+
 /// `recv.name` at `site` by the class's Python `__getattr__`, the default
 /// lookup known to miss: the hook called directly, as [`property_call`]
 /// calls a getter (`[recv]` becomes the call `[hook, recv, name]`). `None`
@@ -29359,30 +29780,13 @@ unsafe fn hook_call(
 ) -> Option<u32> {
     // SAFETY: the caller's contract.
     unsafe {
-        let hook = Interpreter::instance_dunder_function(
-            inst,
-            crate::types::AttrKey::vm(crate::types::vm_key::GETATTR_FN),
-            "__getattr__",
-        )?;
+        let hook = plain_hook(inst)?;
         let code = &*site.code;
         let (pc, slot) = (site.pc as usize, site.slot as usize);
-        {
-            let hcode = hook.code();
-            if hcode.arg_count != 2
-                || hcode.kwonly_count != 0
-                || hcode.has_varargs
-                || hcode.has_varkeywords
-                || hcode.is_generator
-                || hcode.is_coroutine
-                || hcode.is_async_generator
-            {
-                return None;
-            }
-            // (A hook that can't evaluate as a leaf: the slow path stops
-            // trying it as one.)
-            if !crate::code_is_pure_leaf(&hcode) {
-                site.py_hook.set(0);
-            }
+        // (A hook that can't evaluate as a leaf: the slow path stops
+        // trying it as one.)
+        if !crate::code_is_pure_leaf(&hook.code()) {
+            site.py_hook.set(0);
         }
         let name = crate::code_name_str(code, code.instructions[pc].arg, name);
         let base = st.stack.add(slot);
@@ -29397,13 +29801,7 @@ unsafe fn hook_call(
         if r.is_none() {
             drop(base.add(2).read());
             let f = base.read();
-            if let Object::Function(f) = &f {
-                let code = f.code();
-                if let Some(ext) = crate::code_vm_ext(&code) {
-                    ext.frame_jit
-                        .warm_switched(&code, ext, code.varnames.len().max(2));
-                }
-            }
+            warm_hook(&f);
             if local {
                 crate::drop_hot_at(base.add(1));
             } else {
@@ -29685,11 +30083,22 @@ unsafe fn property_resolved(
                 return Some(0);
             }
         }
-        if site.direct.is_null()
-            || (*st).sw.is_null()
-            || !cls.dunder(crate::types::Dunder::GetAttr).present()
-        {
+        if site.direct.is_null() || (*st).sw.is_null() {
             return None;
+        }
+        if !cls.dunder(crate::types::Dunder::GetAttr).present() {
+            // (A getter that the site's method slot can keep is called
+            // ahead of this.)
+            let gcode: &CodeObject = &*fcode;
+            if gcode.cellvars.is_empty() || !Interpreter::getter_code_ok(gcode) {
+                return None;
+            }
+            let at_next = usize::from(site.called_next.get());
+            site.called[at_next].set((ver.quiet(), f, cell));
+            site.called_next.set(at_next == 0);
+            let getter = crate::MethodSlot::held(f);
+            let local = u64::from(local);
+            return property_call(&mut *st, pc, slot, at, local, site.direct, getter);
         }
         if std::ptr::eq(Rc::as_ptr(&(*(*st).frame).code), site.code) {
             Rc::increment_strong_count(f);
@@ -30621,8 +31030,17 @@ unsafe extern "C" fn h_call_site(
             return step_call(&mut *st, &*code, &*ext, pc, len as usize, None);
         }
         let at = (*st).stack.add(len as usize - argc - 2);
-        if matches!(&*at, Object::BoundMethod(_)) {
-            h_unpack_bound(at);
+        if argc == 0
+            && !matches!(&*at, Object::Function(_) | Object::Builtin(_))
+            && !matches!(&*at.add(1), Object::Unbound)
+        {
+            let pc = (pc_argc & u64::from(u32::MAX)) as usize;
+            if let Some(r) = self_slot_call(&mut *st, pc, len as usize, &mut *site) {
+                return r;
+            }
+        }
+        if matches!(&*at, Object::BoundMethod(_)) && h_unpack_bound(at) != 0 {
+            Interpreter::expand_bound_wrapper(at);
         }
         let callee = &*at;
         if let Object::Function(f) = callee {
@@ -30913,6 +31331,13 @@ unsafe fn partial_here(
                 } else {
                     None
                 };
+                // (`@wraps(f)`, which ends most decorators.)
+                let leaf = leaf.or_else(|| {
+                    if !droppable {
+                        return None;
+                    }
+                    crate::stdlib::functools_mod::wraps_call(func, stored, kw, &ops[2..])
+                });
                 match leaf {
                     Some(r) => r,
                     None if kw.is_empty() => {
@@ -30936,6 +31361,128 @@ unsafe fn partial_here(
         base.add(start).write(r);
         s.len = start + 1;
         Some(0)
+    }
+}
+
+/// The `CALL` at `pc` with no arguments atop a `len`-deep stack, its one
+/// operand in the self slot of a callee that takes no self: what ends a
+/// decorated definition, which CPython compiles so for every callee. The
+/// operand is moved up, to be the argument of the call that a bound method
+/// (`@app.route`), an object with a Python `__call__`, a partial
+/// (`@wraps(f)`) or a class (`@property`) then is, run as those run. `None`
+/// left the call as it was. (Each went through the general helper, out of
+/// compiled code and through the full handler: 7,000 to 11,000 instructions
+/// against CPython's 2,200 to 4,900.)
+///
+/// # Safety
+///
+/// As `h_call`'s; `site` is the instruction's own cache.
+#[inline(never)]
+unsafe fn self_slot_call(
+    s: &mut State,
+    pc: usize,
+    len: usize,
+    site: &mut DirectSite,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let start = len - 2;
+        let at = s.stack.add(start);
+        if s.sw.is_null() || crate::trace::any_observers_active() {
+            return None;
+        }
+        let interp = &*s.interp;
+        let ops = std::slice::from_raw_parts(at, 2);
+        // What runs no code, its operands let go in place.
+        let made = match &ops[0] {
+            Object::Type(t) if t.flags.is_builtin => Interpreter::core_all_droppable(ops)
+                .then(|| interp.leaf_type_call(t, &ops[1..]))
+                .flatten(),
+            Object::BoundMethod(bm)
+                if !bm.redispatch_descriptor && matches!(&bm.function, Object::Builtin(_)) =>
+            {
+                let recv = std::slice::from_ref(&bm.receiver);
+                let none = crate::object::DictData::default();
+                Interpreter::core_all_droppable(ops)
+                    .then(|| {
+                        interp.partial_native_pos_with(&bm.function, recv, &none, &ops[1..], Some)
+                    })
+                    .flatten()
+            }
+            _ => None,
+        };
+        if let Some(r) = made {
+            crate::release_run(at, 2);
+            at.write(r);
+            s.len = start + 1;
+            return Some(0);
+        }
+        if len >= s.cap {
+            return None;
+        }
+        // The function a method or an object calls, and its self.
+        let target = match &ops[0] {
+            Object::BoundMethod(bm)
+                if !bm.redispatch_descriptor && matches!(&bm.function, Object::Function(_)) =>
+            {
+                Some((bm.function.clone(), bm.receiver.clone()))
+            }
+            Object::Type(t) if !t.flags.is_builtin => None,
+            Object::Instance(_) if crate::stdlib::functools_mod::is_partial_exact(&ops[0]) => None,
+            Object::Instance(inst) => {
+                let f = Interpreter::instance_call_function(inst)?;
+                Some((Object::Function(f), ops[0].clone()))
+            }
+            _ => return None,
+        };
+        // The argument goes up, the self slot below it.
+        at.add(2).write(at.add(1).read());
+        let r = match target {
+            Some((f, recv)) => {
+                at.add(1).write(recv);
+                let callee = at.replace(f);
+                let Object::Function(f) = &*at else {
+                    unreachable!("a method's or an object's function")
+                };
+                let f: *const crate::object::PyFunction = Rc::as_ptr(f);
+                let r = match direct_call_out(s, pc, start, len + 1, site, None) {
+                    None => {
+                        let code: &Rc<CodeObject> = &*(*f).code.as_ptr();
+                        match site_leaf_fits(&*f, code, 2) {
+                            Some(missing) if leaf_site_call(s, start, len + 1, missing) => Some(0),
+                            _ => None,
+                        }
+                    }
+                    r => r,
+                };
+                if r.is_none() {
+                    drop(at.replace(callee));
+                    drop(at.add(1).read());
+                } else {
+                    // (The call holds its function and its self: of a
+                    // bound method, only the pair goes.)
+                    (*s.interp).release(callee);
+                }
+                r
+            }
+            None => {
+                at.add(1).write(Object::Unbound);
+                if matches!(&*at, Object::Type(_)) {
+                    if ctor_store_init(s, true, 1, len + 1) {
+                        Some(0)
+                    } else {
+                        let call = records::CallAt::new(pc, start, 1, None);
+                        records::ctor_direct(s, call, len + 1)
+                    }
+                } else {
+                    partial_here(s, pc, start, 1, site)
+                }
+            }
+        };
+        if r.is_none() {
+            at.add(1).write(at.add(2).read());
+        }
+        r
     }
 }
 
@@ -37035,6 +37582,9 @@ unsafe extern "C" fn h_call_kw(st: *mut State, code: *const CodeObject, pc: u64,
             return r;
         }
         // A `functools.lru_cache` wrapper's cache hit, in place.
+        if matches!(&*base.add(start), Object::BoundMethod(_)) {
+            Interpreter::expand_bound_wrapper(base.add(start));
+        }
         if crate::stdlib::functools_mod::is_lru_wrapper(&*base.add(start)) {
             let ops = std::slice::from_raw_parts(base.add(start), len - start);
             if let Some(r) = Interpreter::core_lru_hit_kw(ops, argc) {
@@ -38096,6 +38646,13 @@ unsafe extern "C" fn h_call_ex(
         // A `functools.lru_cache` wrapper's cache hit over a tuple or list
         // and no keywords (`_shadowed_dict_from_weakref_mro_tuple(*refs)`
         // in `inspect`), in place; a miss leaves it to the paths below.
+        if matches!(&*st.stack.add(start), Object::BoundMethod(bm)
+            if crate::stdlib::functools_mod::is_lru_wrapper(&bm.function))
+        {
+            if let Some(r) = lru_spread_hit(st, start) {
+                return r;
+            }
+        }
         if crate::stdlib::functools_mod::is_lru_wrapper(&*st.stack.add(start)) {
             if let Some(r) = lru_spread_hit(st, start) {
                 return r;
@@ -38326,20 +38883,21 @@ unsafe fn lru_spread_hit(st: &mut State, start: usize) -> Option<u32> {
     unsafe {
         let at = st.stack.add(start);
         let ops = std::slice::from_raw_parts(at, 4);
-        let (Object::Instance(inst), Object::Unbound, Object::Unbound) =
-            (&ops[0], &ops[1], &ops[3])
-        else {
+        let (Object::Unbound, Object::Unbound) = (&ops[1], &ops[3]) else {
             return None;
         };
+        let (inst, receiver) = crate::stdlib::functools_mod::lru_callee(&ops[0])?;
         if !Interpreter::core_all_droppable(ops) {
             return None;
         }
         // (The hit alone: a miss, which this lane can't run in place,
         // touches nothing, so the full call counts it once.)
         let r = match &ops[2] {
-            Object::Tuple(t) => crate::stdlib::functools_mod::lru_hit_if_wrapper(inst, t),
+            Object::Tuple(t) => crate::stdlib::functools_mod::lru_hit_spread(inst, receiver, t),
             // (A view that ends before anything runs.)
-            Object::List(l) => crate::stdlib::functools_mod::lru_hit_if_wrapper(inst, l.peek()?),
+            Object::List(l) => {
+                crate::stdlib::functools_mod::lru_hit_spread(inst, receiver, l.peek()?)
+            }
             _ => return None,
         }?;
         crate::release_run(at, 4);
@@ -41538,6 +42096,8 @@ unsafe extern "C" fn h_get_iter(at: *mut Object) -> u32 {
             let Some(
                 native @ (Object::List(_)
                 | Object::Tuple(_)
+                | Object::Str(_)
+                | Object::Bytes(_)
                 | Object::Dict(_)
                 | Object::Set(_)
                 | Object::FrozenSet(_)),
@@ -41592,6 +42152,7 @@ unsafe extern "C" fn h_get_iter(at: *mut Object) -> u32 {
             if cls.native_kind.get() != 0
                 || cls.c_ext_ptr.get() != 0
                 || !cls.dunder(crate::types::Dunder::Iter).builtin_owner()
+                || cls.instances_need_finalize()
                 || !droppable(v)
             {
                 // An `OrderedDict` (`for k in od`): the order iterator its
@@ -45527,6 +46088,11 @@ impl<'a> Lower<'a> {
                     self.exit(INTERP, pc);
                     return false;
                 }
+                // (A site that has run an instance's `__iter__`: what lies
+                // below goes to the frame's stack first, where the method's
+                // direct call needs it, as `tuple` does in `hash(tuple(x
+                // for x in self))`.)
+                self.flush_for_instance(pc);
                 let s = self.top_to_mem();
                 let at = self.slot_addr(s);
                 // (A `for` loop's own iterator, which its `FOR_ITER` takes
@@ -45564,6 +46130,7 @@ impl<'a> Lower<'a> {
             OpCode::CallEx => return self.call_ex(pc),
             // `await`'s and `yield from`'s delegate, through `h_await_iter`.
             OpCode::GetAwaitable | OpCode::GetYieldFromIter if self.depth > 0 => {
+                self.flush_for_instance(pc);
                 let s = self.top_to_mem();
                 let at = self.slot_addr(s);
                 let k = self
@@ -50365,6 +50932,8 @@ impl<'a> Lower<'a> {
             builtin_attr: std::cell::RefCell::new(None),
             prop_leaf: [const { Cell::new((0, 0, 0, 0)) }; PROP_LEAVES],
             no_prop: [const { Cell::new(0) }; 2],
+            called: [const { Cell::new((0, std::ptr::null(), std::ptr::null())) }; 2],
+            called_next: Cell::new(false),
             prop_tag: [const { Cell::new(0) }; PROP_LEAVES],
             enum_memo: Cell::new((0, 0, std::ptr::null(), std::ptr::null(), 0)),
             descr_memo: Cell::new((
@@ -50668,6 +51237,17 @@ impl<'a> Lower<'a> {
         self.b
             .ins()
             .iconst(self.ptr, std::ptr::from_ref(self.ext) as i64)
+    }
+
+    /// [`Self::flush`] before an operator whose site has run an instance's
+    /// own method: its direct call needs the whole stack on the frame's.
+    fn flush_for_instance(&mut self, pc: usize) {
+        if !self.inlining()
+            && crate::instance_site(self.ext, pc)
+            && !self.vs.iter().all(|i| matches!(i, Item::Mem(_)))
+        {
+            self.flush();
+        }
     }
 
     /// Make the top of the virtual stack a value on the frame's stack: its
@@ -51058,7 +51638,10 @@ impl<'a> Lower<'a> {
             stream: None,
             direct,
             descr_ver: 0,
+            hook_ver: 0,
             py_hook: 0,
+            prop: [None, None],
+            prop_next: false,
         });
         let c = self
             .b

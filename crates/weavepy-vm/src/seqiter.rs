@@ -142,6 +142,7 @@ fn pure_iter(obj: &Object) -> Option<Object> {
             if cls.native_kind.get() != 0
                 || cls.c_ext_ptr.get() != 0
                 || !cls.dunder(crate::types::Dunder::Iter).builtin_owner()
+                || cls.instances_need_finalize()
             {
                 return None;
             }
@@ -1637,6 +1638,19 @@ impl Interpreter {
                         _ => {
                             if chain_drain(l, out) {
                                 return Ok(true);
+                            }
+                            // A generator next among the sources: made the
+                            // one in progress with no step, so that the lane
+                            // above drains it from its start.
+                            #[cfg(feature = "jit")]
+                            if chain_move_on(l) {
+                                continue;
+                            }
+                            // `chain.from_iterable(f(x) for x in xs)`.
+                            match self.chain_open_next(l, globals)? {
+                                Some(true) => continue,
+                                Some(false) => return Ok(true),
+                                None => {}
                             }
                             // The next source made active by one step.
                             match self.lazy_iter_step(l, globals)? {
@@ -3395,6 +3409,48 @@ pub(crate) fn chain_move_on(l: &PyLazyIter) -> bool {
     let old = active.take();
     drop(old);
     true
+}
+
+impl Interpreter {
+    /// The next iterable of the `chain` `l`, between two of them, whose
+    /// sources a generator gives, made the one in progress: `Some(true)`,
+    /// or `Some(false)` at the sources' end, the chain then finished (as it
+    /// is when the generator or the iterable's `iter()` raises). `None`,
+    /// with nothing done, for any other chain.
+    fn chain_open_next(
+        &mut self,
+        l: &Rc<PyLazyIter>,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Result<Option<bool>, RuntimeError> {
+        // SAFETY: a read that runs no code, ending with the match.
+        let g = match unsafe { l.state.peek() } {
+            Some(LazyIterKind::Chain {
+                source: Some(Object::Generator(g)),
+                active: None,
+            }) => g.clone(),
+            _ => return Ok(None),
+        };
+        let next = match self.gen_drain_next(&g, None) {
+            Ok(Some(it @ Object::Generator(_))) => Ok(Some(it)),
+            Ok(Some(it)) => self.make_iter(&it, globals).map(Some),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        let (next, more) = match next {
+            Ok(Some(it)) => (Ok(Some(true)), Some(it)),
+            Ok(None) => (Ok(Some(false)), None),
+            Err(e) => (Err(e), None),
+        };
+        let old = match &mut *l.state.borrow_mut() {
+            LazyIterKind::Chain { source, active } => {
+                let source = if more.is_none() { source.take() } else { None };
+                (source, std::mem::replace(active, more))
+            }
+            _ => (None, None),
+        };
+        drop(old);
+        next
+    }
 }
 
 /// The cursor over `chain`'s sources and its next one, where that is an
@@ -5899,12 +5955,119 @@ fn ahead_slot(l: &Rc<PyLazyIter>, nested: bool) -> Option<*mut Object> {
             active: Some(source),
             ..
         } => source,
+        // (Between two iterables that a generator gives: see `chain_at`.)
+        LazyIterKind::Chain {
+            source: Some(source),
+            active: None,
+        } if !nested && over_generator(source) => source,
         _ => return None,
     };
     // SAFETY: as above.
     match past_ahead(unsafe { &*src }) {
         Some(Object::LazyIter(inner)) if !nested => ahead_slot(inner, true),
         _ => Some(src),
+    }
+}
+
+/// Whether `l` is a `chain` whose iterables a generator gives
+/// (`chain.from_iterable(f(x) for x in xs)`).
+#[cfg(feature = "jit")]
+#[inline]
+pub(crate) fn chain_of_generator(l: &PyLazyIter) -> bool {
+    // SAFETY: a read that runs no code, ending with the match.
+    matches!(unsafe { l.state.peek() }, Some(LazyIterKind::Chain {
+        source: Some(source),
+        ..
+    }) if over_generator(source))
+}
+
+/// Where the next step of a [`chain_of_generator`] stands.
+#[cfg(feature = "jit")]
+pub(crate) enum ChainAt {
+    /// The step's item.
+    Item(Object),
+    /// The iterable at hand has ended, and left the chain: to release.
+    Spent(Object),
+    /// The generator that gives the next iterable, to run.
+    Run(Rc<crate::object::PyGenerator>),
+    /// The iterable at hand is itself a generator.
+    Inner,
+    /// The generator has ended, and the chain with it.
+    End,
+    /// Anything else: the general step's.
+    Other,
+}
+
+/// [`ChainAt`] for `l`, a [`chain_of_generator`], with `next`, if any, the
+/// iterable that its generator just gave. Runs no code.
+#[cfg(feature = "jit")]
+pub(crate) fn chain_at(l: &PyLazyIter, next: Option<Object>) -> ChainAt {
+    // SAFETY: nothing below runs code; the view ends with this call.
+    let Some(LazyIterKind::Chain {
+        source: source @ Some(_),
+        active,
+    }) = (unsafe { l.state.peek_mut() })
+    else {
+        // (The generator's body drained the chain: as the general step,
+        // whose chain forgets the iterable too.)
+        return ChainAt::Other;
+    };
+    let mut next = next;
+    loop {
+        match active {
+            Some(Object::Iter(c)) => {
+                let sole = Rc::strong_count(c) == 1;
+                // SAFETY: a step that runs no code; the view ends with it.
+                let Some(cur) = (unsafe { c.peek_mut() }) else {
+                    return ChainAt::Other;
+                };
+                if let Some(v) = cur.pure_next() {
+                    return ChainAt::Item(v);
+                }
+                // (An iterator that something else holds too is left
+                // exhausted, which is the general step's to do.)
+                if !sole || !cur.plain_at_end() {
+                    return ChainAt::Other;
+                }
+                return match active.take() {
+                    Some(spent) => ChainAt::Spent(spent),
+                    None => ChainAt::Other,
+                };
+            }
+            Some(Object::Generator(_)) => return ChainAt::Inner,
+            Some(_) => return ChainAt::Other,
+            None => {}
+        }
+        let Some(src) = source else {
+            return ChainAt::Other;
+        };
+        let Some(v) = next.take().or_else(|| take_waiting(src)) else {
+            let g = match past_ahead(src) {
+                Some(Object::Generator(g)) => g.clone(),
+                _ => return ChainAt::Other,
+            };
+            if !g.is_finished() {
+                return ChainAt::Run(g);
+            }
+            drop(source.take());
+            return ChainAt::End;
+        };
+        *active = Some(match v {
+            Object::List(_) | Object::Tuple(_) | Object::Str(_) | Object::Range(_) => {
+                match v.make_iter() {
+                    Ok(it) => Object::Iter(Rc::new(RefCell::new(it))),
+                    Err(_) => {
+                        put_ahead(src, v);
+                        return ChainAt::Other;
+                    }
+                }
+            }
+            Object::Iter(_) | Object::Generator(_) => v,
+            v => {
+                put_ahead(src, v);
+                return ChainAt::Other;
+            }
+        });
     }
 }
 
@@ -9127,11 +9290,13 @@ pub(crate) fn plain_contents(x: &Object) -> Option<Vec<Object>> {
         Object::FrozenSet(s) => gather(s.len(), s.iter().map(|k| &k.0)),
         // A named tuple, or another instance of a class over a built-in
         // container that iterates as that does: its value's.
-        Object::Instance(_) => match plain_payload(x)? {
-            Object::Tuple(t) => crate::object::cloned_vec(t),
-            Object::List(l) => crate::object::cloned_vec(unsafe { l.peek() }?),
-            Object::Str(s) => s.chars().map(Object::from_char).collect(),
-            payload => return plain_contents(payload),
+        Object::Instance(inst) => match plain_payload(x) {
+            Some(Object::Tuple(t)) => crate::object::cloned_vec(t),
+            Some(Object::List(l)) => crate::object::cloned_vec(unsafe { l.peek() }?),
+            Some(Object::Str(s)) => s.chars().map(Object::from_char).collect(),
+            Some(payload) => return plain_contents(payload),
+            // An `OrderedDict`'s keys, or what a view of one holds.
+            None => return crate::stdlib::collections_odict::plain_items(inst),
         },
         Object::DictView(view) => {
             use crate::object::DictViewKind as K;

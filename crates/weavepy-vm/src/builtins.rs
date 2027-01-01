@@ -3868,6 +3868,50 @@ pub fn construct_property(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::Property(prop))
 }
 
+/// `property(fget, fset, fdel, doc)` where building it runs no code: the
+/// getter a plain function (or `None`), whose docstring is read as
+/// [`property_init_members`] reads it. `None` for anything else.
+pub(crate) fn property_pure(_cls: &Rc<crate::TypeObject>, args: &[Object]) -> Option<Object> {
+    let (fget, rest) = args.split_first()?;
+    if rest.len() > 3 {
+        return None;
+    }
+    let harvested = match (rest.get(2), fget) {
+        (Some(d), _) if !matches!(d, Object::None) => None,
+        (_, Object::None) => None,
+        (_, Object::Function(f)) => match f.slot("__doc__") {
+            Some(d) => Some(d),
+            None => code_docstring(&f.code()),
+        },
+        _ => return None,
+    };
+    let harvested = harvested.filter(|d| !matches!(d, Object::None));
+    let given = |i: usize| rest.get(i).cloned().unwrap_or(Object::None);
+    let getter_doc = harvested.is_some();
+    let prop = crate::object::PyProperty::new(
+        fget.clone(),
+        given(0),
+        given(1),
+        harvested.unwrap_or_else(|| given(2)),
+    );
+    prop.getter_doc.set(getter_doc);
+    Some(Object::Property(Rc::new(prop)))
+}
+
+/// `staticmethod(f)` or `classmethod(f)` of a plain function.
+pub(crate) fn method_wrapper_pure(cls: &Rc<crate::TypeObject>, args: &[Object]) -> Option<Object> {
+    let [f @ Object::Function(_)] = args else {
+        return None;
+    };
+    let mw = MethodWrapper::new(f.clone());
+    let bt = crate::builtin_types::builtin_types();
+    Some(if Rc::ptr_eq(cls, &bt.staticmethod_) {
+        Object::StaticMethod(mw)
+    } else {
+        Object::ClassMethod(mw)
+    })
+}
+
 /// The `PyProperty` payload behind a receiver: the value itself for an
 /// exact `property`, the wrapped native payload for a `property`
 /// subclass instance. `None` for anything else.
@@ -11177,7 +11221,7 @@ fn reword_unhashable(err: RuntimeError, obj: &Object, role: &str) -> RuntimeErro
             let inner = exc.message();
             return type_error(format!(
                 "cannot use '{}' as a {role} ({inner})",
-                obj.type_name()
+                obj.type_name_owned()
             ));
         }
     }
@@ -23768,6 +23812,31 @@ fn memoryview_self(args: &[Object]) -> Result<Rc<crate::object::PyMemoryView>, R
         Some(Object::MemoryView(mv)) => Ok(mv.clone()),
         _ => Err(type_error("memoryview method requires a memoryview")),
     }
+}
+
+/// `a == b` where one is a memoryview over contiguous unsigned bytes (its
+/// format `B`) and the other one too, or a `bytes` or `bytearray`: the bytes
+/// compared where they lie. `None` for any other view.
+pub(crate) fn plain_view_eq(a: &Object, b: &Object) -> Option<bool> {
+    fn with<R>(o: &Object, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        match o {
+            Object::Bytes(b) => Some(f(b)),
+            Object::ByteArray(b) => Some(f(&b.try_borrow().ok()?)),
+            Object::MemoryView(mv)
+                if !mv.released.get()
+                    && mv.itemsize.get() == 1
+                    && !mv.zero_dim.get()
+                    && mv.shape.borrow().is_empty()
+                    && mv.suboffsets.borrow().is_empty()
+                    && mv.format.borrow().as_str() == "B"
+                    && mv.is_c_contiguous() =>
+            {
+                Some(mv.with_bytes(f))
+            }
+            _ => None,
+        }
+    }
+    with(a, |x| with(b, |y| x == y))?
 }
 
 /// CPython `memory_richcompare` for EQ: `Some(eq)` when both sides expose a

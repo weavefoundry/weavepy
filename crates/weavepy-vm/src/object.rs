@@ -3595,9 +3595,10 @@ impl MethodWrapper {
             // only functions are guaranteed to carry all five).
             Object::Function(f) => {
                 let code = f.code();
-                // Computed lazily, then pinned to the function's slots so
-                // `wrapper.__name__ is func.__name__` style identity
-                // checks hold (CPython stores one object per attribute).
+                // The function's own objects, so that `wrapper.__name__ is
+                // func.__name__` (CPython stores one object per
+                // attribute): what a slot that was never set reads as is
+                // laid down in the function too.
                 let pinned = |name: &'static str, compute: &dyn Fn() -> Object| {
                     f.slot(name).unwrap_or_else(|| {
                         let v = compute();
@@ -3614,22 +3615,29 @@ impl MethodWrapper {
                         .cloned()
                         .unwrap_or(Object::None)
                 });
-                let doc = pinned("__doc__", &|| {
-                    crate::builtins::code_docstring(&code).unwrap_or(Object::None)
-                });
+                // (`None` is one object wherever it is read.)
+                let doc = match f.slot("__doc__") {
+                    Some(doc) => doc,
+                    None if !code.has_docstring => Object::None,
+                    None => pinned("__doc__", &|| {
+                        crate::builtins::code_docstring(&code).unwrap_or(Object::None)
+                    }),
+                };
                 // 3.14 (PEP 749, gh-125017): `__annotations__` and
                 // `__annotate__` are no longer copied eagerly; they are
                 // getsets that lazily pull from the wrapped callable and
                 // cache the result in the wrapper's dict (see `load_attr`).
-                [
+                let mut map = DictMap::with_capacity_and_hasher(4, crate::fasthash::FxBuildHasher);
+                for (k, v) in [
                     ("__module__", module),
                     ("__name__", name),
                     ("__qualname__", qualname),
                     ("__doc__", doc),
-                ]
-                .into_iter()
-                .map(|(k, v)| (DictKey(Object::from_static(k)), v))
-                .collect()
+                ] {
+                    let key = crate::fn_slot_key(k).expect("a function slot");
+                    map.insert(DictKey(key.clone()), v);
+                }
+                DictData::from(map)
             }
             // Builtin callables: no seeding. (Also load-bearing: these
             // wrappers are built *during* `builtin_types()` init, so

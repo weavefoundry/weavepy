@@ -13,7 +13,7 @@ use crate::sync::RefCell;
 
 use crate::error::{type_error, RuntimeError};
 use crate::import::ModuleCache;
-use crate::object::{BuiltinFn, DictData, DictKey, Object, PyModule};
+use crate::object::{BuiltinFn, DictData, DictKey, Object, PyFunction, PyModule};
 
 pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
     let dict = Rc::new(RefCell::new(DictData::default()));
@@ -1711,6 +1711,58 @@ pub(crate) fn lru_hit_if_wrapper(
     lru_hit(inst, args)
 }
 
+/// The wrapper that a call of `callee` calls, and the receiver it takes
+/// first: `callee` itself, or a method bound to a wrapper (`C.make(x)`
+/// under `@classmethod` and `@lru_cache`, through an imported name).
+pub(crate) fn lru_callee(callee: &Object) -> Option<(&crate::types::PyInstance, Option<&Object>)> {
+    let (f, receiver) = match callee {
+        Object::BoundMethod(bm) if !bm.redispatch_descriptor => (&bm.function, Some(&bm.receiver)),
+        f => (f, None),
+    };
+    match f {
+        Object::Instance(inst) if is_lru_wrapper(f) => Some((inst, receiver)),
+        _ => None,
+    }
+}
+
+/// [`lru_hit`] of the wrapper `inst` over `receiver`, if any, and `args`.
+pub(crate) fn lru_hit_spread(
+    inst: &crate::types::PyInstance,
+    receiver: Option<&Object>,
+    args: &[Object],
+) -> Option<Object> {
+    let Some(receiver) = receiver else {
+        return lru_hit(inst, args);
+    };
+    if args.len() >= LRU_ARGS_MAX {
+        return None;
+    }
+    let mut all: [std::mem::MaybeUninit<Object>; LRU_ARGS_MAX] =
+        [const { std::mem::MaybeUninit::uninit() }; LRU_ARGS_MAX];
+    let n = args.len() + 1;
+    for (slot, v) in all
+        .iter_mut()
+        .zip(std::iter::once(receiver).chain(args.iter()))
+    {
+        // SAFETY: a bitwise copy that is only read, and never dropped; the
+        // caller holds the value throughout.
+        slot.write(unsafe { std::ptr::read(v) });
+    }
+    // SAFETY: the first `n` were written just above.
+    lru_hit(inst, unsafe {
+        std::slice::from_raw_parts(all.as_ptr().cast::<Object>(), n)
+    })
+}
+
+/// Whether `inst`, whose class has a native `__get__`, reads through a
+/// class as itself: a `functools.lru_cache` wrapper, or a `partial`.
+pub(crate) fn reads_as_itself(inst: &crate::types::PyInstance) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cls = std::ptr::from_ref(inst.cls_raw()) as usize;
+    (cls == LRU_TYPE_ADDR.load(Relaxed) || cls == PARTIAL_TYPE_ADDR.load(Relaxed))
+        && matches!(inst.cls_raw().lookup("__get__"), Some(Object::Builtin(_)))
+}
+
 /// [`lru_probe`]'s hit for a native caller (`Interpreter::call`), which
 /// can't run a miss in place: `None`, nothing touched, for the full call.
 fn lru_hit(inst: &crate::types::PyInstance, args: &[Object]) -> Option<Object> {
@@ -2690,6 +2742,114 @@ fn updates_plainly(cls: &crate::types::TypeObject) -> bool {
     })
 }
 
+/// [`update_wrapper_plain`] of two Python functions, the slots copied from
+/// table to table with no attribute looked up: what each read and store
+/// gives (an unset `__doc__` the code's docstring, laid down in `f` as its
+/// read would; an unset `__annotate__` `None`; an unset `__type_params__`
+/// the empty tuple). `false`, with nothing written to `w`, for two that are
+/// one, for a slot holding what only the full store checks, and for a
+/// `__dict__` with a key that is no exact `str`.
+fn update_function(w: &Rc<PyFunction>, f: &Rc<PyFunction>) -> bool {
+    use crate::object::StrKey;
+    if Rc::ptr_eq(w, f)
+        || crate::object::exotic_str_keys_possible()
+        || crate::capi_watchers::dicts_active()
+    {
+        return false;
+    }
+    if f.slot("__doc__").is_none() {
+        let doc = crate::builtins::code_docstring(&f.code()).unwrap_or(Object::None);
+        f.set_slot("__doc__", doc);
+    }
+    let attrs = f.attrs.try_borrow().ok().and_then(|a| a.clone());
+    let pairs: Vec<(Object, Object)> = match &attrs {
+        None => Vec::new(),
+        Some(d) => {
+            let Ok(d) = d.try_borrow() else {
+                return false;
+            };
+            if !d.keys().all(|k| matches!(k.0, Object::Str(_))) {
+                return false;
+            }
+            d.iter().map(|(k, v)| (k.0.clone(), v.clone())).collect()
+        }
+    };
+    let values = {
+        let Ok(slots) = f.slots().try_borrow() else {
+            return false;
+        };
+        let mut values: [Object; 6] = std::array::from_fn(|_| Object::Unbound);
+        for (value, name) in values.iter_mut().zip(WRAPPER_ASSIGNMENTS) {
+            *value = match (name, slots.get(&StrKey(name))) {
+                ("__annotate__", None) => Object::None,
+                ("__type_params__", None) => Object::new_tuple_array([]),
+                ("__name__" | "__qualname__", Some(v @ Object::Str(_)))
+                | ("__annotate__", Some(v @ (Object::None | Object::Function(_))))
+                | ("__type_params__", Some(v @ Object::Tuple(_)))
+                | ("__module__" | "__doc__", Some(v)) => v.clone(),
+                _ => return false,
+            };
+        }
+        values
+    };
+    // (What the stores replace is let go once the tables are free.)
+    let mut old: Vec<Object> = Vec::new();
+    {
+        let Ok(mut slots) = w.slots().try_borrow_mut() else {
+            return false;
+        };
+        for (value, name) in values.into_iter().zip(WRAPPER_ASSIGNMENTS) {
+            if name == "__annotate__" && !matches!(value, Object::None) {
+                old.extend(slots.shift_remove(&StrKey("__annotations__")));
+            }
+            let key = crate::fn_slot_key(name).expect("a function slot");
+            old.extend(slots.insert(DictKey(key.clone()), value));
+        }
+    }
+    let target = w.attrs();
+    let mut target = target.borrow_mut();
+    for (k, v) in pairs {
+        old.extend(target.insert(DictKey(k), v));
+    }
+    static WRAPPED: std::sync::OnceLock<Object> = std::sync::OnceLock::new();
+    let key = WRAPPED.get_or_init(|| crate::stdlib::sys::intern_name("__wrapped__"));
+    old.extend(target.insert(DictKey(key.clone()), Object::Function(f.clone())));
+    drop(target);
+    true
+}
+
+/// `functools.wraps(f)(w)`, the call of a partial of `update_wrapper` (the
+/// function `func`) that stores the keywords `kw` `wraps` gives it, over
+/// one argument: done here where it runs no code (see
+/// [`update_function`]), `w`. `None`, nothing done, for any other partial.
+/// (Each decorated function pays this once, with the partial and the
+/// keyword call of `update_wrapper` for nothing else.)
+pub(crate) fn wraps_call(
+    func: &Object,
+    stored: &[Object],
+    kw: &DictData,
+    extra: &[Object],
+) -> Option<Object> {
+    use crate::object::StrKey;
+    let (Object::Function(f), [], [Object::Function(w)]) = (func, stored, extra) else {
+        return None;
+    };
+    let [assigned, updated] = &f.defaults[..] else {
+        return None;
+    };
+    if kw.len() != 3 || f.defaults_maybe_overridden() || crate::trace::any_observers_active() {
+        return None;
+    }
+    let Object::Function(wrapped) = kw.get(&StrKey("wrapped"))? else {
+        return None;
+    };
+    (kw.get(&StrKey("assigned"))?.is_same(assigned)
+        && kw.get(&StrKey("updated"))?.is_same(updated)
+        && crate::Interpreter::stdlib_fn_is(f, "functools", "update_wrapper")
+        && update_function(w, wrapped))
+    .then(|| extra[0].clone())
+}
+
 /// `_update_wrapper_plain(wrapper, wrapped)`: `functools.update_wrapper`
 /// with the default attribute lists, for a wrapper that is a plain Python
 /// function or an object whose class has no say in its attributes (an
@@ -2704,6 +2864,11 @@ fn update_wrapper_plain(args: &[Object]) -> Result<Object, RuntimeError> {
     let [wrapper, wrapped] = args else {
         return Ok(Object::None);
     };
+    if let (Object::Function(w), Object::Function(f)) = (wrapper, wrapped) {
+        if update_function(w, f) {
+            return Ok(wrapper.clone());
+        }
+    }
     let plain = match wrapper {
         Object::Function(_) => true,
         Object::Instance(i) => updates_plainly(&i.cls()),
