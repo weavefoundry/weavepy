@@ -803,6 +803,8 @@ impl Child<'_> {
 
             // preexec_fn (NOT async-signal-safe; matches CPython's contract).
             if let Some(preexec_fn) = self.preexec_fn {
+                // (Its locks: see `os.fork`'s child.)
+                parking_lot_core::start_over_in_child();
                 if let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() {
                     let interp = &mut *ptr;
                     if interp.call_object(preexec_fn.clone(), &[], &[]).is_err() {

@@ -376,6 +376,12 @@ pub(crate) enum Verdict {
     /// The class, over `tuple`, keeps `tuple`'s `__getitem__` (see
     /// `part_value`); `name` unused.
     TupleIndexPlain = 48,
+    /// `functools.update_wrapper` of an instance reads and writes its
+    /// attributes with no code of the class's: the default `__setattr__`
+    /// and `__getattribute__`, and nothing under the names it stores that
+    /// could be a data descriptor (see
+    /// `stdlib::functools_mod::update_wrapper_plain`); `name` unused.
+    PlainWrapper = 49,
 }
 
 pub struct AttrVersion(std::sync::atomic::AtomicU64);

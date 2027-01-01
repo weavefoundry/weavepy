@@ -107,6 +107,18 @@ pub(super) enum MethodOp<'a> {
     /// the result's truth is this. A `StopIteration` it raises ends the
     /// loop.
     ForIterIf(bool),
+    /// A `FOR_ITER`'s callback under adapters that make the loop's item of
+    /// its result (see `super::for_iter_over_call`), this many items that
+    /// `zip`s took first waiting under the call.
+    ForIterOver(u8),
+    /// A `FOR_ITER`'s call of the key function of the `groupby` whose group
+    /// the loop is over, the value it's asked of under the call (see
+    /// `super::for_iter_group_call`).
+    ForIterKey,
+    /// A `FOR_ITER`'s callback of the `map` that another adapter's callback
+    /// takes its items from: the result waits ahead of that adapter's
+    /// source, and the instruction runs again (see `super::callback_source`).
+    ForIterAhead,
     /// A property's setter called for `object.__setattr__(obj, name,
     /// value)`: the call's result is `None` whatever the setter returns.
     Nothing,
@@ -137,6 +149,9 @@ impl MethodOp<'_> {
             MethodOp::Method => crate::MethodOp::Method,
             MethodOp::ForIter => crate::MethodOp::ForIter,
             MethodOp::ForIterIf(want) => crate::MethodOp::ForIterIf(want),
+            MethodOp::ForIterOver(n) => crate::MethodOp::ForIterOver(n),
+            MethodOp::ForIterKey => crate::MethodOp::ForIterKey,
+            MethodOp::ForIterAhead => crate::MethodOp::ForIterAhead,
             MethodOp::Nothing => crate::MethodOp::Nothing,
         }
     }

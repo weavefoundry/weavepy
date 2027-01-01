@@ -1607,7 +1607,11 @@ impl Interpreter {
                         ) =>
                         {
                             let inner = inner.clone();
-                            if !self.seq_drain(&inner, out, globals)? {
+                            #[cfg(feature = "jit")]
+                            let ended = self.kept_collect(&inner, out, globals)?;
+                            #[cfg(not(feature = "jit"))]
+                            let ended = false;
+                            if !ended && !self.seq_drain(&inner, out, globals)? {
                                 return Ok(false);
                             }
                             // SAFETY: a step that runs no code; the view ends
@@ -2598,6 +2602,18 @@ impl Interpreter {
             r => r,
         };
         Some((|| loop {
+            // (A callback's calls in a row, while the first source's steps
+            // are plain: `dict(zip(xs, map(f, xs)))`.)
+            #[cfg(feature = "jit")]
+            if let (Object::Iter(first), Object::LazyIter(calls)) = (&a, &b) {
+                match self.kept_pairs(first, calls, globals, &mut out) {
+                    None => {}
+                    Some(Err(e)) if is_stop_iteration(&e) => return Ok(out),
+                    Some(Err(e)) => return Err(e),
+                    Some(Ok(true)) => return Ok(out),
+                    Some(Ok(false)) => {}
+                }
+            }
             let Some(x) = step(self, &a)? else {
                 return Ok(out);
             };
@@ -5617,8 +5633,8 @@ fn put_ahead(src: &mut Object, v: Object) {
     });
 }
 
-/// [`put_ahead`] for the one source of `l`, a `map`, a `filter` or a
-/// `filterfalse`.
+/// [`put_ahead`] for the one source of `l`, a `map`, a `filter`, a
+/// `filterfalse`, a `starmap`, or an `accumulate`.
 #[cfg(feature = "jit")]
 #[inline(never)]
 pub(crate) fn map_put_back(l: &PyLazyIter, v: Object) {
@@ -5628,10 +5644,56 @@ pub(crate) fn map_put_back(l: &PyLazyIter, v: Object) {
                 put_ahead(src, v);
             }
         }
-        LazyIterKind::Filter { source, .. } | LazyIterKind::FilterFalse { source, .. } => {
+        LazyIterKind::Filter { source, .. }
+        | LazyIterKind::FilterFalse { source, .. }
+        | LazyIterKind::TakeWhile { source, .. }
+        | LazyIterKind::DropWhile { source, .. }
+        | LazyIterKind::StarMap { source, .. }
+        | LazyIterKind::Accumulate { source, .. } => {
             put_ahead(source, v);
         }
         _ => {}
+    }
+}
+
+/// What the callback of `l`, a `takewhile` or a `dropwhile`, said of an item
+/// (any other adapter has nothing to note): whether the loop keeps it.
+#[cfg(feature = "jit")]
+#[inline]
+pub(crate) fn predicate_told(l: &PyLazyIter, kept: bool) {
+    match &mut *l.state.borrow_mut() {
+        LazyIterKind::TakeWhile { stopped, .. } if !kept => *stopped = true,
+        LazyIterKind::DropWhile { started, .. } if kept => *started = true,
+        _ => {}
+    }
+}
+
+/// `src`'s generator, `src` an adapter's source: itself one, or one that an
+/// emptied [`LazyIterKind::Ahead`] wraps.
+#[cfg(feature = "jit")]
+#[inline]
+pub(crate) fn source_generator(src: &Object) -> Option<Rc<crate::object::PyGenerator>> {
+    match past_ahead(src)? {
+        Object::Generator(g) => Some(g.clone()),
+        _ => None,
+    }
+}
+
+/// Whether `l` is an `enumerate` over another adapter, or a `zip` of two
+/// with one last.
+#[cfg(feature = "jit")]
+#[inline(always)]
+pub(crate) fn pairs_up(l: &PyLazyIter) -> bool {
+    // SAFETY: a read that runs no code, ending with the test.
+    match unsafe { l.state.peek() } {
+        Some(LazyIterKind::Enumerate {
+            source: Object::LazyIter(_),
+            ..
+        }) => true,
+        Some(LazyIterKind::Zip { iters, .. }) => {
+            matches!(iters.as_slice(), [_, Object::LazyIter(_)])
+        }
+        _ => false,
     }
 }
 
@@ -5640,7 +5702,7 @@ pub(crate) fn map_put_back(l: &PyLazyIter, v: Object) {
 /// item waits, which is the general step's to give.
 #[cfg(feature = "jit")]
 #[inline]
-fn past_ahead(src: &Object) -> Option<&Object> {
+pub(crate) fn past_ahead(src: &Object) -> Option<&Object> {
     let Object::LazyIter(w) = src else {
         return Some(src);
     };
@@ -9438,6 +9500,32 @@ pub(crate) fn plain_cursor_skip(c: &Rc<RefCell<PyIterator>>) {
     }
 }
 
+/// The next item of a list's, a tuple's, or a range's cursor, stepped past,
+/// and where the cursor stood (see [`PyIterator::pure_rewind`]).
+#[cfg(feature = "jit")]
+#[inline(always)]
+pub(crate) fn plain_cursor_take(c: &Rc<RefCell<PyIterator>>) -> Option<(Object, i64)> {
+    // SAFETY: a step that runs no code; the view ends with this call.
+    let cur = unsafe { c.peek_mut() }?;
+    if let PyIterator::Range {
+        current,
+        stop,
+        step,
+    } = cur
+    {
+        let at = *current;
+        if !((*step > 0 && at < *stop) || (*step < 0 && at > *stop)) {
+            return None;
+        }
+        *current = at.wrapping_add(*step);
+        return Some((Object::Int(at), at));
+    }
+    let (xs, i) = seq_cursor(cur)?;
+    let v = crate::clone_hot(xs.get(*i)?);
+    *i += 1;
+    Some((v, *i as i64 - 1))
+}
+
 /// The next items of two distinct lists' or tuples' cursors, both taken;
 /// `None` (neither taken) unless both are such cursors with an item left.
 #[inline(always)]
@@ -9678,6 +9766,10 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
                 [] => Some(Object::Float(0.0)),
                 [Object::Float(f)] => Some(Object::Float(*f)),
                 [Object::Int(i)] => Some(Object::Float(*i as f64)),
+                // (One past a float's range raises through the full call.)
+                [Object::Long(n)] => num_traits::ToPrimitive::to_f64(&**n)
+                    .filter(|x| x.is_finite())
+                    .map(Object::Float),
                 [Object::Bool(b)] => Some(Object::Float(f64::from(*b))),
                 [Object::Str(s)] => crate::builtins::parse_float_text(s).map(Object::Float),
                 _ => None,
@@ -9698,34 +9790,7 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
                 [Object::Str(text)] => decimal_i64(text)
                     .map(Object::Int)
                     .or_else(|| big_from_digits(text, 10)),
-                // `int('ff', 16)`: plain digits of the base, an optional sign
-                // and surrounding ASCII whitespace, inside the machine range
-                // (a prefix, an underscore or anything malformed is the full
-                // constructor's).
-                [Object::Str(text), Object::Int(base)] if (2..=36).contains(base) => {
-                    // (Hex digits and nothing else, of any width: read once.)
-                    if *base == 16 {
-                        if let Some(v) = crate::builtins::int_from_plain_hex(text.as_bytes()) {
-                            return Some(v);
-                        }
-                    }
-                    let t = text.trim_matches(|c: char| c.is_ascii_whitespace());
-                    let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
-                    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                        return None;
-                    }
-                    // (Digits enough to pass 64 bits skip the machine parse,
-                    // which would read them all to find that out.)
-                    let radix = *base as u32;
-                    let machine = if digits.len() as u32 * radix.ilog2() > 64 {
-                        None
-                    } else {
-                        i64::from_str_radix(t, radix).ok()
-                    };
-                    machine
-                        .map(Object::Int)
-                        .or_else(|| big_from_digits(text, radix))
-                }
+                [Object::Str(text), Object::Int(base)] => int_of_digits(text, *base),
                 _ => None,
             };
         }
@@ -9991,6 +10056,11 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
         if Rc::ptr_eq(cls, &bt.str_) {
             return match x {
                 Object::Int(i) => Some(Object::from_str(i.to_string())),
+                // (At most 128 bits: no more digits than any limit allows.)
+                Object::Long(n) => {
+                    let mut text = [0u8; crate::object::SMALL_DECIMAL];
+                    crate::object::small_bigint_decimal(n, &mut text).map(Object::from_str)
+                }
                 Object::Str(_) => Some(x.clone()),
                 Object::Bool(b) => Some(Object::from_static(if *b { "True" } else { "False" })),
                 _ => None,
@@ -10375,19 +10445,84 @@ fn big_from_digits(text: &str, radix: u32) -> Option<Object> {
     if digits.is_empty() || !digits.bytes().all(|b| (b as char).is_digit(radix)) {
         return None;
     }
+    big_of_digits(negative, digits, radix)
+}
+
+/// [`big_from_digits`] of digits that are all the radix's, at least one.
+fn big_of_digits(negative: bool, digits: &str, radix: u32) -> Option<Object> {
     if !radix.is_power_of_two() {
         let max = crate::stdlib::sys::int_max_str_digits();
         if max > 0 && digits.len() > max as usize {
             return None;
         }
     }
-    if radix == 16 && !negative {
+    if radix == 16 {
         if let Some(v) = crate::builtins::int_from_plain_hex(digits.as_bytes()) {
+            return if negative {
+                v.as_bigint().map(|v| Object::int_from_bigint(-v))
+            } else {
+                Some(v)
+            };
+        }
+    }
+    if radix == 10 {
+        if let Some(v) = crate::builtins::int_from_plain_decimal(negative, digits.as_bytes()) {
             return Some(v);
         }
     }
     let big = num_bigint::BigInt::parse_bytes(digits.as_bytes(), radix)?;
     Some(Object::int_from_bigint(if negative { -big } else { big }))
+}
+
+/// `int(text, base)` of plain digits of the base: an optional sign, the
+/// base's prefix (`0x1f` of 16 or 0) and surrounding ASCII whitespace with
+/// them. `None` for an underscore, for anything malformed, and for what the
+/// full constructor limits.
+fn int_of_digits(text: &str, base: i64) -> Option<Object> {
+    // (Hex digits and nothing else, of any width: read once.)
+    if base == 16 {
+        if let Some(v) = crate::builtins::int_from_plain_hex(text.as_bytes()) {
+            return Some(v);
+        }
+    }
+    let t = text.trim_matches(|c: char| c.is_ascii_whitespace());
+    let (negative, t) = match t.as_bytes().first()? {
+        b'-' => (true, &t[1..]),
+        b'+' => (false, &t[1..]),
+        _ => (false, t),
+    };
+    // (`0b1` is a number of base 16 too: a prefix counts for its own base.)
+    let prefixed = match (t.as_bytes(), base) {
+        ([b'0', b'x' | b'X', ..], 0 | 16) => 16,
+        ([b'0', b'o' | b'O', ..], 0 | 8) => 8,
+        ([b'0', b'b' | b'B', ..], 0 | 2) => 2,
+        _ => 0,
+    };
+    let (radix, digits) = if prefixed != 0 {
+        (prefixed, &t[2..])
+    } else if base == 0 {
+        // (`010` is no number, and `00` is.)
+        if t.len() > 1 && t.starts_with('0') {
+            return None;
+        }
+        (10, t)
+    } else {
+        (
+            u32::try_from(base).ok().filter(|b| (2..=36).contains(b))?,
+            t,
+        )
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| (b as char).is_digit(radix)) {
+        return None;
+    }
+    // (Digits enough to pass 64 bits skip the machine parse, which would
+    // read them all to find that out.)
+    if digits.len() as u32 <= 64 / radix.ilog2() {
+        if let Ok(v) = i64::from_str_radix(digits, radix) {
+            return Some(Object::Int(if negative { -v } else { v }));
+        }
+    }
+    big_of_digits(negative, digits, radix)
 }
 
 /// `int(text)` for plain decimal text (ASCII digits, an optional sign,
@@ -11516,7 +11651,17 @@ pub(crate) fn divmod_fast(args: &[Object]) -> Option<Result<Object, RuntimeError
         return crate::Interpreter::native_num_leaf(i, 4, "__divmod__")?(args);
     }
     let [Object::Int(a), Object::Int(b)] = args else {
-        return None;
+        let ([Object::Long(_), Object::Int(_) | Object::Long(_)]
+        | [Object::Int(_), Object::Long(_)]) = args
+        else {
+            return None;
+        };
+        let (x, y) = (crate::int_ref(&args[0])?, crate::int_ref(&args[1])?);
+        if y.sign() == num_bigint::Sign::NoSign {
+            return None;
+        }
+        let (q, r) = crate::floor_divmod(&x, &y, true);
+        return Some(Ok(Object::new_tuple_array([q?, r])));
     };
     if *b == 0 {
         return None;
@@ -12386,6 +12531,14 @@ pub(crate) fn pure_callback_maybe(func: &Object) -> bool {
             Some(f) => {
                 called = f;
                 &called
+            }
+            // (A partial, by what it calls.)
+            None if crate::stdlib::functools_mod::is_partial_exact(func) => {
+                let f = crate::stdlib::functools_mod::with_partial_call(inst, |f, _, _| {
+                    // (One over another is asked as it is called.)
+                    (!matches!(f, Object::Instance(_))).then(|| f.clone())
+                });
+                return f.is_none_or(|f| pure_callback_maybe(&f));
             }
             None => return true,
         },
@@ -13318,7 +13471,7 @@ impl Interpreter {
     /// (a loop's end has no use for it).
     #[cfg(feature = "jit")]
     #[inline]
-    fn gen_lane_next(
+    pub(crate) fn gen_lane_next(
         &mut self,
         g: &Rc<crate::object::PyGenerator>,
         snap_gen: u64,
@@ -14827,6 +14980,81 @@ fn grouper_take(g: &PyLazyIter) {
     }
 }
 
+/// The key function of `parent`, a `groupby` with one, and its source.
+#[cfg(feature = "jit")]
+pub(crate) fn group_source(parent: &PyLazyIter) -> Option<(Object, Object)> {
+    // SAFETY: a read that runs no code, ending with the copies.
+    match unsafe { parent.state.peek() }? {
+        LazyIterKind::GroupBy {
+            source,
+            keyfunc: f @ Object::Function(_),
+            ..
+        } => Some((f.clone(), source.clone())),
+        _ => None,
+    }
+}
+
+/// Whether the group `g`'s next step starts with its parent's: no value
+/// waits, and the group is the one at hand.
+#[cfg(feature = "jit")]
+pub(crate) fn group_asks(parent: &PyLazyIter, g: &PyLazyIter) -> bool {
+    is_current_grouper(parent, g)
+        && matches!(
+            &*parent.state.borrow(),
+            LazyIterKind::GroupBy {
+                currvalue: None,
+                ..
+            }
+        )
+}
+
+/// Whether a value whose key is `key` is of the group whose key is `group`,
+/// by a comparison that runs no code: the value is then the group's next, and
+/// none waits in `parent`, its `groupby`.
+#[cfg(feature = "jit")]
+pub(crate) fn in_group(parent: &PyLazyIter, group: &Object, key: &Object) -> bool {
+    if native_key_eq(group, key) != Some(true) {
+        return false;
+    }
+    // (The key function may have stepped the `groupby`: what that left is
+    // replaced, as the general step replaces it.)
+    let old = match &mut *parent.state.borrow_mut() {
+        LazyIterKind::GroupBy {
+            currkey, currvalue, ..
+        } => (currkey.take(), currvalue.take()),
+        _ => (None, None),
+    };
+    drop(old);
+    true
+}
+
+/// The next value and its key, as the step of `g`'s parent leaves them (`g`
+/// a group): the group's next step goes on from there.
+#[cfg(feature = "jit")]
+pub(crate) fn group_told(g: &PyLazyIter, key: Object, value: Object) {
+    let parent = match &*g.state.borrow() {
+        LazyIterKind::Grouper { parent, .. } => parent.clone(),
+        _ => return,
+    };
+    let old = match &mut *parent.state.borrow_mut() {
+        LazyIterKind::GroupBy {
+            currkey, currvalue, ..
+        } => (currkey.replace(key), currvalue.replace(value)),
+        _ => return,
+    };
+    drop(old);
+}
+
+/// `v`, which `g`'s parent's source gave (`g` a group), back ahead of it.
+#[cfg(feature = "jit")]
+pub(crate) fn group_put_back(g: &PyLazyIter, v: Object) {
+    if let LazyIterKind::Grouper { parent, .. } = &*g.state.borrow() {
+        if let LazyIterKind::GroupBy { source, .. } = &mut *parent.state.borrow_mut() {
+            put_ahead(source, v);
+        }
+    }
+}
+
 /// Whether `obj` is `l` (`currgrouper is self`).
 fn is_current_grouper(parent: &PyLazyIter, g: &PyLazyIter) -> bool {
     match &*parent.state.borrow() {
@@ -15010,10 +15238,8 @@ impl Interpreter {
         if !self.group_keys_equal(tgtkey, &curr)? {
             return Ok(None);
         }
-        // The comparison may have re-entered and advanced the groupby.
-        if !is_current_grouper(parent, g) {
-            return Ok(None);
-        }
+        // (The key function or the comparison may have re-entered and
+        // advanced the groupby: CPython gives what is there all the same.)
         let mut st = parent.state.borrow_mut();
         let LazyIterKind::GroupBy {
             currkey, currvalue, ..

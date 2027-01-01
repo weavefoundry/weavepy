@@ -1217,6 +1217,12 @@ pub(crate) struct Slot {
     /// `try_early`): `0` until its first count, `u32::MAX` once it has
     /// had its look.
     early_at: AtomicU32,
+    /// The heat below which [`Self::warm`] has nothing to do but count:
+    /// `0` while it has (a compile in flight to look for).
+    quiet_to: AtomicU32,
+    /// [`Self::call_heat`] once two activations were counted, `0` until
+    /// then.
+    call_add: AtomicU32,
     /// The native code activations enter: the first compile's, or the
     /// latest later one's (see [`Self::rewarm`]). Null until one is
     /// published. (Earlier ones stay alive in their cells: running
@@ -1512,8 +1518,49 @@ impl Slot {
 
     /// Count one activation, back edge or generator step of code without
     /// native code, compiling it once it is hot.
+    /// `true` when it may have published native code.
     #[inline(always)]
-    pub(crate) fn warm(&self, code: &CodeObject, ext: &CodeConstObjects, nlocals: usize, at: Heat) {
+    pub(crate) fn warm(
+        &self,
+        code: &CodeObject,
+        ext: &CodeConstObjects,
+        nlocals: usize,
+        at: Heat,
+    ) -> bool {
+        // (Nothing due before `quiet_to`, one addition and a compare: every
+        // call and back edge of code that isn't compiled counts here.)
+        let add = match at {
+            Heat::BackEdge(pc) => code.instructions.get(pc).map_or(1, |i| i.arg.max(1)),
+            Heat::Call | Heat::Step => self.call_add.load(Ordering::Relaxed),
+        };
+        let h = self.heat.load(Ordering::Relaxed).saturating_add(add);
+        if add != 0 && h < self.quiet_to.load(Ordering::Relaxed) {
+            self.heat.store(h, Ordering::Relaxed);
+            return false;
+        }
+        self.warm_due(code, ext, nlocals, at);
+        true
+    }
+
+    /// [`Self::warm`] when something may be due.
+    #[cold]
+    #[inline(never)]
+    fn warm_due(&self, code: &CodeObject, ext: &CodeConstObjects, nlocals: usize, at: Heat) {
+        self.warm_count(code, ext, nlocals, at);
+        let quiet = match self.native.get() {
+            // (Code that never compiles counts for nothing.)
+            Some(None) => {
+                self.heat.store(0, Ordering::Relaxed);
+                u32::MAX
+            }
+            Some(Some(_)) => 0,
+            None if self.pending.busy() => 0,
+            None => hot_at(code.instructions.len()).min(self.early_at.load(Ordering::Relaxed)),
+        };
+        self.quiet_to.store(quiet, Ordering::Relaxed);
+    }
+
+    fn warm_count(&self, code: &CodeObject, ext: &CodeConstObjects, nlocals: usize, at: Heat) {
         if self.native.get().is_some() {
             return;
         }
@@ -1541,6 +1588,7 @@ impl Slot {
                 add => {
                     if self.calls.load(Ordering::Relaxed) < 2 {
                         self.calls.store(2, Ordering::Relaxed);
+                        self.call_add.store(add, Ordering::Relaxed);
                     }
                     add
                 }
@@ -1966,6 +2014,7 @@ impl Slot {
         let units = match background::submit(units) {
             Ok(job) => {
                 self.pending.park(parts, job, t0);
+                self.quiet_to.store(0, Ordering::Relaxed);
                 return;
             }
             Err(units) => units,
@@ -4110,7 +4159,9 @@ unsafe fn number_site(st: *mut State, s: &BinopSite) -> bool {
         if matches!(&*from[0], Object::Int(_) | Object::Long(_))
             && matches!(&*from[1], Object::Int(_) | Object::Long(_))
         {
-            return crate::wide_int_here(out, from[0], from[1], owned, op);
+            return crate::wide_int_here(out, from[0], from[1], owned, op)
+                || crate::limbs::limbs_here(out, from[0], from[1], owned, op)
+                || crate::limbs::library_here(out, from[0], from[1], owned, op);
         }
         crate::long_mixed_here(out, from[0], from[1], owned, op)
     }
@@ -5348,6 +5399,7 @@ unsafe fn op_after_reload(st: &mut State, op: records::MethodOp<'_>) {
                 match interp.obj_truthy(&v, &globals) {
                     Ok(b) => {
                         interp.release(v);
+                        Interpreter::filter_told(&frame.stack, b == want);
                         if b != want {
                             if let Some(item) = frame.stack.pop() {
                                 interp.release(item);
@@ -5358,6 +5410,21 @@ unsafe fn op_after_reload(st: &mut State, op: records::MethodOp<'_>) {
                     }
                     Err(e) => Err(e),
                 }
+            }
+            records::MethodOp::ForIterAhead => {
+                if let Some(Object::LazyIter(l)) = frame.stack.last() {
+                    crate::seqiter::map_put_back(l, v);
+                }
+                frame.pc = *(*st.sw).last as u32;
+                return;
+            }
+            records::MethodOp::ForIterKey => {
+                Interpreter::group_told(&mut frame.stack, v);
+                frame.pc = *(*st.sw).last as u32;
+                return;
+            }
+            records::MethodOp::ForIterOver(n) => {
+                Ok(Interpreter::loop_item_over(&mut frame.stack, n, v))
             }
             records::MethodOp::Str => crate::str_result(v),
             records::MethodOp::Repr => crate::repr_result(v),
@@ -5953,11 +6020,28 @@ unsafe extern "C" fn for_iter_site_rest(
                 Some(
                     crate::object::LazyIterKind::Filter { .. }
                         | crate::object::LazyIterKind::FilterFalse { .. }
+                        | crate::object::LazyIterKind::TakeWhile { stopped: false, .. }
+                        | crate::object::LazyIterKind::DropWhile { started: false, .. }
                 )
             ) {
                 if let Some(r) = for_iter_filter_call(&mut *st, it, out, pc as usize, &mut *site) {
                     return r;
                 }
+            }
+            if matches!(
+                l.state.peek(),
+                Some(crate::object::LazyIterKind::Grouper { .. })
+            ) {
+                if let Some(r) = for_iter_group_call(&mut *st, l, it, out, pc as usize, &mut *site)
+                {
+                    return r;
+                }
+                return h_for_iter(st, it, out, pc);
+            }
+            if let Some(r) =
+                for_iter_over_call::<false>(&mut *st, l, it, out, pc as usize, &mut *site)
+            {
+                return r;
             }
         }
         h_for_iter(st, it, out, pc)
@@ -5999,6 +6083,9 @@ unsafe fn for_iter_map_call(
             return None;
         };
         if out == it.add(1) {
+            if let Some(r) = map_known_call::<false>(st, l, it, pc, slot, site) {
+                return Some(r);
+            }
             if let Some(r) = map_ext_call(st, l, pc, slot) {
                 return Some(map_call_done(st, it, pc, slot, r));
             }
@@ -6034,7 +6121,7 @@ unsafe fn for_iter_map_call(
         // The function to call, a method's or an instance's receiver, and a
         // partial's stored arguments, or the class to construct.
         let nothing = Object::Unbound;
-        let called;
+        let (called, _held);
         let mut stored: &[Object] = &[];
         let mut class = false;
         let (f, recv) = match func {
@@ -6132,8 +6219,15 @@ unsafe fn for_iter_map_call(
                 crate::seqiter::plain_cursor_skip(c);
                 (v, Some((c.clone(), at)))
             }
-            Object::Iter(_) | Object::LazyIter(_) | Object::Instance(_) => {
-                (map_source_item(st, l)?, None)
+            // (A generator's body, or the callback of a `map` that is the
+            // source, may step the adapter: the callback held over that.)
+            Object::Iter(_) | Object::LazyIter(_) | Object::Instance(_) | Object::Generator(_) => {
+                _held = func.clone();
+                match callback_source(st, src, Some((it, pc)), site) {
+                    SourceStep::Item(v) => (v, None),
+                    SourceStep::Left(r) => return Some(r),
+                    SourceStep::No => return None,
+                }
             }
             _ => return None,
         };
@@ -6173,6 +6267,528 @@ unsafe fn for_iter_map_call(
     }
 }
 
+/// The next item at the `FOR_ITER` at `pc` of `l` (in the slot `it`), an
+/// adapter that makes its items of a Python callback's results, its own or
+/// that of an adapter under it: `enumerate(map(f, xs))`, `zip(ys, map(f,
+/// xs))`, `islice` and `chain` of one, a `map` over several sources, a
+/// `starmap`, an `accumulate`. The callback is called directly, as
+/// [`for_iter_map_call`] calls a `map`'s, the items that `zip`s took first
+/// waiting under the call, and the loop's item made of the result here, or,
+/// after a switch, by the call's operator (`crate::MethodOp::ForIterOver`).
+/// With `PAIR`, for a loop that unpacks a pair, the two items apart (`0`,
+/// see [`h_for_iter_pair`]). The results are otherwise
+/// [`for_iter_map_call`]'s, `None` leaving the step to the general way.
+///
+/// # Safety
+///
+/// As [`h_for_iter_site`]'s, with two free slots above the iterator.
+#[inline(never)]
+unsafe fn for_iter_over_call<const PAIR: bool>(
+    st: &mut State,
+    l: &crate::object::PyLazyIter,
+    it: *mut Object,
+    out: *mut Object,
+    pc: usize,
+    site: &mut DirectSite,
+) -> Option<u32> {
+    use crate::kept_batch as over;
+    use crate::object::LazyIterKind;
+    /// The most arguments passed.
+    const MOST: usize = 4;
+    let (leaf, under) = over::calling_under(l)?;
+    // SAFETY: the caller's contract; the adapters' states are read before
+    // the call, which may step them.
+    unsafe {
+        let (func, width) = match leaf.state.peek()? {
+            // (A `map` of its own is `for_iter_map_call`'s.)
+            LazyIterKind::Map { iters, .. } if iters.len() == 1 && std::ptr::eq(l, leaf) => {
+                return None;
+            }
+            LazyIterKind::Map {
+                func,
+                iters,
+                strict,
+            } if iters.len() == 1 || !strict => (func, iters.len()),
+            LazyIterKind::StarMap { func, .. } => (func, MOST),
+            LazyIterKind::Accumulate {
+                func: Some(func), ..
+            } => (func, 2),
+            _ => return None,
+        };
+        let (f, recv) = match func {
+            Object::Function(f) => (f, None),
+            Object::BoundMethod(bm) if !bm.redispatch_descriptor => match &bm.function {
+                Object::Function(f) => (f, Some(&bm.receiver)),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let slot = it.offset_from(st.stack) as usize;
+        let start = slot + 1 + under;
+        if width > MOST || out != it.add(1) || !call_fits(st, start + 2 + MOST) {
+            return None;
+        }
+        if !site.knows_with(f, recv.is_some()) {
+            if !crate::seqiter::callback_runs_code(func) {
+                return None;
+            }
+            // (Nothing is taken for a call that would decline. A `starmap`'s
+            // rows may have any width: the first call tells.)
+            let code: &Rc<CodeObject> = &*f.code.as_ptr();
+            if code.is_generator || code.is_coroutine || code.is_async_generator {
+                return None;
+            }
+            let nargs = match leaf.state.peek()? {
+                LazyIterKind::StarMap { .. } => code.arg_count as usize,
+                _ => width + usize::from(recv.is_some()),
+            };
+            if direct_body(f, code, nargs).is_none() {
+                if let Some(ext) = crate::code_vm_ext(code) {
+                    ext.frame_jit
+                        .warm_switched(code, ext, code.varnames.len().max(nargs));
+                }
+                return None;
+            }
+        }
+        if under != 0 {
+            let mut at = it.add(1);
+            let whole = over::rows_under(l, &mut |x| {
+                at.write(x);
+                at = at.add(1);
+            });
+            if !whole {
+                return None;
+            }
+        }
+        // The call's operands: the callback, and what the adapter passes it.
+        let at = st.stack.add(start);
+        let args = at.add(2);
+        let mut from = [0i64; MOST];
+        // (A source that isn't a plain cursor: an argument that goes back to
+        // it, or a `starmap`'s row.)
+        let (mut stepped, mut row) = (false, None);
+        // (A generator may be run ahead of the step by the loop itself for
+        // the loop's own adapter alone.)
+        let ahead = (under == 0 && std::ptr::eq(l, leaf)).then_some((it, pc));
+        let taken = match leaf.state.peek()? {
+            LazyIterKind::Map { iters, .. } => {
+                let mut n = 0;
+                for src in iters {
+                    let one = match src {
+                        Object::Iter(c) => crate::seqiter::plain_cursor_take(c),
+                        _ => None,
+                    };
+                    if let Some((v, was)) = one {
+                        args.add(n).write(v);
+                        from[n] = was;
+                    } else if iters.len() == 1 {
+                        let SourceStep::Item(v) = callback_source(st, src, ahead, site) else {
+                            break;
+                        };
+                        stepped = true;
+                        args.write(v);
+                    } else {
+                        break;
+                    }
+                    n += 1;
+                }
+                if n < iters.len() {
+                    map_row_back(iters, args, n, &from);
+                    None
+                } else {
+                    Some(n)
+                }
+            }
+            LazyIterKind::StarMap { source, .. } => {
+                match callback_source(st, source, ahead, site) {
+                    SourceStep::Item(v) => {
+                        let items = match &v {
+                            Object::Tuple(t) => Some(&t[..]),
+                            Object::List(xs) => xs.peek().map(|xs| &xs[..]),
+                            _ => None,
+                        };
+                        let n = items.filter(|xs| xs.len() <= MOST).map(|xs| {
+                            for (k, x) in xs.iter().enumerate() {
+                                args.add(k).write(crate::clone_hot(x));
+                            }
+                            xs.len()
+                        });
+                        if n.is_none() {
+                            crate::seqiter::map_put_back(leaf, v);
+                        } else {
+                            row = Some(v);
+                        }
+                        n
+                    }
+                    SourceStep::Left(r) => return Some(r),
+                    SourceStep::No => None,
+                }
+            }
+            LazyIterKind::Accumulate {
+                source,
+                total: Some(_),
+                ..
+            } => match callback_source(st, source, ahead, site) {
+                SourceStep::Item(v) => {
+                    // (Read now: a generator's body may have stepped the
+                    // adapter.)
+                    let total = match leaf.state.peek() {
+                        Some(LazyIterKind::Accumulate {
+                            total: Some(total), ..
+                        }) => crate::clone_hot(total),
+                        _ => Object::None,
+                    };
+                    args.write(total);
+                    args.add(1).write(v);
+                    stepped = true;
+                    Some(2)
+                }
+                SourceStep::Left(r) => return Some(r),
+                SourceStep::No => None,
+            },
+            _ => None,
+        };
+        // (Nothing to call with: what the `zip`s took goes back to them.)
+        let back = |n: usize| {
+            let mut left = n;
+            over::rows_back(l, &mut || {
+                left = left.checked_sub(1)?;
+                Some(it.add(1 + left).read())
+            });
+        };
+        let Some(argc) = taken else {
+            if under != 0 {
+                back(under);
+            }
+            return None;
+        };
+        at.write(Object::Function(f.clone()));
+        at.add(1)
+            .write(recv.map_or(Object::Unbound, crate::clone_hot));
+        let op = Some(records::MethodOp::ForIterOver(under as u8));
+        let Some(r) = direct_call_out(st, pc, start, start + 2 + argc, site, op) else {
+            // Untouched: everything goes back.
+            crate::release_run(at, 2);
+            match (row, leaf.state.peek()) {
+                (Some(v), _) => {
+                    crate::release_run(args, argc);
+                    crate::seqiter::map_put_back(leaf, v);
+                }
+                (None, _) if stepped => {
+                    let v = args.add(argc - 1).read();
+                    crate::release_run(args, argc - 1);
+                    crate::seqiter::map_put_back(leaf, v);
+                }
+                (None, Some(LazyIterKind::Map { iters, .. })) => {
+                    map_row_back(iters, args, argc, &from);
+                }
+                _ => crate::release_run(args, argc),
+            }
+            if under != 0 {
+                back(under);
+            }
+            return None;
+        };
+        if let Some(row) = row {
+            (*st.interp.cast_mut()).release(row);
+        }
+        if r == 0 {
+            let v = at.read();
+            let mut left = under;
+            let mut pop = || {
+                left = left.checked_sub(1)?;
+                Some(it.add(1 + left).read())
+            };
+            if PAIR {
+                let (x, y) = over::made_pair(l, &mut pop, v);
+                out.write(y);
+                out.add(1).write(x);
+                return Some(0);
+            }
+            let v = over::made_over(l, &mut pop, v);
+            out.write(v);
+            return Some(1);
+        }
+        over_call_done(st, l, it, pc, slot, under, r)
+    }
+}
+
+/// The next value at the `FOR_ITER` at `pc` of `l` (in the slot `it`), a
+/// group of a `groupby` whose key function runs code: the source's next
+/// value taken and the function called directly, as [`for_iter_filter_call`]
+/// calls a `filter`'s, the value waiting under the call. One of the group is
+/// the loop's (`1`); any other goes to the `groupby` with its key, where the
+/// general step finds both (`None`), as it does after a switch (see
+/// `crate::MethodOp::ForIterKey`). The other results are
+/// [`for_iter_map_call`]'s.
+///
+/// # Safety
+///
+/// As [`h_for_iter_site`]'s.
+#[inline(never)]
+unsafe fn for_iter_group_call(
+    st: &mut State,
+    l: &crate::object::PyLazyIter,
+    it: *mut Object,
+    out: *mut Object,
+    pc: usize,
+    site: &mut DirectSite,
+) -> Option<u32> {
+    use crate::{object::LazyIterKind, seqiter};
+    // SAFETY: the caller's contract; the states are read before the call,
+    // which may step the same `groupby`.
+    unsafe {
+        let Some(LazyIterKind::Grouper { parent, tgtkey }) = l.state.peek() else {
+            return None;
+        };
+        let Some(LazyIterKind::GroupBy {
+            source,
+            keyfunc: func @ Object::Function(f),
+            ..
+        }) = parent.state.peek()
+        else {
+            return None;
+        };
+        // (The next group's first value, say, waits for the general step.)
+        if !seqiter::group_asks(parent, l) {
+            return None;
+        }
+        let slot = it.offset_from(st.stack) as usize;
+        if out != it.add(1) || !call_fits(st, slot + 5) {
+            return None;
+        }
+        if !site.knows(f) {
+            if !seqiter::callback_runs_code(func) {
+                return None;
+            }
+            direct_body(f, &*f.code.as_ptr(), 1)?;
+        }
+        let (f, parent, group) = (f.clone(), parent.clone(), tgtkey.clone());
+        let SourceStep::Item(v) = callback_source(st, source, None, site) else {
+            return None;
+        };
+        let at = st.stack.add(slot + 1);
+        at.write(crate::clone_hot(&v));
+        at.add(1).write(Object::Function(f));
+        at.add(2).write(Object::Unbound);
+        at.add(3).write(v);
+        let op = Some(records::MethodOp::ForIterKey);
+        let Some(r) = direct_call_out(st, pc, slot + 2, slot + 5, site, op) else {
+            // Untouched: the value goes back to its source.
+            let v = at.read();
+            crate::release_run(at.add(1), 3);
+            seqiter::group_put_back(l, v);
+            return None;
+        };
+        if r != 0 {
+            return Some(filter_call_done(st, it, pc, slot, r));
+        }
+        let (v, key) = (at.read(), at.add(1).read());
+        st.len = slot + 1;
+        if seqiter::in_group(&parent, &group, &key) {
+            (*st.interp.cast_mut()).release(key);
+            out.write(v);
+            return Some(1);
+        }
+        seqiter::group_told(l, key, v);
+        None
+    }
+}
+
+/// The items `args[..n]` that a `map` took from the plain cursors `iters`,
+/// back to them, where `from` has each stood.
+///
+/// # Safety
+///
+/// The items are there, and leave.
+unsafe fn map_row_back(iters: &[Object], args: *mut Object, n: usize, from: &[i64]) {
+    // (The last first: the same cursor may be there twice.)
+    for k in (0..n).rev() {
+        // SAFETY: the caller's contract; a step back runs no code.
+        unsafe {
+            drop(args.add(k).read());
+            if let Object::Iter(c) = &iters[k] {
+                if let Some(c) = c.peek_mut() {
+                    c.pure_rewind(from[k]);
+                }
+            }
+        }
+    }
+}
+
+/// [`for_iter_over_call`]'s end of a call that raised or switched, `r` its
+/// status: as [`map_call_done`], past the `under` items that wait under the
+/// call, unless a `chain` goes on with its next iterable.
+///
+/// # Safety
+///
+/// As [`for_iter_over_call`]'s, the call done.
+#[cold]
+#[inline(never)]
+unsafe fn over_call_done(
+    st: &mut State,
+    l: &crate::object::PyLazyIter,
+    it: *mut Object,
+    pc: usize,
+    slot: usize,
+    under: usize,
+    r: u32,
+) -> Option<u32> {
+    use crate::seqiter::is_stop_iteration;
+    // SAFETY: the caller's contract.
+    unsafe {
+        if r == RAISED {
+            // (Any other raise unwinds the items with the stack.)
+            if st.err.as_ref().is_some_and(is_stop_iteration) {
+                let interp = &mut *st.interp.cast_mut();
+                for k in (0..under).rev() {
+                    interp.release(it.add(1 + k).read());
+                }
+                st.len = slot + 1;
+                if crate::kept_batch::chain_goes_on(l) {
+                    st.err = None;
+                    return None;
+                }
+            }
+            return Some(map_call_done(st, it, pc, slot, r));
+        }
+        // (The raise waits for the core loop at this frame, a finalizer
+        // being due.)
+        let sw = &mut *st.sw;
+        let frame = &mut *st.frame;
+        let stops = std::ptr::eq(sw.cur, st.frame)
+            && frame.stack.len() == slot + 1 + under
+            && matches!(
+                &sw.pending,
+                Some(crate::CoreExit::Stop(crate::LeafStop::Raised(e))) if is_stop_iteration(e)
+            );
+        if stops {
+            let interp = &mut *st.interp.cast_mut();
+            for _ in 0..under {
+                if let Some(x) = frame.stack.pop() {
+                    interp.release(x);
+                }
+            }
+            if crate::kept_batch::chain_goes_on(l) {
+                frame.pc = pc as u32;
+                *sw.last = pc;
+                sw.pending = (*sw.maybe_dead)
+                    .get()
+                    .then_some(crate::CoreExit::Stop(crate::LeafStop::Marked));
+                return Some(FOR_SWITCHED);
+            }
+        }
+        Some(map_call_done(st, it, pc, slot, r))
+    }
+}
+
+/// [`for_iter_map_call`]'s call of a plain function that the site has called
+/// before, over a list's, a tuple's, or a range's cursor: what the first call
+/// asked of the function still holds for its code. `None`, nothing taken, for
+/// any other step. With `NESTED`, `l` is the source of the loop's adapter
+/// (see [`callback_source`]), and its function may be one the site hasn't
+/// called.
+///
+/// # Safety
+///
+/// As [`for_iter_map_call`]'s, the item's slot the one above the adapter.
+#[inline(always)]
+unsafe fn map_known_call<const NESTED: bool>(
+    st: &mut State,
+    l: &crate::object::PyLazyIter,
+    it: *mut Object,
+    pc: usize,
+    slot: usize,
+    site: &mut DirectSite,
+) -> Option<u32> {
+    // SAFETY: the caller's contract; the adapter's state is read before the
+    // call, which may step the same adapter.
+    unsafe {
+        let Some(crate::object::LazyIterKind::Map {
+            func: Object::Function(f),
+            iters,
+            strict,
+        }) = l.state.peek()
+        else {
+            return None;
+        };
+        let [src] = iters.as_slice() else {
+            return None;
+        };
+        if !call_fits(st, slot + 4) {
+            return None;
+        }
+        if !site.knows(f) {
+            if !NESTED || !crate::seqiter::callback_runs_code(&Object::Function(f.clone())) {
+                return None;
+            }
+            direct_body(f, &*f.code.as_ptr(), 1)?;
+        }
+        let taken = match src {
+            Object::Iter(c) => {
+                crate::seqiter::plain_cursor_take(c).map(|(v, at)| (v, Some((c, at))))
+            }
+            _ => None,
+        };
+        let (f, v, plain) = match taken {
+            Some((v, plain)) => (f.clone(), v, plain),
+            // (A strict `map`'s end is its general step's.)
+            None if *strict => return None,
+            None => {
+                let f = f.clone();
+                // (Of a source two adapters down, a generator alone is run
+                // ahead of the step.)
+                let over = matches!(crate::seqiter::past_ahead(src), Some(Object::LazyIter(_)));
+                let ahead = (!NESTED || !over).then_some((it, pc));
+                match callback_source(st, src, ahead, site) {
+                    SourceStep::Item(v) => (f, v, None),
+                    SourceStep::Left(r) => return Some(r),
+                    SourceStep::No => return None,
+                }
+            }
+        };
+        let at = st.stack.add(slot + 1);
+        at.write(Object::Function(f));
+        at.add(1).write(Object::Unbound);
+        at.add(2).write(v);
+        let op = Some(if NESTED {
+            records::MethodOp::ForIterAhead
+        } else {
+            records::MethodOp::ForIter
+        });
+        let Some(r) = direct_call_out(st, pc, slot + 1, slot + 4, site, op) else {
+            // Untouched: the item goes back to its source.
+            let v = at.add(2).read();
+            crate::release_run(at, 2);
+            match plain {
+                Some((c, from)) => {
+                    if let Some(cur) = c.peek_mut() {
+                        cur.pure_rewind(from);
+                    }
+                    crate::drop_hot(v);
+                }
+                None => crate::seqiter::map_put_back(l, v),
+            }
+            return None;
+        };
+        Some(map_call_done(st, it, pc, slot, r))
+    }
+}
+
+/// Whether a callback can be called from here on a stack `len` deep.
+///
+/// # Safety
+///
+/// `st` is a live state.
+#[inline(always)]
+unsafe fn call_fits(st: &State, len: usize) -> bool {
+    // SAFETY: the caller's contract.
+    !st.sw.is_null()
+        && unsafe { (*st.sw).calls_ok }
+        && len <= st.cap
+        && !crate::trace::any_observers_active()
+}
+
 /// [`for_iter_map_call`]'s step of `l`, a `map` whose function `func` is a
 /// `functools.lru_cache` wrapper, when its cache holds the result for the
 /// source's next item: `None`, with the item back in its source, for a miss
@@ -6204,6 +6820,95 @@ unsafe fn map_lru_hit(
         None => {
             crate::seqiter::map_put_back(l, v);
             None
+        }
+    }
+}
+
+/// What a callback's source gave its adapter (see [`callback_source`]).
+enum SourceStep {
+    Item(Object),
+    /// The `FOR_ITER`'s status: the source, a generator or an adapter with a
+    /// callback of its own, raised or stopped, or left the instruction to
+    /// run again, its item waiting.
+    Left(u32),
+    /// Nothing taken: the adapter's general step goes on (an end included).
+    No,
+}
+
+/// The next item of `src`, the source of an adapter whose callback runs code,
+/// before its call is written to the stack: by a step that runs no code, or a
+/// generator's, stepped by its native code where it stands, or else run ahead
+/// of the step by the loop itself (see [`run_ahead`]) when the adapter is the
+/// loop's own, at `ahead`'s slot for its instruction.
+///
+/// # Safety
+///
+/// `st` is the running code's live state.
+#[inline(never)]
+unsafe fn callback_source(
+    st: &mut State,
+    src: &Object,
+    ahead: Option<(*mut Object, usize)>,
+    site: &mut DirectSite,
+) -> SourceStep {
+    // SAFETY: the caller's contract; the source is held before anything that
+    // could step its adapter runs.
+    unsafe {
+        if let Some(r) = (*st.interp).quiet_step(src) {
+            return r.map_or(SourceStep::No, SourceStep::Item);
+        }
+        // (`map(f, map(g, xs))`: `g` called first, its result the item.)
+        if let (Some((it, pc)), Some(Object::LazyIter(inner))) =
+            (ahead, crate::seqiter::past_ahead(src))
+        {
+            let inner = inner.clone();
+            let slot = it.offset_from(st.stack) as usize;
+            return match map_known_call::<true>(st, &inner, it, pc, slot, site) {
+                None => SourceStep::No,
+                Some(1) => SourceStep::Item(st.stack.add(slot + 1).read()),
+                Some(r) => SourceStep::Left(r),
+            };
+        }
+        let Some(g) = crate::seqiter::source_generator(src) else {
+            return SourceStep::No;
+        };
+        if !crate::gen_fast::never_steps(&g) {
+            let interp = &mut *st.interp.cast_mut();
+            let step = interp.gen_lane_next(&g, st.snap_gen, st.maybe_dead, st.depth_cell);
+            if let Some(v) = step {
+                return SourceStep::Item(v);
+            }
+        }
+        let Some((it, pc)) = ahead else {
+            return SourceStep::No;
+        };
+        if g.is_finished() || (*st.maybe_dead).get() || crate::hot_gates::loop_gen() != st.snap_gen
+        {
+            return SourceStep::No;
+        }
+        match resume_ahead(st, it, &g, pc) {
+            LazyGen::Yielded(v) => SourceStep::Item(v),
+            LazyGen::Returned(v) => {
+                drop(v);
+                SourceStep::No
+            }
+            LazyGen::No => SourceStep::No,
+            LazyGen::Switched => {
+                settle(st);
+                let len = it.offset_from(st.stack) as usize + 1;
+                let sw = &*st.sw;
+                let frame = &*st.frame;
+                if sw.pending.is_some()
+                    || !std::ptr::eq(sw.cur, st.frame)
+                    || frame.pc as usize != pc
+                    || frame.stack.len() != len
+                {
+                    SourceStep::Left(FOR_SWITCHED)
+                } else {
+                    // (What it gave waits for the adapter's step.)
+                    SourceStep::No
+                }
+            }
         }
     }
 }
@@ -6261,10 +6966,23 @@ unsafe fn for_iter_filter_call(
             let (func, want) = match l.state.peek()? {
                 LazyIterKind::Filter { func, .. } => (func, true),
                 LazyIterKind::FilterFalse { func, .. } => (func, false),
+                LazyIterKind::TakeWhile {
+                    func,
+                    stopped: false,
+                    ..
+                } => (func, true),
+                LazyIterKind::DropWhile {
+                    func,
+                    started: false,
+                    ..
+                } => (func, false),
                 _ => return None,
             };
+            // (What the site's first call asked of the function holds for its
+            // code.)
+            let known = matches!(func, Object::Function(f) if site.knows(f));
             let (f, recv) = match func {
-                Object::Function(f) if crate::seqiter::callback_runs_code(func) => {
+                Object::Function(f) if known || crate::seqiter::callback_runs_code(func) => {
                     (f.clone(), Object::Unbound)
                 }
                 // (An instance's Python `__call__`, the instance first.)
@@ -6285,19 +7003,27 @@ unsafe fn for_iter_filter_call(
                 }
                 _ => return None,
             };
-            if st.sw.is_null()
-                || !(*st.sw).calls_ok
-                || out != it.add(1)
-                || slot + 5 > st.cap
-                || crate::trace::any_observers_active()
-            {
+            if out != it.add(1) || !call_fits(st, slot + 5) {
                 return None;
             }
             // (A callback without native code, a generator function's say,
             // is the general step's.)
-            let nargs = 1 + usize::from(!matches!(recv, Object::Unbound));
-            direct_body(&f, &*f.code.as_ptr(), nargs)?;
-            let v = map_source_item(st, l)?;
+            if !known {
+                let nargs = 1 + usize::from(!matches!(recv, Object::Unbound));
+                direct_body(&f, &*f.code.as_ptr(), nargs)?;
+            }
+            let src = match l.state.peek()? {
+                LazyIterKind::Filter { source, .. }
+                | LazyIterKind::FilterFalse { source, .. }
+                | LazyIterKind::TakeWhile { source, .. }
+                | LazyIterKind::DropWhile { source, .. } => source,
+                _ => return None,
+            };
+            let v = match callback_source(st, src, Some((it, pc)), site) {
+                SourceStep::Item(v) => v,
+                SourceStep::Left(r) => return Some(r),
+                SourceStep::No => return None,
+            };
             let at = st.stack.add(slot + 1);
             at.write(crate::clone_hot(&v));
             at.add(1).write(Object::Function(f));
@@ -6326,6 +7052,7 @@ unsafe fn for_iter_filter_call(
             let interp = &mut *st.interp.cast_mut();
             interp.release(answer);
             let kept = truth == want;
+            crate::seqiter::predicate_told(l, kept);
             if !kept {
                 interp.release(at.read());
             }
@@ -9671,6 +10398,7 @@ unsafe fn for_iter_ahead_pair(st: &mut State, it: *mut Object, out: *mut Object,
         let pairs = match l.state.peek() {
             Some(crate::object::LazyIterKind::Enumerate { .. }) => true,
             Some(crate::object::LazyIterKind::Zip { iters, .. }) => iters.len() == 2,
+            Some(crate::object::LazyIterKind::Pairwise { .. }) => true,
             _ => false,
         };
         if !pairs || pc == NO_PAIR_PC {
@@ -9685,7 +10413,7 @@ unsafe fn for_iter_ahead_pair(st: &mut State, it: *mut Object, out: *mut Object,
             // (A `zip`'s pair by its row's lane.)
             AheadStep::Item(v) => {
                 let Object::Tuple(t) = &v else {
-                    unreachable!("a `zip`'s row");
+                    unreachable!("a `zip`'s row, or `pairwise`'s pair");
                 };
                 out.write(t[1].clone());
                 out.add(1).write(t[0].clone());
@@ -10381,6 +11109,7 @@ unsafe extern "C" fn h_for_iter_pair(
     it: *mut Object,
     out: *mut Object,
     pc: u64,
+    site: *mut DirectSite,
 ) -> u32 {
     // SAFETY: the code passes an initialized slot with two free ones above
     // it; nothing below runs code while the iterator is borrowed.
@@ -10553,6 +11282,15 @@ unsafe extern "C" fn h_for_iter_pair(
                 }
             }
             Object::LazyIter(l) => {
+                // An `enumerate` or a `zip` of two over a `map` whose
+                // callback runs code, say.
+                if pc != NO_PAIR_PC && crate::seqiter::pairs_up(l) {
+                    let r =
+                        for_iter_over_call::<true>(&mut *st, l, it, out, pc as usize, &mut *site);
+                    if let Some(r) = r {
+                        return r;
+                    }
+                }
                 // `enumerate(gen)`, or a `zip` over a generator, whose
                 // generator's body no native step runs (it calls): the
                 // sources stepped through the protocol from here, past
@@ -14531,7 +15269,9 @@ unsafe extern "C" fn h_binop(at: *mut Object, kind: u32) -> u32 {
             // division by zero say, is kept for the caller to raise, so
             // that it's built once).
             (Object::Int(_) | Object::Long(_), Object::Int(_) | Object::Long(_)) => {
-                if crate::wide_int_here(at, at, at.add(1), 3, kind) {
+                if crate::wide_int_here(at, at, at.add(1), 3, kind)
+                    || crate::limbs::limbs_here(at, at, at.add(1), 3, kind)
+                {
                     return 0;
                 }
                 let (a, b) = (&*at, &*at.add(1));
@@ -26420,6 +27160,25 @@ fn site_key(code: usize, has_self: bool) -> usize {
     code | usize::from(has_self)
 }
 
+impl DirectSite {
+    /// Whether one of the site's last two callees was `f`'s code without a
+    /// receiver, which has native code.
+    #[inline(always)]
+    fn knows(&self, f: &crate::object::PyFunction) -> bool {
+        self.knows_with(f, false)
+    }
+
+    /// [`Self::knows`], of a method's function with its receiver if
+    /// `has_self`.
+    #[inline(always)]
+    fn knows_with(&self, f: &crate::object::PyFunction, has_self: bool) -> bool {
+        // SAFETY: a read of the function's current code under the GIL.
+        let code = unsafe { Rc::as_ptr(&*f.code.as_ptr()) };
+        let key = site_key(code as usize, has_self);
+        self.key == key || (self.alt_key == key && self.alt_native != 0)
+    }
+}
+
 impl Drop for DirectSite {
     fn drop(&mut self) {
         for code in [self.code, self.alt_code, self.leaf_code, self.alt_leaf_code] {
@@ -31283,13 +32042,18 @@ unsafe fn direct_done<const PUSHED: bool>(
             // Returned into the caller, nothing pending: done. Otherwise
             // whoever switched last synced what runs next.
             // (A probe's answer the delivery settled is the core loop's
-            // to go on with: its helper reads only the hook's own result.)
+            // to go on with: its helper reads only the hook's own result. So
+            // is a loop's item that the delivery made.)
             if sw.pending.is_none()
                 && std::ptr::eq(sw.cur, st.frame)
                 && caller.stack.len() == start + 1
                 && !matches!(
                     op,
-                    Some(records::MethodOp::HasAttr | records::MethodOp::GetAttrOr(_))
+                    Some(
+                        records::MethodOp::HasAttr
+                            | records::MethodOp::GetAttrOr(_)
+                            | records::MethodOp::ForIterOver(_)
+                    )
                 )
             {
                 st.len = start + 1;
@@ -48826,10 +49590,16 @@ impl<'a> Lower<'a> {
                 pc as i64
             };
             let at = self.b.ins().iconst(types::I64, at);
+            let site: Box<DirectSite> = Box::default();
+            let site_at = self
+                .b
+                .ins()
+                .iconst(self.ptr, std::ptr::from_ref::<DirectSite>(&site) as i64);
+            self.direct_sites.push(site);
             let r = self
                 .call(
                     h_for_iter_pair as *const () as usize,
-                    &[self.st, it, out_slot, at],
+                    &[self.st, it, out_slot, at, site_at],
                     true,
                 )
                 .expect("returns");
@@ -48856,16 +49626,24 @@ impl<'a> Lower<'a> {
             self.b.switch_to_block(single);
             // A step that ran code and left the rest to the core loop (see
             // `for_iter_pair_gen`): it reloads from the frame.
+            // (Or raised.)
             let switched = self
                 .b
                 .ins()
                 .icmp_imm(IntCC::Equal, r, i64::from(FOR_SWITCHED));
+            let raised = self
+                .b
+                .ins()
+                .icmp_imm(IntCC::Equal, r, i64::from(FOR_RAISED));
             let leave = self.b.create_block();
             let single = self.b.create_block();
-            self.b.ins().brif(switched, leave, &[], single, &[]);
+            let either = self.b.ins().bor(switched, raised);
+            self.b.ins().brif(either, leave, &[], single, &[]);
             self.b.switch_to_block(leave);
             let reload = self.b.ins().iconst(types::I32, i64::from(RELOAD));
-            self.leave(reload);
+            let raise = self.b.ins().iconst(types::I32, i64::from(RAISED));
+            let s = self.b.ins().select(switched, reload, raise);
+            self.leave(s);
             self.b.switch_to_block(single);
         }
         // A loop that stores a fresh pair whole (`for t in enumerate(xs)`):

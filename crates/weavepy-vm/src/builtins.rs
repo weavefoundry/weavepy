@@ -6212,6 +6212,19 @@ fn parse_int_string(
         }
     }
 
+    // As plain: decimal digits past a machine int, a sign before them at
+    // most.
+    if base == 10 && raw.len() > 18 {
+        let (negative, digits) = match raw.as_bytes() {
+            [b'-', rest @ ..] => (true, rest),
+            [b'+', rest @ ..] => (false, rest),
+            all => (false, all),
+        };
+        if let Some(v) = int_from_plain_decimal(negative, digits) {
+            return Ok(v);
+        }
+    }
+
     // Normalise Unicode decimal digits / whitespace to ASCII, then strip the
     // surrounding whitespace CPython ignores.
     let transformed = transform_decimal_and_space(raw);
@@ -6312,6 +6325,41 @@ fn parse_int_string(
     Ok(Object::int_from_bigint(big))
 }
 
+/// The int that one to 308 ASCII decimal digits and nothing else spell, its
+/// sign given. `None` for anything else.
+pub(crate) fn int_from_plain_decimal(negative: bool, digits: &[u8]) -> Option<Object> {
+    // (Nineteen digits fit in a word, and more of them in 64 bits each.)
+    const MOST: usize = 308;
+    const WORDS: usize = MOST.div_ceil(19);
+    if digits.is_empty() || digits.len() > MOST {
+        return None;
+    }
+    let mut words = [0u64; WORDS];
+    let mut len = 0;
+    // The first chunk is the short one, and the rest are of nineteen.
+    let (head, rest) = digits.split_at(digits.len() % 19);
+    for chunk in std::iter::once(head).chain(rest.chunks(19)) {
+        let mut carry = 0u64;
+        for &c in chunk {
+            let d = c.wrapping_sub(b'0');
+            if d > 9 {
+                return None;
+            }
+            carry = carry * 10 + u64::from(d);
+        }
+        for w in &mut words[..len] {
+            let wide = u128::from(*w) * 10_000_000_000_000_000_000 + u128::from(carry);
+            *w = wide as u64;
+            carry = (wide >> 64) as u64;
+        }
+        if carry != 0 {
+            words[len] = carry;
+            len += 1;
+        }
+    }
+    Some(crate::limbs::int_of(negative, &words[..len]))
+}
+
 /// The integer `digits` spell in base 16 when they are ASCII hex digits
 /// and nothing else (no sign, prefix, underscore or space; at least one
 /// digit, at most 128): `None` leaves anything else to the general
@@ -6362,14 +6410,11 @@ pub(crate) fn int_from_plain_hex(digits: &[u8]) -> Option<Object> {
             return Some(Object::Int(v));
         }
     }
-    let mut words = Vec::with_capacity(2 * n);
-    for &l in &limbs[..n] {
-        words.push(l as u32);
-        words.push((l >> 32) as u32);
-    }
-    Some(Object::int_from_bigint(BigInt::from(
-        num_bigint::BigUint::new(words),
-    )))
+    let n = limbs[..n]
+        .iter()
+        .rposition(|&l| l != 0)
+        .map_or(0, |k| k + 1);
+    Some(crate::limbs::int_of(false, &limbs[..n]))
 }
 
 // ---------- int methods (RFC 0019) ----------
@@ -18710,6 +18755,7 @@ fn plain_source_len(o: &Object) -> Option<usize> {
             Object::Bytes(b) => Some(b.len()),
             Object::Instance(_) => {
                 crate::stdlib::collections_native::deque_with_items(o, <[Object]>::len)
+                    .or_else(|| crate::stdlib::struct_mod::array_len(o))
             }
             _ => None,
         }

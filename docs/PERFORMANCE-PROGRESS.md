@@ -12370,6 +12370,100 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 193 (2027-01-01): ints past a machine word, and sums of what
+    isn't a machine number. Every operator on an int of more than 128 bits
+    went through the big-int library, which makes a new vector for each
+    operand that isn't already one of its own. All figures are
+    instructions, CPython 3.14's in parentheses.
+  - `+`, `-`, `*`, `<<`, and `>>` of ints up to 2,048 bits now work on the
+    stack and write the result over an operand that nothing else holds. At
+    70 bits an addition takes 715 to 625 (364) and a multiplication 1,262
+    to 894 (698); at 256 bits a left shift takes 1,359 to 868 (526). True
+    division divides once instead of up to three times: 3,343 to 710
+    (1,733) at 70 bits and 4,304 to 2,188 (2,166) at 256. `divmod` takes
+    2,192 to 1,311 (1,539), `float` 2,572 to 553 (550), `int(text, 16)`
+    6,891 to 1,584 (1,397), `int(text)` 2,641 to 1,505 (1,531), and `"%d"`
+    3,647 to 1,301 (1,553).
+  - `sum` over a generator expression kept its compiled step only while
+    the total was a machine number. Once it was a big int, a `Fraction`,
+    or any other object, each item went through the general resume and an
+    interpreted stretch of the body. A big int's total is now added to in
+    place as the generator runs, as is a `Decimal`'s or a `timedelta`'s,
+    and any other total takes the plain resume, which stays compiled;
+    `all`, `any`, `set`, and `deque(..., maxlen=0)` do the same for
+    objects. Twenty Decimals take 32,838 to 27,842 (17,631) from a list
+    and 40,131 to 28,422 (23,502) from a generator.
+  - Of 16 whole programs over big ints, in milliseconds: IPv6 addresses
+    46.4 to 23.2 (12.6), base 62 text 44.2 to 31.3 (21.7), a linear
+    congruential generator 52.9 to 34.0 (23.5), integer square roots 25.7
+    to 19.6 (18.9), and sums of fractions 3.7 to 2.9 (1.9). Digits of pi,
+    factorials, Fibonacci numbers, and Miller-Rabin tests were and are
+    faster than CPython.
+  - `functools.update_wrapper` of an object (an `lru_cache`'s wrapper, or
+    a decorator that is an instance) sets its attributes natively, as it
+    did those of a function: 27,359 to 12,941 (9,497). `lru_cache(f)`
+    takes 40,908 to 22,117 (14,671).
+  - Fixed: a true division of ints whose result is subnormal was rounded
+    twice, and so could be off by one unit in the last place.
+  - Fixed: a cell variable that shares its name with a comprehension's
+    variable (`for model in models:` with a closure over `model`, and
+    `{... for model in ...}` in the same function) started out with
+    whatever its local's slot held from an earlier call, and dropped it.
+    Objects in use were freed early, and programs crashed much later. A
+    schema compiler, `datamodel-code-generator`, did after some 90 runs.
+    Its output and those of 32 more workloads, over packages that earlier
+    work mostly hadn't looked at, are now CPython's.
+  - Fixed: the child of an `os.fork()` beside running threads could hang,
+    about once in 2,000 forks of a busy program without the GIL. A thread
+    going to sleep at that moment left the child a locked bucket in
+    `parking_lot`'s table of sleepers. `vendor/parking_lot_core` is that
+    crate with one more function, which gives the child a new table.
+  - Left: additions of two ints just past a word take 1.7 times CPython's
+    instructions, since an int here is a pointer to a vector; a program
+    that makes many objects from such ints (IPv6) takes 1.85 times its
+    time.
+  - Batch 192 (2027-01-01): calls made by code that isn't compiled yet. A
+    short run spends most of its time in such code, where a call cost two
+    to four times CPython's instructions. The figures are for ten calls,
+    CPython 3.14's in parentheses.
+  - A call with keywords to a function with defaults takes 29,515 to
+    21,871 (9,434), one with a keyword-only argument 29,244 to 20,712
+    (9,060), a call of a closure 23,219 to 18,296 (7,864), a read of a
+    property whose getter has a loop 29,678 to 20,561 (6,933), and
+    `super().__init__()` 41,004 to 36,001 (13,634). Each used to go
+    through the general call; now the interpreter's loop binds them as it
+    does plain ones.
+  - What every call pays fell by about 5%: the count that decides when
+    code compiles, the facts about a code object that each activation read
+    again, and the `CALL` instruction's way to its usual case.
+  - Left: such a call still costs about three times CPython's, mostly in
+    switching the interpreter's loop from one activation to the other and
+    back.
+  - Batch 191 (2027-01-01): callbacks in a row. What calls one Python
+    function for each of many items (`map`, `filter`, `sorted` with a key,
+    `groupby`, and every adapter and built-in over them) kept nothing
+    between two calls: each bound a fresh activation, and an adapter over
+    another asked it for one item at a time through the general step. All
+    figures are instructions over 20 items, CPython 3.14's in parentheses.
+  - A built-in or an adapter that drains its source now makes one
+    activation for the callback and runs it for item after item, whatever
+    lies between them (`zip`, `enumerate`, `islice`, `takewhile`,
+    `starmap`, `chain`, `accumulate`, `groupby`). `takewhile` takes 37,111
+    to 20,404 (15,525), `accumulate` 49,488 to 28,027 (21,247), `zip(xs,
+    map(f, ys))` 78,439 to 33,918 (24,676), `enumerate(map(f, xs))` 58,717
+    to 28,684 (23,051), `islice` 43,071 to 20,921 (15,270), `starmap`
+    59,193 to 35,419 (22,678), and a `deque` of a map 47,215 to 28,716
+    (19,989).
+  - A `for` loop over such adapters calls the callback directly from
+    compiled code, through as many adapters as there are: a loop over
+    `enumerate(map(f, xs))` takes 92,753 to 40,760 (22,204), `zip(xs,
+    map(f, ys))` 128,814 to 53,875 (23,809), `chain` 98,864 to 53,800
+    (27,197), `map(f, map(g, xs))` 97,897 to 56,335 (32,835), `map` over a
+    generator 90,070 to 37,400 (24,500), `filter` over one 75,079 to
+    38,720 (25,399), `takewhile` 49,327 to 27,446 (17,028), and `groupby`
+    with a key 73,091 to 44,766 (23,597).
+  - Left: these loops still take about twice CPython's instructions: each
+    item's call enters and leaves compiled code.
   - Batches 189 and 190 (2027-01-01): built-ins over every container,
     generator expressions whose bodies call Python functions, and threads
     without the GIL. Tables of every built-in against every kind of

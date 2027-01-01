@@ -893,6 +893,7 @@ impl Interpreter {
     pub(super) fn free_returns(inl: &[Box<crate::InlineAct>], v: &Object) -> bool {
         inl.last().is_some_and(|top| {
             top.plain
+                && !top.owns_cells
                 && top.act.shell.is_none()
                 && top.frame.stack.is_empty()
                 && !top.frame.locals.is_shared()

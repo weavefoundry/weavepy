@@ -70,11 +70,13 @@ node_modules/
 # and the expat-sys crate (RFC 0056 WS3: vendored expat 2.6.4 + FFI bindings)
 # that backs the native `pyexpat` module, and the regalloc2 crate with
 # smaller capacity hints (see the root Cargo.toml), and the libmimalloc-sys
-# crate, whose allocator reuses the block freed last.
+# crate, whose allocator reuses the block freed last, and the
+# parking_lot_core crate, which can start over in the child of a fork.
 /vendor/*
 !/vendor/lzma-sys/
 !/vendor/expat-sys/
 !/vendor/libmimalloc-sys/
+!/vendor/parking_lot_core/
 !/vendor/regalloc2/
 
 # Instrumented build for scripts/gen-order-file.sh

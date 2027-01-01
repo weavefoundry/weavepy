@@ -2556,6 +2556,33 @@ fn reduce(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runtim
             None => interp.callback_call(function, Vec::from(pair), &globals),
         }
     };
+    // A step, and those after it for as long as `next` gives items where a
+    // Python function can be called in a row (see `kept_batch`).
+    let run = |interp: &mut crate::Interpreter,
+               acc: Object,
+               x: Object,
+               next: &mut dyn FnMut() -> Option<Object>| {
+        #[cfg(feature = "jit")]
+        if let Object::Function(f) = function {
+            let mut last = None;
+            let mut took = |acc: Object| match next() {
+                Some(x) => crate::kept_batch::Took::Next([acc, x]),
+                None => {
+                    last = Some(acc);
+                    crate::kept_batch::Took::Last
+                }
+            };
+            return match interp.kept_batch(f, [acc, x], &mut took) {
+                Ok(Ok(None)) => Ok(last.take().expect("the last result")),
+                Ok(Ok(Some(acc))) => Ok(acc),
+                Ok(Err(e)) => Err(e),
+                Err([acc, x]) => step(interp, acc, x),
+            };
+        }
+        #[cfg(not(feature = "jit"))]
+        let _ = next;
+        step(interp, acc, x)
+    };
     // A tuple's items, or a list's read by index as its iterator reads
     // them (the function may change the list).
     match &args[1] {
@@ -2567,8 +2594,8 @@ fn reduce(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runtim
                     type_error("reduce() of empty iterable with no initial value")
                 })?,
             };
-            for x in items {
-                acc = step(interp, acc, x)?;
+            while let Some(x) = items.next() {
+                acc = run(interp, acc, x, &mut || items.next())?;
             }
             return Ok(acc);
         }
@@ -2585,8 +2612,12 @@ fn reduce(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runtim
                 }
             };
             while let Some(x) = item(i) {
-                acc = step(interp, acc, x)?;
                 i += 1;
+                acc = run(interp, acc, x, &mut || {
+                    let x = item(i)?;
+                    i += 1;
+                    Some(x)
+                })?;
             }
             return Ok(acc);
         }
@@ -2611,14 +2642,58 @@ fn reduce(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runtim
         },
     };
     while let Some(x) = interp.iter_next_in_place(&it, &globals)? {
-        acc = step(interp, acc, x)?;
+        acc = run(interp, acc, x, &mut || match &it {
+            // SAFETY: a step that runs no code.
+            Object::Iter(c) => unsafe { c.peek_mut()?.pure_next() },
+            _ => None,
+        })?;
     }
     Ok(acc)
 }
 
+/// `functools.WRAPPER_ASSIGNMENTS`.
+const WRAPPER_ASSIGNMENTS: [&str; 6] = [
+    "__module__",
+    "__name__",
+    "__qualname__",
+    "__doc__",
+    "__annotate__",
+    "__type_params__",
+];
+
+/// Whether [`update_wrapper_plain`] may update an instance of `cls`: the
+/// class runs no code for it (see `Verdict::PlainWrapper`).
+fn updates_plainly(cls: &crate::types::TypeObject) -> bool {
+    cls.memo_verdict(crate::types::Verdict::PlainWrapper, "", || {
+        cls.setattr_is_default()
+            && cls.native_kind.get() == 0
+            && !cls.forbids_dict
+            && cls
+                .lookup_with_owner("__getattribute__")
+                .is_none_or(|(_, owner)| {
+                    Rc::ptr_eq(&owner, &crate::builtin_types::builtin_types().object_)
+                })
+            && cls
+                .lookup("__dict__")
+                .is_none_or(|d| matches!(d, Object::SlotDescriptor(d) if d.is_getset()))
+            && WRAPPER_ASSIGNMENTS
+                .iter()
+                .chain(&["__wrapped__"])
+                .all(|name| {
+                    matches!(
+                        cls.lookup(name),
+                        None | Some(
+                            Object::Str(_) | Object::None | Object::Tuple(_) | Object::Function(_)
+                        )
+                    )
+                })
+    })
+}
+
 /// `_update_wrapper_plain(wrapper, wrapped)`: `functools.update_wrapper`
-/// with the default attribute lists, for a plain Python function wrapping
-/// anything, done natively in the same steps (each of
+/// with the default attribute lists, for a wrapper that is a plain Python
+/// function or an object whose class has no say in its attributes (an
+/// `lru_cache`'s, see [`updates_plainly`]), wrapping anything, done natively in the same steps (each of
 /// `WRAPPER_ASSIGNMENTS` read from `wrapped` and stored on `wrapper`, an
 /// `AttributeError` skipping it; `wrapper.__dict__` updated from
 /// `wrapped.__dict__`; `__wrapped__` set last), through the same reads
@@ -2626,19 +2701,20 @@ fn reduce(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runtim
 /// (`tempfile`'s file wrapper wraps each bound builtin method it hands
 /// out.) `None` for any other wrapper, which the Python body handles.
 fn update_wrapper_plain(args: &[Object]) -> Result<Object, RuntimeError> {
-    let [wrapper @ Object::Function(_), wrapped] = args else {
+    let [wrapper, wrapped] = args else {
         return Ok(Object::None);
     };
+    let plain = match wrapper {
+        Object::Function(_) => true,
+        Object::Instance(i) => updates_plainly(&i.cls()),
+        _ => false,
+    };
+    if !plain {
+        return Ok(Object::None);
+    }
     let interp = crate::builtins::reentrant_interp()?;
     let attribute_error = &crate::builtin_types::builtin_types().attribute_error;
-    for attr in [
-        "__module__",
-        "__name__",
-        "__qualname__",
-        "__doc__",
-        "__annotate__",
-        "__type_params__",
-    ] {
+    for attr in WRAPPER_ASSIGNMENTS {
         match interp.load_attr_public(wrapped, attr) {
             Ok(v) => interp.store_attr(wrapper, attr, v)?,
             Err(RuntimeError::PyException(pe)) if matches!(&pe.instance, Object::Instance(i) if i.cls().is_subclass_of(attribute_error)) =>

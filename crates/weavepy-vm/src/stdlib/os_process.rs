@@ -518,6 +518,10 @@ fn os_fork(_args: &[Object]) -> Result<Object, RuntimeError> {
         return Err(last_os_err());
     }
     if pid == 0 {
+        // Before anything here takes a lock: a thread of the parent's may
+        // have been going to sleep, or waking another, as it forked.
+        // SAFETY: the child's one thread, which has used no lock since.
+        unsafe { parking_lot_core::start_over_in_child() };
         // C-level after-fork (before the Python `_after_fork` handlers).
         // FIRST rebuild the GIL: only this thread survived, but the GIL's
         // `parking_lot` lock/condvars were copied with the vanished peers'

@@ -210,9 +210,13 @@ proptest    = "1.5"
 #
 # `libmimalloc-sys` is patched to reuse the block freed last (see
 # `vendor/libmimalloc-sys/README.md`); `mimalloc` picks it up.
+#
+# `parking_lot_core` has one more function, for the child of a `fork` (see
+# `vendor/parking_lot_core/README.md`); `parking_lot` picks it up.
 [patch.crates-io]
 lzma-sys = { path = "vendor/lzma-sys" }
 libmimalloc-sys = { path = "vendor/libmimalloc-sys" }
+parking_lot_core = { path = "vendor/parking_lot_core" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

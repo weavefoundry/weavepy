@@ -76,9 +76,12 @@ pub mod hot_gates;
 pub mod import;
 pub mod import_time;
 pub mod inst_dict;
+#[cfg(feature = "jit")]
+mod kept_batch;
 pub mod keyed;
 mod lazy_arc;
 mod leaf_plan;
+mod limbs;
 pub mod linejump;
 pub mod malloc_stats;
 mod monitor;
@@ -10518,10 +10521,18 @@ impl Interpreter {
         };
         let op = done.op.take();
         #[cfg(feature = "jit")]
-        let (loops, filters) = (
-            matches!(op, Some(MethodOp::ForIter | MethodOp::ForIterIf(_))),
-            matches!(op, Some(MethodOp::ForIterIf(_))),
+        let filters = matches!(
+            op,
+            Some(MethodOp::ForIterIf(_) | MethodOp::ForIterKey | MethodOp::ForIterAhead)
         );
+        // (A `FOR_ITER`'s, and how many items wait under its call.)
+        #[cfg(feature = "jit")]
+        let loops = match op {
+            Some(MethodOp::ForIter | MethodOp::ForIterAhead) => Some(0),
+            Some(MethodOp::ForIterIf(_) | MethodOp::ForIterKey) => Some(1),
+            Some(MethodOp::ForIterOver(n)) => Some(n),
+            _ => None,
+        };
         let stored = matches!(op, Some(MethodOp::Store));
         let loaded = matches!(op, Some(MethodOp::Method));
         let result = match (op, result) {
@@ -10570,12 +10581,36 @@ impl Interpreter {
                 let globals = frame.globals.clone();
                 let r = self.obj_truthy(&v, &globals);
                 self.release(v);
-                r.map(|b| Object::Bool(b == want))
+                r.map(|b| {
+                    #[cfg(feature = "jit")]
+                    Self::filter_told(&frame.stack, b == want);
+                    Object::Bool(b == want)
+                })
+            }
+            // (Let go, as a `filter`'s item: the step runs again.)
+            #[cfg(feature = "jit")]
+            (Some(MethodOp::ForIterAhead), Ok(v)) => {
+                if let Some(Object::LazyIter(l)) = frame.stack.last() {
+                    seqiter::map_put_back(l, v);
+                }
+                frame.stack.push(Object::None);
+                Ok(Object::Bool(false))
+            }
+            #[cfg(feature = "jit")]
+            (Some(MethodOp::ForIterKey), Ok(v)) => {
+                Self::group_told(&mut frame.stack, v);
+                frame.stack.push(Object::None);
+                Ok(Object::Bool(false))
+            }
+            #[cfg(feature = "jit")]
+            (Some(MethodOp::ForIterOver(n)), Ok(v)) => {
+                Ok(Self::loop_item_over(&mut frame.stack, n, v))
             }
             (_, result) => result,
         };
         #[cfg(feature = "jit")]
-        let ends_loop = loops && matches!(&result, Err(e) if crate::seqiter::is_stop_iteration(e));
+        let ends_loop =
+            loops.is_some() && matches!(&result, Err(e) if crate::seqiter::is_stop_iteration(e));
         // A `functools.lru_cache` miss's function returned: its result is
         // stored before the caller takes it (an error stores nothing).
         if let Some(pending) = done.lru.take() {
@@ -10597,11 +10632,18 @@ impl Interpreter {
             // past the loop, as `FOR_ITER` leaves an exhausted one.
             drop(result);
             self.release(callable);
-            // (A `filter`'s item first.)
-            if filters {
+            // (A `filter`'s item first, or a `zip`'s.)
+            for _ in 0..loops.unwrap_or(0) {
                 if let Some(item) = frame.stack.pop() {
                     self.release(item);
                 }
+            }
+            // (A `chain` goes on with its next iterable.)
+            if matches!(frame.stack.last(), Some(Object::LazyIter(l))
+                if kept_batch::chain_goes_on(l))
+            {
+                frame.pc = call_pc as u32;
+                return QuietEntry::Returned { cur_pc: call_pc };
             }
             if let Some(it) = frame.stack.pop() {
                 self.release(it);
@@ -10643,6 +10685,39 @@ impl Interpreter {
                     cur_pc: call_pc,
                 }
             }
+        }
+    }
+
+    /// The value atop `stack` and its key `key` to the `groupby` of the group
+    /// under it (see [`MethodOp::ForIterKey`]).
+    #[cfg(feature = "jit")]
+    fn group_told(stack: &mut frame_slots::FrameStack, key: Object) {
+        if let (Some(v), Some(Object::LazyIter(g))) = (stack.pop(), stack.last()) {
+            seqiter::group_told(g, key, v);
+        }
+    }
+
+    /// The verdict on the item atop `stack` of the callback of the adapter
+    /// under it (see [`MethodOp::ForIterIf`]).
+    #[cfg(feature = "jit")]
+    fn filter_told(stack: &frame_slots::FrameStack, kept: bool) {
+        let under = stack.len().checked_sub(2).map(|i| &stack[i]);
+        if let Some(Object::LazyIter(l)) = under {
+            seqiter::predicate_told(l, kept);
+        }
+    }
+
+    /// The item of the loop whose iterator lies atop `stack`, under `n` items
+    /// that `zip`s took, for its callback's result `v` (see
+    /// [`MethodOp::ForIterOver`]).
+    #[cfg(feature = "jit")]
+    fn loop_item_over(stack: &mut frame_slots::FrameStack, n: u8, v: Object) -> Object {
+        // (The last one first.)
+        let row: Vec<Object> = (0..n).filter_map(|_| stack.pop()).collect();
+        let mut row = row.into_iter();
+        match stack.last() {
+            Some(Object::LazyIter(l)) => kept_batch::made_over(l, &mut || row.next(), v),
+            _ => v,
         }
     }
 
@@ -11491,7 +11566,7 @@ impl Interpreter {
                 code: Rc::downgrade(&code),
                 missing: covered,
                 has_self: false,
-                simple: CallShape::code_is_simple(&code),
+                simple: CallShape::code_binds_names(&code),
                 bind,
             });
         }
@@ -15914,10 +15989,20 @@ impl Interpreter {
                 unsafe { (&mut *sw.cur, &mut *sw.last) };
             let code: &CodeObject = &frame.code;
             let instrs = code.instructions.as_ptr();
-            let ninstrs = code.instructions.len();
             let ext = code_vm_ext(code);
-            let consts: &[Object] = ext.map_or(&[], |t| &t.objects);
-            let (cbase, nconsts) = (consts.as_ptr(), consts.len());
+            // (What few arms read, the constants, the code's length and its
+            // fused pairs, they read off `ext`: a call and its return each
+            // run this prologue, and everything it derives takes a spill.)
+            macro_rules! consts {
+                () => {
+                    ext.map_or(&[] as &[Object], |t| &t.objects)
+                };
+            }
+            macro_rules! ninstrs {
+                () => {
+                    ext.map_or(0, |t| t.ninstrs)
+                };
+            }
             // SAFETY: as in `leaf_burst_slow` (the locals vector is not resized
             // during an activation, and nothing here runs Python code).
             let locals: &mut Vec<Object> = unsafe { frame.locals.storage() };
@@ -15942,10 +16027,6 @@ impl Interpreter {
             // again, and most activations never read it.
             let mut cold_stamps: Option<Sites<'_, StampSlot>> = None;
             let mut cold_mslots: Option<Sites<'_, MethodSlot>> = None;
-            //
-            // The fused local pairs below, one byte per instruction (empty
-            // for code that has none).
-            let fast_pairs: &[u8] = code_fast_pairs(code, ext);
             let stack = &mut frame.stack;
             let base = stack.as_mut_ptr();
             let cap = stack.capacity();
@@ -16142,7 +16223,7 @@ impl Interpreter {
                             break Some(CoreExit::Stop(LeafStop::Raised(e)));
                         }
                         // (The arms below index without a check.)
-                        if pc >= ninstrs {
+                        if pc >= ninstrs!() {
                             break Some(CoreExit::Stop(LeafStop::Step));
                         }
                         handed = pc;
@@ -16190,7 +16271,8 @@ impl Interpreter {
                         // every pc keeps its own unit, so the pair is fused
                         // here instead — one dispatch, and `x = y` never
                         // touches the stack at all.
-                        let kind = fast_pairs.get(pc).copied().unwrap_or(0);
+                        // SAFETY: `pc < ninstrs` (see the dispatch).
+                        let kind = unsafe { code_fast_pair(code, ext, pc) };
                         match kind {
                             1 => {
                                 // SAFETY: a pair kind is only recorded where
@@ -16332,7 +16414,7 @@ impl Interpreter {
                                         pc,
                                         lbase,
                                         nlocals,
-                                        consts,
+                                        consts!(),
                                         sw.depth_cell,
                                     ) {
                                         last = call_pc;
@@ -16441,12 +16523,14 @@ impl Interpreter {
                     }
                     OpCode::LoadConst => {
                         let i = ins.arg as usize;
-                        if i >= nconsts || len == cap {
+                        let Some(v) = consts!().get(i) else {
+                            break None;
+                        };
+                        if len == cap {
                             break None;
                         }
-                        // SAFETY: `i < nconsts`, `len < cap`.
+                        // SAFETY: `len < cap`.
                         unsafe {
-                            let v = &*cbase.add(i);
                             let c = match v {
                                 s @ (Object::Int(_)
                                 | Object::Float(_)
@@ -16826,7 +16910,7 @@ impl Interpreter {
                         // SAFETY: `len >= 2`.
                         if kind == BinOpKind::Add
                             && matches!(unsafe { &*base.add(len - 2) }, Object::Str(_))
-                            && pc + 1 < ninstrs
+                            && pc + 1 < ninstrs!()
                         {
                             // SAFETY: `pc + 1 < ninstrs`.
                             let next = unsafe { *instrs.add(pc + 1) };
@@ -16905,7 +16989,7 @@ impl Interpreter {
                                         // the site noted as a big int's.
                                         None => {
                                             if let Some(e) = ext {
-                                                heap_site_note(e, ninstrs, pc);
+                                                heap_site_note(e, ninstrs!(), pc);
                                             }
                                             match core_bignum_op(
                                                 &Object::Int(a),
@@ -16924,7 +17008,7 @@ impl Interpreter {
                                         // the site noted as a big int's.
                                         None => {
                                             if let Some(e) = ext {
-                                                heap_site_note(e, ninstrs, pc);
+                                                heap_site_note(e, ninstrs!(), pc);
                                             }
                                             match core_bignum_op(
                                                 &Object::Int(a),
@@ -16943,7 +17027,7 @@ impl Interpreter {
                                         // the site noted as a big int's.
                                         None => {
                                             if let Some(e) = ext {
-                                                heap_site_note(e, ninstrs, pc);
+                                                heap_site_note(e, ninstrs!(), pc);
                                             }
                                             match core_bignum_op(
                                                 &Object::Int(a),
@@ -17017,7 +17101,7 @@ impl Interpreter {
                                     _ => break None,
                                 };
                                 if let Some(e) = ext {
-                                    native_site_note(e, ninstrs, pc);
+                                    native_site_note(e, ninstrs!(), pc);
                                 }
                                 // SAFETY: both operands leave by plain
                                 // decrements (checked).
@@ -17047,7 +17131,7 @@ impl Interpreter {
                             (Object::Long(_), Object::Int(_) | Object::Long(_))
                             | (Object::Int(_), Object::Long(_)) => {
                                 if let Some(e) = ext {
-                                    heap_site_note(e, ninstrs, pc);
+                                    heap_site_note(e, ninstrs!(), pc);
                                 }
                                 let r = core_bignum_op(a, b, kind);
                                 // SAFETY: ints leave by plain decrements.
@@ -17078,7 +17162,7 @@ impl Interpreter {
                                     break None;
                                 };
                                 if let Some(e) = ext {
-                                    heap_site_note(e, ninstrs, pc);
+                                    heap_site_note(e, ninstrs!(), pc);
                                 }
                                 // SAFETY: the operands are strings and scalars
                                 // (or a tuple of them): releasing them runs no
@@ -17112,7 +17196,7 @@ impl Interpreter {
                                 // (A heap result: compiled code takes the
                                 // helper that keeps one, not the numbers'.)
                                 if let Some(e) = ext {
-                                    heap_site_note(e, ninstrs, pc);
+                                    heap_site_note(e, ninstrs!(), pc);
                                 }
                                 // SAFETY: both operand slots are initialized and
                                 // leave the stack; the result takes the first.
@@ -17146,7 +17230,7 @@ impl Interpreter {
                                 // (A heap result: compiled code takes the
                                 // helper that keeps one, not the numbers'.)
                                 if let Some(e) = ext {
-                                    heap_site_note(e, ninstrs, pc);
+                                    heap_site_note(e, ninstrs!(), pc);
                                 }
                                 // SAFETY: both operand slots are initialized and
                                 // leave the stack; the result takes the first.
@@ -17168,7 +17252,7 @@ impl Interpreter {
                                 if kind == BinOpKind::Add =>
                             {
                                 if let Some(e) = ext {
-                                    heap_site_note(e, ninstrs, pc);
+                                    heap_site_note(e, ninstrs!(), pc);
                                 }
                                 let r = match (a, b) {
                                     (Object::Bytes(x), Object::Bytes(y)) => {
@@ -17429,7 +17513,7 @@ impl Interpreter {
                                     _ => break None,
                                 };
                                 if let Some(e) = ext {
-                                    native_site_note(e, ninstrs, pc);
+                                    native_site_note(e, ninstrs!(), pc);
                                 }
                                 // SAFETY: both operands leave by plain
                                 // decrements (checked); the result takes the
@@ -17654,13 +17738,13 @@ impl Interpreter {
                         #[cfg(feature = "jit")]
                         if !NATIVE {
                             if let Some(ext) = ext {
-                                ext.frame_jit.warm(
+                                let due = ext.frame_jit.warm(
                                     code,
                                     ext,
                                     nlocals,
                                     frame_jit::Heat::BackEdge(last),
                                 );
-                                if ext.frame_jit.get(nlocals).is_some() {
+                                if due && ext.frame_jit.get(nlocals).is_some() {
                                     break Some(CoreExit::Switch);
                                 }
                                 if QUICK && quick.is_none() {
@@ -17712,7 +17796,7 @@ impl Interpreter {
                                     // `CoreSwitch`; the sink is the consumer's
                                     // local, alive while the resume runs.
                                     if ff == sw.cur as usize
-                                        && pc + 1 < ninstrs
+                                        && pc + 1 < ninstrs!()
                                         && unsafe { (*instrs.add(pc + 1)).op } == OpCode::YieldValue
                                         && unsafe { (*sw.inl).is_empty() }
                                     {
@@ -17919,7 +18003,7 @@ impl Interpreter {
                             // the stack, which skips it.
                             Object::LazyIter(l) => {
                                 let fuse = len + 2 <= cap
-                                    && pc + 1 < ninstrs
+                                    && pc + 1 < ninstrs!()
                                     // SAFETY: `pc + 1 < ninstrs`.
                                     && unsafe { (*instrs.add(pc + 1)).op }
                                         == OpCode::UnpackSequence
@@ -18227,7 +18311,7 @@ impl Interpreter {
                             // follows goes straight to the stack, as below.
                             it @ crate::object::PyIterator::DictKeys { .. } => {
                                 let fuse = len + 2 <= cap
-                                    && pc + 1 < ninstrs
+                                    && pc + 1 < ninstrs!()
                                     // SAFETY: `pc + 1 < ninstrs`.
                                     && unsafe { (*instrs.add(pc + 1)).op }
                                         == OpCode::UnpackSequence
@@ -18295,7 +18379,7 @@ impl Interpreter {
                             } => {
                                 Self::settle_for_iter_other(code, pc);
                                 let fuse = len + 2 <= cap
-                                    && pc + 1 < ninstrs
+                                    && pc + 1 < ninstrs!()
                                     // SAFETY: `pc + 1 < ninstrs`.
                                     && unsafe { (*instrs.add(pc + 1)).op }
                                         == OpCode::UnpackSequence
@@ -18869,6 +18953,8 @@ impl Interpreter {
                             {
                                 Self::core_dict_kw(ops)
                             }
+                            // (Nothing to evaluate in place.)
+                            Object::Function(f) if !fn_has_pure_path(f) => None,
                             _ => self.core_pure_kw_call(code, pc, ops, argc, sw.depth_cell),
                         };
                         let Some(r) = r else {
@@ -18949,6 +19035,23 @@ impl Interpreter {
                         let argc = ins.arg as usize;
                         if len < argc + 2 {
                             break None;
+                        }
+                        // A plain function with nothing to evaluate in
+                        // place, the commonest callee: none of the shapes
+                        // below is its.
+                        // SAFETY: `len >= argc + 2`: the callee.
+                        if let Object::Function(f) = unsafe { &*base.add(len - argc - 2) } {
+                            if !fn_has_pure_path(f) && !fn_makes_generator(f) {
+                                // SAFETY: `len <= cap`, every slot
+                                // initialized.
+                                unsafe { frame.stack.set_len(len) };
+                                frame.pc = pc as u32;
+                                *last_pc = last;
+                                if !self.core_call(sw, pc) && sw.pending.is_none() {
+                                    sw.pending = Some(CoreExit::Stop(LeafStop::Step));
+                                }
+                                break Some(CoreExit::Reload);
+                            }
                         }
                         // A builtin the site settled as a leaf of the
                         // commonest kinds (`isinstance`, a registered body,
@@ -19709,7 +19812,7 @@ impl Interpreter {
                         if builtin {
                             if let Object::Builtin(f) = v {
                                 if Rc::as_ptr(f) as usize == self.leaf_fns().len_ptr
-                                    && pc + 3 < ninstrs
+                                    && pc + 3 < ninstrs!()
                                 {
                                     // SAFETY: `pc + 3 < ninstrs`.
                                     let (null, load, call) = unsafe {
@@ -19772,11 +19875,11 @@ impl Interpreter {
                             // `f(...)` of a pure leaf global function with
                             // simple arguments (see `core_pure_global_call`).
                             Object::Function(f)
-                                if pc + 1 < ninstrs
+                                if pc + 1 < ninstrs!()
                                 // SAFETY: `pc + 1 < ninstrs`.
                                 && unsafe { (*instrs.add(pc + 1)).op } == OpCode::PushNull
-                                && simple_args_prefix(&code.instructions, pc + 2)
-                                && fn_is_pure_leaf(f) =>
+                                && fn_is_pure_leaf(f)
+                                && simple_args_prefix(&code.instructions, pc + 2) =>
                             {
                                 match self.core_pure_global_call(
                                     code,
@@ -19784,7 +19887,7 @@ impl Interpreter {
                                     pc + 2,
                                     lbase,
                                     nlocals,
-                                    consts,
+                                    consts!(),
                                     sw.depth_cell,
                                 ) {
                                     Some((r, call_pc)) => {
@@ -19802,7 +19905,7 @@ impl Interpreter {
                             // `C.m(...)` of a class's pure leaf plain or static
                             // function, called unbound.
                             Object::Type(cls)
-                                if pc + 1 < ninstrs
+                                if pc + 1 < ninstrs!()
                                 // SAFETY: `pc + 1 < ninstrs`.
                                 && unsafe { (*instrs.add(pc + 1)).op } == OpCode::LoadMethodAttr
                                 && simple_args_prefix(&code.instructions, pc + 2)
@@ -19821,7 +19924,7 @@ impl Interpreter {
                                     pc + 2,
                                     lbase,
                                     nlocals,
-                                    consts,
+                                    consts!(),
                                     sw.depth_cell,
                                 ) {
                                     Some((r, call_pc)) => {
@@ -19840,7 +19943,7 @@ impl Interpreter {
                             // straight off the `LOAD_ATTR` site's stamp (no
                             // class reference pushed and released).
                             Object::Type(cls)
-                                if pc + 1 < ninstrs
+                                if pc + 1 < ninstrs!()
                                 // SAFETY: `pc + 1 < ninstrs`.
                                 && unsafe { (*instrs.add(pc + 1)).op } == OpCode::LoadAttr =>
                             {
@@ -20252,7 +20355,7 @@ impl Interpreter {
                         // A natively served instance's public field (see
                         // `stdlib::datetime_native`).
                         if inst.cls_raw().native_kind.get() != 0 {
-                            match Self::core_native_field(ext, inst, ins.arg, pc, ninstrs) {
+                            match Self::core_native_field(ext, inst, ins.arg, pc, ninstrs!()) {
                                 Some(v) if Self::core_droppable(unsafe { &*top }) => {
                                     // SAFETY: the receiver (droppable) is
                                     // replaced in place.
@@ -20289,6 +20392,21 @@ impl Interpreter {
                             // names (the site remembers its position), out
                             // of line.
                             _ => {
+                                // A property whose getter needs an
+                                // activation: switched to here.
+                                if let Some(getter) =
+                                    ext.and_then(|e| Self::getter_to_call(e, code, pc, inst))
+                                {
+                                    // SAFETY: `len <= cap`, every slot
+                                    // initialized.
+                                    unsafe { frame.stack.set_len(len) };
+                                    frame.pc = pc as u32;
+                                    *last_pc = last;
+                                    if self.core_getter_call(sw, pc, getter) {
+                                        break Some(CoreExit::Reload);
+                                    }
+                                    offload!(OFFLOAD_HELPER);
+                                }
                                 // SAFETY: `top` is the receiver's slot.
                                 // (Or a property whose getter is evaluated
                                 // in place.)
@@ -20677,9 +20795,15 @@ impl Interpreter {
                             // (Compiled code calls an instance's Python
                             // `__iter__` directly at a site that has seen one.)
                             if let (Object::Instance(_), Some(e)) = (v, ext) {
-                                instance_site_note(e, ninstrs, pc);
+                                instance_site_note(e, ninstrs!(), pc);
                             }
                             offload!(OFFLOAD_HELPER);
+                        }
+                        // SAFETY: as above: the operand, in its place.
+                        if unsafe { crate::object::iterate_in_place(top) } {
+                            last = pc;
+                            pc += 1;
+                            continue;
                         }
                         let Ok(it) = v.make_iter() else {
                             offload!(OFFLOAD_HELPER);
@@ -20687,7 +20811,7 @@ impl Interpreter {
                         // (A range's loop settles its `FOR_ITER` site here,
                         // once a loop, as a list's first step does.)
                         if matches!(it, crate::object::PyIterator::Range { .. })
-                            && pc + 1 < ninstrs
+                            && pc + 1 < ninstrs!()
                             // SAFETY: `pc + 1` is in range.
                             && unsafe { (*instrs.add(pc + 1)).op } == OpCode::ForIter
                         {
@@ -20833,7 +20957,10 @@ impl Interpreter {
     /// touches nothing (the quiet loop's own `CALL` paths take it).
     #[inline(never)]
     fn core_call(&mut self, sw: &mut CoreSwitch, pc: usize) -> bool {
-        if !self.inline_calls_ok() {
+        // (`calls_ok` answers for the whole burst while the loop generation
+        // stands.)
+        if !(sw.calls_ok && crate::hot_gates::loop_gen() == sw.snap_gen) && !self.inline_calls_ok()
+        {
             return false;
         }
         if self.core_call_simple(sw, pc) {
@@ -22782,14 +22909,17 @@ impl Interpreter {
         // SAFETY: as above.
         if nargs + missing != code_rc.arg_count as usize
             || (missing > 0 && !Self::defaults_cover(unsafe { &*fp }, missing))
-            // (Code set by hand can come with a closure it has no use for.)
-            // SAFETY: as above.
-            || !unsafe { &*fp }.closure.is_empty()
             || !Self::lean_jit_ok(code_rc)
             || crate::gil::free_threading_enabled()
         {
             return false;
         }
+        // The closure's cells, which live as long as the function. (Code
+        // set by hand can come with a closure it has no use for.)
+        // SAFETY: as above.
+        let Some(cells) = unsafe { &*fp }.lean_cells_ref(code_rc) else {
+            return false;
+        };
         let mut act = match self.inline_pool.pop() {
             Some(act) => act,
             None => InlineAct::parked(),
@@ -22820,7 +22950,7 @@ impl Interpreter {
             );
             let fr: &mut Frame = &mut act.frame;
             std::ptr::write(&raw mut fr.code, code_rc.clone());
-            std::ptr::write(&raw mut fr.cells, Cells::none().borrowed());
+            std::ptr::write(&raw mut fr.cells, cells.borrowed());
             std::ptr::write(&raw mut fr.globals, borrowed_rc(&(*fp).globals));
             std::ptr::write(&raw mut fr.builtins, borrowed_rc(&(*fp).builtins));
             std::ptr::write(&raw mut act.callable, callable);
@@ -22843,6 +22973,227 @@ impl Interpreter {
                 burst_stats::note_callee("core", &(*sw.cur).code);
             }
         }
+        true
+    }
+
+    /// [`Self::core_call_simple`] for the `CALL_KW` at `pc`: a binding of
+    /// its keywords that the site's [`CallSlot`] verified, for code whose
+    /// shape there says that nothing but parameters binds (see
+    /// [`CallShape::code_binds_names`]). `false` touches nothing.
+    #[inline]
+    fn core_call_kw_simple(&mut self, sw: &mut CoreSwitch, pc: usize) -> bool {
+        if !(sw.calls_ok && crate::hot_gates::loop_gen() == sw.snap_gen)
+            || crate::gil::free_threading_enabled()
+        {
+            return false;
+        }
+        // SAFETY: see `CoreSwitch`: the running activation is synced and
+        // unborrowed here.
+        let frame = unsafe { &mut *sw.cur };
+        let Some((ca, ck, perm, _)) = frame.code.caches.get(pc as u32).kw_names() else {
+            return false;
+        };
+        let n = frame.stack.len();
+        // Stack: callable, self or null, positionals, keyword values, names.
+        let (argc, kwc) = match (frame.code.instructions.get(pc), frame.stack.last()) {
+            (Some(i), Some(Object::Tuple(names))) => (i.arg as usize, names.len()),
+            _ => return false,
+        };
+        let Some(callee_slot) = n.checked_sub(argc + kwc + 3) else {
+            return false;
+        };
+        let Object::Function(f) = &frame.stack[callee_slot] else {
+            return false;
+        };
+        let has_self = !matches!(frame.stack[callee_slot + 1], Object::Unbound);
+        let nargs = argc + usize::from(has_self);
+        if ca as usize != nargs || ck as usize != kwc || f.defaults_maybe_overridden() {
+            return false;
+        }
+        let fp: *const crate::object::PyFunction = Rc::as_ptr(f);
+        // SAFETY: a GIL-serialized raw read of the function's code cell
+        // (see `PyFunction::code`); `fp` is alive while the stack holds it,
+        // and then the record.
+        let code_rc: &Rc<CodeObject> = unsafe { &*(*fp).code.as_ptr() };
+        let Some(covered) = code_call_slot(&frame.code, pc)
+            .and_then(|s| s.hit_kw_simple(Rc::as_ptr(code_rc), CallShape::kw_bind(perm, nargs)))
+        else {
+            return false;
+        };
+        // (The slot matches by code: see `kw_names_bind_cached`.)
+        let npos = code_rc.arg_count as usize;
+        let total = npos + code_rc.kwonly_count as usize;
+        let uncovered = !covered & ((1u32 << total) - 1);
+        if (uncovered != 0 && !specialize::kw_uncovered_have_defaults(f, code_rc, covered))
+            || (uncovered >> npos != 0 && !Self::kwonly_aligned(f, code_rc))
+            || !Self::lean_jit_ok(code_rc)
+        {
+            return false;
+        }
+        // SAFETY: as above.
+        let Some(cells) = unsafe { &*fp }.lean_cells_ref(code_rc) else {
+            return false;
+        };
+        let mut act = match self.inline_pool.pop() {
+            Some(act) => act,
+            None => InlineAct::parked(),
+        };
+        let crate::recursion::Enter::Ok(guard) = crate::recursion::enter_with(sw.depth_cell) else {
+            self.inline_unslot(act);
+            return false;
+        };
+        let nlocals = code_rc.varnames.len();
+        // SAFETY: as `core_call_simple`. The binding puts each of the `kwc`
+        // keyword values on a parameter of its own (below `total`, which
+        // is `nlocals` at most) past the `nargs` positionals, and the
+        // parameters it leaves have defaults: nothing written is written
+        // over but the placeholder, which owns nothing. The names leave
+        // the stack last, and no code runs.
+        let names = unsafe {
+            let locals = act.frame.locals.storage();
+            if locals.capacity() < nlocals {
+                locals.reserve(nlocals);
+            }
+            let (ops, dst) = (frame.stack.as_ptr(), locals.as_mut_ptr());
+            move_objects(ops.add(n - 1 - kwc - nargs), dst, nargs);
+            fill_unbound_raw(dst.add(nargs), nlocals - nargs);
+            for j in 0..kwc {
+                let slot = ((perm >> (4 * j)) & 0xF) as usize;
+                debug_assert!((nargs..total).contains(&slot));
+                dst.add(slot).write(ops.add(n - 1 - kwc + j).read());
+            }
+            let mut left = uncovered;
+            while left != 0 {
+                let slot = left.trailing_zeros() as usize;
+                left &= left - 1;
+                let (pos, kw) = (&(*fp).defaults, &(*fp).kw_defaults);
+                let v = if slot < npos {
+                    &pos[pos.len() - (npos - slot)]
+                } else {
+                    &kw[slot - npos].1
+                };
+                dst.add(slot).write(clone_hot(v));
+            }
+            locals.set_len(nlocals);
+            let (callable, names) = (ops.add(callee_slot).read(), ops.add(n - 1).read());
+            frame.stack.set_len(callee_slot);
+            let fr: &mut Frame = &mut act.frame;
+            std::ptr::write(&raw mut fr.code, code_rc.clone());
+            std::ptr::write(&raw mut fr.cells, cells.borrowed());
+            std::ptr::write(&raw mut fr.globals, borrowed_rc(&(*fp).globals));
+            std::ptr::write(&raw mut fr.builtins, borrowed_rc(&(*fp).builtins));
+            std::ptr::write(&raw mut act.callable, callable);
+            names
+        };
+        // (The code's constant: never its last reference.)
+        drop_hot(names);
+        frame.pc = pc as u32 + 1;
+        act.frame.pc = 0;
+        act.parked = false;
+        act.plain = true;
+        act.call_pc = pc;
+        // The caller waits on the pending list (see `lean_pending_enter`).
+        act.caller_pending = self.core_pending_enter_fast(sw, frame, pc);
+        act.exc_depth = self.exc_info_len();
+        act.guard = Some(guard);
+        self.core_enter_bound(sw, act);
+        if burst_stats::enabled() {
+            burst_stats::note_call(burst_stats::CALL_CORE);
+        }
+        true
+    }
+
+    /// The getter that the `LOAD_ATTR` at `pc` of `code` calls for `inst`:
+    /// the site's cached one for the instance's class, where it isn't
+    /// evaluated in place and [`Self::core_getter_call`] can bind it.
+    #[inline(never)]
+    fn getter_to_call(
+        ext: &CodeConstObjects,
+        code: &CodeObject,
+        pc: usize,
+        inst: &crate::types::PyInstance,
+    ) -> Option<*const crate::object::PyFunction> {
+        let ms = ext.method_slot(pc)?;
+        // SAFETY: a read between two instructions; nothing outlives it.
+        let (f, gcode) = unsafe { ms.getter_peek(inst.cls_raw().attr_version.peek().key()) }?;
+        (!(code_is_part_leaf(gcode) && pure_leaf_warm(gcode))
+            && gcode.arg_count == 1
+            && CallShape::code_is_simple(gcode)
+            && !failing_attr_site(code, pc))
+        .then_some(std::ptr::from_ref(f))
+    }
+
+    /// [`Self::core_call_simple`] for the getter `fp` of the property that
+    /// the `LOAD_ATTR` at `pc` reads from the instance atop the stack,
+    /// which becomes its argument (see [`Self::getter_to_call`]). `false`
+    /// touches nothing.
+    #[inline(never)]
+    fn core_getter_call(
+        &mut self,
+        sw: &mut CoreSwitch,
+        pc: usize,
+        fp: *const crate::object::PyFunction,
+    ) -> bool {
+        if !(sw.calls_ok && crate::hot_gates::loop_gen() == sw.snap_gen)
+            || crate::gil::free_threading_enabled()
+        {
+            return false;
+        }
+        // SAFETY: see `CoreSwitch`: the running activation is synced and
+        // unborrowed here.
+        let frame = unsafe { &mut *sw.cur };
+        // SAFETY: the instance's class holds the getter for as long as the
+        // site's version stands, and nothing has run since it was read; the
+        // record holds it from here on.
+        let getter = unsafe { MethodSlot::held(fp) };
+        // SAFETY: as `core_call_simple`.
+        let code_rc: &Rc<CodeObject> = unsafe { &*(*fp).code.as_ptr() };
+        if !Self::lean_jit_ok(code_rc) {
+            return false;
+        }
+        // SAFETY: as above.
+        let Some(cells) = unsafe { &*fp }.lean_cells_ref(code_rc) else {
+            return false;
+        };
+        let mut act = match self.inline_pool.pop() {
+            Some(act) => act,
+            None => InlineAct::parked(),
+        };
+        let crate::recursion::Enter::Ok(guard) = crate::recursion::enter_with(sw.depth_cell) else {
+            self.inline_unslot(act);
+            return false;
+        };
+        let nlocals = code_rc.varnames.len();
+        let at = frame.stack.len() - 1;
+        // SAFETY: as `core_call_simple`; the receiver, atop the stack, is
+        // the one argument of the one parameter.
+        unsafe {
+            let locals = act.frame.locals.storage();
+            if locals.capacity() < nlocals {
+                locals.reserve(nlocals);
+            }
+            let dst = locals.as_mut_ptr();
+            dst.write(frame.stack.as_ptr().add(at).read());
+            frame.stack.set_len(at);
+            fill_unbound_raw(dst.add(1), nlocals - 1);
+            locals.set_len(nlocals);
+            let fr: &mut Frame = &mut act.frame;
+            std::ptr::write(&raw mut fr.code, code_rc.clone());
+            std::ptr::write(&raw mut fr.cells, cells.borrowed());
+            std::ptr::write(&raw mut fr.globals, borrowed_rc(&(*fp).globals));
+            std::ptr::write(&raw mut fr.builtins, borrowed_rc(&(*fp).builtins));
+            std::ptr::write(&raw mut act.callable, Object::Function(getter));
+        }
+        frame.pc = pc as u32 + 1;
+        act.frame.pc = 0;
+        act.parked = false;
+        act.plain = true;
+        act.call_pc = pc;
+        // The caller waits on the pending list (see `lean_pending_enter`).
+        act.caller_pending = self.core_pending_enter_fast(sw, frame, pc);
+        act.exc_depth = self.exc_info_len();
+        act.guard = Some(guard);
+        self.core_enter_bound(sw, act);
         true
     }
 
@@ -23061,6 +23412,7 @@ impl Interpreter {
         }
         act.frame.pc = 0;
         act.parked = false;
+        act.plain = true;
         act.call_pc = pc;
         // The caller waits on the pending list (see `lean_pending_enter`).
         act.caller_pending = self.core_pending_enter_fast(sw, frame, pc);
@@ -24363,6 +24715,9 @@ impl Interpreter {
     /// the running activation. `false` touches nothing.
     #[inline(never)]
     fn core_call_kw(&mut self, sw: &mut CoreSwitch, pc: usize) -> bool {
+        if self.core_call_kw_simple(sw, pc) {
+            return true;
+        }
         // A generator function's call makes its generator in place.
         // SAFETY: see `CoreSwitch`: the running activation is synced and
         // unborrowed here; `last` is its last-pc slot, and the flag the
@@ -24391,6 +24746,7 @@ impl Interpreter {
         let Some(mut act) = act else {
             return false;
         };
+        act.plain = true;
         let callee: *mut Frame = &raw mut *act.frame;
         // SAFETY: as above.
         unsafe { push_fast(&mut *sw.inl, act) };
@@ -35091,9 +35447,12 @@ impl Interpreter {
                 && done.lru.is_none()
                 && done.op.is_none()
                 && !done.discard
-                && !done.owns_cells
                 && done.chain.is_none()
         );
+        if done.owns_cells {
+            // SAFETY: as below.
+            unsafe { Self::return_owned_cells(&mut done) };
+        }
         // SAFETY: the running activation is `done`, its one operand the
         // result, which leaves its stack here; its locals are its own; the
         // code handle is owned while active and the callable moved out
@@ -35130,6 +35489,24 @@ impl Interpreter {
         // SAFETY: see `quiet_run`.
         if crate::hot_gates::loop_gen() != snap_gen || unsafe { (*sw.maybe_dead).get() } {
             self.core_returned_dead(sw, snap_gen, depth - 1, call_pc);
+        }
+    }
+
+    /// The cells an activation made for itself, released as it returns
+    /// (its locals too, which [`Self::core_return_plain`] then finds
+    /// empty).
+    ///
+    /// # Safety
+    ///
+    /// The activation is finished and its locals its own.
+    #[inline(never)]
+    unsafe fn return_owned_cells(done: &mut InlineAct) {
+        // SAFETY: the caller's contract; the cells are owned while the
+        // flag says so, and the parked slot treats them as stale.
+        unsafe {
+            release_activation_locals(&mut done.frame, true);
+            done.owns_cells = false;
+            drop(std::ptr::read(&raw const done.frame.cells));
         }
     }
 
@@ -64212,7 +64589,10 @@ impl Interpreter {
                 }
             }
             Object::Generator(g) => {
-                while let Some(x) = self.gen_drain_next(g, Some(FoldSink::Discard))? {
+                // (As `all()` does: what the sink refuses comes one pass.)
+                let mut own = false;
+                while let Some(x) = self.gen_drain_next(g, (!own).then_some(FoldSink::Discard))? {
+                    own = matches!(x, Object::Instance(_));
                     drop(x);
                 }
                 return Ok(());
@@ -64308,20 +64688,10 @@ impl Interpreter {
         if let Object::LazyIter(l) = v {
             // (A Python callback's, each in the activation kept for it.)
             #[cfg(feature = "jit")]
-            if let Some(mut step) = self.kept_adapter_step(l, globals) {
+            {
                 let mut out = Vec::new();
-                loop {
-                    match step {
-                        Ok(Some(x)) => out.push(x),
-                        Ok(None) => return Ok(out),
-                        Err(e) if crate::seqiter::is_stop_iteration(&e) => return Ok(out),
-                        Err(e) => return Err(e),
-                    }
-                    let Some(next) = self.kept_adapter_step(l, globals) else {
-                        out.extend(self.collect_with(v, globals, hinted)?);
-                        return Ok(out);
-                    };
-                    step = next;
+                if self.kept_collect(l, &mut out, globals)? {
+                    return Ok(out);
                 }
             }
             if let Some(items) = crate::seqiter::lazy_collect(l, false) {
@@ -64728,7 +65098,12 @@ impl Interpreter {
                             }
                             declines += 1;
                         }
-                        match self.lazy_iter_next(l, globals)? {
+                        let step =
+                            self.iter_next_into(&Object::LazyIter(l.clone()), globals, &mut |x| {
+                                out.push(x);
+                                None
+                            })?;
+                        match step {
                             Some(x) => out.push(x),
                             None => break,
                         }
@@ -65254,6 +65629,28 @@ impl Interpreter {
         loop {
             let x = match &it {
                 Object::Generator(g) => self.gen_drain_next(g, sink)?,
+                #[cfg(feature = "jit")]
+                Object::LazyIter(a) => self.lazy_iter_next_into(a, globals, &mut |x| {
+                    match recv {
+                        Object::List(l) => match l.try_borrow_mut() {
+                            Ok(mut l) => {
+                                l.push(x);
+                                None
+                            }
+                            Err(_) => Some(x),
+                        },
+                        // (What no code hashes or compares.)
+                        Object::Set(s)
+                            if matches!(x, Object::Int(_) | Object::Str(_))
+                                && !crate::builtins::set_ops_deferred()
+                                && s.try_borrow_mut().is_ok()
+                                && crate::keyed::set_store_quiet(s, &x).is_some() =>
+                        {
+                            None
+                        }
+                        _ => Some(x),
+                    }
+                })?,
                 _ => self.iter_next(&it, globals)?,
             };
             let Some(x) = x else {
@@ -65690,11 +66087,15 @@ impl Interpreter {
                 return Ok(total.finish());
             }
             loop {
-                // A lean resume folds scalar yields straight into `total`
-                // (see `Interpreter::sum_fold`); it returns at the first
-                // yield it cannot fold, or when the generator ends.
-                let sink = FoldSink::Sum(std::ptr::from_mut(&mut total));
-                let Some(x) = self.gen_drain_next(g, Some(sink))? else {
+                // A lean resume folds the yields it can straight into
+                // `total` (see `Interpreter::sum_fold`); it returns at the
+                // first yield it cannot fold, or when the generator ends.
+                // (A total whose additions may run code folds none: the
+                // plain resume, one pass, hands each back.)
+                let sink = total
+                    .folds()
+                    .then(|| FoldSink::Sum(std::ptr::from_mut(&mut total)));
+                let Some(x) = self.gen_drain_next(g, sink)? else {
                     break;
                 };
                 total.add(self, x)?;
@@ -65740,7 +66141,16 @@ impl Interpreter {
                     total.add(self, x)?;
                 }
             }
-            while let Some(x) = self.lazy_iter_next(l, globals)? {
+            loop {
+                #[cfg(feature = "jit")]
+                let x = self.lazy_iter_next_into(l, globals, &mut |x| {
+                    (!total.add_scalar(&x)).then_some(x)
+                })?;
+                #[cfg(not(feature = "jit"))]
+                let x = self.lazy_iter_next(l, globals)?;
+                let Some(x) = x else {
+                    break;
+                };
                 total.add(self, x)?;
             }
             return Ok(total.finish());
@@ -65946,7 +66356,9 @@ impl Interpreter {
             return default
                 .ok_or_else(|| value_error(format!("{name}() iterable argument is empty")));
         }
-        let mut key_of = |slf: &mut Self, item: &Object| -> Result<Object, RuntimeError> {
+        // (Until it declines.)
+        let pure = std::cell::Cell::new(pure);
+        let key_of = |slf: &mut Self, item: &Object| -> Result<Object, RuntimeError> {
             if let Some((fast, first)) = call_fast {
                 // SAFETY: bitwise views of the live key function (or its
                 // receiver) and item, never dropped (the fast half clones
@@ -65958,12 +66370,12 @@ impl Interpreter {
                     return Ok(k);
                 }
             }
-            if pure {
+            if pure.get() {
                 if let Some(f) = &key_fn {
                     if let Some(k) = slf.pure_callback(f, std::slice::from_ref(item), true) {
                         return Ok(k);
                     }
-                    pure = false;
+                    pure.set(false);
                 }
             }
             if let Some((b, kind)) = &leaf {
@@ -65998,26 +66410,9 @@ impl Interpreter {
                 Ok(item.clone())
             }
         };
-        if let (true, Some(it)) = (streams, &source) {
-            let mut best: Option<(Object, Object)> = None;
-            loop {
-                let next = match first.take() {
-                    Some(x) => Some(x),
-                    None => self.step_source(it, globals)?,
-                };
-                let Some(x) = next else {
-                    break;
-                };
-                let k = key_of(self, &x)?;
-                let take = match &best {
-                    Some((_, b)) => self.beats(&k, b, want_max)?,
-                    None => true,
-                };
-                if take {
-                    best = Some((x, k));
-                }
-            }
-            return best
+        if let (true, Some(it), Some(f)) = (streams, &source, &key_fn) {
+            return self
+                .min_max_rest(f, it, first.take(), None, want_max, globals)?
                 .map(|(x, _)| x)
                 .or(default)
                 .ok_or_else(|| value_error(format!("{name}() iterable argument is empty")));
@@ -66047,6 +66442,19 @@ impl Interpreter {
             Some(keys) => keys[0].clone(),
             None => key_of(self, &items[0])?,
         };
+        // (A key that runs Python code, by what its first call took: a list
+        // is read as its own iterator would, for the key may change it.)
+        if let (false, None, None, Some(f), [Object::List(_)]) =
+            (pure.get(), &leaf, &native_keys, &key_fn, args)
+        {
+            let it = self.make_iter(&args[0], globals)?;
+            if let Object::Iter(c) = &it {
+                c.borrow_mut().pure_skip();
+            }
+            let best = Some((best_value, best_key));
+            let best = self.min_max_rest(f, &it, None, best, want_max, globals)?;
+            return Ok(best.expect("the first at least").0);
+        }
         for (i, item) in items.iter().enumerate().skip(1) {
             let candidate_key = match &native_keys {
                 Some(keys) => keys[i].clone(),
@@ -66059,6 +66467,115 @@ impl Interpreter {
             }
         }
         Ok(best_value)
+    }
+
+    /// `max()` (`min()` without `want_max`) by the key `f`, which may run
+    /// Python code, of `first` and then what the iterator `it` gives, each
+    /// called for as it comes: the best entry and its key, from `best` on.
+    fn min_max_rest(
+        &mut self,
+        f: &Object,
+        it: &Object,
+        mut first: Option<Object>,
+        mut best: Option<(Object, Object)>,
+        want_max: bool,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Result<Option<(Object, Object)>, RuntimeError> {
+        loop {
+            // (A Python key of a plain cursor's items, called in a row
+            // while the keys are numbers of the best one's type.)
+            #[cfg(feature = "jit")]
+            if let Object::Iter(cursor) = it {
+                let item = std::cell::Cell::new(None);
+                let mut next = || {
+                    // SAFETY: a step that runs no code.
+                    let x = match first.take() {
+                        Some(x) => x,
+                        None => unsafe { cursor.peek_mut()?.pure_next() }?,
+                    };
+                    item.set(Some(x.clone()));
+                    Some(x)
+                };
+                let mut take = |k: Object| {
+                    let wins = match (&k, best.as_ref().map(|(_, b)| b)) {
+                        (Object::Int(k), Some(Object::Int(b))) => {
+                            if want_max {
+                                k > b
+                            } else {
+                                k < b
+                            }
+                        }
+                        (Object::Float(k), Some(Object::Float(b))) => {
+                            if want_max {
+                                k > b
+                            } else {
+                                k < b
+                            }
+                        }
+                        _ => return Some(k),
+                    };
+                    if wins {
+                        best = item.take().map(|x| (x, k));
+                    }
+                    None
+                };
+                if let Some(Some(k)) = self
+                    .kept_calls(f, globals, &mut next, &mut take)
+                    .transpose()?
+                {
+                    if let Some(x) = item.take() {
+                        let wins = match &best {
+                            Some((_, b)) => self.beats(&k, b, want_max)?,
+                            None => true,
+                        };
+                        if wins {
+                            best = Some((x, k));
+                        }
+                    }
+                    continue;
+                }
+            }
+            let next = match first.take() {
+                Some(x) => Some(x),
+                None => self.step_source(it, globals)?,
+            };
+            let Some(x) = next else {
+                break;
+            };
+            let arg = std::slice::from_ref(&x);
+            let k = match self.kept_callback(f, arg) {
+                Some(r) => r?,
+                None => self.call(f, arg, &[], globals)?,
+            };
+            let take = match &best {
+                Some((_, b)) => self.beats(&k, b, want_max)?,
+                None => true,
+            };
+            if take {
+                best = Some((x, k));
+            }
+        }
+        Ok(best)
+    }
+
+    /// [`Self::iter_next_in_place`] of an iterator that a native loop
+    /// drives: of an adapter that calls a Python function for each item, the
+    /// steps in a row for as long as `take` takes what they give (it runs
+    /// no Python code, and gives back an item it leaves).
+    #[inline]
+    pub(crate) fn iter_next_into(
+        &mut self,
+        it: &Object,
+        globals: &Rc<RefCell<DictData>>,
+        take: &mut dyn FnMut(Object) -> Option<Object>,
+    ) -> Result<Option<Object>, RuntimeError> {
+        #[cfg(feature = "jit")]
+        if let Object::LazyIter(l) = it {
+            return self.lazy_iter_next_into(l, globals, take);
+        }
+        #[cfg(not(feature = "jit"))]
+        let _ = take;
+        self.iter_next_in_place(it, globals)
     }
 
     /// The next item of the iterator `it`, for a loop that calls back
@@ -66147,10 +66664,15 @@ impl Interpreter {
         // decide are folded in place by its resume (see `FoldSink::Truth`):
         // only the rest come back here.
         if let Object::Generator(g) = &args[0] {
+            // (An instance that came back has a truth of its own, and so may
+            // the next: the plain resume hands each back in one pass.)
+            let mut own = false;
             loop {
-                let Some(x) = self.gen_drain_next(g, Some(FoldSink::Truth(want_any)))? else {
+                let sink = (!own).then_some(FoldSink::Truth(want_any));
+                let Some(x) = self.gen_drain_next(g, sink)? else {
                     break;
                 };
+                own = matches!(x, Object::Instance(_));
                 if self.obj_truthy(&x, globals)? == want_any {
                     return Ok(Object::Bool(want_any));
                 }
@@ -66247,7 +66769,18 @@ impl Interpreter {
             return r;
         }
         let it = self.make_iter(&args[0], globals)?;
-        while let Some(x) = self.iter_next(&it, globals)? {
+        loop {
+            let x = match &it {
+                // (A callback's results in a row, until one settles it.)
+                #[cfg(feature = "jit")]
+                Object::LazyIter(l) => self.lazy_iter_next_into(l, globals, &mut |x| {
+                    (crate::seqiter::scalar_truth(&x) != Some(!want_any)).then_some(x)
+                })?,
+                it => self.iter_next(it, globals)?,
+            };
+            let Some(x) = x else {
+                break;
+            };
             if let Some(truth) = crate::seqiter::item_truth(&x) {
                 if truth == want_any {
                     return Ok(Object::Bool(want_any));
@@ -68167,7 +68700,25 @@ impl Interpreter {
             }
             idx += 1;
         }
-        while let Some(pair) = self.iter_next(&it, globals)? {
+        loop {
+            // (An adapter's calls in a row, while their pairs' keys are
+            // plain.)
+            let pair = self.iter_next_into(&it, globals, &mut |pair| {
+                if let (Object::Dict(dd), Object::Tuple(t)) = (dst, &pair) {
+                    if let [k @ (Object::Int(_) | Object::Str(_)), v] = &t[..] {
+                        let stored =
+                            crate::builtins::dict_insert_exact(dd, k.clone(), v.clone()).is_ok();
+                        if stored {
+                            idx += 1;
+                            return None;
+                        }
+                    }
+                }
+                Some(pair)
+            })?;
+            let Some(pair) = pair else {
+                break;
+            };
             // An exact two-item tuple or list is read in place (CPython's
             // `PySequence_Fast` takes it as it is), and a key that settles
             // natively is stored with one probe.
@@ -68452,7 +69003,11 @@ impl Interpreter {
             Object::Function(func) if pure => self.settled_leaf(func),
             _ => None,
         };
-        for item in items.iter() {
+        for (i, item) in items.iter().enumerate() {
+            // (One of a batch's.)
+            if i < decorated.len() {
+                continue;
+            }
             #[cfg(feature = "jit")]
             if let Some(leaf) = &mut run {
                 if let Some(k) = leaf.call(self, item) {
@@ -68511,6 +69066,27 @@ impl Interpreter {
                 k
             } else {
                 pure = false;
+                // (The keys from here on, called for in a row.)
+                #[cfg(feature = "jit")]
+                {
+                    let mut at = i;
+                    let mut next = || {
+                        let x = items.get(at)?.clone();
+                        at += 1;
+                        Some(x)
+                    };
+                    let mut take = |k| {
+                        let x = items[decorated.len()].clone();
+                        decorated.push((k, x));
+                        None
+                    };
+                    if let Some(r) = self.kept_calls(f, globals, &mut next, &mut take) {
+                        r?;
+                    }
+                    if i < decorated.len() {
+                        continue;
+                    }
+                }
                 let arg = std::slice::from_ref(item);
                 match self.kept_callback(f, arg) {
                     Some(r) => r?,
@@ -69617,7 +70193,19 @@ impl Interpreter {
             }
             Err(e) => return Err(e),
         };
-        while let Some(x) = self.iter_next_in_place(&it, globals)? {
+        loop {
+            // (An adapter's calls in a row, for as long as no comparison
+            // may run code.)
+            let x = self.iter_next_into(&it, globals, &mut |x| match seq_contains_scalar(
+                std::slice::from_ref(&x),
+                item,
+            ) {
+                Some(false) => None,
+                _ => Some(x),
+            })?;
+            let Some(x) = x else {
+                break;
+            };
             match seq_contains_scalar(std::slice::from_ref(&x), item) {
                 Some(true) => return Ok(true),
                 Some(false) => continue,
@@ -84957,7 +85545,10 @@ impl Interpreter {
             }
             let sink =
                 (!crate::builtins::set_ops_deferred()).then(|| FoldSink::AddTo(Rc::as_ptr(&set)));
-            while let Some(v) = self.gen_drain_next(&gen, sink)? {
+            // (As `all()` does: what the sink refuses comes one pass.)
+            let mut own = false;
+            while let Some(v) = self.gen_drain_next(&gen, sink.filter(|_| !own))? {
+                own = matches!(v, Object::Instance(_));
                 crate::builtins::set_add(&[made.clone(), v])?;
             }
             if !is_set {
@@ -90759,14 +91350,7 @@ impl Interpreter {
         // The activation left the frame as it found it but for its locals:
         // no frame object, exception state or parked native code, an empty
         // operand stack, the locals held by nothing else.
-        let plain = result.is_ok()
-            && frame.parked_native.is_none()
-            && frame.rare.is_none()
-            && frame.exc.is_none()
-            && frame.py_frame.is_none()
-            && frame.shell_cache.is_none()
-            && frame.stack.is_empty()
-            && !frame.locals.is_shared();
+        let plain = result.is_ok() && frame.left_plain();
         if own {
             // SAFETY: the count of the frame's own cells, taken back from
             // its handle (which may hold another vector by now: see
@@ -90787,29 +91371,28 @@ impl Interpreter {
                 self.lean_keep_retire(keep);
             }
         } else if plain {
-            // SAFETY: sole owner. Each slot is unbound before what it held
-            // is released, the last first, as `release_locals` releases a
-            // frame's.
-            unsafe {
-                let v = &mut *frame.locals.shared().as_ptr();
-                let base = v.as_mut_ptr();
-                let biased = crate::rc::refcounts_biased();
-                for k in (0..v.len()).rev() {
-                    let at = base.add(k);
-                    let word = (*at).strong_word();
-                    if !(biased && word.is_none_or(|w| crate::rc::plain_release(w))) {
-                        drop(std::mem::replace(&mut *at, Object::Unbound));
-                    } else {
-                        at.write(Object::Unbound);
-                    }
-                }
-            }
+            // SAFETY: sole owner.
+            unsafe { frame.unbind_kept_locals() };
             keep.uses -= 1;
             self.lean_keep_store(keep);
         } else {
             self.lean_keep_retire(keep);
         }
         Some(result)
+    }
+
+    /// Put the kept activation `keep` back after a run that `ended` in a
+    /// value, its locals unbound: for its code's next call, if the run left
+    /// its frame as it found it.
+    #[cfg(feature = "jit")]
+    fn kept_done(&mut self, mut keep: Box<KeptRun>, ended: bool) {
+        if ended && keep.frame.left_plain() {
+            // SAFETY: sole owner (see `Frame::left_plain`).
+            unsafe { keep.frame.unbind_kept_locals() };
+            self.lean_keep_store(keep);
+        } else {
+            self.lean_keep_retire(keep);
+        }
     }
 
     /// The method that `obj.name(...)` calls with `obj` ahead of the
@@ -91348,7 +91931,46 @@ impl Interpreter {
             };
             #[cfg(feature = "jit")]
             self.sync_recs(&sw);
-            let mut st = frame_jit::State {
+            let mut st = self.kept_state(frame, &raw mut sw, snap_gen, maybe_dead, depth_cell);
+            let status = native.run_direct(&mut st, 0);
+            if status == frame_jit::DIRECT_RET
+                && st.len == 1
+                && sw.pending.is_none()
+                && keep.act.shell.is_none()
+                && crate::hot_gates::loop_gen() == snap_gen
+            {
+                // A return nothing looked at: the value, off the stack.
+                debug_assert!(keep.inl.is_empty() && st.err.is_none());
+                if self.gil_countdown > 1 {
+                    self.gil_countdown -= 1;
+                }
+                (*frame).stack.set_len(0);
+                Ok(st.stack.read())
+            } else {
+                self.kept_rest(keep, &mut sw, &mut st, status, snap_gen, exc_depth_on_entry)
+            }
+        }
+    }
+
+    /// A native state for the kept activation `frame` to enter its compiled
+    /// body at the start, over the switch `sw`.
+    ///
+    /// # Safety
+    ///
+    /// `frame` is a live frame, empty of operands, and `sw` its switch.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    unsafe fn kept_state(
+        &mut self,
+        frame: *mut Frame,
+        sw: *mut CoreSwitch,
+        snap_gen: u64,
+        maybe_dead: *const std::cell::Cell<bool>,
+        depth_cell: *const std::cell::Cell<usize>,
+    ) -> frame_jit::State {
+        // SAFETY: the caller's contract.
+        unsafe {
+            frame_jit::State {
                 locals: (*frame).locals.as_mut_ptr(),
                 stack: (*frame).stack.as_mut_ptr(),
                 len: 0,
@@ -91363,7 +91985,7 @@ impl Interpreter {
                 depth_cell,
                 err: None,
                 frame,
-                sw: std::ptr::from_mut(&mut sw),
+                sw,
                 gen_depth: 0,
                 direct: true,
                 lazy: std::ptr::null_mut(),
@@ -91383,23 +92005,6 @@ impl Interpreter {
                 fold: std::ptr::null(),
                 caught: false,
                 tried: 0,
-            };
-            let status = native.run_direct(&mut st, 0);
-            if status == frame_jit::DIRECT_RET
-                && st.len == 1
-                && sw.pending.is_none()
-                && keep.act.shell.is_none()
-                && crate::hot_gates::loop_gen() == snap_gen
-            {
-                // A return nothing looked at: the value, off the stack.
-                debug_assert!(keep.inl.is_empty() && st.err.is_none());
-                if self.gil_countdown > 1 {
-                    self.gil_countdown -= 1;
-                }
-                (*frame).stack.set_len(0);
-                Ok(st.stack.read())
-            } else {
-                self.kept_rest(keep, &mut sw, &mut st, status, snap_gen, exc_depth_on_entry)
             }
         }
     }
@@ -103332,6 +103937,23 @@ pub(crate) enum MethodOp {
     /// is this, or let go, the frame at the `FOR_ITER` again. A
     /// `StopIteration` raised there ends the loop.
     ForIterIf(bool),
+    /// A `FOR_ITER`'s callback under adapters that make the loop's item of
+    /// its result (`enumerate(map(f, xs))`, see
+    /// `frame_jit::for_iter_over_call`), this many items that `zip`s took
+    /// first waiting under the call. A `StopIteration` raised there ends the
+    /// loop, or the iterable at hand of a `chain`.
+    ForIterOver(u8),
+    /// A `FOR_ITER`'s call of the key function of the `groupby` whose group
+    /// the loop is over (see `frame_jit::for_iter_group_call`), the value
+    /// under the call: both go to the `groupby`, and the `FOR_ITER` runs
+    /// again. A `StopIteration` raised there ends the loop.
+    ForIterKey,
+    /// A `FOR_ITER`'s callback of the `map` that another adapter's callback
+    /// takes its items from (`map(f, map(g, xs))`, see
+    /// `frame_jit::callback_source`): the result waits ahead of that
+    /// adapter's source, and the `FOR_ITER` runs again. A `StopIteration`
+    /// raised there ends the loop.
+    ForIterAhead,
     /// A property's Python setter called for `object.__setattr__(obj,
     /// name, value)` (see `frame_jit::setattr_direct`): the call's result
     /// is `None`.
@@ -103606,7 +104228,7 @@ struct InlineAct {
     guard: Option<crate::recursion::Guard>,
     /// Whether the slot is parked (see above).
     parked: bool,
-    /// Bound by `Interpreter::core_call_simple`, with nothing for the
+    /// Bound by the core loop's `CALL` or `CALL_KW`, with nothing for the
     /// return to do past handing the result over: the fields below that a
     /// special call sets are at rest (whoever sets one clears this). Stale
     /// while parked: cleared as the slot leaves the pool.
@@ -104263,7 +104885,7 @@ impl CoreSwitch {
 /// for everything after (each phase is left for good).
 /// A draining consumer's sink for a lean generator resume's yields (see
 /// [`Interpreter::sum_fold`]): `sum()`'s running total, which takes
-/// scalars and, once the total is a list of its own, exact lists;
+/// numbers and, once the total is a list of its own, exact lists;
 /// `list()`'s item buffer, which takes anything; or `all()` / `any()`'s
 /// scan, which takes an item whose truth is known natively and isn't the
 /// deciding one (`Truth(true)` for `any`): a scalar, or a heap value
@@ -104293,10 +104915,11 @@ impl FoldSink {
     #[inline(always)]
     unsafe fn fold(self, top: *mut Object) -> bool {
         match self {
-            // A scalar has no drop glue; a list's items are copied to the
-            // total before the list is released, so nothing dies with it.
+            // A scalar has no drop glue, and the release of a big int runs
+            // nothing; a list's items are copied to the total before the
+            // list is released, so nothing dies with it.
             // SAFETY: the caller's contract.
-            Self::Sum(acc) => unsafe { (*acc).add_scalar(&*top) || (*acc).fold_list(top) },
+            Self::Sum(acc) => unsafe { (*acc).add_scalar(&*top) || (*acc).fold_heap(top) },
             Self::Collect(out) => {
                 // SAFETY: the yielded value moves out.
                 unsafe { (*out).push(top.read()) };
@@ -104545,6 +105168,142 @@ impl SumState {
         }
     }
 
+    /// Whether a further item may fold in place (see [`FoldSink::Sum`]):
+    /// not onto a total whose additions may run code.
+    fn folds(&self) -> bool {
+        match self {
+            SumState::Generic(t) => match t {
+                Object::Int(_) | Object::Long(_) | Object::Float(_) => true,
+                Object::Instance(i) => i.cls_raw().native_kind.get() != 0,
+                _ => false,
+            },
+            _ => true,
+        }
+    }
+
+    /// [`Self::add_scalar`] of the number `x` where the sum is past its
+    /// machine ints, or gets there with it: a big int's total takes ints
+    /// in place, in its own box, and a float's floats and ints as `+` adds
+    /// them. `false`, touching nothing, for anything else.
+    #[inline(never)]
+    fn add_number(&mut self, x: &Object) -> bool {
+        let int;
+        let x = match x {
+            Object::Bool(b) => {
+                int = Object::Int(i64::from(*b));
+                &int
+            }
+            Object::Int(_) | Object::Long(_) | Object::Float(_) => x,
+            _ => return false,
+        };
+        if matches!(self, SumState::Generic(Object::Instance(_))) {
+            return self.add_served(x);
+        }
+        match (&mut *self, x) {
+            // (The integer phase is over for good, whatever this comes to.)
+            (SumState::Int(a), Object::Int(_) | Object::Long(_)) => {
+                let Ok(r) = bignum_op(&Object::Int(*a), x, BinOpKind::Add) else {
+                    return false;
+                };
+                *self = SumState::Generic(r);
+                true
+            }
+            (
+                SumState::Generic(t @ (Object::Int(_) | Object::Long(_))),
+                Object::Int(_) | Object::Long(_),
+            ) => {
+                let t: *mut Object = t;
+                // SAFETY: two ints, the first the sum's own, written over
+                // in its place.
+                unsafe {
+                    wide_int_here(t, t, x, 1, BinOpKind::Add)
+                        || limbs::limbs_here(t, t, x, 1, BinOpKind::Add)
+                        || limbs::library_here(t, t, x, 1, BinOpKind::Add)
+                }
+            }
+            (SumState::Generic(Object::Float(a)), _) => {
+                let b = match x {
+                    Object::Float(b) => *b,
+                    Object::Int(b) => *b as f64,
+                    _ => return false,
+                };
+                // (Which of two NaNs a sum is, the operator settles.)
+                let r = *a + b;
+                if !r.is_nan() {
+                    *a = r;
+                }
+                !r.is_nan()
+            }
+            (SumState::Float(sum) | SumState::Complex(sum, _), Object::Long(v)) => {
+                match v.to_f64() {
+                    Some(v) if v.is_finite() => {
+                        sum.add(v);
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Add the natively served value `x` (a `Decimal`, a `timedelta`), or a
+    /// number to such a total, where the value's own operator settles it
+    /// with no Python code run and nothing raised: `false`, touching
+    /// nothing, otherwise.
+    #[inline(never)]
+    fn add_served(&mut self, x: &Object) -> bool {
+        let start;
+        let t = match &*self {
+            SumState::Int(a) => {
+                start = Object::Int(*a);
+                &start
+            }
+            SumState::Generic(t) if Interpreter::core_droppable(t) => t,
+            _ => return false,
+        };
+        if !native_pair(t, x) {
+            return false;
+        }
+        match Interpreter::core_native_binop(BinOpKind::Add, t, x) {
+            Some(Ok(r)) => {
+                *self = Self::entered(r);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// [`FoldSink::Sum`]'s fold of a yielded heap value at `top`, or of a
+    /// number that [`Self::add_scalar`] left: a number (see
+    /// [`Self::add_number`]), or an exact list.
+    ///
+    /// # Safety
+    ///
+    /// `top` holds the yielded value.
+    #[inline(never)]
+    unsafe fn fold_heap(&mut self, top: *mut Object) -> bool {
+        // SAFETY: the caller's contract; a number's release runs nothing.
+        unsafe {
+            match &*top {
+                Object::List(_) => return self.fold_list(top),
+                x @ Object::Instance(_) => {
+                    let folded = Interpreter::core_droppable(x) && self.add_served(x);
+                    if folded {
+                        drop(top.read());
+                    }
+                    return folded;
+                }
+                _ => {}
+            }
+            let folded = self.add_number(&*top);
+            if folded {
+                drop(top.read());
+            }
+            folded
+        }
+    }
+
     /// [`FoldSink::Sum`]'s fold of a yielded exact list at `top` onto a
     /// total that is a list of the sum's own (see [`SumState::OwnList`]),
     /// as [`Self::add`] extends it: the items are copied, then the list is
@@ -104554,7 +105313,6 @@ impl SumState {
     /// # Safety
     ///
     /// `top` holds the yielded value.
-    #[inline(never)]
     unsafe fn fold_list(&mut self, top: *mut Object) -> bool {
         let SumState::OwnList(Object::List(total)) = self else {
             return false;
@@ -104578,7 +105336,11 @@ impl SumState {
     }
 
     fn add(&mut self, interp: &mut Interpreter, x: Object) -> Result<(), RuntimeError> {
-        if self.add_scalar(&x) {
+        let added = match &x {
+            Object::Instance(_) => self.add_served(&x),
+            _ => self.add_scalar(&x) || self.add_number(&x),
+        };
+        if added {
             return Ok(());
         }
         // Exact lists concatenate natively (no reflected operand can take
@@ -104612,18 +105374,11 @@ impl SumState {
                 return Ok(());
             }
         }
-        // A big int in a compensated phase converts (or overflows).
-        if let (SumState::Float(re) | SumState::Complex(re, _), Object::Long(v)) = (&mut *self, &x)
-        {
-            return match v.to_f64() {
-                Some(value) if value.is_finite() => {
-                    re.add(value);
-                    Ok(())
-                }
-                _ => Err(crate::error::overflow_error(
-                    "int too large to convert to float",
-                )),
-            };
+        // (A big int in a compensated phase converted above, or can't be.)
+        if let (SumState::Float(_) | SumState::Complex(..), Object::Long(_)) = (&*self, &x) {
+            return Err(crate::error::overflow_error(
+                "int too large to convert to float",
+            ));
         }
         if let (SumState::Complex(re, im), Object::Complex(c)) = (&mut *self, &x) {
             re.add(c.real);
@@ -104690,6 +105445,49 @@ struct LeanKwShape {
 /// materialized frame) clones it, which counts normally.
 #[repr(transparent)]
 struct LeanFrame(std::mem::ManuallyDrop<Frame>);
+
+#[cfg(feature = "jit")]
+impl Frame {
+    /// Whether a kept activation left the frame as it found it but for its
+    /// locals: no frame object, exception state or parked native code, an
+    /// empty operand stack, the locals held by nothing else.
+    #[inline(always)]
+    fn left_plain(&self) -> bool {
+        self.parked_native.is_none()
+            && self.rare.is_none()
+            && self.exc.is_none()
+            && self.py_frame.is_none()
+            && self.shell_cache.is_none()
+            && self.stack.is_empty()
+            && !self.locals.is_shared()
+    }
+
+    /// Unbind a kept activation's locals.
+    ///
+    /// # Safety
+    ///
+    /// Nothing else holds or reads them (see [`Self::left_plain`]).
+    #[inline(always)]
+    unsafe fn unbind_kept_locals(&mut self) {
+        // SAFETY: the caller's contract. Each slot is unbound before what it held
+        // is released, the last first, as `release_locals` releases a
+        // frame's.
+        unsafe {
+            let v = &mut *self.locals.shared().as_ptr();
+            let base = v.as_mut_ptr();
+            let biased = crate::rc::refcounts_biased();
+            for k in (0..v.len()).rev() {
+                let at = base.add(k);
+                let word = (*at).strong_word();
+                if !(biased && word.is_none_or(|w| crate::rc::plain_release(w))) {
+                    drop(std::mem::replace(&mut *at, Object::Unbound));
+                } else {
+                    at.write(Object::Unbound);
+                }
+            }
+        }
+    }
+}
 
 /// What a finished lean activation leaves for the next one of the same
 /// code that a native driver makes (see [`Interpreter::lean_callback`]):
@@ -111293,6 +112091,7 @@ fn percent_render_plain(template: &str, mut args: PercentArgs<'_>) -> Option<Str
         match (bytes.get(k)?, v) {
             (b's', Object::Str(s)) => out.push_str(s),
             (b's' | b'd' | b'i', Object::Int(n)) => out.push_str(itoa::Buffer::new().format(*n)),
+            (b's' | b'd' | b'i', Object::Long(n)) => push_decimal(&mut out, n)?,
             (b's', Object::Bool(b)) => out.push_str(if *b { "True" } else { "False" }),
             (b'd' | b'i', Object::Bool(b)) => out.push(if *b { '1' } else { '0' }),
             (b's', Object::None) => out.push_str("None"),
@@ -111308,6 +112107,21 @@ fn percent_render_plain(template: &str, mut args: PercentArgs<'_>) -> Option<Str
     }
     out.push_str(&template[lit..]);
     Some(out)
+}
+
+/// A big int's decimal text, added to `out`. `None` for one whose digits may
+/// be more than `sys.set_int_max_str_digits` can allow (640 at the least),
+/// which the full path counts.
+fn push_decimal(out: &mut String, n: &num_bigint::BigInt) -> Option<()> {
+    let mut small = [0u8; crate::object::SMALL_DECIMAL];
+    if let Some(text) = crate::object::small_bigint_decimal(n, &mut small) {
+        out.push_str(text);
+    } else if n.bits() <= 2000 {
+        out.push_str(&crate::object::bigint_decimal(n));
+    } else {
+        return None;
+    }
+    Some(())
 }
 
 /// One conversion with flags (`-`, `0`, `+`, space), a width and a
@@ -111396,6 +112210,21 @@ fn percent_render_spec(out: &mut String, bytes: &[u8], mut k: usize, v: &Object)
                 }
             }
             (if n < 0 { "-" } else { "" }, num.as_str(), true)
+        }
+        (b'd' | b'i', Object::Long(n)) => {
+            push_decimal(&mut num, n)?;
+            let neg = num.starts_with('-');
+            let digits = num.len() - usize::from(neg);
+            if let Some(p) = prec {
+                if digits < p {
+                    num.insert_str(usize::from(neg), &"0".repeat(p - digits));
+                }
+            }
+            if neg {
+                ("-", &num[1..], true)
+            } else {
+                ("", num.as_str(), true)
+            }
         }
         // (`'%02x' % b`, `'%032x' % n`: the digits from the value's
         // words, where the general engine built a format spec and ran
@@ -113497,7 +114326,10 @@ fn group_str(s: &str, sep: char, group: usize) -> String {
 fn format_bigint(b: &num_bigint::BigInt, p: &ParsedSpec) -> String {
     use num_traits::Signed;
     let neg = b.is_negative();
-    let mag = b.abs().to_string();
+    let mut mag = crate::object::bigint_decimal(b);
+    if neg {
+        mag.remove(0);
+    }
     let core = group_int_digits(mag, p, 3, int_decor_len(neg, p, false));
     let core = int_precision_apply(core, p);
     let body = with_sign(neg, &core, p);
@@ -116546,6 +117378,10 @@ struct CodeConstObjects {
     /// the decoder splits them back apart; the core loop reads one byte to
     /// run the pair as a single dispatch. Empty when the code has none.
     fast_pairs: std::sync::OnceLock<Box<[u8]>>,
+    /// Where [`Self::fast_pairs`] begins, null until it's built.
+    pair_kinds: std::sync::atomic::AtomicPtr<u8>,
+    /// How many instructions the code has.
+    ninstrs: usize,
     /// The code's quick form (see [`quick`]).
     quick: quick::QuickSlot,
     /// Whether the code is a generator body fast steps run (see
@@ -117085,7 +117921,9 @@ struct CallShape {
     /// Whether the self slot carries a receiver (the method form).
     has_self: bool,
     /// Whether the code's own facts let `Interpreter::core_call_simple`
-    /// bind it (see [`Self::code_is_simple`]).
+    /// bind it (see [`Self::code_is_simple`]); a `CALL_KW`'s,
+    /// `Interpreter::core_call_kw_simple` (see
+    /// [`Self::code_binds_names`]).
     simple: bool,
     /// A `CALL_KW`'s: the binding verified (see [`Self::kw_bind`]).
     bind: u64,
@@ -117109,14 +117947,24 @@ impl CallShape {
 
     /// Whether a call of `code` binds its arguments to positional
     /// parameters and needs nothing else made: not a generator's or a
-    /// coroutine's, with no cells, `*args`, `**kwargs`, or keyword-only
-    /// parameters. (All of it fixed for a code object.)
+    /// coroutine's, with no cells of its own, `*args`, `**kwargs`, or
+    /// keyword-only parameters. (All of it fixed for a code object.)
     fn code_is_simple(code: &CodeObject) -> bool {
         !(code.is_generator || code.is_coroutine || code.is_async_generator)
             && !Interpreter::has_extended_params(code)
             && code.cellvars.is_empty()
-            && code.freevars.is_empty()
             && code.arg_count as usize <= code.varnames.len()
+            && Interpreter::leaf_code_ok(code)
+    }
+
+    /// [`Self::code_is_simple`] for a keyword call, which may also name
+    /// keyword-only parameters.
+    fn code_binds_names(code: &CodeObject) -> bool {
+        !(code.is_generator || code.is_coroutine || code.is_async_generator)
+            && !code.has_varargs
+            && !code.has_varkeywords
+            && code.cellvars.is_empty()
+            && (code.arg_count + code.kwonly_count) as usize <= code.varnames.len()
             && Interpreter::leaf_code_ok(code)
     }
 
@@ -117171,6 +118019,23 @@ impl CallSlot {
             let poly = unsafe { &*self.1.get() }.as_deref()?;
             poly.shapes.iter().flatten().find_map(found)
         })
+    }
+
+    /// [`Self::hit_kw`] when the shape is a simple one's (see
+    /// [`CallShape::simple`]).
+    #[inline]
+    fn hit_kw_simple(&self, code: *const CodeObject, bind: u64) -> Option<u32> {
+        let found = |s: &CallShape| std::ptr::eq(s.code.as_ptr(), code) && s.bind == bind;
+        // SAFETY: see the type docs.
+        let shape = unsafe { &*self.0.get() }.as_ref()?;
+        let shape = if found(shape) {
+            shape
+        } else {
+            // SAFETY: as above.
+            let poly = unsafe { &*self.1.get() }.as_deref()?;
+            poly.shapes.iter().flatten().find(|s| found(s))?
+        };
+        shape.simple.then_some(shape.missing)
     }
 
     /// The missing parameters and the self slot's use of the shape
@@ -121787,7 +122652,6 @@ fn code_fast_pairs<'a>(code: &CodeObject, ext: Option<&'a CodeConstObjects>) -> 
     ext.fast_pairs.get_or_init(|| {
         let no_pairs = crate::hot_gates::env_flags::no_pairs();
         let ops: &[weavepy_compiler::Instruction] = &code.instructions;
-        let mut any = false;
         let mut kinds = vec![0u8; ops.len()];
         for (pc, ins) in ops.iter().enumerate() {
             if ins.op != OpCode::LoadFast {
@@ -121828,14 +122692,37 @@ fn code_fast_pairs<'a>(code: &CodeObject, ext: Option<&'a CodeConstObjects>) -> 
                 _ => 0,
             };
             kinds[pc] = kind;
-            any |= kind != 0;
         }
-        if any {
-            kinds.into_boxed_slice()
-        } else {
-            Box::new([])
-        }
+        kinds.into_boxed_slice()
     })
+}
+
+/// The kind of pair at `pc` (see [`code_fast_pairs`]).
+///
+/// # Safety
+///
+/// `pc` is an instruction of `code`, whose extension `ext` is.
+#[inline(always)]
+unsafe fn code_fast_pair(code: &CodeObject, ext: Option<&CodeConstObjects>, pc: usize) -> u8 {
+    let Some(ext) = ext else { return 0 };
+    let kinds = ext.pair_kinds.load(std::sync::atomic::Ordering::Acquire);
+    if kinds.is_null() {
+        return code_fast_pair_first(code, ext, pc);
+    }
+    // SAFETY: the table has a byte for each instruction, and lives as long
+    // as the extension.
+    unsafe { *kinds.add(pc) }
+}
+
+#[cold]
+#[inline(never)]
+fn code_fast_pair_first(code: &CodeObject, ext: &CodeConstObjects, pc: usize) -> u8 {
+    let kinds = code_fast_pairs(code, Some(ext));
+    ext.pair_kinds.store(
+        kinds.as_ptr().cast_mut(),
+        std::sync::atomic::Ordering::Release,
+    );
+    kinds.get(pc).copied().unwrap_or(0)
 }
 
 /// [`code_fast_pairs`]'s receiver-fused kinds: the `LOAD_FAST` is followed
@@ -123335,6 +124222,15 @@ fn fn_is_pure_leaf(f: &crate::object::PyFunction) -> bool {
     code_is_pure_leaf(unsafe { &*f.code.as_ptr() })
 }
 
+/// Whether a call of `f` makes a generator, a coroutine or an async
+/// generator.
+#[inline(always)]
+fn fn_makes_generator(f: &crate::object::PyFunction) -> bool {
+    // SAFETY: as in `fn_is_pure_leaf`.
+    let code = unsafe { &*f.code.as_ptr() };
+    code.is_generator | code.is_coroutine | code.is_async_generator
+}
+
 /// Slot layout of a Python function's fast locals, precomputed once per
 /// call by `call_python_owned` and handed to the full binder.
 #[derive(Clone, Copy)]
@@ -123794,6 +124690,7 @@ struct KeptState {
     name_hashes: std::sync::Arc<[i64]>,
     name_objs: std::sync::Arc<[Object]>,
     dispatch_len: usize,
+    ninstrs: usize,
 }
 
 impl CodeConstObjects {
@@ -123823,6 +124720,8 @@ impl CodeConstObjects {
             keeps_params: std::sync::atomic::AtomicU8::new(0),
             dunders: std::sync::OnceLock::new(),
             fast_pairs: std::sync::OnceLock::new(),
+            pair_kinds: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            ninstrs: kept.ninstrs,
             quick: quick::QuickSlot::default(),
             gen_fast: std::sync::atomic::AtomicU8::new(0),
             gen_stalls: std::sync::atomic::AtomicU32::new(0),
@@ -123930,6 +124829,7 @@ impl CodeConstObjects {
             name_hashes: self.name_hashes.clone(),
             name_objs: self.name_objs.clone(),
             dispatch_len: self.dispatch_len,
+            ninstrs: self.ninstrs,
         });
         CodeConstObjects {
             uid: free_loop::code_uid(),
@@ -123972,6 +124872,7 @@ fn code_vm_ext_build(code: &CodeObject) -> &CodeConstObjects {
                 .collect();
             CodeConstObjects::new(KeptState {
                 code: std::ptr::from_ref(code) as usize,
+                ninstrs: code.instructions.len(),
                 objects: code
                     .constants
                     .iter()
@@ -123982,7 +124883,7 @@ fn code_vm_ext_build(code: &CodeObject) -> &CodeConstObjects {
                 cell_of_slot: {
                     let mut of_slot: Vec<u32> = Vec::new();
                     for (i, c) in code.cellvars.iter().enumerate() {
-                        if let Some(s) = code.varnames.iter().position(|n| n == c) {
+                        if let Some(s) = argument_slot(code, c) {
                             if of_slot.len() <= s {
                                 of_slot.resize(s + 1, u32::MAX);
                             }
@@ -123994,12 +124895,7 @@ fn code_vm_ext_build(code: &CodeObject) -> &CodeConstObjects {
                 cell_args: code
                     .cellvars
                     .iter()
-                    .map(|c| {
-                        code.varnames
-                            .iter()
-                            .position(|n| n == c)
-                            .map_or(u32::MAX, |i| i as u32)
-                    })
+                    .map(|c| argument_slot(code, c).map_or(u32::MAX, |i| i as u32))
                     .collect(),
                 dispatch_len: code_dispatch_len(code),
             })
@@ -124007,6 +124903,16 @@ fn code_vm_ext_build(code: &CodeObject) -> &CodeConstObjects {
     };
     monitor::added(code, ext);
     ext
+}
+
+/// The local slot of `code`'s argument `name`. (A cell variable can share
+/// its name with a local that is no argument: that of a comprehension
+/// compiled in place, which a starting call hasn't set yet.)
+fn argument_slot(code: &CodeObject, name: &str) -> Option<usize> {
+    let args = (code.arg_count + code.kwonly_count) as usize
+        + usize::from(code.has_varargs)
+        + usize::from(code.has_varkeywords);
+    code.varnames.iter().take(args).position(|n| n == name)
 }
 
 /// The materialized constants for `code`, built on first use. The
@@ -126406,16 +127312,16 @@ fn scale_pow2(mant: f64, exp: i64) -> f64 {
 /// `y` must be non-zero. Avoids the `inf/inf == NaN` trap of dividing the
 /// two operands' (possibly overflowing) f64 approximations.
 fn bigint_true_div(x: &num_bigint::BigInt, y: &num_bigint::BigInt) -> f64 {
-    use num_bigint::{BigInt, Sign};
-    use num_traits::{One, ToPrimitive, Zero};
+    use num_bigint::Sign;
+    use num_integer::Integer;
+    use num_traits::{ToPrimitive, Zero};
     let negative = (x.sign() == Sign::Minus) ^ (y.sign() == Sign::Minus);
     if x.is_zero() {
         // Preserve the sign of zero: `0 / -d` is `-0.0` (CPython / IEEE 754,
         // and what the i64 fast path's `0.0 / -y` already yields).
         return if negative { -0.0 } else { 0.0 };
     }
-    let a = BigInt::from(x.magnitude().clone());
-    let b = BigInt::from(y.magnitude().clone());
+    let (a, b) = (x.magnitude(), y.magnitude());
     let abits = a.bits() as i64;
     let bbits = b.bits() as i64;
     // CPython's `long_true_divide` returns the *correctly rounded* (round
@@ -126428,50 +127334,39 @@ fn bigint_true_div(x: &num_bigint::BigInt, y: &num_bigint::BigInt) -> f64 {
     // significant bits (53 mantissa + guard + round), keep the division
     // remainder as a sticky bit, then round `q` to a 53-bit mantissa.
     let s = 55 - (abits - bbits);
-    let (num, den) = if s >= 0 {
-        (&a << (s as usize), b.clone())
-    } else {
-        (a.clone(), &b << ((-s) as usize))
-    };
-    let q = &num / &den;
-    let rem = &num - &(&q * &den);
-    let qbits = q.bits() as i64;
-    let drop = qbits - 53;
-    let result = if drop <= 0 {
-        // Quotient already fits the mantissa exactly (only reachable for
-        // degenerate tiny inputs); `q` is < 2^53 so the conversion is exact.
-        let m = q.to_f64().unwrap_or(f64::INFINITY);
-        scale_pow2(m, -s)
-    } else {
-        let high = &q >> (drop as usize);
-        let shifted_back = &high << (drop as usize);
-        let low = &q - &shifted_back;
-        let half = BigInt::one() << ((drop - 1) as usize);
-        let mut mant = high.to_i64().expect("53-bit mantissa fits i64");
-        let round_up = match low.cmp(&half) {
-            std::cmp::Ordering::Greater => true,
-            std::cmp::Ordering::Less => false,
-            // Exactly half: a non-zero division remainder tips it over the
-            // halfway point; otherwise round to even (CPython's behaviour).
-            std::cmp::Ordering::Equal => {
-                if !rem.is_zero() {
-                    true
-                } else {
-                    (mant & 1) == 1
-                }
-            }
+    let (q, inexact) = if abits <= 128 && bbits <= 73 {
+        // (Both scaled operands fit in 128 bits.)
+        let wide = |v: &num_bigint::BigUint| v.to_u128().expect("at most 128 bits");
+        let (num, den) = if s >= 0 {
+            (wide(a) << s, wide(b))
+        } else {
+            (wide(a), wide(b) << -s)
         };
-        if round_up {
-            mant += 1;
-        }
-        // value = mant * 2^exp; a rounding carry to 2^53 renormalises.
-        let mut exp = drop - s;
-        if mant == (1i64 << 53) {
-            mant >>= 1;
-            exp += 1;
-        }
-        scale_pow2(mant as f64, exp)
+        ((num / den) as u64, num % den != 0)
+    } else {
+        let (q, r) = if s >= 0 {
+            (a << s as usize).div_rem(b)
+        } else {
+            a.div_rem(&(b << (-s) as usize))
+        };
+        (q.to_u64().expect("at most 56 bits"), !r.is_zero())
     };
+    // (Of a subnormal result fewer bits are kept, so that it's rounded
+    // once; `q` has 55 or 56.)
+    let drop = (64 - i64::from(q.leading_zeros()) - 53).max(s - 1074);
+    if drop > 56 {
+        return if negative { -0.0 } else { 0.0 };
+    }
+    let mut mant = q >> drop;
+    let low = q & ((1 << drop) - 1);
+    // Exactly half: a remainder of the division tips it over the halfway
+    // point; otherwise round to even (CPython's behaviour).
+    let half = 1u64 << (drop - 1);
+    if low > half || (low == half && (inexact || mant & 1 == 1)) {
+        mant += 1;
+    }
+    // (A carry to 2^53 is as exact a float as the rest.)
+    let result = scale_pow2(mant as f64, drop - s);
     if negative {
         -result
     } else {
@@ -126588,56 +127483,14 @@ pub(crate) unsafe fn wide_int_here(
         let Some(r) = wide_int_op(&*pa, &*pb, op) else {
             return false;
         };
-        let release = |but: u32| {
-            if owned & !but & 2 != 0 {
-                drop_hot_at(out.add(1));
-            }
-            if owned & !but & 1 != 0 {
-                drop_hot_at(out);
-            }
-        };
-        if let Ok(v) = i64::try_from(r) {
-            release(0);
-            out.write(Object::Int(v));
-            return true;
-        }
         let mag = r.unsigned_abs();
-        let digits = [
-            mag as u32,
-            (mag >> 32) as u32,
-            (mag >> 64) as u32,
-            (mag >> 96) as u32,
-        ];
-        let sign = if r < 0 {
-            num_bigint::Sign::Minus
+        let digits = [mag as u64, (mag >> 64) as u64];
+        let len = if digits[1] != 0 {
+            2
         } else {
-            num_bigint::Sign::Plus
+            usize::from(digits[0] != 0)
         };
-        let digits = if digits[2] | digits[3] == 0 {
-            &digits[..2]
-        } else {
-            &digits[..]
-        };
-        for k in 0..2usize {
-            if owned & (1 << k) == 0 {
-                continue;
-            }
-            if let Object::Long(x) = &mut *out.add(k) {
-                if let Some(x) = Rc::get_mut(x) {
-                    x.assign_from_slice(sign, digits);
-                    release(1 << k);
-                    if k == 1 {
-                        out.write(out.add(1).read());
-                    }
-                    return true;
-                }
-            }
-        }
-        release(0);
-        out.write(Object::Long(Rc::new(num_bigint::BigInt::new(
-            sign,
-            digits.to_vec(),
-        ))));
+        limbs::put(out, owned, r < 0, &digits[..len]);
         true
     }
 }
@@ -126771,8 +127624,6 @@ pub(crate) fn int_ref(o: &Object) -> Option<std::borrow::Cow<'_, num_bigint::Big
 }
 
 fn bignum_op(a: &Object, b: &Object, op: BinOpKind) -> Result<Object, RuntimeError> {
-    use BinOpKind as B;
-
     // Fast path: both sides fit in i64 *and* no operation overflows.
     if let Some(x) = a.as_i64() {
         if let Some(y) = b.as_i64() {
@@ -126789,6 +127640,21 @@ fn bignum_op(a: &Object, b: &Object, op: BinOpKind) -> Result<Object, RuntimeErr
     if let Some(out) = i128_op(a, b, op) {
         return Ok(out);
     }
+
+    if let Some(out) = limbs::limbs_op(a, b, op) {
+        return Ok(out);
+    }
+    library_int_op(a, b, op)
+}
+
+/// [`bignum_op`] with the library's arithmetic, for what the steps before
+/// it decline.
+pub(crate) fn library_int_op(
+    a: &Object,
+    b: &Object,
+    op: BinOpKind,
+) -> Result<Object, RuntimeError> {
+    use BinOpKind as B;
 
     // A big value with a machine int beside it, added, subtracted,
     // multiplied, shifted right or masked: the big one read in place and

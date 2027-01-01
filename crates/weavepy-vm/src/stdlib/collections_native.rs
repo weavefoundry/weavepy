@@ -1137,7 +1137,22 @@ fn deque_extend_method(args: &[Object]) -> Result<Object, RuntimeError> {
                         if !left && deque_take_quietly(interp, recv, &it)? {
                             return Ok(Object::None);
                         }
-                        let Some(item) = interp.iter_next(&it, &globals)? else {
+                        // (An adapter's calls in a row, each result appended
+                        // before the next one.)
+                        let item = if bound.is_none() {
+                            let mut failed = None;
+                            let item = interp.iter_next_into(&it, &globals, &mut |x| {
+                                failed = step(&[recv.clone(), x]).err();
+                                failed.as_ref().map(|_| Object::None)
+                            })?;
+                            if let Some(e) = failed {
+                                return Err(e);
+                            }
+                            item
+                        } else {
+                            interp.iter_next(&it, &globals)?
+                        };
+                        let Some(item) = item else {
                             return Ok(Object::None);
                         };
                         step(&[recv.clone(), item])?;
@@ -3204,7 +3219,13 @@ fn count_elements(args: &[Object]) -> Result<Object, RuntimeError> {
         _ => {
             let globals = interp.builtins_dict();
             let it = interp.make_iter(iterable, &globals)?;
-            while let Some(item) = interp.iter_next(&it, &globals)? {
+            // (An adapter's calls in a row, while what they give are plain
+            // keys.)
+            while let Some(item) = interp.iter_next_into(&it, &globals, &mut |x| {
+                let plain = matches!(x, Object::Int(_) | Object::Str(_))
+                    && tally_run(&d, std::slice::from_ref(&x)) == 1;
+                (!plain).then_some(x)
+            })? {
                 tally_one(interp, &d, &item)?;
             }
         }

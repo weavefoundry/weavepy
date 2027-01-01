@@ -1204,6 +1204,13 @@ impl PyFrame {
             .chain(self.code.freevars.iter())
             .position(|n| n == name)
         {
+            if let Some(slot) = self.comprehension_slot(name) {
+                return self
+                    .locals_mirror
+                    .borrow()
+                    .as_ref()
+                    .and_then(|m| m.borrow().get(slot).cloned());
+            }
             let v = self.cells.borrow().get(idx)?.borrow().clone();
             return match v {
                 Object::Unbound => None,
@@ -1225,6 +1232,16 @@ impl PyFrame {
         None
     }
 
+    /// The local slot of the cell variable `name` while a comprehension
+    /// compiled in place runs whose variable has the same name: the slot
+    /// holds a value only then.
+    fn comprehension_slot(&self, name: &str) -> Option<usize> {
+        let slot = self.code.varnames.iter().position(|n| n == name)?;
+        let mirror = self.locals_mirror.borrow();
+        let held = mirror.as_ref()?.borrow();
+        (!matches!(held.get(slot)?, Object::Unbound)).then_some(slot)
+    }
+
     /// Write a fast local by name, cell-aware. Returns `false` when
     /// `name` is not a writable fast local of this frame (the caller
     /// stores it in `f_extra_locals` instead).
@@ -1239,6 +1256,12 @@ impl PyFrame {
             .chain(self.code.freevars.iter())
             .position(|n| n == name)
         {
+            if let Some(slot) = self.comprehension_slot(name) {
+                if let Some(m) = self.locals_mirror.borrow().as_ref() {
+                    m.borrow_mut()[slot] = value;
+                }
+                return true;
+            }
             if let Some(cell) = self.cells.borrow().get(idx) {
                 *cell.borrow_mut() = value;
                 return true;
@@ -7711,6 +7734,55 @@ pub fn is_function_slot(name: &str) -> bool {
             | "__defaults__"
             | "__kwdefaults__"
     )
+}
+
+/// `GET_ITER` of a list, a tuple, a dict, or a set at `at`, whose iterator
+/// takes its place and its reference: no count changes, and nothing is
+/// released. `false` for anything else, untouched.
+///
+/// # Safety
+///
+/// `at` is an initialized operand that nothing else borrows.
+#[inline(never)]
+pub(crate) unsafe fn iterate_in_place(at: *mut Object) -> bool {
+    // SAFETY: the caller's contract; each value read out is written back in
+    // its iterator, and no code runs in between.
+    unsafe {
+        let len = match &*at {
+            Object::List(_) | Object::Tuple(_) => 0,
+            Object::Dict(d) => match d.peek() {
+                Some(d) => d.len(),
+                None => return false,
+            },
+            Object::Set(s) => match s.peek() {
+                Some(s) => s.len(),
+                None => return false,
+            },
+            _ => return false,
+        };
+        let it = match at.read() {
+            Object::List(items) => PyIterator::List {
+                items,
+                index: 0,
+                owner: None,
+            },
+            Object::Tuple(items) => PyIterator::Tuple { items, index: 0 },
+            Object::Dict(d) => PyIterator::DictKeys {
+                kind: DictViewKind::Keys,
+                index: 0,
+                dict: Some(d),
+                len,
+                watch: None,
+                reverse: false,
+                owner: None,
+                odict: None,
+            },
+            Object::Set(set) => PyIterator::Set { set, index: 0, len },
+            _ => unreachable!("matched above"),
+        };
+        at.write(Object::Iter(Rc::new(RefCell::new(it))));
+        true
+    }
 }
 
 /// Whether `name` is one of the function type's own fields that no slot
