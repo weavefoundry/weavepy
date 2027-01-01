@@ -81,7 +81,8 @@ impl<const N: usize> NameSlots<N> {
 ///
 /// Append-only: a published name never moves or changes, and the table
 /// never reallocates, so a reader needs only the published length.
-/// Appends happen under the GIL (never in free-threaded mode).
+/// Appends happen under the GIL, or under [`SharedKeys::writer`]'s lock
+/// where there is none.
 pub struct SharedKeys {
     len: AtomicUsize,
     /// One bit per published name's Python hash (`hash & 63`): a clear
@@ -233,6 +234,27 @@ impl SharedKeys {
             DictKey(Object::Str(name.clone())),
             crate::object::py_str_hash(name),
         )
+    }
+
+    /// Publish `name` as the `n`th name, when the table has `n` names, or
+    /// another thread has just published the same one there.
+    fn push_at(&self, n: usize, name: &SharedStr) -> bool {
+        let _writing = Self::writer();
+        match self.get(n) {
+            Some(k) => key_names(k, name),
+            None => self.len() == n && self.push(name).is_some(),
+        }
+    }
+
+    /// The right to append names to a table, which the GIL gives while there
+    /// is one. (One lock for all of them: a class's names come once.)
+    fn writer() -> Option<std::sync::MutexGuard<'static, ()>> {
+        static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        crate::gil::free_threading_enabled().then(|| {
+            WRITER
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        })
     }
 
     /// Remove the `i`th name, closing up the rest: only for a table no
@@ -1109,7 +1131,7 @@ impl SplitValues {
                 return Ok(Some(std::mem::replace(&mut self.values_mut()[i], value)));
             }
             // A new name at the end of the table.
-            if next.is_some() || keys.len() != n || keys.push(name).is_none() {
+            if next.is_some() || !keys.push_at(n, name) {
                 return Err(value);
             }
         }
@@ -1119,10 +1141,7 @@ impl SplitValues {
             // SAFETY: `keys_ptr` is either the block's own reference or
             // `adopted`, both live here; the new strong count is the
             // block's.
-            || unsafe {
-                Rc::increment_strong_count(keys_ptr);
-                Rc::from_raw(keys_ptr)
-            },
+            || unsafe { Rc::clone_shared(&std::mem::ManuallyDrop::new(Rc::from_raw(keys_ptr))) },
             want,
             value,
         );
@@ -1458,6 +1477,18 @@ impl InstDict {
         if let Some(d) = self.get() {
             return d;
         }
+        // (Without the GIL another thread may be storing the first
+        // attribute: it looks for a dictionary under this borrow.)
+        let _none = if crate::gil::free_threading_enabled() {
+            let s = self.split.borrow();
+            if !s.is_empty() {
+                drop(s);
+                return self.materialize();
+            }
+            Some(s)
+        } else {
+            None
+        };
         self.lazy.get_or_init(make)
     }
 
@@ -2235,15 +2266,26 @@ impl crate::types::PyInstance {
     /// store is what this assignment means.
     #[inline]
     pub fn split_store(&self, name: &SharedStr, value: Object) -> Result<Option<Object>, Object> {
-        if self.dict.published().is_some() || crate::gil::free_threading_enabled() {
+        if self.dict.published().is_some() {
             return Err(value);
         }
-        let cls = self.cls_raw();
+        let cls = self.cls_free();
         if cls.native_kind.get() != 0 {
             return Err(value);
         }
         if self.deferred.get() && !value.is_gc_atomic() {
             self.ensure_gc_tracked();
+        }
+        if crate::gil::free_threading_enabled() {
+            let Ok(mut split) = self.dict.split_cell().try_borrow_mut() else {
+                return Err(value);
+            };
+            // (A dictionary is published, and the values move to it, under
+            // this borrow.)
+            if self.dict.published().is_some() {
+                return Err(value);
+            }
+            return split.store(|| cls.shared_keys.share(), name, value);
         }
         // SAFETY: nothing below runs code or reaches this cell again.
         let Some(split) = (unsafe { self.dict.split_cell().peek_mut() }) else {

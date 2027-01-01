@@ -8,6 +8,8 @@ it; this shim yields them one by one and raises any tokenization error
 where CPython does, after the tokens that precede it.
 """
 
+import sys
+
 import _tokenize_core
 
 __all__ = ["TokenizerIter"]
@@ -67,3 +69,25 @@ class TokenizerIter:
                 msg, ("<string>", lineno, offset, text, end_lineno, end_offset)
             )
         raise StopIteration("EOF")
+
+
+if not sys._is_gil_enabled():
+    # Threads that share an iterator take turns, as CPython's do: a step
+    # hands over a line's tokens, and two steps at once would lose some.
+    from _thread import RLock
+
+    def _in_turn(init, step):
+        def __init__(self, readline, /, *, extra_tokens, encoding=None):
+            self._turn = RLock()
+            init(self, readline, extra_tokens=extra_tokens, encoding=encoding)
+
+        def __next__(self):
+            with self._turn:
+                return step(self)
+
+        return __init__, __next__
+
+    TokenizerIter.__init__, TokenizerIter.__next__ = _in_turn(
+        TokenizerIter.__init__, TokenizerIter.__next__
+    )
+    del _in_turn

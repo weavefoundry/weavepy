@@ -24,9 +24,9 @@
 //! through an iterator over both.
 
 use super::{
-    block_starts, builtin_in_line, call_argc, call_start, callee_never_ran, inline_op, kw_names,
-    Cell, CodeConstObjects, CodeObject, FnLayout, InlineSite, IntCC, Interpreter, Item, Lower,
-    Object, OpCode, Place, Plan, PyIterator, Rc, State, Value, FLAGS, INTERP, IS_ENTRIES, IS_KEY,
+    block_starts, call_argc, call_start, callee_never_ran, kw_names, BodyScan, Cell,
+    CodeConstObjects, CodeObject, FnLayout, InlineSite, IntCC, Interpreter, Item, Lower, Object,
+    OpCode, Place, Plan, PyIterator, Rc, State, Value, FLAGS, INTERP, IS_ENTRIES, IS_KEY,
     IS_ROOT_LAST, MARKED, MAX_BODY, NO_LAST, RAISED, S_LAST, S_SW,
 };
 use crate::object::LeafProbe;
@@ -47,6 +47,8 @@ enum Sink {
     Truth { decides: bool, at: usize },
     /// A list, which the consumer then takes in the expression's place.
     Gather(Take),
+    /// `next()`, which the first value ends.
+    First,
 }
 
 /// Which values a consumer's gathering takes: those it would have taken one
@@ -65,6 +67,34 @@ enum Take {
     Number,
     /// Numbers, or natively comparable values of one type (`min`, `max`).
     Ordered,
+}
+
+/// The builtin that takes an expression's values, and its call.
+struct Consumer {
+    sink: Sink,
+    callee: Object,
+    /// Whether its self slot must hold a `str` (`sep.join`).
+    on_str: bool,
+    /// Whether it calls its `key` between the values, which a body that
+    /// calls anything itself must wait for.
+    keyed: bool,
+    at: usize,
+}
+
+/// Whether `op`, after the expression in its consumer's call, loads what
+/// runs no code, so that the body may run before it (and again, after a
+/// call in the body needed its frame: see `crate::ahead_deliver`): a
+/// constant, a local, a `lambda`, or a slot left empty.
+pub(crate) fn loads_late(op: OpCode) -> bool {
+    matches!(
+        op,
+        OpCode::LoadConst
+            | OpCode::LoadSmallInt
+            | OpCode::LoadFast
+            | OpCode::LoadFastBorrow
+            | OpCode::MakeFunction
+            | OpCode::PushNull
+    )
 }
 
 /// The instructions that make a generator expression's function, replaced
@@ -90,9 +120,15 @@ pub(super) struct Shape {
     sink: Sink,
     /// Where a consumer written as a loop goes on, its iterator gone.
     done: usize,
+    /// The instruction that takes the generator: the loop's `FOR_ITER`, or
+    /// the consumer's call.
+    taker: usize,
     /// The consumer called with the expression, and whether its self slot
     /// must hold a `str` (`sep.join`).
     consumer: Option<(Object, bool)>,
+    /// The running frame's locals that the consumer's call loads after the
+    /// expression.
+    loads: Box<[u32]>,
 }
 
 /// What an expression's exits need of its [`Shape`].
@@ -101,6 +137,23 @@ pub(super) struct Site {
     entry: usize,
     yields: usize,
     sink: Sink,
+    taker: usize,
+}
+
+impl Site {
+    /// The instruction that takes the generator.
+    pub(super) fn taker(&self) -> usize {
+        self.taker
+    }
+
+    /// What its generator's activation does for that instruction, one of
+    /// `code`, when it finishes (see [`crate::InlineAct::exhaust_arg`]).
+    pub(super) fn exhausts(&self, code: &CodeObject) -> u32 {
+        match self.sink {
+            Sink::Gather(_) | Sink::First => crate::GEN_AHEAD,
+            _ => code.instructions[self.taker].arg,
+        }
+    }
 }
 
 impl Plan {
@@ -118,6 +171,7 @@ pub(super) fn plan(
     ext: &CodeConstObjects,
     depths: &[i64],
     make: usize,
+    path: &mut Vec<usize>,
     budget: &mut usize,
 ) -> Result<(usize, Region, Plan), &'static str> {
     let ins = &code.instructions;
@@ -137,6 +191,10 @@ pub(super) fn plan(
         || c.varnames.first().is_none_or(|n| &**n != ".0")
     {
         return Err("");
+    }
+    // (Its generator may have to run on under its consumer, see `running`.)
+    if !Interpreter::lean_gen_code_ok(c) {
+        return Err("its generator");
     }
     if !c.cellvars.is_empty() || c.wire.as_ref().is_some_and(|w| w.exec_error.is_some()) {
         return Err("cells");
@@ -181,15 +239,38 @@ pub(super) fn plan(
     // What takes the values.
     let next = call + 1;
     let mut done = next;
+    let mut taker = next;
     let mut consumer = None;
+    let mut keyed = false;
     let sink = if op(next) == Some(OpCode::ForIter) {
         done = crate::frame_jit::for_iter_exit(code, next);
         loop_sink(code, next).ok_or("another loop")?
+    } else if op(next) == Some(OpCode::ListExtend) && arg(next) == 1 {
+        // (A call's or a display's `*(...)`: no one sees its list yet.)
+        Sink::Gather(Take::Any)
+    } else if op(next) == Some(OpCode::PushNull) && op(next + 1) == Some(OpCode::CallEx) {
+        // (`f(*(...))`, which takes the values at once.)
+        taker = next + 1;
+        Sink::Gather(Take::Any)
     } else {
-        let (take, callee, on_str) = consumer_at(code, ext, depths, next, first, depth)?;
-        consumer = Some((callee, on_str));
-        Sink::Gather(take)
+        let c = consumer_at(code, ext, depths, next, first, depth)?;
+        taker = c.at;
+        keyed = c.keyed;
+        consumer = Some((c.callee, c.on_str));
+        c.sink
     };
+    let loads: Box<[u32]> = ins[next..taker]
+        .iter()
+        .filter(|i| matches!(i.op, OpCode::LoadFast | OpCode::LoadFastBorrow))
+        .map(|i| i.arg)
+        .collect();
+    // (`next()`'s whole call goes with the body, in one block, its default
+    // a constant.)
+    if sink == Sink::First
+        && (!loads.is_empty() || block_starts(code, depths)[next..=taker].contains(&true))
+    {
+        return Err("another consumer");
+    }
     // The body.
     let n = c.instructions.len();
     if n > MAX_BODY {
@@ -220,7 +301,11 @@ pub(super) fn plan(
     let mut starts = block_starts(c, &bdepths);
     let never_ran = callee_never_ran(c, bext, &starts);
     let mut yields = None;
+    let mut scan = BodyScan::new(c, bext, &bdepths);
+    path.push(std::ptr::from_ref(c) as usize);
+    *budget -= n;
     let mut pc = entry;
+    let mut result = Ok(());
     while pc < n {
         if starts[pc] && never_ran[pc] {
             pc += 1;
@@ -230,36 +315,41 @@ pub(super) fn plan(
             continue;
         }
         let i = c.instructions[pc];
-        match i.op {
+        let refused = match i.op {
             OpCode::YieldValue => {
                 let after = |k: usize| c.instructions.get(pc + k).map(|i| i.op);
-                if yields.is_some()
-                    || after(1) != Some(OpCode::Resume)
-                    || after(2) != Some(OpCode::PopTop)
-                    || pc + 3 >= n
-                {
-                    return Err("yields");
-                }
+                let plain = yields.is_none()
+                    && after(1) == Some(OpCode::Resume)
+                    && after(2) == Some(OpCode::PopTop)
+                    && pc + 3 < n;
                 yields = Some(pc);
+                (!plain).then_some("yields")
             }
-            OpCode::EndFor => {}
-            OpCode::LoadAttr if crate::property_site(bext, pc) => return Err("a property"),
-            OpCode::BinaryOp | OpCode::CompareOp | OpCode::BinarySubscr
-                if crate::instance_site(bext, pc) =>
-            {
-                return Err("an operator's method")
-            }
-            OpCode::ContainsOp | OpCode::StoreSubscr | OpCode::UnaryOp
-                if crate::dunder_known(bext, pc) =>
-            {
-                return Err("an operator's method")
-            }
-            OpCode::Call if !builtin_in_line(bext, pc, i.arg as usize) => return Err("calls"),
-            OpCode::CallKw | OpCode::LoadSuperAttr | OpCode::LoadSpecial => return Err("calls"),
-            op if !inline_op(op) => return Err(op.name()),
-            _ => {}
+            OpCode::LoadSuperAttr | OpCode::LoadSpecial => Some("calls"),
+            OpCode::Call | OpCode::CallKw if keyed => Some("calls before a key"),
+            op => scan.leaves(pc, false, path, budget).then(|| match op {
+                OpCode::Call | OpCode::CallKw => "calls",
+                op => op.name(),
+            }),
+        };
+        if let Some(why) = refused {
+            result = Err(why);
+            break;
         }
         pc += 1;
+    }
+    path.pop();
+    let BodyScan {
+        inner,
+        need: inner_need,
+        ..
+    } = scan;
+    if keyed && !inner.is_empty() {
+        result = Err("calls before a key");
+    }
+    if let Err(why) = result {
+        *budget += n;
+        return Err(why);
     }
     let yields = yields.ok_or("no yield")?;
     // The body enters past the generator's start, goes on from its yield
@@ -268,7 +358,6 @@ pub(super) fn plan(
         *s = pc == entry
             || (*s && pc > entry && !never_ran[pc] && !(yields + 1..=yields + 2).contains(&pc));
     }
-    *budget -= n;
     let top = bdepths.iter().copied().max().unwrap_or(0).max(0) as usize;
     let nlocals = c.varnames.len();
     Ok((
@@ -290,8 +379,8 @@ pub(super) fn plan(
             kw_map: None,
             nlocals,
             stored: vec![true; nlocals],
-            inner: Vec::new(),
-            need: nlocals + top + 4,
+            inner,
+            need: (nlocals + top + 4).max(inner_need),
             layout: FnLayout {
                 code: 0,
                 closure: 0,
@@ -313,7 +402,9 @@ pub(super) fn plan(
                 yields,
                 sink,
                 done,
+                taker,
                 consumer,
+                loads,
             })),
             parts: None,
         },
@@ -359,9 +450,8 @@ fn loop_sink(code: &CodeObject, pc: usize) -> Option<Sink> {
 }
 
 /// The builtin called with the generator expression at stack slot `slot`
-/// (its function made from `first` on) and the constants loaded from `pc`
-/// on: which values it can take
-/// at once, the callable, and whether its self slot must hold a `str`.
+/// (its function made from `first` on) and what's loaded from `pc` on (see
+/// [`loads_late`]).
 fn consumer_at(
     code: &CodeObject,
     ext: &CodeConstObjects,
@@ -369,10 +459,10 @@ fn consumer_at(
     pc: usize,
     first: usize,
     slot: usize,
-) -> Result<(Take, Object, bool), &'static str> {
+) -> Result<Consumer, &'static str> {
     let ins = &code.instructions;
     let at = (pc..ins.len())
-        .find(|&k| !matches!(ins[k].op, OpCode::LoadConst | OpCode::LoadSmallInt))
+        .find(|&k| !loads_late(ins[k].op))
         .ok_or("no consumer")?;
     let i = ins[at];
     if !matches!(i.op, OpCode::Call | OpCode::CallKw) || i.arg == 0 {
@@ -392,22 +482,82 @@ fn consumer_at(
     if ins[loaded].op == OpCode::LoadMethodAttr && name(loaded) == Some("join") && argc == 1 {
         let empty = Object::Str(crate::shared_value::SharedStr::from(""));
         let join = crate::builtins::lookup_method(&empty, "join").ok_or("no join")?;
-        return Ok((Take::Any, join, true));
+        return Ok(Consumer {
+            sink: Sink::Gather(Take::Any),
+            callee: join,
+            on_str: true,
+            keyed: false,
+            at,
+        });
+    }
+    let by = |sink: Sink, callee: Object| {
+        Ok(Consumer {
+            sink,
+            callee,
+            on_str: false,
+            keyed: false,
+            at,
+        })
+    };
+    // (One that `builtins` doesn't have, as the site has found it.)
+    if argc == 1 && i.op == OpCode::Call {
+        if let Some(t) = crate::call_site_type(ext, at) {
+            if t.flags.is_builtin && t.name == "deque" {
+                return by(Sink::Gather(Take::Any), Object::Type(t));
+            }
+        }
+        if let Some((f, Some(crate::LeafKind::Fast(half)), _)) = crate::call_site_builtin(ext, at) {
+            if crate::stdlib::math::is_fold(half) {
+                return by(Sink::Gather(Take::Number), Object::Builtin(f));
+            }
+        }
     }
     let global = loaded
         .checked_sub(1)
         .filter(|&g| ins[loaded].op == OpCode::PushNull && ins[g].op == OpCode::LoadGlobal);
     let name = global.and_then(name).ok_or("another callee")?;
+    let named = match i.op {
+        OpCode::CallKw => kw_names(code, ext, at).map_or(0, <[Object]>::len),
+        _ => 0,
+    };
+    // (`sum`'s second argument, where it's known.)
+    let start = match ins[pc].op {
+        OpCode::LoadSmallInt => Some(&Object::Int(0)),
+        OpCode::LoadConst => ext.objects.get(ins[pc].arg as usize),
+        _ => None,
+    };
     let take = match (name, argc) {
         ("set" | "frozenset", 1) => Take::Hashed,
         ("dict", 1) => Take::Pair,
-        ("list" | "tuple", 1) | ("sorted", _) => Take::Any,
-        ("sum", 1 | 2) => Take::Number,
-        ("min" | "max", _) => Take::Ordered,
+        ("list" | "tuple", 1) => Take::Any,
+        // (Nothing but the expression by position: `max(g, 0)` compares the
+        // generator itself, and `sorted(g, None)` raises before it runs.)
+        ("sorted" | "min" | "max", _) if argc - named == 1 => {
+            let names = kw_names(code, ext, at).unwrap_or_default();
+            if name == "sorted" {
+                Take::Any
+            } else if names
+                .iter()
+                .any(|n| matches!(n, Object::Str(n) if &**n == "key"))
+            {
+                let callee = builtin_named(name).ok_or("no such builtin")?;
+                return by(Sink::Gather(Take::Any), callee).map(|c| Consumer { keyed: true, ..c });
+            } else {
+                Take::Ordered
+            }
+        }
+        // (A text start raises before the generator runs.)
+        ("sum", 1) => Take::Number,
+        ("sum", 2) if matches!(start, Some(Object::Int(_) | Object::Float(_))) => Take::Number,
+        ("next", 1 | 2) if named == 0 => {
+            return by(Sink::First, builtin_named(name).ok_or("no such builtin")?);
+        }
         _ => return Err("another builtin"),
     };
-    let callee = builtin_named(name).ok_or("no such builtin")?;
-    Ok((take, callee, false))
+    by(
+        Sink::Gather(take),
+        builtin_named(name).ok_or("no such builtin")?,
+    )
 }
 
 /// The function or class `builtins` holds under `name`, if it's one of
@@ -497,6 +647,7 @@ impl<'a> Lower<'a> {
                 entry: g.entry,
                 yields: g.yields,
                 sink: g.sink,
+                taker: g.taker,
             })),
             ctor: None,
         });
@@ -540,6 +691,13 @@ impl<'a> Lower<'a> {
                 self.held.push(f.clone());
             }
         }
+        // (A name not bound raises before the body runs.)
+        for &i in &g.loads {
+            let at = self.local_addr(i);
+            let t = self.tag_at(at);
+            let unbound = (self.b.ins()).icmp_imm(IntCC::Equal, t, i64::from(self.tags.unbound));
+            bad = self.b.ins().bor(bad, unbound);
+        }
         // (A generator's fast step runs none in line: see `step_guard`.)
         if self.is_gen() {
             let sw = self.b.ins().load(ptr, FLAGS, self.st, S_SW);
@@ -578,6 +736,11 @@ impl<'a> Lower<'a> {
             vec![None; plan.nlocals],
         );
 
+        if g.sink == Sink::First {
+            self.genexp_first(pc, g, [first, base, start], [ret, slow], decided, call_last);
+            self.inline_ir += self.b.func.dfg.num_insts() - before;
+            return true;
+        }
         // The body returned, its operand stack empty.
         self.b.switch_to_block(ret);
         let gathers = matches!(g.sink, Sink::Gather(_));
@@ -623,6 +786,86 @@ impl<'a> Lower<'a> {
         self.set_last(pc);
         self.inline_ir += self.b.func.dfg.num_insts() - before;
         true
+    }
+
+    /// What follows the body of an expression that `next()` takes, whose
+    /// `CALL 0` is at `pc`, up to that call's result: after its first value
+    /// (at `decided`), its return, and the guards that refused it (`ends`).
+    fn genexp_first(
+        &mut self,
+        pc: usize,
+        g: &'a Shape,
+        [first, base, start]: [usize; 3],
+        [ret, slow]: [super::Block; 2],
+        decided: Option<(super::Block, usize)>,
+        call_last: Option<usize>,
+    ) {
+        let join = self.b.create_block();
+        let call = self.b.create_block();
+        let loaded = self.code.instructions[pc + 1];
+        let argc = self.code.instructions[g.taker].arg as usize;
+        if let Some((hit, depth)) = decided {
+            self.b.switch_to_block(hit);
+            for s in (base..depth - 1).rev() {
+                let at = self.slot_addr(s);
+                self.release_slot(at);
+            }
+            self.genexp_release(first, base, start, false);
+            let callee = self.slot_addr(start - 2);
+            self.release_slot(callee);
+            self.move_slots(&[(depth - 1, start - 2)], false);
+            self.b.ins().jump(join, &[]);
+        }
+        // Without one: the default, or the iterator at its end, for the
+        // call to raise over.
+        self.b.switch_to_block(ret);
+        self.genexp_release(first, base, start, argc == 1);
+        if argc == 1 {
+            let at = self.slot_addr(start);
+            self.call(h_ended as *const () as usize, &[at], false);
+            self.b.ins().jump(call, &[]);
+        } else {
+            let callee = self.slot_addr(start - 2);
+            self.release_slot(callee);
+            self.vs.clear();
+            self.depth = start - 2;
+            self.push_constant(loaded);
+            self.flush();
+            self.b.ins().jump(join, &[]);
+        }
+        // The generator, made after all.
+        self.b.switch_to_block(slow);
+        self.vs.clear();
+        self.depth = start + 2;
+        self.last_pc = call_last;
+        self.call_site(pc, 0, None);
+        self.b.ins().jump(call, &[]);
+        self.b.switch_to_block(call);
+        self.b.set_cold_block(call);
+        self.vs.clear();
+        self.depth = start + 1;
+        self.set_last(pc);
+        if argc == 2 {
+            self.push_constant(loaded);
+        }
+        self.call_site(g.taker, argc, None);
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(join);
+        self.vs.clear();
+        self.depth = start - 1;
+        self.set_last(g.taker);
+        self.check_released(g.taker + 1);
+        self.skip_to = Some(g.taker);
+    }
+
+    /// What `LOAD_CONST` or `LOAD_SMALL_INT` `i` loads, on the stack.
+    fn push_constant(&mut self, i: weavepy_compiler::Instruction) {
+        if i.op == OpCode::LoadConst {
+            self.push(Item::Const(i.arg));
+        } else {
+            let v = self.b.ins().iconst(types::I64, i64::from(i.arg));
+            self.push(Item::Int(v));
+        }
     }
 
     /// Release a finished body's locals, from slot `first` up to `base`, as
@@ -683,6 +926,15 @@ impl<'a> Lower<'a> {
                     h_gather_ref as *const () as usize
                 };
                 self.append_to(pc, list, helper);
+            }
+            Sink::First => {
+                // (The value owned, atop the stack.)
+                self.flush();
+                let hit = self.b.create_block();
+                let depth = self.depth;
+                self.inl.last_mut().expect("in an inlined body").decided = Some((hit, depth));
+                self.b.ins().jump(hit, &[]);
+                return false;
             }
             Sink::Truth { decides, .. } => {
                 self.truth_of(pc);
@@ -805,6 +1057,18 @@ unsafe extern "C" fn h_gather_new(at: *mut Object, it: *const Object) {
     }
 }
 
+/// Put an iterator at its end in place of a body's code at `at`.
+unsafe extern "C" fn h_ended(at: *mut Object) {
+    let none = Object::Iter(Rc::new(crate::sync::RefCell::new(PyIterator::Range {
+        current: 0,
+        stop: 0,
+        step: 1,
+    })));
+    // SAFETY: the code passes an initialized stack slot; a code object's
+    // release runs no Python code.
+    unsafe { crate::drop_hot(std::mem::replace(&mut *at, none)) };
+}
+
 /// [`super::super::h_list_append_ref`] into a list that a consumer takes at
 /// once: declined once it holds [`GATHER_LIMIT`] values.
 unsafe extern "C" fn h_gather_ref(list: *const Object, value: *const Object, owned: u32) -> u32 {
@@ -892,8 +1156,45 @@ pub(super) unsafe fn leave(
             base.add(site.base + depth).write(Object::None);
             depth += 1;
         }
-        let interp = &*st.interp;
-        let running = &*st.frame;
+        let mut boxed = frame_of(&*st.interp, &*st.frame, base, site, g, depth, pc);
+        boxed.sent_consumed = true;
+        if status == RAISED {
+            if let Some(e) = st.err.take() {
+                boxed.set_step_err(e);
+            }
+        }
+        let gen = Interpreter::suspended_generator(&site.code, boxed);
+        hand_over(at, g, gen);
+        st.len = site.start + 1;
+        st.pc = site.call_pc + 1;
+        st.last = site.call_pc;
+        if status == MARKED {
+            MARKED
+        } else {
+            INTERP
+        }
+    }
+}
+
+/// The frame of the generator of the expression whose body runs at `site`,
+/// `running` its maker's: its locals and its `depth` operands moved from the
+/// stack at `base`, the next instruction `pc`.
+///
+/// # Safety
+///
+/// As [`leave`]'s.
+#[allow(clippy::unnecessary_box_returns)] // (Its storage is the pool's.)
+unsafe fn frame_of(
+    interp: &Interpreter,
+    running: &crate::Frame,
+    base: *mut Object,
+    site: &InlineSite,
+    g: &Site,
+    depth: usize,
+    pc: usize,
+) -> Box<crate::Frame> {
+    // SAFETY: the caller's contract.
+    unsafe {
         let code = &site.code;
         let cells = if g.cells.is_empty() {
             crate::cells::Cells::none().clone()
@@ -926,15 +1227,26 @@ pub(super) unsafe fn leave(
             frame.stack.push(base.add(site.base + i).read());
         }
         frame.pc = pc as u32;
-        frame.sent_consumed = true;
-        if status == RAISED {
-            if let Some(e) = st.err.take() {
-                frame.set_step_err(e);
-            }
-        }
-        let gen = Interpreter::suspended_generator(code, Box::write(boxed, frame));
+        Box::write(boxed, frame)
+    }
+}
+
+/// Put `gen`, the generator of the expression, where its body ran from, at
+/// `at`, for what takes it: after what the body gathered, if it did.
+///
+/// # Safety
+///
+/// `at` is the body's initialized first slot, which holds its code, or the
+/// list it gathers into.
+unsafe fn hand_over(at: *mut Object, g: &Site, gen: Object) {
+    // SAFETY: the caller's contract.
+    unsafe {
         match g.sink {
-            Sink::Gather(_) => {
+            Sink::Gather(_) | Sink::First => {
+                if g.sink == Sink::First {
+                    let none = Object::new_list(Vec::new());
+                    crate::drop_hot(std::mem::replace(&mut *at, none));
+                }
                 let taken = at.read();
                 crate::gc_trace::track(&taken);
                 let Object::List(items) = taken else {
@@ -962,13 +1274,63 @@ pub(super) unsafe fn leave(
             }
             _ => crate::drop_hot(std::mem::replace(&mut *at, gen)),
         }
-        st.len = site.start + 1;
-        st.pc = site.call_pc + 1;
-        st.last = site.call_pc;
-        if status == MARKED {
-            MARKED
-        } else {
-            INTERP
+    }
+}
+
+/// The generator of the expression whose body runs at `site`, `caller` its
+/// maker's frame, for a call in the body that needs its frame: running, at
+/// the instruction `pc` with `depth` operands, in place for the instruction
+/// that takes it ([`Site::taker`]). Its frame is the activation's.
+///
+/// # Safety
+///
+/// As [`leave`]'s, `base` the stack's first slot.
+pub(super) unsafe fn running(
+    interp: &Interpreter,
+    caller: &crate::Frame,
+    base: *mut Object,
+    site: &InlineSite,
+    g: &Site,
+    depth: usize,
+    pc: usize,
+) -> (Rc<crate::object::PyGenerator>, Box<crate::Frame>) {
+    // SAFETY: the caller's contract; the generator is new, so nothing else
+    // looks at its state.
+    unsafe {
+        let boxed = frame_of(interp, caller, base, site, g, depth, pc);
+        let made = Interpreter::suspended_generator(&site.code, boxed);
+        let Object::Generator(gen) = &made else {
+            unreachable!("just made");
+        };
+        let gen = gen.clone();
+        let crate::object::GeneratorState::Suspended(mut boxed) = std::mem::replace(
+            &mut *gen.state_run().as_ptr(),
+            crate::object::GeneratorState::Running,
+        ) else {
+            unreachable!("just made");
+        };
+        boxed.gen_first_resume = false;
+        hand_over(base.add(site.start), g, made);
+        (gen, boxed)
+    }
+}
+
+/// Give `v`, which the generator of an expression yielded for a consumer
+/// that its body gathered for (see [`running`]), to the consumer: after what
+/// was gathered, in `l`.
+pub(crate) fn gathered(l: &crate::object::PyLazyIter, v: Object) {
+    // SAFETY: nothing here runs code; the list is the body's own.
+    unsafe {
+        if let Some(crate::object::LazyIterKind::Chain {
+            active: Some(Object::Iter(it)),
+            ..
+        }) = l.state.peek()
+        {
+            if let Some(PyIterator::List { items, .. }) = it.peek() {
+                if let Some(items) = items.peek_mut() {
+                    items.push(v);
+                }
+            }
         }
     }
 }

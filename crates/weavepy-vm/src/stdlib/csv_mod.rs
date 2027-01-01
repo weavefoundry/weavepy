@@ -784,12 +784,15 @@ impl Parser {
         }
     }
 
-    fn add_char(&mut self, c: char) -> Result<(), RuntimeError> {
+    #[cold]
+    fn over_limit() -> RuntimeError {
         let limit = FIELD_LIMIT.load(Ordering::Relaxed);
-        if self.field_len >= limit {
-            return Err(csv_error(format!(
-                "field larger than field limit ({limit})"
-            )));
+        csv_error(format!("field larger than field limit ({limit})"))
+    }
+
+    fn add_char(&mut self, c: char) -> Result<(), RuntimeError> {
+        if self.field_len >= FIELD_LIMIT.load(Ordering::Relaxed) {
+            return Err(Self::over_limit());
         }
         self.field.push(c);
         self.field_len += 1;
@@ -816,9 +819,8 @@ impl Parser {
     /// How many bytes at the front of `rest` are ordinary characters of the
     /// field being read, which go into it as they are: up to the next
     /// character the current state gives a meaning to. Zero when the state
-    /// isn't inside a field, when the dialect's own characters aren't ASCII
-    /// (the scan is by byte), or when the run would pass the field limit
-    /// (the character-at-a-time path raises that at the right place).
+    /// isn't inside a field or when the dialect's own characters aren't ASCII
+    /// (the scan is by byte).
     fn plain_run(&self, rest: &[u8]) -> usize {
         let ascii = |c: char| c.is_ascii().then_some(c as u8);
         let escape = match self.cfg.escapechar {
@@ -860,20 +862,20 @@ impl Parser {
     }
 
     /// Take the `run` of ordinary characters [`Parser::plain_run`] found
-    /// into the field. `false`, with nothing taken, when that would pass the
-    /// field limit.
-    fn add_run(&mut self, run: &str) -> bool {
+    /// into the field. An error when that would pass the field limit, as the
+    /// first character past it would raise.
+    fn add_run(&mut self, run: &str) -> Result<(), RuntimeError> {
         let chars = if run.is_ascii() {
             run.len()
         } else {
             run.chars().count()
         } as i64;
         if self.field_len + chars > FIELD_LIMIT.load(Ordering::Relaxed) {
-            return false;
+            return Err(Self::over_limit());
         }
         self.field.push_str(run);
         self.field_len += chars;
-        true
+        Ok(())
     }
 
     /// Run one line through the machine, then its end-of-line marker.
@@ -883,7 +885,8 @@ impl Parser {
         let mut at = 0;
         while at < line.len() {
             let run = self.plain_run(&line.as_bytes()[at..]);
-            if run > 0 && self.add_run(&line[at..at + run]) {
+            if run > 0 {
+                self.add_run(&line[at..at + run])?;
                 at += run;
                 continue;
             }
@@ -1222,7 +1225,9 @@ fn reader_iternext(args: &[Object]) -> Result<Object, RuntimeError> {
         // `next(reader)` from inside the input iterator that completes
         // therefore makes the outer call see NULL and raise (gh-145105).
         set_reader_value(&inst, &keys.fields_live, Object::Bool(true));
+        let id = Rc::as_ptr(&inst) as usize;
         loop {
+            READ_HERE.with(|r| r.set(0));
             match interp.iter_next_object(input_iter.clone())? {
                 None => {
                     if p.field_len != 0 || p.state == St::InQuotedField {
@@ -1248,7 +1253,14 @@ fn reader_iternext(args: &[Object]) -> Result<Object, RuntimeError> {
                     };
                     {
                         let mut d = inst.dict_cell().borrow_mut();
-                        if !matches!(d.get(&keys.fields_live), Some(Object::Bool(true))) {
+                        // (Without the GIL, a record another thread read in
+                        // the meantime is no concern of this one's.)
+                        let advanced = if crate::gil::free_threading_enabled() {
+                            READ_HERE.with(std::cell::Cell::get) == id
+                        } else {
+                            !matches!(d.get(&keys.fields_live), Some(Object::Bool(true)))
+                        };
+                        if advanced {
                             return Err(csv_error("iterator has already advanced the reader"));
                         }
                         // (Updated in place: the key is there after the
@@ -1271,8 +1283,15 @@ fn reader_iternext(args: &[Object]) -> Result<Object, RuntimeError> {
             }
         }
         set_reader_value(&inst, &keys.fields_live, Object::Bool(false));
+        READ_HERE.with(|r| r.set(id));
         Ok(Object::new_list(std::mem::take(&mut p.fields)))
     })
+}
+
+thread_local! {
+    /// The reader (its address) whose record the full parser last finished
+    /// on this thread, 0 from where another asks its source for a line.
+    static READ_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The reader's `__next__` leaf half: a line that is one whole record,

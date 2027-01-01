@@ -68,6 +68,8 @@
 //! up as `gc_refs > 0`, so the cycle survives one more
 //! generation than it strictly has to).
 
+mod nursery;
+
 use crate::fasthash::ObjectIdHasher;
 use crate::shared_value::ThinArc;
 
@@ -148,6 +150,13 @@ impl GcSlot {
     #[inline]
     fn set(&self, slot: u32) {
         self.0.set(slot);
+    }
+
+    /// Say that the object is held at `slot`, unless it is held somewhere:
+    /// whether it was nowhere.
+    #[inline]
+    fn claim(&self, slot: u32) -> bool {
+        self.0.replace_if(NO_SLOT, slot)
     }
 
     /// Whether the object has a registry entry.
@@ -250,6 +259,27 @@ mod mark {
         }
     }
 
+    /// Mark the object as `v` and add `handles` to its weak count, unless it
+    /// has a mark, which another thread could be giving it: whether this did.
+    ///
+    /// # Safety
+    ///
+    /// As [`set`].
+    pub(super) unsafe fn claim(word: *const AtomicUsize, v: u32, handles: usize) -> bool {
+        debug_assert!(v < 2 * super::TEMP_BIT);
+        // SAFETY: per the caller.
+        let count = unsafe { &*word };
+        let mut w = count.load(Ordering::Relaxed);
+        while w >> SHIFT == 0 {
+            let new = (w + handles) | (v as usize + 1) << SHIFT;
+            match count.compare_exchange_weak(w, new, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(now) => w = now,
+            }
+        }
+        false
+    }
+
     /// Change the object's mark `from` one value `to` another.
     ///
     /// # Safety
@@ -301,9 +331,11 @@ mod mark {
 }
 
 /// The marks (see [`mark`]) of the newborn containers: list `l`'s member at
-/// `pos` is marked `NEWBORN + l * NEWBORN_ROOM + pos`. Registry slots stay
-/// below.
+/// `pos` is marked `NEWBORN + l * NEWBORN_ROOM + pos`.
 const NEWBORN: u32 = TEMP_BIT - N_NEWBORN * NEWBORN_ROOM;
+/// The marks of the containers on the lists of [`nursery`]'s, two lists to
+/// each, are those from here to [`NEWBORN`]. Registry slots stay below.
+const NURSED: u32 = NEWBORN - 2 * nursery::NURSERIES * NEWBORN_ROOM;
 /// How many of a newborn list's members have marks. (A list holds fewer: it
 /// is handed on at [`DEFERRED_CAP`] or [`YOUNG_CAP`], unless a sweep finds
 /// it borrowed. Those past this many are found by a search.)
@@ -394,8 +426,10 @@ impl Newborn {
     unsafe fn settle(self, items: &mut Vec<Self>, list: u32) -> bool {
         let pos = items.len() as u32;
         // (Marks are set by one thread at a time: with counts shared, one
-        // could be registering the container.)
-        let marked = pos < NEWBORN_ROOM && crate::rc::refcounts_biased();
+        // could be registering the container. Threads without the GIL stand
+        // still here.)
+        let marked = pos < NEWBORN_ROOM
+            && (crate::rc::refcounts_biased() || crate::gil::free_threading_enabled());
         if marked {
             // SAFETY: per the caller; the bias holds.
             unsafe { mark::set(self.weak_word(), NEWBORN + list * NEWBORN_ROOM + pos) };
@@ -413,8 +447,9 @@ impl Newborn {
             // SAFETY: the member's handle keeps its allocation.
             unsafe {
                 if let Some(m) = mark::get(word) {
-                    if let Some((_, from)) = Self::decode(m) {
-                        mark::change(word, m, m - from as u32 + pos as u32);
+                    if (NURSED..TEMP_BIT).contains(&m) {
+                        let from = (m - NURSED) % NEWBORN_ROOM;
+                        mark::change(word, m, m - from + pos as u32);
                     }
                 }
             }
@@ -429,7 +464,7 @@ impl Newborn {
         // SAFETY: the handle keeps the allocation.
         unsafe {
             // (Another mark is the registry's.)
-            if mark::get(word).is_some_and(|m| Self::decode(m).is_some()) {
+            if mark::get(word).is_some_and(|m| (NURSED..TEMP_BIT).contains(&m)) {
                 mark::clear(word);
             }
         }
@@ -765,20 +800,22 @@ impl<T: YoungKind> YoungSet<T> {
         Self(Vec::new())
     }
 
-    /// Take the member at `pos` out, the set's last member moving there.
+    /// Take the member whose [`GcSlot`] holds `slot` out, the set's last
+    /// member moving there.
     ///
     /// # Safety
     ///
-    /// `pos` holds a member, under the cell.
+    /// `slot` is a member's, under the cell.
     #[inline(always)]
-    unsafe fn remove_at(&mut self, pos: usize) {
+    unsafe fn remove_at(&mut self, slot: u32) {
+        let pos = (slot & nursery::PLACE) as usize;
         // SAFETY: the caller's contract; the moved member is live (see
         // [`YoungSet`]).
         unsafe {
             (*self.0[pos]).young_slot().set(NO_SLOT);
             self.0.swap_remove(pos);
             if let Some(&moved) = self.0.get(pos) {
-                (*moved).young_slot().set(YOUNG_BIT | pos as u32);
+                (*moved).young_slot().set(slot);
             }
         }
     }
@@ -923,7 +960,7 @@ impl Registry {
         }
         // SAFETY: `obj` keeps its allocation.
         let v = unsafe { mark::get(weak_count_word(obj)?) }?;
-        (v < NEWBORN).then_some(v)
+        (v < NURSED).then_some(v)
     }
 
     /// Add `obj` to list `gen` in a fresh slot.
@@ -939,7 +976,7 @@ impl Registry {
         } else {
             let slot = u32::try_from(self.slab.len()).expect("collector registry overflow");
             // (The marks from there on are the newborn containers'.)
-            assert!(slot < NEWBORN, "collector registry overflow");
+            assert!(slot < NURSED, "collector registry overflow");
             self.slab.push(entry);
             slot
         };
@@ -1230,6 +1267,7 @@ impl GcState {
             // A peer may have vanished mid-collection with this set.
             (*this).collecting.store(false, Ordering::Release);
             (*this).observed_span.store(false, Ordering::Release);
+            nursery::reinit_after_fork_in_child();
         }
     }
 
@@ -1302,21 +1340,32 @@ impl GcState {
     /// Put a newborn object in its young set (see [`YoungSet`]), unless the
     /// collector already holds it. `false` leaves it to eager registration.
     #[inline]
-    fn nurse_own<T: YoungKind>(&self, set: &RefCell<YoungSet<T>>, obj: &crate::Rc<T>) -> bool {
+    fn nurse_own<T: YoungKind + nursery::Nursed>(
+        &self,
+        set: &RefCell<YoungSet<T>>,
+        obj: &crate::Rc<T>,
+    ) -> bool {
         self.nurse_ref(set, obj)
     }
 
     /// [`Self::nurse_own`] given the object itself (alive, in an `Rc`).
     #[inline(always)]
-    fn nurse_ref<T: YoungKind>(&self, set: &RefCell<YoungSet<T>>, obj: &T) -> bool {
+    fn nurse_ref<T: YoungKind + nursery::Nursed>(
+        &self,
+        set: &RefCell<YoungSet<T>>,
+        obj: &T,
+    ) -> bool {
         // SAFETY: nothing below runs code while the set is borrowed.
         let Some(young) = (unsafe { set.peek_mut() }) else {
             // A flush is walking the set, or cells are shared.
-            return false;
+            return crate::gil::free_threading_enabled() && self.nurse_free(obj);
         };
         let slot = obj.young_slot();
         if slot.get() != NO_SLOT {
             return true;
+        }
+        if young.0.len() > nursery::PLACE as usize {
+            return false;
         }
         slot.set(YOUNG_BIT | young.0.len() as u32);
         young.0.push(std::ptr::from_ref(obj));
@@ -1359,6 +1408,9 @@ impl GcState {
                     return Some(pos + 1 >= limit);
                 }
             }
+        }
+        if crate::gil::free_threading_enabled() {
+            return self.adopt_free(counts, kind, list != YOUNG);
         }
         self.adopt_slow(counts, kind, list, limit)
     }
@@ -1404,6 +1456,9 @@ impl GcState {
         let Some(over) = self.adopt(counts, kind, YOUNG, YOUNG_CAP) else {
             return false;
         };
+        if crate::gil::free_threading_enabled() {
+            return true;
+        }
         self.note_gen0_alloc();
         if over {
             self.flush_young();
@@ -1419,6 +1474,10 @@ impl GcState {
         let word = counts.wrapping_add(1);
         // SAFETY: `obj` keeps its allocation.
         let place = || unsafe { mark::get(word) }.map(Newborn::decode);
+        // SAFETY: as above.
+        if unsafe { Self::leave_container_nursery(word) } {
+            return;
+        }
         let (list, taken) = match place() {
             // (Registered.)
             Some(None) => return,
@@ -1469,22 +1528,28 @@ impl GcState {
     /// `obj`, a member of its young set `set` that is dying or leaving, is
     /// taken out: it no longer counts toward the young collection.
     #[inline]
-    fn young_leave<T: YoungKind>(&self, set: &RefCell<YoungSet<T>>, obj: *const T) {
+    fn young_leave<T: YoungKind + nursery::Nursed>(
+        &self,
+        set: &RefCell<YoungSet<T>>,
+        obj: *const T,
+    ) {
         // SAFETY: `obj` is live (it's dying at most: see `YoungSet`), and
         // nothing below runs code while the set is borrowed.
         unsafe {
             match set.peek_mut() {
                 Some(young) => {
-                    let s = (*obj).young_slot().get();
-                    young.remove_at((s & !YOUNG_BIT) as usize);
+                    young.remove_at((*obj).young_slot().get());
                 }
                 None => {
+                    if let Some(n) = nursery::of_slot((*obj).young_slot().get()) {
+                        Self::leave_nursery(obj, n);
+                        return;
+                    }
                     // (Shared cells: a flush on another thread may have
                     // taken it meanwhile.)
                     let mut young = set.borrow_mut();
                     if (*obj).young_slot().is_young() {
-                        let s = (*obj).young_slot().get();
-                        young.remove_at((s & !YOUNG_BIT) as usize);
+                        young.remove_at((*obj).young_slot().get());
                     }
                 }
             }
@@ -1529,6 +1594,7 @@ impl GcState {
 
     /// Register the young objects still alive with the collector.
     fn flush_young(&self) {
+        self.empty_nurseries();
         self.flush_own(
             &self.young_fns,
             |f| {
@@ -1594,15 +1660,16 @@ impl GcState {
         let own = self.young.try_borrow().map_or(0, |y| y.0.len())
             + self.young_fns.try_borrow().map_or(0, |y| y.0.len())
             + self.young_gens.try_borrow().map_or(0, |y| y.0.len());
-        own + self.newborn[YOUNG as usize]
-            .try_borrow_mut()
-            .map_or(0, |mut items| {
-                // (With the bias held, the dead have left.)
-                if !crate::rc::refcounts_biased() {
-                    Newborn::drop_dead(&mut items);
-                }
-                items.len()
-            })
+        own + self.nurseries_live()
+            + self.newborn[YOUNG as usize]
+                .try_borrow_mut()
+                .map_or(0, |mut items| {
+                    // (With the bias held, the dead have left.)
+                    if !crate::rc::refcounts_biased() {
+                        Newborn::drop_dead(&mut items);
+                    }
+                    items.len()
+                })
     }
 
     /// Whether `obj` is in a young set.
@@ -1615,7 +1682,9 @@ impl GcState {
         };
         // SAFETY: `obj` keeps its allocation.
         match unsafe { mark::get(counts.wrapping_add(1)) } {
-            Some(m) => Newborn::decode(m).is_some_and(|(list, _)| list == YOUNG),
+            Some(m) => {
+                Newborn::decode(m).is_some_and(|(list, _)| list == YOUNG) || nursery::is_lively(m)
+            }
             // (One that was put there with no mark.)
             None => self.newborn[YOUNG as usize]
                 .try_borrow()
@@ -1686,6 +1755,10 @@ impl GcState {
     /// as they accumulate must not register every young object with them
     /// (a collection, or a reflective API, flushes them itself).
     fn sweep_deferred_from(&self, promote_all: bool, old: bool) {
+        // (What they hold may not change, nor die, meanwhile.)
+        let Some(_world) = crate::world::stop(crate::world::A_WHILE) else {
+            return;
+        };
         let mut promote: Vec<WeakObject> = Vec::new();
         {
             let (Ok(mut deferred), Ok(mut aged)) = (
@@ -1792,7 +1865,9 @@ impl GcState {
                 return false;
             };
             // SAFETY: `obj` is alive.
-            unsafe { self.enter(&mut reg, weak) };
+            if !unsafe { self.enter(&mut reg, weak) } {
+                return false;
+            }
         }
         serial_add(&self.tracked_count, 1);
         serial_add(&self.tracked_version, 1);
@@ -1805,7 +1880,7 @@ impl GcState {
     /// # Safety
     ///
     /// The object must be alive.
-    unsafe fn enter(&self, reg: &mut Registry, weak: WeakObject) -> u32 {
+    unsafe fn enter(&self, reg: &mut Registry, weak: WeakObject) -> bool {
         // (Pointers: the field lives in the object, not the handle, which
         // moves into the registry below.)
         // SAFETY: alive, per the caller.
@@ -1836,13 +1911,46 @@ impl GcState {
             _ => {}
         }
         let slot = reg.insert(weak, 0, flags);
+        if crate::gil::free_threading_enabled() {
+            // (Another thread may be putting it in its nursery.)
+            let first = match own {
+                // SAFETY: as below.
+                Some(cell) => unsafe { (*cell).claim(slot) },
+                // SAFETY: as below.
+                None => unsafe { mark::claim(word, slot, 0) },
+            };
+            if !first {
+                reg.unlink(slot);
+                drop(reg.release(slot));
+            }
+            return first;
+        }
         match own {
             // SAFETY: the object is alive, per the caller.
             Some(cell) => unsafe { (*cell).set(slot) },
             // SAFETY: the entry's handle keeps the allocation.
             None => unsafe { mark::set(word, slot) },
         }
-        slot
+        true
+    }
+
+    /// Register the objects `weaks` names, which are alive, under one
+    /// registry borrow: how many weren't yet.
+    fn enter_all(&self, weaks: Vec<WeakObject>) -> usize {
+        if weaks.is_empty() {
+            return 0;
+        }
+        let mut added = 0;
+        {
+            let mut reg = self.reg.borrow_mut();
+            for weak in weaks {
+                // SAFETY: the caller's.
+                added += usize::from(unsafe { self.enter(&mut reg, weak) });
+            }
+        }
+        serial_add(&self.tracked_count, added);
+        serial_add(&self.tracked_version, 1);
+        added
     }
 
     /// Register the young lists and dicts still alive under one registry
@@ -2463,6 +2571,7 @@ impl GcState {
     /// full sweep. The re-entrancy guard still applies — a collection
     /// triggered from inside a collection is a no-op.
     pub fn collect(&self, upto: usize) -> usize {
+        crate::free_loop::forget();
         // (Someone wants garbage found: the automatic pace starts over.)
         self.idle_collections.store(0, Ordering::Relaxed);
         self.collect_impl(upto, true)
@@ -2501,6 +2610,10 @@ impl GcState {
     /// *without* the destructive teardown of a real collection. See
     /// [`Self::collect_generation`]'s `weakref_only` discussion.
     pub fn fire_dead_weakrefs(&self) {
+        let mut world = crate::world::stop(crate::world::A_WHILE);
+        if world.is_none() {
+            return;
+        }
         self.flush_young();
         self.sweep_deferred_from(false, true);
         if self
@@ -2510,7 +2623,7 @@ impl GcState {
         {
             return;
         }
-        self.collect_generation(N_GENERATIONS - 1, true);
+        self.collect_generation(N_GENERATIONS - 1, true, &mut world);
         self.collecting.store(false, Ordering::Release);
     }
 
@@ -2532,6 +2645,21 @@ impl GcState {
     ///   pass (leftover garbage waits for the next trigger), keeping the
     ///   per-allocation cost flat.
     fn collect_impl(&self, upto: usize, exact: bool) -> usize {
+        // No other thread may move a reference meanwhile.
+        let patience = if exact {
+            crate::world::LONG
+        } else {
+            crate::world::A_WHILE
+        };
+        let Some(world) = crate::world::stop(patience) else {
+            // (The count starts over, for the next to come as late.)
+            let mut counts = self.counts.borrow_mut();
+            counts[0] = 0;
+            self.sync_gen0_gauge(0, None);
+            return 0;
+        };
+        let mut world = Some(world);
+        crate::types::drop_old_tables();
         self.old_deaths.store(0, Ordering::Relaxed);
         // Promote any deferred container that can now anchor a cycle, so
         // the mark phase sees the whole candidate population (the old
@@ -2566,7 +2694,14 @@ impl GcState {
         let oldest = self.oldest();
         let mut collected = 0usize;
         for _ in 0..passes {
-            let n = self.collect_generation(gen, false);
+            // (What a pass releases runs beside the other threads.)
+            if world.is_none() {
+                world = crate::world::stop(patience);
+                if world.is_none() {
+                    break;
+                }
+            }
+            let n = self.collect_generation(gen, false, &mut world);
             collected += n;
             if n == 0 {
                 break;
@@ -2615,17 +2750,30 @@ impl GcState {
     /// blocking `Thread.join` to fire a dead `ThreadPoolExecutor`'s
     /// `weakref_cb` without the destructive teardown of a full collection
     /// (RFC 0040: `test_shutdown`).
-    fn collect_generation(&self, gen: usize, weakref_only: bool) -> usize {
+    ///
+    /// `world` is what keeps the other threads still, given up once nothing
+    /// more of theirs is looked at.
+    fn collect_generation(
+        &self,
+        gen: usize,
+        weakref_only: bool,
+        world: &mut Option<crate::world::Stopped>,
+    ) -> usize {
         let Some(hooks) = c_hooks() else {
-            return self.collect_candidates(gen, weakref_only);
+            return self.collect_candidates(gen, weakref_only, world);
         };
         let mut collected = 0;
-        (hooks.scope)(&mut || collected = self.collect_candidates(gen, weakref_only));
+        (hooks.scope)(&mut || collected = self.collect_candidates(gen, weakref_only, world));
         collected
     }
 
     /// [`Self::collect_generation`], with C's code able to run.
-    fn collect_candidates(&self, gen: usize, weakref_only: bool) -> usize {
+    fn collect_candidates(
+        &self,
+        gen: usize,
+        weakref_only: bool,
+        world: &mut Option<crate::world::Stopped>,
+    ) -> usize {
         let gen = gen.min(N_GENERATIONS - 1);
         // Phase 1: the live entries of this generation and the younger ones
         // are the candidates. Entries whose object died are dropped on the
@@ -2949,6 +3097,7 @@ impl GcState {
                 reg.entry(slot).set(F_CAND | F_REACHED, false);
             }
             drop(reg);
+            *world = None;
             queue_weakref_callbacks(weakref_callbacks, |_| false);
             drop(unreachable);
             return 0;
@@ -3036,8 +3185,10 @@ impl GcState {
                 })
                 .count();
         // The clears below release objects, whose removal from the registry
-        // must find it free.
+        // must find it free. (No other thread can reach what is cleared:
+        // the weak references to it are gone.)
         drop(reg);
+        *world = None;
 
         // Break the cycles by clearing the reclaimed objects' fields — or,
         // under `gc.DEBUG_SAVEALL`, park them in `gc.garbage` intact.
@@ -3370,7 +3521,7 @@ impl Visit for Tally<'_> {
             // Any other kind: its mark answers.
             let mark = marked_as(child);
             if let Some(v) = mark {
-                if v & TEMP_BIT != 0 || (v < NEWBORN && self.nodes.holds(self.reg.entry(v))) {
+                if v & TEMP_BIT != 0 || (v < NURSED && self.nodes.holds(self.reg.entry(v))) {
                     self.tally(v);
                     return;
                 }
@@ -3551,7 +3702,7 @@ impl<'a> Finder<'a> {
         }
         let v = marked_as(child)?;
         // (A newborn container isn't registered, but can be a temporary.)
-        if v & TEMP_BIT != 0 || (v < NEWBORN && self.nodes.holds(self.reg.entry(v))) {
+        if v & TEMP_BIT != 0 || (v < NURSED && self.nodes.holds(self.reg.entry(v))) {
             return Some(v);
         }
         if !self.registered_temp.get() {
@@ -4808,13 +4959,46 @@ pub(crate) unsafe fn let_go(word: &AtomicUsize) -> usize {
     let gone = if (NEWBORN..TEMP_BIT).contains(&m) {
         unsafe { GC_STATE.give_up_newborn(word, m) }
     } else {
-        m < NEWBORN && GC_STATE.give_up_entry(word, m)
+        m < NURSED && GC_STATE.give_up_entry(word, m)
     };
     if !gone {
         return w;
     }
     // (The mark goes, and the count of the handle that was there.)
     (w & u32::MAX as usize) - 1
+}
+
+/// [`let_go`] while counts are shared.
+///
+/// # Safety
+///
+/// `word` is the weak count of an allocation whose last strong owner has let
+/// go of it, and released what it held, but not yet the owners' weak
+/// reference.
+pub(crate) unsafe fn let_go_shared(word: &AtomicUsize) {
+    // SAFETY: per the caller.
+    unsafe {
+        if GcState::leave_container_nursery(word) {
+            return;
+        }
+        let place = || mark::get(word).and_then(Newborn::decode);
+        let Some((list, _)) = place() else { return };
+        let Ok(mut items) = GC_STATE.newborn[list as usize].try_borrow_mut() else {
+            return;
+        };
+        let Some((_, pos)) = place().filter(|p| p.0 == list) else {
+            return;
+        };
+        let gone = Newborn::take_out(&mut items, pos);
+        drop(items);
+        drop(gone.into_weak());
+    }
+}
+
+/// Every other thread has ended, and the calling one goes on with the GIL:
+/// what is young is where that has it.
+pub(crate) fn threads_are_gone() {
+    GC_STATE.empty_all();
 }
 
 /// [`track`] for a fresh list, dict or set its builder knows holds only

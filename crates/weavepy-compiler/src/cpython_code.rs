@@ -675,51 +675,83 @@ pub struct CpythonCode {
 /// it depends only on the (immutable-after-compile) code object — but
 /// hot paths (`f_lasti`, `co_lines()` in trace functions) call it per
 /// event, and a full re-encode of a large code object costs
-/// milliseconds. Interior-mutable under the same GIL invariant as
-/// [`crate::bytecode::CacheSlot`] so the fill can happen through a
-/// shared `&CodeObject` (`Arc<CodeObject>` crosses thread boundaries).
+/// milliseconds. Filled through a shared `&CodeObject`, which several
+/// threads may do at once when they run without the GIL.
 ///
 /// Most code objects are only ever asked where an instruction is
 /// ([`CodeObject::cpython_lasti`]: every traceback, and every event of a
 /// `sys.monitoring` tool), so that is kept by itself.
 #[derive(Default)]
 pub struct CpCache {
-    inner: std::cell::UnsafeCell<Option<Box<Cached>>>,
+    /// A `Box<Cached>`'s pointer once anything was asked, null before (one
+    /// word: most code objects are never asked).
+    inner: std::sync::atomic::AtomicPtr<Cached>,
 }
 
 #[derive(Default)]
 struct Cached {
-    whole: Option<std::sync::Arc<CpythonCode>>,
+    whole: std::sync::OnceLock<std::sync::Arc<CpythonCode>>,
     /// Per instruction the code unit of its opcode, above the number of
     /// `EXTENDED_ARG`s before it ([`EXT_BITS`]); then the number of units.
-    places: Option<Box<[u32]>>,
+    places: std::sync::OnceLock<Box<[u32]>>,
 }
 
 const EXT_BITS: u32 = 2;
 
-// SAFETY: all reads/writes happen under the VM's GIL invariant — see
-// `CacheSlot` in bytecode.rs for the full justification.
-unsafe impl Send for CpCache {}
-unsafe impl Sync for CpCache {}
-
 impl CpCache {
+    #[inline]
+    fn cached(&self) -> &Cached {
+        let p = self.inner.load(std::sync::atomic::Ordering::Acquire);
+        if p.is_null() {
+            return self.make();
+        }
+        // SAFETY: a box that `make` leaked, which lives until `self` drops.
+        unsafe { &*p }
+    }
+
+    #[cold]
+    fn make(&self) -> &Cached {
+        use std::sync::atomic::Ordering;
+        let new = Box::into_raw(Box::<Cached>::default());
+        let first = self.inner.compare_exchange(
+            std::ptr::null_mut(),
+            new,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        // SAFETY: `new` is a box of our own, which no other thread has seen
+        // if it wasn't stored; what was stored lives until `self` drops.
+        unsafe {
+            match first {
+                Ok(_) => &*new,
+                Err(theirs) => {
+                    drop(Box::from_raw(new));
+                    &*theirs
+                }
+            }
+        }
+    }
+
     fn get_or_init(&self, init: impl FnOnce() -> CpythonCode) -> std::sync::Arc<CpythonCode> {
-        // SAFETY: the GIL invariant guarantees no concurrent access.
-        let slot = unsafe { &mut *self.inner.get() };
-        slot.get_or_insert_default()
+        self.cached()
             .whole
-            .get_or_insert_with(|| std::sync::Arc::new(init()))
+            .get_or_init(|| std::sync::Arc::new(init()))
             .clone()
     }
 
     /// The places of `code`'s instructions (see [`Cached::places`]).
     fn places(&self, code: &CodeObject) -> &[u32] {
-        // SAFETY: as in `get_or_init`; once made, they stay as they are
-        // while `self` is shared.
-        let slot = unsafe { &mut *self.inner.get() };
-        slot.get_or_insert_default()
-            .places
-            .get_or_insert_with(|| layout(code).places())
+        self.cached().places.get_or_init(|| layout(code).places())
+    }
+}
+
+impl Drop for CpCache {
+    fn drop(&mut self) {
+        let p = *self.inner.get_mut();
+        if !p.is_null() {
+            // SAFETY: the box that `make` leaked; nothing borrows it now.
+            drop(unsafe { Box::from_raw(p) });
+        }
     }
 }
 

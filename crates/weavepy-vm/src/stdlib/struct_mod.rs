@@ -2155,6 +2155,32 @@ pub(crate) fn array_items(recv: &Object) -> Option<Vec<Object>> {
     })
 }
 
+/// The items [`array_items`] gives from the index `at`, at most `limit` of
+/// them.
+pub(crate) fn array_part(recv: &Object, at: usize, limit: usize) -> Option<Vec<Object>> {
+    if !iterates_as_array(recv) {
+        return None;
+    }
+    with_array(recv, |typecode, buf| {
+        let size = array_item_size(typecode)?;
+        let buf = buf.try_borrow().ok()?;
+        let n = buf.len() / size;
+        let at = at.min(n);
+        let end = at.saturating_add(limit).min(n);
+        buffer_items(typecode, size, &buf[at * size..end * size])
+    })
+}
+
+/// The number of items [`array_part`] has to give.
+pub(crate) fn array_len(recv: &Object) -> Option<usize> {
+    if !iterates_as_array(recv) {
+        return None;
+    }
+    with_array(recv, |typecode, buf| {
+        Some(buf.try_borrow().ok()?.len() / array_item_size(typecode)?)
+    })
+}
+
 /// Whether `recv` is an instance of the `array` class itself whose
 /// `__iter__` is its own (nothing has replaced it).
 fn iterates_as_array(recv: &Object) -> bool {
@@ -3128,7 +3154,6 @@ unsafe fn array_iter_peek(it: &crate::types::PyInstance) -> Option<(Object, &mut
 
 /// The array an array iterator steps and the index it is at, when its
 /// class keeps the native step; `None` for one that has ended.
-#[cfg(feature = "jit")]
 pub(crate) fn array_iter_source(it: &crate::types::PyInstance) -> Option<(Object, usize)> {
     if !array_iter_class_ok(it) {
         return None;

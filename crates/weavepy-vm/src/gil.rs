@@ -255,6 +255,7 @@ impl GilState {
             self.switch_number.store(turn, Ordering::Release);
             self.switch_cond.notify_all();
         }
+        crate::world::enter();
         let me = current_thread_id();
         crate::sync::note_vm_thread(me);
         crate::sync::note_gil_thread(me);
@@ -333,6 +334,7 @@ impl GilState {
         // per-acquire (not cached) so an extension re-enabling the
         // GIL mid-run takes effect on the next acquire.
         if free_threading_enabled() {
+            crate::world::enter();
             crate::sync::unguard_cells_for_threads();
             crate::sync::note_gil_thread(current_thread_id());
             return GilGuard {
@@ -365,6 +367,7 @@ impl GilState {
     /// Try to acquire without blocking.
     pub fn try_acquire(self: &Arc<Self>) -> Option<GilGuard> {
         if free_threading_enabled() {
+            crate::world::enter();
             return Some(GilGuard {
                 own: self.unless_global(),
                 _lock_guard: None,
@@ -447,16 +450,15 @@ impl GilGuard {
     #[allow(clippy::used_underscore_binding)]
     pub fn allow_threads<R>(&mut self, f: impl FnOnce() -> R) -> R {
         if self.lock_free {
-            // Free-threaded guard: nothing to release or re-take.
-            return f();
+            // Free-threaded guard: no lock to release or re-take.
+            return crate::world::away(f);
         }
         let saved = self.state().depth.load(Ordering::Acquire);
         // Drop the lock guard, run the closure, then re-acquire.
         let guard = self._lock_guard.take();
         drop(guard);
         self.state().holder.store(0, Ordering::Release);
-        let result = f();
-        let new_guard = self.state().lock_long();
+        let (result, new_guard) = crate::world::away(|| (f(), self.state().lock_long()));
         self.state()
             .holder
             .store(current_thread_id(), Ordering::Release);
@@ -474,6 +476,7 @@ impl GilGuard {
 
 impl Drop for GilGuard {
     fn drop(&mut self) {
+        crate::world::leave();
         if self.lock_free {
             // Never touched holder/depth on acquire.
             return;
@@ -542,6 +545,7 @@ pub(crate) fn second_thread_comes() {
     if gil_enabled() || THREADS_FREE.swap(true, Ordering::SeqCst) {
         return;
     }
+    crate::world::threads_run_free();
     crate::sync::unguard_cells_for_threads();
     crate::hot_gates::set(crate::hot_gates::THREADS_FREE);
     crate::trace::threads_free_changed();
@@ -557,7 +561,10 @@ pub(crate) fn threads_are_gone() {
     {
         return;
     }
+    crate::free_loop::forget();
+    crate::gc_trace::threads_are_gone();
     THREADS_FREE.store(false, Ordering::SeqCst);
+    crate::types::drop_old_tables();
     // (The guards taken meanwhile have no lock.)
     let held = GIL_GUARD_STACK.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
     let n = held.len();
@@ -678,6 +685,7 @@ pub fn reinit_after_fork_in_child() {
     for g in held {
         std::mem::forget(g);
     }
+    crate::world::reinit_after_fork_in_child(depth);
     // 2. Replace the `parking_lot` primitives with pristine ones at *fresh
     //    heap addresses*. `parking_lot` keys its process-global parking
     //    table by primitive address, and the inherited table still holds
@@ -1149,6 +1157,9 @@ impl Drop for NoYieldGuard {
 /// waiting for it and the switch interval has elapsed.
 #[inline]
 pub fn yield_checkpoint() {
+    if crate::hot_gates::load() & crate::hot_gates::STOP_THREADS != 0 {
+        crate::world::stand_still();
+    }
     crate::memory_tick_from_countdown();
     maybe_yield_gil();
 }

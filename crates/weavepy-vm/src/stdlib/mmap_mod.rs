@@ -1464,6 +1464,54 @@ fn unpack_slice(
     Ok((start, stop, step))
 }
 
+/// The iterator of a mapping (its `sq_item` gives one-byte `bytes`, where
+/// `m[i]` gives an int), or, `reversed`, the one from its end. A subclass's
+/// goes through `m[i]`. `None` for any other object, and for a class that
+/// says how itself.
+pub(crate) fn sequence_iter(o: &Object, reversed: bool) -> Option<Object> {
+    let Object::Instance(inst) = o else {
+        return None;
+    };
+    let cls = inst.cls_raw();
+    let own = cls.lookup("__getitem__")?;
+    let native = cls
+        .mro
+        .borrow()
+        .iter()
+        .find(|c| c.flags.is_builtin && c.name == "mmap")?
+        .lookup("__getitem__")?;
+    let exact = cls.flags.is_builtin;
+    if !own.is_same(&native) || (reversed && !exact) {
+        return None;
+    }
+    let map = inst.clone();
+    // (Past the last item, `None` ends the iteration.)
+    let at = std::sync::atomic::AtomicUsize::new(0);
+    let item = move |_: &[Object]| -> Result<Object, RuntimeError> {
+        let n = at.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let cell = state_cell(&map)?;
+        let region = cell.borrow().region.clone();
+        let buf = region.as_slice();
+        let i = if reversed {
+            buf.len().checked_sub(n + 1)
+        } else {
+            Some(n)
+        };
+        Ok(match i.and_then(|i| buf.get(i)) {
+            Some(b) if exact => Object::new_bytes(std::slice::from_ref(b)),
+            Some(b) => Object::Int(i64::from(*b)),
+            None => Object::None,
+        })
+    };
+    let item = Object::Builtin(Rc::new(BuiltinFn {
+        name: "item",
+        binds_instance: false,
+        call: crate::plain_args::call("item", item),
+        call_kw: None,
+    }));
+    Some(crate::seqiter::callable_iter(item, Object::None))
+}
+
 fn mm_getitem(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = self_arg(args)?;
     state_cell(&inst)?;

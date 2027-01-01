@@ -420,6 +420,26 @@ pub fn build_with_state(
                 Ok(Object::Bool(crate::gil::gil_enabled()))
             }),
         );
+        d.insert(
+            DictKey(Object::from_static("_is_interned")),
+            builtin("_is_interned", |args| match args {
+                [s @ Object::Str(_)] => Ok(Object::Bool(str_is_interned(s))),
+                [Object::WStr(_)] => Ok(Object::Bool(false)),
+                [Object::Instance(i)]
+                    if matches!(i.native.get(), Some(Object::Str(_) | Object::WStr(_))) =>
+                {
+                    Ok(Object::Bool(false))
+                }
+                [other] => Err(type_error(format!(
+                    "_is_interned() argument must be str, not {}",
+                    other.type_name_owned()
+                ))),
+                _ => Err(type_error(format!(
+                    "sys._is_interned() takes exactly one argument ({} given)",
+                    args.len()
+                ))),
+            }),
+        );
         // The configured CPU count (`-X cpu_count`), `-1` when unset.
         d.insert(
             DictKey(Object::from_static("_get_cpu_count_config")),
@@ -2904,6 +2924,11 @@ fn sys_getrefcount(args: &[Object]) -> Result<Object, RuntimeError> {
         return Err(type_error("getrefcount() takes exactly 1 argument"));
     };
     let strong = crate::gc_trace::strong_count_for(obj);
+    if crate::rc::is_pinned(strong) {
+        // (As an immortal object's, of which CPython's free-threaded build
+        // has more too.)
+        return Ok(Object::Int(3_221_225_472));
+    }
     // Clones held only by the C-API layer's pin caches (a parked
     // argument-pinned identity box, a dead-except-pin scalar/tuple pin —
     // RFC 0076 WS1) are infrastructure too: on CPython the corresponding

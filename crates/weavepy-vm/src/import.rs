@@ -174,6 +174,21 @@ impl ModuleCache {
             .insert(DictKey(crate::stdlib::sys::intern_name(full_name)), module);
     }
 
+    /// The module `full_name` names, or the one `make` makes, installed: one
+    /// for all the threads that ask at once.
+    pub fn get_or_insert_with(&self, full_name: &str, make: impl FnOnce() -> Object) -> Object {
+        if let Some(m) = self.get(full_name) {
+            return m;
+        }
+        let made = make();
+        crate::gc_trace::track(&made);
+        self.modules
+            .borrow_mut()
+            .entry(DictKey(crate::stdlib::sys::intern_name(full_name)))
+            .or_insert(made)
+            .clone()
+    }
+
     pub fn remove(&self, full_name: &str) {
         self.modules.borrow_mut().shift_remove(&StrKey(full_name));
     }

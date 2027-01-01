@@ -241,18 +241,27 @@ pub(crate) fn finalize_on_last_release<T: ?Sized + 'static>(arc: std::sync::Arc<
 /// Drain the pending-finalizer queue. The eval loop calls this
 /// at every eval-breaker tick that has the GC flag set.
 pub fn drain_pending_finalizers() -> Vec<Object> {
-    // Clear-drain-recheck (RFC 0059 WS2): lower the hot-gate bit before
-    // draining so a producer racing this drain re-raises it; re-set it
-    // ourselves if other threads' queues still hold parked work.
-    crate::hot_gates::clear(crate::hot_gates::PENDING_FINALIZERS);
     let taken = PENDING_FINALIZERS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
     if !taken.is_empty() {
         PENDING_FINALIZER_COUNT.fetch_sub(taken.len(), std::sync::atomic::Ordering::Release);
     }
-    if PENDING_FINALIZER_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
-        crate::hot_gates::set(crate::hot_gates::PENDING_FINALIZERS);
-    }
+    lower_finalizer_gate();
     taken
+}
+
+/// After a drain: lower the gate unless some thread's queue holds parked
+/// work. (A producer counts its request before it raises the gate, so one
+/// that comes as this lowers it finds it raised again; and while another
+/// thread's work is parked, the gate stays up, for that thread to see at its
+/// next instruction.)
+fn lower_finalizer_gate() {
+    use std::sync::atomic::Ordering::SeqCst;
+    if PENDING_FINALIZER_COUNT.load(SeqCst) == 0 {
+        crate::hot_gates::clear(crate::hot_gates::PENDING_FINALIZERS);
+        if PENDING_FINALIZER_COUNT.load(SeqCst) > 0 {
+            crate::hot_gates::set(crate::hot_gates::PENDING_FINALIZERS);
+        }
+    }
 }
 
 /// Whether any `__del__` requests are parked on this thread's queue —
@@ -307,14 +316,11 @@ pub fn has_pending_weakref_callbacks() -> bool {
 /// parked here, and a gate left raised while they run would send every
 /// call they make down the slow paths.
 pub fn drain_pending_weakref_callbacks() -> Vec<(Object, Object)> {
-    crate::hot_gates::clear(crate::hot_gates::PENDING_FINALIZERS);
     let taken = PENDING_WEAKREF_CALLBACKS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
     if !taken.is_empty() {
         PENDING_FINALIZER_COUNT.fetch_sub(taken.len(), std::sync::atomic::Ordering::Release);
     }
-    if PENDING_FINALIZER_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
-        crate::hot_gates::set(crate::hot_gates::PENDING_FINALIZERS);
-    }
+    lower_finalizer_gate();
     taken
 }
 
@@ -605,6 +611,7 @@ pub fn clear_thread_python_tls() {
         }
     });
     crate::stdlib::sys::forget_thread_interns();
+    crate::free_loop::forget();
 }
 
 /// Look up the worker thread id for the currently-running OS thread,

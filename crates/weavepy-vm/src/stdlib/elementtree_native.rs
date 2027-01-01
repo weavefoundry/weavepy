@@ -1309,6 +1309,11 @@ fn seq_step(
     Ok(child.map_or(Step::Done, Step::Yield))
 }
 
+/// Whether `cls` is `Element` itself, no subclass.
+pub(super) fn is_element_class(cls: &TypeObject) -> bool {
+    state_of_cls(cls).is_some_and(|st| std::ptr::from_ref(cls) as usize == st.class_ptrs[ELEMENT])
+}
+
 #[inline]
 fn state_of_cls(cls: &TypeObject) -> Option<&State> {
     cls.native_ext.get()?.downcast_ref::<State>()

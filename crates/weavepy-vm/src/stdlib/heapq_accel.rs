@@ -168,6 +168,94 @@ fn items_lt(x: &[Object], y: &[Object]) -> Option<bool> {
     Some(x.len() < y.len())
 }
 
+/// Another thread, or a comparison, changed the list meanwhile.
+#[cold]
+fn resized() -> RuntimeError {
+    runtime_error("list changed size during iteration")
+}
+
+/// `heap[i]` and `heap[j]` swapped, if both are there.
+fn swap(heap: &Rc<RefCell<Vec<Object>>>, i: usize, j: usize) -> Result<(), RuntimeError> {
+    let mut h = heap.borrow_mut();
+    if i.max(j) >= h.len() {
+        return Err(resized());
+    }
+    h.swap(i, j);
+    Ok(())
+}
+
+/// What is left to do for the item at a position: to go down to a leaf and
+/// then back up as far as it belongs, or only the latter.
+#[derive(Clone, Copy)]
+enum Left {
+    Down(usize),
+    Up(usize),
+}
+
+/// As much of `left` as comparisons that run no code settle, for a caller
+/// that has the list to itself: without the GIL another thread's push may
+/// otherwise come in between, and this way the heap is one again when it
+/// does. `None`: all of it. (With the GIL nothing comes in between, and
+/// [`finish`] does everything.)
+fn settle(h: &mut [Object], start: usize, mut left: Left, max_heap: bool) -> Option<Left> {
+    if !crate::gil::free_threading_enabled() {
+        return Some(left);
+    }
+    // Whether `h[i]` belongs above `h[j]`.
+    let above = |h: &[Object], i: usize, j: usize| {
+        if max_heap {
+            native_item_lt(&h[j], &h[i])
+        } else {
+            native_item_lt(&h[i], &h[j])
+        }
+    };
+    loop {
+        match left {
+            Left::Down(pos) => {
+                if pos >= h.len() >> 1 {
+                    left = Left::Up(pos);
+                    continue;
+                }
+                let mut child = 2 * pos + 1;
+                if child + 1 < h.len() {
+                    match above(h, child, child + 1) {
+                        Some(first) => child += usize::from(!first),
+                        None => return Some(left),
+                    }
+                }
+                h.swap(pos, child);
+                left = Left::Down(child);
+            }
+            Left::Up(pos) => {
+                if pos <= start {
+                    return None;
+                }
+                let parent = (pos - 1) >> 1;
+                match above(h, pos, parent) {
+                    Some(true) => h.swap(pos, parent),
+                    Some(false) => return None,
+                    None => return Some(left),
+                }
+                left = Left::Up(parent);
+            }
+        }
+    }
+}
+
+/// What [`settle`] left.
+fn finish(
+    heap: &Rc<RefCell<Vec<Object>>>,
+    start: usize,
+    left: Option<Left>,
+    max_heap: bool,
+) -> Result<(), RuntimeError> {
+    match left {
+        None => Ok(()),
+        Some(Left::Down(pos)) => siftup(heap, start, pos, max_heap),
+        Some(Left::Up(pos)) => siftdown(heap, start, pos, max_heap),
+    }
+}
+
 /// `heap[i] < heap[j]`: in place for a pair [`native_item_lt`] settles
 /// (which runs no code, so the heap can't change under it), else on
 /// copies through the full comparison.
@@ -191,7 +279,10 @@ fn heap_lt(heap: &Rc<RefCell<Vec<Object>>>, i: usize, j: usize) -> Result<bool, 
     }
     let (a, b) = {
         let h = heap.borrow();
-        (h[i].clone(), h[j].clone())
+        match (h.get(i), h.get(j)) {
+            (Some(a), Some(b)) => (a.clone(), b.clone()),
+            _ => return Err(resized()),
+        }
     };
     let interp = interp()?;
     // (Two plain instances: a pure-leaf `__lt__`, evaluated in place
@@ -262,26 +353,27 @@ fn siftdown(
             heap_lt(heap, pos, parentpos)?
         };
         if heap.borrow().len() != size {
-            return Err(runtime_error("list changed size during iteration"));
+            return Err(resized());
         }
         if !cmp {
             break;
         }
-        heap.borrow_mut().swap(pos, parentpos);
+        swap(heap, pos, parentpos)?;
         pos = parentpos;
     }
     Ok(())
 }
 
 /// `siftup` (CPython's "move toward the leaves"): bubble the smaller (or, for a
-/// max-heap, larger) child up until reaching a leaf, then `siftdown` to settle.
+/// max-heap, larger) child up until reaching a leaf, then `siftdown` to settle
+/// (`startpos` is where the item was first).
 fn siftup(
     heap: &Rc<RefCell<Vec<Object>>>,
+    startpos: usize,
     mut pos: usize,
     max_heap: bool,
 ) -> Result<(), RuntimeError> {
     let endpos = heap.borrow().len();
-    let startpos = pos;
     if pos >= endpos {
         return Err(index_error("index out of range"));
     }
@@ -320,10 +412,10 @@ fn siftup(
             };
             childpos += usize::from(!cmp);
             if heap.borrow().len() != endpos {
-                return Err(runtime_error("list changed size during iteration"));
+                return Err(resized());
             }
         }
-        heap.borrow_mut().swap(pos, childpos);
+        swap(heap, pos, childpos)?;
         pos = childpos;
     }
     siftdown(heap, startpos, pos, max_heap)
@@ -335,15 +427,14 @@ fn heappush_impl(args: &[Object], max_heap: bool) -> Result<Object, RuntimeError
         .get(1)
         .cloned()
         .ok_or_else(|| type_error("heappush expected 2 arguments"))?;
-    {
-        let pos = {
-            let mut h = heap.borrow_mut();
-            h.push(item);
-            h.len() - 1
-        };
-        siftdown(&heap, 0, pos, max_heap)?;
-        Ok(Object::None)
-    }
+    let left = {
+        let mut h = heap.borrow_mut();
+        h.push(item);
+        let last = Left::Up(h.len() - 1);
+        settle(&mut h, 0, last, max_heap)
+    };
+    finish(&heap, 0, left, max_heap)?;
+    Ok(Object::None)
 }
 
 pub(super) fn heappush_native(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -431,24 +522,19 @@ fn heappop_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
 
 fn heappop_impl(args: &[Object], max_heap: bool) -> Result<Object, RuntimeError> {
     let heap = heap_arg(args)?;
-    {
-        let lastelt = {
-            let mut h = heap.borrow_mut();
-            match h.pop() {
-                Some(x) => x,
-                None => return Err(index_error("index out of range")),
-            }
+    let (returnitem, left) = {
+        let mut h = heap.borrow_mut();
+        let Some(lastelt) = h.pop() else {
+            return Err(index_error("index out of range"));
         };
-        if heap.borrow().is_empty() {
+        if h.is_empty() {
             return Ok(lastelt);
         }
-        let returnitem = {
-            let mut h = heap.borrow_mut();
-            std::mem::replace(&mut h[0], lastelt)
-        };
-        siftup(&heap, 0, max_heap)?;
-        Ok(returnitem)
-    }
+        let first = std::mem::replace(&mut h[0], lastelt);
+        (first, settle(&mut h, 0, Left::Down(0), max_heap))
+    };
+    finish(&heap, 0, left, max_heap)?;
+    Ok(returnitem)
 }
 
 fn heappop(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -461,17 +547,16 @@ fn heapreplace_impl(args: &[Object], max_heap: bool) -> Result<Object, RuntimeEr
         .get(1)
         .cloned()
         .ok_or_else(|| type_error("heapreplace expected 2 arguments"))?;
-    {
-        let returnitem = {
-            let mut h = heap.borrow_mut();
-            if h.is_empty() {
-                return Err(index_error("index out of range"));
-            }
-            std::mem::replace(&mut h[0], item)
-        };
-        siftup(&heap, 0, max_heap)?;
-        Ok(returnitem)
-    }
+    let (returnitem, left) = {
+        let mut h = heap.borrow_mut();
+        if h.is_empty() {
+            return Err(index_error("index out of range"));
+        }
+        let first = std::mem::replace(&mut h[0], item);
+        (first, settle(&mut h, 0, Left::Down(0), max_heap))
+    };
+    finish(&heap, 0, left, max_heap)?;
+    Ok(returnitem)
 }
 
 fn heapreplace(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -484,20 +569,28 @@ fn heappushpop_impl(args: &[Object], max_heap: bool) -> Result<Object, RuntimeEr
         .get(1)
         .cloned()
         .ok_or_else(|| type_error("heappushpop expected 2 arguments"))?;
-    {
-        let top = {
-            let h = heap.borrow();
-            h.first().cloned()
-        };
-        let Some(top) = top else {
+    let replaces = |top: &Object, item: &Object| {
+        // Only when `heap[0] < item` (min-heap) / `item < heap[0]`
+        // (max-heap), else `item` is the extreme and is returned untouched.
+        if max_heap {
+            (native_item_lt(item, top), item.clone(), top.clone())
+        } else {
+            (native_item_lt(top, item), top.clone(), item.clone())
+        }
+    };
+    let (returnitem, left) = {
+        let mut h = heap.borrow_mut();
+        let Some(top) = h.first() else {
             return Ok(item);
         };
-        // Only replace when `heap[0] < item` (min-heap) / `item < heap[0]`
-        // (max-heap), else `item` is the extreme and is returned untouched.
-        let replace = if max_heap {
-            interp()?.op_compare(&item, &top, CompareKind::Lt)?
-        } else {
-            interp()?.op_compare(&top, &item, CompareKind::Lt)?
+        let replace = match replaces(top, &item) {
+            (Some(lt), ..) => lt,
+            (None, a, b) => {
+                drop(h);
+                let lt = interp()?.op_compare(&a, &b, CompareKind::Lt)?;
+                h = heap.borrow_mut();
+                lt
+            }
         };
         if !replace {
             return Ok(item);
@@ -506,16 +599,14 @@ fn heappushpop_impl(args: &[Object], max_heap: bool) -> Result<Object, RuntimeEr
         // (`__lt__`) that mutated — even cleared — the heap. CPython
         // re-checks the size here and raises rather than indexing a
         // now-empty list.
-        let returnitem = {
-            let mut h = heap.borrow_mut();
-            if h.is_empty() {
-                return Err(index_error("list index out of range"));
-            }
-            std::mem::replace(&mut h[0], item)
-        };
-        siftup(&heap, 0, max_heap)?;
-        Ok(returnitem)
-    }
+        if h.is_empty() {
+            return Err(index_error("list index out of range"));
+        }
+        let first = std::mem::replace(&mut h[0], item);
+        (first, settle(&mut h, 0, Left::Down(0), max_heap))
+    };
+    finish(&heap, 0, left, max_heap)?;
+    Ok(returnitem)
 }
 
 fn heappushpop(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -524,14 +615,27 @@ fn heappushpop(args: &[Object]) -> Result<Object, RuntimeError> {
 
 fn heapify_impl(args: &[Object], max_heap: bool) -> Result<Object, RuntimeError> {
     let heap = heap_arg(args)?;
-    {
-        let n = heap.borrow().len();
-        // Transform bottom-up: the largest index with a child is n//2 - 1.
-        for i in (0..n / 2).rev() {
-            siftup(&heap, i, max_heap)?;
+    // Transform bottom-up: the largest index with a child is n//2 - 1.
+    let mut next = heap.borrow().len() / 2;
+    while next > 0 {
+        let mut left = Some(Left::Down(next - 1));
+        if crate::gil::free_threading_enabled() {
+            let mut h = heap.borrow_mut();
+            while next > 0 {
+                left = settle(&mut h, next - 1, Left::Down(next - 1), max_heap);
+                if left.is_some() {
+                    break;
+                }
+                next -= 1;
+            }
+            if next == 0 {
+                break;
+            }
         }
-        Ok(Object::None)
+        finish(&heap, next - 1, left, max_heap)?;
+        next -= 1;
     }
+    Ok(Object::None)
 }
 
 fn heapify(args: &[Object]) -> Result<Object, RuntimeError> {

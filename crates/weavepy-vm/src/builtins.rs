@@ -1753,39 +1753,19 @@ fn seq_getitem(args: &[Object]) -> Result<Object, RuntimeError> {
         }
     };
     match index {
-        // (A string's slice from its own text, where the copy below made
-        // every character a string first.)
-        Object::Slice(sl) if matches!(recv, Object::Str(_)) => {
-            let Object::Str(text) = recv else {
-                unreachable!("matched above")
-            };
-            crate::str_subscript_slice(text, sl)
-        }
-        Object::Slice(s) => {
-            let seq = as_seq(recv);
-            let sliced = crate::slice_seq(&seq, s)?;
+        // (From the receiver's own items, its bounds made ints first: an
+        // `__index__` may run code.)
+        Object::Slice(sl) => {
+            let sl = &*crate::slice_of_ints(sl)?;
             Ok(match recv {
-                Object::Str(_) => {
-                    Object::from_str(sliced.iter().map(Object::to_str).collect::<String>())
+                Object::Str(text) => crate::str_subscript_slice(text, sl)?,
+                Object::Tuple(items) => Object::new_tuple(crate::slice_seq(items, sl)?),
+                Object::Bytes(b) => Object::new_bytes(crate::slice_seq(&b[..], sl)?),
+                Object::ByteArray(b) => {
+                    Object::new_bytearray(crate::slice_seq(&b.borrow()[..], sl)?)
                 }
-                Object::Tuple(_) => Object::new_tuple(sliced),
-                Object::Bytes(_) => {
-                    let bytes: Vec<u8> = sliced
-                        .iter()
-                        .filter_map(|o| o.as_i64())
-                        .map(|i| i as u8)
-                        .collect();
-                    Object::new_bytes(bytes)
-                }
-                Object::ByteArray(_) => {
-                    let bytes: Vec<u8> = sliced
-                        .iter()
-                        .filter_map(|o| o.as_i64())
-                        .map(|i| i as u8)
-                        .collect();
-                    Object::new_bytearray(bytes)
-                }
-                _ => Object::new_list(sliced),
+                Object::List(items) => Object::new_list(crate::slice_seq(&items.borrow(), sl)?),
+                _ => Object::new_list(Vec::new()),
             })
         }
         _ => {
@@ -8478,7 +8458,7 @@ pub(crate) fn b_set(args: &[Object]) -> Result<Object, RuntimeError> {
     }
     let out = if args.is_empty() {
         crate::object::SetData::default()
-    } else if let Some(out) = simple_key_set(&args[0]) {
+    } else if let Some(out) = plain_key_set(&args[0]) {
         out
     } else {
         // `set([[]])` raises `TypeError: unhashable type: 'list'` — check
@@ -8525,7 +8505,7 @@ pub(crate) fn b_set(args: &[Object]) -> Result<Object, RuntimeError> {
 /// error scope. Likewise the set of another set's or a frozenset's
 /// elements, or of a dict's keys, taken with their stored hashes. `None`
 /// leaves the general path to it.
-fn simple_key_set(src: &Object) -> Option<crate::object::SetData> {
+pub(crate) fn simple_key_set(src: &Object) -> Option<crate::object::SetData> {
     /// A key whose hash and equality with any other such key settle
     /// natively, with no error: a plain scalar, or a (shallowly nested)
     /// tuple of them (`set(pairs)`).
@@ -8607,6 +8587,21 @@ fn simple_key_set(src: &Object) -> Option<crate::object::SetData> {
     }
 }
 
+/// [`simple_key_set`], and the set of any other items that
+/// [`add_plain_items`] takes (objects that compare by identity, a deque's).
+fn plain_key_set(src: &Object) -> Option<crate::object::SetData> {
+    simple_key_set(src).or_else(|| {
+        let n = match src {
+            Object::List(_) | Object::Tuple(_) => plain_source_len(src)?,
+            _ => 0,
+        };
+        let mut out =
+            crate::object::SetData::with_capacity_and_hasher(n, crate::fasthash::FxBuildHasher);
+        add_plain_items(&mut out, src)?;
+        Some(out)
+    })
+}
+
 /// A dict's keys as a set, with their stored hashes (each differs from the
 /// rest, so none is hashed or compared).
 fn dict_key_set(d: &Rc<RefCell<DictData>>) -> Option<crate::object::SetData> {
@@ -8639,7 +8634,7 @@ pub(crate) fn b_frozenset(args: &[Object]) -> Result<Object, RuntimeError> {
     if let Object::FrozenSet(_) = &args[0] {
         return Ok(args[0].clone());
     }
-    if let Some(out) = simple_key_set(&args[0]) {
+    if let Some(out) = plain_key_set(&args[0]) {
         return Ok(Object::FrozenSet(Rc::new(
             crate::object::FrozenSetObj::new(out),
         )));
@@ -16016,7 +16011,11 @@ fn list_index_arg(l_len: usize, idx: &Object, what: &str) -> Result<usize, Runti
             let len = l_len as i64;
             let n = if *i < 0 { i + len } else { *i };
             if n < 0 || n >= len {
-                Err(index_error("list index out of range"))
+                Err(index_error(if what == "__getitem__" {
+                    "list index out of range"
+                } else {
+                    "list assignment index out of range"
+                }))
             } else {
                 Ok(n as usize)
             }
@@ -16045,7 +16044,8 @@ fn list_getitem(args: &[Object]) -> Result<Object, RuntimeError> {
         .get(1)
         .ok_or_else(|| type_error("__getitem__ expected 1 argument"))?;
     if let Object::Slice(s) = key {
-        let sliced = crate::slice_seq(&l.borrow(), s)?;
+        let s = crate::slice_of_ints(s)?;
+        let sliced = crate::slice_seq(&l.borrow(), &s)?;
         return Ok(Object::new_list(sliced));
     }
     let l = l.borrow();
@@ -16069,7 +16069,8 @@ fn list_setitem(args: &[Object]) -> Result<Object, RuntimeError> {
         while let Some(v) = it.next_value() {
             replacement.push(v);
         }
-        let replaced = crate::apply_slice_assignment(&mut l.borrow_mut(), s, replacement)?;
+        let s = crate::slice_of_ints(s)?;
+        let replaced = crate::apply_slice_assignment(&mut l.borrow_mut(), &s, replacement)?;
         for old in replaced {
             drop(old);
         }
@@ -16090,11 +16091,10 @@ fn list_delitem(args: &[Object]) -> Result<Object, RuntimeError> {
         .get(1)
         .ok_or_else(|| type_error("__delitem__ expected 1 argument"))?;
     if let Object::Slice(s) = key {
-        let mut l = l.borrow_mut();
-        let mut indices = crate::slice_indices(l.len(), s)?;
-        indices.sort_unstable();
-        for i in indices.into_iter().rev() {
-            drop(l.remove(i));
+        let s = crate::slice_of_ints(s)?;
+        let removed = crate::apply_slice_deletion(&mut l.borrow_mut(), &s)?;
+        for old in removed {
+            drop(old);
         }
         return Ok(Object::None);
     }
@@ -17386,47 +17386,16 @@ pub(crate) fn dict_fromkeys_leaf(args: &[Object]) -> Option<Result<Object, Runti
     if let Object::Dict(src) = keys {
         return fromkeys_of_dict(src, &value).map(Ok);
     }
-    let keys: Vec<Object> = match keys {
-        Object::List(l) => crate::object::cloned_vec(&l.try_borrow().ok()?),
-        Object::Tuple(t) => crate::object::cloned_vec(t),
-        // An ASCII string's characters (`dict.fromkeys("abc")`), the
-        // shared one-character strings.
-        Object::Str(s) if s.is_ascii() && s.len() <= 64 => s
-            .bytes()
-            .map(|c| Object::Str(crate::shared_value::SharedStr::ascii_char(c)))
-            .collect(),
-        // Another mapping's or set's keys, in their order.
-        Object::Dict(m) if m.try_borrow().ok()?.len() <= 64 => {
-            m.try_borrow().ok()?.keys().map(|k| k.0.clone()).collect()
-        }
-        Object::Set(m) if m.try_borrow().ok()?.len() <= 64 => {
-            m.try_borrow().ok()?.iter().map(|k| k.0.clone()).collect()
-        }
-        Object::FrozenSet(m) if m.len() <= 64 => m.iter().map(|k| k.0.clone()).collect(),
-        // A short range of machine ints (`dict.fromkeys(range(n))`).
-        Object::Range(r) if r.big.is_none() => {
-            let (start, stop, step) = (
-                i128::from(i64::try_from(r.start).ok()?),
-                i128::from(i64::try_from(r.stop).ok()?),
-                i128::from(i64::try_from(r.step).ok()?),
-            );
-            let n = if step > 0 && start < stop {
-                (stop - start + step - 1) / step
-            } else if step < 0 && start > stop {
-                (start - stop - step - 1) / -step
-            } else {
-                0
-            };
-            if n > 64 {
-                return None;
-            }
-            (0..n)
-                .map(|k| Object::Int((start + k * step) as i64))
-                .collect()
-        }
-        _ => return None,
-    };
+    // (Another set's or mapping's keys differ: room for all of them.)
+    let apart = matches!(
+        keys,
+        Object::Set(_) | Object::FrozenSet(_) | Object::Range(_) | Object::DictView(_)
+    );
+    let keys = crate::seqiter::source_items(keys)?;
     let mut d = DictData::default();
+    if apart {
+        d.reserve(keys.len());
+    }
     for k in &keys {
         let probe = crate::object::LeafProbe::new(k)?;
         match d.probe_entry(&probe) {
@@ -18669,10 +18638,12 @@ fn set_test_fast(
 
 fn set_issubset_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     set_test_fast(args, crate::setalg::subset, false)
+        .or_else(|| set_by_plain(args, PlainOp::IsSubset).map(Ok))
 }
 
 fn set_issuperset_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     set_test_fast(args, crate::setalg::subset, true)
+        .or_else(|| set_by_plain(args, PlainOp::IsSuperset).map(Ok))
 }
 
 fn set_isdisjoint_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
@@ -18720,7 +18691,8 @@ fn set_union_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     Some(Ok(set_result_like(args.first(), out)))
 }
 
-/// How many items `o` has, when [`add_plain_items`] can read them.
+/// How many items `o` has (of a text, at most), when [`each_plain_item`]
+/// can read them.
 fn plain_source_len(o: &Object) -> Option<usize> {
     // SAFETY: lengths read with no code run.
     unsafe {
@@ -18734,55 +18706,427 @@ fn plain_source_len(o: &Object) -> Option<usize> {
                 v.dict.peek().map(|d| d.len())
             }
             Object::Range(r) => usize::try_from(range_len_i128(r)).ok(),
-            Object::Str(s) if s.is_ascii() => Some(s.len()),
+            Object::Str(s) => Some(s.len()),
+            Object::Bytes(b) => Some(b.len()),
+            Object::Instance(_) => {
+                crate::stdlib::collections_native::deque_with_items(o, <[Object]>::len)
+            }
             _ => None,
         }
     }
 }
 
-/// Add to `out` the items of a sequence, set, range, dict or dict view that
-/// hash and compare natively: no code runs. `None` at an item whose place
-/// needs Python, the ones before it added.
-fn add_plain_items(out: &mut crate::object::SetData, src: &Object) -> Option<()> {
-    let mut add = |v: &Object| {
-        let probe = crate::object::LeafProbe::new(v)?;
-        out.insert_probe_if(&probe, crate::object::LeafProbe::miss_is_exact, || {
-            DictKey(v.clone())
-        })
-        .map(|_| ())
-    };
+/// Call `f` with each item of a sequence, set, range, dict, dict view,
+/// buffer, array or deque, or of an instance that iterates as the built-in
+/// container it's built on, read where it lies: `None` once `f` says so,
+/// or for any other source. `f` runs no code.
+pub(crate) fn each_plain_item(
+    src: &Object,
+    mut f: impl FnMut(&Object) -> Option<()>,
+) -> Option<()> {
+    each_plain_item_of(src, &mut f)
+}
+
+fn each_plain_item_of(src: &Object, f: &mut dyn FnMut(&Object) -> Option<()>) -> Option<()> {
+    /// The `n` items of a buffer, unpacked a part at a time (`f` may want
+    /// no more than the first few).
+    fn parts(
+        f: &mut dyn FnMut(&Object) -> Option<()>,
+        n: usize,
+        part: impl Fn(usize, usize) -> Option<Vec<Object>>,
+    ) -> Option<()> {
+        let (mut at, mut size) = (0, 64);
+        while at < n {
+            let items = part(at, size)?;
+            if items.is_empty() {
+                break;
+            }
+            items.iter().try_for_each(&mut *f)?;
+            at += items.len();
+            size = (size * 4).min(4096);
+        }
+        Some(())
+    }
     // SAFETY: guard-free views of the sources, each ended before anything
     // could borrow it (nothing here runs code).
     unsafe {
         match src {
-            Object::Tuple(t) => t.iter().try_for_each(&mut add),
-            Object::List(l) => l.peek()?.iter().try_for_each(&mut add),
-            Object::Set(o) => o.peek()?.iter().try_for_each(|k| add(&k.0)),
-            Object::FrozenSet(o) => o.iter().try_for_each(|k| add(&k.0)),
-            Object::Dict(d) => d.peek()?.keys().try_for_each(|k| add(&k.0)),
+            Object::Tuple(t) => t.iter().try_for_each(f),
+            Object::List(l) => l.peek()?.iter().try_for_each(f),
+            Object::Set(o) => o.peek()?.iter().try_for_each(|k| f(&k.0)),
+            Object::FrozenSet(o) => o.iter().try_for_each(|k| f(&k.0)),
+            Object::Dict(d) => d.peek()?.keys().try_for_each(|k| f(&k.0)),
             Object::DictView(v) => {
                 let d = v.dict.peek()?;
                 match v.kind {
-                    crate::object::DictViewKind::Keys => d.keys().try_for_each(|k| add(&k.0)),
-                    crate::object::DictViewKind::Values => d.values().try_for_each(&mut add),
-                    crate::object::DictViewKind::Items => None,
+                    crate::object::DictViewKind::Keys => d.keys().try_for_each(|k| f(&k.0)),
+                    crate::object::DictViewKind::Values => d.values().try_for_each(f),
+                    crate::object::DictViewKind::Items => d.iter().try_for_each(|(k, v)| {
+                        f(&Object::new_tuple_array([k.0.clone(), v.clone()]))
+                    }),
                 }
             }
             Object::Range(r) => {
                 let (mut at, step) = (i64::try_from(r.start).ok()?, i64::try_from(r.step).ok()?);
                 i64::try_from(r.stop).ok()?;
                 for _ in 0..range_len_i128(r) {
-                    add(&Object::Int(at))?;
+                    f(&Object::Int(at))?;
                     at = at.wrapping_add(step);
                 }
                 Some(())
             }
-            Object::Str(s) if s.is_ascii() => s
-                .bytes()
-                .try_for_each(|b| add(&Object::Str(crate::shared_value::SharedStr::ascii_char(b)))),
+            Object::Str(s) => s.chars().try_for_each(|c| f(&Object::from_char(c))),
+            Object::Bytes(b) => b.iter().try_for_each(|&x| f(&Object::Int(i64::from(x)))),
+            Object::ByteArray(b) => b
+                .peek()?
+                .iter()
+                .try_for_each(|&x| f(&Object::Int(i64::from(x)))),
+            Object::MemoryView(mv) if !mv.released.get() && mv.shape_dims().len() == 1 => {
+                parts(f, mv.shape_dims()[0], |at, n| {
+                    crate::mv_element_part(mv, at, n).ok()
+                })
+            }
+            Object::Instance(_) => {
+                if let Some(read) = crate::stdlib::collections_native::deque_with_items(src, |xs| {
+                    xs.iter().try_for_each(&mut *f)
+                }) {
+                    return read;
+                }
+                if let Some(n) = crate::stdlib::struct_mod::array_len(src) {
+                    return parts(f, n, |at, n| {
+                        crate::stdlib::struct_mod::array_part(src, at, n)
+                    });
+                }
+                each_plain_item_of(crate::seqiter::plain_payload(src)?, f)
+            }
             _ => None,
         }
     }
+}
+
+/// `sum(src, start)` of plain numbers in a source that [`each_plain_item`]
+/// reads (a set, a dict, a view, a deque, a buffer): machine ints added
+/// where they lie, floats and big ints as a list's are. `None` for any
+/// other source, item or start.
+pub(crate) fn sum_plain_source(
+    src: &Object,
+    start: &Object,
+) -> Option<Result<Object, RuntimeError>> {
+    let (mut total, mut small) = match start {
+        Object::Int(i) => (i128::from(*i), true),
+        Object::Float(_) | Object::Long(_) => (0, false),
+        _ => return None,
+    };
+    each_plain_item(src, |v| match v {
+        Object::Int(i) => {
+            total = total.checked_add(i128::from(*i))?;
+            Some(())
+        }
+        Object::Bool(b) => {
+            total = total.checked_add(i128::from(*b))?;
+            Some(())
+        }
+        Object::Float(_) | Object::Long(_) => {
+            small = false;
+            Some(())
+        }
+        _ => None,
+    })?;
+    if small {
+        return Some(Ok(crate::object::int_from_i128(total)));
+    }
+    sum_numeric_slice(&crate::seqiter::source_items(src)?, start)
+}
+
+/// Add to `out` the items of a source that [`each_plain_item`] reads, which
+/// hash and compare natively: no code runs. `None` at an item whose place
+/// needs Python, the ones before it added.
+pub(crate) fn add_plain_items(out: &mut crate::object::SetData, src: &Object) -> Option<()> {
+    each_plain_item(src, |v| {
+        let probe = crate::object::LeafProbe::new(v)?;
+        out.insert_probe_if(&probe, crate::object::LeafProbe::miss_is_exact, || {
+            DictKey(v.clone())
+        })
+        .map(|_| ())
+    })
+}
+
+/// Positions of a table that were met: a flag for each, or where few can be
+/// (three items against a set of a million), those alone.
+enum Marks {
+    All(Vec<bool>),
+    Few(crate::fasthash::FxHashSet<usize>),
+}
+
+impl Marks {
+    /// None yet of a table's `len`, for a source of `items` items.
+    fn none_of(len: usize, items: usize) -> Self {
+        if items < len / 16 {
+            Self::Few(crate::fasthash::FxHashSet::default())
+        } else {
+            Self::All(vec![false; len])
+        }
+    }
+
+    /// Mark the position `i`: whether it wasn't yet.
+    fn add(&mut self, i: usize) -> bool {
+        match self {
+            Self::All(at) => !std::mem::replace(&mut at[i], true),
+            Self::Few(at) => at.insert(i),
+        }
+    }
+
+    fn has(&self, i: usize) -> bool {
+        match self {
+            Self::All(at) => at[i],
+            Self::Few(at) => at.contains(&i),
+        }
+    }
+
+    /// The positions marked, from the lowest.
+    fn into_positions(self) -> Vec<usize> {
+        match self {
+            Self::All(at) => (0..at.len()).filter(|&i| at[i]).collect(),
+            Self::Few(at) => {
+                let mut at: Vec<usize> = at.into_iter().collect();
+                at.sort_unstable();
+                at
+            }
+        }
+    }
+}
+
+/// What a plain source (see [`each_plain_item`]) has of a set's keys: the
+/// positions in the set that were named, and how many were.
+struct Named {
+    at: Marks,
+    count: usize,
+}
+
+impl Named {
+    /// None yet of `set`'s keys, for sources of `items` items in all.
+    fn none_of(set: &crate::object::SetData, items: usize) -> Self {
+        Self {
+            at: Marks::none_of(set.len(), items),
+            count: 0,
+        }
+    }
+
+    /// Mark `set`'s keys that `src` names, handing each other item to
+    /// `other`. `None` where an item's place needs Python, or for a source
+    /// that isn't plain.
+    fn by(
+        &mut self,
+        set: &crate::object::SetData,
+        src: &Object,
+        mut other: impl FnMut(&crate::object::LeafProbe<'_>) -> Option<()>,
+    ) -> Option<()> {
+        each_plain_item(src, |v| {
+            let probe = crate::object::LeafProbe::new(v)?;
+            match set.get_index_of(&probe) {
+                Some(i) => {
+                    self.count += usize::from(self.at.add(i));
+                    Some(())
+                }
+                None if probe.miss_is_exact() => other(&probe),
+                None => None,
+            }
+        })
+    }
+
+    /// `set` without the keys named.
+    fn others(&self, set: &crate::object::SetData) -> crate::object::SetData {
+        if self.count * 4 < set.len() {
+            let mut out = set.clone();
+            if self.count > 0 {
+                let mut i = 0..;
+                out.retain(|_| !i.next().is_some_and(|i| self.at.has(i)));
+            }
+            return out;
+        }
+        let mut out = crate::object::SetData::new();
+        for (i, e) in set.as_entries().iter().enumerate() {
+            if !self.at.has(i) {
+                out.insert_unique_hashed(e.hash, e.key.clone());
+            }
+        }
+        out
+    }
+}
+
+/// Take a plain source's items (see [`each_plain_item`]) out of the exact
+/// set `a`, adding those it lacks when `toggle`: whether that was done
+/// (`false`: nothing was touched, for the general path).
+fn set_change_by_plain(a: &Object, src: &Object, toggle: bool) -> bool {
+    let Object::Set(cell) = a else {
+        return false;
+    };
+    let Some(items) = plain_source_len(src).filter(|_| !set_ops_pending()) else {
+        return false;
+    };
+    let plan = crate::setalg::with_set(a, |set| {
+        let mut named = Named::none_of(set, items);
+        let mut new = crate::object::SetData::new();
+        named.by(set, src, |probe| {
+            if !toggle {
+                return Some(());
+            }
+            new.insert_probe_if(probe, crate::object::LeafProbe::miss_is_exact, || {
+                DictKey(probe.key.clone())
+            })
+            .map(|_| ())
+        })?;
+        let gone = named.at.into_positions();
+        let add = new.as_entries().iter().map(|e| (e.hash, e.key.clone()));
+        Some(crate::setalg::Plan::Toggle(gone, add.collect()))
+    });
+    let (Some(Some(plan)), Ok(mut set)) = (plan, cell.try_borrow_mut()) else {
+        return false;
+    };
+    let gone = plan.apply(&mut set);
+    // (What goes is released with no borrow held.)
+    drop(set);
+    drop(gone);
+    true
+}
+
+/// A set method that [`set_by_plain`] answers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlainOp {
+    Intersection,
+    Difference,
+    SymmetricDifference,
+    IsSubset,
+    IsSuperset,
+}
+
+/// A set method of an exact set or frozenset and plain sources (see
+/// [`each_plain_item`]) whose items hash and compare natively: each looked
+/// up in the receiver's table as it's read, with no set made of them.
+/// `None` for anything else.
+fn set_by_plain(args: &[Object], op: PlainOp) -> Option<Object> {
+    let (first, rest) = args.split_first()?;
+    // (A subclass's object by its own table.)
+    let (table, own) = match first {
+        Object::Set(_) | Object::FrozenSet(_) => (first, true),
+        Object::Instance(i) => match i.native.get()? {
+            t @ (Object::Set(_) | Object::FrozenSet(_)) => (t, false),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    // (Two sets are `setalg`'s, as is which one's items they share.)
+    let plain = |o: &Object| {
+        let set = matches!(o, Object::Set(_) | Object::FrozenSet(_));
+        !(set && (own || op == PlainOp::Intersection)) && plain_source_len(o).is_some()
+    };
+    if rest.is_empty()
+        || (rest.len() > 1 && op != PlainOp::Difference)
+        || !rest.iter().all(plain)
+        || set_ops_pending()
+    {
+        return None;
+    }
+    let src = &rest[0];
+    let items = rest.iter().filter_map(plain_source_len).sum();
+    crate::setalg::with_set(table, |set| {
+        Some(match op {
+            PlainOp::IsSuperset => {
+                let mut all = true;
+                let read = each_plain_item(src, |v| {
+                    let probe = crate::object::LeafProbe::new(v)?;
+                    if set.contains_hot(&probe) {
+                        return Some(());
+                    }
+                    all = !probe.miss_is_exact();
+                    None
+                });
+                if read.is_none() && all {
+                    return None;
+                }
+                return Some(Object::Bool(all));
+            }
+            PlainOp::IsSubset => {
+                // (Until every key of the set is found.)
+                let mut seen = Marks::none_of(set.len(), items);
+                let mut left = set.len();
+                let read = each_plain_item(src, |v| {
+                    let probe = crate::object::LeafProbe::new(v)?;
+                    match set.get_index_of(&probe) {
+                        Some(i) if !seen.add(i) => {}
+                        Some(_) => {
+                            left -= 1;
+                            if left == 0 {
+                                return None;
+                            }
+                        }
+                        None if probe.miss_is_exact() => {}
+                        None => return None,
+                    }
+                    Some(())
+                });
+                if read.is_none() && (left > 0 || set.is_empty()) {
+                    return None;
+                }
+                return Some(Object::Bool(left == 0));
+            }
+            PlainOp::Intersection => {
+                // (The source's own items, in its order, until every key of
+                // the set is found.)
+                let mut out = crate::object::SetData::new();
+                out.reserve(items.min(set.len()).min(64));
+                // (Whether each key of the set has been; a source much
+                // shorter than it looks in what has come.)
+                let mut seen = (items >= set.len() / 16).then(|| vec![false; set.len()]);
+                let read = each_plain_item(src, |v| {
+                    let probe = crate::object::LeafProbe::new(v)?;
+                    match set.get_index_of(&probe) {
+                        Some(i)
+                            if match &mut seen {
+                                Some(seen) => std::mem::replace(&mut seen[i], true),
+                                None => out.get_index_of(&probe).is_some(),
+                            } => {}
+                        Some(_) => {
+                            out.insert_unique_hashed(probe.hash, DictKey(v.clone()));
+                            if out.len() == set.len() {
+                                return None;
+                            }
+                        }
+                        None if probe.miss_is_exact() => {}
+                        None => return None,
+                    }
+                    Some(())
+                });
+                if read.is_none() && (out.len() < set.len() || set.is_empty()) {
+                    return None;
+                }
+                set_result_like(Some(first), out)
+            }
+            PlainOp::Difference => {
+                let mut named = Named::none_of(set, items);
+                for src in rest {
+                    named.by(set, src, |_| Some(()))?;
+                }
+                set_result_like(Some(first), named.others(set))
+            }
+            PlainOp::SymmetricDifference => {
+                let mut named = Named::none_of(set, items);
+                let mut new = crate::object::SetData::new();
+                named.by(set, src, |probe| {
+                    new.insert_probe_if(probe, crate::object::LeafProbe::miss_is_exact, || {
+                        DictKey(probe.key.clone())
+                    })
+                    .map(|_| ())
+                })?;
+                let mut out = named.others(set);
+                out.reserve(new.len());
+                for e in new.as_entries() {
+                    out.insert_unique_hashed(e.hash, e.key.clone());
+                }
+                set_result_like(Some(first), out)
+            }
+        })
+    })?
 }
 
 fn set_intersection_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
@@ -18791,6 +19135,7 @@ fn set_intersection_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>
         crate::setalg::intersection,
         Some(crate::setalg::intersection_many),
     )
+    .or_else(|| set_by_plain(args, PlainOp::Intersection).map(Ok))
 }
 
 fn set_difference_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
@@ -18799,10 +19144,12 @@ fn set_difference_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> 
         crate::setalg::difference,
         Some(crate::setalg::difference_many),
     )
+    .or_else(|| set_by_plain(args, PlainOp::Difference).map(Ok))
 }
 
 fn set_symmetric_difference_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     set_algebra_fast(args, crate::setalg::symmetric_difference, None)
+        .or_else(|| set_by_plain(args, PlainOp::SymmetricDifference).map(Ok))
 }
 
 /// `s.add(x)`'s leaf half: a plain set, a value that hashes and compares
@@ -18830,7 +19177,7 @@ fn set_add_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
 /// and ranges of values that hash and compare natively, inserted in
 /// place (no code runs, so no snapshot is needed). `None`, touching
 /// nothing, for anything else.
-fn set_update_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+pub(crate) fn set_update_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let [Object::Set(s), rest @ ..] = args else {
         return None;
     };
@@ -18991,6 +19338,9 @@ pub(crate) fn set_intersection(args: &[Object]) -> Result<Object, RuntimeError> 
     if let Some(out) = set_pair_pure(args, crate::setalg::intersection) {
         return Ok(set_result_like(args.first(), out));
     }
+    if let Some(r) = set_by_plain(args, PlainOp::Intersection) {
+        return Ok(r);
+    }
     crate::object::key_cmp_scope(|| set_intersection_body(args))?
 }
 
@@ -19064,6 +19414,9 @@ pub(crate) fn set_difference(args: &[Object]) -> Result<Object, RuntimeError> {
     if let Some(out) = set_pair_pure(args, crate::setalg::difference) {
         return Ok(set_result_like(args.first(), out));
     }
+    if let Some(r) = set_by_plain(args, PlainOp::Difference) {
+        return Ok(r);
+    }
     crate::object::key_cmp_scope(|| set_difference_body(args))?
 }
 
@@ -19103,6 +19456,9 @@ pub(crate) fn set_symmetric_difference(args: &[Object]) -> Result<Object, Runtim
     if let Some(out) = set_pair_pure(args, crate::setalg::symmetric_difference) {
         return Ok(set_result_like(args.first(), out));
     }
+    if let Some(r) = set_by_plain(args, PlainOp::SymmetricDifference) {
+        return Ok(r);
+    }
     crate::object::key_cmp_scope(|| set_symmetric_difference_body(args))?
 }
 
@@ -19138,6 +19494,9 @@ fn set_pair_test(
 /// `set.issubset`, any error a key's `__hash__` or `__eq__` raised
 /// in it raised (see [`crate::object::key_cmp_scope`]).
 pub(crate) fn set_issubset(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let Some(r) = set_by_plain(args, PlainOp::IsSubset) {
+        return Ok(r);
+    }
     crate::object::key_cmp_scope(|| set_issubset_body(args))?
 }
 
@@ -19151,15 +19510,13 @@ fn set_issubset_body(args: &[Object]) -> Result<Object, RuntimeError> {
     let Some(other) = args.get(1) else {
         return Err(type_error("issubset() expected 1 arg"));
     };
-    let of = match set_len(other) {
-        Some(_) => other.clone(),
-        None => {
-            let of = RefCell::new(crate::object::SetData::default());
-            each_operand_item(other, |v| crate::keyed::set_store(&of, v).map(|_| true))?;
-            Object::Set(Rc::new(of))
-        }
-    };
-    subset_of(&this, &of)
+    if set_len(other).is_none() {
+        // (An iterable is asked for items until they have every key.)
+        let n = set_len(&this);
+        let both = intersect_all(&[this, other.clone()])?;
+        return Ok(Object::Bool(Some(both.len()) == n));
+    }
+    subset_of(&this, other)
 }
 
 /// Whether every item of the set `a` is in the set `b`.
@@ -19177,6 +19534,9 @@ fn subset_of(a: &Object, b: &Object) -> Result<Object, RuntimeError> {
 /// `set.issuperset`, any error a key's `__hash__` or `__eq__` raised
 /// in it raised (see [`crate::object::key_cmp_scope`]).
 fn set_issuperset(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let Some(r) = set_by_plain(args, PlainOp::IsSuperset) {
+        return Ok(r);
+    }
     crate::object::key_cmp_scope(|| set_issuperset_body(args))?
 }
 
@@ -19360,24 +19720,9 @@ fn set_difference_update_body(args: &[Object]) -> Result<Object, RuntimeError> {
         if crate::setalg::update(a, b, weavepy_compiler::BinOpKind::Sub) {
             return Ok(Object::None);
         }
-        // An iterable of native values: each taken out of the set.
-        if let (Object::Set(cell), Some(items)) = (a, set_native_items(b)) {
-            if !set_ops_pending() {
-                let gone = crate::setalg::with_set(a, |x| {
-                    crate::setalg::pure(|| {
-                        items
-                            .iter()
-                            .filter_map(|v| x.get_index_of(&DictKey(v.clone())))
-                            .collect::<Vec<usize>>()
-                    })
-                });
-                if let (Some(Some(gone)), Ok(mut x)) = (gone, cell.try_borrow_mut()) {
-                    let out = crate::setalg::Plan::Remove(gone).apply(&mut x);
-                    drop(x);
-                    drop(out);
-                    return Ok(Object::None);
-                }
-            }
+        // A plain source's items: each taken out of the set.
+        if set_change_by_plain(a, b, false) {
+            return Ok(Object::None);
         }
     }
     if let Some(s) = set_at_rest(args) {
@@ -19426,7 +19771,9 @@ fn set_symmetric_difference_update_body(args: &[Object]) -> Result<Object, Runti
         return Err(type_error("frozenset is immutable"));
     }
     if let [a, b] = args {
-        if crate::setalg::update(a, b, weavepy_compiler::BinOpKind::BitXor) {
+        if crate::setalg::update(a, b, weavepy_compiler::BinOpKind::BitXor)
+            || set_change_by_plain(a, b, true)
+        {
             return Ok(Object::None);
         }
     }
@@ -23510,6 +23857,10 @@ fn memoryview_tolist(args: &[Object]) -> Result<Object, RuntimeError> {
         return Ok(Object::new_list(items));
     }
     let shape = mv.shape_dims();
+    // (One dimension, its elements read under one borrow of the buffer.)
+    if shape.len() == 1 {
+        return Ok(Object::new_list(crate::mv_element_objects(&mv)?));
+    }
     let fmt = crate::mv_adjust_fmt(&mv.format.borrow())?;
     // Recurse one dimension per level, accumulating the multi-index;
     // `read_element` resolves each leaf (linear- or suboffset-addressed).

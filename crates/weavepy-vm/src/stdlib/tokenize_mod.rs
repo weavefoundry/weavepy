@@ -359,6 +359,10 @@ struct Tok {
     raised: Option<RuntimeError>,
     /// lines read so far.
     lines: usize,
+    /// without `extra_tokens`, the last token's line number and line
+    /// (CPython's `last_lineno` and `last_line`), which the tokens at the
+    /// end of the source show again.
+    last: Option<(i64, Object)>,
     /// the last token is out.
     ended: bool,
     indent: usize,
@@ -396,6 +400,7 @@ impl Tok {
             source: None,
             raised: None,
             lines: 0,
+            last: None,
             ended: false,
             indent: 0,
             indstack: [0; MAXINDENT],
@@ -935,12 +940,10 @@ impl Tok {
                     if self.level > 0 {
                         return self.make(ERRORTOKEN, self.start, Some(self.cur));
                     }
-                    let ty = if self.done == Done::Eof {
-                        ENDMARKER
-                    } else {
-                        ERRORTOKEN
-                    };
-                    return self.make(ty, self.start, Some(self.cur));
+                    if self.done == Done::Eof {
+                        return self.make(ENDMARKER, None, None);
+                    }
+                    return self.make(ERRORTOKEN, self.start, Some(self.cur));
                 }
 
                 // Identifier (most frequent token!).
@@ -1893,6 +1896,16 @@ fn run(tok: &mut Tok) -> (Vec<Object>, Option<Object>) {
         };
         let line = if tok.extra_tokens && is_trailing_token {
             Object::from_static("")
+        } else if is_trailing_token
+            && tok.lineno == tok.last.as_ref().map_or(0, |(lineno, _)| *lineno)
+        {
+            // (No line since the last token's: its line again, and for a
+            // source with no line at all, no token either.)
+            let Some((_, line)) = &tok.last else {
+                tok.ended = true;
+                return (out, None);
+            };
+            line.clone()
         } else {
             let ls = line_start.min(tok.inp);
             let mut size = tok.inp - ls;
@@ -1917,6 +1930,9 @@ fn run(tok: &mut Tok) -> (Vec<Object>, Option<Object>) {
             tok.lineno
         };
         let mut end_lineno = tok.lineno;
+        if !tok.extra_tokens {
+            tok.last = Some((lineno, line.clone()));
+        }
         let mut col_offset: i64 = -1;
         let mut end_col_offset: i64 = -1;
         if let Some(s) = raw.start {

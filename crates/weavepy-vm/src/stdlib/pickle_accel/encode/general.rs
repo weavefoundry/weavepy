@@ -1052,6 +1052,21 @@ impl General<'_, '_> {
     /// The list items an iterator gives, in batches (`batch_list`).
     fn save_items_from(&mut self, items: &Object, value: &Object) -> Done {
         let mut index = 0usize;
+        // (A deque's plain values, whose saving can't change the deque: off
+        // a copy of them.)
+        let plain = match items {
+            Object::Instance(it) => {
+                crate::stdlib::collections_native::deque_iter_left(it, usize::MAX)
+                    .filter(|xs| xs.iter().all(crate::seqiter::plain_value))
+                    .and_then(|_| crate::stdlib::collections_native::deque_iter_rest(it))
+            }
+            _ => None,
+        };
+        let copied = plain.map(Object::new_tuple).map(|t| {
+            let cursor = crate::seqiter::seq_cursor_of(&t).expect("a tuple's cursor");
+            Object::Iter(crate::sync::Rc::new(crate::sync::RefCell::new(cursor)))
+        });
+        let items = copied.as_ref().unwrap_or(items);
         while self.enc.protocol == 0 {
             // (One at a time: no APPENDS.)
             let Some(item) = self.interp.iter_next_object(items.clone())? else {

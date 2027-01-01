@@ -64,6 +64,7 @@ mod frame_jit;
 #[path = "frame_jit_off.rs"]
 mod frame_jit;
 mod frame_slots;
+mod free_loop;
 pub mod frozen_code_cache;
 pub mod frozen_table;
 pub mod gc_trace;
@@ -116,6 +117,7 @@ pub mod unicode_numeric;
 pub mod vm_singletons;
 pub mod weak_object;
 pub mod weakref_registry;
+mod world;
 
 use crate::builtin_types::{builtin_types, instance_is_subclass, make_exception_with_class};
 use crate::error::{
@@ -5605,9 +5607,7 @@ impl Interpreter {
             // (see `leaf_burst`). Whatever instruction stopped it executes
             // below through the ordinary single-step path, prologue and
             // all.
-            let burst_ok = self.burst_on
-                && !crate::specialize::stats_enabled()
-                && lgen & u64::from(crate::hot_gates::THREADS_FREE) == 0;
+            let burst_ok = self.burst_on && !crate::specialize::stats_enabled();
             let cur_pc: usize;
             let mut instruction_ran = false;
             let stepped = if let Some((stepped, at)) = pending.take() {
@@ -5623,15 +5623,22 @@ impl Interpreter {
                 // corresponding gates cold — each gate's producer bumps the
                 // loop generation before its gate can read hot, so the full
                 // prologue resumes on the very next instruction.
-                let quiet_exit = if burst_ok {
-                    Some(self.quiet_run(
+                let quiet_exit = if !burst_ok {
+                    None
+                } else if lgen & u64::from(crate::hot_gates::THREADS_FREE) != 0 {
+                    Some(self.free_run(
                         frame,
                         QuietShell::Ready(&shell),
                         loop_snap_gen,
                         &mut prev_pc,
                     ))
                 } else {
-                    None
+                    Some(self.quiet_run(
+                        frame,
+                        QuietShell::Ready(&shell),
+                        loop_snap_gen,
+                        &mut prev_pc,
+                    ))
                 };
                 // The shell a frame object reads its `lasti` from, or a lazy
                 // traceback entry will materialize from (see
@@ -5686,6 +5693,10 @@ impl Interpreter {
                 // Each bit-guarded arm below re-checks its subsystem's
                 // precise gate, so a stale-set bit is harmless.
                 let hot = crate::hot_gates::load();
+                // Another thread collects garbage, without the GIL.
+                if hot & crate::hot_gates::STOP_THREADS != 0 {
+                    crate::world::stand_still();
+                }
                 // Prompt finalization. Between bytecodes — a safe point with no
                 // outstanding container borrows — run the `__del__`s and
                 // weakref callbacks queued by objects that died during the
@@ -5699,6 +5710,7 @@ impl Interpreter {
                 // the collector itself (see `gc_trace::GcState::track`).
                 if hot & crate::hot_gates::GC_DUE != 0 {
                     crate::hot_gates::clear(crate::hot_gates::GC_DUE);
+                    crate::types::drop_many_old_tables();
                     if gc_trace::maybe_auto_collect() {
                         self.run_pending_finalizers();
                     }
@@ -8904,6 +8916,9 @@ impl Interpreter {
         prev_pc: &mut Option<usize>,
         native: Option<&frame_jit::Native>,
     ) -> QuietExit {
+        if snap_gen & u64::from(crate::hot_gates::THREADS_FREE) != 0 {
+            return self.free_run(frame, shell, snap_gen, prev_pc);
+        }
         // SAFETY (for the reads in `quiet_frame`): the flag is this
         // thread's own thread-local, which outlives this call; a greenlet
         // switch moves stacks, never OS threads.
@@ -8943,7 +8958,7 @@ impl Interpreter {
         #[cfg(not(feature = "jit"))]
         let _ = native;
         // SAFETY: the roots are this call's own.
-        unsafe { self.quiet_run_loop(&roots, snap_gen, prev_pc, entry) }
+        unsafe { self.quiet_run_loop::<false>(&roots, snap_gen, prev_pc, entry) }
     }
 
     /// [`Self::quiet_run_from`]'s loop, from `entry` on.
@@ -8951,9 +8966,10 @@ impl Interpreter {
     /// # Safety
     ///
     /// `roots` name live activations that nothing else borrows, the root's
-    /// first (its vector empty but for what `entry`'s run pushed).
+    /// first (its vector empty but for what `entry`'s run pushed). `FREE`
+    /// runs them without the GIL (see [`free_loop`]).
     #[inline(always)]
-    unsafe fn quiet_run_loop(
+    unsafe fn quiet_run_loop<const FREE: bool>(
         &mut self,
         roots: &SwitchRoots,
         snap_gen: u64,
@@ -8966,6 +8982,7 @@ impl Interpreter {
             let top: Option<*mut InlineAct> =
                 unsafe { (*roots.inl).last_mut().map(|t| &raw mut **t) };
             let ev = match top {
+                _ if FREE => self.free_frame(snap_gen, prev_pc, entry, roots),
                 None => unsafe {
                     self.quiet_frame(
                         &mut *roots.root,
@@ -9786,6 +9803,7 @@ impl Interpreter {
         // compiled once so native callers can take the direct lanes.
         #[cfg(feature = "jit")]
         if act.frame.code.jit_hint.bump_lean_entries() == crate::tier2::lean_warm_at()
+            && !crate::gil::free_threading_enabled()
             && !crate::tier2::jit_off_for_process()
             && !act.frame.code.jit_hint.is_not_jitable()
         {
@@ -14697,6 +14715,25 @@ impl Interpreter {
         .then_some(gen)
     }
 
+    /// [`Self::lean_snapshot`], or the generation under which the loop is as
+    /// quiet but for threads that run without the GIL: an activation that
+    /// starts under that runs in the loop of [`free_loop`].
+    #[inline]
+    fn lean_snapshot_free(&self) -> Option<u64> {
+        self.lean_snapshot().or_else(|| self.free_snapshot())
+    }
+
+    #[inline(never)]
+    fn free_snapshot(&self) -> Option<u64> {
+        let gen = crate::hot_gates::loop_gen();
+        (gen & u64::from(crate::hot_gates::THREADS_FREE) != 0
+            && self.burst_on
+            && !crate::specialize::stats_enabled()
+            && crate::hot_gates::load() & !crate::hot_gates::THREADS_FREE == 0
+            && !crate::trace::any_observers_active())
+        .then_some(gen)
+    }
+
     /// Whether `code` may run as a lean activation: nothing about it needs
     /// the general prologue (an undecodable `co_code` raises there), and
     /// the tier-2 JIT hasn't claimed its calls (the general prologue is
@@ -14747,7 +14784,7 @@ impl Interpreter {
     /// interpreting that iteration — such code stays the interpreter's
     /// even when the JIT could take it.
     #[inline(always)]
-    fn lean_gen_code_ok(code: &CodeObject) -> bool {
+    pub(crate) fn lean_gen_code_ok(code: &CodeObject) -> bool {
         // (The second time on, mostly.)
         (code.jit_hint.is_not_jitable()
             && code.wire.as_ref().is_none_or(|w| w.exec_error.is_none()))
@@ -14929,10 +14966,13 @@ impl Interpreter {
         frame: &mut Frame,
         snap_gen: u64,
     ) -> Result<Object, RuntimeError> {
+        #[cfg(feature = "jit")]
+        let free = snap_gen & u64::from(crate::hot_gates::THREADS_FREE) != 0;
         // A loop-free body stays interpreted here, but a hot one is still
         // compiled once so native callers can take the direct lanes.
         #[cfg(feature = "jit")]
-        if crate::tier2::builtin_call_warms(frame.code.jit_hint.bump_lean_entries())
+        if !free
+            && crate::tier2::builtin_call_warms(frame.code.jit_hint.bump_lean_entries())
             && !crate::tier2::jit_off_for_process()
             && !frame.code.jit_hint.is_not_jitable()
         {
@@ -14948,7 +14988,11 @@ impl Interpreter {
         // (a native caller's callback: `map(f, xs)`, a sort key), as a
         // generator step's does (see `quiet_native_step`).
         #[cfg(feature = "jit")]
-        let native = self.lean_entry_native(frame);
+        let native = if free {
+            None
+        } else {
+            self.lean_entry_native(frame)
+        };
         #[cfg(not(feature = "jit"))]
         let native = None;
         let exit = self.quiet_run_from(
@@ -30410,35 +30454,24 @@ impl Interpreter {
                 if !Self::core_droppable(src) {
                     return None;
                 }
-                // `{*xs, ...}` over an exact list's or tuple's items that
-                // hash natively (numbers, strings, tuples of them): each
-                // one inserted as `SET_ADD` inserts it, a duplicate left
-                // out. (An item past the check that the probe can't settle
-                // stops the update part-way, which the full handler then
-                // finishes: inserting an item again changes nothing.)
-                let owned;
-                let unpacked: Option<&[Object]> = match src {
-                    Object::Tuple(t) => Some(t),
-                    // SAFETY: a read between two instructions.
-                    Object::List(l) => Some(unsafe { l.peek() }?),
-                    // (`{*d}`, `{*d.values()}`: a dict's keys, a view's
-                    // contents.)
-                    Object::Dict(_) | Object::DictView(_) => {
-                        owned = crate::seqiter::plain_contents(src)?;
-                        Some(&owned)
-                    }
-                    _ => None,
-                };
-                if let Some(items) = unpacked {
-                    if !items.iter().all(|x| crate::seqiter::plain_hashable(x, 0)) {
-                        return None;
-                    }
-                    // SAFETY: a store between two instructions (the probes
+                // `{*xs, ...}` over a container's items that hash natively
+                // (numbers, strings, tuples of them, objects compared by
+                // identity): into an empty set as `set(xs)` makes it, else
+                // each one inserted as `SET_ADD` inserts it, a duplicate
+                // left out. (An item that the probe can't settle stops the
+                // update part-way, which the full handler then finishes:
+                // inserting an item again changes nothing.)
+                if !matches!(src, Object::Set(_) | Object::FrozenSet(_)) {
+                    // SAFETY: stores between two instructions (the probes
                     // and the inserts run no code).
                     let t = unsafe { target.peek_mut() }?;
-                    for x in items {
-                        let probe = crate::object::LeafProbe::new(x)?;
-                        t.insert_probe_if(&probe, |p| p.miss_is_exact(), || DictKey(x.clone()))?;
+                    match t
+                        .is_empty()
+                        .then(|| builtins::simple_key_set(src))
+                        .flatten()
+                    {
+                        Some(data) => *t = data,
+                        None => builtins::add_plain_items(t, src)?,
                     }
                     // SAFETY: the source leaves the stack (droppable).
                     drop(unsafe { base.add(len - 1).read() });
@@ -41540,6 +41573,26 @@ impl Interpreter {
             crate::types::AttrKey::vm(crate::types::vm_key::REPR_FN),
             "__repr__",
         )
+    }
+
+    /// `repr(v)` of a plain instance whose class's
+    /// `__repr__` is a Python function that evaluates as a pure leaf,
+    /// answering a `str`.
+    #[cfg(feature = "jit")]
+    pub(crate) fn leaf_repr(&self, v: &Object) -> Option<Object> {
+        let Object::Instance(inst) = v else {
+            return None;
+        };
+        if inst.native.get().is_some() {
+            return None;
+        }
+        let f = Self::instance_dunder_function(
+            inst,
+            crate::types::AttrKey::vm(crate::types::vm_key::REPR_FN),
+            "__repr__",
+        )?;
+        self.call_pure_leaf_with(&f, Some(v), &[])
+            .filter(|r| matches!(r, Object::Str(_)))
     }
 
     /// `str(obj)` (or with `repr`, `repr(obj)`) of a plain instance whose
@@ -64145,6 +64198,33 @@ impl Interpreter {
         Some(out)
     }
 
+    /// Step the iterator `it` to its end, keeping nothing
+    /// (`deque(it, maxlen=0)`, `itertools`' `consume` recipe).
+    pub(crate) fn exhaust(
+        &mut self,
+        it: &Object,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Result<(), RuntimeError> {
+        match it {
+            Object::Iter(c) => {
+                if let Ok(mut c) = c.try_borrow_mut() {
+                    c.skip_rest();
+                }
+            }
+            Object::Generator(g) => {
+                while let Some(x) = self.gen_drain_next(g, Some(FoldSink::Discard))? {
+                    drop(x);
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        while let Some(x) = self.iter_next_in_place(it, globals)? {
+            drop(x);
+        }
+        Ok(())
+    }
+
     pub(crate) fn collect_iterable(
         &mut self,
         v: &Object,
@@ -64226,6 +64306,24 @@ impl Interpreter {
         // An adapter (`list(map(f, xs))`), ahead of the instance kinds'
         // probes below (each a call that turns it away).
         if let Object::LazyIter(l) = v {
+            // (A Python callback's, each in the activation kept for it.)
+            #[cfg(feature = "jit")]
+            if let Some(mut step) = self.kept_adapter_step(l, globals) {
+                let mut out = Vec::new();
+                loop {
+                    match step {
+                        Ok(Some(x)) => out.push(x),
+                        Ok(None) => return Ok(out),
+                        Err(e) if crate::seqiter::is_stop_iteration(&e) => return Ok(out),
+                        Err(e) => return Err(e),
+                    }
+                    let Some(next) = self.kept_adapter_step(l, globals) else {
+                        out.extend(self.collect_with(v, globals, hinted)?);
+                        return Ok(out);
+                    };
+                    step = next;
+                }
+            }
             if let Some(items) = crate::seqiter::lazy_collect(l, false) {
                 return Ok(items);
             }
@@ -65123,6 +65221,20 @@ impl Interpreter {
         src: &Object,
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<Object, RuntimeError> {
+        // (A deque's or an array's items, read off where they lie.)
+        if let (Object::List(l), Object::Instance(_)) = (recv, src) {
+            let items = crate::stdlib::collections_native::deque_items(src)
+                .or_else(|| crate::stdlib::struct_mod::array_items(src));
+            if let Some(items) = items {
+                l.borrow_mut().extend(items);
+                return Ok(Object::None);
+            }
+        }
+        if let (Object::Set(_), Object::Instance(_)) = (recv, src) {
+            if let Some(r) = crate::builtins::set_update_fast(&[recv.clone(), src.clone()]) {
+                return r;
+            }
+        }
         let it = self.make_iter(src, globals)?;
         // (`list.extend` asks the source's length, as CPython's
         // `list_extend` does; `set.update` doesn't.)
@@ -65471,6 +65583,9 @@ impl Interpreter {
         if let Some(total) = builtins::sum_exact_int_range(&args[0], &acc) {
             return Ok(total);
         }
+        if let Some(total) = builtins::sum_plain_source(&args[0], &acc) {
+            return total;
+        }
         // A live one-dimensional memoryview (`sum(mv.cast("i"))`): its
         // elements, read with no code run, summed as a list's (all ints or
         // floats; a `c` view's bytes take the loop's error below).
@@ -65625,15 +65740,7 @@ impl Interpreter {
                     total.add(self, x)?;
                 }
             }
-            loop {
-                let x = match self.lazy_core_next(l) {
-                    Some(Some(x)) => x,
-                    Some(None) => break,
-                    None => match self.lazy_iter_next(l, globals)? {
-                        Some(x) => x,
-                        None => break,
-                    },
-                };
+            while let Some(x) = self.lazy_iter_next(l, globals)? {
                 total.add(self, x)?;
             }
             return Ok(total.finish());
@@ -65763,15 +65870,6 @@ impl Interpreter {
                 }
             }
         }
-        let items: Vec<Object> = if args.len() == 1 {
-            self.collect_iterable(&args[0], globals)?
-        } else {
-            args.to_vec()
-        };
-        if items.is_empty() {
-            return default
-                .ok_or_else(|| value_error(format!("{name}() iterable argument is empty")));
-        }
         // A leaf builtin key (`key=abs`, `key=len`): its body called
         // directly, as a call site runs it (the general call otherwise).
         let leaf = match &key_fn {
@@ -65807,6 +65905,47 @@ impl Interpreter {
             Some(f) if pure => self.instance_call_fast(f).map(|fast| (fast, f)),
             _ => None,
         };
+        // (A key that may run Python code is called on each item as it
+        // comes: the source can tell, and may never end. One that has
+        // answered for the first item without running any is asked about
+        // the rest once they're all here.)
+        let lazy =
+            key_fn.is_some() && leaf.is_none() && args.len() == 1 && object_needs_vm_iter(&args[0]);
+        let mut source = None;
+        let mut first = None;
+        if lazy {
+            let it = self.make_iter(&args[0], globals)?;
+            if pure && matches!(it, Object::Generator(_) | Object::LazyIter(_)) {
+                first = self.step_source(&it, globals)?;
+                if let (Some(x), Some(f)) = (&first, &key_fn) {
+                    pure = self
+                        .pure_callback(f, std::slice::from_ref(x), true)
+                        .is_some();
+                }
+            } else {
+                pure = false;
+            }
+            source = Some(it);
+        }
+        let streams = lazy && !pure;
+        let items: Vec<Object> = if streams {
+            Vec::new()
+        } else if let Some(it) = &source {
+            let mut items = Vec::new();
+            if let Some(x) = first.take() {
+                items = self.collect_iterable(it, globals)?;
+                items.insert(0, x);
+            }
+            items
+        } else if args.len() == 1 {
+            self.collect_iterable(&args[0], globals)?
+        } else {
+            args.to_vec()
+        };
+        if items.is_empty() && !streams {
+            return default
+                .ok_or_else(|| value_error(format!("{name}() iterable argument is empty")));
+        }
         let mut key_of = |slf: &mut Self, item: &Object| -> Result<Object, RuntimeError> {
             if let Some((fast, first)) = call_fast {
                 // SAFETY: bitwise views of the live key function (or its
@@ -65859,6 +65998,30 @@ impl Interpreter {
                 Ok(item.clone())
             }
         };
+        if let (true, Some(it)) = (streams, &source) {
+            let mut best: Option<(Object, Object)> = None;
+            loop {
+                let next = match first.take() {
+                    Some(x) => Some(x),
+                    None => self.step_source(it, globals)?,
+                };
+                let Some(x) = next else {
+                    break;
+                };
+                let k = key_of(self, &x)?;
+                let take = match &best {
+                    Some((_, b)) => self.beats(&k, b, want_max)?,
+                    None => true,
+                };
+                if take {
+                    best = Some((x, k));
+                }
+            }
+            return best
+                .map(|(x, _)| x)
+                .or(default)
+                .ok_or_else(|| value_error(format!("{name}() iterable argument is empty")));
+        }
         // Keys a getter reads without running code (`itemgetter(1)`,
         // `attrgetter("x")`, `lambda kv: kv[1]`), all at once, when every
         // one is an exact number or string: comparing them runs no code
@@ -65889,55 +66052,79 @@ impl Interpreter {
                 Some(keys) => keys[i].clone(),
                 None => key_of(self, item)?,
             };
-            // CPython's `min`/`max` use `PyObject_RichCompareBool` with
-            // `Py_LT`/`Py_GT` (not the native ordering), so user `__lt__` /
-            // `__gt__` — `Fraction`, `Decimal`, any rich-comparable type —
-            // drives selection (`test_statistics` `approx_equal`). Strict
-            // comparison keeps the *first* extremum on ties, as CPython does.
-            let take = match (&candidate_key, &best_key) {
-                // (Two machine ints compare natively.)
-                (Object::Int(c), Object::Int(b)) => {
-                    if want_max {
-                        c > b
-                    } else {
-                        c < b
-                    }
-                }
-                // (Two floats likewise; a NaN is never taken, as `>` and
-                // `<` answer for one.)
-                (Object::Float(c), Object::Float(b)) => {
-                    if want_max {
-                        c > b
-                    } else {
-                        c < b
-                    }
-                }
-                _ => {
-                    let op = if want_max {
-                        CompareKind::Gt
-                    } else {
-                        CompareKind::Lt
-                    };
-                    // (Keys that compare without running code, two
-                    // `(len(w), w)` tuples among them, natively.)
-                    // (A plain instance's own method decides: no probe.)
-                    let plain = if plain_order_candidate(&candidate_key) {
-                        plain_compare(&candidate_key, &best_key, op)
-                    } else {
-                        None
-                    };
-                    match plain {
-                        Some(t) => t,
-                        None => self.op_compare(&candidate_key, &best_key, op)?,
-                    }
-                }
-            };
+            let take = self.beats(&candidate_key, &best_key, want_max)?;
             if take {
                 best_value = item.clone();
                 best_key = candidate_key;
             }
         }
         Ok(best_value)
+    }
+
+    /// The next item of the iterator `it`, for a loop that calls back
+    /// between them.
+    fn step_source(
+        &mut self,
+        it: &Object,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Result<Option<Object>, RuntimeError> {
+        match it {
+            Object::Generator(g) => self.gen_drain_next(g, None),
+            it => self.iter_next(it, globals),
+        }
+    }
+
+    /// Whether `max()` (`min()` without `want_max`) takes the value of
+    /// `candidate_key` over the one of `best_key`.
+    fn beats(
+        &mut self,
+        candidate_key: &Object,
+        best_key: &Object,
+        want_max: bool,
+    ) -> Result<bool, RuntimeError> {
+        // CPython's `min`/`max` use `PyObject_RichCompareBool` with
+        // `Py_LT`/`Py_GT` (not the native ordering), so user `__lt__` /
+        // `__gt__` — `Fraction`, `Decimal`, any rich-comparable type —
+        // drives selection (`test_statistics` `approx_equal`). Strict
+        // comparison keeps the *first* extremum on ties, as CPython does.
+        Ok(match (candidate_key, best_key) {
+            // (Two machine ints compare natively.)
+            (Object::Int(c), Object::Int(b)) => {
+                if want_max {
+                    c > b
+                } else {
+                    c < b
+                }
+            }
+            // (Two floats likewise; a NaN is never taken, as `>` and
+            // `<` answer for one.)
+            (Object::Float(c), Object::Float(b)) => {
+                if want_max {
+                    c > b
+                } else {
+                    c < b
+                }
+            }
+            _ => {
+                let op = if want_max {
+                    CompareKind::Gt
+                } else {
+                    CompareKind::Lt
+                };
+                // (Keys that compare without running code, two
+                // `(len(w), w)` tuples among them, natively.)
+                // (A plain instance's own method decides: no probe.)
+                let plain = if plain_order_candidate(candidate_key) {
+                    plain_compare(candidate_key, best_key, op)
+                } else {
+                    None
+                };
+                match plain {
+                    Some(t) => t,
+                    None => self.op_compare(candidate_key, best_key, op)?,
+                }
+            }
+        })
     }
 
     fn do_any_all_call(
@@ -66028,7 +66215,10 @@ impl Interpreter {
                     Object::Int(n) => *n != 0,
                     Object::None => false,
                     Object::Str(s) => !s.is_empty(),
-                    _ => self.obj_truthy(&x, globals)?,
+                    _ => match crate::seqiter::item_truth(&x) {
+                        Some(truth) => truth,
+                        None => self.obj_truthy(&x, globals)?,
+                    },
                 };
                 if truth == want_any {
                     return Ok(Object::Bool(want_any));
@@ -66051,8 +66241,19 @@ impl Interpreter {
             }
             return Ok(Object::Bool(!want_any));
         }
+        // (A dict, deque, view or buffer: its items read where they lie,
+        // while their truth runs no code.)
+        if let Some(r) = crate::seqiter::any_all_fast(args, want_any) {
+            return r;
+        }
         let it = self.make_iter(&args[0], globals)?;
         while let Some(x) = self.iter_next(&it, globals)? {
+            if let Some(truth) = crate::seqiter::item_truth(&x) {
+                if truth == want_any {
+                    return Ok(Object::Bool(want_any));
+                }
+                continue;
+            }
             // `PyObject_IsTrue` per element (a foreign multi-element array
             // raises "truth value ... ambiguous"): route through the faithful
             // truthiness, not the infallible `is_truthy`.
@@ -68042,6 +68243,9 @@ impl Interpreter {
         if let Some(method) = instance_method(obj, "__reversed__") {
             return self.call(&method, &[], &[], globals);
         }
+        if let Some(it) = crate::stdlib::mmap_mod::sequence_iter(obj, true) {
+            return Ok(it);
+        }
         if let Object::Instance(inst) = obj {
             if let (Some(len_m), Some(getitem)) = (
                 instance_method(obj, "__len__"),
@@ -69939,7 +70143,9 @@ impl Interpreter {
                 }
                 // An `xml.etree` element (no `__iter__`; a native
                 // `__getitem__`) walks its children natively.
-                if let Some(it) = crate::stdlib::elementtree_native::sequence_iter(v) {
+                if let Some(it) = crate::stdlib::elementtree_native::sequence_iter(v)
+                    .or_else(|| crate::stdlib::mmap_mod::sequence_iter(v, false))
+                {
                     return Ok(it);
                 }
                 // Legacy sequence protocol: an object that defines
@@ -70600,9 +70806,92 @@ impl Interpreter {
         l: &Rc<crate::object::PyLazyIter>,
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<Option<Object>, RuntimeError> {
-        match self.lazy_iter_step(l, globals) {
+        #[cfg(feature = "jit")]
+        let stepped = match self.kept_adapter_step(l, globals) {
+            Some(r) => r,
+            None => self.lazy_iter_step(l, globals),
+        };
+        #[cfg(not(feature = "jit"))]
+        let stepped = self.lazy_iter_step(l, globals);
+        match stepped {
             Err(e) if crate::seqiter::is_stop_iteration(&e) => Ok(None),
             r => r,
+        }
+    }
+
+    /// The step of a `map` or `filter` over one plain cursor, whose callback is a Python function, or a method bound to one,
+    /// with a kept activation waiting (see [`Self::lean_callback`]): the
+    /// callback run there, past the layers of the general step. `None`,
+    /// nothing done, for any other.
+    #[cfg(feature = "jit")]
+    #[inline]
+    fn kept_adapter_step(
+        &mut self,
+        l: &Rc<crate::object::PyLazyIter>,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Option<Result<Option<Object>, RuntimeError>> {
+        use crate::object::LazyIterKind;
+        loop {
+            // SAFETY: nothing here runs code; the views end with the
+            // block.
+            let (keep, func, v, filter) = unsafe {
+                let (func, src, filter) = match l.state.peek()? {
+                    LazyIterKind::Map { func, iters, .. } => match iters.as_slice() {
+                        [src] => (func, src, false),
+                        _ => return None,
+                    },
+                    LazyIterKind::Filter { func, source } => (func, source, true),
+                    _ => return None,
+                };
+                let f = match func {
+                    Object::Function(f) => f,
+                    Object::BoundMethod(bm) if !bm.redispatch_descriptor => match &bm.function {
+                        Object::Function(f) => f,
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                let Object::Iter(c) = src else {
+                    return None;
+                };
+                let c = c.peek_mut()?;
+                let keep = self.kept_take(f)?;
+                let Some(v) = c.pure_next() else {
+                    self.lean_keep_store(keep);
+                    return crate::seqiter::cursor_end_quietly(src).map(Ok);
+                };
+                (keep, func.clone(), v, filter)
+            };
+            let kept = filter.then(|| v.clone());
+            let r = match &func {
+                Object::Function(f) => self.kept_call(keep, f, [v]).map_err(|[v]| v),
+                Object::BoundMethod(bm) => {
+                    let Object::Function(f) = &bm.function else {
+                        unreachable!("checked above");
+                    };
+                    self.kept_call(keep, f, [bm.receiver.clone(), v])
+                        .map_err(|[_, v]| v)
+                }
+                _ => unreachable!("checked above"),
+            };
+            let r = r.unwrap_or_else(|v| self.seq_call1(&func, v, globals));
+            let Some(v) = kept else {
+                return Some(r.map(Some));
+            };
+            let passes = match r {
+                Ok(Object::Bool(b)) => Ok(b),
+                Ok(r) => {
+                    let t = self.obj_truthy(&r, globals);
+                    self.release(r);
+                    t
+                }
+                Err(e) => Err(e),
+            };
+            match passes {
+                Ok(true) => return Some(Ok(Some(v))),
+                Ok(false) => self.release(v),
+                Err(e) => return Some(Err(e)),
+            }
         }
     }
 
@@ -71019,8 +71308,17 @@ impl Interpreter {
                     },
                     _ => self.dispatch_binary_op(&current, &step, BinOpKind::Add, globals)?,
                 };
+                let mut stepped = false;
                 if let LazyIterKind::Count { current: c, .. } = &mut *l.state.borrow_mut() {
-                    *c = new;
+                    // (Without the GIL another thread may have taken this
+                    // value while the sum was made: then the next one.)
+                    stepped = !crate::gil::free_threading_enabled() || c.is_same(&current);
+                    if stepped {
+                        *c = new;
+                    }
+                }
+                if !stepped {
+                    return self.lazy_iter_step_general(l, globals);
                 }
                 Ok(Some(current))
             }
@@ -73424,7 +73722,8 @@ impl Interpreter {
         fold: Option<FoldSink>,
         raw_return: bool,
     ) -> Option<Result<Object, RuntimeError>> {
-        let snap_gen = self.lean_snapshot()?;
+        let snap_gen = self.lean_snapshot_free()?;
+        let free = snap_gen & u64::from(crate::hot_gates::THREADS_FREE) != 0;
         if self.dbg_sample
             || crate::trace::eval_frame_record_active()
             || crate::stdlib::greenlet_native::on_greenlet_stack()
@@ -73514,12 +73813,17 @@ impl Interpreter {
             }
             // A simple body runs to its next yield in place (see
             // `gen_fast`), folding the draining consumer's yields as it goes.
-            let mut fast = self.gen_fast_run(frame, snap_gen, fold);
+            let mut fast = if free {
+                gen_fast::GenStep::Bail
+            } else {
+                self.gen_fast_run(frame, snap_gen, fold)
+            };
             // Fast steps stop at the eval breaker; a draining consumer's
             // single send would then finish the whole generator on the
             // slow path. Service the breaker here (as the quiet loop's
             // checkpoint does) and keep stepping.
-            while matches!(fast, gen_fast::GenStep::Bail)
+            while !free
+                && matches!(fast, gen_fast::GenStep::Bail)
                 && self.gil_countdown <= 1
                 && crate::hot_gates::loop_gen() == snap_gen
                 && !frame.sent_consumed
@@ -73549,7 +73853,11 @@ impl Interpreter {
                 };
                 let mut prev_pc: Option<usize> = None;
                 #[cfg(feature = "jit")]
-                let native = self.gen_step_native(frame);
+                let native = if free {
+                    None
+                } else {
+                    self.gen_step_native(frame)
+                };
                 #[cfg(not(feature = "jit"))]
                 let native = None;
                 let run = if let Some(err) = frame.take_step_err() {
@@ -73802,6 +74110,19 @@ impl Interpreter {
                 None => return Ok(()),
             }
         }
+    }
+
+    /// The rest of `g`'s items pushed to `list`'s, each as it's yielded.
+    pub(crate) fn gen_collect_into(
+        &mut self,
+        g: &Rc<PyGenerator>,
+        list: &Rc<RefCell<Vec<Object>>>,
+    ) -> Result<(), RuntimeError> {
+        let sink = Some(FoldSink::Collect(list.as_ptr()));
+        while let Some(x) = self.gen_drain_next(g, sink)? {
+            list.borrow_mut().push(x);
+        }
+        Ok(())
     }
 
     /// The next item a consumer draining `g` (`list`, `sum`, `any`, ...)
@@ -79982,7 +80303,9 @@ impl Interpreter {
                     "__kwdefaults__" if !matches!(value, Object::Dict(_) | Object::None) => {
                         return Err(type_error("__kwdefaults__ must be set to a dict object"));
                     }
-                    "__name__" | "__qualname__" if !matches!(value, Object::Str(_)) => {
+                    "__name__" | "__qualname__"
+                        if !matches!(value, Object::Str(_) | Object::WStr(_)) =>
+                    {
                         return Err(type_error(format!("{name} must be set to a string object")));
                     }
                     "__annotations__" if !matches!(value, Object::Dict(_) | Object::None) => {
@@ -83556,7 +83879,10 @@ impl Interpreter {
                         let (iterable, start) = crate::seqiter::enumerate_args(args, kwargs)?;
                         return self.enumerate_lazy(&iterable, start.as_ref(), outer_globals);
                     }
+                    // (`math.prod(xs, start=3)` steps its own iterator: what
+                    // follows would lose the keyword.)
                     if matches!(b.name, "sum" | "all" | "any" | "prod")
+                        && kwargs.is_empty()
                         && args.first().is_some_and(needs_vm_iter)
                     {
                         // These consume their iterable in full (or short-circuit
@@ -84259,9 +84585,8 @@ impl Interpreter {
                 // If the class's *metaclass* overrides `__call__`,
                 // dispatch through it so EnumMeta etc. can hook
                 // calls like `Color(3)`.
-                let bt = builtin_types();
-                let meta = ty.metaclass_or_type();
-                if !Rc::ptr_eq(&meta, &bt.type_) {
+                if !ty.metaclass_is_type() {
+                    let meta = ty.metaclass_or_type();
                     if let Some(call_method) = meta.lookup("__call__") {
                         // CPython's `lookup_maybe_method`: a non-descriptor
                         // `__call__` (e.g. typing's `_TypedDictMeta.__call__
@@ -87074,17 +87399,17 @@ impl Interpreter {
             // A natively served class's instances are never tracked
             // (see `stdlib::datetime_native`).
             return (
-                Object::Instance(Rc::new(PyInstance::new(cls.clone()))),
+                Object::Instance(Rc::new(PyInstance::new(Rc::clone_shared(cls)))),
                 false,
             );
         }
         if !cls.flags.is_builtin && !cls.instances_need_finalize() {
             (
-                Object::Instance(PyInstance::new_deferred(cls.clone())),
+                Object::Instance(PyInstance::new_deferred(Rc::clone_shared(cls))),
                 false,
             )
         } else {
-            let inst = Object::Instance(Rc::new(PyInstance::new(cls.clone())));
+            let inst = Object::Instance(Rc::new(PyInstance::new(Rc::clone_shared(cls))));
             gc_trace::track(&inst);
             (inst, true)
         }
@@ -90189,7 +90514,7 @@ impl Interpreter {
         if cells.is_none() && !Self::binds_own_cells(f, code) {
             return None;
         }
-        let snap_gen = self.lean_snapshot()?;
+        let snap_gen = self.lean_snapshot_free()?;
         // (A native caller's own caller may still wait on the pending list,
         // published by a builtin lane: the activation's first flush pushes
         // its shell, outermost first, as for any lean caller.)
@@ -91108,7 +91433,7 @@ impl Interpreter {
             let mut prev_pc: Option<usize> = None;
             let exit = match self.quiet_native_left(&roots, sw, st, status, snap_gen) {
                 Ok(exit) => exit,
-                Err(entry) => self.quiet_run_loop(&roots, snap_gen, &mut prev_pc, entry),
+                Err(entry) => self.quiet_run_loop::<false>(&roots, snap_gen, &mut prev_pc, entry),
             };
             let shell = (*keep).act.shell.take();
             self.lean_finish(&mut *roots.root, shell, exit, exc_depth_on_entry)
@@ -93942,10 +94267,11 @@ impl Interpreter {
         mut locals: Vec<Object>,
     ) -> Result<Object, RuntimeError> {
         let code = f.code();
-        if let Some(snap_gen) = self.lean_snapshot() {
+        if let Some(snap_gen) = self.lean_snapshot_free() {
             // A pure leaf evaluates frameless, as the core loop's call does.
             let nargs = code.arg_count as usize;
             if nargs <= 8
+                && snap_gen & u64::from(crate::hot_gates::THREADS_FREE) == 0
                 && locals.len() >= nargs
                 && code_is_pure_leaf(&code)
                 && pure_leaf_warm(&code)
@@ -100945,6 +101271,18 @@ fn slice_needs_resolution(s: &PySlice) -> bool {
 /// Pre-resolve every bound of a slice to `None`/`Int`. Run *before*
 /// borrowing the target container: `__index__` reentry can execute
 /// arbitrary Python (including code that mutates the container).
+/// [`resolve_slice_ints`], where some bound needs it.
+pub(crate) fn slice_of_ints(s: &PySlice) -> Result<std::borrow::Cow<'_, PySlice>, RuntimeError> {
+    Ok(if slice_needs_resolution(s) {
+        std::borrow::Cow::Owned(resolve_slice_ints(s)?)
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    })
+}
+
+/// Pre-resolve every bound of a slice to `None`/`Int`. Run *before*
+/// borrowing the target container: `__index__` reentry can execute
+/// arbitrary Python (including code that mutates the container).
 fn resolve_slice_ints(s: &PySlice) -> Result<PySlice, RuntimeError> {
     let resolve = |o: &Object| -> Result<Object, RuntimeError> {
         Ok(match slice_bound_index(o)? {
@@ -101437,20 +101775,9 @@ pub(crate) fn range_slice_small(r: &crate::object::Range, s: &PySlice) -> Option
     };
     let start = resolve(&s.start, if backwards { upper } else { lower })?;
     let stop = resolve(&s.stop, if backwards { lower } else { upper })?;
-    let slicelen = if backwards {
-        if stop < start {
-            (start - stop - 1) / -step + 1
-        } else {
-            0
-        }
-    } else if start < stop {
-        (stop - start - 1) / step + 1
-    } else {
-        0
-    };
     let new_start = r_start.checked_add(start.checked_mul(r_step)?)?;
     let new_step = r_step.checked_mul(step)?;
-    let new_stop = new_start.checked_add(slicelen.checked_mul(new_step)?)?;
+    let new_stop = r_start.checked_add(stop.checked_mul(r_step)?)?;
     Some(Object::Range(Rc::new(crate::object::Range::new(
         new_start, new_stop, new_step,
     ))))
@@ -101504,21 +101831,10 @@ pub(crate) fn range_slice(
     };
     let start = resolve(&s.start, if backwards { &upper } else { &lower })?;
     let stop = resolve(&s.stop, if backwards { &lower } else { &upper })?;
-    let slicelen = if backwards {
-        if stop < start {
-            (&start - &stop - &one) / (-&step) + &one
-        } else {
-            zero.clone()
-        }
-    } else if start < stop {
-        (&stop - &start - &one) / &step + &one
-    } else {
-        zero.clone()
-    };
     let (r_start, _, r_step) = r.bounds();
     let new_start = &r_start + &start * &r_step;
     let new_step = &r_step * &step;
-    let new_stop = &new_start + &slicelen * &new_step;
+    let new_stop = &r_start + &stop * &r_step;
     Ok(Object::Range(Rc::new(crate::object::Range::from_bigints(
         new_start, new_stop, new_step,
     ))))
@@ -101527,7 +101843,10 @@ pub(crate) fn range_slice(
 /// `del data[start:stop:step]` — remove the slice members in place,
 /// returning them so the caller can prompt-reap (mirrors
 /// [`apply_slice_assignment`]).
-fn apply_slice_deletion(data: &mut Vec<Object>, s: &PySlice) -> Result<Vec<Object>, RuntimeError> {
+pub(crate) fn apply_slice_deletion(
+    data: &mut Vec<Object>,
+    s: &PySlice,
+) -> Result<Vec<Object>, RuntimeError> {
     // A unit step's run, from its bounds alone (`del items[-k:]`).
     if matches!(s.step, Object::None | Object::Int(1)) {
         let len = data.len() as i64;
@@ -102042,11 +102361,89 @@ pub(crate) fn mv_adjust_fmt(fmt: &str) -> Result<char, RuntimeError> {
     )))
 }
 
+/// The `n` numbers of the format `fmt` that lie `stride` bytes apart from
+/// `start` on: `None` for a format or a place that the general loop must
+/// look at.
+fn mv_plain_run(
+    fmt: char,
+    all: &[u8],
+    start: isize,
+    stride: isize,
+    n: usize,
+) -> Option<Vec<Object>> {
+    fn run<const W: usize>(
+        all: &[u8],
+        start: isize,
+        stride: isize,
+        n: usize,
+        item: impl Fn([u8; W]) -> Object,
+    ) -> Option<Vec<Object>> {
+        if n == 0 {
+            return Some(Vec::new());
+        }
+        let last = start.checked_add(stride.checked_mul(isize::try_from(n).ok()? - 1)?)?;
+        let (low, high) = (start.min(last), start.max(last));
+        if low < 0 || high.checked_add(W as isize)? > all.len() as isize {
+            return None;
+        }
+        if stride == W as isize {
+            let here = &all[start as usize..][..n * W];
+            return Some(here.as_chunks::<W>().0.iter().map(|b| item(*b)).collect());
+        }
+        let place = |i: usize| (start + i as isize * stride) as usize;
+        let at = |i: usize| item(*all[place(i)..].first_chunk::<W>().expect("checked above"));
+        Some((0..n).map(at).collect())
+    }
+    let float = |x: f64| Object::Float(crate::object::tag_unpacked_nan(x));
+    match fmt {
+        'b' => run(all, start, stride, n, |[b]: [u8; 1]| {
+            Object::Int(i64::from(b as i8))
+        }),
+        'B' => run(all, start, stride, n, |[b]: [u8; 1]| {
+            Object::Int(i64::from(b))
+        }),
+        'h' => run(all, start, stride, n, |b| {
+            Object::Int(i64::from(i16::from_ne_bytes(b)))
+        }),
+        'H' => run(all, start, stride, n, |b| {
+            Object::Int(i64::from(u16::from_ne_bytes(b)))
+        }),
+        'i' => run(all, start, stride, n, |b| {
+            Object::Int(i64::from(i32::from_ne_bytes(b)))
+        }),
+        'I' => run(all, start, stride, n, |b| {
+            Object::Int(i64::from(u32::from_ne_bytes(b)))
+        }),
+        'l' | 'q' | 'n' => run(all, start, stride, n, |b| {
+            Object::Int(i64::from_ne_bytes(b))
+        }),
+        'L' | 'Q' | 'N' => run(all, start, stride, n, |b| {
+            let x = u64::from_ne_bytes(b);
+            i64::try_from(x).map_or_else(|_| Object::int_from_i128(i128::from(x)), Object::Int)
+        }),
+        'f' => run(all, start, stride, n, |b| {
+            float(f64::from(f32::from_ne_bytes(b)))
+        }),
+        'd' => run(all, start, stride, n, |b| float(f64::from_ne_bytes(b))),
+        _ => None,
+    }
+}
+
 /// Unpack every element of a 1-D memoryview into Python scalars, honouring
 /// the view's start offset, stride, and format — the element sequence
 /// CPython's `memoryiter` (and `tolist` in the 1-D case) produces.
 pub(crate) fn mv_element_objects(
     mv: &crate::object::PyMemoryView,
+) -> Result<Vec<Object>, RuntimeError> {
+    mv_element_part(mv, 0, usize::MAX)
+}
+
+/// The elements [`mv_element_objects`] gives from the index `at` on, at
+/// most `limit` of them.
+pub(crate) fn mv_element_part(
+    mv: &crate::object::PyMemoryView,
+    at: usize,
+    limit: usize,
 ) -> Result<Vec<Object>, RuntimeError> {
     let shape = mv.shape_dims();
     // CPython `memory_iter`: only 1-D views iterate; 0-dim raises TypeError
@@ -102059,7 +102456,8 @@ pub(crate) fn mv_element_objects(
             "multi-dimensional sub-views are not implemented",
         ));
     }
-    let n = shape[0];
+    let at = at.min(shape[0]);
+    let n = (shape[0] - at).min(limit);
     let fmt = mv_adjust_fmt(&mv.format.borrow())?;
     // (A direct view's elements read under one borrow of the buffer, its
     // stride looked up once: each element's read made a vector of the
@@ -102071,8 +102469,11 @@ pub(crate) fn mv_element_objects(
             .first()
             .copied()
             .unwrap_or(itemsize as isize);
-        let start = mv.start.get() as isize;
+        let start = mv.start.get() as isize + at as isize * stride;
         return mv.buffer.with_read(|all| {
+            if let Some(items) = mv_plain_run(fmt, all, start, stride, n) {
+                return Ok(items);
+            }
             let mut out = Vec::with_capacity(n);
             for i in 0..n {
                 let off = (start + i as isize * stride).max(0) as usize;
@@ -102087,7 +102488,7 @@ pub(crate) fn mv_element_objects(
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         let item = mv
-            .read_element(&[i], |b| mv_unpack_single(fmt, b))
+            .read_element(&[at + i], |b| mv_unpack_single(fmt, b))
             .unwrap_or_else(|| Err(value_error("memoryview: invalid buffer access")))?;
         out.push(item);
     }
@@ -103571,6 +103972,19 @@ pub(crate) const GEN_AHEAD: u32 = u32::MAX - 2;
 #[inline(never)]
 fn ahead_deliver(frame: &mut Frame, call_pc: usize, v: Option<Object>) {
     frame.pc = call_pc as u32;
+    // A generator expression's, whose consumer is a call (see
+    // `frame_jit::inline::genexp::running`): the constants that follow the
+    // expression come next.
+    #[cfg(feature = "jit")]
+    if frame.code.instructions[call_pc].op != OpCode::ForIter {
+        let loads = frame.code.instructions[..call_pc].iter().rev();
+        let constants = loads.take_while(|i| frame_jit::loads_late(i.op));
+        frame.pc -= constants.count() as u32;
+        if let (Some(v), Some(Object::LazyIter(l))) = (v, frame.stack.last()) {
+            frame_jit::gathered(l, v);
+        }
+        return;
+    }
     #[cfg(feature = "jit")]
     if let (Some(v), Some(Object::LazyIter(l))) = (v, frame.stack.last()) {
         seqiter::ahead_put(l, v);
@@ -103859,6 +104273,9 @@ enum FoldSink {
     Sum(*mut SumState),
     Collect(*mut Vec<Object>),
     Truth(bool),
+    /// `deque(generator, maxlen=0)`, which keeps nothing: a scalar, or a
+    /// heap value whose release runs no code.
+    Discard,
     /// `set.update()`'s set, which takes a `str`, `int` or tuple of them
     /// that it can hash and compare with no code run.
     AddTo(*const RefCell<crate::object::SetData>),
@@ -103912,6 +104329,14 @@ impl FoldSink {
                     true
                 }
             }
+            // SAFETY: the caller's contract; the value moves out.
+            Self::Discard => unsafe {
+                let quiet = crate::seqiter::dies_quietly(&*top);
+                if quiet {
+                    drop(top.read());
+                }
+                quiet
+            },
             // SAFETY: the caller's contract.
             Self::Truth(decides) => match unsafe { &*top } {
                 Object::Bool(b) => *b != decides,
@@ -103986,6 +104411,32 @@ fn instance_always_true(inst: &PyInstance) -> bool {
                 && cls.lookup("__bool__").is_none()
                 && cls.lookup("__len__").is_none()
         })
+}
+
+/// The truth of `inst` where no code of the program's decides it: an
+/// instance that is always true (see [`instance_always_true`]), or one of a
+/// class over a built-in value or container that keeps the truth of that
+/// (a named tuple, an `int` subclass's).
+pub(crate) fn instance_truth(v: &Object, inst: &PyInstance) -> Option<bool> {
+    if inst.native.get().is_none() {
+        return instance_always_true(inst).then_some(true);
+    }
+    let cls = inst.cls_raw();
+    cls.memo_verdict(crate::types::Verdict::PayloadTruth, "", || {
+        let builtin = |name: &str| match cls.lookup_with_owner(name) {
+            None => true,
+            Some((Object::Builtin(_), owner)) => owner.flags.is_builtin,
+            Some(_) => false,
+        };
+        cls.native_kind.get() == 0
+            && cls.c_ext_ptr.get() == 0
+            && !crate::object::exotic_str_keys_possible()
+            && Interpreter::default_getattribute(cls)
+            && builtin("__bool__")
+            && builtin("__len__")
+    })
+    .then(|| payload_truth(v))
+    .flatten()
 }
 
 thread_local! {
@@ -116003,6 +116454,10 @@ impl Drop for CodeDropMark {
 /// instead of a per-execution `Constant` deep-clone (string constants
 /// allocated twice per execution before this).
 struct CodeConstObjects {
+    /// Its own among all there ever were: what a thread remembers of a
+    /// site of the code (see [`free_loop`]) mustn't answer for code that
+    /// later has the same address.
+    uid: u64,
     /// (First, so that it drops before the constants do.)
     mark: CodeDropMark,
     /// (Shared, as the next, with the state that takes over when this one
@@ -116562,6 +117017,10 @@ fn warm_site<'a, T>(
     pc: usize,
     empty: fn() -> T,
 ) -> Option<&'a T> {
+    // (The entries are filled and read with the GIL held.)
+    if crate::gil::free_threading_enabled() {
+        return None;
+    }
     match table.0.get() {
         Some(t) => t.slots.get(usize::from(*t.ranks.get(pc)?)),
         None => warm_site_alloc(ext, code, table, pc, empty),
@@ -123283,6 +123742,26 @@ pub(crate) fn part_value(shape: &PartShape, item: &Object) -> Option<Object> {
             let c = crate::object::str_char_at(s, at(*i, crate::object::str_char_len(s))?)?;
             Some(Object::from_char(c))
         }
+        (PartShape::Index(i), Object::Bytes(b)) => {
+            Some(Object::Int(i64::from(b[at(*i, b.len())?])))
+        }
+        // (A named tuple's.)
+        (PartShape::Index(i), Object::Instance(inst)) => {
+            let Object::Tuple(t) = inst.native.get()? else {
+                return None;
+            };
+            let cls = inst.cls_raw();
+            if cls.native_kind.get() != 0 || cls.c_ext_ptr.get() != 0 {
+                return None;
+            }
+            cls.memo_verdict(crate::types::Verdict::TupleIndexPlain, "", || {
+                let tuple = &builtin_types().tuple_;
+                matches!((cls.lookup("__getitem__"), tuple.lookup("__getitem__")),
+                    (Some(a), Some(b)) if a.is_same(&b))
+            })
+            .then(|| t.get(at(*i, t.len())?).cloned())
+            .flatten()
+        }
         (PartShape::Key(k), Object::Dict(d)) => {
             let probe = crate::object::LeafProbe::new(k)?;
             // SAFETY: a read that runs no code.
@@ -123320,6 +123799,7 @@ struct KeptState {
 impl CodeConstObjects {
     fn new(kept: KeptState) -> Self {
         CodeConstObjects {
+            uid: free_loop::code_uid(),
             mark: CodeDropMark(kept.code),
             objects: kept.objects,
             name_hashes: kept.name_hashes,
@@ -123452,6 +123932,7 @@ impl CodeConstObjects {
             dispatch_len: self.dispatch_len,
         });
         CodeConstObjects {
+            uid: free_loop::code_uid(),
             gen_names: self.gen_names.clone(),
             ident_strs: self.ident_strs.clone(),
             positions: self.positions.clone(),
@@ -123644,9 +124125,20 @@ fn set_function_attribute(func: Object, value: Object, flag: u32) -> Result<Obje
     // The collector holds a young function (where `MAKE_FUNCTION` just put
     // it) by its address alone, so it changes in place and stays there; a
     // registered one leaves the registry while it changes.
-    let young = pf.gc_slot.is_young();
+    let mut young = pf.gc_slot.is_young();
     if !young {
         gc_trace::untrack(&Object::Function(pf.clone()));
+    }
+    // (Where threads run without the GIL, one that asks the collector for
+    // its objects may have it already: a function like it goes on instead.)
+    if crate::gil::free_threading_enabled() {
+        while Rc::get_mut(&mut pf).is_none() {
+            pf = function_over_again(&pf);
+            young = pf.gc_slot.is_young();
+            if !young {
+                gc_trace::untrack(&Object::Function(pf.clone()));
+            }
+        }
     }
     {
         let f = Rc::get_mut(&mut pf).ok_or_else(|| {
@@ -123713,6 +124205,30 @@ fn set_function_attribute(func: Object, value: Object, flag: u32) -> Result<Obje
         gc_trace::track(&obj);
     }
     Ok(obj)
+}
+
+/// A function with what the one being made, `f`, has been given so far.
+#[cold]
+#[inline(never)]
+fn function_over_again(f: &PyFunction) -> Rc<PyFunction> {
+    let made = new_function(
+        f.code.borrow().clone(),
+        &f.globals,
+        &f.builtins,
+        f.defaults.iter().cloned().collect(),
+        f.kw_defaults.iter().cloned().collect(),
+        f.closure.clone(),
+        None,
+    );
+    let Object::Function(made) = made else {
+        unreachable!("a new function")
+    };
+    *made.slot_seed.borrow_mut() = f.slot_seed.borrow().clone();
+    if let Some(slots) = f.slots_raw.get() {
+        let slots = slots.borrow().clone();
+        made.slots().borrow_mut().extend(slots);
+    }
+    made
 }
 
 /// Note that `value` is to be `f`'s `__annotate__`, in the seeds of the two

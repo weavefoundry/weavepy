@@ -27,6 +27,11 @@ fn struct_group_type() -> Rc<crate::types::TypeObject> {
 
 /// # Safety
 /// `g` must point to a live `libc::group` returned by libc.
+/// Held from a `grp` call of libc's until its answer is copied: the
+/// answer lies in a buffer that the next call, on any thread, reuses.
+#[cfg(unix)]
+static TURN: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 #[cfg(unix)]
 unsafe fn group_to_object(g: *const libc::group) -> Object {
     unsafe fn cstr(p: *const libc::c_char) -> Object {
@@ -101,6 +106,7 @@ fn grp_getgrgid(args: &[Object]) -> Result<Object, RuntimeError> {
             })
         })?
     };
+    let _turn = TURN.lock();
     let g = unsafe { libc::getgrgid(raw) };
     if g.is_null() {
         return Err(key_error(format!("getgrgid(): gid not found: {gid}")));
@@ -150,6 +156,7 @@ pub(super) fn name_arg_to_cstring(
 #[cfg(unix)]
 fn grp_getgrnam(args: &[Object]) -> Result<Object, RuntimeError> {
     let (name, cname) = name_arg_to_cstring(args, "getgrnam")?;
+    let _turn = TURN.lock();
     let g = unsafe { libc::getgrnam(cname.as_ptr()) };
     if g.is_null() {
         return Err(key_error(format!("getgrnam(): name not found: '{name}'")));
@@ -165,6 +172,7 @@ fn grp_getgrall(args: &[Object]) -> Result<Object, RuntimeError> {
             args.len()
         )));
     }
+    let _turn = TURN.lock();
     let mut entries = Vec::new();
     unsafe {
         libc::setgrent();

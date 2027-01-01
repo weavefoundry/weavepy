@@ -36,6 +36,11 @@ fn struct_passwd_type() -> Rc<crate::types::TypeObject> {
 
 /// # Safety
 /// `p` must point to a live `libc::passwd` returned by libc.
+/// Held from a `pwd` call of libc's until its answer is copied: the
+/// answer lies in a buffer that the next call, on any thread, reuses.
+#[cfg(unix)]
+static TURN: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 #[cfg(unix)]
 unsafe fn passwd_to_object(p: *const libc::passwd) -> Object {
     unsafe fn cstr(p: *const libc::c_char) -> Object {
@@ -89,6 +94,7 @@ fn pwd_getpwuid(args: &[Object]) -> Result<Object, RuntimeError> {
     let Some(uid) = uid_from_obj(arg)? else {
         return Err(key_error("getpwuid(): uid not found"));
     };
+    let _turn = TURN.lock();
     let p = unsafe { libc::getpwuid(uid) };
     if p.is_null() {
         let shown = match arg {
@@ -110,6 +116,7 @@ fn pwd_getpwnam(args: &[Object]) -> Result<Object, RuntimeError> {
         )));
     }
     let (name, cname) = super::grp_mod::name_arg_to_cstring(args, "getpwnam")?;
+    let _turn = TURN.lock();
     let p = unsafe { libc::getpwnam(cname.as_ptr()) };
     if p.is_null() {
         return Err(key_error(format!("getpwnam(): name not found: '{name}'")));
@@ -125,6 +132,7 @@ fn pwd_getpwall(args: &[Object]) -> Result<Object, RuntimeError> {
             args.len()
         )));
     }
+    let _turn = TURN.lock();
     let mut entries = Vec::new();
     unsafe {
         libc::setpwent();

@@ -62,6 +62,7 @@ use weavepy_codegen::types;
 
 mod genexp;
 pub(super) use genexp::decided_at;
+pub(crate) use genexp::{gathered, loads_late};
 
 /// How many callees deep a site's inlining goes.
 const MAX_LEVELS: usize = 3;
@@ -812,6 +813,9 @@ fn inline_op(op: OpCode) -> bool {
             | OpCode::LoadFastAndClear
             | OpCode::LoadSpecial
             | OpCode::LoadSuperAttr
+            | OpCode::ConvertValue
+            | OpCode::FormatValue
+            | OpCode::BuildString
     )
 }
 
@@ -1162,7 +1166,7 @@ pub(super) fn plan(
     for (_, pc) in sites {
         let i = ins[pc];
         if i.op == OpCode::MakeFunction {
-            match genexp::plan(code, ext, depths, pc, &mut left) {
+            match genexp::plan(code, ext, depths, pc, &mut path, &mut left) {
                 Ok((call, region, p)) => {
                     note(code, call, "inlined", &p.code.qualname);
                     plans.need = plans.need.max(region.depth + 1 + p.need);
@@ -1559,9 +1563,7 @@ fn admit_part(
         return Err("over budget");
     }
     let nlocals = code.varnames.len();
-    let mut stored = vec![false; nlocals];
-    let mut inner = Vec::new();
-    let mut inner_need = 0;
+    let mut scan = BodyScan::new(code, ext, &depths);
     path.push(std::ptr::from_ref(code) as usize);
     *budget -= n;
     let mut pc = 0;
@@ -1575,161 +1577,7 @@ fn admit_part(
             continue;
         }
         let ins = code.instructions[pc];
-        let mut leaves = !inline_op(ins.op) && !(opening && ins.op == OpCode::MakeCell);
-        match ins.op {
-            OpCode::StoreFast | OpCode::DeleteFast | OpCode::LoadFastAndClear => {
-                if let Some(s) = stored.get_mut(ins.arg as usize) {
-                    *s = true;
-                }
-            }
-            OpCode::LoadAttr if crate::property_site(ext, pc) || crate::descr_site(ext, pc) => {
-                let made = if crate::property_site(ext, pc) {
-                    getter_plan(ext, pc, path, budget)
-                } else {
-                    descr_plan(code, ext, pc, path, budget)
-                };
-                match made {
-                    Ok(p) => {
-                        let start = nlocals + depths[pc] as usize - 1;
-                        inner_need = inner_need.max(start + p.need);
-                        inner.push((pc, vec![p]));
-                    }
-                    Err(_) => leaves = true,
-                }
-            }
-            OpCode::StoreAttr
-                if depths[pc] >= 2
-                    && (crate::property_site_setter(ext, pc).is_some()
-                        || crate::descr_site(ext, pc)) =>
-            {
-                let made = if crate::property_site_setter(ext, pc).is_some() {
-                    setter_plan(ext, pc, path, budget)
-                } else {
-                    descr_plan(code, ext, pc, path, budget)
-                };
-                match made {
-                    Ok(p) => {
-                        let start = nlocals + depths[pc] as usize - 2;
-                        inner_need = inner_need.max(start + p.need);
-                        inner.push((pc, vec![p]));
-                    }
-                    Err(_) => leaves = true,
-                }
-            }
-            OpCode::BinaryOp | OpCode::CompareOp if crate::instance_site(ext, pc) => {
-                match dunder_plan(code, ext, pc, path, budget) {
-                    Ok(p) => {
-                        let start = nlocals + depths[pc] as usize - 2;
-                        inner_need = inner_need.max(start + p.need);
-                        inner.push((pc, vec![p]));
-                    }
-                    Err(_) => leaves = true,
-                }
-            }
-            OpCode::BinarySubscr if crate::instance_site(ext, pc) => {
-                leaves = true;
-            }
-            // (Another operator's method, where its site recorded one: it
-            // leaves, as before, when the method can't run in line.)
-            OpCode::ContainsOp | OpCode::StoreSubscr | OpCode::UnaryOp
-                if depths[pc] >= operator_operands(ins.op) && crate::dunder_known(ext, pc) =>
-            {
-                if let Ok(p) = dunder_plan(code, ext, pc, path, budget) {
-                    let under = operator_operands(ins.op) as usize;
-                    let start = nlocals + depths[pc] as usize - under;
-                    inner_need = inner_need.max(start + p.need);
-                    inner.push((pc, vec![p]));
-                }
-            }
-            // (`FOR_ITER` takes the loop's exit past it.)
-            OpCode::EndFor => leaves = false,
-            OpCode::CallKw if call_start(code, ext, pc, depths[pc]) >= 0 => {
-                // (Lowered in line, or it leaves.)
-                let names = kw_names(code, ext, pc);
-                let mut chosen = Vec::new();
-                if names.is_some() {
-                    let callees = callees_at(code, ext, &depths, pc);
-                    let poly = callees.len() > 1;
-                    for (g, self_slot, classes) in callees.into_iter().take(MAX_POLY_TINY) {
-                        let c = g.code();
-                        if chosen.len() >= MAX_POLY && c.instructions.len() > TINY_BODY {
-                            continue;
-                        }
-                        let n = call_argc(code, ext, pc);
-                        if let Ok(mut p) =
-                            admit_call(&g, &c, self_slot, n, names, poly, path, budget)
-                        {
-                            p.classes = classes.max(1);
-                            p.bound_to_receiver = classes > 0;
-                            let start = nlocals + call_start(code, ext, pc, depths[pc]) as usize;
-                            inner_need = inner_need.max(start + 2 + p.need);
-                            chosen.push(p);
-                        }
-                    }
-                }
-                leaves = chosen.is_empty();
-                if !chosen.is_empty() {
-                    inner.push((pc, chosen));
-                }
-            }
-            OpCode::Call if depths[pc] >= i64::from(ins.arg) + 2 => {
-                if !builtin_in_line(ext, pc, ins.arg as usize) {
-                    let callees = callees_at(code, ext, &depths, pc);
-                    let mut lowered = type_in_line(ext, pc).is_some();
-                    if callees.is_empty() && !lowered {
-                        let made = ctor_plans(code, ext, pc, None, path, budget);
-                        if !made.is_empty() {
-                            lowered = true;
-                            let start = nlocals + (depths[pc] - i64::from(ins.arg) - 2) as usize;
-                            let need = made.iter().map(|p| p.need).max().unwrap_or(0);
-                            inner_need = inner_need.max(start + 2 + need);
-                            inner.push((pc, made));
-                        }
-                    }
-                    // (Anything not lowered in line runs as a direct call,
-                    // see `h_inline_call`, and a site with an inline cache
-                    // and no Python function may be a class's.)
-                    let poly = callees.len() > 1;
-                    leaves = callees.is_empty()
-                        && !lowered
-                        && !type_test(ext, pc, ins.arg as usize)
-                        && matches!(
-                            code.caches.get(pc as u32),
-                            weavepy_compiler::InlineCache::Empty
-                        );
-                    let mut chosen = Vec::new();
-                    for (g, self_slot, classes) in callees.into_iter().take(MAX_POLY_TINY) {
-                        let c = g.code();
-                        if chosen.len() >= MAX_POLY && c.instructions.len() > TINY_BODY {
-                            continue;
-                        }
-                        if c.is_generator || c.is_coroutine || c.is_async_generator {
-                            leaves = true;
-                        }
-                        if let Ok(mut p) = admit_call(
-                            &g,
-                            &c,
-                            self_slot,
-                            ins.arg as usize,
-                            None,
-                            poly,
-                            path,
-                            budget,
-                        ) {
-                            p.classes = classes.max(1);
-                            p.bound_to_receiver = classes > 0;
-                            let start = nlocals + (depths[pc] - i64::from(ins.arg) - 2) as usize;
-                            inner_need = inner_need.max(start + 2 + p.need);
-                            chosen.push(p);
-                        }
-                    }
-                    if !chosen.is_empty() {
-                        inner.push((pc, chosen));
-                    }
-                }
-            }
-            _ => {}
-        }
+        let leaves = scan.leaves(pc, opening, path, budget);
         // What a body has run that can't run in line would leave every time
         // it runs again. (Error paths are worth leaving by.)
         if leaves && !matches!(ins.op, OpCode::RaiseVarargs | OpCode::Reraise) {
@@ -1742,6 +1590,12 @@ fn admit_part(
         pc += 1;
     }
     path.pop();
+    let BodyScan {
+        stored,
+        inner,
+        need: inner_need,
+        ..
+    } = scan;
     if let Err(why) = result {
         *budget += n;
         return Err(why);
@@ -1777,6 +1631,207 @@ fn admit_part(
         genexp: None,
         parts,
     })
+}
+
+/// What the instructions of a body to lower in line need there.
+pub(super) struct BodyScan<'c> {
+    code: &'c CodeObject,
+    ext: &'c CodeConstObjects,
+    depths: &'c [i64],
+    nlocals: usize,
+    /// The locals that it binds.
+    stored: Vec<bool>,
+    /// The callees of its own to lower in line, each at its instruction,
+    /// and the stack they need.
+    inner: Vec<(usize, Vec<Plan>)>,
+    need: usize,
+}
+
+impl<'c> BodyScan<'c> {
+    fn new(code: &'c CodeObject, ext: &'c CodeConstObjects, depths: &'c [i64]) -> Self {
+        let nlocals = code.varnames.len();
+        BodyScan {
+            code,
+            ext,
+            depths,
+            nlocals,
+            stored: vec![false; nlocals],
+            inner: Vec::new(),
+            need: 0,
+        }
+    }
+
+    /// Look at the instruction at `pc`, which has run: whether the body
+    /// would leave there, each time. (`path` and `budget` are [`admit`]'s;
+    /// `opening` when only the opening tests are lowered.)
+    fn leaves(
+        &mut self,
+        pc: usize,
+        opening: bool,
+        path: &mut Vec<usize>,
+        budget: &mut usize,
+    ) -> bool {
+        let (code, ext, depths, nlocals) = (self.code, self.ext, self.depths, self.nlocals);
+        let ins = code.instructions[pc];
+        let mut leaves = !inline_op(ins.op) && !(opening && ins.op == OpCode::MakeCell);
+        match ins.op {
+            OpCode::StoreFast | OpCode::DeleteFast | OpCode::LoadFastAndClear => {
+                if let Some(s) = self.stored.get_mut(ins.arg as usize) {
+                    *s = true;
+                }
+            }
+            OpCode::LoadAttr if crate::property_site(ext, pc) || crate::descr_site(ext, pc) => {
+                let made = if crate::property_site(ext, pc) {
+                    getter_plan(ext, pc, path, budget)
+                } else {
+                    descr_plan(code, ext, pc, path, budget)
+                };
+                match made {
+                    Ok(p) => {
+                        let start = nlocals + depths[pc] as usize - 1;
+                        self.need = self.need.max(start + p.need);
+                        self.inner.push((pc, vec![p]));
+                    }
+                    Err(_) => leaves = true,
+                }
+            }
+            OpCode::StoreAttr
+                if depths[pc] >= 2
+                    && (crate::property_site_setter(ext, pc).is_some()
+                        || crate::descr_site(ext, pc)) =>
+            {
+                let made = if crate::property_site_setter(ext, pc).is_some() {
+                    setter_plan(ext, pc, path, budget)
+                } else {
+                    descr_plan(code, ext, pc, path, budget)
+                };
+                match made {
+                    Ok(p) => {
+                        let start = nlocals + depths[pc] as usize - 2;
+                        self.need = self.need.max(start + p.need);
+                        self.inner.push((pc, vec![p]));
+                    }
+                    Err(_) => leaves = true,
+                }
+            }
+            OpCode::BinaryOp | OpCode::CompareOp | OpCode::BinarySubscr
+                if crate::instance_site(ext, pc) =>
+            {
+                match dunder_plan(code, ext, pc, path, budget) {
+                    Ok(p) => {
+                        let start = nlocals + depths[pc] as usize - 2;
+                        self.need = self.need.max(start + p.need);
+                        self.inner.push((pc, vec![p]));
+                    }
+                    Err(_) => leaves = true,
+                }
+            }
+            OpCode::ConvertValue | OpCode::FormatValue | OpCode::BuildString => {
+                leaves = !super::fstring_native(ins.op, ins.arg);
+            }
+            // (Another operator's method, where its site recorded one: it
+            // leaves, as before, when the method can't run in line.)
+            OpCode::ContainsOp | OpCode::StoreSubscr | OpCode::UnaryOp
+                if depths[pc] >= operator_operands(ins.op) && crate::dunder_known(ext, pc) =>
+            {
+                if let Ok(p) = dunder_plan(code, ext, pc, path, budget) {
+                    let under = operator_operands(ins.op) as usize;
+                    let start = nlocals + depths[pc] as usize - under;
+                    self.need = self.need.max(start + p.need);
+                    self.inner.push((pc, vec![p]));
+                }
+            }
+            // (`FOR_ITER` takes the loop's exit past it.)
+            OpCode::EndFor => leaves = false,
+            OpCode::CallKw if call_start(code, ext, pc, depths[pc]) >= 0 => {
+                // (Lowered in line, or it leaves.)
+                let names = kw_names(code, ext, pc);
+                let mut chosen = Vec::new();
+                if names.is_some() {
+                    let callees = callees_at(code, ext, depths, pc);
+                    let poly = callees.len() > 1;
+                    for (g, self_slot, classes) in callees.into_iter().take(MAX_POLY_TINY) {
+                        let c = g.code();
+                        if chosen.len() >= MAX_POLY && c.instructions.len() > TINY_BODY {
+                            continue;
+                        }
+                        let n = call_argc(code, ext, pc);
+                        if let Ok(mut p) =
+                            admit_call(&g, &c, self_slot, n, names, poly, path, budget)
+                        {
+                            p.classes = classes.max(1);
+                            p.bound_to_receiver = classes > 0;
+                            let start = nlocals + call_start(code, ext, pc, depths[pc]) as usize;
+                            self.need = self.need.max(start + 2 + p.need);
+                            chosen.push(p);
+                        }
+                    }
+                }
+                leaves = chosen.is_empty();
+                if !chosen.is_empty() {
+                    self.inner.push((pc, chosen));
+                }
+            }
+            OpCode::Call if depths[pc] >= i64::from(ins.arg) + 2 => {
+                if !builtin_in_line(ext, pc, ins.arg as usize) {
+                    let callees = callees_at(code, ext, depths, pc);
+                    let mut lowered = type_in_line(ext, pc).is_some();
+                    if callees.is_empty() && !lowered {
+                        let made = ctor_plans(code, ext, pc, None, path, budget);
+                        if !made.is_empty() {
+                            lowered = true;
+                            let start = nlocals + (depths[pc] - i64::from(ins.arg) - 2) as usize;
+                            let need = made.iter().map(|p| p.need).max().unwrap_or(0);
+                            self.need = self.need.max(start + 2 + need);
+                            self.inner.push((pc, made));
+                        }
+                    }
+                    // (Anything not lowered in line runs as a direct call,
+                    // see `h_inline_call`, and a site with an inline cache
+                    // and no Python function may be a class's.)
+                    let poly = callees.len() > 1;
+                    leaves = callees.is_empty()
+                        && !lowered
+                        && !type_test(ext, pc, ins.arg as usize)
+                        && matches!(
+                            code.caches.get(pc as u32),
+                            weavepy_compiler::InlineCache::Empty
+                        );
+                    let mut chosen = Vec::new();
+                    for (g, self_slot, classes) in callees.into_iter().take(MAX_POLY_TINY) {
+                        let c = g.code();
+                        if chosen.len() >= MAX_POLY && c.instructions.len() > TINY_BODY {
+                            continue;
+                        }
+                        if c.is_generator || c.is_coroutine || c.is_async_generator {
+                            leaves = true;
+                        }
+                        if let Ok(mut p) = admit_call(
+                            &g,
+                            &c,
+                            self_slot,
+                            ins.arg as usize,
+                            None,
+                            poly,
+                            path,
+                            budget,
+                        ) {
+                            p.classes = classes.max(1);
+                            p.bound_to_receiver = classes > 0;
+                            let start = nlocals + (depths[pc] - i64::from(ins.arg) - 2) as usize;
+                            self.need = self.need.max(start + 2 + p.need);
+                            chosen.push(p);
+                        }
+                    }
+                    if !chosen.is_empty() {
+                        self.inner.push((pc, chosen));
+                    }
+                }
+            }
+            _ => {}
+        }
+        leaves
+    }
 }
 
 /// Whether the `CALL` of `argc` arguments at `pc` settled on a builtin an
@@ -4821,6 +4876,7 @@ unsafe extern "C" fn h_inline_call(
                 dc.set(depth);
                 return if done { 0 } else { CALL_DECLINED };
             }
+            Object::Builtin(_) if argc == 1 => return repr_in_place(s, start),
             _ => return CALL_DECLINED,
         };
         // A Python call can change the classes the bodies' functions came
@@ -5138,9 +5194,9 @@ unsafe extern "C" fn h_inline_deref(callee: *const Object, i: u64, dst: *mut Obj
     }
 }
 
-/// `FOR_ITER` in an inlined body: [`h_for_iter`] on a range's, list's or
-/// tuple's iterator, whose steps run no Python code and don't raise; `3` (a
-/// decline) for anything else.
+/// `FOR_ITER` in an inlined body: [`h_for_iter`] on a native iterator, or
+/// the step of a native adapter, that runs no Python code and doesn't
+/// raise; `3` (a decline) for anything else.
 pub(super) unsafe extern "C" fn h_inline_for_iter(
     st: *mut State,
     it: *mut Object,
@@ -5149,17 +5205,36 @@ pub(super) unsafe extern "C" fn h_inline_for_iter(
 ) -> u32 {
     // SAFETY: as `h_for_iter`'s.
     unsafe {
-        if let Object::Iter(rc) = &*it {
-            if rc.peek().is_some_and(|i| {
-                matches!(
-                    i,
-                    PyIterator::Range { .. } | PyIterator::List { .. } | PyIterator::Tuple { .. }
-                )
-            }) {
-                return h_for_iter(st, it, out, pc);
+        match &*it {
+            // (A file's line may have to be read, through the frame's own
+            // lane.)
+            Object::Iter(rc) => match rc.peek() {
+                None | Some(PyIterator::File { .. }) => 3,
+                Some(PyIterator::Enumerate { inner, .. })
+                    if matches!(inner.peek(), None | Some(PyIterator::File { .. })) =>
+                {
+                    3
+                }
+                Some(_) => h_for_iter(st, it, out, pc),
+            },
+            Object::LazyIter(l)
+                if crate::seqiter::lazy_gen_lane(l, false) == crate::seqiter::GenLane::No
+                    && !crate::seqiter::lazy_calls_python(l) =>
+            {
+                match (*(*st).interp).lazy_core_next(l) {
+                    Some(Some(v)) => {
+                        out.write(v);
+                        return 1;
+                    }
+                    Some(None) if super::shared_adapter_end(l) => {}
+                    _ if crate::seqiter::lazy_stop_quietly(l) => {}
+                    _ => return 3,
+                }
+                drop(it.read());
+                2
             }
+            _ => 3,
         }
-        3
     }
 }
 
@@ -5751,7 +5826,36 @@ unsafe extern "C" fn h_inline_builtin(
                 return r;
             }
         }
+        if site.argc == 1 {
+            return repr_in_place(s, len as usize - 3);
+        }
         CALL_DECLINED
+    }
+}
+
+/// `repr(v)` of an instance, the builtin at slot `start` and `v` two above:
+/// `0` with the text in place, by a `__repr__` that evaluates frameless, and
+/// `CALL_DECLINED`, untouched, for anything else.
+///
+/// # Safety
+///
+/// `st` is the code's live state, its three slots from `start` initialized.
+#[inline(never)]
+unsafe fn repr_in_place(st: &State, start: usize) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let at = st.stack.add(start);
+        if !matches!(&*at, Object::Builtin(b) if b.name == "repr")
+            || !matches!(&*at.add(1), Object::Unbound)
+        {
+            return CALL_DECLINED;
+        }
+        let Some(v) = (*st.interp).leaf_repr(&*at.add(2)) else {
+            return CALL_DECLINED;
+        };
+        crate::release_operands(&*st.interp, at, 3);
+        at.write(v);
+        0
     }
 }
 
@@ -5929,6 +6033,41 @@ unsafe fn bind_levels(
         let mut caller_last = st.last;
         for (k, s) in chain.iter().enumerate() {
             let caller_frame = &mut *caller;
+            // (A generator expression's body, the outermost if there's one:
+            // its generator runs for the instruction that takes it.)
+            if let Some(g) = &s.genexp {
+                let (n, pc) = match chain.get(k + 1) {
+                    Some(next) => (next.start - s.base, next.call_pc + 1),
+                    None => (count, pc),
+                };
+                let dc = &*sw.depth_cell;
+                if !counted {
+                    dc.set(dc.get() + 1);
+                }
+                let (gen, mut boxed) = genexp::running(interp, caller_frame, base, s, g, n, pc);
+                let at = g.taker();
+                caller_frame.pc = at as u32 + 1;
+                caller_frame.stack.set_len(s.start + 1);
+                let callee: *mut crate::Frame = &raw mut *boxed;
+                let mut act = interp.inline_slot();
+                act.gen = Some(gen);
+                act.gen_box = Some(boxed);
+                act.gen_frame = callee;
+                act.exhaust_arg = g.exhausts(&caller_frame.code);
+                act.act.frame = callee;
+                act.call_pc = at;
+                act.exc_depth = interp.exc_info_len();
+                act.guard = Some(crate::recursion::Guard::adopt(dc));
+                *sw.last = caller_last;
+                act.caller_pending = interp.core_pending_enter_fast(sw, caller_frame, at);
+                crate::push_fast(&mut *sw.inl, act);
+                sw.cur = callee;
+                sw.scratch = usize::MAX;
+                sw.last = &raw mut sw.scratch;
+                caller = callee;
+                caller_last = chain.get(k + 1).map_or(usize::MAX, |next| next.call_pc);
+                continue;
+            }
             caller_frame.pc = s.call_pc as u32 + 1;
             let callable: *const Object = match &s.method {
                 Some((f, _)) => &raw const **f,

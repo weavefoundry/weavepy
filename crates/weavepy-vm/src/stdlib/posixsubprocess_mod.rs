@@ -346,6 +346,9 @@ fn fork_exec(args: &[Object]) -> Result<Object, RuntimeError> {
     }
 
     // ---- fork ----
+    // (`preexec_fn` is Python code: no thread without the GIL is in the
+    // middle of anything then.)
+    let world = crate::world::stop(std::time::Duration::from_secs(1));
     // SAFETY: `fork(2)`. The child runs only the async-signal-safe sequence
     // of `Child::exec` (the lone exception, `preexec_fn`, mirrors CPython's
     // documented "unsafe" contract) and always `exec`s or `_exit`s.
@@ -359,6 +362,7 @@ fn fork_exec(args: &[Object]) -> Result<Object, RuntimeError> {
         // SAFETY: the forked child.
         unsafe { child.exec(None) }
     }
+    drop(world);
     Ok(Object::Int(i64::from(pid)))
 }
 

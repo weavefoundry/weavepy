@@ -451,7 +451,45 @@ pub(crate) fn fast_op(op: u8, recv: &Object, arg: Option<&Object>) -> Option<Obj
         };
         return deque_next_fast(iterator, op == OP_RNEXT);
     }
-    let mut f = fast_parts(std::slice::from_ref(recv))?;
+    match fast_parts(std::slice::from_ref(recv)) {
+        Some(f) => on_parts(f, op, arg),
+        None => guarded_op(op, recv, arg),
+    }
+}
+
+/// [`fast_op`] where cells are borrowed through their guards, other threads
+/// running Python code without the GIL or reading the interpreter's state
+/// (`faulthandler.dump_traceback_later`'s).
+#[cold]
+#[inline(never)]
+fn guarded_op(op: u8, recv: &Object, arg: Option<&Object>) -> Option<Object> {
+    if !crate::sync::cells_unguarded() {
+        return None;
+    }
+    let Object::Instance(inst) = recv else {
+        return None;
+    };
+    let mut slots = inst.slots.try_borrow_mut().ok()?;
+    let n = names();
+    let [data, head, maxlen, state] =
+        slots.leading_memo_mut(&DEQUE_LAYOUT, [&n.data, &n.head, &n.maxlen, &n.state])?;
+    let Object::List(data) = data else {
+        return None;
+    };
+    let data = data.clone();
+    let mut d = data.try_borrow_mut().ok()?;
+    let parts = Fast {
+        d: &mut d,
+        head,
+        maxlen,
+        state,
+    };
+    on_parts(parts, op, arg)
+}
+
+/// [`fast_op`] over a deque's parts.
+#[inline(always)]
+fn on_parts(mut f: Fast<'_>, op: u8, arg: Option<&Object>) -> Option<Object> {
     match op {
         OP_APPEND => {
             let x = arg?;
@@ -1063,6 +1101,17 @@ fn deque_extend_method(args: &[Object]) -> Result<Object, RuntimeError> {
                     }
                 }
             }
+            // (Another source whose items are read with no code run, taken
+            // in at once likewise.)
+            if let [recv @ Object::Instance(_), src] = a {
+                if let Some(items) = crate::seqiter::source_items(src) {
+                    let side = Object::Bool(left);
+                    let items = Object::new_tuple(items);
+                    if let Object::Bool(true) = deque_extend_items(&[recv.clone(), items, side])? {
+                        return Ok(Object::None);
+                    }
+                }
+            }
             let interp = crate::builtins::reentrant_interp()?;
             let globals = interp.builtins_dict();
             // Any other iterable (a generator, a range, a dict's keys):
@@ -1077,6 +1126,13 @@ fn deque_extend_method(args: &[Object]) -> Result<Object, RuntimeError> {
                     // is asked for an iterator.)
                     drop(receiver(std::slice::from_ref(recv), name)?);
                     let it = interp.make_iter(src, &globals)?;
+                    // (A deque that holds nothing: the iterator stepped to
+                    // its end.)
+                    let bound = receiver(std::slice::from_ref(recv), name)?.maxlen();
+                    if bound == Some(0) {
+                        interp.exhaust(&it, &globals)?;
+                        return Ok(Object::None);
+                    }
                     loop {
                         if !left && deque_take_quietly(interp, recv, &it)? {
                             return Ok(Object::None);
@@ -1085,6 +1141,20 @@ fn deque_extend_method(args: &[Object]) -> Result<Object, RuntimeError> {
                             return Ok(Object::None);
                         };
                         step(&[recv.clone(), item])?;
+                        // (A generator's other items go in from its own
+                        // resume: the first one's `append` has told any
+                        // iterator over the deque that it changed.)
+                        let Object::Generator(g) = &it else {
+                            continue;
+                        };
+                        if left || bound.is_some() || crate::gil::free_threading_enabled() {
+                            continue;
+                        }
+                        let data = receiver(std::slice::from_ref(recv), name)?.data.clone();
+                        let r = interp.gen_collect_into(g, &data);
+                        receiver(std::slice::from_ref(recv), name)?.bump_state();
+                        r?;
+                        return Ok(Object::None);
                     }
                 }
             }
@@ -1721,6 +1791,23 @@ fn deque_iter_at_end(it: &crate::types::PyInstance) -> bool {
 /// the iterator moved to its end as stepping it would leave it. `None`,
 /// nothing changed, for anything else.
 pub(crate) fn deque_iter_rest(iterator: &crate::types::PyInstance) -> Option<Vec<Object>> {
+    deque_iter_take(iterator, usize::MAX, true)
+}
+
+/// The items [`deque_iter_rest`] gives, at most `limit` of them, with the
+/// iterator left where it is.
+pub(crate) fn deque_iter_left(
+    iterator: &crate::types::PyInstance,
+    limit: usize,
+) -> Option<Vec<Object>> {
+    deque_iter_take(iterator, limit, false)
+}
+
+fn deque_iter_take(
+    iterator: &crate::types::PyInstance,
+    limit: usize,
+    step: bool,
+) -> Option<Vec<Object>> {
     use std::sync::atomic::Ordering;
     // SAFETY: as in `deque_next_fast`: no guard is live on the cells, no
     // Python runs before the last use, and the two objects are distinct.
@@ -1773,12 +1860,15 @@ pub(crate) fn deque_iter_rest(iterator: &crate::types::PyInstance) -> Option<Vec
     if at > total {
         return None;
     }
+    let end = at.saturating_add(limit).min(total);
     let out = if reverse {
-        (at..total).map(|k| d[d.len() - 1 - k].clone()).collect()
+        (at..end).map(|k| d[d.len() - 1 - k].clone()).collect()
     } else {
-        d[h + at..].to_vec()
+        d[h + at..h + end].to_vec()
     };
-    *i = total as i64;
+    if step {
+        *i = end as i64;
+    }
     Some(out)
 }
 

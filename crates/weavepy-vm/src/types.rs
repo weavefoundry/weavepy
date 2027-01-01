@@ -369,6 +369,13 @@ pub(crate) enum Verdict {
     /// The class, over a built-in container or `str`, keeps the `__iter__`
     /// and `__len__` of that (see `seqiter::plain_payload`); `name` unused.
     IterPlain = 46,
+    /// The class, over a built-in value or container, keeps the `__bool__`
+    /// and `__len__` of that: its instances are true as their payloads are
+    /// (see `instance_truth`); `name` unused.
+    PayloadTruth = 47,
+    /// The class, over `tuple`, keeps `tuple`'s `__getitem__` (see
+    /// `part_value`); `name` unused.
+    TupleIndexPlain = 48,
 }
 
 pub struct AttrVersion(std::sync::atomic::AtomicU64);
@@ -1082,11 +1089,40 @@ pub(crate) mod type_cache {
 /// classes answer only a few names); unused classes occupy only one
 /// pointer.
 ///
-/// Read and written only from the dispatch loop with the GIL held (the
-/// burst is off in free-threaded mode), like the dispatch loop's other
-/// side caches. A reference [`LeafAttrCache::get`] returns must not be
-/// held across a [`LeafAttrCache::set`], which may move the entries.
-pub struct LeafAttrCache(std::cell::Cell<usize>);
+/// With the GIL, entries are replaced where they lie. Where threads run
+/// without it, a table never changes once it's the class's: a fill
+/// publishes a changed copy, and the one before it lives on until no
+/// thread can be reading it (see [`drop_old_tables`]). Either way, a
+/// reference [`LeafAttrCache::get`] returns must not be held across a
+/// [`LeafAttrCache::set`] or a safe point.
+pub struct LeafAttrCache(std::sync::atomic::AtomicUsize);
+
+/// The tables that [`LeafAttrCache::set_shared`] replaced.
+static OLD_TABLES: parking_lot::Mutex<Vec<usize>> = parking_lot::Mutex::new(Vec::new());
+
+/// How many old tables wait at most: classes that have to do with more
+/// fills than that before the threads next stand still go without.
+const MOST_OLD_TABLES: usize = 1024;
+
+/// Free the replaced tables. No other thread runs Python code: the world
+/// is stopped, or there is no other thread.
+pub(crate) fn drop_old_tables() {
+    let tables = std::mem::take(&mut *OLD_TABLES.lock());
+    for t in tables {
+        // SAFETY: no class has the table any longer, and no thread is
+        // between two safe points, where one could be reading it.
+        unsafe { LeafAttrCache::free_table(t) };
+    }
+}
+
+/// At a safe point: [`drop_old_tables`], if there is no room for more.
+pub(crate) fn drop_many_old_tables() {
+    if OLD_TABLES.lock().len() >= MOST_OLD_TABLES {
+        if let Some(_world) = crate::world::stop(crate::world::A_WHILE) {
+            drop_old_tables();
+        }
+    }
+}
 
 /// [`LeafAttrCache`] fills (its misses) in the process, for the
 /// `WEAVEPY_VM_STATS` report: a count that moves with nothing but the
@@ -1101,11 +1137,6 @@ const LEAF_ATTRS_LARGE: usize = 32;
 /// The tag bit of a [`LeafAttrCache`]'s table address that marks a
 /// table of [`LEAF_ATTRS_SMALL`] entries (entries are word-aligned).
 const LEAF_ATTRS_SMALL_TAG: usize = 1;
-
-// SAFETY: see the type docs — GIL-serialized access from one thread at a
-// time, never across a Python call.
-unsafe impl Send for LeafAttrCache {}
-unsafe impl Sync for LeafAttrCache {}
 
 #[derive(Clone, Debug)]
 pub struct LeafAttrEntry {
@@ -1504,13 +1535,24 @@ pub enum LeafAttrKind {
 
 impl LeafAttrCache {
     pub fn new() -> Self {
-        Self(std::cell::Cell::new(0))
+        Self(std::sync::atomic::AtomicUsize::new(0))
+    }
+
+    /// The class's table, tagged, or `0`. (What's read of it is reached
+    /// through the address, so a relaxed load sees it as published.)
+    #[inline(always)]
+    fn tagged(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn put(&self, t: usize) -> usize {
+        self.0.swap(t, std::sync::atomic::Ordering::Release)
     }
 
     /// The table, if one was allocated.
     #[cfg(test)]
     fn table(&self) -> Option<&[LeafAttrEntry]> {
-        let t = self.0.get();
+        let t = self.tagged();
         if t == 0 {
             return None;
         }
@@ -1529,12 +1571,12 @@ impl LeafAttrCache {
     /// The table for writing, allocated (small) on first use.
     #[allow(clippy::mut_from_ref)]
     fn table_mut(&self) -> &mut [LeafAttrEntry] {
-        if self.0.get() == 0 {
+        if self.tagged() == 0 {
             let t: Box<[LeafAttrEntry; LEAF_ATTRS_SMALL]> =
                 Box::new(std::array::from_fn(|_| LeafAttrEntry::EMPTY));
-            self.0.set(Box::into_raw(t) as usize | LEAF_ATTRS_SMALL_TAG);
+            self.put(Box::into_raw(t) as usize | LEAF_ATTRS_SMALL_TAG);
         }
-        let t = self.0.get();
+        let t = self.tagged();
         let len = if t & LEAF_ATTRS_SMALL_TAG != 0 {
             LEAF_ATTRS_SMALL
         } else {
@@ -1549,7 +1591,16 @@ impl LeafAttrCache {
 
     /// Release the table, leaving none.
     fn free(&self) {
-        let t = self.0.replace(0);
+        // SAFETY: no longer the class's, and no one is reading it.
+        unsafe { Self::free_table(self.put(0)) };
+    }
+
+    /// Free the tagged table `t`, if it's one.
+    ///
+    /// # Safety
+    ///
+    /// Nothing else has the table or reads it.
+    unsafe fn free_table(t: usize) {
         if t == 0 {
             return;
         }
@@ -1582,7 +1633,7 @@ impl LeafAttrCache {
             }
         }
         self.free();
-        self.0.set(Box::into_raw(large) as usize);
+        self.put(Box::into_raw(large) as usize);
     }
 
     /// The first slot a key with placement hash `hash` may live in.
@@ -1602,7 +1653,7 @@ impl LeafAttrCache {
     /// The cached kind for `key` under `ver`, if present.
     #[inline]
     pub fn get(&self, key: AttrKey, ver: u64) -> Option<&LeafAttrKind> {
-        let t = self.0.get();
+        let t = self.tagged();
         if t == 0 {
             return None;
         }
@@ -1631,6 +1682,10 @@ impl LeafAttrCache {
         // load and store, not a read-modify-write.)
         use std::sync::atomic::Ordering::Relaxed;
         LEAF_ATTR_FILLS.store(LEAF_ATTR_FILLS.load(Relaxed).wrapping_add(1), Relaxed);
+        if crate::gil::free_threading_enabled() {
+            self.set_shared(key, ver, kind);
+            return;
+        }
         // The first slot unless it holds another key that is still
         // current; then the second, unless that one is too (evict the
         // first, or grow a small table instead).
@@ -1651,6 +1706,77 @@ impl LeafAttrCache {
             ver,
             kind,
         };
+    }
+
+    /// [`Self::set`] beside threads that may be reading the table: a copy
+    /// with the entry in it takes its place.
+    #[cold]
+    #[inline(never)]
+    fn set_shared(&self, key: AttrKey, ver: u64, kind: LeafAttrKind) {
+        // (One fill at a time.)
+        let mut old = OLD_TABLES.lock();
+        if old.len() >= MOST_OLD_TABLES {
+            crate::hot_gates::set(crate::hot_gates::GC_DUE);
+            return;
+        }
+        let t = self.tagged();
+        let now: &[LeafAttrEntry] = if t == 0 {
+            &[]
+        } else {
+            let len = if t & LEAF_ATTRS_SMALL_TAG != 0 {
+                LEAF_ATTRS_SMALL
+            } else {
+                LEAF_ATTRS_LARGE
+            };
+            // SAFETY: a live table of `len` entries, which nothing writes
+            // and only a fill, of which this is the one, replaces.
+            unsafe {
+                std::slice::from_raw_parts((t & !LEAF_ATTRS_SMALL_TAG) as *const LeafAttrEntry, len)
+            }
+        };
+        let busy = |e: &LeafAttrEntry| e.name != 0 && e.name != key.id && e.ver == ver;
+        let (i, j) = (Self::index(key.hash), Self::alt(key.hash));
+        let full = |t: &[LeafAttrEntry]| busy(&t[i & (t.len() - 1)]) && busy(&t[j & (t.len() - 1)]);
+        let len = match now.len() {
+            0 => LEAF_ATTRS_SMALL,
+            LEAF_ATTRS_SMALL if full(now) => LEAF_ATTRS_LARGE,
+            n => n,
+        };
+        let mut next = vec![LeafAttrEntry::EMPTY; len];
+        if len == now.len() {
+            next.clone_from_slice(now);
+        } else {
+            for e in now.iter().filter(|e| e.name != 0) {
+                let (i, j) = (Self::index(e.hash), Self::alt(e.hash));
+                let k = if next[i & (len - 1)].name == 0 { i } else { j } & (len - 1);
+                if next[k].name == 0 {
+                    next[k] = e.clone();
+                }
+            }
+        }
+        // (A table that would have to let go of a current entry stays: two
+        // names that took turns would copy it at every look.)
+        if full(&next) {
+            return;
+        }
+        let (i, j) = (i & (len - 1), j & (len - 1));
+        let k = if busy(&next[i]) { j } else { i };
+        next[k] = LeafAttrEntry {
+            name: key.id,
+            hash: key.hash,
+            ver,
+            kind,
+        };
+        let tag = if len == LEAF_ATTRS_SMALL {
+            LEAF_ATTRS_SMALL_TAG
+        } else {
+            0
+        };
+        let at = Box::into_raw(next.into_boxed_slice()).cast::<LeafAttrEntry>();
+        let was = self.put(at as usize | tag);
+        if was != 0 {
+            old.push(was);
+        }
     }
 }
 
@@ -3619,7 +3745,12 @@ impl TypeObject {
     /// itself, and by [`crate::Vm::build_class`] when honouring the
     /// `metaclass=` keyword.
     pub fn set_metaclass(&self, meta: Rc<TypeObject>) {
-        *self.metaclass.borrow_mut() = Some(meta);
+        let old = self.metaclass.replace(Some(meta));
+        if crate::gil::free_threading_enabled() {
+            // (Another thread may have read it just now: see
+            // [`Self::metaclass_word`].)
+            std::mem::forget(old);
+        }
         // (What was proved of calling the class held for the last one.)
         // SAFETY: a read under the GIL; nothing runs while it lives.
         if unsafe { self.instance_plan.peek() }.is_none_or(Option::is_some) {
@@ -3661,10 +3792,28 @@ impl TypeObject {
                 h(ext, self);
             }
         }
-        if let Some(m) = self.metaclass.borrow().as_ref() {
-            return m.clone();
+        let word = self.metaclass_word();
+        if word.is_null() {
+            return Rc::clone_shared(&crate::builtin_types::builtin_types().type_);
         }
-        crate::builtin_types::builtin_types().type_.clone()
+        // SAFETY: an `Rc`'s one word, whose allocation stays (see
+        // `metaclass_word`); the handle it is read through isn't dropped.
+        let held = std::mem::ManuallyDrop::new(unsafe {
+            std::mem::transmute::<*mut (), Rc<TypeObject>>(word)
+        });
+        Rc::clone_shared(&held)
+    }
+
+    /// The metaclass slot's one word, null for none. Every call of a class
+    /// asks, and threads without the GIL would wait for each other at the
+    /// cell's lock: the one writer, [`Self::set_metaclass`], stores a word,
+    /// and what it replaces is never freed then.
+    #[inline(always)]
+    fn metaclass_word(&self) -> *mut () {
+        const _: () = assert!(size_of::<Option<Rc<TypeObject>>>() == size_of::<usize>());
+        // SAFETY: the cell's value is such a word, read whole.
+        unsafe { std::sync::atomic::AtomicPtr::from_ptr(self.metaclass.as_ptr().cast()) }
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Whether [`Self::metaclass_or_type`] is `type` itself, without
@@ -3674,14 +3823,10 @@ impl TypeObject {
         if self.c_ext_ptr.get() != 0 {
             self.metaclass_drift();
         }
-        // (A read between instructions settles without a borrow guard.)
-        // SAFETY: the view ends before anything else runs.
-        if let Some(meta) = unsafe { self.metaclass.peek() } {
-            return meta
-                .as_ref()
-                .is_none_or(|m| Rc::ptr_eq(m, &crate::builtin_types::builtin_types().type_));
-        }
-        self.metaclass_is_type_guarded()
+        let word = self.metaclass_word();
+        let ty = &raw const crate::builtin_types::builtin_types().type_;
+        // SAFETY: an `Rc` is one word (see `metaclass_word`).
+        word.is_null() || word == unsafe { *ty.cast::<*mut ()>() }
     }
 
     /// [`Self::metaclass_is_type`]'s re-check of a readied C type's live
@@ -3692,18 +3837,6 @@ impl TypeObject {
     fn metaclass_drift(&self) {
         if let Some(h) = METACLASS_DRIFT_HOOK.get() {
             h(self.c_ext_ptr.get(), self);
-        }
-    }
-
-    /// [`Self::metaclass_is_type`] while something holds the metaclass
-    /// cell: through a guard.
-    #[cold]
-    #[inline(never)]
-    fn metaclass_is_type_guarded(&self) -> bool {
-        let ty = &crate::builtin_types::builtin_types().type_;
-        match self.metaclass.borrow().as_ref() {
-            Some(m) => Rc::ptr_eq(m, ty),
-            None => true,
         }
     }
 
@@ -7246,7 +7379,28 @@ impl PyInstance {
 
     /// Re-point the instance at a new class (`obj.__class__ = C`).
     pub fn set_cls(&self, class: Rc<TypeObject>) {
-        *self.class.borrow_mut() = class;
+        let was = self.class.replace(class);
+        // (Another thread may be reading it: see `cls_free`.)
+        if crate::sync::threads_started() {
+            std::mem::forget(was);
+        }
+    }
+
+    /// The instance's class, read without its lock while other threads run:
+    /// a class that [`Self::set_cls`] replaces then is never freed.
+    #[inline(always)]
+    pub(crate) fn cls_free(&self) -> &TypeObject {
+        use std::sync::atomic::{AtomicPtr, Ordering::Acquire};
+        const _: () = assert!(size_of::<Rc<TypeObject>>() == size_of::<usize>());
+        // SAFETY: the cell holds one word, the class's reference, which
+        // points at a live class for as long as the instance lives (see
+        // above); and `Rc::as_ptr` of a reference that is only looked at.
+        unsafe {
+            let word = AtomicPtr::<()>::from_ptr(self.class.as_ptr().cast()).load(Acquire);
+            let held =
+                std::mem::ManuallyDrop::new(std::mem::transmute::<*mut (), Rc<TypeObject>>(word));
+            &*Rc::as_ptr(&held)
+        }
     }
 
     /// Read slot `name` from the side table (a `__slots__` member).

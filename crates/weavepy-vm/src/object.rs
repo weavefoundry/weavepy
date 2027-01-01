@@ -3355,7 +3355,30 @@ impl PyMemoryView {
         // content (the only format whose value order equals byte order
         // regardless of layout).
         if fmt_a == "B" && fmt_b == "B" {
-            return self.to_bytes() == other.to_bytes();
+            return self.with_bytes(|a| other.with_bytes(|b| a == b));
+        }
+        // (Ints of one native kind are equal as their bytes are.)
+        let same = fmt_a == fmt_b && self.itemsize.get() == other.itemsize.get();
+        if same
+            && matches!(
+                fmt_a.as_str(),
+                "b" | "h" | "H" | "i" | "I" | "l" | "L" | "q" | "Q" | "n" | "N" | "c"
+            )
+        {
+            return self.with_bytes(|a| other.with_bytes(|b| a == b));
+        }
+        // (One dimension of one-item formats: each side's items at once.)
+        if shape.len() == 1 && !self.has_suboffsets() && !other.has_suboffsets() {
+            let plain =
+                |f: &str| f.len() == 1 && f.bytes().all(|c| b"bBhHiIlLqQnNfde?".contains(&c));
+            if plain(&fmt_a) && plain(&fmt_b) {
+                if let (Ok(a), Ok(b)) = (
+                    crate::mv_element_objects(self),
+                    crate::mv_element_objects(other),
+                ) {
+                    return a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x.eq_value(y));
+                }
+            }
         }
         let total: usize = shape.iter().product();
         let mut index = vec![0usize; shape.len()];
@@ -3375,11 +3398,8 @@ impl PyMemoryView {
             if va.len() != vb.len() {
                 return false;
             }
-            if !va
-                .iter()
-                .zip(&vb)
-                .all(|(x, y)| x.is_same(y) || x.eq_value(y))
-            {
+            // (By value, so that a NaN's bytes aren't equal to themselves.)
+            if !va.iter().zip(&vb).all(|(x, y)| x.eq_value(y)) {
                 return false;
             }
             for d in (0..shape.len()).rev() {
@@ -7238,6 +7258,20 @@ impl DictData {
     /// Where the stamp sits in a dict (native code reads it in line).
     pub(crate) const STAMP_OFFSET: usize = std::mem::offset_of!(DictData, stamp);
 
+    /// [`Self::mutation_stamp`] of a dict that other threads may be changing.
+    ///
+    /// # Safety
+    ///
+    /// `this` is a live dict's.
+    #[inline(always)]
+    pub(crate) unsafe fn stamp_shared(this: *const Self) -> u64 {
+        // SAFETY: the caller's; one aligned word, read as an atomic.
+        unsafe {
+            std::sync::atomic::AtomicU64::from_ptr((&raw const (*this).stamp).cast_mut())
+                .load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+
     /// The stamp of the dict's current state (see the type docs).
     #[inline]
     pub fn mutation_stamp(&self) -> u64 {
@@ -7281,9 +7315,13 @@ impl DictData {
     /// keys do not move, and only key layout is what the stamp's readers
     /// (the global/builtin load caches) watch, so it stays put. A
     /// deferred-tracking owner still starts tracking, as for any heap
-    /// value stored into it.
+    /// value stored into it. (Without the GIL it does draw a stamp: threads
+    /// then remember values by it. See `free_loop`.)
     #[inline]
     pub fn map_mut_value_store(&mut self) -> &mut DictMap {
+        if crate::gil::free_threading_enabled() {
+            self.stamp = next_dict_stamp();
+        }
         if *self.deferred_owner.get_mut() != 0 {
             self.track_deferred_owner();
         }
@@ -7292,9 +7330,13 @@ impl DictData {
 
     /// Mutable access that does *not* advance the stamp: for callers that
     /// change a value in place without adding or removing a key and whose
-    /// caches are keyed on keys alone. Use with care.
+    /// caches are keyed on keys alone (but see
+    /// [`Self::map_mut_value_store`]). Use with care.
     #[inline]
     pub fn map_mut_unstamped(&mut self) -> &mut DictMap {
+        if crate::gil::free_threading_enabled() {
+            self.stamp = next_dict_stamp();
+        }
         &mut self.map
     }
 }
@@ -7684,15 +7726,21 @@ pub fn is_function_field(name: &str) -> bool {
 impl PyFunction {
     /// The current code object (honours `f.__code__ = …` rebinding).
     pub fn code(&self) -> Rc<CodeObject> {
-        if crate::gil::free_threading_enabled() {
-            return self.code.borrow().clone();
-        }
+        use std::sync::atomic::{AtomicPtr, Ordering::Acquire};
+        const _: () = assert!(size_of::<Rc<CodeObject>>() == size_of::<usize>());
         // SAFETY: with the GIL enabled every reader and the one writer
-        // (`f.__code__ = …`) run GIL-serialized, the reference does not
-        // outlive this expression, and an `Arc` clone cannot re-enter the
-        // interpreter. The cell lock this skips is two thread-local reads
-        // and a compare-exchange on every Python call.
-        unsafe { (*self.code.as_ptr()).clone() }
+        // (`f.__code__ = …`) run GIL-serialized. Without it, the writer
+        // stores one word, which is loaded once here, and the code it
+        // replaces is never freed (see `frame_jit::retire_code`): the count
+        // goes to a live code object, the one returned. The cell lock this
+        // skips is two thread-local reads and a compare-exchange on every
+        // Python call.
+        unsafe {
+            let word = AtomicPtr::<()>::from_ptr(self.code.as_ptr().cast()).load(Acquire);
+            let held =
+                std::mem::ManuallyDrop::new(std::mem::transmute::<*mut (), Rc<CodeObject>>(word));
+            Rc::clone_shared(&held)
+        }
     }
 
     /// Whether the current code's qualified name starts with `prefix`.
@@ -7705,9 +7753,12 @@ impl PyFunction {
         if let Some(d) = self.attrs.borrow().as_ref() {
             return d.clone();
         }
-        let d = Rc::new(RefCell::new(DictData::default()));
-        *self.attrs.borrow_mut() = Some(d.clone());
-        d
+        // (Asked again under the lock: without the GIL, another thread may
+        // have made it since.)
+        self.attrs
+            .borrow_mut()
+            .get_or_insert_with(|| Rc::new(RefCell::new(DictData::default())))
+            .clone()
     }
 
     /// A `__dict__` entry, without allocating an empty dictionary.
@@ -14812,6 +14863,43 @@ impl PyIterator {
                 Some(TableView::Set(rest))
             }
             _ => None,
+        }
+    }
+
+    /// Move past the items that a plain cursor (of a list, a tuple, a text,
+    /// a range, or an unchanged dict or set) has left: its next step finds
+    /// the end. Any other is left as it was.
+    pub(crate) fn skip_rest(&mut self) {
+        self.settle();
+        match self {
+            Self::List {
+                items,
+                index,
+                owner: None,
+            } => {
+                if let Ok(xs) = items.try_borrow() {
+                    *index = xs.len().max(*index);
+                }
+            }
+            Self::Tuple { items, index } => *index = items.len().max(*index),
+            Self::Str { s, index } => *index = s.len().max(*index),
+            Self::Bytes { data, index } => *index = data.len().max(*index),
+            Self::Range {
+                current,
+                stop,
+                step,
+            } if (*step > 0 && *current < *stop) || (*step < 0 && *current > *stop) => {
+                let (c, s, by) = (i128::from(*current), i128::from(*stop), i128::from(*step));
+                let n = ((s - c).abs() - 1) / by.abs() + 1;
+                if let Ok(end) = i64::try_from(c + n * by) {
+                    *current = end;
+                }
+            }
+            _ => {
+                if let Some(n) = self.table_left() {
+                    self.table_rest_skip(n);
+                }
+            }
         }
     }
 

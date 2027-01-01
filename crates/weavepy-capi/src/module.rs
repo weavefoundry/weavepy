@@ -2123,21 +2123,18 @@ pub unsafe extern "C" fn PyImport_AddModule(name: *const c_char) -> *mut PyObjec
     // on the stack.
     let result = crate::interp::with_interp_mut(|interp| {
         let cache = interp.module_cache().clone();
-        if let Some(m) = cache.get(&s) {
-            return m;
-        }
-        let dict = Rc::new(RefCell::new(DictData::default()));
-        dict.borrow_mut().insert(
-            DictKey(Object::from_static("__name__")),
-            Object::from_str(s.clone()),
-        );
-        let module = Object::Module(Rc::new(PyModule {
-            name: s.clone(),
-            filename: None,
-            dict,
-        }));
-        cache.insert(&s, module.clone());
-        module
+        cache.get_or_insert_with(&s, || {
+            let dict = Rc::new(RefCell::new(DictData::default()));
+            dict.borrow_mut().insert(
+                DictKey(Object::from_static("__name__")),
+                Object::from_str(s.clone()),
+            );
+            Object::Module(Rc::new(PyModule {
+                name: s.clone(),
+                filename: None,
+                dict,
+            }))
+        })
     });
     match result {
         Some(m) => crate::object::into_owned(m),

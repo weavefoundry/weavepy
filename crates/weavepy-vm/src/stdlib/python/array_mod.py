@@ -14,6 +14,7 @@ import struct as _struct
 import sys as _sys
 
 import _struct as _struct_core
+from _collections import deque as _deque
 
 
 __all__ = ['array', 'ArrayType', 'typecodes', '_array_reconstructor']
@@ -81,6 +82,12 @@ for _tc in _INT_TYPECODES:
 del _tc, _f, _size
 
 _MISSING = object()
+
+# The built-in containers besides `list`, whose iteration runs no code.
+_PLAIN = frozenset({
+    list, tuple, range, set, frozenset, dict, type({}.keys()),
+    type({}.values()), type({}.items()), _deque,
+})
 
 # What an item is, per typecode: 0 an int (within `_lo.._hi`), 1 a float,
 # 2 a one-character str. The item methods test this small int instead of
@@ -309,12 +316,16 @@ class array:
             elif isinstance(initializer, array):
                 if initializer._typecode == typecode:
                     self._buf[:] = initializer._buf
+                elif kind is array:
+                    self.fromlist(initializer.tolist())
                 else:
                     for v in initializer:
                         self.append(v)
             elif type(initializer) is list:
                 # (Packed at once when every item is plain.)
                 self.fromlist(initializer)
+            elif kind in _PLAIN:
+                self.fromlist(list(initializer))
             else:
                 for item in initializer:
                     self.append(item)
@@ -455,6 +466,15 @@ class array:
             _check_resize(self._buf)
             self._buf += iterable._buf
             return
+        if type(iterable) in _PLAIN and self._kind != _KIND_CHAR:
+            # (Iterating these runs no code: the items at once, or where
+            # one doesn't fit, one by one up to that.)
+            items = list(iterable)
+            try:
+                self.fromlist(items)
+                return
+            except (TypeError, OverflowError):
+                iterable = items
         for v in iterable:
             self.append(v)
 
@@ -591,8 +611,10 @@ class array:
         # or out of range leaves the list to the item-by-item conversion
         # below, which raises what CPython's setters raise.
         n = len(seq)
-        want = int if self._kind == _KIND_INT else float
-        if n and self._kind != _KIND_CHAR and _all_exact(seq, want):
+        kind = self._kind
+        if n and kind != _KIND_CHAR and (
+                _all_exact(seq, int)
+                or kind == _KIND_FLOAT and _all_exact(seq, float)):
             try:
                 packed = _struct_pack('%d%s' % (n, self._fmt), *seq)
             except (OverflowError, _struct_error):
@@ -978,17 +1000,32 @@ def _array_reconstructor(arraytype, typecode, mformat_code, items):
         )
     if mformat_code not in _MACHINE_FORMATS:
         raise ValueError("third argument must be a valid machine format code.")
-    a = arraytype(typecode)
+    # (Made by this module's own `__new__`, whatever a subclass defines,
+    # as CPython's `make_array` does.)
+    make = array.__new__
+    if mformat_code == _TYPECODE_TO_MFC[typecode]:
+        # The items as this machine holds them.
+        return make(arraytype, typecode, items)
     fmt, size = _MACHINE_FORMATS[mformat_code]
+    if fmt[1] not in 'fdt':
+        # (Ints from another kind of machine: the last code whose items are
+        # of that size and sign here.)
+        for code in _INT_TYPECODES:
+            if _TYPECODES[code][1] == size and code.islower() == fmt[1].islower():
+                typecode = code
+    a = make(arraytype, typecode)
     if mformat_code in (18, 19, 20, 21):
         a.fromunicode(items.decode(fmt))
         return a
     if len(items) % size:
         raise ValueError("bytes length not a multiple of item size")
-    is_unicode = typecode in _UNICODE_TYPECODES
-    for off in range(0, len(items), size):
-        v = _struct.unpack_from(fmt, items, off)[0]
-        a.append(chr(v) if is_unicode else v)
+    values = list(_struct.unpack('%s%d%s' % (fmt[0], len(items) // size, fmt[1]),
+                                 items))
+    if typecode in _UNICODE_TYPECODES:
+        for v in values:
+            a.append(chr(v))
+    else:
+        a.fromlist(values)
     return a
 
 

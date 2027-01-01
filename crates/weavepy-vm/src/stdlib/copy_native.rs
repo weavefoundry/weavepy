@@ -24,6 +24,11 @@ use crate::Interpreter;
 /// How deep the tree goes before Python takes over.
 const DEPTH: u32 = 200;
 
+/// How many elements of XML trees are inside each other before Python (or
+/// rather, its `RecursionError`) takes over: as many as fit on the stack,
+/// for CPython's `Element.__deepcopy__`.
+const ELEMENTS: u32 = 100_000;
+
 /// The names a class may not define for its instances to be copied here:
 /// what `copy` and `object.__reduce_ex__` ask for, and what would run as
 /// the copy is made (or given up).
@@ -475,6 +480,8 @@ struct Deep<'a> {
     tables: &'a [Object],
     /// The classes met (no code runs, so none changes meanwhile).
     shapes: Vec<(*const TypeObject, Shape)>,
+    /// How many elements of XML trees the walk is in.
+    elements: u32,
 }
 
 impl Deep<'_> {
@@ -519,6 +526,25 @@ impl Deep<'_> {
         let id = x.strong_word()? as usize;
         if let Some(y) = self.memo.get(&id) {
             return Some(y.clone());
+        }
+        if let Object::Instance(inst) = x {
+            if !super::elementtree_native::is_element_class(&inst.cls()) {
+                return (depth < DEPTH).then(|| self.instance(x, id, inst, depth))?;
+            }
+            // (Each starts to count again: a tree's depth is of elements.)
+            if self.elements == ELEMENTS {
+                return None;
+            }
+            self.elements += 1;
+            let y = if self.elements.is_multiple_of(16) {
+                stacker::maybe_grow(512 * 1024, 8 * 1024 * 1024, || {
+                    self.instance(x, id, inst, 0)
+                })
+            } else {
+                self.instance(x, id, inst, 0)
+            };
+            self.elements -= 1;
+            return y;
         }
         if depth >= DEPTH {
             return None;
@@ -633,7 +659,6 @@ impl Deep<'_> {
                 }
                 Some(y)
             }
-            Object::Instance(inst) => self.instance(x, id, inst, depth),
             _ => None,
         }
     }
@@ -782,6 +807,7 @@ pub(super) fn deepcopy_plain(args: &[Object]) -> Result<Object, RuntimeError> {
         memo: crate::fasthash::FxHashMap::default(),
         tables,
         shapes: Vec::new(),
+        elements: 0,
     };
     Ok(deep.copy(x, 0).unwrap_or(Object::None))
 }

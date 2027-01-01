@@ -162,6 +162,15 @@ impl<T: Copy> Cell<T> {
         self.0.swap(value)
     }
 
+    /// Set the value if it is `old`: whether it was.
+    #[inline]
+    pub(crate) fn replace_if(&self, old: T, value: T) -> bool
+    where
+        T: Eq,
+    {
+        self.0.compare_exchange(old, value).is_ok()
+    }
+
     pub fn into_inner(self) -> T {
         self.0.into_inner()
     }
@@ -313,7 +322,7 @@ const CELL_ID_HASHED: u32 = 1 << 31;
 
 /// The calling thread's [`CellTls::cell_id`].
 #[inline]
-fn current_cell_id() -> u32 {
+pub(crate) fn current_cell_id() -> u32 {
     CELL_TLS
         .try_with(CellTls::cell_id)
         .unwrap_or_else(|_| hashed_cell_id())
@@ -1432,20 +1441,28 @@ impl<T: ?Sized> GilCell<T> {
     /// [`Self::lock_acquire`] with the caller's cell id in hand.
     #[inline]
     fn lock_acquire_as(&self, me: u32) -> bool {
+        // (Waiting however long, it has the lock.)
+        self.lock_or_none(me, false).unwrap_or(false)
+    }
+
+    /// [`Self::lock_acquire_as`] for a borrow that may fail. `None` while the
+    /// calling thread has the world stopped and a thread that stands still
+    /// has the lock.
+    #[inline(always)]
+    fn lock_or_none(&self, me: u32, may_fail: bool) -> Option<bool> {
         // Same-thread reentry: the owner field can only equal `me` if
         // this thread stored it, so the relaxed load is authoritative.
         if self.owner.load(Ordering::Relaxed) == me {
-            return false;
+            return Some(false);
         }
         if self
             .owner
             .compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
-            return true;
+            return Some(true);
         }
-        self.lock_contended(me);
-        true
+        self.lock_contended(me, may_fail).then_some(true)
     }
 
     /// Contended / fork-recovery acquire.
@@ -1461,8 +1478,10 @@ impl<T: ?Sized> GilCell<T> {
     /// process with exactly **one** live OS thread cannot have a living
     /// owner — steal it and reset the borrow counter. With two or more
     /// live threads the contention is genuine; keep waiting.
+    ///
+    /// `false`: see [`Self::lock_or_none`].
     #[cold]
-    fn lock_contended(&self, me: u32) {
+    fn lock_contended(&self, me: u32, may_fail: bool) -> bool {
         let mut spins = 0u32;
         loop {
             if self
@@ -1470,12 +1489,15 @@ impl<T: ?Sized> GilCell<T> {
                 .compare_exchange_weak(0, me, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
             {
-                return;
+                return true;
             }
             spins += 1;
             if spins < 64 {
                 std::hint::spin_loop();
             } else {
+                if may_fail && crate::world::stopped_here() {
+                    return false;
+                }
                 if spins.is_multiple_of(64)
                     && crate::stdlib::os_process::count_os_threads() == Some(1)
                 {
@@ -1483,7 +1505,7 @@ impl<T: ?Sized> GilCell<T> {
                     note_watched_written();
                     self.borrow.store(0, Ordering::Release);
                     self.owner.store(me, Ordering::Release);
-                    return;
+                    return true;
                 }
                 give_way();
             }
@@ -1582,7 +1604,10 @@ impl<T: ?Sized> GilCell<T> {
                 // thread, a pool worker or a C-API caller revokes it
                 // before it can reach the data.
                 note_vm_thread(t.thread_id());
-                fresh = self.lock_acquire_as(t.cell_id());
+                let Some(f) = self.lock_or_none(t.cell_id(), true) else {
+                    return (false, std::ptr::null());
+                };
+                fresh = f;
                 if self.borrow_shared(fresh) {
                     t.live_guards.set(t.live_guards.get() + 1);
                     (true, std::ptr::from_ref(t))
@@ -1687,7 +1712,10 @@ impl<T: ?Sized> GilCell<T> {
             .try_with(|t| {
                 // Registers the caller — see `try_borrow_locked`.
                 note_vm_thread(t.thread_id());
-                fresh = self.lock_acquire_as(t.cell_id());
+                let Some(f) = self.lock_or_none(t.cell_id(), true) else {
+                    return (false, std::ptr::null());
+                };
+                fresh = f;
                 if self.borrow_exclusive(fresh) {
                     t.live_guards.set(t.live_guards.get() + 1);
                     (true, std::ptr::from_ref(t))
@@ -2059,7 +2087,7 @@ impl<T: ?Sized> Drop for RefMut<'_, T> {
 
 /// Let whoever has the lock go on. (`sched_yield` lasts a whole time slice on
 /// a busy Mac, 10 ms, for which the caller's priority drops.)
-fn give_way() {
+pub(crate) fn give_way() {
     if cfg!(target_vendor = "apple") {
         std::thread::sleep(Duration::from_micros(20));
     } else {

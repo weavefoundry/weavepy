@@ -132,10 +132,7 @@ impl<T: Default + 'static> LazyArc<T> {
     pub fn share(&self) -> Arc<T> {
         let pointer = self.get_or_init_ptr(|| Arc::new(T::default()));
         // SAFETY: as in get_shared, self retains one live strong count.
-        unsafe {
-            Arc::increment_strong_count(pointer);
-            Arc::from_raw(pointer)
-        }
+        unsafe { Arc::clone_shared(&std::mem::ManuallyDrop::new(Arc::from_raw(pointer))) }
     }
 }
 

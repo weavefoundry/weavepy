@@ -207,7 +207,13 @@ fn simplequeue_get(args: &[Object], kwargs: &[(String, Object)]) -> Result<Objec
         // one: `Empty` for a caller that won't block, the wait on the
         // gate for one that will (a pool's idle worker does both for
         // every job: `get_nowait()`, then `get(block=True)`).
-        if let Some(empty) = shim_empty(recv) {
+        // (Asked again: no item also means a deque that couldn't be read
+        // in place just now.)
+        let empty = matches!(
+            deque::fast_op(deque::OP_LEN, &dq, None),
+            Some(Object::Int(0))
+        );
+        if let Some(empty) = empty.then(|| shim_empty(recv)).flatten() {
             let block = args
                 .get(1)
                 .or_else(|| kwargs.first().map(|(_, v)| v))

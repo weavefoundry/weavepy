@@ -497,9 +497,19 @@ fn os_fork(_args: &[Object]) -> Result<Object, RuntimeError> {
     // allocator lock for the child to inherit.
     #[cfg(feature = "jit")]
     crate::frame_jit::background::quiesce_for_fork();
+    // Threads without the GIL stand still across it too: the child would
+    // inherit what each was in the middle of. (Unless one gets to no safe
+    // point for a second.)
+    let world = crate::world::stop(std::time::Duration::from_secs(1));
     // SAFETY: `fork(2)`. In the child only this thread survives; we run the
     // registered after-in-child handlers (CPython's `PyOS_AfterFork_Child`).
     let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        // (Nobody is there to go on.)
+        std::mem::forget(world);
+    } else {
+        drop(world);
+    }
     #[cfg(feature = "jit")]
     crate::frame_jit::background::fork_done();
     if pid < 0 {

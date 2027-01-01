@@ -829,7 +829,7 @@ impl Interpreter {
                     Object::Function(f) => self.settled_filter_drain(f, &c, out),
                     _ => {
                         while let Some(v) = cursor_step_with(&c, |v| {
-                            scalar_truth(v).map(|keep| keep.then(|| crate::clone_hot(v)))
+                            item_truth(v).map(|keep| keep.then(|| crate::clone_hot(v)))
                         }) {
                             out.extend(v);
                         }
@@ -1229,6 +1229,36 @@ impl Interpreter {
         }
     }
 
+    /// Before a `map` or `filter` is drained: its source settled (see
+    /// [`settle`]) where that is a deque's or an array's iterator with plain
+    /// values, and the callback one that runs no code over those.
+    fn settle_map(&self, l: &PyLazyIter) -> Vec<Object> {
+        let mut kept = Vec::new();
+        // SAFETY: nothing below runs code; the view ends with this call.
+        let (func, source) = match unsafe { l.state.peek_mut() } {
+            Some(LazyIterKind::Map { func, iters, .. }) => match iters.as_mut_slice() {
+                [source] => (func, source),
+                _ => return kept,
+            },
+            Some(LazyIterKind::Filter { func, source }) => (func, source),
+            _ => return kept,
+        };
+        if !matches!(source, Object::Instance(_)) {
+            return kept;
+        }
+        let quiet = match func {
+            Object::None => true,
+            Object::Type(t) => t.flags.is_builtin,
+            Object::Builtin(b) => self.leaf_call_kind(b).is_some(),
+            _ => false,
+        };
+        if quiet {
+            let plain = |items: &[Object]| items.iter().all(plain_value);
+            settle(source, usize::MAX, plain, &mut kept);
+        }
+        kept
+    }
+
     /// Drain a builtin adapter into `out` (`list(map(f, xs))`, `sorted`,
     /// `sum`, ...): `false` when `l` is another kind, nothing consumed.
     /// A `map` or `filter` over one source can't change its callback or
@@ -1248,6 +1278,11 @@ impl Interpreter {
             Some(LazyIterKind::Map { iters, .. }) => iters.len() == 1,
             Some(LazyIterKind::Filter { .. }) => true,
             _ => false,
+        };
+        let _kept = if one_source {
+            self.settle_map(l)
+        } else {
+            Vec::new()
         };
         if self.quiet_drain(l, out) {
             return Ok(true);
@@ -4213,17 +4248,223 @@ pub(crate) fn lazy_collect(l: &PyLazyIter, with_filter: bool) -> Option<Vec<Obje
     match unsafe { l.state.peek() }? {
         LazyIterKind::Filter { .. } if with_filter => filter_collect(l),
         LazyIterKind::Islice { .. } => islice_collect(l),
-        LazyIterKind::Accumulate { .. } => accumulate_collect(l),
+        LazyIterKind::Accumulate { .. } => {
+            let kept = settle_source(l);
+            let items = accumulate_collect(l);
+            drop(kept);
+            items
+        }
         LazyIterKind::Product { .. }
         | LazyIterKind::Permutations { .. }
         | LazyIterKind::Combinations { .. }
         | LazyIterKind::Cwr { .. }
         | LazyIterKind::Repeat { .. } => machine_collect(l),
-        LazyIterKind::Pairwise { .. } | LazyIterKind::Batched { .. } => window_collect(l),
-        LazyIterKind::Zip { .. } => zip_collect(l),
+        LazyIterKind::Pairwise { .. } | LazyIterKind::Batched { .. } => {
+            let kept = settle_source(l);
+            let items = window_collect(l);
+            drop(kept);
+            items
+        }
+        LazyIterKind::Zip { .. } => {
+            let kept = settle_zip(l);
+            let items = zip_collect(l);
+            drop(kept);
+            items
+        }
         LazyIterKind::Chain { .. } => chain_collect(l),
+        LazyIterKind::Enumerate { .. } => enumerate_collect(l),
         _ => None,
     }
+}
+
+/// `list(enumerate(source))` of a source [`sole_rest`] copies, with the
+/// adapter left at its end.
+fn enumerate_collect(l: &PyLazyIter) -> Option<Vec<Object>> {
+    // SAFETY: nothing below runs code but the source's release, after the
+    // view's last use.
+    let Some(LazyIterKind::Enumerate {
+        source,
+        count,
+        count_big: None,
+    }) = (unsafe { l.state.peek_mut() })
+    else {
+        return None;
+    };
+    let items = sole_rest(source, usize::MAX)?;
+    let end = count.checked_add(i64::try_from(items.len()).ok()?)?;
+    let ended = seq_cursor_of(&Object::new_tuple(Vec::new()))?;
+    let rows = (*count..end)
+        .zip(items)
+        .map(|(i, x)| Object::new_tuple_array([Object::Int(i), x]))
+        .collect();
+    *count = end;
+    drop(std::mem::replace(
+        source,
+        Object::Iter(Rc::new(RefCell::new(ended))),
+    ));
+    Some(rows)
+}
+
+/// The items left to the iterator `it`, at most `limit` of them, when
+/// nothing else holds it, so that nobody sees where it stops: a dict's, a
+/// set's, a view's, a string's, a buffer's, a range's, a deque's, an
+/// array's or a `reversed` list's, copied out with no code run. `None` for
+/// any other, or for more than a million ints or characters.
+fn sole_rest(it: &Object, limit: usize) -> Option<Vec<Object>> {
+    const MOST: usize = 1 << 20;
+    let ints = |b: &[u8], index: usize| {
+        let rest = b.get(index..).unwrap_or(&[]);
+        let rest = &rest[..rest.len().min(limit)];
+        (rest.len() <= MOST).then(|| {
+            rest.iter()
+                .map(|&x| Object::Int(i64::from(x)))
+                .collect::<Vec<_>>()
+        })
+    };
+    match it {
+        Object::Iter(c) if Rc::strong_count(c) == 1 => {
+            // SAFETY: reads that run no code; the views end with the copy.
+            match unsafe { c.peek() }? {
+                PyIterator::Str { s, index } => {
+                    let rest = s.get(*index..)?;
+                    if limit >= rest.len() {
+                        return (rest.len() <= MOST).then(|| Object::str_chars(rest));
+                    }
+                    (limit <= MOST)
+                        .then(|| rest.chars().take(limit).map(Object::from_char).collect())
+                }
+                PyIterator::Bytes { data, index } => ints(data, *index),
+                PyIterator::ByteArray { data, index } => ints(unsafe { data.peek() }?, *index),
+                PyIterator::Range {
+                    current,
+                    stop,
+                    step,
+                } => {
+                    let n = range_left(*current, *stop, *step)?.min(limit);
+                    let item = |k: usize| current.wrapping_add((k as i64).wrapping_mul(*step));
+                    (n <= MOST).then(|| (0..n).map(|k| Object::Int(item(k))).collect())
+                }
+                PyIterator::Reversed {
+                    items,
+                    index,
+                    owner: None,
+                } => {
+                    let items = unsafe { items.peek() }?;
+                    let left = match usize::try_from(*index) {
+                        Ok(i) if i < items.len() => i + 1,
+                        _ => 0,
+                    };
+                    Some(items[..left].iter().rev().take(limit).cloned().collect())
+                }
+                cur => cur.table_rest_upto(limit),
+            }
+        }
+        Object::Instance(inst) if Rc::strong_count(inst) == 1 => {
+            if let Some((array, at)) = crate::stdlib::struct_mod::array_iter_source(inst) {
+                return crate::stdlib::struct_mod::array_part(&array, at, limit);
+            }
+            crate::stdlib::collections_native::deque_iter_left(inst, limit)
+        }
+        _ => None,
+    }
+}
+
+/// `source`, an iterator [`sole_rest`] reads, changed for a tuple's cursor
+/// over at most `limit` of the same items when `takes` has nothing against
+/// them, which the drains copy at once. What the source was goes to `kept`
+/// (it may hold the last reference to its container), and a second
+/// reference to the cursor, whose end then lets go of nothing: for the
+/// caller to let go of after the drain. The number of items, if changed.
+fn settle(
+    source: &mut Object,
+    limit: usize,
+    takes: impl FnOnce(&[Object]) -> bool,
+    kept: &mut Vec<Object>,
+) -> Option<usize> {
+    if let Object::Iter(c) = &*source {
+        // SAFETY: a read that runs no code, ending with the test.
+        if matches!(
+            unsafe { c.peek() }?,
+            PyIterator::List { .. } | PyIterator::Tuple { .. } | PyIterator::Range { .. }
+        ) {
+            return None;
+        }
+    }
+    let items = sole_rest(source, limit)?;
+    if !takes(&items) {
+        return None;
+    }
+    let n = items.len();
+    let cursor = seq_cursor_of(&Object::new_tuple(items))?;
+    let cursor = Object::Iter(Rc::new(RefCell::new(cursor)));
+    kept.push(cursor.clone());
+    kept.push(std::mem::replace(source, cursor));
+    Some(n)
+}
+
+/// Before a `pairwise`, `batched` or `accumulate` is drained at once: its
+/// source settled (see [`settle`]).
+fn settle_source(l: &PyLazyIter) -> Vec<Object> {
+    let mut kept = Vec::new();
+    // SAFETY: nothing below runs code; the view ends with this call.
+    match unsafe { l.state.peek_mut() } {
+        Some(LazyIterKind::Pairwise {
+            source: Some(source),
+            old,
+        }) if old.as_ref().is_none_or(plain_value) => {
+            settle(source, usize::MAX, |_| true, &mut kept);
+        }
+        Some(LazyIterKind::Batched {
+            source: Some(source),
+            ..
+        }) => {
+            settle(source, usize::MAX, |_| true, &mut kept);
+        }
+        // (Sums of anything but numbers may run code that changes the
+        // source, which its own cursor notices.)
+        Some(LazyIterKind::Accumulate {
+            source, func: None, ..
+        }) => {
+            let plain = |items: &[Object]| items.iter().all(plain_value);
+            settle(source, usize::MAX, plain, &mut kept);
+        }
+        _ => {}
+    }
+    kept
+}
+
+/// Before a `zip` is drained at once: the deques' and arrays' iterators
+/// among its sources settled (see [`settle`]), no more of them copied than
+/// a shorter source before them lets the rows reach.
+fn settle_zip(l: &PyLazyIter) -> Vec<Object> {
+    let mut kept = Vec::new();
+    // SAFETY: nothing below runs code; the view ends with this call.
+    let Some(LazyIterKind::Zip { iters, held, .. }) = (unsafe { l.state.peek_mut() }) else {
+        return kept;
+    };
+    if !held.is_empty() || !iters.iter().any(|it| matches!(it, Object::Instance(_))) {
+        return kept;
+    }
+    // (One item past the shortest: a strict `zip` looks for it.)
+    let mut limit = usize::MAX;
+    for it in iters.iter_mut() {
+        let left = match &*it {
+            Object::Iter(c) => match unsafe { c.peek() } {
+                Some(
+                    cur @ (PyIterator::List { .. }
+                    | PyIterator::Tuple { .. }
+                    | PyIterator::Range { .. }),
+                ) => cur.remaining(),
+                _ => None,
+            },
+            Object::Instance(_) => settle(it, limit, |_| true, &mut kept),
+            _ => None,
+        };
+        if let Some(left) = left {
+            limit = limit.min(left.saturating_add(1));
+        }
+    }
+    kept
 }
 
 /// `list(chain.from_iterable(starmap(repeat, pairs)))`, the iterator
@@ -4366,8 +4607,18 @@ fn chain_collect(l: &PyLazyIter) -> Option<Vec<Object>> {
     };
     let copies = |v: &Object| match v {
         Object::List(items) => items.try_borrow().is_ok(),
-        Object::Tuple(_) | Object::Str(_) => true,
+        Object::Tuple(_) | Object::Str(_) | Object::FrozenSet(_) => true,
         Object::Range(r) => small_range(r),
+        // SAFETY: reads that run no code, ending with each test.
+        Object::Dict(d) => unsafe { d.peek() }.is_some(),
+        Object::DictView(view) => unsafe { view.dict.peek() }.is_some(),
+        Object::Set(s) => unsafe { s.peek() }.is_some(),
+        Object::Bytes(b) => b.len() as i128 <= MOST,
+        Object::ByteArray(b) => unsafe { b.peek() }.is_some_and(|b| b.len() as i128 <= MOST),
+        Object::Instance(_) => {
+            crate::stdlib::collections_native::deque_with_items(v, |_| ()).is_some()
+                || crate::stdlib::struct_mod::array_part(v, 0, 0).is_some()
+        }
         _ => false,
     };
     // SAFETY: reads that run no code; the view ends with the tests.
@@ -4553,19 +4804,25 @@ pub(crate) fn machine_collect(l: &PyLazyIter) -> Option<Vec<Object>> {
 }
 
 /// `map(itemgetter(i), rows)`'s results while the rows left on the list's
-/// or tuple's cursor `c` are tuples that have an item at `i` (counted from
-/// the end when negative): each item cloned into `out` and its row taken,
+/// or tuple's cursor `c` are tuples, or others that [`crate::part_value`]
+/// reads, that have an item at `i` (counted from the end when negative): each item cloned into `out` and its row taken,
 /// up to the first other row or the end (the general step goes on from
 /// there). Reading runs no code.
 fn index_part_drain(c: &RefCell<PyIterator>, i: i64, out: &mut Vec<Object>) {
     fn take(items: &[Object], index: &mut usize, i: i64, out: &mut Vec<Object>) {
         for row in items.get(*index..).unwrap_or_default() {
-            let Object::Tuple(t) = row else { return };
-            let k = if i < 0 { i + t.len() as i64 } else { i };
-            let Some(v) = usize::try_from(k).ok().and_then(|k| t.get(k)) else {
-                return;
-            };
-            out.push(v.clone());
+            if let Object::Tuple(t) = row {
+                let k = if i < 0 { i + t.len() as i64 } else { i };
+                let Some(v) = usize::try_from(k).ok().and_then(|k| t.get(k)) else {
+                    return;
+                };
+                out.push(v.clone());
+            } else {
+                let Some(v) = crate::part_value(&crate::PartShape::Index(i), row) else {
+                    return;
+                };
+                out.push(v);
+            }
             *index += 1;
         }
     }
@@ -4861,6 +5118,12 @@ pub(crate) fn accumulate_collect(l: &PyLazyIter) -> Option<Vec<Object>> {
             xs.get(*idx..)?
         }
     };
+    let number = |v: &Object| {
+        matches!(
+            v,
+            Object::Int(_) | Object::Long(_) | Object::Bool(_) | Object::Float(_)
+        )
+    };
     let mut out = Vec::with_capacity(rest.len() + 1);
     let mut t = total.clone();
     if let Some(init) = initial.as_ref() {
@@ -4870,8 +5133,14 @@ pub(crate) fn accumulate_collect(l: &PyLazyIter) -> Option<Vec<Object>> {
     for item in rest {
         let next = match (&t, item) {
             (None, _) => item.clone(),
-            (Some(Object::Int(a)), Object::Int(b)) => Object::Int(a.checked_add(*b)?),
+            (Some(Object::Int(a)), Object::Int(b)) if a.checked_add(*b).is_some() => {
+                Object::Int(a + b)
+            }
             (Some(Object::Float(a)), Object::Float(b)) => Object::Float(a + b),
+            // (Big ints, bools, mixed numbers.)
+            (Some(a), b) if number(a) && number(b) => {
+                crate::binary_op(a, b, weavepy_compiler::BinOpKind::Add).ok()?
+            }
             _ => return None,
         };
         out.push(next.clone());
@@ -4912,27 +5181,35 @@ pub(crate) fn islice_collect(l: &PyLazyIter) -> Option<Vec<Object>> {
     else {
         return None;
     };
-    let Object::Iter(c) = source else {
-        return None;
-    };
-    if *done || Rc::strong_count(c) != 1 || *step == 0 {
+    if *done || *step == 0 {
         return None;
     }
-    // SAFETY: the source's own cell, viewed alone.
-    let cur = unsafe { c.peek_mut() }?;
-    // (A dict's, view's or set's cursor, `islice(d.items(), n)`: the items
-    // the slice can reach, copied out. Nothing else holds the cursor, so
-    // where it stops goes unseen.)
+    // (A dict's, a string's, a deque's iterator, `islice(d.items(), n)`:
+    // the items the slice can reach, copied out. Nothing else holds the
+    // iterator, so where it stops goes unseen.)
     let reach = stop.map_or(usize::MAX, |s| {
         usize::try_from(s.saturating_sub(*pos)).unwrap_or(usize::MAX)
     });
-    let owned = cur.table_rest_upto(reach);
-    let (xs, start): (&[Object], usize) = match &owned {
-        Some(v) => (v, 0),
-        None => {
-            let (xs, idx) = seq_cursor(cur)?;
+    let in_place = match &*source {
+        // SAFETY: a read that runs no code, ending with the test.
+        Object::Iter(c) if Rc::strong_count(c) == 1 => {
+            unsafe { c.peek_mut() }.and_then(seq_cursor).is_some()
+        }
+        _ => false,
+    };
+    let owned = if in_place {
+        None
+    } else {
+        Some(sole_rest(source, reach)?)
+    };
+    let (xs, start): (&[Object], usize) = match (&owned, &*source) {
+        (Some(v), _) => (v, 0),
+        (None, Object::Iter(c)) => {
+            // SAFETY: the source's own cell, viewed alone.
+            let (xs, idx) = seq_cursor(unsafe { c.peek_mut() }?)?;
             (xs, *idx)
         }
+        _ => return None,
     };
     let len = xs.len();
     let mut i = start;
@@ -4957,12 +5234,6 @@ pub(crate) fn islice_collect(l: &PyLazyIter) -> Option<Vec<Object>> {
         *next_idx = next_idx.saturating_add(*step);
         if let Some(s) = *stop {
             *next_idx = (*next_idx).min(s);
-        }
-    }
-    if owned.is_none() {
-        // SAFETY: as above; the view of the items has ended.
-        if let Some((_, idx)) = unsafe { c.peek_mut() }.and_then(seq_cursor) {
-            *idx = i;
         }
     }
     *done = true;
@@ -6271,7 +6542,7 @@ pub(crate) fn cursor_at_end(it: &Object) -> bool {
 /// exhausted, as the general step's own step leaves it) when it is at its
 /// end and letting go of its sequence runs nothing; `None` (nothing done)
 /// otherwise.
-fn cursor_end_quietly(src: &Object) -> Option<Option<Object>> {
+pub(crate) fn cursor_end_quietly(src: &Object) -> Option<Option<Object>> {
     let Object::Iter(c) = src else {
         return None;
     };
@@ -6378,7 +6649,7 @@ pub(crate) fn seq_cursor_extend(dst: &Rc<RefCell<Vec<Object>>>, src: &Object) ->
 }
 
 /// A scalar dies quietly.
-fn plain_value(v: &Object) -> bool {
+pub(crate) fn plain_value(v: &Object) -> bool {
     matches!(
         v,
         Object::Int(_)
@@ -7733,6 +8004,10 @@ fn chain_drain(l: &PyLazyIter, out: &mut Vec<Object>) -> bool {
             {
                 out.extend(plain_contents(v)?);
             }
+            // A deque's, an array's or a buffer's, from the start.
+            Object::Instance(_) | Object::Bytes(_) | Object::ByteArray(_) if from == 0 => {
+                out.append(&mut source_items(v)?);
+            }
             // An iterator's items (`chain(reversed(xs), iter(ys))`). Where
             // one declines, the rest are the chain's next step's.
             Object::Iter(c) => {
@@ -7901,7 +8176,7 @@ pub(crate) fn itertools_pure_next(l: &PyLazyIter) -> Option<Option<Object>> {
             // the sequence's, which holds them still) and ends here.
             let (xs, i) = (unsafe { c.peek_mut() }).and_then(seq_cursor)?;
             while let Some(v) = xs.get(*i) {
-                let keep = scalar_truth(v)?;
+                let keep = item_truth(v)?;
                 *i += 1;
                 if keep {
                     return Some(Some(crate::clone_hot(v)));
@@ -8809,6 +9084,40 @@ pub(crate) fn plain_contents(x: &Object) -> Option<Vec<Object>> {
     })
 }
 
+/// What iterating `src` yields, cloned out with no code run: a list's,
+/// tuple's or machine range's items, what [`plain_contents`] reads, and a
+/// string's, a buffer's, an array's or a deque's. `None` for anything else,
+/// or for a string or range so long that a copy of its items would weigh on
+/// the memory where stepping through them doesn't.
+pub(crate) fn source_items(src: &Object) -> Option<Vec<Object>> {
+    const MOST: usize = 1 << 20;
+    let ints = |b: &[u8]| b.iter().map(|&x| Object::Int(i64::from(x))).collect();
+    // SAFETY: reads that run no code, the views ending with each copy.
+    Some(match src {
+        Object::List(l) => crate::object::cloned_vec(unsafe { l.peek() }?),
+        Object::Tuple(t) => crate::object::cloned_vec(t),
+        Object::Range(r) => crate::object::range_int_list(r, MOST)?,
+        Object::Str(s) if s.len() <= MOST => Object::str_chars(s),
+        Object::Bytes(b) if b.len() <= MOST => ints(b),
+        Object::ByteArray(b) => {
+            let b = unsafe { b.peek() }?;
+            if b.len() > MOST {
+                return None;
+            }
+            ints(b)
+        }
+        Object::MemoryView(mv) if !mv.released.get() && mv.shape_dims().len() == 1 => {
+            crate::mv_element_objects(mv).ok()?
+        }
+        Object::Instance(_) => {
+            return crate::stdlib::collections_native::deque_items(src)
+                .or_else(|| crate::stdlib::struct_mod::array_items(src))
+                .or_else(|| plain_contents(src))
+        }
+        _ => return plain_contents(src),
+    })
+}
+
 /// A dict's `(key, value)` pairs, in a vector of the dict's length `len`.
 /// Cloning them runs no code.
 pub(crate) fn item_pairs<'a>(
@@ -8844,7 +9153,7 @@ pub(crate) fn type_site_quick(cls: &Rc<TypeObject>) -> Option<fn(&Object) -> Opt
             Object::List(l) => !unsafe { l.peek() }?.is_empty(),
             Object::Dict(d) => !unsafe { d.peek() }?.is_empty(),
             Object::Set(s) => !unsafe { s.peek() }?.is_empty(),
-            _ => return None,
+            x => item_truth(x)?,
         }))
     }
     fn quick_int(x: &Object) -> Option<Object> {
@@ -8970,7 +9279,7 @@ pub(crate) fn type_site_quick(cls: &Rc<TypeObject>) -> Option<fn(&Object) -> Opt
 /// A list's or tuple's fresh cursor, as `iter()` of it makes one; `None`
 /// for anything else.
 #[inline]
-fn seq_cursor_of(x: &Object) -> Option<crate::object::PyIterator> {
+pub(crate) fn seq_cursor_of(x: &Object) -> Option<crate::object::PyIterator> {
     match x {
         Object::List(items) => Some(crate::object::PyIterator::List {
             items: items.clone(),
@@ -10859,6 +11168,8 @@ pub(crate) fn dict_from_zip_pure(l: &PyLazyIter) -> Option<crate::object::DictDa
     // (No more pairs than CPython's own loop would take without a look at
     // anything else in a few tens of milliseconds.)
     const MAX_PAIRS: usize = 1 << 20;
+    // (Let go of when the views have ended.)
+    let _kept = settle_zip(l);
     // SAFETY: nothing below runs code; the views end with this call.
     let st = unsafe { l.state.peek_mut() }?;
     let LazyIterKind::Zip {
@@ -11414,13 +11725,17 @@ pub(crate) fn sum_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> 
         [Object::Bytes(b)] => return Some(Ok(Object::Int(bytes_total(b)))),
         // SAFETY: a read of the bytes, ended with the total.
         [Object::ByteArray(b)] => return Some(Ok(Object::Int(bytes_total(unsafe { b.peek() }?)))),
+        [src] => return crate::builtins::sum_plain_source(src, &Object::Int(0)),
         _ => return None,
     }
     Some(Ok(Object::Int(total)))
 }
 
 /// `any(xs)` / `all(xs)` over values whose truth is plain data.
-fn any_all_fast(args: &[Object], want_any: bool) -> Option<Result<Object, RuntimeError>> {
+pub(crate) fn any_all_fast(
+    args: &[Object],
+    want_any: bool,
+) -> Option<Result<Object, RuntimeError>> {
     let scan = |items: &[Object]| -> Option<bool> {
         for x in items {
             let truth = match x {
@@ -11429,7 +11744,7 @@ fn any_all_fast(args: &[Object], want_any: bool) -> Option<Result<Object, Runtim
                 Object::None => false,
                 Object::Float(f) => *f != 0.0,
                 Object::Str(s) => !s.is_empty(),
-                _ => return None,
+                x => item_truth(x)?,
             };
             if truth == want_any {
                 return Some(want_any);
@@ -11442,7 +11757,7 @@ fn any_all_fast(args: &[Object], want_any: bool) -> Option<Result<Object, Runtim
     // are all true.)
     let walk = |items: &mut dyn Iterator<Item = &Object>| -> Option<bool> {
         for x in items {
-            if scalar_truth(x)? == want_any {
+            if item_truth(x)? == want_any {
                 return Some(want_any);
             }
         }
@@ -11464,6 +11779,22 @@ fn any_all_fast(args: &[Object], want_any: bool) -> Option<Result<Object, Runtim
                 K::Values => walk(&mut d.values())?,
                 K::Items => !want_any || !d.is_empty(),
             }
+        }
+        // (A string's characters are all true.)
+        [Object::Str(s)] => !want_any || !s.is_empty(),
+        [src] => {
+            let (mut found, mut unknown) = (false, false);
+            let read = crate::builtins::each_plain_item(src, |x| {
+                match item_truth(x) {
+                    Some(truth) => found = truth == want_any,
+                    None => unknown = true,
+                }
+                (!found && !unknown).then_some(())
+            });
+            if unknown || (read.is_none() && !found) {
+                return None;
+            }
+            found == want_any
         }
         _ => return None,
     };
@@ -11749,23 +12080,28 @@ fn filter_seq_bulk(func: &Object, source: &Object, out: &mut Vec<Object>) -> boo
         if rest.is_empty() {
             return false;
         }
-        let mut kept = 0;
+        let (mut kept, mut scalars) = (0, true);
         for x in rest {
-            match scalar_truth(x) {
+            match item_truth(x) {
                 Some(keep) => kept += usize::from(keep),
                 None => return false,
             }
+            scalars = scalars && plain_value(x);
+        }
+        // (Objects that die with the source could run finalizers.)
+        if !scalars && !quiet_source(source) {
+            return false;
         }
         out.reserve(kept);
         for x in rest {
-            if scalar_truth(x) == Some(true) {
+            if item_truth(x) == Some(true) {
                 out.push(x.clone());
             }
         }
         *idx = xs.len();
     }
     // (The step that finds the end, so the cursor records its exhaustion;
-    // what that releases holds only scalars and strings.)
+    // what that releases holds only scalars and strings, or lives on.)
     if let Ok(mut cursor) = c.try_borrow_mut() {
         let end = cursor.next_value();
         drop(cursor);
@@ -11842,6 +12178,27 @@ fn filter_seq_str_predicate(
     true
 }
 
+/// [`scalar_truth`], and that of everything else whose truth runs no code:
+/// big ints, containers, functions, instances of classes without a
+/// `__bool__` or `__len__` of the program's. For an item that something
+/// still holds: letting go of one could run a finalizer.
+#[inline]
+pub(crate) fn item_truth(v: &Object) -> Option<bool> {
+    #[inline(never)]
+    fn other(v: &Object) -> Option<bool> {
+        match v {
+            Object::Instance(inst) => crate::instance_truth(v, inst),
+            Object::Foreign(_)
+            | Object::Cell(_)
+            | Object::MemoryView(_)
+            | Object::MappingProxyObj(_) => None,
+            v if v.truth_dispatches() => None,
+            v => Some(v.is_truthy()),
+        }
+    }
+    scalar_truth(v).or_else(|| other(v))
+}
+
 pub(crate) fn scalar_truth(v: &Object) -> Option<bool> {
     Some(match v {
         Object::Bool(b) => *b,
@@ -11875,7 +12232,9 @@ fn native_key_eq(a: &Object, b: &Object) -> Option<bool> {
         {
             Rc::ptr_eq(x, y)
         }
-        _ => return None,
+        // (Tuples, containers, objects that compare by identity: where no
+        // code of the program's has a say.)
+        _ => return crate::plain_compare(a, b, crate::CompareKind::Eq),
     })
 }
 
@@ -14190,8 +14549,8 @@ impl Interpreter {
                     return cursor_end_quietly(source);
                 };
                 let keep = match &*func {
-                    Object::None => scalar_truth(&v)?,
-                    Object::Type(t) if Rc::ptr_eq(t, &builtin_types().bool_) => scalar_truth(&v)?,
+                    Object::None => item_truth(&v)?,
+                    Object::Type(t) if Rc::ptr_eq(t, &builtin_types().bool_) => item_truth(&v)?,
                     // (The truth test may yet decline: no effects.)
                     f => {
                         scalar_truth(&self.pure_callback_fn(f, std::slice::from_ref(&v), false)?)?
@@ -14303,7 +14662,7 @@ impl Interpreter {
             } if matches!(func, Object::None) || pure_callback_maybe(func) => loop {
                 let v = cursor_peek(c)?;
                 let truthy = match &*func {
-                    Object::None => scalar_truth(&v)?,
+                    Object::None => item_truth(&v)?,
                     f => scalar_truth(&self.pure_callback(f, std::slice::from_ref(&v), false)?)?,
                 };
                 cursor_advance(c)?;

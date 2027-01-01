@@ -1641,6 +1641,11 @@ _CODEC_CACHE = {}
 # one codec. Emptied with `_CODEC_CACHE`, and bounded.
 _LOOKUP_MEMO = {}
 
+# The names that no `encodings` module has (`encodings._cache` keeps these
+# too): each was looked for along the import path. Emptied and bounded as
+# `_LOOKUP_MEMO`.
+_NO_MODULE = {}
+
 
 def lookup(encoding):
     if type(encoding) is str and not _USER_CODECS:
@@ -1818,9 +1823,14 @@ def _frozen_encodings_lookup(norm):
     miss (``None``)."""
     if not norm or not norm.replace("_", "").isalnum():
         return None
+    if norm in _NO_MODULE:
+        return None
     try:
         mod = __import__("encodings." + norm, fromlist=["getregentry"])
     except ImportError:
+        if len(_NO_MODULE) >= 256:
+            _NO_MODULE.clear()
+        _NO_MODULE[norm] = None
         return None
     getreg = getattr(mod, "getregentry", None)
     if getreg is None:
@@ -1934,6 +1944,7 @@ def unregister(search_function):
     # registered, so a stale entry it served can't survive.
     _CODEC_CACHE.clear()
     _LOOKUP_MEMO.clear()
+    _NO_MODULE.clear()
 
 
 _SEARCH_FUNCS = []

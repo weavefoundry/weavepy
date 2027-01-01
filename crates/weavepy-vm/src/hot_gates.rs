@@ -60,6 +60,9 @@ pub const GC_DUE: u32 = 1 << 8;
 /// but compiled code and the core loop, which rely on it, must not run. Up
 /// for as long as they do.
 pub const THREADS_FREE: u32 = 1 << 9;
+/// A thread wants every other to stand still at its next safe point (see
+/// [`crate::world::stop`]).
+pub const STOP_THREADS: u32 = 1 << 10;
 
 /// The word itself and, above it, the observer epoch: one value, the loop
 /// *generation* (RFC 0065 WS1). Process-global, like the granular gates the

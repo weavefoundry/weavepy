@@ -64,7 +64,7 @@ use crate::sync::Rc;
 use crate::{body_pcs, CodeConstObjects, FieldSlot, Interpreter};
 
 mod inline;
-pub(crate) use inline::body_in_line;
+pub(crate) use inline::{body_in_line, gathered, loads_late};
 mod records;
 use records::BindArgs;
 pub(crate) use records::DirectRecs;
@@ -16278,6 +16278,7 @@ unsafe extern "C" fn h_load_global(
                         (0, 0, 0)
                     };
                     c.value = std::ptr::from_ref(v) as u64;
+                    c.callee = object_word(v);
                     c.len_of = ins[pc + 2].arg + 1;
                     c.fuse = 0;
                     c.cls_attr = false;
@@ -16483,6 +16484,7 @@ unsafe extern "C" fn h_load_global(
                         (0, 0, 0)
                     };
                     c.value = std::ptr::from_ref(v) as u64;
+                    c.callee = object_word(v);
                     c.len_of = ins[pc + 2].arg + 1;
                     c.cls_attr = false;
                     (c.fuse, c.fuse_arg, c.fuse_span, c.specs) = (kind, arg, span, specs);
@@ -16640,6 +16642,11 @@ unsafe fn global_len_of(st: *mut State, c: *mut GlobalCache) -> u32 {
     // SAFETY: as `h_global`'s; `len_of` names one of the code's locals.
     unsafe {
         let site = &*c;
+        // (The stamps say where the callee's binding is, not what it holds:
+        // `len = other` leaves them as they were.)
+        if object_word(&*(site.value as *const Object)) != site.callee {
+            return global_miss(st, c);
+        }
         match site.fuse {
             0 => {}
             FUSE_QUICK | FUSE_ATTR => return global_quick_call(st, c),
@@ -16969,6 +16976,20 @@ unsafe extern "C" fn h_note_global_attr(
     }
 }
 
+/// The word beside an object's tag: the handle, for the kinds that have one.
+///
+/// # Safety
+///
+/// None beyond `v`'s being a live object: both of its words are initialized
+/// for every kind that `GlobalCache::callee` is filled from, and for any
+/// other the word only fails to compare equal.
+#[inline(always)]
+unsafe fn object_word(v: &Object) -> u64 {
+    const { assert!(std::mem::size_of::<Object>() == 16) };
+    // SAFETY: in bounds and aligned (the assertion above).
+    unsafe { std::ptr::from_ref(v).cast::<u64>().add(1).read() }
+}
+
 /// A `LOAD_GLOBAL` site's in-line cache: the frame's namespaces (their
 /// `Rc` handles' bits) and the dicts' stamps the value at `value` was
 /// found under (`builtins` 0 for a module global; `globals` 0 empty).
@@ -16994,6 +17015,9 @@ pub(crate) struct GlobalCache {
     /// A `len(local)` the site fuses (see `h_load_global`): the local's
     /// index plus one, or `0`.
     len_of: u32,
+    /// The callee of the call the site fuses, by its handle's word (see
+    /// [`object_word`]). Read only while `len_of` is set.
+    callee: u64,
     /// The site fuses the class's `Cls.CONST` its `LOAD_ATTR` reads (see
     /// `h_load_global`).
     cls_attr: bool,

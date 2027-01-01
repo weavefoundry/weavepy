@@ -12370,6 +12370,64 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batches 189 and 190 (2027-01-01): built-ins over every container,
+    generator expressions whose bodies call Python functions, and threads
+    without the GIL. Tables of every built-in against every kind of
+    container, of its cost as the container grows, and of generator
+    expressions against what takes them showed where a fast path knew only
+    lists and plain numbers. All figures are instructions, CPython 3.14's in
+    parentheses.
+  - A generator expression whose body calls Python functions now runs in
+    line in the function that makes it, as one whose body doesn't call
+    already did: no generator, and no switch for each item. `sum(c.size()
+    for c in self.kids)` down a small tree takes 28,975 to 13,839 (18,561),
+    `any(c.has(x) for c in self.kids)` 34,251 to 16,627 (21,154), and
+    `"".join(...)` of the same 41,617 to 21,526 (26,392). Over five items,
+    `sum(f(x) for x in xs)` takes 6,905 to 4,268 (6,747), `list(...)` 8,512
+    to 5,034 (7,039), `max(...)` 9,204 to 4,766 (7,457), and `f(*(...))`
+    8,349 to 4,650 (7,336).
+  - Folds, set methods, and adapters read a deque, an array, a set, a view,
+    or a buffer where it lies. Over 20 items: `any(deque)` 3,224 to 608
+    (1,006), `sum` of a set 8,494 to 1,067 (3,726), `math.fsum` of an array
+    14,721 to 2,063 (3,590), `math.prod` of a deque 18,454 to 1,603 (2,822),
+    `accumulate` 42,252 to 9,555 (5,773), `dict.fromkeys` 13,857 to 6,262
+    (8,328), `list.extend` of a deque 16,764 to 2,857 (2,218), and
+    `set.issuperset` of one 17,737 to 2,900 (3,912).
+  - Costs that grew faster than CPython's as their input did, no longer do:
+    deleting a slice by `__delitem__`, set algebra of a small source and a
+    big set, iterating a mapping of the `mmap` module, `csv`'s field limit
+    check, and copies of XML trees more than 66 deep, which are native at
+    any depth.
+  - Threads without the GIL (`-X gil=0`): a thread's Python code runs in a
+    loop of its own, with counts of what several threads share kept apart,
+    where it ran one general step at a time. Milliseconds, the best of
+    three, on a Mac busy with other work, for one thread and for four that
+    each do all of it: `fib(22)` 70 to 18 and 127 to 27, 300,000 turns of
+    a loop 135 to 17 and 163 to 21, 100,000 appends and a sum over them
+    215 to 38 and 498 to 42, 60,000 objects made and asked 534 to 58 and
+    909 to 105, 80,000 dict updates 149 to 29 and 283 to 39. Sorting is
+    unchanged.
+  - Faults fixed in every mode. A call could run the function or class that a
+    module's global named before, once another was stored there in place;
+    `math.prod(generator, start=...)` ignored `start`; `min` and `max` of an
+    iterator with a Python `key` took every item before calling it; items
+    put in a `queue.Queue` could go unseen, and a thread pool start too few
+    threads, once `faulthandler.dump_traceback_later` was armed; the
+    tokenizer's tokens at the end of a source without a newline;
+    `f.__name__` refused a name with a surrogate; `list(mmap)` raised; and
+    `sys._is_interned` was missing.
+  - Faults fixed without the GIL. A collection could clear objects that
+    another thread had just reached; a child forked beside running threads
+    could hang; a class's cache of what its lookups found could be read
+    while another thread replaced an entry, which crashed about one run in
+    a hundred of one test; two threads that made tracebacks of the same
+    code, or read its `co_code`, at once could crash; and making a
+    function with defaults failed when `gc.get_objects()` held it in
+    another thread.
+  - Left: `map` and adapters over callbacks (`sum(map(f, xs))` of five items
+    9,185 against 5,543), `deque(generator)` (twice CPython's),
+    `groupby` (1.8 times), `list(mmap)` (10 times), and numbers of more than
+    64 bits in tables and folds.
   - Batch 188 (2026-12-31): what CPython's own test suite showed. Timing its
     318 quick test modules on both interpreters, test by test, led to
     operations that no table here had: old pickle protocols, `tee`, seeks in

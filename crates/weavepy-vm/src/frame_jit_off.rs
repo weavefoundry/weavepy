@@ -24,7 +24,9 @@ pub(crate) fn enabled() -> bool {
     false
 }
 
-/// Drop a function's replaced code.
+/// Drop a function's replaced code, unless another thread may be reading it.
 pub(crate) fn retire_code(code: Rc<CodeObject>) {
-    drop(code);
+    if crate::sync::threads_started() {
+        std::mem::forget(code);
+    }
 }

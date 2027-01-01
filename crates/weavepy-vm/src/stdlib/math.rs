@@ -301,6 +301,15 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
     })
 }
 
+/// Whether `half` is the fast half of `fsum()` or `prod()`, which fold the
+/// numbers of an iterable.
+#[cfg(feature = "jit")]
+pub(crate) fn is_fold(half: crate::leaf_builtins::Fast) -> bool {
+    [fsum_fast as crate::leaf_builtins::Fast, prod_fast]
+        .into_iter()
+        .any(|f| std::ptr::fn_addr_eq(f, half))
+}
+
 /// The fast halves of the commonest functions: the full body's result for
 /// plain `float` and `int` arguments whose result is an ordinary number,
 /// computed without the body's argument conversion and result checks. A
@@ -353,7 +362,12 @@ fn plain_numbers<R>(seq: &Object, f: impl FnOnce(&[Object]) -> Option<R>) -> Opt
             plain(&xs).then(|| f(&xs)).flatten()
         }
         Object::Tuple(t) => plain(t).then(|| f(t)).flatten(),
-        _ => None,
+        Object::Str(_) => None,
+        // (Any other container whose items are read with no code run.)
+        _ => {
+            let xs = crate::seqiter::source_items(seq)?;
+            plain(&xs).then(|| f(&xs)).flatten()
+        }
     }
 }
 
@@ -1705,7 +1719,8 @@ fn collect_numbers(arg: &Object, func: &str) -> Result<Vec<f64>, RuntimeError> {
     let read = match arg {
         Object::List(l) => l.try_borrow().ok().and_then(|v| plain(&v)),
         Object::Tuple(t) => plain(t),
-        _ => None,
+        Object::Str(_) => None,
+        src => crate::seqiter::source_items(src).and_then(|v| plain(&v)),
     };
     if let Some(values) = read {
         return Ok(values);
@@ -1776,7 +1791,8 @@ fn math_fsum(args: &[Object]) -> Result<Object, RuntimeError> {
     let summed = match &args[0] {
         Object::List(l) => l.try_borrow().ok().and_then(|v| in_place(&v)),
         Object::Tuple(t) => in_place(t),
-        _ => None,
+        Object::Str(_) => None,
+        src => crate::seqiter::source_items(src).and_then(|v| in_place(&v)),
     };
     if let Some(r) = summed {
         return r;

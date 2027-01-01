@@ -246,6 +246,46 @@ pub(crate) unsafe fn try_release_shared<T: ?Sized>(value: *const T) -> bool {
     unsafe { try_release_word(strong_word(value)) }
 }
 
+/// What [`pin`] adds to a strong count: no program makes that many owners,
+/// nor gives up as many as would bring the count back down.
+const PINNED: usize = 1 << 60;
+
+/// Whether `count`, a strong one, is a [`pin`]ned allocation's.
+#[inline(always)]
+pub(crate) fn is_pinned(count: usize) -> bool {
+    count >= PINNED
+}
+
+/// Let the allocation whose strong count `word` is live for as long as the
+/// process, so that threads that run without the GIL needn't count their
+/// owners of it: each such count is a write to one word that all of them
+/// wait for. (CPython's free-threaded build defers the counts of the same
+/// objects to its collector, and makes some immortal.) `false` once the
+/// process has pinned as many as it may: a program that makes functions and
+/// classes forever mustn't keep them all.
+///
+/// # Safety
+///
+/// `word` is the strong count of a live `Arc` allocation.
+pub(crate) unsafe fn pin(word: *const AtomicUsize) -> bool {
+    const MOST: usize = 1 << 14;
+    static PINS: AtomicUsize = AtomicUsize::new(0);
+    // SAFETY: per the caller.
+    let count = unsafe { &*word };
+    if is_pinned(count.load(Ordering::Relaxed)) {
+        return true;
+    }
+    if PINS.fetch_add(1, Ordering::Relaxed) >= MOST {
+        PINS.fetch_sub(1, Ordering::Relaxed);
+        return false;
+    }
+    if is_pinned(count.fetch_add(PINNED, Ordering::Relaxed)) {
+        // (Another thread's pin came first.)
+        count.fetch_sub(PINNED, Ordering::Relaxed);
+    }
+    true
+}
+
 /// Release an owner through the strong count `word` with a locked update,
 /// unless it's the last one: `false`, with the count unchanged. The
 /// release ordering is `Arc`'s for an owner that isn't the last.
@@ -259,6 +299,9 @@ pub(crate) unsafe fn release_unless_last(word: *const AtomicUsize) -> bool {
     // SAFETY: per the caller.
     let count = unsafe { &*word };
     let mut n = count.load(Ordering::Relaxed);
+    if is_pinned(n) {
+        return true;
+    }
     while n > 1 {
         match count.compare_exchange_weak(n, n - 1, Ordering::Release, Ordering::Relaxed) {
             Ok(_) => return true,
@@ -340,6 +383,69 @@ unsafe fn drop_arc_in<T: ?Sized>(slot: &mut ManuallyDrop<Arc<T>>) {
     }
     // SAFETY: per the caller.
     unsafe { ManuallyDrop::drop(slot) }
+}
+
+/// [`drop_arc_in`] of an [`Rc`]'s: the collector's newborn lists may hold
+/// what it refers to.
+///
+/// # Safety
+///
+/// As [`drop_arc_in`].
+#[inline(always)]
+unsafe fn drop_owner_in<T: ?Sized + 'static>(slot: &mut ManuallyDrop<Arc<T>>) {
+    // SAFETY: per the caller; the reference is released here, once.
+    unsafe {
+        if marked_kind::<T>() && !refcounts_biased() {
+            release_shared(Arc::as_ptr(slot));
+        } else {
+            drop_arc_in(slot);
+        }
+    }
+}
+
+/// Whether `T` is a container payload whose weak count can say where the
+/// collector holds it (see [`crate::gc_trace::let_go`]). Constant per
+/// instantiation.
+#[inline(always)]
+fn marked_kind<T: ?Sized + 'static>() -> bool {
+    use crate::object::{DictData, SetData};
+    use crate::sync::RefCell;
+    use std::any::TypeId;
+    let t = TypeId::of::<T>();
+    t == TypeId::of::<RefCell<Vec<crate::object::Object>>>()
+        || t == TypeId::of::<RefCell<DictData>>()
+        || t == TypeId::of::<RefCell<SetData>>()
+}
+
+/// Release a strong reference to the container payload at `value` with counts
+/// shared, as `Arc`'s drop would, and with the last one the newborn lists'
+/// hold on it.
+///
+/// # Safety
+///
+/// The caller owns the reference, and nothing uses it afterwards.
+#[inline(never)]
+unsafe fn release_shared<T: ?Sized>(value: *const T) {
+    // SAFETY: the caller's; the weak count is the word after the strong one
+    // (`ArcInner` is `repr(C)`), and the strong owners' implicit weak
+    // reference, released last, keeps the allocation.
+    unsafe {
+        let layout = arc_layout(value);
+        let strong = &*strong_word(value);
+        if strong.fetch_sub(1, Ordering::Release) != 1 {
+            return;
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
+        ptr::drop_in_place(value.cast_mut());
+        let weak = &*ptr::from_ref(strong).add(1);
+        if weak.load(Ordering::Relaxed) > u32::MAX as usize {
+            crate::gc_trace::let_go_shared(weak);
+        }
+        if weak.fetch_sub(1, Ordering::Release) == 1 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            std::alloc::dealloc(ptr::from_ref(strong).cast::<u8>().cast_mut(), layout);
+        }
+    }
 }
 
 /// The last strong owner's release of the `Arc` payload at `value` (whose
@@ -473,7 +579,7 @@ impl<T: ?Sized + 'static> Drop for LastOwner<T> {
     #[inline(always)]
     fn drop(&mut self) {
         // SAFETY: the owner's reference, released once.
-        unsafe { drop_arc_in(&mut self.0) }
+        unsafe { drop_owner_in(&mut self.0) }
     }
 }
 
@@ -715,6 +821,22 @@ impl<T: ?Sized + 'static> Drop for Rc<T> {
 }
 
 impl<T: ?Sized + 'static> Rc<T> {
+    /// A clone of what threads without the GIL may all clone, which counts
+    /// no owner of a [`pin`]ned allocation.
+    #[inline(always)]
+    pub(crate) fn clone_shared(this: &Self) -> Self {
+        // SAFETY: a live allocation; a pinned one's owners are as good
+        // uncounted.
+        unsafe {
+            if !refcounts_biased()
+                && is_pinned((*strong_word(Arc::as_ptr(&this.0))).load(Ordering::Relaxed))
+            {
+                return Self(ManuallyDrop::new(ptr::read(&raw const *this.0)));
+            }
+        }
+        this.clone()
+    }
+
     /// [`Drop::drop`]'s release of what may be the last strong reference,
     /// out of line: every drop of an `Rc` (each of `Object`'s variants
     /// among them) takes only the shared release in line, so the code
@@ -771,6 +893,7 @@ impl<T: ?Sized + 'static> Rc<T> {
                         match o.strong_word() {
                             None => {}
                             Some(word) if biased && plain_release(word) => {}
+                            Some(word) if !biased && release_unless_last(word) => {}
                             Some(_) => break,
                         }
                         released += 1;
@@ -782,7 +905,7 @@ impl<T: ?Sized + 'static> Rc<T> {
                         if biased {
                             free_empty_list(cell);
                         } else {
-                            drop_arc_in(&mut self.0);
+                            drop_owner_in(&mut self.0);
                         }
                         return;
                     }
@@ -795,7 +918,7 @@ impl<T: ?Sized + 'static> Rc<T> {
                 ))));
                 return;
             }
-            drop_arc_in(&mut self.0);
+            drop_owner_in(&mut self.0);
         }
     }
 }
