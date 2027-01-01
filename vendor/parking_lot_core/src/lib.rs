@@ -39,6 +39,10 @@
 
 #![warn(missing_docs)]
 #![warn(rust_2018_idioms)]
+// (WeavePy: cargo silences the lints of a crate from the registry, but not of
+// one in the tree, where a newer compiler's would fail a build that denies
+// warnings.)
+#![allow(warnings)]
 #![cfg_attr(
     all(target_env = "sgx", target_vendor = "fortanix"),
     feature(sgx_platform)

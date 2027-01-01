@@ -6,8 +6,9 @@ through `[patch.crates-io]` in the root `Cargo.toml`.
 
 ## What differs
 
-One function is added, `start_over_in_child` in `src/parking_lot.rs`. Nothing
-else is changed.
+One function is added, `start_over_in_child` in `src/parking_lot.rs`, and
+`src/lib.rs` allows warnings, as cargo does for a crate from the registry.
+Nothing else is changed.
 
 Every lock of `parking_lot` shares one table of sleeping threads per process,
 whose buckets have locks of their own. A process that forks while another
@@ -21,4 +22,4 @@ crate can replace it. WeavePy calls the function first thing in the child of
 ## Updating
 
 Copy the new version's `src`, `build.rs`, `Cargo.toml.orig` (as `Cargo.toml`),
-and licenses over these, and add the function again.
+and licenses over these, and make the two changes again.
