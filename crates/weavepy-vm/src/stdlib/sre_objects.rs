@@ -1545,7 +1545,9 @@ fn match_groupdict(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
             }
             out.insert(k.clone(), group_text(v, marks, *i as usize, default)?);
         }
-        Some(Ok(Object::Dict(Rc::new(RefCell::new(out)))))
+        Some(Ok(crate::gc_trace::built(Object::Dict(Rc::new(
+            RefCell::new(out),
+        )))))
     })
 }
 

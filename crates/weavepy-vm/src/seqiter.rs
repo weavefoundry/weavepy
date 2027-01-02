@@ -232,6 +232,9 @@ pub(crate) fn instance_reversed(v: &Object) -> Option<Object> {
         }
         return crate::builtins::b_reversed(std::slice::from_ref(payload)).ok();
     }
+    if let Some(n) = crate::stdlib::struct_mod::array_native_len(inst) {
+        return crate::seqiter_at(v, true, n as i64 - 1);
+    }
     crate::stdlib::collections_native::deque_reversed_lane(v)
         .or_else(|| crate::stdlib::collections_odict::reversed_lane(v))
 }
@@ -9269,6 +9272,10 @@ pub(crate) fn plain_set_ctor(src: &Object, frozen: bool) -> Option<Object> {
             | Object::Dict(_)
             | Object::DictView(_)
             | Object::Range(_)
+            | Object::Bytes(_)
+            | Object::ByteArray(_)
+            | Object::MemoryView(_)
+            | Object::Instance(_)
     ) || crate::stdlib::tracemalloc_real::is_tracking()
         || crate::gc_trace::auto_collect_due()
     {
@@ -9359,6 +9366,16 @@ pub(crate) fn plain_set_ctor(src: &Object, frozen: bool) -> Option<Object> {
             // (A short `str`'s characters: `set(word)`.)
             Object::Str(t) if t.len() <= 64 => {
                 owned = Object::str_chars(t);
+                &owned
+            }
+            // (A short byte string's: `set(b"abc")`.)
+            Object::Bytes(b) if b.len() <= 64 => {
+                owned = b.iter().map(|&x| Object::Int(i64::from(x))).collect();
+                &owned
+            }
+            // (Another container read with no code run: `set(deque)`.)
+            Object::ByteArray(_) | Object::MemoryView(_) | Object::Instance(_) => {
+                owned = source_items(src)?;
                 &owned
             }
             // (A short range's ints: `set(range(n))`.)
@@ -9951,11 +9968,12 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
             crate::gc_trace::track(&obj);
             return Some(obj);
         }
-        return [&bt.tuple_, &bt.set_, &bt.frozenset_, &bt.dict_]
+        if [&bt.tuple_, &bt.set_, &bt.frozenset_, &bt.dict_]
             .iter()
             .any(|t| Rc::ptr_eq(t, cls))
-            .then(|| builtin_ctor_arms(cls, &[d]))
-            .flatten();
+        {
+            return builtin_ctor_arms(cls, &[d]);
+        }
     }
     // `list(g)` of a `groupby` group the native drain takes whole (no key
     // function, a plain cursor source, keys that compare natively). A
@@ -10128,6 +10146,8 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
                 // `__int__` (`re`'s named opcode constants): its value, exact.
                 [Object::Instance(inst)] => int_subclass_value(inst, bt),
                 [Object::Bool(b)] => Some(Object::Int(i64::from(*b))),
+                // (An exact big `int` is its own value.)
+                [Object::Long(_)] => Some(args[0].clone()),
                 // Truncated toward zero, inside the machine range.
                 [Object::Float(f)] if f.is_finite() && f.abs() < 9.0e18 => {
                     Some(Object::Int(*f as i64))
@@ -10248,8 +10268,45 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
                     own[0] = text.clone();
                     return builtin_ctor_arms(cls, &own);
                 }
-                // `bytes(a)` of an `array`: its buffer's bytes.
-                [Object::Instance(_)] => crate::stdlib::struct_mod::array_bytes(&args[0])?,
+                // (An `int` subclass's instance is a count: its value's.)
+                [Object::Instance(inst)] if matches!(inst.native.get(), Some(Object::Int(_))) => {
+                    let n @ Object::Int(0..=65536) = inst.native.get()? else {
+                        return None;
+                    };
+                    let sub = inst.cls_raw();
+                    let count = sub.memo_verdict(crate::types::Verdict::BytesPlain, "int", || {
+                        ["__bytes__", "__buffer__"]
+                            .iter()
+                            .all(|name| sub.lookup(name).is_none())
+                    });
+                    return if count {
+                        builtin_ctor_arms(cls, std::slice::from_ref(n))
+                    } else {
+                        None
+                    };
+                }
+                // `bytes(a)` of an `array`: its buffer's bytes; of another
+                // container's instance that is neither a number nor made
+                // into bytes by a method of its own, what it holds.
+                [x @ Object::Instance(inst)] => match crate::stdlib::struct_mod::array_bytes(x) {
+                    Some(data) => data,
+                    None => {
+                        let cls = inst.cls_raw();
+                        let plain = cls.memo_verdict(crate::types::Verdict::BytesPlain, "", || {
+                            ["__bytes__", "__index__", "__buffer__"]
+                                .iter()
+                                .all(|name| cls.lookup(name).is_none())
+                        });
+                        if !plain || matches!(inst.native.get(), Some(Object::Str(_))) {
+                            return None;
+                        }
+                        crate::builtins::bytes_of_items(&source_items(x)?)?
+                    }
+                },
+                [x @ (Object::Set(_)
+                | Object::FrozenSet(_)
+                | Object::Dict(_)
+                | Object::DictView(_))] => crate::builtins::bytes_of_items(&source_items(x)?)?,
                 _ => return None,
             };
             return Some(if bytes {
@@ -10555,16 +10612,22 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
                 }))
             }
             // Another container: over its iterator.
-            [x] => Some(lazy(LazyIterKind::Enumerate {
-                source: pure_iter(x)?,
-                count: 0,
-                count_big: None,
-            })),
-            [x, Object::Int(start)] => Some(lazy(LazyIterKind::Enumerate {
-                source: pure_iter(x)?,
-                count: *start,
-                count_big: None,
-            })),
+            [x, start @ ..] if matches!(start, [] | [Object::Int(_)]) => {
+                let count = match start {
+                    [Object::Int(n)] => *n,
+                    _ => 0,
+                };
+                match pure_iter(x)? {
+                    it @ Object::Iter(_) => {
+                        crate::builtins::b_enumerate(&[it, Object::Int(count)]).ok()
+                    }
+                    source => Some(lazy(LazyIterKind::Enumerate {
+                        source,
+                        count,
+                        count_big: None,
+                    })),
+                }
+            }
             _ => None,
         };
     }
@@ -10577,6 +10640,8 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
             | Object::Str(_)
             | Object::Bytes(_)
             | Object::ByteArray(_)
+            | Object::MappingProxy(_)
+            | Object::MemoryView(_)
             | Object::DictView(_)] => crate::builtins::b_reversed(args).ok(),
             [v @ Object::Instance(_)] => instance_reversed(v),
             _ => None,

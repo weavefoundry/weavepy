@@ -578,7 +578,9 @@ fn cell_map(args: &[Object]) -> Result<Object, RuntimeError> {
             d.insert(key, Object::new_tuple_array(cell));
         }
     }
-    Ok(Object::Dict(Rc::new(RefCell::new(d))))
+    Ok(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+        d,
+    )))))
 }
 
 /// `u24s(raw)`: the numbers, three bytes each, highest first.

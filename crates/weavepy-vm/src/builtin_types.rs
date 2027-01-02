@@ -1989,7 +1989,9 @@ fn native_seed_for_new(cls: &Rc<TypeObject>, value: Option<&Object>) -> Option<O
         return Some(Object::new_set_from(Vec::<Object>::new()));
     }
     if is_strict(&bt.dict_) {
-        return Some(Object::Dict(Rc::new(RefCell::new(DictData::default()))));
+        return Some(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+            DictData::default(),
+        )))));
     }
     None
 }
@@ -5366,7 +5368,9 @@ fn install_exception_str_repr(base_exception: &Rc<TypeObject>) {
                 None => {
                     dict.insert(
                         key,
-                        Object::List(Rc::new(crate::sync::GilCell::new(vec![note.clone()]))),
+                        crate::gc_trace::built(Object::List(Rc::new(crate::sync::GilCell::new(
+                            vec![note.clone()],
+                        )))),
                     );
                 }
             }
@@ -5542,7 +5546,7 @@ fn install_exception_str_repr(base_exception: &Rc<TypeObject>) {
             Object::new_tuple_array([
                 cls_obj,
                 args_obj,
-                Object::Dict(Rc::new(RefCell::new(state))),
+                crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(state)))),
             ])
         })
     }

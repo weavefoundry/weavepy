@@ -12370,6 +12370,34 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 196 (2027-01-01): memory that was never given back, arrays, and
+    what pydantic asks for. The figures below are instructions, CPython
+    3.14's in parentheses, unless they say otherwise.
+  - Fixed: a list, dictionary, or set that a built-in function returned
+    (the lists of `str.split`, `re.split`, `readlines`, `csv` rows, and
+    `ast.parse`, the dictionaries of `groupdict`, and about 90 more) was
+    unknown to the garbage collector, so that a reference cycle through it
+    was never freed. Six hundred runs of `griffe.visit`, whose syntax
+    trees point at their parents, held 389 MB and grew for as long as they
+    ran; they hold 49 MB now (63). `super` objects and the frames of kept
+    exceptions, callers, and generators had the same fault. Each such
+    container costs 50 to 90 instructions more, 0.8 percent on the
+    everyday battery.
+  - Operators and loops over arrays are native: `x in a` takes 15,100 to
+    2,600, an index that fails 36,000 to 13,500, and `reversed`, `+`, `*`,
+    `+=`, and comparisons follow. `enumerate` of any other container reads
+    it in place (a slotted class's list 13,100 to 4,000, a named tuple
+    11,900 to 3,500), `bytes` takes the items of every kind of container
+    (14,100 to 3,200 (4,100)), and `int` of an integer past a machine word
+    7,600 to 1,100 (1,600).
+  - Compiled extensions that ask an object for its `__dict__`, or that set
+    its slots by name, as pydantic does for every model, are answered where
+    the instance lies: `model_dump` takes 32,360 to 25,345 (15,155),
+    `model_validate` 45,282 to 40,186 (19,433), and a round trip through
+    JSON 60,449 to 50,962 (35,217).
+  - Fixed: `ctypes.py_object` refused `None`, `0`, and dictionaries.
+  - Left: `+=` of a deque (3.2 times CPython's), `zip` and `max` over
+    arrays, and star calls with a `mappingproxy` (4.3 times).
   - Batch 195 (2027-01-01): every statement with every kind of value. A
     script ran 3,613 combinations of a statement and the kind of value it
     works on (a comparison of two `OrderedDict`s, a loop over `reversed`

@@ -2313,7 +2313,9 @@ fn ns_session_stats(args: &[Object]) -> Result<Object, RuntimeError> {
         Object::Int(0),
     );
     d.insert(DictKey(Object::from_static("hits")), Object::Int(hits));
-    Ok(Object::Dict(Rc::new(RefCell::new(d))))
+    Ok(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+        d,
+    )))))
 }
 
 // ---------------------------------------------------------------------------
@@ -2604,7 +2606,9 @@ fn ns_cert_store_stats(args: &[Object]) -> Result<Object, RuntimeError> {
     d.insert(DictKey(Object::from_static("x509")), Object::Int(total));
     d.insert(DictKey(Object::from_static("crl")), Object::Int(crl));
     d.insert(DictKey(Object::from_static("x509_ca")), Object::Int(ca));
-    Ok(Object::Dict(Rc::new(RefCell::new(d))))
+    Ok(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+        d,
+    )))))
 }
 
 /// `set_cipher_suites(ctx, [openssl_names])` — restrict the TLS 1.2 suite

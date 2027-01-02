@@ -156,7 +156,7 @@ pub fn build(cache: &ModuleCache) -> Rc<PyModule> {
             }
             d.insert(
                 DictKey(Object::from_static("confstr_names")),
-                Object::Dict(Rc::new(RefCell::new(names))),
+                crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(names)))),
             );
         }
         d.insert(
@@ -1287,7 +1287,7 @@ fn initial_environ() -> Object {
         let key = fsdecode_osstr(&k);
         d.insert(DictKey(key), fsdecode_osstr(&v));
     }
-    Object::Dict(Rc::new(RefCell::new(d)))
+    crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(d))))
 }
 
 fn os_getcwd(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -1512,7 +1512,7 @@ fn build_sysconf_names() -> Object {
             Object::Int(i64::from(*id)),
         );
     }
-    Object::Dict(Rc::new(RefCell::new(d)))
+    crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(d))))
 }
 
 #[cfg(unix)]
@@ -1596,7 +1596,7 @@ fn build_pathconf_names() -> Object {
             Object::Int(i64::from(*id)),
         );
     }
-    Object::Dict(Rc::new(RefCell::new(d)))
+    crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(d))))
 }
 
 #[cfg(unix)]

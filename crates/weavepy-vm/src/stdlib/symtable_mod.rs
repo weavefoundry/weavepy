@@ -1467,7 +1467,7 @@ fn to_object(arena: &[Block], idx: usize) -> Object {
     }
     d.insert(
         DictKey(Object::from_static("symbols")),
-        Object::Dict(Rc::new(RefCell::new(syms))),
+        crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(syms)))),
     );
 
     let varnames = b
@@ -1486,5 +1486,5 @@ fn to_object(arena: &[Block], idx: usize) -> Object {
         Object::new_list(children),
     );
 
-    Object::Dict(Rc::new(RefCell::new(d)))
+    crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(d))))
 }

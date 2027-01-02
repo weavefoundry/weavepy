@@ -673,7 +673,7 @@ fn normalize_switch_value(args: Vec<Object>, kwargs: Vec<(String, Object)>) -> O
         for (k, v) in kwargs {
             d.insert(DictKey(Object::from_str(k)), v);
         }
-        Object::Dict(Rc::new(RefCell::new(d)))
+        crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(d))))
     };
     if kwargs.is_empty() {
         match args.len() {

@@ -2135,7 +2135,7 @@ const CLOSURE_FAILED: usize = SLOW_CALL + 3;
 /// `names`, which also holds the module's classes, by the same names.
 pub(super) fn b_accelerate(args: &[Object]) -> Result<Object, RuntimeError> {
     let names = super::arg(args, 0)?;
-    let out = Object::Dict(Rc::new(RefCell::new(DictData::default())));
+    let out = crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(DictData::default()))));
     if let (Object::Dict(names), Object::Dict(out)) = (names, &out) {
         let names = names.borrow();
         let _ = natives(&names, &mut out.borrow_mut());

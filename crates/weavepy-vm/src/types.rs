@@ -399,6 +399,9 @@ pub(crate) enum Verdict {
     /// The class iterates by running Python code (see
     /// `Interpreter::steps_in_python`).
     StepsInPython = 55,
+    /// Whether instances have none of the methods that `bytes(x)` asks
+    /// before it goes through what `x` holds (see `seqiter::builtin_ctor_arms`).
+    BytesPlain = 56,
 }
 
 pub struct AttrVersion(std::sync::atomic::AtomicU64);
@@ -1410,6 +1413,10 @@ pub(crate) mod vm_key {
     pub(crate) const WRAP_ITER: u32 = 212;
     /// `list`'s own `__iadd__`, under a `list` subclass that keeps it.
     pub(crate) const LIST_IADD: u32 = 213;
+    /// Likewise the leaf halves of `__mul__`, `__rmul__` and `__iadd__`.
+    pub(crate) const MUL_LEAF: u32 = 214;
+    pub(crate) const RMUL_LEAF: u32 = 215;
+    pub(crate) const IADD_LEAF: u32 = 216;
     /// The native special methods an extension type's class resolves (its
     /// C slots' shims), for `Interpreter::ext_slot`: per binary operator
     /// (sixteen each) the forward, reflected and in-place method, per
@@ -6975,6 +6982,10 @@ impl PyInstance {
     /// Build an instance that wraps a primitive `native` value
     /// (subclass of `int`/`str`/…).
     pub fn with_native(class: Rc<TypeObject>, native: Object) -> Self {
+        // (The collector knows a container's contents as the instance's.)
+        if matches!(native, Object::List(_) | Object::Dict(_) | Object::Set(_)) {
+            crate::gc_trace::untrack(&native);
+        }
         let slots = class.fresh_slots();
         Self {
             class: RefCell::new(class),

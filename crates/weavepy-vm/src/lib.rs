@@ -676,6 +676,10 @@ pub(crate) fn generator_frame_traverse<const PEEK: bool, V: crate::gc_trace::Vis
 /// the instant the traceback dies. Deliberately skips `f_globals`
 /// (a module dict; walking it from every traceback frame would fan a
 /// prompt-reap scan out over the whole module namespace).
+///
+/// The cells are an edge to their tuple, like every other handle on them;
+/// those of a suspended generator's frame are the generator's to visit
+/// (see [`generator_frame_traverse`]).
 fn py_frame_traverse(obj: &Object, visit: &mut dyn FnMut(&Object)) {
     let Object::Frame(f) = obj else { return };
     if let Ok(mirror) = f.locals_mirror.try_borrow() {
@@ -692,10 +696,42 @@ fn py_frame_traverse(obj: &Object, visit: &mut dyn FnMut(&Object)) {
             visit(d);
         }
     }
-    if let Ok(back) = f.back.try_borrow() {
-        if let Some(b) = back.as_ref() {
-            visit(&Object::Frame(b.clone()));
+    let suspended = f.gen_owner.try_borrow().is_ok_and(|owner| {
+        owner
+            .as_ref()
+            .and_then(crate::sync::Weak::upgrade)
+            .is_some_and(|g| {
+                g.state_raw().try_borrow().is_ok_and(|state| {
+                    matches!(
+                        &*state,
+                        GeneratorState::Created(_)
+                            | GeneratorState::Suspended(_)
+                            | GeneratorState::Delegating(_)
+                    )
+                })
+            })
+    });
+    if !suspended {
+        if let Ok(cells) = f.cells.try_borrow() {
+            cells.traverse(visit);
         }
+    }
+    if let Some(namespace) = &f.class_namespace_obj {
+        visit(namespace);
+    }
+    if let Ok(trace) = f.trace.try_borrow() {
+        visit(&trace);
+    }
+    if let Ok(extra) = f.extra_locals.try_borrow() {
+        if let Some(d) = extra.as_ref() {
+            visit(&Object::Dict(d.clone()));
+        }
+    }
+    // (A caller that has returned or raised since, which nobody has looked
+    // at yet, is reached through its frame object, as in
+    // [`py_traceback_traverse`].)
+    if let Some(b) = f.back_if_ready() {
+        visit(&Object::Frame(b));
     }
 }
 
@@ -3623,7 +3659,7 @@ impl Interpreter {
             DictKey(Object::from_static("uncollectable")),
             Object::Int(uncollectable as i64),
         );
-        let info_obj = Object::Dict(Rc::new(RefCell::new(info)));
+        let info_obj = crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(info))));
         let phase_obj = Object::from_static(phase);
         let globals = self.builtins.clone();
         // The live list by index, as `invoke_gc_callback` walks it: a
@@ -27493,7 +27529,9 @@ impl Interpreter {
             return None;
         }
         if items.is_empty() {
-            return Some(Object::Dict(Rc::new(RefCell::new(kw.clone()))));
+            return Some(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+                kw.clone(),
+            )))));
         }
         let payload = Self::plain_payload(kind, items, &[], &[])?;
         if let Object::Dict(d) = &payload {
@@ -27591,7 +27629,9 @@ impl Interpreter {
                 for (name, value) in names.iter().zip(values) {
                     data.insert(DictKey(name.clone()), value.clone());
                 }
-                Some(Object::Dict(Rc::new(RefCell::new(data))))
+                Some(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+                    data,
+                )))))
             }
             (P::Set, None) => Some(Object::new_set_from(Vec::<Object>::new())),
             (P::Set | P::FrozenSet, Some(items)) => {
@@ -27601,7 +27641,9 @@ impl Interpreter {
                     Object::Str(_) => true,
                     Object::Set(s) if kind == P::Set => {
                         let copy = s.try_borrow().ok()?.clone();
-                        return Some(Object::Set(Rc::new(RefCell::new(copy))));
+                        return Some(crate::gc_trace::built(Object::Set(Rc::new(RefCell::new(
+                            copy,
+                        )))));
                     }
                     Object::FrozenSet(_) if kind == P::FrozenSet => return Some(items.clone()),
                     _ => false,
@@ -28868,7 +28910,9 @@ impl Interpreter {
                 if Rc::ptr_eq(base, &bt.list_) {
                     Some(Object::new_list(Vec::new()))
                 } else if Rc::ptr_eq(base, &bt.dict_) {
-                    Some(Object::Dict(Rc::new(RefCell::new(DictData::default()))))
+                    Some(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+                        DictData::default(),
+                    )))))
                 } else {
                     return None;
                 }
@@ -36706,6 +36750,17 @@ impl Interpreter {
         Self::default_getattribute(cls) && Self::managed_dict_member(cls)
     }
 
+    /// Whether `inst.__dict__` is the instance's own dictionary (see
+    /// [`Self::managed_dict_attr`]). Runs no code.
+    #[inline]
+    pub fn reads_own_dict(inst: &PyInstance) -> bool {
+        let cls = inst.cls_raw();
+        dict_read_is_own(inst)
+            && !inst.c_body.is_struct()
+            && !cls.is_super_proxy_type()
+            && Self::managed_dict_attr(cls)
+    }
+
     /// [`Self::managed_dict_attr`] for a read by `object.__getattribute__`
     /// itself, whatever the class's own hook does.
     pub(crate) fn managed_dict_member(cls: &TypeObject) -> bool {
@@ -44220,6 +44275,23 @@ impl Interpreter {
         Self::plain_instance_leaf(inst, crate::types::vm_key::ADD_LEAF, "__add__")
     }
 
+    /// Likewise the leaf half of `inst`'s native `__iadd__`.
+    #[cfg(feature = "jit")]
+    pub(crate) fn instance_iadd_leaf(inst: &PyInstance) -> Option<leaf_builtins::Fast> {
+        Self::plain_instance_leaf(inst, crate::types::vm_key::IADD_LEAF, "__iadd__")
+    }
+
+    /// Likewise the leaf half of `inst`'s native `__mul__`, or of its
+    /// `__rmul__` when it's the right operand.
+    #[cfg(feature = "jit")]
+    pub(crate) fn instance_mul_leaf(inst: &PyInstance, right: bool) -> Option<leaf_builtins::Fast> {
+        if right {
+            Self::plain_instance_leaf(inst, crate::types::vm_key::RMUL_LEAF, "__rmul__")
+        } else {
+            Self::plain_instance_leaf(inst, crate::types::vm_key::MUL_LEAF, "__mul__")
+        }
+    }
+
     #[cfg(feature = "jit")]
     #[inline]
     fn plain_instance_leaf(inst: &PyInstance, key: u32, name: &str) -> Option<leaf_builtins::Fast> {
@@ -47168,6 +47240,11 @@ impl Interpreter {
                 return None;
             }
             Object::Unbound
+        } else if let Some(r) = usize::try_from(index)
+            .ok()
+            .and_then(|at| crate::stdlib::struct_mod::array_step(seq_slot, at))
+        {
+            r.unwrap_or(Object::Unbound)
         } else {
             self.leaf_item(seq_slot, index, true)?
                 .unwrap_or(Object::Unbound)
@@ -48185,6 +48262,19 @@ impl Interpreter {
         let name: &str = name_obj;
         if crate::object::exotic_str_keys_possible() {
             return None;
+        }
+        // `getattr(x, "__dict__")`, which compiled code asks for too, of an
+        // instance whose own dictionary answers.
+        if name == "__dict__" {
+            if let Object::Instance(inst) = recv {
+                if Self::reads_own_dict(inst) {
+                    return Some(if probe {
+                        Object::Bool(true)
+                    } else {
+                        Object::Dict(inst.dict_shared())
+                    });
+                }
+            }
         }
         // A dunder that the class is known to have no part in (see
         // `default_lookup_misses`, which finds that out), nor the instance:
@@ -57955,7 +58045,9 @@ impl Interpreter {
                 }
                 result
             }
-            None => Object::Dict(Rc::new(RefCell::new(DictData::default()))),
+            None => {
+                crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(DictData::default()))))
+            }
         };
         f.set_slot("__annotations__", d.clone());
         Ok(d)
@@ -58822,7 +58914,9 @@ impl Interpreter {
                         for (k, v) in &f.kw_defaults {
                             d.insert(DictKey(Object::from_str(k)), v.clone());
                         }
-                        return Ok(Object::Dict(Rc::new(RefCell::new(d))));
+                        return Ok(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+                            d,
+                        )))));
                     }
                     "__closure__" => {
                         return Ok(f.closure.object().clone());
@@ -59617,7 +59711,9 @@ impl Interpreter {
                                     v.clone(),
                                 );
                             }
-                            return Ok(Object::Dict(Rc::new(RefCell::new(d))));
+                            return Ok(crate::gc_trace::built(Object::Dict(Rc::new(
+                                RefCell::new(d),
+                            ))));
                         }
                         _ => {}
                     }
@@ -64736,13 +64832,13 @@ impl Interpreter {
         // iterable of pairs (which would walk the *keys*).
         match v {
             Object::Dict(inner) => {
-                return Ok(Some(Object::Dict(Rc::new(RefCell::new(
-                    inner.borrow().clone(),
+                return Ok(Some(crate::gc_trace::built(Object::Dict(Rc::new(
+                    RefCell::new(inner.borrow().clone()),
                 )))));
             }
             Object::MappingProxy(inner) => {
-                return Ok(Some(Object::Dict(Rc::new(RefCell::new(
-                    inner.borrow().clone(),
+                return Ok(Some(crate::gc_trace::built(Object::Dict(Rc::new(
+                    RefCell::new(inner.borrow().clone()),
                 )))));
             }
             _ => {}
@@ -64772,7 +64868,9 @@ impl Interpreter {
                     builtins::ensure_dict_key(&k)?;
                     crate::object::key_cmp_scope(|| d.insert(DictKey(k), val))?;
                 }
-                return Ok(Some(Object::Dict(Rc::new(RefCell::new(d)))));
+                return Ok(Some(crate::gc_trace::built(Object::Dict(Rc::new(
+                    RefCell::new(d),
+                )))));
             }
             return Ok(None);
         }
@@ -64787,7 +64885,9 @@ impl Interpreter {
             for (k, val) in entries {
                 d.insert(DictKey(k), val);
             }
-            return Ok(Some(Object::Dict(Rc::new(RefCell::new(d)))));
+            return Ok(Some(crate::gc_trace::built(Object::Dict(Rc::new(
+                RefCell::new(d),
+            )))));
         }
         // A `sqlite3.Row`'s names and values.
         if let Some(entries) = crate::stdlib::sqlite3_native::row_entries(inst) {
@@ -64796,7 +64896,9 @@ impl Interpreter {
             for (k, val) in entries {
                 d.insert(DictKey(k), val);
             }
-            return Ok(Some(Object::Dict(Rc::new(RefCell::new(d)))));
+            return Ok(Some(crate::gc_trace::built(Object::Dict(Rc::new(
+                RefCell::new(d),
+            )))));
         }
         // A subclass of `dict` (`class C(dict)`) wraps a native dict; copy
         // its entries directly rather than walking keys via subscript —
@@ -64815,15 +64917,17 @@ impl Interpreter {
                         .contains_key(&crate::object::StrKey("__iter__"))
             });
             if !overrides_order {
-                return Ok(Some(Object::Dict(Rc::new(RefCell::new(
-                    inner.borrow().clone(),
+                return Ok(Some(crate::gc_trace::built(Object::Dict(Rc::new(
+                    RefCell::new(inner.borrow().clone()),
                 )))));
             }
         }
         // A mapping that only wraps one dict: a copy of that dict.
         if let Some(d) = self.thin_mapping_dict(v, true) {
             let copy = d.borrow().clone();
-            return Ok(Some(Object::Dict(Rc::new(RefCell::new(copy)))));
+            return Ok(Some(crate::gc_trace::built(Object::Dict(Rc::new(
+                RefCell::new(copy),
+            )))));
         }
         // Prefer the instance's own `keys` (rare), then walk the MRO.
         // `inst.cls().lookup` already handles inheritance, which is
@@ -64873,7 +64977,9 @@ impl Interpreter {
             builtins::ensure_dict_key(&k)?;
             crate::object::key_cmp_scope(|| d.insert(DictKey(k), val))?;
         }
-        Ok(Some(Object::Dict(Rc::new(RefCell::new(d)))))
+        Ok(Some(crate::gc_trace::built(Object::Dict(Rc::new(
+            RefCell::new(d),
+        )))))
     }
 
     /// `collections.abc.Mapping.keys`, while it is the stdlib's own
@@ -69322,7 +69428,8 @@ impl Interpreter {
                     }
                     Object::LazyIter(l) => {
                         if let Some(built) = crate::seqiter::dict_from_zip_pure(l) {
-                            let built = Object::Dict(Rc::new(RefCell::new(built)));
+                            let built =
+                                crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(built))));
                             return self.dict_merge_from(dst, &built, globals);
                         }
                     }
@@ -69506,6 +69613,15 @@ impl Interpreter {
                 // `__length_hint__` — a `__len__` that starts raising
                 // must propagate from `operator.length_hint`
                 // (test_enumerate.TestReversed.test_len).
+                // (The helper class known, its `__init__` has nothing to do
+                // but this.)
+                if seqiter_known(true) && !crate::trace::any_watchers_active() {
+                    if let Object::Int(n) = self.do_len_call(obj, globals)? {
+                        if let Some(it) = seqiter_at(obj, true, n - 1) {
+                            return Ok(it);
+                        }
+                    }
+                }
                 if let Some(it) = self.make_seqtools_iter(
                     "_ReversedIter",
                     std::slice::from_ref(obj),
@@ -71670,7 +71786,7 @@ impl Interpreter {
                         args,
                     );
                 }
-                Object::SimpleNamespace(Rc::new(RefCell::new(copy)))
+                crate::gc_trace::built(Object::SimpleNamespace(Rc::new(RefCell::new(copy))))
             }
             other => other.clone(),
         };
@@ -88779,7 +88895,9 @@ impl Interpreter {
                 "SimpleNamespace" => {
                     Object::SimpleNamespace(Rc::new(RefCell::new(DictData::default())))
                 }
-                _ => Object::Dict(Rc::new(RefCell::new(DictData::default()))),
+                _ => {
+                    crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(DictData::default()))))
+                }
             };
             return Ok(Some(empty));
         }
@@ -88871,7 +88989,9 @@ impl Interpreter {
         };
         let bt = builtin_types();
         if Rc::ptr_eq(base, &bt.dict_) {
-            Some(Object::Dict(Rc::new(RefCell::new(DictData::default()))))
+            Some(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+                DictData::default(),
+            )))))
         } else if Rc::ptr_eq(base, &bt.list_) {
             Some(Object::new_list(Vec::new()))
         } else if Rc::ptr_eq(base, &bt.set_) {
@@ -97086,7 +97206,7 @@ impl Interpreter {
             } else {
                 Object::new_tuple(vec![
                     dict_state,
-                    Object::Dict(Rc::new(RefCell::new(slot_state))),
+                    crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(slot_state)))),
                 ])
             };
             return Some(Object::new_tuple(vec![
@@ -109062,6 +109182,23 @@ fn type_new_argument(at: usize, must: &str, got: &Object) -> RuntimeError {
     ))
 }
 
+/// Where [`generic_set_slot`] found a member slot `name` of the instances of
+/// a class at version `ver`: see [`PyInstance::laid_out_position`].
+struct SetSlotEntry {
+    ver: u64,
+    /// (Held, so that no other name comes to lie there.)
+    name: SharedStr,
+    place: u32,
+    layout: usize,
+}
+
+const SET_SLOT_ENTRIES: usize = 64;
+
+thread_local! {
+    static SET_SLOT_MEMO: [std::cell::RefCell<Option<SetSlotEntry>>; SET_SLOT_ENTRIES] =
+        const { [const { std::cell::RefCell::new(None) }; SET_SLOT_ENTRIES] };
+}
+
 /// `PyObject_GenericSetAttr` of a slot of the instance `obj` that is unset or
 /// holds a value with nothing to run when it goes: `false`, having done
 /// nothing, for anything else.
@@ -109074,9 +109211,46 @@ pub fn generic_set_slot(obj: &Object, name: &SharedStr, value: &Object) -> bool 
         "__dict__" => return first_dict(inst, value),
         _ => {}
     }
-    match inst.cls_raw().lookup(name) {
+    let (ver, cls) = (inst.cls_raw().attr_version.get(), inst.cls_raw());
+    let at = (ver ^ (name.as_ptr() as u64 >> 4)) as usize % SET_SLOT_ENTRIES;
+    let known = SET_SLOT_MEMO.with(|m| match unsafe { &*m[at].as_ptr() } {
+        Some(e) if ver != 0 && e.ver == ver && e.name.as_ptr() == name.as_ptr() => {
+            Some((e.place as usize, e.layout))
+        }
+        _ => None,
+    });
+    if let Some((i, layout)) = known {
+        inst.note_slot_store(value);
+        let Ok(slots) = inst.slots.try_borrow_mut() else {
+            return false;
+        };
+        if let Some((values, n)) = slots.parts_over(layout) {
+            // SAFETY: one of the laid-out values, which the borrow guards;
+            // the old one runs nothing as it goes.
+            return unsafe {
+                let old = values.add(i);
+                i < n && (*old).is_gc_atomic() && {
+                    *old = value.clone();
+                    true
+                }
+            };
+        }
+        // (Not laid out so, as the slots of few are.)
+    }
+    match cls.lookup(name) {
         Some(Object::SlotDescriptor(sd)) if !sd.readonly && sd.default.is_none() => {}
         _ => return false,
+    }
+    if ver != 0 && !crate::capi_watchers::types_active() {
+        if let Some((place, layout)) = inst.laid_out_position(name) {
+            let entry = SetSlotEntry {
+                ver,
+                name: name.clone(),
+                place,
+                layout,
+            };
+            SET_SLOT_MEMO.with(|m| m[at].replace(Some(entry)));
+        }
     }
     inst.note_slot_store(value);
     let Ok(mut slots) = inst.slots.try_borrow_mut() else {
@@ -110173,12 +110347,19 @@ thread_local! {
 /// A new `_SeqIter` over `seq` as its `__init__` leaves it (`_seq`, and
 /// `_index` at 0), built with no call: `None` when the class isn't the
 /// one noted, unchanged since, with its two slots laid out in that order.
-fn seqiter_new(seq: &Object) -> Option<Object> {
+pub(crate) fn seqiter_new(seq: &Object) -> Option<Object> {
+    seqiter_at(seq, false, 0)
+}
+
+/// [`seqiter_new`], or (`rev`) a new `_ReversedIter` over `seq`, whose next
+/// item is the one at `index`.
+pub(crate) fn seqiter_at(seq: &Object, rev: bool, index: i64) -> Option<Object> {
     use std::sync::atomic::Ordering;
+    let kind = usize::from(rev);
     SEQITER_TYPES.with(|held| {
         let held = held.try_borrow().ok()?;
-        let cls = held[0].as_ref()?;
-        if cls.attr_version.peek() != SEQITER_VERSION[0].load(Ordering::Relaxed) {
+        let cls = held[kind].as_ref()?;
+        if cls.attr_version.peek() != SEQITER_VERSION[kind].load(Ordering::Relaxed) {
             return None;
         }
         let layout = cls.own_slot_layout()?;
@@ -110192,12 +110373,25 @@ fn seqiter_new(seq: &Object) -> Option<Object> {
             cls.clone(),
             crate::types::SlotStorage::from_layout_array(
                 layout.clone(),
-                [seq.clone(), Object::Int(0)],
+                [seq.clone(), Object::Int(index)],
             ),
         );
         let obj = Object::Instance(Rc::new(inst));
         crate::gc_trace::track(&obj);
         Some(obj)
+    })
+}
+
+/// Whether [`seqiter_at`] knows the class it makes an iterator of.
+fn seqiter_known(rev: bool) -> bool {
+    use std::sync::atomic::Ordering;
+    let kind = usize::from(rev);
+    SEQITER_TYPES.with(|held| {
+        held.try_borrow().is_ok_and(|held| {
+            held[kind].as_ref().is_some_and(|cls| {
+                cls.attr_version.peek() == SEQITER_VERSION[kind].load(Ordering::Relaxed)
+            })
+        })
     })
 }
 
@@ -111611,7 +111805,9 @@ pub(crate) fn keys_view_algebra(a: &Object, b: &Object, op: BinOpKind) -> Option
             })
         })
     })?;
-    Some(Object::Set(Rc::new(RefCell::new(out))))
+    Some(crate::gc_trace::built(Object::Set(Rc::new(RefCell::new(
+        out,
+    )))))
 }
 
 pub(crate) fn set_algebra_fast(a: &Object, b: &Object, op: BinOpKind) -> Option<Object> {
@@ -111621,7 +111817,7 @@ pub(crate) fn set_algebra_fast(a: &Object, b: &Object, op: BinOpKind) -> Option<
     let out = setalg::with_sets(a, b, |x, y| setalg::pure(|| setalg::algebra(x, y, op)))???;
     Some(match a {
         Object::FrozenSet(_) => Object::FrozenSet(Rc::new(crate::object::FrozenSetObj::new(out))),
-        _ => Object::Set(Rc::new(RefCell::new(out))),
+        _ => crate::gc_trace::built(Object::Set(Rc::new(RefCell::new(out)))),
     })
 }
 
@@ -111696,7 +111892,7 @@ fn union_sets(a: &crate::object::SetData, b: &crate::object::SetData) -> Object 
     for k in b.iter() {
         out.insert(k.clone());
     }
-    Object::Set(Rc::new(RefCell::new(out)))
+    crate::gc_trace::built(Object::Set(Rc::new(RefCell::new(out))))
 }
 
 fn intersect_sets(a: &crate::object::SetData, b: &crate::object::SetData) -> Object {
@@ -111706,7 +111902,7 @@ fn intersect_sets(a: &crate::object::SetData, b: &crate::object::SetData) -> Obj
             out.insert(k.clone());
         }
     }
-    Object::Set(Rc::new(RefCell::new(out)))
+    crate::gc_trace::built(Object::Set(Rc::new(RefCell::new(out))))
 }
 
 fn difference_sets(a: &crate::object::SetData, b: &crate::object::SetData) -> Object {
@@ -111716,7 +111912,7 @@ fn difference_sets(a: &crate::object::SetData, b: &crate::object::SetData) -> Ob
             out.insert(k.clone());
         }
     }
-    Object::Set(Rc::new(RefCell::new(out)))
+    crate::gc_trace::built(Object::Set(Rc::new(RefCell::new(out))))
 }
 
 fn symmetric_diff_sets(a: &crate::object::SetData, b: &crate::object::SetData) -> Object {
@@ -111731,7 +111927,7 @@ fn symmetric_diff_sets(a: &crate::object::SetData, b: &crate::object::SetData) -
             out.insert(k.clone());
         }
     }
-    Object::Set(Rc::new(RefCell::new(out)))
+    crate::gc_trace::built(Object::Set(Rc::new(RefCell::new(out))))
 }
 
 /// Which built-in types actually implement the format mini-language. Only
@@ -126796,7 +126992,9 @@ fn function_unstored_field(f: &crate::object::PyFunction, name: &str) -> Option<
             for (k, v) in &f.kw_defaults {
                 d.insert(DictKey(Object::from_str(k)), v.clone());
             }
-            Some(Object::Dict(Rc::new(RefCell::new(d))))
+            Some(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+                d,
+            )))))
         }
         // (`typing.get_type_hints` reads both on every call.)
         "__type_params__" => Some(Object::new_tuple_array([])),
@@ -128087,7 +128285,9 @@ fn plain_pep604_union(a: &Object, b: &Object) -> Option<Object> {
         DictKey(Object::from_static("__parameters__")),
         Object::new_tuple(Vec::new()),
     );
-    Some(Object::SimpleNamespace(Rc::new(RefCell::new(dict))))
+    Some(crate::gc_trace::built(Object::SimpleNamespace(Rc::new(
+        RefCell::new(dict),
+    ))))
 }
 
 /// Build a PEP 604 union `a | b`. `None` is normalised to
@@ -128221,7 +128421,9 @@ pub fn make_pep604_union(a: &Object, b: &Object) -> Result<Object, RuntimeError>
     // (`__origin__`/`__name__`/`__qualname__` are resolved by the
     // attribute-load path — storing `__origin__` here would make the
     // union look like a GenericAlias to `is_generic_alias`.)
-    Ok(Object::SimpleNamespace(Rc::new(RefCell::new(dict))))
+    Ok(crate::gc_trace::built(Object::SimpleNamespace(Rc::new(
+        RefCell::new(dict),
+    ))))
 }
 
 /// `typing.Union[...]` (3.14 `union_class_getitem` / `_Py_union_from_tuple`):
@@ -129145,7 +129347,7 @@ fn make_generic_alias(origin: Object, params: Object) -> Object {
             }
         }
     }
-    Object::SimpleNamespace(Rc::new(RefCell::new(d)))
+    crate::gc_trace::built(Object::SimpleNamespace(Rc::new(RefCell::new(d))))
 }
 
 /// True if `o` is a runtime type variable: an instance of a class whose
@@ -130746,6 +130948,9 @@ fn plain_compare_at(a: &Object, b: &Object, op: CompareKind, depth: u32) -> Opti
 /// numbers or characters, as sequences.
 #[inline(never)]
 fn array_pair(a: &Object, b: &Object, op: CompareKind, depth: u32) -> Option<bool> {
+    if let Some(r) = crate::stdlib::struct_mod::array_compare(a, b, op) {
+        return Some(r);
+    }
     let items = |o: &Object| match o {
         Object::Instance(i) if crate::stdlib::struct_mod::is_plain_array(i) => {
             let items = crate::stdlib::struct_mod::array_items(o)?;

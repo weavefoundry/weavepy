@@ -202,9 +202,11 @@ fn termios_tcgetattr(args: &[Object]) -> Result<Object, RuntimeError> {
         Object::Int(mode.c_lflag as i64),
         Object::Int(ispeed as i64),
         Object::Int(ospeed as i64),
-        Object::List(Rc::new(RefCell::new(cc))),
+        crate::gc_trace::built(Object::List(Rc::new(RefCell::new(cc)))),
     ];
-    Ok(Object::List(Rc::new(RefCell::new(items))))
+    Ok(crate::gc_trace::built(Object::List(Rc::new(RefCell::new(
+        items,
+    )))))
 }
 
 #[cfg(unix)]

@@ -596,7 +596,9 @@ fn build_kwargs_dict(kwargs: &[(String, Object)]) -> *mut PyObject {
     for (k, v) in kwargs {
         d.insert(DictKey(Object::from_str(k.as_str())), v.clone());
     }
-    crate::object::into_owned(Object::Dict(Rc::new(RefCell::new(d))))
+    crate::object::into_owned(weavepy_vm::gc_trace::built(Object::Dict(Rc::new(
+        RefCell::new(d),
+    ))))
 }
 
 /// A `PyMethodDef`'s function as every convention but the plainest declares

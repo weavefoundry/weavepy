@@ -2282,6 +2282,9 @@ fn array_matches(
     mut on_match: impl FnMut(usize) -> bool,
 ) -> Option<()> {
     let (typecode, buf) = array_instance_parts(recv)?;
+    if !matches!(typecode, b'w' | b'u') && never_a_number(value) {
+        return Some(());
+    }
     // (Text in an array of characters, a number in one of numbers.)
     if !match value {
         Object::Int(_) | Object::Float(_) | Object::Bool(_) => !matches!(typecode, b'w' | b'u'),
@@ -2306,6 +2309,25 @@ fn array_matches(
         }
     }
     Some(())
+}
+
+/// Whether `value` is of a built-in type none of whose values equals a
+/// number, whoever compares them.
+fn never_a_number(value: &Object) -> bool {
+    match value {
+        Object::None
+        | Object::Str(_)
+        | Object::Bytes(_)
+        | Object::List(_)
+        | Object::Tuple(_)
+        | Object::Dict(_)
+        | Object::Set(_)
+        | Object::FrozenSet(_)
+        | Object::Range(_)
+        | Object::Slice(_) => true,
+        Object::Instance(i) => is_plain_array(i),
+        _ => false,
+    }
 }
 
 /// The array class's native `__contains__` (its address), and the class
@@ -2868,6 +2890,63 @@ fn array_order(args: &[Object], op: u8) -> Option<Result<Object, RuntimeError>> 
     decide((x.len() / size).partial_cmp(&(y.len() / size)))
 }
 
+/// `a <op> b` of two instances of the `array` class itself with one
+/// typecode, off their buffers; `None` for anything else.
+pub(crate) fn array_compare(
+    a: &Object,
+    b: &Object,
+    op: weavepy_compiler::CompareKind,
+) -> Option<bool> {
+    use weavepy_compiler::CompareKind as K;
+    let (Object::Instance(x), Object::Instance(y)) = (a, b) else {
+        return None;
+    };
+    if !is_plain_array(x) || !std::ptr::eq(x.cls_raw(), y.cls_raw()) {
+        return None;
+    }
+    let order = match op {
+        K::Eq => return array_items_equal(a, b),
+        K::NotEq => return array_items_equal(a, b).map(|eq| !eq),
+        K::Lt => 0,
+        K::LtE => 1,
+        K::Gt => 2,
+        K::GtE => 3,
+    };
+    match array_order(&[a.clone(), b.clone()], order)? {
+        Ok(Object::Bool(r)) => Some(r),
+        _ => None,
+    }
+}
+
+/// `a += b` of an array and another of its typecode, while no view of `a`
+/// is exported: `a` itself, extended.
+fn array_iadd_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    match array_extend_fast(args)? {
+        Ok(_) => Some(Ok(args[0].clone())),
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// The item at `index` of an instance of the `array` class itself whose
+/// item methods are the native ones, `Some(None)` past its end: for the
+/// iterators that go through a sequence by index.
+pub(crate) fn array_step(seq: &Object, index: usize) -> Option<Option<Object>> {
+    let Object::Instance(inst) = seq else {
+        return None;
+    };
+    // SAFETY: nothing runs code while the view is held.
+    let (typecode, buf) = unsafe { array_native_view(inst) }?;
+    array_item_at(typecode, buf, index)
+}
+
+/// The number of items of an instance of the `array` class itself whose
+/// item methods are the native ones.
+pub(crate) fn array_native_len(inst: &crate::types::PyInstance) -> Option<usize> {
+    // SAFETY: nothing runs code while the view is held.
+    let (typecode, buf) = unsafe { array_native_view(inst) }?;
+    Some(buf.len() / array_item_size(typecode)?)
+}
+
 /// `a.buffer_info()` of a numeric array: its buffer's address and its
 /// length in items, as the Python method answers through
 /// `_ctypes_native.addressof_buffer`.
@@ -3298,7 +3377,17 @@ fn array_getitem_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
         return array_slice_fast(recv, sl).map(Ok);
     }
     let [recv, Object::Int(index)] = args else {
-        return None;
+        // (What has no `__index__`, refused as the Python method does.)
+        return match args {
+            [Object::Instance(i), key]
+                if never_a_number(key)
+                    && std::ptr::from_ref(i.cls_raw()) as usize
+                        == ARRAY_CLASS.load(std::sync::atomic::Ordering::Relaxed) =>
+            {
+                Some(Err(type_error("array indices must be integers")))
+            }
+            _ => None,
+        };
     };
     // (The buffer borrowed where the slots hold it: no count taken.)
     with_array(recv, |typecode, buf| {
@@ -3852,7 +3941,7 @@ fn array_methods(args: &[Object]) -> Result<Object, RuntimeError> {
             "_array_methods() expects the array class and its iterator's",
         ));
     };
-    let table: [(&Rc<crate::types::TypeObject>, &'static str, Fast); 27] = [
+    let table: [(&Rc<crate::types::TypeObject>, &'static str, Fast); 28] = [
         (cls, "pop", array_pop_fast),
         (cls, "insert", array_insert_fast),
         (cls, "remove", array_remove_fast),
@@ -3873,6 +3962,7 @@ fn array_methods(args: &[Object]) -> Result<Object, RuntimeError> {
         (cls, "tolist", array_tolist_fast),
         (cls, "__getitem__", array_getitem_fast),
         (cls, "__add__", array_add_fast),
+        (cls, "__iadd__", array_iadd_fast),
         (cls, "__mul__", array_mul_fast),
         (cls, "__rmul__", array_mul_fast),
         (cls, "__copy__", array_copy_fast),

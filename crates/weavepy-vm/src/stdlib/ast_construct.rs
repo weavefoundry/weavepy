@@ -118,7 +118,7 @@ impl Shape {
         let args = [
             args[0].clone(),
             Object::new_tuple(rest.to_vec()),
-            Object::Dict(Rc::new(RefCell::new(kw))),
+            crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(kw)))),
         ];
         // SAFETY: published by the frame that called this native.
         let vm = unsafe { &mut *vm };

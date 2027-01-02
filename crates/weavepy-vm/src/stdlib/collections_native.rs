@@ -1759,6 +1759,8 @@ static RITER_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 /// in turn (instance iterators of several classes take turns: a
 /// `DictReader` and the `csv.reader` it steps); see [`NATIVE_ITER_VER`].
 static NATIVE_NEXT_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// [`NATIVE_NEXT_VER`] of the reverse iterator's class.
+static NATIVE_REV_NEXT_VER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FOREIGN_NEXT_VER: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 static FOREIGN_NEXT_TURN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1775,9 +1777,14 @@ fn foreign_next(ver: u64) -> bool {
 #[inline(never)]
 fn steps_natively_slow(cls: &crate::types::TypeObject, ver: u64) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    let want = ITER_NEXT.load(Relaxed);
-    let ok = want != 0
-        && matches!(cls.lookup("__next__"), Some(Object::Builtin(b)) if Rc::as_ptr(&b) as usize == want);
+    let next = match cls.lookup("__next__") {
+        Some(Object::Builtin(b)) => Rc::as_ptr(&b) as usize,
+        _ => 0,
+    };
+    let ok = next != 0 && next == ITER_NEXT.load(Relaxed);
+    if next != 0 && next == RITER_NEXT.load(Relaxed) {
+        NATIVE_REV_NEXT_VER.store(ver, Relaxed);
+    }
     if ok {
         NATIVE_NEXT_VER.store(ver, Relaxed);
     } else {
@@ -1799,6 +1806,14 @@ pub(crate) fn is_deque_iter(it: &crate::types::PyInstance) -> bool {
             || !steps_natively_slow(cls, ver))
 }
 
+/// Whether `it` is a deque's reverse iterator whose class keeps the native
+/// `__next__`, once [`is_deque_iter`] has looked at it.
+#[inline]
+fn is_deque_rev_iter(it: &crate::types::PyInstance) -> bool {
+    let ver = it.cls_raw().attr_version.get();
+    ver != 0 && ver == NATIVE_REV_NEXT_VER.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// One step of a `for` loop over an instance iterator, where it is a
 /// deque's.
 pub(crate) enum DequeStep {
@@ -1807,13 +1822,13 @@ pub(crate) enum DequeStep {
     /// The end of an unchanged deque (nothing touched: the loop lets the
     /// iterator go).
     End,
-    /// Not a deque's forward iterator, or a step for its full `__next__`
+    /// Not a deque's iterator, or a step for its full `__next__`
     /// (a deque changed since the iterator was made, a guarded cell).
     Other,
 }
 
-/// A `for` loop's step over `it` in compiled code: a deque iterator's
-/// next item or its end, read in place (see [`deque_next_fast`]), when its
+/// A `for` loop's step over `it` in compiled code: a deque iterator's (either
+/// way round) next item or its end, read in place (see [`deque_next_fast`]), when its
 /// class keeps the native `__next__` (remembered for the class last asked
 /// about).
 #[inline]
@@ -1821,17 +1836,18 @@ pub(crate) fn deque_for_step(it: &crate::types::PyInstance) -> DequeStep {
     if let Some(v) = deque_loop_step(it) {
         return DequeStep::Item(v);
     }
-    if !is_deque_iter(it) {
+    let reverse = !is_deque_iter(it);
+    if reverse && !is_deque_rev_iter(it) {
         return DequeStep::Other;
     }
-    match deque_next_fast(it, false) {
+    match deque_next_fast(it, reverse) {
         Some(v) => DequeStep::Item(v),
         None if deque_iter_at_end(it) => DequeStep::End,
         None => DequeStep::Other,
     }
 }
 
-/// Whether the forward deque iterator `it` is at the end of a deque
+/// Whether the deque iterator `it` is at the end of a deque
 /// unchanged since it was made (its next step raises `StopIteration`).
 #[inline(never)]
 fn deque_iter_at_end(it: &crate::types::PyInstance) -> bool {

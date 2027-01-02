@@ -3813,16 +3813,19 @@ fn promotes_temporarily(child: &Object, parent_is_iter: bool, parent_is_frame: b
     }
 }
 
-/// [`promotes_temporarily`] for an instance: an exception, or one whose
-/// tracking is still deferred.
+/// [`promotes_temporarily`] for an instance: an exception, one whose
+/// tracking is still deferred, or a `super` object, which nothing tracks.
 #[inline(always)]
 fn instance_may_promote(i: &crate::types::PyInstance) -> bool {
     // SAFETY: a read that runs no code.
-    let is_exception = match unsafe { i.class.peek() } {
-        Some(cls) => cls.flags.is_exception,
-        None => i.cls().flags.is_exception,
+    let (is_exception, is_builtin) = match unsafe { i.class.peek() } {
+        Some(cls) => (cls.flags.is_exception, cls.flags.is_builtin),
+        None => (i.cls().flags.is_exception, false),
     };
-    is_exception || i.is_gc_deferred()
+    is_exception
+        || i.is_gc_deferred()
+        || (is_builtin
+            && crate::Rc::ptr_eq(&i.cls(), &crate::builtin_types::builtin_types().super_))
 }
 
 /// Queue the collected weakref callbacks for the interpreter's next safe
@@ -4196,8 +4199,18 @@ fn traverse_impl<const PEEK: bool, V: Visit + ?Sized>(obj: &Object, visit: &mut 
             // the collector sees cycles routed through subclass storage and
             // prompt reclamation can follow such a chain (a leaf `native`
             // like an `int`/`str` subclass simply has no children).
+            // (One that a collection holds as a candidate of its own, for
+            // having been tracked before it became the payload, is one
+            // edge, as a tracked `__dict__` above is.)
             if let Some(native) = i.native.get() {
-                traverse_impl::<PEEK, V>(native, visit);
+                if PEEK
+                    && matches!(native, Object::List(_) | Object::Dict(_) | Object::Set(_))
+                    && is_tracked(native)
+                {
+                    visit.visit(native);
+                } else {
+                    traverse_impl::<PEEK, V>(native, visit);
+                }
             }
             // A native asyncio future keeps its fields in a state the
             // instance doesn't hold directly.
@@ -4881,6 +4894,17 @@ pub fn track_built(obj: &Object) {
     if !GC_STATE.defer_container(obj) {
         track(obj);
     }
+}
+
+/// `obj`, a list, dict or set just built, tracked as [`track_built`] tracks
+/// one. Every container that Python code can reach goes through this or a
+/// tracking call of its own: one that the collector doesn't know keeps any
+/// cycle it joins alive for good.
+#[inline]
+#[must_use]
+pub fn built(obj: Object) -> Object {
+    track_built(&obj);
+    obj
 }
 
 /// Whether an automatic collection may be due: the request

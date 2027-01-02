@@ -256,9 +256,9 @@ fn install_type_dict_extras(bt: &BuiltinTypes) {
         crate::make_pep604_union(b, a)
     }
     fn type_prepare(_args: &[Object]) -> Result<Object, RuntimeError> {
-        Ok(Object::Dict(Rc::new(RefCell::new(
+        Ok(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
             crate::object::DictData::default(),
-        ))))
+        )))))
     }
     fn type_mro(args: &[Object]) -> Result<Object, RuntimeError> {
         let Some(Object::Type(ty)) = args.first() else {
@@ -1983,7 +1983,9 @@ fn dict_or_builtin(args: &[Object]) -> Result<Object, RuntimeError> {
             for (k, v) in db.borrow().iter() {
                 merged.insert(k.clone(), v.clone());
             }
-            Ok(Object::Dict(Rc::new(RefCell::new(merged))))
+            Ok(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+                merged,
+            )))))
         }
         _ => Ok(crate::vm_singletons::not_implemented()),
     }
@@ -2000,7 +2002,9 @@ fn dict_ror_builtin(args: &[Object]) -> Result<Object, RuntimeError> {
             for (k, v) in da.borrow().iter() {
                 merged.insert(k.clone(), v.clone());
             }
-            Ok(Object::Dict(Rc::new(RefCell::new(merged))))
+            Ok(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+                merged,
+            )))))
         }
         _ => Ok(crate::vm_singletons::not_implemented()),
     }

@@ -2623,8 +2623,8 @@ fn kwds_ptr(kwargs: &[(String, Object)]) -> *mut PyObject {
         return std::ptr::null_mut();
     }
     let kw_dict = build_kw_dict(kwargs);
-    crate::object::into_owned(Object::Dict(Rc::new(weavepy_vm::sync::RefCell::new(
-        kw_dict,
+    crate::object::into_owned(weavepy_vm::gc_trace::built(Object::Dict(Rc::new(
+        weavepy_vm::sync::RefCell::new(kw_dict),
     ))))
 }
 

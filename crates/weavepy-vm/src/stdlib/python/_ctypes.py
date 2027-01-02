@@ -386,11 +386,12 @@ def _simple_get(code, obj, off=0, swap=False):
         v = int.from_bytes(_read_at(obj, off, _PTR), _BO)
         if not v:
             raise ValueError("PyObject is NULL")
-        mask = (1 << (8 * _PTR)) - 1
         root = obj
         while root._b_base_ is not None:
             root = root._b_base_
-        found = _find_kept_by_id(root._objects, v, mask)
+        if v == _marker_of(None):
+            return None
+        found = _find_kept_by_id(root._objects, v)
         if found is not _SENTINEL:
             return found
         raise ValueError("PyObject is NULL")
@@ -400,17 +401,22 @@ def _simple_get(code, obj, off=0, swap=False):
 _SENTINEL = object()
 
 
-def _find_kept_by_id(objs, marker, mask):
+def _marker_of(value):
+    # (An id can be 0, which in the buffer means no object.)
+    mask = (1 << (8 * _PTR)) - 1
+    return id(value) & mask or mask
+
+
+def _find_kept_by_id(objs, marker):
     if objs is None:
         return _SENTINEL
+    if _marker_of(objs) == marker:
+        return objs
     if isinstance(objs, dict):
         for kept in objs.values():
-            found = _find_kept_by_id(kept, marker, mask)
+            found = _find_kept_by_id(kept, marker)
             if found is not _SENTINEL:
                 return found
-        return _SENTINEL
-    if id(objs) & mask == marker:
-        return objs
     return _SENTINEL
 
 
@@ -566,8 +572,7 @@ def _simple_set(code, obj, value, off=0, swap=False):
             % type(value).__name__
         )
     if code == "O":
-        marker = id(value) & ((1 << (8 * _PTR)) - 1)
-        _write_at(obj, off, marker.to_bytes(_PTR, _BO))
+        _write_at(obj, off, _marker_of(value).to_bytes(_PTR, _BO))
         return value, None
     raise TypeError("unknown type code %r" % code)
 

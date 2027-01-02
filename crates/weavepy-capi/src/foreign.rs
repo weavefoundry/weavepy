@@ -304,7 +304,9 @@ fn fwd_call(
                 v.clone(),
             );
         }
-        crate::object::into_owned(Object::Dict(Rc::new(weavepy_vm::sync::RefCell::new(d))))
+        crate::object::into_owned(weavepy_vm::gc_trace::built(Object::Dict(Rc::new(
+            weavepy_vm::sync::RefCell::new(d),
+        ))))
     };
     let raw = c_call(|| unsafe { crate::abstract_::PyObject_Call(callable, args_tuple, kw) });
     unsafe {

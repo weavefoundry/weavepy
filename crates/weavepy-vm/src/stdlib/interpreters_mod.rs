@@ -993,7 +993,9 @@ fn i_get_config(args: &[Object]) -> Result<Object, RuntimeError> {
         DictKey(Object::from_static("gil")),
         Object::from_static(cfg.gil),
     );
-    Ok(Object::Dict(Rc::new(RefCell::new(d))))
+    Ok(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+        d,
+    )))))
 }
 
 fn i_is_shareable(args: &[Object]) -> Result<Object, RuntimeError> {

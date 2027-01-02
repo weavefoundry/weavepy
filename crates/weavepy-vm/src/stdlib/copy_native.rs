@@ -382,9 +382,13 @@ fn around(cls: Rc<TypeObject>, value: Object) -> Rc<PyInstance> {
 /// The value a copy of an instance holding `value` holds.
 fn shallow_value(value: &Object) -> Option<Object> {
     Some(match value {
-        Object::Dict(d) => Object::Dict(Rc::new(RefCell::new(d.try_borrow().ok()?.clone()))),
+        Object::Dict(d) => crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+            d.try_borrow().ok()?.clone(),
+        )))),
         Object::List(l) => Object::new_list(l.try_borrow().ok()?.clone()),
-        Object::Set(s) => Object::Set(Rc::new(RefCell::new(s.try_borrow().ok()?.clone()))),
+        Object::Set(s) => crate::gc_trace::built(Object::Set(Rc::new(RefCell::new(
+            s.try_borrow().ok()?.clone(),
+        )))),
         Object::FrozenSet(_)
         | Object::Tuple(_)
         | Object::Int(_)
@@ -725,7 +729,7 @@ impl Deep<'_> {
                         for item in data.iter() {
                             self.same(&item.0, depth + 1)?;
                         }
-                        Object::Set(Rc::new(RefCell::new(data)))
+                        crate::gc_trace::built(Object::Set(Rc::new(RefCell::new(data))))
                     }
                     Object::FrozenSet(s) => {
                         for item in s.iter() {

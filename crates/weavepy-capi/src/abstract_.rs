@@ -486,6 +486,14 @@ fn read_of_instance(
     let (Object::Instance(inst), Object::Str(text)) = (obj, name) else {
         return None;
     };
+    // (Serializers of classes' instances read it of every one.)
+    if &**text == "__dict__" && weavepy_vm::Interpreter::reads_own_dict(inst) {
+        let dict = Object::Dict(inst.dict_shared());
+        return Some(Some(match crate::object::out_again(&dict) {
+            Some(p) => p,
+            None => crate::object::into_owned(dict),
+        }));
+    }
     if let Some(found) = weavepy_vm::Interpreter::attr_in_place(inst, text) {
         return Some(found.map(|v| match crate::object::out_again(v) {
             Some(p) => p,
@@ -728,6 +736,9 @@ fn probe_attr(o: *mut PyObject, name: &Object, whether: bool) -> Probe {
             let (Object::Instance(inst), Object::Str(text)) = (obj, name) else {
                 return Probe::Unknown;
             };
+            if &**text == "__dict__" && weavepy_vm::Interpreter::reads_own_dict(inst) {
+                return Probe::Found(ptr::null_mut());
+            }
             match weavepy_vm::Interpreter::attr_in_place(inst, text) {
                 Some(Some(_)) => return Probe::Found(ptr::null_mut()),
                 Some(None) => return Probe::Missing,

@@ -383,7 +383,9 @@ pub fn build_with_state(
                                 d.insert(DictKey(Object::Int(ident as i64)), Object::Frame(f));
                             }
                         }
-                        Ok(Object::Dict(Rc::new(RefCell::new(d))))
+                        Ok(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+                            d,
+                        )))))
                     }),
                     call_kw: None,
                 })),
@@ -403,7 +405,9 @@ pub fn build_with_state(
                             let value = exc.borrow().last().cloned().unwrap_or(Object::None);
                             d.insert(DictKey(Object::Int(ident as i64)), value);
                         }
-                        Ok(Object::Dict(Rc::new(RefCell::new(d))))
+                        Ok(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+                            d,
+                        )))))
                     }),
                     call_kw: None,
                 })),

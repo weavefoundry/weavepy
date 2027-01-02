@@ -479,7 +479,7 @@ fn spec_dict<'f>(ty: &str, fields: impl Iterator<Item = (&'f str, Object)>) -> O
     for (k, v) in fields {
         d.insert(DictKey(Object::from_str(k)), v);
     }
-    Object::Dict(Rc::new(RefCell::new(d)))
+    crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(d))))
 }
 
 /// Node classes the frozen `ast` builder would instantiate with nothing

@@ -970,6 +970,19 @@ impl PyFrame {
         Some(py)
     }
 
+    /// `f_back` for the collector: what [`Self::back_frame`] gives, unless
+    /// the caller is still running and nobody has looked at it.
+    pub(crate) fn back_if_ready(&self) -> Option<Rc<PyFrame>> {
+        let shell = match self.lazy_back.try_borrow().ok()?.as_ref() {
+            None => return self.back.try_borrow().ok()?.clone(),
+            Some(lazy) => lazy.0.clone(),
+        };
+        let py = shell.settled_frame()?;
+        *self.back.borrow_mut() = Some(py.clone());
+        *self.lazy_back.borrow_mut() = None;
+        Some(py)
+    }
+
     /// Replace `f_back` (dropping any lazy link).
     pub fn set_back(&self, back: Option<Rc<PyFrame>>) {
         *self.back.borrow_mut() = back;
@@ -1152,7 +1165,9 @@ impl PyFrame {
                 d.insert(k.clone(), v.clone());
             }
         }
-        Some(Object::Dict(Rc::new(RefCell::new(d))))
+        Some(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+            d,
+        )))))
     }
 
     /// All user-visible fast-local names for this frame, in CPython's
@@ -1381,7 +1396,7 @@ impl PyFrame {
                         }
                     }
                 }
-                return Object::Dict(Rc::new(RefCell::new(d)));
+                return crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(d))));
             }
         }
         match self.compute_locals() {
@@ -1868,6 +1883,17 @@ impl FrameShell {
         py
     }
 
+    /// The frame object of an activation that is over, whether it returned
+    /// (the pop built the object then) or departed, for a holder of this
+    /// shell to hold in its place.
+    fn settled_frame(&self) -> Option<Rc<PyFrame>> {
+        if self.has_departed() {
+            return Some(self.materialize_departed());
+        }
+        let py = self.materialized.borrow().clone()?;
+        (py.on_stack.get() == 0).then_some(py)
+    }
+
     /// The current instruction index, preferring the shell's live
     /// mirror (kept current by the dispatch loop).
     pub fn current_lasti(&self) -> u32 {
@@ -1973,7 +1999,9 @@ pub fn stack_top_locals(stack: &FrameStack) -> Option<Object> {
     }
     let locals = shell.locals.try_borrow().ok()?;
     let d = function_locals(&shell.code, &locals, &shell.cells);
-    Some(Object::Dict(Rc::new(RefCell::new(d))))
+    Some(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+        d,
+    )))))
 }
 
 /// Materialise the frame at `idx` (0 = outermost) together with
@@ -2369,21 +2397,24 @@ impl PyTraceback {
     /// (see [`FrameShell::depart`]): the collector's view, which finds a
     /// departed activation's locals through its object as it would had
     /// the pop built it. A live activation's object isn't built.
+    ///
+    /// Such an entry holds the object from then on, as [`Self::frame`]
+    /// leaves it: the shell has handles of its own on the object and on the
+    /// cells, which the collector would take for references from outside.
     pub fn frame_if_ready(&self) -> Option<Rc<PyFrame>> {
-        match &*self.frame.borrow() {
-            TbFrame::Ready(py) => Some(py.clone()),
-            TbFrame::Lazy(lazy) => {
-                let shell = &lazy.0;
-                let existing = shell.materialized.borrow().clone();
-                existing.or_else(|| shell.has_departed().then(|| shell.materialize_departed()))
-            }
+        let shell = match &*self.frame.borrow() {
+            TbFrame::Ready(py) => return Some(py.clone()),
+            TbFrame::Lazy(lazy) => lazy.0.clone(),
             // (A running activation's, as a live lazy entry's.)
-            TbFrame::Pending(p) => {
-                let shell = p.0.shell.borrow().clone()?;
-                let existing = shell.materialized.borrow().clone();
-                existing.or_else(|| shell.has_departed().then(|| shell.materialize_departed()))
-            }
+            TbFrame::Pending(p) => p.0.shell.borrow().clone()?,
+        };
+        let Some(py) = shell.settled_frame() else {
+            return shell.materialized.borrow().clone();
+        };
+        if let Ok(mut slot) = self.frame.try_borrow_mut() {
+            *slot = TbFrame::Ready(py.clone());
         }
+        Some(py)
     }
 
     /// The entry's code object, without materializing its frame.
@@ -20706,7 +20737,7 @@ impl Object {
     }
 
     pub fn new_list(items: Vec<Object>) -> Self {
-        Object::List(Rc::new(RefCell::new(items)))
+        crate::gc_trace::built(Object::List(Rc::new(RefCell::new(items))))
     }
 
     pub fn new_tuple(items: Vec<Object>) -> Self {
@@ -20765,7 +20796,7 @@ impl Object {
     }
 
     pub fn new_dict() -> Self {
-        Object::Dict(Rc::new(RefCell::new(DictData::default())))
+        crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(DictData::default()))))
     }
 
     /// Build a fresh module value whose dict is empty.
@@ -20778,7 +20809,7 @@ impl Object {
     }
 
     pub fn new_set() -> Self {
-        Object::Set(Rc::new(RefCell::new(SetData::default())))
+        crate::gc_trace::built(Object::Set(Rc::new(RefCell::new(SetData::default()))))
     }
 
     pub fn new_set_from(iter: impl IntoIterator<Item = Object>) -> Self {
@@ -20786,7 +20817,7 @@ impl Object {
         for v in iter {
             s.insert(DictKey(v));
         }
-        Object::Set(Rc::new(RefCell::new(s)))
+        crate::gc_trace::built(Object::Set(Rc::new(RefCell::new(s))))
     }
 
     pub fn new_frozenset_from(iter: impl IntoIterator<Item = Object>) -> Self {

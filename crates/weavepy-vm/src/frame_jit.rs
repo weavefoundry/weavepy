@@ -29559,7 +29559,9 @@ unsafe fn contains_rest(st: &mut State, pc: usize, slot: usize, invert: bool) ->
 /// class whose `__add__` is a native method with a leaf half (an
 /// `array`'s): the half's answer at `slot` (see [`pair_leaf_call`]). Only
 /// one class, so no reflected method comes first; a `+=` is its
-/// `__iadd__`'s.
+/// `__iadd__`'s. Likewise `a * n` and `n * a` of an instance and a
+/// machine int, which knows no instance (augmented only from the left,
+/// where an `__imul__` of the class's own would come first).
 ///
 /// # Safety
 ///
@@ -29568,15 +29570,34 @@ unsafe fn binop_leaf(st: &mut State, pc: usize, slot: usize, op: BinOpKind, inpl
     // SAFETY: the caller's contract.
     unsafe {
         let at = st.stack.add(slot);
-        let (Object::Instance(a), Object::Instance(b), BinOpKind::Add, false) =
-            (&*at, &*at.add(1), op, inplace)
-        else {
-            return CALL_DECLINED;
+        let fast = match (&*at, &*at.add(1), op) {
+            (Object::Instance(a), Object::Instance(b), BinOpKind::Add)
+                if std::ptr::eq(a.cls_raw(), b.cls_raw()) =>
+            {
+                if inplace {
+                    Interpreter::instance_iadd_leaf(a)
+                } else {
+                    Interpreter::instance_add_leaf(a)
+                }
+            }
+            (Object::Instance(a), Object::Int(_), BinOpKind::Mult) if !inplace => {
+                Interpreter::instance_mul_leaf(a, false)
+            }
+            (Object::Int(_), Object::Instance(b), BinOpKind::Mult) => {
+                let Some(fast) = Interpreter::instance_mul_leaf(b, true) else {
+                    return CALL_DECLINED;
+                };
+                // (The method is the right operand's.)
+                std::ptr::swap(at, at.add(1));
+                let r = pair_leaf_call(st, pc, slot, fast, true);
+                if r == CALL_DECLINED {
+                    std::ptr::swap(at, at.add(1));
+                }
+                return r;
+            }
+            _ => None,
         };
-        if !std::ptr::eq(a.cls_raw(), b.cls_raw()) {
-            return CALL_DECLINED;
-        }
-        match Interpreter::instance_add_leaf(a) {
+        match fast {
             Some(fast) => pair_leaf_call(st, pc, slot, fast, true),
             None => CALL_DECLINED,
         }

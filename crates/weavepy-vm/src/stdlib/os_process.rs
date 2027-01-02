@@ -1918,7 +1918,7 @@ fn environb_snapshot() -> Object {
         let vb = os_str_bytes(&v);
         d.insert(DictKey(Object::new_bytes(kb)), Object::new_bytes(vb));
     }
-    Object::Dict(Rc::new(RefCell::new(d)))
+    crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(d))))
 }
 
 #[cfg(unix)]

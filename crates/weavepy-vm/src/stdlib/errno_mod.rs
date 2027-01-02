@@ -286,7 +286,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
 
         d.insert(
             DictKey(Object::from_static("errorcode")),
-            Object::Dict(Rc::new(RefCell::new(errorcode))),
+            crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(errorcode)))),
         );
     }
     Rc::new(PyModule {

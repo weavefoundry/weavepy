@@ -143,7 +143,9 @@ fn with_state<R>(f: impl FnOnce(&mut WarnState) -> R) -> R {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let st = guard.get_or_insert_with(|| WarnState {
         filters: Object::new_list(default_filters()),
-        once_registry: Object::Dict(Rc::new(RefCell::new(DictData::default()))),
+        once_registry: crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+            DictData::default(),
+        )))),
         default_action: Object::from_static("default"),
         filters_version: 0,
         context: Object::None,
@@ -1090,7 +1092,8 @@ fn setup_context(
     let registry = match registry {
         Some(r) => r,
         None => {
-            let fresh = Object::Dict(Rc::new(RefCell::new(DictData::default())));
+            let fresh =
+                crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(DictData::default()))));
             globals.borrow_mut().insert(registry_key, fresh.clone());
             fresh
         }

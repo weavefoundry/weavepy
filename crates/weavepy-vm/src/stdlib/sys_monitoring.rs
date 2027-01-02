@@ -399,5 +399,7 @@ fn mon_all_events(_args: &[Object]) -> Result<Object, RuntimeError> {
             }
         }
     });
-    Ok(Object::Dict(Rc::new(RefCell::new(out))))
+    Ok(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+        out,
+    )))))
 }

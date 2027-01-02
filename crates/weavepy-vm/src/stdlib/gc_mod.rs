@@ -250,7 +250,7 @@ fn get_stats(_args: &[Object]) -> Result<Object, RuntimeError> {
         DictKey(Object::from_static("uncollectable")),
         Object::Int(0),
     );
-    Ok(Object::new_list(vec![Object::Dict(Rc::new(RefCell::new(
-        stat,
-    )))]))
+    Ok(Object::new_list(vec![crate::gc_trace::built(
+        Object::Dict(Rc::new(RefCell::new(stat))),
+    )]))
 }

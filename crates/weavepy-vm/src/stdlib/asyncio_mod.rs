@@ -1774,7 +1774,9 @@ fn fut_del(args: &[Object]) -> Result<Object, RuntimeError> {
                 interp,
                 &loop_,
                 "call_exception_handler",
-                &[Object::Dict(Rc::new(RefCell::new(ctx)))],
+                &[crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+                    ctx,
+                ))))],
             );
         }
     }
@@ -3143,7 +3145,9 @@ fn task_del(args: &[Object]) -> Result<Object, RuntimeError> {
                 interp,
                 &loop_,
                 "call_exception_handler",
-                &[Object::Dict(Rc::new(RefCell::new(ctx)))],
+                &[crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+                    ctx,
+                ))))],
             );
         }
     } else {
@@ -3685,7 +3689,9 @@ fn mod_all_tasks(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object,
         }
         out.insert(DictKey(t));
     }
-    Ok(Object::Set(Rc::new(RefCell::new(out))))
+    Ok(crate::gc_trace::built(Object::Set(Rc::new(RefCell::new(
+        out,
+    )))))
 }
 
 // ---- module entry ----

@@ -1468,7 +1468,9 @@ pub(crate) fn as_dict(v: &Object) -> Option<Object> {
     for (k, v) in entries {
         d.insert(DictKey(k), v);
     }
-    Some(Object::Dict(Rc::new(RefCell::new(d))))
+    Some(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+        d,
+    )))))
 }
 
 /// `OrderedDict()` of the exact class, while its `__init__` is still the

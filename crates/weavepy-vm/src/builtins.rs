@@ -3257,7 +3257,7 @@ fn slot_getstate(args: &[Object]) -> Result<Object, RuntimeError> {
             }
             return Ok(Object::new_tuple_array([
                 dict_state,
-                Object::Dict(Rc::new(RefCell::new(slot_dict))),
+                crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(slot_dict)))),
             ]));
         }
         return Ok(dict_state);
@@ -4902,7 +4902,9 @@ fn attr_get(obj: &Object, name: &str) -> Option<Object> {
                         for (k, v) in &f.kw_defaults {
                             d.insert(crate::object::DictKey(Object::from_str(k)), v.clone());
                         }
-                        Some(Object::Dict(Rc::new(RefCell::new(d))))
+                        Some(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+                            d,
+                        )))))
                     }
                 }
                 "__closure__" => Some(f.closure.object().clone()),
@@ -8532,7 +8534,7 @@ pub(crate) fn dict_of_plain_pairs(pairs: &Object) -> Option<DictData> {
 pub(crate) fn plain_set(items: &Object, mutable: bool) -> Result<Object, RuntimeError> {
     if let Some(out) = simple_key_set(items) {
         return Ok(if mutable {
-            Object::Set(Rc::new(RefCell::new(out)))
+            crate::gc_trace::built(Object::Set(Rc::new(RefCell::new(out))))
         } else {
             Object::FrozenSet(Rc::new(crate::object::FrozenSetObj::new(out)))
         });
@@ -8771,6 +8773,18 @@ fn byte_item_value(o: &Object) -> Result<u8, RuntimeError> {
     }
 }
 
+/// `items`, each a plain `int` that a byte holds, as bytes.
+pub(crate) fn bytes_of_items(items: &[Object]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            Object::Int(v @ 0..=255) => out.push(*v as u8),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
 /// The non-string source conversion shared by `bytes(x)` and
 /// `bytearray(x)` — CPython's `PyBytes_FromObject` /
 /// `bytearray_init` tail: index-sized count, buffer copy, or
@@ -8779,19 +8793,9 @@ fn byte_item_value(o: &Object) -> Result<u8, RuntimeError> {
 /// `range(256)`, read in place; `None` for anything else (the general path
 /// converts or refuses each item, and reports the first it can't take).
 pub(crate) fn bytes_of_plain_ints(src: &Object) -> Option<Vec<u8>> {
-    fn pack(items: &[Object]) -> Option<Vec<u8>> {
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            match item {
-                Object::Int(v @ 0..=255) => out.push(*v as u8),
-                _ => return None,
-            }
-        }
-        Some(out)
-    }
     match src {
-        Object::List(l) => pack(&l.try_borrow().ok()?),
-        Object::Tuple(t) => pack(t),
+        Object::List(l) => bytes_of_items(&l.try_borrow().ok()?),
+        Object::Tuple(t) => bytes_of_items(t),
         // A range of byte values (`bytes(range(256))`), computed in place:
         // at most 256 steps before a value leaves the byte range.
         Object::Range(r) if r.big.is_none() => {
@@ -10103,7 +10107,8 @@ pub(crate) fn b_reversed(args: &[Object]) -> Result<Object, RuntimeError> {
     // over the dict (CPython `dictiter_new(..., PyDictRevIter*_Type)`)
     // sharing the forward iterator's size/churn trip-wires.
     match iterable {
-        Object::Dict(d) => {
+        // (`mappingproxy.__reversed__` is its mapping's.)
+        Object::Dict(d) | Object::MappingProxy(d) => {
             return Ok(reversed_dict(crate::object::DictViewKind::Keys, d, None));
         }
         Object::DictView(v) => return Ok(reversed_dict(v.kind, &v.dict, v.owner.clone())),
@@ -16070,7 +16075,9 @@ fn str_maketrans(args: &[Object]) -> Result<Object, RuntimeError> {
             )))
         }
     }
-    Ok(Object::Dict(Rc::new(RefCell::new(d))))
+    Ok(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+        d,
+    )))))
 }
 
 // ---------- list methods ----------
@@ -18679,7 +18686,9 @@ fn set_copy(args: &[Object]) -> Result<Object, RuntimeError> {
     match set_self(args)? {
         Object::Set(s) => {
             let data: crate::object::SetData = s.borrow().clone();
-            Ok(Object::Set(Rc::new(RefCell::new(data))))
+            Ok(crate::gc_trace::built(Object::Set(Rc::new(RefCell::new(
+                data,
+            )))))
         }
         Object::FrozenSet(s) => Ok(Object::FrozenSet(s.clone())),
         _ => Err(type_error("expected set")),
@@ -19362,7 +19371,7 @@ pub(crate) fn set_result_like(receiver: Option<&Object>, body: crate::object::Se
     if frozen {
         Object::FrozenSet(Rc::new(crate::object::FrozenSetObj::new(body)))
     } else {
-        Object::Set(Rc::new(RefCell::new(body)))
+        crate::gc_trace::built(Object::Set(Rc::new(RefCell::new(body))))
     }
 }
 
@@ -19495,7 +19504,7 @@ fn intersect_all(args: &[Object]) -> Result<crate::object::SetData, RuntimeError
             }
             Ok(true)
         })?;
-        left = Object::Set(Rc::new(out));
+        left = crate::gc_trace::built(Object::Set(Rc::new(out)));
     }
     Ok(match &left {
         Object::FrozenSet(s) => crate::object::SetData::clone(s),
@@ -19884,7 +19893,7 @@ fn set_symmetric_difference_update_body(args: &[Object]) -> Result<Object, Runti
             None => {
                 let of = RefCell::new(crate::object::SetData::default());
                 each_operand_item(other, |v| crate::keyed::set_store(&of, v).map(|_| true))?;
-                Object::Set(Rc::new(of))
+                crate::gc_trace::built(Object::Set(Rc::new(of)))
             }
         };
         each_operand_item(&of, |v| {
@@ -23523,7 +23532,7 @@ fn mem_dict_slot(receiver: &Object) -> Object {
             if d.is_empty() {
                 Object::None
             } else {
-                Object::Dict(Rc::new(RefCell::new(d.clone())))
+                crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(d.clone()))))
             }
         }
         Object::File(f) => {
@@ -23535,7 +23544,7 @@ fn mem_dict_slot(receiver: &Object) -> Object {
                 for (k, v) in attrs.iter() {
                     d.insert(DictKey(Object::from_str(k.clone())), v.clone());
                 }
-                Object::Dict(Rc::new(RefCell::new(d)))
+                crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(d))))
             }
         }
         _ => Object::None,
@@ -24773,7 +24782,7 @@ pub(crate) fn namespace_reduce(args: &[Object]) -> Result<Object, RuntimeError> 
     Ok(Object::new_tuple_array([
         ns_class_of(recv),
         Object::new_tuple_array([]),
-        Object::Dict(Rc::new(RefCell::new(snapshot))),
+        crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(snapshot)))),
     ]))
 }
 

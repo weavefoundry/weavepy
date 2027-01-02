@@ -594,6 +594,18 @@ pub unsafe extern "C" fn PyObject_GenericSetAttr(
     if o.is_null() || name.is_null() {
         return -1;
     }
+    // (A slot of an instance that Python code's class lays out: what a
+    // validator sets on every model that it makes.)
+    if !value.is_null() {
+        if let Some(obj) = unsafe { crate::peek::instance_of(o) } {
+            let (key, val) = unsafe { (crate::peek::Arg::new(name), crate::peek::Arg::new(value)) };
+            if let Object::Str(key) = &*key {
+                if weavepy_vm::generic_set_slot(obj, key, &val) {
+                    return 0;
+                }
+            }
+        }
+    }
     let obj = unsafe { crate::object::clone_object(o) };
     if matches!(obj, Object::Instance(_) | Object::Foreign(_)) {
         let key = match unsafe { crate::object::clone_object(name) } {

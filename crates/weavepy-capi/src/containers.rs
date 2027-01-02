@@ -1595,7 +1595,9 @@ pub unsafe extern "C" fn PyDict_Copy(d: *mut PyObject) -> *mut PyObject {
     match unsafe { dict_of(d) } {
         Some(rc) => {
             let new_d: DictData = rc.borrow().clone();
-            crate::object::into_owned(Object::Dict(Rc::new(RefCell::new(new_d))))
+            crate::object::into_owned(weavepy_vm::gc_trace::built(Object::Dict(Rc::new(
+                RefCell::new(new_d),
+            ))))
         }
         None => {
             crate::errors::set_type_error("expected dict");
@@ -1684,7 +1686,9 @@ pub unsafe extern "C" fn PySet_New(iterable: *mut PyObject) -> *mut PyObject {
         };
         data = filled;
     }
-    crate::object::into_owned(Object::Set(Rc::new(RefCell::new(data))))
+    crate::object::into_owned(weavepy_vm::gc_trace::built(Object::Set(Rc::new(
+        RefCell::new(data),
+    ))))
 }
 
 #[no_mangle]

@@ -324,7 +324,9 @@ fn l_localeconv(_args: &[Object]) -> Result<Object, RuntimeError> {
     ] {
         ins(k, Object::Int(i64::from(v)));
     }
-    Ok(Object::Dict(Rc::new(RefCell::new(d))))
+    Ok(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+        d,
+    )))))
 }
 
 /// A NUL-terminated wide-char copy of `s` for `wcscoll`/`wcsxfrm`.
@@ -560,7 +562,9 @@ fn l_localeconv(_args: &[Object]) -> Result<Object, RuntimeError> {
     ] {
         ins(k, Object::Int(CHAR_MAX));
     }
-    Ok(Object::Dict(Rc::new(RefCell::new(d))))
+    Ok(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+        d,
+    )))))
 }
 
 #[cfg(not(unix))]

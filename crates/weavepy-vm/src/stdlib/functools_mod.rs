@@ -972,7 +972,7 @@ fn lru_cache_wrapper_new(args: &[Object]) -> Result<Object, RuntimeError> {
     };
     let inst = Rc::new(crate::types::PyInstance::new(lru_type()));
     let values = [
-        Object::Dict(Rc::new(RefCell::new(DictData::default()))),
+        crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(DictData::default())))),
         Object::ByteArray(Rc::new(RefCell::new(lru_state::new(limit, flags)))),
         user_function.clone(),
         cache_info_cls.clone(),

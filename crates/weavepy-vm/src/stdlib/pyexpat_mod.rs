@@ -467,7 +467,7 @@ unsafe extern "C" fn tr_start_element(
             items.push(conv_opt(*atts.add(i + 1)));
             i += 2;
         }
-        Object::List(Rc::new(RefCell::new(items)))
+        crate::gc_trace::built(Object::List(Rc::new(RefCell::new(items))))
     } else {
         let dict = Rc::new(RefCell::new(DictData::default()));
         {
@@ -1714,7 +1714,9 @@ fn parser_create(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object,
         }
     }
     let intern = match intern_arg {
-        None | Some(Object::None) => Object::Dict(Rc::new(RefCell::new(DictData::default()))),
+        None | Some(Object::None) => {
+            crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(DictData::default()))))
+        }
         Some(d @ Object::Dict(_)) => d,
         Some(_) => return Err(type_error("intern must be a dictionary")),
     };
@@ -2247,7 +2249,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         }
         d.insert(
             DictKey(Object::from_static("features")),
-            Object::List(Rc::new(RefCell::new(features))),
+            crate::gc_trace::built(Object::List(Rc::new(RefCell::new(features)))),
         );
         d.insert(
             DictKey(Object::from_static("XML_PARAM_ENTITY_PARSING_NEVER")),
