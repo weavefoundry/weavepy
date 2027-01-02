@@ -20848,6 +20848,11 @@ impl Object {
         crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(DictData::default()))))
     }
 
+    /// A new dictionary of `data`.
+    pub fn new_dict_of(data: DictData) -> Self {
+        crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(data))))
+    }
+
     /// Build a fresh module value whose dict is empty.
     pub fn new_module(name: impl Into<String>, filename: Option<String>) -> Self {
         Object::Module(Rc::new(PyModule {

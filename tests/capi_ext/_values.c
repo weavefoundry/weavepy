@@ -4441,7 +4441,26 @@ values_everlasting(PyObject *m, PyObject *const *args, Py_ssize_t nargs)
     return PyBool_FromLong(before < 0 && (int32_t)Py_REFCNT(args[1]) < 0);
 }
 
+/* mapped(a, b, c, d): dictionaries that Py_BuildValue makes, of the given
+ * keys and values and of others, or an error's. */
+static PyObject *values_mapped(PyObject *self, PyObject *args)
+{
+    PyObject *a, *b, *c, *d;
+    if (!PyArg_ParseTuple(args, "OOOO", &a, &b, &c, &d)) return NULL;
+    return Py_BuildValue("({O:O,O:O}{O:i,s:O}{}{i:O,s:s,s:(ii),s:[O],s:{O:O},s:d})",
+                         a, b, c, d, a, 7, "x", b, 5, c, "s", "text", "t", 1, 2,
+                         "l", b, "m", a, d, "f", 0.5);
+}
+
+/* unpaired(a): a key without its value. */
+static PyObject *values_unpaired(PyObject *self, PyObject *a)
+{
+    return Py_BuildValue("{O}", a);
+}
+
 static PyMethodDef values_methods[] = {
+    {"mapped", values_mapped, METH_VARARGS, NULL},
+    {"unpaired", values_unpaired, METH_O, NULL},
     {"resized", values_resized, METH_VARARGS, NULL},
     {"send", values_send, METH_VARARGS, NULL},
     {"slot", values_slot, METH_VARARGS, NULL},

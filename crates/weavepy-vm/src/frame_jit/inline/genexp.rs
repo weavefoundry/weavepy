@@ -26,8 +26,8 @@
 use super::{
     block_starts, call_argc, call_start, callee_never_ran, kw_names, BodyScan, Cell,
     CodeConstObjects, CodeObject, FnLayout, InlineSite, IntCC, Interpreter, Item, Lower, Object,
-    OpCode, Place, Plan, PyIterator, Rc, State, Value, FLAGS, INTERP, IS_ENTRIES, IS_KEY,
-    IS_ROOT_LAST, MARKED, MAX_BODY, NO_LAST, RAISED, S_LAST, S_SW,
+    OpCode, Place, Plan, PyIterator, Rc, Room, State, Value, FLAGS, INTERP, IS_ENTRIES, IS_KEY,
+    IS_ROOT_LAST, MARKED, MAX_BODY_WIDE, NO_LAST, RAISED, S_LAST, S_SW,
 };
 use crate::object::LeafProbe;
 use weavepy_codegen::types;
@@ -172,7 +172,7 @@ pub(super) fn plan(
     depths: &[i64],
     make: usize,
     path: &mut Vec<usize>,
-    budget: &mut usize,
+    room: &mut Room,
 ) -> Result<(usize, Region, Plan), &'static str> {
     let ins = &code.instructions;
     let op = |pc: usize| ins.get(pc).map(|i| i.op);
@@ -273,10 +273,13 @@ pub(super) fn plan(
     }
     // The body.
     let n = c.instructions.len();
-    if n > MAX_BODY {
+    // (It's a loop itself, wherever it stands.)
+    if n > MAX_BODY_WIDE {
+        room.short = true;
         return Err("too long");
     }
-    if n > *budget {
+    if n > room.left {
+        room.short = true;
         return Err("over budget");
     }
     if !bext.frame_jit.has_run() && !crate::callee_warm(c, bext) {
@@ -303,7 +306,7 @@ pub(super) fn plan(
     let mut yields = None;
     let mut scan = BodyScan::new(c, bext, &bdepths);
     path.push(std::ptr::from_ref(c) as usize);
-    *budget -= n;
+    room.left -= n;
     let mut pc = entry;
     let mut result = Ok(());
     while pc < n {
@@ -327,7 +330,7 @@ pub(super) fn plan(
             }
             OpCode::LoadSuperAttr | OpCode::LoadSpecial => Some("calls"),
             OpCode::Call | OpCode::CallKw if keyed => Some("calls before a key"),
-            op => scan.leaves(pc, false, path, budget).then(|| match op {
+            op => scan.leaves(pc, false, path, room).then(|| match op {
                 OpCode::Call | OpCode::CallKw => "calls",
                 op => op.name(),
             }),
@@ -348,7 +351,7 @@ pub(super) fn plan(
         result = Err("calls before a key");
     }
     if let Err(why) = result {
-        *budget += n;
+        room.left += n;
         return Err(why);
     }
     let yields = yields.ok_or("no yield")?;
@@ -407,6 +410,7 @@ pub(super) fn plan(
                 loads,
             })),
             parts: None,
+            tests: false,
         },
     ))
 }

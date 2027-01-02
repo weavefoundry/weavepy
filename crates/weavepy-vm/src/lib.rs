@@ -96,6 +96,7 @@ mod quick;
 pub mod rare_events;
 pub mod rc;
 pub mod recursion;
+mod result_pack;
 mod seqiter;
 mod setalg;
 pub mod shared_value;
@@ -28826,7 +28827,7 @@ impl Interpreter {
             .get()
             .and_then(Option::as_ref)
             .filter(|_| ty.declares_slots.get());
-        let mut members = [0u8; crate::inst_dict::SHARED_KEYS_CAP];
+        let mut members = [0u8; STORE_PLAN_CAP];
         let n = shape.stores.len();
         if let (Some(_), Some(proved)) = (laid_out, plan.slot_members.get()) {
             members[..n].copy_from_slice(proved);
@@ -28961,8 +28962,7 @@ impl Interpreter {
         let defaults = &init.defaults[init.defaults.len() - missing..];
         let npos = code.arg_count as usize;
         // A split instance's values, all computed, go down in one pass.
-        let mut split_vals = [const { std::mem::MaybeUninit::<Object>::uninit() };
-            crate::inst_dict::SHARED_KEYS_CAP];
+        let mut split_vals = [const { std::mem::MaybeUninit::<Object>::uninit() }; STORE_PLAN_CAP];
         let new_list = || {
             let list = Object::new_list(Vec::new());
             gc_trace::track(&list);
@@ -125236,6 +125236,9 @@ pub(crate) struct StoreInit {
     in_order: bool,
 }
 
+/// The most stores of an `__init__` that is taken for them alone.
+const STORE_PLAN_CAP: usize = 64;
+
 /// What a call of a class with `argc` arguments and `missing` defaults puts
 /// where in a new instance, as `plan` proved of its store-only `__init__`
 /// `init` (of code `code`). `None` for an `__init__` that stores an
@@ -125365,7 +125368,7 @@ fn store_init_shape(code: &CodeObject) -> Option<StoreInit> {
             {
                 // The final `return None`: the shape holds when nothing
                 // else follows it.
-                if pc + 2 != ins.len() || stores.len() > crate::inst_dict::SHARED_KEYS_CAP {
+                if pc + 2 != ins.len() || stores.len() > STORE_PLAN_CAP {
                     return None;
                 }
                 let fresh = stores.iter().any(|&(_, src): &(u32, StoreSrc)| src.fresh());
@@ -125393,7 +125396,7 @@ fn store_init_shape(code: &CodeObject) -> Option<StoreInit> {
                 match next {
                     Some(next) => pc = next,
                     None => {
-                        if stores.len() > crate::inst_dict::SHARED_KEYS_CAP {
+                        if stores.len() > STORE_PLAN_CAP {
                             return None;
                         }
                         return Some(StoreInit {
@@ -134503,9 +134506,10 @@ assert namespace is exported.__dict__
     #[cfg(feature = "jit")]
     #[test]
     fn jit_attr_dict_reshape_deopts() {
-        // `del p.x` then re-adding it shifts the attribute's index in
-        // the instance dict; the per-access name re-check catches the
-        // stale index and the interpreter finishes exactly.
+        // A dict of another order put in the instance's place shifts the
+        // attribute's index (deleting it and setting it again keeps its
+        // place); the per-access name re-check catches the stale index and
+        // the interpreter finishes exactly.
         let src = "class P:\n    def __init__(self):\n        self.x = 1\n        self.y = 2\n\
                    def get(p, n):\n    s = 0\n    i = 0\n\
                    \x20   while i < n:\n        s = s + p.x\n        i = i + 1\n\
@@ -134513,7 +134517,7 @@ assert namespace is exported.__dict__
                    p = P()\n\
                    k = 0\n\
                    while k < 60:\n    get(p, 10)\n    k = k + 1\n\
-                   del p.x\np.x = 7\n\
+                   p.__dict__ = {'y': 2, 'z': 3, 'x': 7}\n\
                    print(get(p, 10))\n";
         let (out, compiled, deopts) = run_jit(src);
         assert!(compiled >= 1, "JIT never compiled the reshape kernel");

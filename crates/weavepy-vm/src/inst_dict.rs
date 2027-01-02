@@ -29,13 +29,15 @@ use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 /// place; here only split values are read in line, and the parsers,
 /// consoles, and application objects that programs are built around often
 /// have more than that.
-pub const SHARED_KEYS_CAP: usize = FIRST_NAMES + MORE_NAMES;
+/// (positions, and how many there are, fit a byte: see [`Moved`]).
+pub const SHARED_KEYS_CAP: usize = FIRST_NAMES + MORE_NAMES + REST_NAMES;
 
-/// How many of them the table itself has room for: more go in a block of
-/// their own ([`SharedKeys::more`]), so that a class of a few pays nothing
-/// for it.
+/// How many of them the table itself has room for: more go in blocks of
+/// their own ([`SharedKeys::more`] and [`SharedKeys::rest`]), so that a
+/// class of a few pays nothing for them.
 const FIRST_NAMES: usize = 30;
 const MORE_NAMES: usize = 34;
+const REST_NAMES: usize = 190;
 
 /// Room for `N` names and their Python hashes.
 struct NameSlots<const N: usize> {
@@ -91,10 +93,14 @@ pub struct SharedKeys {
     first: NameSlots<FIRST_NAMES>,
     /// The names after those: null until there is one.
     more: AtomicPtr<NameSlots<MORE_NAMES>>,
-    /// Tables made from this one by a deletion (see
-    /// [`Self::without`]): `(n, i, table)` for the first `n` names less
-    /// the `i`th. Touched only under the GIL.
-    derived: UnsafeCell<Vec<(u32, u32, Rc<SharedKeys>)>>,
+    /// And the names after those.
+    rest: AtomicPtr<NameSlots<REST_NAMES>>,
+    /// Tables made from this one by deletions (see [`Self::without`]), each
+    /// with the [`Root`] it has here. Touched only under the GIL.
+    derived: UnsafeCell<Vec<Rc<SharedKeys>>>,
+    /// What this table was made from, while that table lives and remembers
+    /// it. Touched only under the GIL.
+    root: UnsafeCell<Option<Root>>,
     /// What tells this table from every other the process makes, and from
     /// itself before a name was last taken out of it (see
     /// [`Self::remove_at`]): never `0`. A memo with no class version to
@@ -104,6 +110,25 @@ pub struct SharedKeys {
     /// memo of "no such name among the first one" answered for names it
     /// had never seen).
     id: u64,
+}
+
+/// Where a table that deletions made came from: the first `n` names of the
+/// table at `of`, less those at the positions `missing` (ascending). An
+/// attribute that's assigned again after its deletion goes back to its
+/// place there (see [`SplitValues::put_back`]).
+struct Root {
+    of: *const SharedKeys,
+    n: usize,
+    missing: Vec<u8>,
+}
+
+impl Root {
+    /// The position in the root of this table's `i`th name.
+    fn place(&self, i: usize) -> usize {
+        self.missing
+            .iter()
+            .fold(i, |at, &m| at + usize::from(usize::from(m) <= at))
+    }
 }
 
 /// The next [`SharedKeys::id`].
@@ -133,7 +158,9 @@ impl Default for SharedKeys {
             filter: AtomicU64::new(0),
             first: NameSlots::empty(),
             more: AtomicPtr::new(std::ptr::null_mut()),
+            rest: AtomicPtr::new(std::ptr::null_mut()),
             derived: UnsafeCell::new(Vec::new()),
+            root: UnsafeCell::new(None),
             id: next_keys_id(),
         }
     }
@@ -163,11 +190,17 @@ impl SharedKeys {
         if i < FIRST_NAMES {
             return (self.first.keys[i].get(), self.first.hashes[i].get());
         }
-        // SAFETY: made before the first name past `FIRST_NAMES` was
-        // published, and freed with the table.
-        let more = unsafe { &*self.more.load(Ordering::Acquire) };
         let i = i - FIRST_NAMES;
-        (more.keys[i].get(), more.hashes[i].get())
+        if i < MORE_NAMES {
+            // SAFETY: made before the first name past `FIRST_NAMES` was
+            // published, and freed with the table.
+            let more = unsafe { &*self.more.load(Ordering::Acquire) };
+            return (more.keys[i].get(), more.hashes[i].get());
+        }
+        // SAFETY: as above, before the first name past those.
+        let rest = unsafe { &*self.rest.load(Ordering::Acquire) };
+        let i = i - MORE_NAMES;
+        (rest.keys[i].get(), rest.hashes[i].get())
     }
 
     /// The `i`th name's Python hash.
@@ -216,7 +249,24 @@ impl SharedKeys {
         // SAFETY: as in `slot`.
         let more = unsafe { &*self.more.load(Ordering::Acquire) };
         // SAFETY: the caller's word.
-        unsafe { more.position(n, name, hash) }.map(|i| FIRST_NAMES + i)
+        if let Some(i) = unsafe { more.position(n.min(MORE_NAMES), name, hash) } {
+            return Some(FIRST_NAMES + i);
+        }
+        let n = n.checked_sub(MORE_NAMES).filter(|&n| n != 0)?;
+        // SAFETY: as in `slot`.
+        let rest = unsafe { &*self.rest.load(Ordering::Acquire) };
+        // SAFETY: the caller's word.
+        unsafe { rest.position(n, name, hash) }.map(|i| FIRST_NAMES + MORE_NAMES + i)
+    }
+
+    /// The first of the first `n` names equal to `name`: by the hashes of
+    /// the names in a long table.
+    #[inline]
+    fn position_named(&self, n: usize, name: &SharedStr) -> Option<usize> {
+        if n > FIRST_NAMES {
+            return self.position_hashed(n, name.as_str(), SharedStr::hash_cached(name));
+        }
+        (0..n).find(|&i| self.get(i).is_some_and(|k| key_names(k, name)))
     }
 
     /// How many leading names are not `name` (Python hash `hash`): its
@@ -283,41 +333,111 @@ impl SharedKeys {
             filter |= 1 << (unsafe { self.hash_at(k) } & 63);
         }
         *self.filter.get_mut() = filter;
-        // The tables derived from the old names no longer derive from these.
-        self.derived.get_mut().clear();
+        // The tables derived from the old names no longer derive from these,
+        // nor do these from another's.
+        self.forget_derived();
+        *self.root.get_mut() = None;
         // (Nor does what was remembered of the old names hold.)
         self.id = next_keys_id();
+    }
+
+    /// The tables made from this one stand alone from here on.
+    fn forget_derived(&mut self) {
+        for t in self.derived.get_mut().drain(..) {
+            // SAFETY: GIL-serialized (see `Self::root`).
+            unsafe { *t.root.get() = None };
+        }
     }
 
     /// The first `n` names less the `i`th (`i + 1 < n <= len`), as a table
     /// of their own: the one an earlier deletion of the same shape made,
     /// when this table remembers it, so instances that delete the same
-    /// attributes in the same order share their tables, as they share
-    /// their class's (deletions in `__enter__`, say). A remembered table
-    /// may have grown since (appends of later stores), but its first
-    /// `n - 1` names stay these. The caller holds the GIL.
+    /// attributes share their tables, as they share their class's
+    /// (deletions in `__enter__`, say). The caller holds the GIL.
     fn without(&self, n: usize, i: usize) -> Rc<SharedKeys> {
-        const DERIVED_CAP: usize = 8;
+        // SAFETY: GIL-serialized; nothing below reaches this cell again.
+        if let Some(root) = unsafe { &*self.root.get() } {
+            if n + root.missing.len() == root.n {
+                let mut missing = root.missing.clone();
+                missing.push(root.place(i) as u8);
+                missing.sort_unstable();
+                // SAFETY: a root that dies leaves no table this word of it.
+                return unsafe { &*root.of }.less(root.n, missing);
+            }
+        }
+        self.less(n, vec![i as u8])
+    }
+
+    /// The first `n` names less those at `missing` (ascending, each below
+    /// `n`), as a table of their own (see [`Self::without`]): this one when
+    /// that's none. A remembered table may have grown since it was made
+    /// (appends of later stores), but its first names stay these. The caller
+    /// holds the GIL, and this table is a counted one.
+    fn less(&self, n: usize, missing: Vec<u8>) -> Rc<SharedKeys> {
+        const DERIVED_CAP: usize = 16;
+        if missing.is_empty() {
+            let this = std::ptr::from_ref(self);
+            // SAFETY: a table is shared only by counted handles.
+            return unsafe {
+                Rc::increment_strong_count(this);
+                Rc::from_raw(this)
+            };
+        }
         // SAFETY: GIL-serialized; nothing below reaches this list again
         // (building a table runs no code).
         let derived = unsafe { &mut *self.derived.get() };
-        if let Some((_, _, t)) = derived
-            .iter()
-            .find(|&&(dn, di, _)| dn as usize == n && di as usize == i)
-        {
+        // SAFETY: as above.
+        let same = |t: &&Rc<SharedKeys>| unsafe {
+            (*t.root.get())
+                .as_ref()
+                .is_some_and(|r| r.n == n && r.missing == missing)
+        };
+        if let Some(t) = derived.iter().find(same) {
             return t.clone();
         }
         let fresh = SharedKeys::default();
-        for k in (0..n).filter(|&k| k != i) {
+        for k in (0..n).filter(|&k| !missing.contains(&(k as u8))) {
             let key = self.get(k).expect("a set value's name").clone();
             // SAFETY: slot `k` is published (below the length).
             fresh.push_key(key, unsafe { self.hash_at(k) });
         }
         let fresh = Rc::new(fresh);
         if derived.len() < DERIVED_CAP {
-            derived.push((n as u32, i as u32, fresh.clone()));
+            // SAFETY: as above.
+            unsafe {
+                *fresh.root.get() = Some(Root {
+                    of: self,
+                    n,
+                    missing,
+                });
+            }
+            derived.push(fresh.clone());
         }
         fresh
+    }
+
+    /// Where an instance that holds the first `n` of these names, and not
+    /// `name`, puts `name` back in the place it had before a deletion: the
+    /// names with it there, and its position among them. `None` for a name
+    /// that no deletion took out of these.
+    fn place_back(&self, n: usize, name: &SharedStr) -> Option<(Rc<SharedKeys>, usize)> {
+        if crate::gil::free_threading_enabled() {
+            return None;
+        }
+        // SAFETY: GIL-serialized; nothing below writes this cell.
+        let root = unsafe { &*self.root.get() }.as_ref()?;
+        if n + root.missing.len() != root.n {
+            return None;
+        }
+        // SAFETY: as in `without`.
+        let of = unsafe { &*root.of };
+        let j = root
+            .missing
+            .iter()
+            .position(|&m| of.get(usize::from(m)).is_some_and(|k| key_names(k, name)))?;
+        let mut missing = root.missing.clone();
+        let at = usize::from(missing.remove(j)) - j;
+        Some((of.less(root.n, missing), at))
     }
 
     /// [`Self::push`] of a name key whose Python hash is `hash`.
@@ -329,6 +449,10 @@ impl SharedKeys {
         if n >= FIRST_NAMES && self.more.load(Ordering::Relaxed).is_null() {
             let more = Box::into_raw(Box::new(NameSlots::empty()));
             self.more.store(more, Ordering::Release);
+        }
+        if n >= FIRST_NAMES + MORE_NAMES && self.rest.load(Ordering::Relaxed).is_null() {
+            let rest = Box::into_raw(Box::new(NameSlots::empty()));
+            self.rest.store(rest, Ordering::Release);
         }
         // SAFETY: slot `n` is unpublished, so no reader can see it, and
         // the GIL serializes writers.
@@ -345,6 +469,7 @@ impl SharedKeys {
 
 impl Drop for SharedKeys {
     fn drop(&mut self) {
+        self.forget_derived();
         let n = *self.len.get_mut();
         for i in 0..n {
             // SAFETY: the first `n` slots are initialized, and each is
@@ -355,6 +480,11 @@ impl Drop for SharedKeys {
         if !more.is_null() {
             // SAFETY: made by `Box::into_raw`, and this table's alone.
             drop(unsafe { Box::from_raw(more) });
+        }
+        let rest = *self.rest.get_mut();
+        if !rest.is_null() {
+            // SAFETY: as above.
+            drop(unsafe { Box::from_raw(rest) });
         }
     }
 }
@@ -451,8 +581,20 @@ struct SplitHeader {
     /// An owned strong reference to the class's shared names.
     keys: *const SharedKeys,
     len: u32,
-    cap: u32,
+    cap: u16,
+    /// A slot past the capacity holds the [`Moved`] list.
+    tail: bool,
+    /// How many of its entries count.
+    moved: u8,
 }
+
+/// The attributes that were deleted and assigned again, which lie in the
+/// places that they had and come later in `__dict__`'s order: the position
+/// of each, and how many of the names, by position, come before it, those
+/// first that moved first.
+type Moved = [[u8; 2]; MOVED_CAP];
+const MOVED_CAP: usize = 8;
+const _: () = assert!(std::mem::size_of::<Moved>() == std::mem::size_of::<Object>());
 
 /// An instance's split attribute values: `values[i]` belongs to
 /// `keys[i]`, and the instance holds exactly the first `len` shared
@@ -491,7 +633,7 @@ impl Drop for SplitValues {
             if !(*h).keys.is_null() {
                 drop(Rc::from_raw((*h).keys));
             }
-            std::alloc::dealloc(h.cast(), Self::layout((*h).cap as usize));
+            Self::free(h);
         }
     }
 }
@@ -505,6 +647,76 @@ impl SplitValues {
     pub(crate) const LEN_OFFSET: usize = std::mem::offset_of!(SplitHeader, len);
     pub(crate) const CAP_OFFSET: usize = std::mem::offset_of!(SplitHeader, cap);
     pub(crate) const VALUES_OFFSET: usize = std::mem::size_of::<SplitHeader>();
+
+    /// Free the block at `h`.
+    ///
+    /// # Safety
+    ///
+    /// It's live, owns nothing any more, and isn't used again.
+    #[inline(always)]
+    unsafe fn free(h: *mut SplitHeader) {
+        // SAFETY: the caller's contract.
+        unsafe {
+            let slots = (*h).cap as usize + usize::from((*h).tail);
+            std::alloc::dealloc(h.cast(), Self::layout(slots));
+        }
+    }
+
+    /// The entries of the [`Moved`] list.
+    #[inline]
+    fn moved(&self) -> &[[u8; 2]] {
+        match self.block {
+            // SAFETY: the block is live while owned; one with entries has a
+            // slot for them past its capacity, `moved` of them written.
+            Some(b) => unsafe {
+                let h = b.as_ptr();
+                if (*h).moved == 0 {
+                    return &[];
+                }
+                let list = Self::values_ptr(h).add((*h).cap as usize);
+                std::slice::from_raw_parts(list.cast(), (*h).moved as usize)
+            },
+            None => &[],
+        }
+    }
+
+    /// Change the [`Moved`] list.
+    fn edit_moved(&mut self, f: impl FnOnce(&mut Vec<[u8; 2]>)) {
+        let mut list = self.moved().to_vec();
+        f(&mut list);
+        let Some(b) = self.block else {
+            return;
+        };
+        let h = b.as_ptr();
+        // SAFETY: as in `moved`; `put_back` makes the slot before it adds an
+        // entry, and never more of them than it holds.
+        unsafe {
+            debug_assert!(list.is_empty() || ((*h).tail && list.len() <= MOVED_CAP));
+            let to = Self::values_ptr(h).add((*h).cap as usize);
+            std::ptr::copy_nonoverlapping(list.as_ptr(), to.cast(), list.len());
+            (*h).moved = list.len() as u8;
+        }
+    }
+
+    /// The positions in `__dict__`'s order; `None` when that's theirs.
+    fn order(&self) -> Option<Vec<usize>> {
+        let moved = self.moved();
+        if moved.is_empty() {
+            return None;
+        }
+        let n = self.len();
+        let mut out = Vec::with_capacity(n);
+        let mut next = moved.iter().peekable();
+        for k in 0..=n {
+            while let Some(m) = next.next_if(|m| usize::from(m[1]) <= k || k == n) {
+                out.push(usize::from(m[0]));
+            }
+            if k < n && !moved.iter().any(|m| usize::from(m[0]) == k) {
+                out.push(k);
+            }
+        }
+        Some(out)
+    }
 
     #[inline]
     fn layout(cap: usize) -> std::alloc::Layout {
@@ -573,7 +785,7 @@ impl SplitValues {
         self.len() == 0
     }
 
-    /// Every value, in assignment order.
+    /// Every value, by position.
     #[inline(always)]
     pub fn values(&self) -> &[Object] {
         match self.block {
@@ -585,9 +797,13 @@ impl SplitValues {
         }
     }
 
-    /// The name and value at position `i`.
+    /// The `i`th name and value, in assignment order.
     #[inline]
     pub fn entry(&self, i: usize) -> Option<(&DictKey, &Object)> {
+        let i = match self.order() {
+            Some(order) => *order.get(i)?,
+            None => i,
+        };
         Some((self.keys()?.get(i)?, self.values().get(i)?))
     }
 
@@ -606,6 +822,102 @@ impl SplitValues {
         }
     }
 
+    /// Give the block room for `cap` values, no fewer than it has (or make
+    /// one, with no names), and for the [`Moved`] list, if it has that or
+    /// `tail`.
+    fn regrow(&mut self, cap: usize, tail: bool) {
+        let cap = cap.min(SHARED_KEYS_CAP);
+        let (old_cap, old_tail) = match self.block {
+            // SAFETY: the block is live while owned.
+            Some(b) => unsafe { ((*b.as_ptr()).cap as usize, (*b.as_ptr()).tail) },
+            None => (0, false),
+        };
+        let tail = tail || old_tail;
+        let new_layout = Self::layout(cap + usize::from(tail));
+        // SAFETY: a nonzero-size layout; a grown block keeps its header and
+        // initialized prefix (realloc copies them). (The block is allocated
+        // with the header's alignment.)
+        #[allow(clippy::cast_ptr_alignment)]
+        let h = unsafe {
+            match self.block {
+                Some(b) => std::alloc::realloc(
+                    b.as_ptr().cast(),
+                    Self::layout(old_cap + usize::from(old_tail)),
+                    new_layout.size(),
+                ),
+                None => std::alloc::alloc(new_layout),
+            }
+        }
+        .cast::<SplitHeader>();
+        let Some(h) = std::ptr::NonNull::new(h) else {
+            std::alloc::handle_alloc_error(new_layout);
+        };
+        // SAFETY: `h` is a live block of `cap` slots, and one more with a
+        // tail, which moves with the capacity's end.
+        unsafe {
+            if self.block.is_none() {
+                h.as_ptr().write(SplitHeader {
+                    keys: std::ptr::null(),
+                    len: 0,
+                    cap: 0,
+                    tail: false,
+                    moved: 0,
+                });
+            }
+            if old_tail {
+                let values = Self::values_ptr(h.as_ptr());
+                std::ptr::copy(values.add(old_cap), values.add(cap), 1);
+            }
+            (*h.as_ptr()).cap = cap as u16;
+            (*h.as_ptr()).tail = tail;
+        }
+        self.block = Some(h);
+    }
+
+    /// Store `value` under `name`, an attribute that was deleted, in the
+    /// place that it had: values over the class's names are so again, and
+    /// compiled code reads them in place. `Err` hands the value back, for a
+    /// name that wasn't or when too many have moved.
+    #[cold]
+    fn put_back(&mut self, name: &SharedStr, value: Object) -> Result<(), Object> {
+        let n = self.len();
+        let Some((keys, i)) = self.keys().and_then(|k| k.place_back(n, name)) else {
+            return Err(value);
+        };
+        if self.moved().len() == MOVED_CAP {
+            return Err(value);
+        }
+        let Some(b) = self.block else {
+            return Err(value);
+        };
+        // SAFETY: the block is live while owned.
+        let (cap, tail) = unsafe { ((*b.as_ptr()).cap as usize, (*b.as_ptr()).tail) };
+        if n == cap || !tail {
+            self.regrow(if n == cap { n + 1 } else { cap }, true);
+        }
+        let h = self.block.expect("there was one").as_ptr();
+        // SAFETY: there's room for another value; those from `i` on move up
+        // one slot each, and the block's names are released once.
+        unsafe {
+            let values = Self::values_ptr(h);
+            std::ptr::copy(values.add(i), values.add(i + 1), n - i);
+            values.add(i).write(value);
+            (*h).len = n as u32 + 1;
+            drop(Rc::from_raw(std::mem::replace(
+                &mut (*h).keys,
+                Rc::into_raw(keys),
+            )));
+        }
+        self.edit_moved(|list| {
+            for m in list.iter_mut() {
+                m[0] += u8::from(usize::from(m[0]) >= i);
+                m[1] += u8::from(usize::from(m[1]) > i);
+            }
+            list.push([i as u8, n as u8 + 1]);
+        });
+        Ok(())
+    }
+
     /// Append `value`, growing the block to at least `want` slots; the
     /// first append adopts `keys`.
     fn push(&mut self, keys: impl FnOnce() -> Rc<SharedKeys>, want: usize, value: Object) {
@@ -615,36 +927,7 @@ impl SplitValues {
             None => (0, 0),
         };
         if len == cap {
-            let new_cap = want.max(len + 1).max(cap * 2).max(2);
-            let new_layout = Self::layout(new_cap);
-            // SAFETY: a nonzero-size layout; a grown block keeps its
-            // header and initialized prefix (realloc copies them).
-            // (The block is allocated with the header's alignment.)
-            #[allow(clippy::cast_ptr_alignment)]
-            let h = unsafe {
-                match self.block {
-                    Some(b) => {
-                        std::alloc::realloc(b.as_ptr().cast(), Self::layout(cap), new_layout.size())
-                    }
-                    None => std::alloc::alloc(new_layout),
-                }
-            }
-            .cast::<SplitHeader>();
-            let Some(h) = std::ptr::NonNull::new(h) else {
-                std::alloc::handle_alloc_error(new_layout);
-            };
-            // SAFETY: `h` is a live block of `new_cap` slots.
-            unsafe {
-                if self.block.is_none() {
-                    h.as_ptr().write(SplitHeader {
-                        keys: std::ptr::null(),
-                        len: 0,
-                        cap: 0,
-                    });
-                }
-                (*h.as_ptr()).cap = new_cap as u32;
-            }
-            self.block = Some(h);
+            self.regrow(want.max(len + 1).max(cap * 2).max(2), false);
         }
         let h = self.block.expect("allocated above").as_ptr();
         // SAFETY: slot `len` is inside the capacity and uninitialized.
@@ -657,8 +940,7 @@ impl SplitValues {
         }
     }
 
-    /// The `i`th attribute in assignment order (the index a `__dict__`
-    /// entry of the same instance would have).
+    /// The attribute at position `i`.
     #[inline(always)]
     pub fn get_index(&self, i: usize) -> Option<(&DictKey, &Object)> {
         let v = self.values().get(i)?;
@@ -755,7 +1037,7 @@ impl SplitValues {
                 let h = b.as_ptr();
                 if ((*h).cap as usize) < want {
                     debug_assert!((*h).len == 0 && (*h).keys.is_null());
-                    std::alloc::dealloc(h.cast(), Self::layout((*h).cap as usize));
+                    Self::free(h);
                     self.block = None;
                 }
             }
@@ -787,6 +1069,7 @@ impl SplitValues {
         if self.block.is_some() || cap == 0 {
             return;
         }
+        let cap = cap.min(SHARED_KEYS_CAP);
         let layout = Self::layout(cap);
         // SAFETY: a nonzero-size layout (the header alone has a size).
         #[allow(clippy::cast_ptr_alignment)]
@@ -800,7 +1083,9 @@ impl SplitValues {
             h.as_ptr().write(SplitHeader {
                 keys: Rc::into_raw(keys()),
                 len: 0,
-                cap: cap as u32,
+                cap: cap as u16,
+                tail: false,
+                moved: 0,
             });
         }
         self.block = Some(h);
@@ -838,7 +1123,11 @@ impl SplitValues {
     #[inline(always)]
     pub(crate) unsafe fn set_len(&mut self, n: usize) {
         // SAFETY: the caller's contract.
-        unsafe { (*self.block.unwrap_unchecked().as_ptr()).len = n as u32 };
+        unsafe {
+            let h = self.block.unwrap_unchecked().as_ptr();
+            (*h).len = n as u32;
+            (*h).moved = 0;
+        }
     }
 
     /// Give values with none set, those of a fresh or recycled instance, a
@@ -856,7 +1145,7 @@ impl SplitValues {
                     (*h).keys = Rc::into_raw(keys());
                     return;
                 }
-                std::alloc::dealloc(h.cast(), Self::layout((*h).cap as usize));
+                Self::free(h);
                 self.block = None;
             }
         }
@@ -948,7 +1237,7 @@ impl SplitValues {
         if keys.get(n).is_some_and(|k| key_names(k, name)) {
             return None;
         }
-        (0..n).find(|&i| keys.get(i).is_some_and(|k| key_names(k, name)))
+        keys.position_named(n, name)
     }
 
     /// The position of attribute `name` whose Python hash is `hash`: a
@@ -1070,10 +1359,12 @@ impl SplitValues {
     /// Every attribute, in assignment order.
     pub fn iter(&self) -> impl Iterator<Item = (&DictKey, &Object)> {
         let keys = self.keys();
-        self.values()
-            .iter()
-            .enumerate()
-            .filter_map(move |(i, v)| Some((keys?.get(i)?, v)))
+        let values = self.values();
+        let order = self.order();
+        (0..values.len()).filter_map(move |i| {
+            let i = order.as_ref().map_or(i, |o| o[i]);
+            Some((keys?.get(i)?, &values[i]))
+        })
     }
 
     /// A new strong handle on the names, while any value is (or was) set.
@@ -1127,25 +1418,61 @@ impl SplitValues {
         let next = keys.get(n);
         if !next.is_some_and(|k| key_names(k, name)) {
             // An existing attribute.
-            if let Some(i) = (0..n).find(|&i| keys.get(i).is_some_and(|k| key_names(k, name))) {
+            if let Some(i) = keys.position_named(n, name) {
                 return Ok(Some(std::mem::replace(&mut self.values_mut()[i], value)));
+            }
+            // One that was deleted goes back to its place.
+            if n != 0
+                && !crate::gil::free_threading_enabled()
+                // SAFETY: GIL-serialized.
+                && unsafe { (*keys.root.get()).is_some() }
+            {
+                match self.put_back(name, value) {
+                    Ok(()) => return Ok(None),
+                    Err(v) => return self.store_last(name, v),
+                }
             }
             // A new name at the end of the table.
             if next.is_some() || !keys.push_at(n, name) {
                 return Err(value);
             }
         }
-        let want = keys.len();
-        let keys_ptr: *const SharedKeys = keys;
+        let keys: *const SharedKeys = keys;
+        self.append(keys, value);
+        Ok(None)
+    }
+
+    /// [`Self::store`] of a new name, at the end of the table of the names
+    /// that there are.
+    #[cold]
+    fn store_last(&mut self, name: &SharedStr, value: Object) -> Result<Option<Object>, Object> {
+        let n = self.len();
+        let Some(keys) = self.keys() else {
+            return Err(value);
+        };
+        match keys.get(n) {
+            Some(k) if key_names(k, name) => {}
+            None if keys.push_at(n, name) => {}
+            _ => return Err(value),
+        }
+        let keys: *const SharedKeys = keys;
+        self.append(keys, value);
+        Ok(None)
+    }
+
+    /// Append `value`, whose name `keys` has published (this block's names,
+    /// or those that a first value adopts, of which the caller holds a
+    /// counted handle).
+    #[inline]
+    fn append(&mut self, keys: *const SharedKeys, value: Object) {
+        // SAFETY: the caller's word.
+        let want = unsafe { (*keys).len() };
         self.push(
-            // SAFETY: `keys_ptr` is either the block's own reference or
-            // `adopted`, both live here; the new strong count is the
-            // block's.
-            || unsafe { Rc::clone_shared(&std::mem::ManuallyDrop::new(Rc::from_raw(keys_ptr))) },
+            // SAFETY: the caller's word; the new strong count is the block's.
+            || unsafe { Rc::clone_shared(&std::mem::ManuallyDrop::new(Rc::from_raw(keys))) },
             want,
             value,
         );
-        Ok(None)
     }
 
     /// Remove attribute `name`, returning its value (`None` when it is not
@@ -1182,6 +1509,15 @@ impl SplitValues {
                 std::ptr::copy(values.add(i + 1), values.add(i), n - i - 1);
             }
             (*h).len = n as u32 - 1;
+            if (*h).moved != 0 {
+                self.edit_moved(|list| {
+                    list.retain(|m| usize::from(m[0]) != i);
+                    for m in list {
+                        m[0] -= u8::from(usize::from(m[0]) > i);
+                        m[1] -= u8::from(usize::from(m[1]) > i);
+                    }
+                });
+            }
             Some(removed)
         }
     }
@@ -1202,6 +1538,7 @@ impl SplitValues {
             std::ptr::copy_nonoverlapping(Self::values_ptr(h), out.as_mut_ptr(), n);
             out.set_len(n);
             (*h).len = 0;
+            (*h).moved = 0;
             let keys = std::mem::replace(&mut (*h).keys, std::ptr::null());
             if !keys.is_null() {
                 drop(Rc::from_raw(keys));
@@ -1237,6 +1574,7 @@ impl SplitValues {
                 place.write(vals.add(k).read());
             }
             (*h).len = 0;
+            (*h).moved = 0;
             for place in &staged[..n] {
                 crate::drop_hot(place.assume_init_read());
             }
@@ -1266,6 +1604,7 @@ impl SplitValues {
             let mut staged = [const { std::mem::MaybeUninit::<Object>::uninit() }; STAGE];
             std::ptr::copy_nonoverlapping(Self::values_ptr(h), staged.as_mut_ptr().cast(), n);
             (*h).len = 0;
+            (*h).moved = 0;
             let keys = std::mem::replace(&mut (*h).keys, std::ptr::null());
             if !keys.is_null() {
                 drop(Rc::from_raw(keys));
@@ -1555,7 +1894,7 @@ impl InstDict {
         // (Held until the dictionary is published, so that no other thread
         // finds neither: see `moved_from`.)
         let mut held = None;
-        let (keys, values) = match self.split.try_borrow_mut() {
+        let (keys, order, values) = match self.split.try_borrow_mut() {
             Ok(s) => {
                 // (Another thread was first.)
                 if self.moved_from(&s) {
@@ -1563,8 +1902,8 @@ impl InstDict {
                     return self.lazy.get().expect("published, and never taken back");
                 }
                 let s = held.insert(s);
-                let keys = s.keys_rc();
-                (keys, s.take())
+                let (keys, order) = (s.keys_rc(), s.order());
+                (keys, order, s.take())
             }
             // A live view of the values (nothing in the VM holds one across
             // a materializing call): copy them, and leave the stale split
@@ -1574,7 +1913,8 @@ impl InstDict {
                 // SAFETY: only shared borrows can be live here; the copy
                 // reads through the cell without creating a `&mut`.
                 let s = unsafe { &*self.split.as_ptr() };
-                s.snapshot()
+                let (keys, values) = s.snapshot();
+                (keys, s.order(), values)
             }
         };
         // A deferred owner holds only atomic values, and a tracked one
@@ -1587,7 +1927,9 @@ impl InstDict {
             Some(keys) => {
                 let n = values.len().min(keys.len());
                 let src = values.as_ptr();
+                let order = order.filter(|o| o.len() == n);
                 let map = crate::dictmap::DictMap::from_unique_hashed(n, |i| {
+                    let i = order.as_ref().map_or(i, |o| o[i]);
                     // SAFETY: slot `i` is published (below the length),
                     // and value `i` moves out once (the vector forgets the
                     // first `n` below).

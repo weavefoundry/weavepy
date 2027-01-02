@@ -1,8 +1,7 @@
-"""The disk cache of compiled regular expressions goes on taking new
-patterns however many results its directory already holds: a full shard
-drops its oldest results to make room, and the results an earlier layout
-kept beside the shards (which stopped all storing once there were 4,096
-of them) are removed a few at a time. Matches stay CPython's throughout."""
+"""The disk cache of compiled regular expressions is one file, which goes
+on taking new patterns, comes through damage and processes that write at
+once, and replaces the directories that an earlier layout kept each result
+in a file of. Matches stay CPython's throughout."""
 import os
 import subprocess
 import sys
@@ -13,7 +12,7 @@ PATTERN = r"(?P<w>w%d[a-c]+)\s*(\d+)"
 CHILD = r'''
 import re, sys
 out = []
-for i in range(int(sys.argv[2])):
+for i in range(int(sys.argv[2]), int(sys.argv[3])):
     p = re.compile(sys.argv[1] % i)
     m = p.match("w%dabc  42" % i)
     out.append((m.group("w"), m.group(2), p.groups))
@@ -32,64 +31,82 @@ print(sum(
 '''
 
 
-def run(env, code, *args):
-    r = subprocess.run(
+def start(env, code, *args):
+    return subprocess.Popen(
         [sys.executable, "-c", code, PATTERN, *map(str, args)],
         env=env,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
     )
-    assert r.returncode == 0, r.stderr
-    return r.stdout
 
 
-def expected(n):
-    return repr([("w%dabc" % i, "42", 2) for i in range(n)]) + "\n"
+def finish(child):
+    out, err = child.communicate()
+    assert child.returncode == 0, err
+    return out
+
+
+def run(env, code, *args):
+    return finish(start(env, code, *args))
+
+
+def expected(a, b):
+    return repr([("w%dabc" % i, "42", 2) for i in range(a, b)]) + "\n"
+
+
+def check(env, a, b):
+    assert run(env, CHILD, a, b) == expected(a, b)
 
 
 with tempfile.TemporaryDirectory() as d:
     env = dict(os.environ, WEAVEPY_FROZEN_CACHE=d)
-    assert run(env, CHILD, 60) == expected(60)
-    assert run(env, CHILD, 60) == expected(60)
+    check(env, 0, 60)
+    check(env, 0, 60)
     root = os.path.join(d, "weavepy")
-    kinds = [n for n in os.listdir(root) if n.startswith("re-")] if os.path.isdir(root) else []
+    packs = []
+    if os.path.isdir(root):
+        packs = [n for n in os.listdir(root) if n.startswith("re-")]
     # (CPython keeps no such cache: the rest is about WeavePy's.)
-    if kinds:
-        top = os.path.join(root, kinds[0])
-
-        def shards():
-            return [p for p in (os.path.join(top, n) for n in os.listdir(top)) if os.path.isdir(p)]
-
-        def flat():
-            return [n for n in os.listdir(top) if os.path.isfile(os.path.join(top, n))]
-
-        assert shards() and not flat(), os.listdir(top)
+    if packs:
+        assert len(packs) == 1 and packs[0].endswith(".pack"), packs
+        pack = os.path.join(root, packs[0])
         assert int(run(env, HITS, 0, 60)) == 60
-        limit = max(len(os.listdir(s)) for s in shards())
-        assert limit <= 16, limit
-        # Fill every shard there is far past what a shard holds, with
-        # results older than the real ones, and leave what the earlier
-        # layout would have beside them: more than it ever stored.
-        for s in shards():
-            for i in range(40):
-                path = os.path.join(s, "%016x" % (i + 1))
-                with open(path, "wb") as f:
-                    f.write(b"junk")
-                os.utime(path, (1_000_000_000 + i, 1_000_000_000 + i))
-        for i in range(4200):
-            with open(os.path.join(top, "%016x" % (0xABC000 + i)), "wb") as f:
+        # A program of more patterns than a process once stored has them
+        # all the next time.
+        check(env, 60, 700)
+        assert int(run(env, HITS, 0, 700)) == 700
+        # What the earlier layout left goes, a few directories at a time.
+        old = pack[: -len(".pack")]
+        for i in range(20):
+            os.makedirs(os.path.join(old, "%02x" % i))
+            with open(os.path.join(old, "%02x" % i, "%016x" % i), "wb") as f:
                 f.write(b"old")
-        # New patterns are still stored...
-        assert run(env, CHILD, 120) == expected(120)
-        assert int(run(env, HITS, 60, 120)) == 60
-        # ... the real results of the first runs outlived the older junk
-        # wherever a shard had to make room ...
+        check(env, 700, 710)
+        left = len(os.listdir(old))
+        assert 0 < left < 20, left
+        # Processes that store at once leave a file that later ones read.
+        children = [start(env, CHILD, 1000, 1000 + 30 * n) for n in (1, 2, 3)]
+        for n, child in enumerate(children, 1):
+            assert finish(child) == expected(1000, 1000 + 30 * n)
+        check(env, 1000, 1090)
+        assert int(run(env, HITS, 1000, 1090)) == 90
+        # Bytes flipped throughout: some results are lost, none is wrong,
+        # and those that are lost are stored again.
+        with open(pack, "r+b") as f:
+            data = bytearray(f.read())
+            for at in range(140_000, len(data), 997):
+                data[at] ^= 0x55
+            f.seek(0)
+            f.write(data)
+        hits = int(run(env, HITS, 0, 700))
+        assert hits < 700, hits
+        check(env, 0, 700)
+        assert int(run(env, HITS, 0, 700)) == 700
+        # A file that isn't a pack is replaced.
+        with open(pack, "wb") as f:
+            f.write(b"junk")
+        assert int(run(env, HITS, 0, 60)) == 0
+        check(env, 0, 60)
         assert int(run(env, HITS, 0, 60)) == 60
-        trimmed = [s for s in shards() if len(os.listdir(s)) <= 16]
-        assert trimmed, [len(os.listdir(s)) for s in shards()]
-        # ... and some of the earlier layout's files are gone, not all at
-        # once.
-        left = len(flat())
-        assert 0 < left < 4200, left
-        assert run(env, CHILD, 120) == expected(120)
 print("ok")

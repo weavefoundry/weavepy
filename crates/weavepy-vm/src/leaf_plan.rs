@@ -2854,7 +2854,9 @@ impl Interpreter {
                     val,
                     last,
                 } => {
-                    if !EFFECT || !last || pend.n > 0 {
+                    // (A callee's last act isn't the evaluation's: what
+                    // its caller does next may still decline.)
+                    if !EFFECT || !last || pend.n > 0 || depth > 0 {
                         return None;
                     }
                     store_item(&mut owned, get!(cont), get!(key), get!(val))?;
@@ -2890,6 +2892,14 @@ impl Interpreter {
                             return None;
                         }
                         continue;
+                    }
+                    // A buffered store names its site and its attribute in
+                    // the evaluated code, whose return commits it. A callee
+                    // (one that stores nothing on some other path) is
+                    // another code: its store would land under whatever name
+                    // of its caller's has the same index.
+                    if depth > 0 {
+                        return None;
                     }
                     plan_store(args, &mut owned, &mut pend, rp, get!(val), pc, name)?;
                 }

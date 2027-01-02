@@ -1240,12 +1240,17 @@ pub(crate) struct Slot {
     /// activations and callers' sites may still be in them.)
     cur: std::sync::atomic::AtomicPtr<Native>,
     /// The later compiles (see [`Self::rewarm`]), in order.
-    newer: [std::sync::OnceLock<Box<Native>>; MAX_RECOMPILES],
+    newer: [std::sync::OnceLock<Box<Native>>; MAX_RECOMPILES + 1],
     /// How many later compiles have started.
     regen: AtomicU8,
     /// The heat of the blocks the current compile left to the core loop
     /// (see [`Self::rewarm`]).
     reheat: AtomicU32,
+    /// Whether the code's latest compile put long callees in line (see
+    /// [`Self::widen`]).
+    wide: AtomicBool,
+    /// How many more runs of its sites with long callees until it does.
+    wide_left: AtomicU32,
     /// Whether activations made the code hot for its first compile (a
     /// loop otherwise): see [`Prune`].
     by_calls: AtomicBool,
@@ -1257,6 +1262,20 @@ pub(crate) struct Slot {
 /// How many times code compiles again for blocks that first ran after a
 /// compile (see [`Slot::rewarm`]).
 const MAX_RECOMPILES: usize = 2;
+
+/// How many runs of its sites with long callees make code compile once more,
+/// with those in line (see [`Slot::widen`];
+/// `WEAVEPY_FRAME_JIT_WIDE` overrides it, a tuning aid).
+fn wide_runs() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("WEAVEPY_FRAME_JIT_WIDE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(50_000)
+            .max(1)
+    })
+}
 
 /// Which of the blocks that never ran before a compile it leaves to the
 /// core loop.
@@ -1424,7 +1443,7 @@ impl Slot {
             return self.cur.load(Ordering::Relaxed) != before;
         }
         let regen = self.regen.load(Ordering::Relaxed);
-        if usize::from(regen) >= MAX_RECOMPILES {
+        if usize::from(regen) >= self.most_recompiles() {
             return false;
         }
         let n = code.instructions.len() as u32;
@@ -1462,6 +1481,46 @@ impl Slot {
         self.cur.load(Ordering::Relaxed) != before
     }
 
+    /// How many later compiles the code may have: one more once it was
+    /// compiled for its long callees.
+    fn most_recompiles(&self) -> usize {
+        MAX_RECOMPILES + usize::from(self.wide.load(Ordering::Relaxed))
+    }
+
+    /// Sites whose callees are too long to run in line in code that may not
+    /// run often (see [`inline::plan`]) ran [`wide_runs`] times: the code
+    /// compiles once more, with longer callees in line. Until that is
+    /// published, the sites ask again now and then.
+    #[cold]
+    #[inline(never)]
+    fn widen(&self, code: &CodeObject, ext: &CodeConstObjects, nlocals: usize) {
+        let again = |n: u32| self.wide_left.store(n.max(1), Ordering::Relaxed);
+        if self.pending.busy() {
+            again(wide_runs() / 64);
+            self.poll_pending(code);
+            return;
+        }
+        if self.wide.load(Ordering::Relaxed) || self.cur.load(Ordering::Relaxed).is_null() {
+            again(u32::MAX);
+            return;
+        }
+        if background::saturated() || !crate::tier2::frame_compile_allowed(hot(), hot()) {
+            again(wide_runs() / 10);
+            return;
+        }
+        if crate::monitor::decide_again(code, ext) {
+            again(wide_runs());
+            return;
+        }
+        self.wide.store(true, Ordering::Relaxed);
+        self.regen.fetch_add(1, Ordering::Relaxed);
+        if stats::enabled() {
+            eprintln!("frame jit: {} compiles again (wide)", code.qualname);
+        }
+        again(wide_runs() / 64);
+        self.compile_now(code, ext, nlocals, Heat::Step);
+    }
+
     /// After a publish: a later compile's code takes the calls that enter
     /// the code directly.
     fn published(&self, code: &CodeObject, compiled: bool) {
@@ -1483,7 +1542,7 @@ impl Slot {
         let by_calls = self.by_calls.load(Ordering::Relaxed);
         // (A generator's body compiles once: its steps enter native code
         // through their own lanes, which settle on the code they find.)
-        let more = usize::from(self.regen.load(Ordering::Relaxed)) < MAX_RECOMPILES
+        let more = usize::from(self.regen.load(Ordering::Relaxed)) < self.most_recompiles()
             && !(code.is_generator || code.is_coroutine || code.is_async_generator);
         match self.current().filter(|_| !first) {
             // (A loop's code compiles whole the last time, as it did
@@ -30677,6 +30736,16 @@ unsafe extern "C" fn h_cold(
     }
 }
 
+/// Sites of native code whose callees are too long to run in line at first
+/// ran often (see [`Slot::widen`]).
+unsafe extern "C" fn h_widen(code: *const CodeObject, ext: *const CodeConstObjects, nlocals: u64) {
+    // SAFETY: as [`h_cold`].
+    unsafe {
+        let (code, ext) = (&*code, &*ext);
+        ext.frame_jit.widen(code, ext, nlocals as usize);
+    }
+}
+
 /// A back edge's GIL countdown (at `countdown`) ran out: the fresh count
 /// when nobody waits for the GIL (see `Interpreter::countdown_out`), or
 /// `0` for the core loop's checkpoint.
@@ -43179,7 +43248,13 @@ fn compile_with(
     let field_slots = ext.alloc_field_sites(code);
     // (Callees in line must not make a body too large for one compile: a
     // jump between chunks costs more than the calls they'd save.)
-    let mut plans = inline::plan(code, ext, depths, inline::max_total());
+    let wide = ext.frame_jit.wide.load(Ordering::Relaxed);
+    let mut plans = inline::plan(code, ext, depths, inline::max_total(), wide);
+    if plans.wants_any() {
+        ext.frame_jit
+            .wide_left
+            .store(wide_runs(), Ordering::Relaxed);
+    }
     let mut need = stack_need(depths).max(plans.need);
     let t0 = stats::enabled().then(std::time::Instant::now);
     let mut route: Box<[u32]> = vec![ROUTE_NONE; n].into_boxed_slice();
@@ -43240,7 +43315,7 @@ fn compile_with(
             let fits = (room * 9 / 10).saturating_sub(own) / each;
             let budget = fits.min(plans.total / 2);
             engine.release();
-            plans = inline::plan(code, ext, depths, budget);
+            plans = inline::plan(code, ext, depths, budget, wide);
             need = stack_need(depths).max(plans.need);
             continue;
         }
@@ -45907,8 +45982,19 @@ impl<'a> Lower<'a> {
             self.exit(INTERP, start);
             return;
         }
+        // (Where the block starts, a call being lowered with the load of its
+        // method at times, but past the `STORE_FAST` that a fused `FOR_ITER`
+        // goes on from.)
+        let mut counts = self.plans.wants_any() && !self.inlining() && {
+            let end = (start + 1..n).find(|&pc| self.starts[pc]).unwrap_or(n);
+            self.plans.wants(start..end)
+        };
         let mut pc = start;
         loop {
+            if counts && (pc > start || self.code.instructions[pc].op != OpCode::StoreFast) {
+                counts = false;
+                self.count_wanted();
+            }
             let before = (self.b.func.dfg.num_insts(), self.b.func.dfg.num_blocks());
             let goes_on = self.instruction(pc);
             // A fused `FOR_ITER`'s stored path joins its `STORE_FAST`'s
@@ -52510,7 +52596,7 @@ impl<'a> Lower<'a> {
                     self.replace_field_in_line(place, value, inst, deferred_at, done, helper);
                     self.b.switch_to_block(add);
                 }
-                let cap = self.b.ins().uload32(FLAGS, block, l.split_cap);
+                let cap = self.b.ins().uload16(types::I64, FLAGS, block, l.split_cap);
                 let next = self.b.ins().icmp_imm(IntCC::NotEqual, len, i64::from(idx));
                 let full =
                     self.b

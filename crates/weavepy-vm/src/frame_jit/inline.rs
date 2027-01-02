@@ -69,8 +69,22 @@ const MAX_LEVELS: usize = 3;
 /// More levels than bodies lowered in line ever stand in each other (a
 /// generator expression's and its caller's among them).
 const DEEPEST: i64 = 2 * (MAX_LEVELS as i64 + 1);
-/// The longest callee inlined, in instructions.
-const MAX_BODY: usize = 64;
+/// The longest callee inlined at a site in a loop, in instructions, those
+/// that never ran not counted (each block of them only leaves), and with them.
+const MAX_BODY: usize = 32;
+const MAX_CODE: usize = 512;
+/// The longest at a site in no loop, and how many instructions of callees such
+/// sites take of [`max_total`] together. A call saved is worth about 200
+/// instructions each time, and code in line thousands per instruction of the
+/// callee to compile, which most sites take long to earn: at 64 and 160 for
+/// every site, mypy on itself took 5 percent longer, 20 packages' workloads 5
+/// percent at 300 rounds and still 3 at 1,500.
+const MAX_BODY_ONCE: usize = 16;
+const MAX_ONCE: usize = 60;
+/// The longest in code that compiles once more for its sites (see
+/// [`super::Slot::widen`]), in a loop or not: numeric methods that a program
+/// calls millions of times.
+const MAX_BODY_WIDE: usize = 64;
 /// How many instructions of callees one caller's lowering takes at first
 /// (see [`plan`]; `WEAVEPY_FRAME_JIT_INLINE_BUDGET` overrides it, a tuning
 /// aid).
@@ -90,6 +104,10 @@ const MAX_POLY_TINY: usize = 6;
 const TINY_BODY: usize = 8;
 /// How many exits a site takes before its ratio to the entries counts.
 const MIN_EXITS: u32 = 64;
+/// The exits that a site starts with whose body leaves where code that has
+/// run can't run in line (see [`Take::Tests`]): it has less time to show that
+/// it seldom does.
+const TESTS_EXITS: u32 = MIN_EXITS - 16;
 /// A site turns off once more than one entry in this many exits.
 const EXIT_RATIO: u64 = 8;
 
@@ -367,6 +385,33 @@ pub(super) struct Plan {
     /// becomes of each block, by its first instruction (see
     /// [`opening_tests`]).
     parts: Option<Vec<Part>>,
+    /// The body leaves at blocks that have run (see [`Take::Tests`]).
+    tests: bool,
+}
+
+/// What the callees still to be lowered in line may take.
+struct Room {
+    /// How many instructions in all.
+    left: usize,
+    /// How many each ([`MAX_BODY`], [`MAX_BODY_ONCE`], [`MAX_BODY_WIDE`]).
+    each: usize,
+    /// Whether some callee was too long for either.
+    short: bool,
+}
+
+/// How much of a callee is to run in line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Take {
+    /// All that has run.
+    Whole,
+    /// Its opening tests, its own compiled code taking over past them (see
+    /// [`opening_tests`]).
+    Opening,
+    /// Its opening tests, the rest left for the core loop like a block that
+    /// never ran: a property that computes its value once and then returns
+    /// it, whose getter no instruction calls that its compiled code could
+    /// take over from.
+    Tests,
 }
 
 /// What becomes of a block of a function whose opening tests alone run in
@@ -428,13 +473,21 @@ fn getter_plan(
     ext: &CodeConstObjects,
     pc: usize,
     path: &mut Vec<usize>,
-    budget: &mut usize,
+    room: &mut Room,
 ) -> Result<Plan, &'static str> {
     let Some((f, ver, cell)) = crate::property_site_getter(ext, pc) else {
         return Err("no getter known");
     };
     let callee = f.code();
-    let mut p = admit(&f, &callee, false, 1, None, false, path, budget)?;
+    let mut p = admit(&f, &callee, false, 1, None, false, path, room).or_else(|why| {
+        // (In line in another body, one that left too often would turn
+        // that one off.)
+        if path.len() > 1 {
+            return Err(why);
+        }
+        let take = Take::Tests;
+        admit_part(&f, &callee, false, 1, None, false, path, room, take).map_err(|_| why)
+    })?;
     if p.missing != 0 || p.kwonly != 0 {
         return Err("defaults");
     }
@@ -447,13 +500,13 @@ fn setter_plan(
     ext: &CodeConstObjects,
     pc: usize,
     path: &mut Vec<usize>,
-    budget: &mut usize,
+    room: &mut Room,
 ) -> Result<Plan, &'static str> {
     let Some((f, ver, cell)) = crate::property_site_setter(ext, pc) else {
         return Err("no setter known");
     };
     let callee = f.code();
-    let mut p = admit(&f, &callee, false, 2, None, false, path, budget)?;
+    let mut p = admit(&f, &callee, false, 2, None, false, path, room)?;
     if p.missing != 0 || p.kwonly != 0 || p.kw_map.is_some() {
         return Err("defaults");
     }
@@ -469,13 +522,13 @@ fn descr_plan(
     ext: &CodeConstObjects,
     pc: usize,
     path: &mut Vec<usize>,
-    budget: &mut usize,
+    room: &mut Room,
 ) -> Result<Plan, &'static str> {
     let Some(d) = crate::descr_seen(code, ext, pc) else {
         return Err("no descriptor known");
     };
     let callee = d.func.code();
-    let mut p = admit(&d.func, &callee, false, 3, None, false, path, budget)?;
+    let mut p = admit(&d.func, &callee, false, 3, None, false, path, room)?;
     if p.missing != 0 || p.kwonly != 0 || p.kw_map.is_some() {
         return Err("defaults");
     }
@@ -490,7 +543,7 @@ fn dunder_plan(
     ext: &CodeConstObjects,
     pc: usize,
     path: &mut Vec<usize>,
-    budget: &mut usize,
+    room: &mut Room,
 ) -> Result<Plan, &'static str> {
     let Some((f, ver, right, reflected)) = crate::dunder_seen(ext, pc) else {
         return Err("no method known");
@@ -522,7 +575,7 @@ fn dunder_plan(
     {
         return Err("another operator's method");
     }
-    let mut p = admit(&f, &callee, false, argc, None, false, path, budget)?;
+    let mut p = admit(&f, &callee, false, argc, None, false, path, room)?;
     if p.missing != 0 || p.kwonly != 0 || p.kw_map.is_some() {
         return Err("defaults");
     }
@@ -575,9 +628,22 @@ pub(super) struct Plans {
     pub(super) need: usize,
     /// How many instructions of callees they lower.
     pub(super) total: usize,
+    /// The sites whose callees are too long to run in line at first, and ran
+    /// in line if the code compiled once more (see [`super::Slot::widen`]).
+    wanted: Vec<usize>,
 }
 
 impl Plans {
+    /// Whether a site in `range` counts its runs toward a wide compile.
+    pub(super) fn wants(&self, range: std::ops::Range<usize>) -> bool {
+        self.wanted.iter().any(|pc| range.contains(pc))
+    }
+
+    /// Whether any does.
+    pub(super) fn wants_any(&self) -> bool {
+        !self.wanted.is_empty()
+    }
+
     fn at(&self, pc: usize) -> Option<&[Plan]> {
         self.calls
             .iter()
@@ -1058,7 +1124,7 @@ fn ctor_plans(
     pc: usize,
     names: Option<&[Object]>,
     path: &mut Vec<usize>,
-    budget: &mut usize,
+    room: &mut Room,
 ) -> Vec<Plan> {
     let inits = crate::ctor_site_inits(ext, pc);
     let poly = inits.len() > 1;
@@ -1066,8 +1132,8 @@ fn ctor_plans(
     for f in inits {
         let callee = f.code();
         let argc = call_argc(code, ext, pc);
-        let left = *budget;
-        let p = admit(&f, &callee, true, argc, names, poly, path, budget).and_then(|p| {
+        let left = room.left;
+        let p = admit(&f, &callee, true, argc, names, poly, path, room).and_then(|p| {
             // (The defaults bind as constants: nothing is written before the
             // instance is made, the last of the guards.)
             let plain = match &p.kw_map {
@@ -1089,7 +1155,7 @@ fn ctor_plans(
                 out.push(p);
             }
             Err(why) => {
-                *budget = left;
+                room.left = left;
                 note(code, pc, why, &callee.qualname);
             }
         }
@@ -1098,13 +1164,45 @@ fn ctor_plans(
 }
 
 /// The callees of `code`'s `CALL` sites to lower in line, those of its most
-/// deeply nested loops first, at most `budget` instructions of them.
+/// deeply nested loops first, at most `budget` instructions of them (`wide`
+/// for a compile that [`super::Slot::widen`] asked for).
 pub(super) fn plan(
     code: &CodeObject,
     ext: &CodeConstObjects,
     depths: &[i64],
     budget: usize,
+    wide: bool,
 ) -> Plans {
+    let (mut plans, short) = plan_within(code, ext, depths, budget, wide);
+    // (A generator's body compiles once.)
+    if short && !wide && !code.is_generator {
+        QUIET.set(true);
+        let (more, _) = plan_within(code, ext, depths, budget, true);
+        QUIET.set(false);
+        let whole = |p: &[Plan]| p.iter().filter(|p| p.parts.is_none() && !p.tests).count();
+        plans.wanted = more
+            .calls
+            .iter()
+            .filter(|(pc, p)| plans.at(*pc).map_or(0, whole) < whole(p))
+            .map(|&(pc, _)| pc)
+            .collect();
+    }
+    plans
+}
+
+thread_local! {
+    /// Whether [`note`] says nothing (see [`plan`]).
+    static QUIET: Cell<bool> = const { Cell::new(false) };
+}
+
+/// [`plan`], and whether some callee was too long.
+fn plan_within(
+    code: &CodeObject,
+    ext: &CodeConstObjects,
+    depths: &[i64],
+    budget: usize,
+    wide: bool,
+) -> (Plans, bool) {
     let mut plans = Plans::default();
     // (A generator's body inlines its callees too: an exit registers the
     // lazily running generator before its levels bind, see `bind_levels`.)
@@ -1113,7 +1211,7 @@ pub(super) fn plan(
         || code.is_async_generator
         || depths.len() != code.instructions.len()
     {
-        return plans;
+        return (plans, false);
     }
     let ins = &code.instructions;
     let mut sites: Vec<(usize, usize)> = ins
@@ -1161,12 +1259,23 @@ pub(super) fn plan(
         })
         .collect();
     sites.sort_by_key(|&(loops, pc)| (std::cmp::Reverse(loops), pc));
-    let mut left = budget;
+    let mut room = Room {
+        left: budget,
+        each: if wide { MAX_BODY_WIDE } else { MAX_BODY },
+        short: false,
+    };
+    // (What the sites in no loop can't have.)
+    let mut kept = 0;
     let mut path = vec![std::ptr::from_ref(code) as usize];
-    for (_, pc) in sites {
+    for (loops, pc) in sites {
+        if loops == 0 && room.each == MAX_BODY {
+            room.each = MAX_BODY_ONCE;
+            kept = room.left.saturating_sub(MAX_ONCE);
+            room.left -= kept;
+        }
         let i = ins[pc];
         if i.op == OpCode::MakeFunction {
-            match genexp::plan(code, ext, depths, pc, &mut path, &mut left) {
+            match genexp::plan(code, ext, depths, pc, &mut path, &mut room) {
                 Ok((call, region, p)) => {
                     note(code, call, "inlined", &p.code.qualname);
                     plans.need = plans.need.max(region.depth + 1 + p.need);
@@ -1180,9 +1289,9 @@ pub(super) fn plan(
         }
         if i.op == OpCode::LoadAttr {
             let made = if crate::property_site(ext, pc) {
-                getter_plan(ext, pc, &mut path, &mut left)
+                getter_plan(ext, pc, &mut path, &mut room)
             } else {
-                descr_plan(code, ext, pc, &mut path, &mut left)
+                descr_plan(code, ext, pc, &mut path, &mut room)
             };
             match made {
                 Ok(p) => {
@@ -1196,9 +1305,9 @@ pub(super) fn plan(
         }
         if i.op == OpCode::StoreAttr {
             let made = if crate::property_site_setter(ext, pc).is_some() {
-                setter_plan(ext, pc, &mut path, &mut left)
+                setter_plan(ext, pc, &mut path, &mut room)
             } else {
-                descr_plan(code, ext, pc, &mut path, &mut left)
+                descr_plan(code, ext, pc, &mut path, &mut room)
             };
             match made {
                 Ok(p) => {
@@ -1219,7 +1328,7 @@ pub(super) fn plan(
                 | OpCode::StoreSubscr
                 | OpCode::UnaryOp
         ) {
-            match dunder_plan(code, ext, pc, &mut path, &mut left) {
+            match dunder_plan(code, ext, pc, &mut path, &mut room) {
                 Ok(p) => {
                     note(code, pc, "inlined", &p.code.qualname);
                     let under = operator_operands(i.op) as usize;
@@ -1233,7 +1342,7 @@ pub(super) fn plan(
         let callees = callees_at(code, ext, depths, pc);
         let names = kw_names(code, ext, pc).filter(|_| i.op == OpCode::CallKw);
         if callees.is_empty() {
-            let made = ctor_plans(code, ext, pc, names, &mut path, &mut left);
+            let made = ctor_plans(code, ext, pc, names, &mut path, &mut room);
             if made.is_empty() {
                 note(code, pc, "no callee known", "");
             } else {
@@ -1259,7 +1368,7 @@ pub(super) fn plan(
                 names,
                 poly,
                 &mut path,
-                &mut left,
+                &mut room,
             ) {
                 Ok(mut p) => {
                     p.classes = classes.max(1);
@@ -1280,8 +1389,8 @@ pub(super) fn plan(
             plans.calls.push((pc, chosen));
         }
     }
-    plans.total = budget - left;
-    plans
+    plans.total = budget - kept - room.left;
+    (plans, room.short)
 }
 
 /// How many operands the operator instruction `op` takes from the stack.
@@ -1294,7 +1403,7 @@ fn operator_operands(op: OpCode) -> i64 {
 }
 
 fn note(code: &CodeObject, pc: usize, what: &str, callee: &str) {
-    if stats::enabled() {
+    if stats::enabled() && !QUIET.get() {
         eprintln!("frame jit inline: {}@{pc} {callee}: {what}", code.qualname);
     }
 }
@@ -1400,6 +1509,22 @@ fn callee_never_ran(code: &CodeObject, ext: &CodeConstObjects, starts: &[bool]) 
     cold
 }
 
+/// Count the blocks of `code` that raise and hold something that can't run in
+/// line with those that never ran (`never_ran`): a failed `assert`'s, which
+/// has no site to tell that it never ran. (Error paths are worth leaving by.)
+fn raises_leave(code: &CodeObject, starts: &[bool], never_ran: &mut [bool]) {
+    let ins = &code.instructions;
+    let n = ins.len();
+    for start in (1..n).filter(|&s| starts[s]) {
+        let end = (start + 1..n).find(|&k| starts[k]).unwrap_or(n);
+        if matches!(ins[end - 1].op, OpCode::RaiseVarargs | OpCode::Reraise)
+            && !ins[start..end - 1].iter().all(|i| inline_op(i.op))
+        {
+            never_ran[start] = true;
+        }
+    }
+}
+
 /// Whether `callee` (the function `f`'s code) called with `argc` arguments
 /// (the last of them the keywords `names`, if any) and its self slot as
 /// `has_self` says can run in line, and how: why not otherwise. `path` holds
@@ -1412,9 +1537,10 @@ fn admit(
     names: Option<&[Object]>,
     poly: bool,
     path: &mut Vec<usize>,
-    budget: &mut usize,
+    room: &mut Room,
 ) -> Result<Plan, &'static str> {
-    admit_part(f, callee, has_self, argc, names, poly, path, budget, false)
+    let take = Take::Whole;
+    admit_part(f, callee, has_self, argc, names, poly, path, room, take)
 }
 
 /// [`admit`] for a `CALL`'s callee, whose opening tests run in line where
@@ -1428,18 +1554,18 @@ fn admit_call(
     names: Option<&[Object]>,
     poly: bool,
     path: &mut Vec<usize>,
-    budget: &mut usize,
+    room: &mut Room,
 ) -> Result<Plan, &'static str> {
-    admit(f, callee, has_self, argc, names, poly, path, budget).or_else(|why| {
-        admit_part(f, callee, has_self, argc, names, poly, path, budget, true).map_err(|part| {
+    admit(f, callee, has_self, argc, names, poly, path, room).or_else(|why| {
+        let take = Take::Opening;
+        admit_part(f, callee, has_self, argc, names, poly, path, room, take).map_err(|part| {
             note(callee, 0, part, "opening tests");
             why
         })
     })
 }
 
-/// [`admit`], or with `opening` the callee's opening tests alone (see
-/// [`opening_tests`]).
+/// [`admit`], with `take` saying how much of the callee.
 #[allow(clippy::too_many_arguments)]
 fn admit_part(
     f: &Rc<crate::object::PyFunction>,
@@ -1449,16 +1575,14 @@ fn admit_part(
     names: Option<&[Object]>,
     poly: bool,
     path: &mut Vec<usize>,
-    budget: &mut usize,
-    opening: bool,
+    room: &mut Room,
+    take: Take,
 ) -> Result<Plan, &'static str> {
     let code: &CodeObject = callee;
     let n = code.instructions.len();
-    if n > MAX_BODY && !opening {
+    let opening = take == Take::Opening;
+    if n > MAX_CODE && take == Take::Whole {
         return Err("too long");
-    }
-    if n > *budget && !opening {
-        return Err("over budget");
     }
     if path.len() > MAX_LEVELS {
         return Err("too deep");
@@ -1541,31 +1665,46 @@ fn admit_part(
         return Err("depths");
     }
     let starts = block_starts(code, &depths);
-    let never_ran = callee_never_ran(code, ext, &starts);
-    let parts = if opening {
-        Some(opening_tests(code, ext, &depths, &starts, &never_ran)?)
-    } else {
+    let mut never_ran = callee_never_ran(code, ext, &starts);
+    let parts = if take == Take::Whole {
+        raises_leave(code, &starts, &mut never_ran);
         None
+    } else {
+        Some(opening_tests(code, ext, &depths, &starts, &never_ran)?)
     };
-    let mut lowered = vec![parts.is_none(); n];
-    if let Some(parts) = &parts {
-        let mut here = false;
-        for pc in 0..n {
-            if starts[pc] {
-                here = parts[pc] == Part::Here;
-            }
-            lowered[pc] = here;
+    let mut lowered = vec![true; n];
+    let mut here = true;
+    for pc in 0..n {
+        if starts[pc] {
+            here = match &parts {
+                Some(parts) => parts[pc] == Part::Here,
+                None => !never_ran[pc],
+            };
         }
+        lowered[pc] = here;
     }
+    let parts = if take == Take::Tests {
+        for pc in (0..n).filter(|&pc| starts[pc]) {
+            never_ran[pc] = !lowered[pc];
+        }
+        None
+    } else {
+        parts
+    };
     let whole = n;
     let n = lowered.iter().filter(|&&l| l).count();
-    if n > *budget {
+    if n > room.each && take == Take::Whole {
+        room.short = true;
+        return Err("too long");
+    }
+    if n > room.left {
+        room.short = true;
         return Err("over budget");
     }
     let nlocals = code.varnames.len();
     let mut scan = BodyScan::new(code, ext, &depths);
     path.push(std::ptr::from_ref(code) as usize);
-    *budget -= n;
+    room.left -= n;
     let mut pc = 0;
     let mut result = Ok(());
     while pc < whole {
@@ -1577,7 +1716,7 @@ fn admit_part(
             continue;
         }
         let ins = code.instructions[pc];
-        let leaves = scan.leaves(pc, opening, path, budget);
+        let leaves = scan.leaves(pc, opening, path, room);
         // What a body has run that can't run in line would leave every time
         // it runs again. (Error paths are worth leaving by.)
         if leaves && !matches!(ins.op, OpCode::RaiseVarargs | OpCode::Reraise) {
@@ -1597,11 +1736,11 @@ fn admit_part(
         ..
     } = scan;
     if let Err(why) = result {
-        *budget += n;
+        room.left += n;
         return Err(why);
     }
     let top = (0..whole)
-        .filter(|&pc| lowered[pc])
+        .filter(|&pc| lowered[pc] || (starts[pc] && never_ran[pc]))
         .map(|pc| depths[pc])
         .max()
         .unwrap_or(0)
@@ -1630,6 +1769,7 @@ fn admit_part(
         ctor: false,
         genexp: None,
         parts,
+        tests: take == Take::Tests,
     })
 }
 
@@ -1662,15 +1802,9 @@ impl<'c> BodyScan<'c> {
     }
 
     /// Look at the instruction at `pc`, which has run: whether the body
-    /// would leave there, each time. (`path` and `budget` are [`admit`]'s;
+    /// would leave there, each time. (`path` and `room` are [`admit`]'s;
     /// `opening` when only the opening tests are lowered.)
-    fn leaves(
-        &mut self,
-        pc: usize,
-        opening: bool,
-        path: &mut Vec<usize>,
-        budget: &mut usize,
-    ) -> bool {
+    fn leaves(&mut self, pc: usize, opening: bool, path: &mut Vec<usize>, room: &mut Room) -> bool {
         let (code, ext, depths, nlocals) = (self.code, self.ext, self.depths, self.nlocals);
         let ins = code.instructions[pc];
         let mut leaves = !inline_op(ins.op) && !(opening && ins.op == OpCode::MakeCell);
@@ -1682,9 +1816,9 @@ impl<'c> BodyScan<'c> {
             }
             OpCode::LoadAttr if crate::property_site(ext, pc) || crate::descr_site(ext, pc) => {
                 let made = if crate::property_site(ext, pc) {
-                    getter_plan(ext, pc, path, budget)
+                    getter_plan(ext, pc, path, room)
                 } else {
-                    descr_plan(code, ext, pc, path, budget)
+                    descr_plan(code, ext, pc, path, room)
                 };
                 match made {
                     Ok(p) => {
@@ -1701,9 +1835,9 @@ impl<'c> BodyScan<'c> {
                         || crate::descr_site(ext, pc)) =>
             {
                 let made = if crate::property_site_setter(ext, pc).is_some() {
-                    setter_plan(ext, pc, path, budget)
+                    setter_plan(ext, pc, path, room)
                 } else {
-                    descr_plan(code, ext, pc, path, budget)
+                    descr_plan(code, ext, pc, path, room)
                 };
                 match made {
                     Ok(p) => {
@@ -1717,7 +1851,7 @@ impl<'c> BodyScan<'c> {
             OpCode::BinaryOp | OpCode::CompareOp | OpCode::BinarySubscr
                 if crate::instance_site(ext, pc) =>
             {
-                match dunder_plan(code, ext, pc, path, budget) {
+                match dunder_plan(code, ext, pc, path, room) {
                     Ok(p) => {
                         let start = nlocals + depths[pc] as usize - 2;
                         self.need = self.need.max(start + p.need);
@@ -1734,7 +1868,7 @@ impl<'c> BodyScan<'c> {
             OpCode::ContainsOp | OpCode::StoreSubscr | OpCode::UnaryOp
                 if depths[pc] >= operator_operands(ins.op) && crate::dunder_known(ext, pc) =>
             {
-                if let Ok(p) = dunder_plan(code, ext, pc, path, budget) {
+                if let Ok(p) = dunder_plan(code, ext, pc, path, room) {
                     let under = operator_operands(ins.op) as usize;
                     let start = nlocals + depths[pc] as usize - under;
                     self.need = self.need.max(start + p.need);
@@ -1756,8 +1890,7 @@ impl<'c> BodyScan<'c> {
                             continue;
                         }
                         let n = call_argc(code, ext, pc);
-                        if let Ok(mut p) =
-                            admit_call(&g, &c, self_slot, n, names, poly, path, budget)
+                        if let Ok(mut p) = admit_call(&g, &c, self_slot, n, names, poly, path, room)
                         {
                             p.classes = classes.max(1);
                             p.bound_to_receiver = classes > 0;
@@ -1777,7 +1910,7 @@ impl<'c> BodyScan<'c> {
                     let callees = callees_at(code, ext, depths, pc);
                     let mut lowered = type_in_line(ext, pc).is_some();
                     if callees.is_empty() && !lowered {
-                        let made = ctor_plans(code, ext, pc, None, path, budget);
+                        let made = ctor_plans(code, ext, pc, None, path, room);
                         if !made.is_empty() {
                             lowered = true;
                             let start = nlocals + (depths[pc] - i64::from(ins.arg) - 2) as usize;
@@ -1806,16 +1939,9 @@ impl<'c> BodyScan<'c> {
                         if c.is_generator || c.is_coroutine || c.is_async_generator {
                             leaves = true;
                         }
-                        if let Ok(mut p) = admit_call(
-                            &g,
-                            &c,
-                            self_slot,
-                            ins.arg as usize,
-                            None,
-                            poly,
-                            path,
-                            budget,
-                        ) {
+                        if let Ok(mut p) =
+                            admit_call(&g, &c, self_slot, ins.arg as usize, None, poly, path, room)
+                        {
                             p.classes = classes.max(1);
                             p.bound_to_receiver = classes > 0;
                             let start = nlocals + (depths[pc] - i64::from(ins.arg) - 2) as usize;
@@ -2473,6 +2599,30 @@ impl<'a> Lower<'a> {
         self.inl.last()?.values.get(i as usize).copied().flatten()
     }
 
+    /// In a block with a call whose callee would run in line if
+    /// the code compiled once more: a run counted toward that (see
+    /// [`super::Slot::widen`]).
+    pub(super) fn count_wanted(&mut self) {
+        let (due, on) = (self.b.create_block(), self.b.create_block());
+        let at = std::ptr::from_ref(&self.ext.frame_jit.wide_left) as i64;
+        let at = self.b.ins().iconst(self.ptr, at);
+        let left = self.b.ins().load(types::I32, FLAGS, at, 0);
+        let left = self.b.ins().iadd_imm(left, -1);
+        self.b.ins().store(FLAGS, left, at, 0);
+        self.b.set_cold_block(due);
+        self.b.ins().brif(left, on, &[], due, &[]);
+        self.b.switch_to_block(due);
+        let (code, ext) = (self.code_ptr(), self.ext_ptr());
+        let nl = self.b.ins().iconst(types::I64, self.nlocals as i64);
+        self.call(
+            super::h_widen as *const () as usize,
+            &[code, ext, nl],
+            false,
+        );
+        self.b.ins().jump(on, &[]);
+        self.b.switch_to_block(on);
+    }
+
     /// The instruction at `pc` as an inlined body runs it: `Some` when it
     /// doesn't (it leaves for the core loop there).
     pub(super) fn inline_gate(&mut self, pc: usize, op: OpCode) -> Option<bool> {
@@ -2947,7 +3097,7 @@ impl<'a> Lower<'a> {
                     .unwrap_or(handle),
             ),
             entries: Cell::new(0),
-            exits: Cell::new(0),
+            exits: Cell::new(if plan.tests { TESTS_EXITS } else { 0 }),
             parent: self
                 .inl
                 .last()

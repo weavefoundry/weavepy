@@ -12370,6 +12370,49 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 198 (2027-01-02): a store under the wrong name, warm-up, and
+    properties that compute their value once. The figures below are
+    instructions, CPython 3.14's in parentheses, unless they say
+    otherwise.
+  - Fixed: a short method that returns early on one path and stores an
+    attribute on the other (`if self.changed: return`, then
+    `self.changed = True`), called from another short function, could
+    store under one of the caller's names instead. The caller and the
+    method are evaluated together without frames, and the store was carried
+    out with the caller's table of names. Black couldn't format a file in
+    some runs, with "'bool' object is not callable". Such a method that
+    stores an item (`self.counts[k] += 1`) could do so twice. A generator
+    of random short methods now compares WeavePy with CPython, and the
+    package check of black, whose input neither could parse, has one that
+    both can.
+  - Long methods are no longer put in line where that costs more than it
+    saves. Compiling a body costs about 2,400 instructions for each
+    instruction of the intermediate code, and calls outside loops rarely
+    earn that back: the sum of what a function puts in line outside its
+    loops is 60 bytecode instructions, not 160. What still runs 50,000
+    times is compiled once more without the limit. mypy over a file takes
+    25.8 to 23.2 billion instructions (15.3), and the everyday battery 4
+    percent less.
+  - Compiled regular expressions are kept in one file, not in a file each,
+    which a program maps into memory once: `pygmentize` takes 1,720 to 813
+    million instructions (917), and 390 to 210 ms (190).
+  - Properties that compute their value on first use
+    (`if self._x is None: self._x = ...`, then `return self._x`) are put
+    in line up to their first test, so that reads after the first cost
+    what the attribute does: 1,198 to 205 (522), and 2,153 to 246 (1,090)
+    for one that calls a method of the instance to compute it.
+  - An attribute that's deleted and set again goes back to its place, so
+    that its instance keeps the layout that its class's others have:
+    1,595 to 103 (1,223), and method calls on the instance afterward go
+    from 741 to what they cost on any other (680). Classes keep the shared
+    layout up to 254 attributes, not 90.
+  - A big list that C only reads is left alone after eight calls that
+    wrote nothing, and `Py_BuildValue` makes its containers on the stack.
+    Fixed: it ignored a dictionary's unhashable keys.
+  - The order in which the linker places functions was made again from
+    profiles of a current build: on Linux, start-up peaks at 12.1 MB, not
+    16.3, and with `json`, `re`, and `collections` imported at 16.6, not
+    21.9.
   - Batch 197 (2027-01-01): the rest of the memory that was never given
     back. A script makes about 140 shapes of reference cycle, one at a
     time, and counts who still holds the object in each; the ones that

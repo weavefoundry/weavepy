@@ -5217,10 +5217,7 @@ fn sre_cache_get(args: &[Object]) -> Result<Object, RuntimeError> {
     let Some(Object::Bytes(key)) = args.first() else {
         return Ok(Object::None);
     };
-    Ok(
-        crate::frozen_code_cache::result_get("re", compiler_tag(), key)
-            .map_or(Object::None, Object::new_bytes),
-    )
+    Ok(crate::result_pack::get("re", compiler_tag(), key).map_or(Object::None, Object::new_bytes))
 }
 
 /// `_sre._cache_put(key, value)`: keep the bytes `value` for `key`, for
@@ -5229,7 +5226,7 @@ fn sre_cache_get(args: &[Object]) -> Result<Object, RuntimeError> {
 fn sre_cache_put(args: &[Object]) -> Result<Object, RuntimeError> {
     let keeps = match args {
         [Object::Bytes(key), Object::Bytes(value)] => {
-            crate::frozen_code_cache::result_put("re", compiler_tag(), key, value)
+            crate::result_pack::put("re", compiler_tag(), key, value)
         }
         _ => true,
     };

@@ -1295,37 +1295,51 @@ static PyObject *build_one(const char **fmt, va_list *ap);
 /* What may stand between two units, and means nothing. */
 static bool is_separator(char c) { return c == ',' || c == ' ' || c == ':' || c == '\t'; }
 
-static int collect_until(const char **fmt, char terminator,
-                         PyObject ***out_items, Py_ssize_t *out_n,
+/* The values of some units: the first ones on the stack. */
+#define ON_STACK 8
+typedef struct {
+    PyObject **at;
+    Py_ssize_t n, cap;
+    PyObject *few[ON_STACK];
+} Items;
+
+static void items_free(Items *items) {
+    if (items->at != items->few) free(items->at);
+}
+
+/* The values up to `terminator`, or the end: -1 with an error set, and with
+ * nothing to free. */
+static int collect_until(const char **fmt, char terminator, Items *items,
                          va_list *ap) {
-    Py_ssize_t cap = 4;
-    Py_ssize_t n = 0;
-    PyObject **items = (PyObject **)malloc(cap * sizeof(PyObject *));
-    if (!items) return -1;
+    items->at = items->few;
+    items->n = 0;
+    items->cap = ON_STACK;
     for (;;) {
         while (is_separator(**fmt)) (*fmt)++;
         if (**fmt == 0 || **fmt == terminator) break;
-        if (n == cap) {
-            cap *= 2;
-            PyObject **resized = (PyObject **)realloc(items, cap * sizeof(PyObject *));
-            if (!resized) {
-                free(items);
-                return -1;
+        PyObject *p = NULL;
+        if (items->n == items->cap) {
+            size_t bytes = (size_t)items->cap * sizeof(PyObject *);
+            PyObject **more = (PyObject **)malloc(2 * bytes);
+            if (!more) {
+                PyErr_NoMemory();
+                goto failed;
             }
-            items = resized;
+            memcpy(more, items->at, bytes);
+            items_free(items);
+            items->at = more;
+            items->cap *= 2;
         }
-        PyObject *p = build_one(fmt, ap);
-        if (!p) {
-            for (Py_ssize_t i = 0; i < n; i++) Py_DECREF(items[i]);
-            free(items);
-            return -1;
-        }
-        items[n++] = p;
+        p = build_one(fmt, ap);
+        if (!p) goto failed;
+        items->at[items->n++] = p;
     }
-    if (**fmt == terminator) (*fmt)++;
-    *out_items = items;
-    *out_n = n;
+    if (**fmt == terminator && terminator != 0) (*fmt)++;
     return 0;
+failed:
+    for (Py_ssize_t i = 0; i < items->n; i++) Py_DECREF(items->at[i]);
+    items_free(items);
+    return -1;
 }
 
 static PyObject *build_one(const char **fmt, va_list *ap) {
@@ -1451,35 +1465,47 @@ static PyObject *build_one(const char **fmt, va_list *ap) {
             return p;
         }
         case '(': {
-            PyObject **items = NULL;
-            Py_ssize_t n = 0;
-            if (collect_until(fmt, ')', &items, &n, ap) != 0) return NULL;
-            PyObject *t = _WeavePy_Build_TupleFromArray(n, items);
-            free(items);
+            Items items;
+            if (collect_until(fmt, ')', &items, ap) != 0) return NULL;
+            PyObject *t = _WeavePy_Build_TupleFromArray(items.n, items.at);
+            items_free(&items);
             return t;
         }
         case '[': {
-            PyObject **items = NULL;
-            Py_ssize_t n = 0;
-            if (collect_until(fmt, ']', &items, &n, ap) != 0) return NULL;
-            PyObject *l = _WeavePy_Build_ListFromArray(n, items);
-            free(items);
+            Items items;
+            if (collect_until(fmt, ']', &items, ap) != 0) return NULL;
+            PyObject *l = _WeavePy_Build_ListFromArray(items.n, items.at);
+            items_free(&items);
             return l;
         }
         case '{': {
-            PyObject **items = NULL;
-            Py_ssize_t n = 0;
-            if (collect_until(fmt, '}', &items, &n, ap) != 0) return NULL;
-            PyObject **keys = (PyObject **)malloc((n / 2) * sizeof(PyObject *));
-            PyObject **vals = (PyObject **)malloc((n / 2) * sizeof(PyObject *));
-            for (Py_ssize_t i = 0; i + 1 < n; i += 2) {
-                keys[i / 2] = items[i];
-                vals[i / 2] = items[i + 1];
+            Items items;
+            if (collect_until(fmt, '}', &items, ap) != 0) return NULL;
+            if (items.n % 2 != 0) {
+                for (Py_ssize_t i = 0; i < items.n; i++) Py_DECREF(items.at[i]);
+                items_free(&items);
+                PyErr_SetString(PyExc_SystemError, "Bad dict format");
+                return NULL;
             }
-            PyObject *d = _WeavePy_Build_DictFromArrays(n / 2, keys, vals);
-            free(keys);
-            free(vals);
-            free(items);
+            /* The keys, and after them the values. */
+            Py_ssize_t pairs = items.n / 2;
+            PyObject *few[ON_STACK];
+            PyObject **sides = few;
+            if (items.n > ON_STACK) {
+                sides = (PyObject **)malloc((size_t)items.n * sizeof(PyObject *));
+                if (!sides) {
+                    for (Py_ssize_t i = 0; i < items.n; i++) Py_DECREF(items.at[i]);
+                    items_free(&items);
+                    return PyErr_NoMemory();
+                }
+            }
+            for (Py_ssize_t i = 0; i < pairs; i++) {
+                sides[i] = items.at[2 * i];
+                sides[pairs + i] = items.at[2 * i + 1];
+            }
+            PyObject *d = _WeavePy_Build_DictFromArrays(pairs, sides, sides + pairs);
+            if (sides != few) free(sides);
+            items_free(&items);
             return d;
         }
         case ',': case ' ': case ':': case '\t':
@@ -1526,26 +1552,10 @@ static PyObject *build_value_impl(const char *fmt, va_list *ap) {
     if (top_units == 1) {
         return build_one(&p, ap);
     }
-    PyObject **items = NULL;
-    Py_ssize_t n = 0;
-    Py_ssize_t cap = top_units > 0 ? top_units : 1;
-    items = (PyObject **)malloc((size_t)cap * sizeof(PyObject *));
-    if (!items) {
-        return NULL;
-    }
-    for (;;) {
-        while (is_separator(*p)) p++;
-        if (!*p) break;
-        PyObject *one = build_one(&p, ap);
-        if (!one) {
-            for (Py_ssize_t i = 0; i < n; i++) Py_DECREF(items[i]);
-            free(items);
-            return NULL;
-        }
-        items[n++] = one;
-    }
-    PyObject *result = _WeavePy_Build_TupleFromArray(n, items);
-    free(items);
+    Items items;
+    if (collect_until(&p, 0, &items, ap) != 0) return NULL;
+    PyObject *result = _WeavePy_Build_TupleFromArray(items.n, items.at);
+    items_free(&items);
     return result;
 }
 

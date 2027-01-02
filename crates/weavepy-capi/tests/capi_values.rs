@@ -1484,6 +1484,71 @@ def attributes(n):
 attributes(300)
 ";
 
+/// Dictionaries that `Py_BuildValue` makes, and lists that C writes to after
+/// any number of calls that left them alone.
+const BUILT_AND_LEFT_ALONE: &str = "
+import sys
+class Key:
+    def __init__(self, n):
+        self.n = n
+    def __hash__(self):
+        return hash(self.n)
+    def __eq__(self, other):
+        return self.n == getattr(other, 'n', other)
+class Loud(Key):
+    __hash__ = Key.__hash__
+    def __eq__(self, other):
+        raise ValueError('compared')
+def wanted(a, b, c, d):
+    return ({a: b, c: d}, {a: 7, 'x': b}, {},
+            {5: c, 's': 'text', 't': (1, 2), 'l': [b], 'm': {a: d}, 'f': 0.5})
+for turn in range(30):
+    for a, c in (('a', 'c'), ('a', 'a'), (1, 2), (1, True), ('k', 1.5), (Key(1), 'z'),
+                 (Key(1), Key(1)), ((1, 2), 3), (None, 5)):
+        b, d = [turn], {'turn': turn}
+        got = m.mapped(a, b, c, d)
+        assert got == wanted(a, b, c, d), got
+        assert list(got[0]) == list({a: b, c: d})
+        assert got[0][c] is d and got[3]['l'][0] is b and got[3]['m'][a] is d
+        got[0]['more'] = 1
+        assert len(got[0]) == len({a, c}) + 1
+    before = len(Key.__mro__), sys.getrefcount(b), sys.getrefcount(d)
+    kind, text = raised(m.mapped, [], b, 'c', d)
+    assert kind == 'TypeError' and 'unhashable' in text, text
+    assert raised(m.mapped, Loud(1), b, Loud(1), d) == ('ValueError', 'compared')
+    assert raised(m.unpaired, 'a') == ('SystemError', 'Bad dict format')
+    assert before == (len(Key.__mro__), sys.getrefcount(b), sys.getrefcount(d))
+def left_alone(n, size):
+    l = [None] * size
+    other = ['other', n]
+    m.keep(l, other)
+    assert m.hold(l) == size
+    for turn in range(6):
+        for _ in range(n):
+            m.truth(None)
+        m.poke(turn, 'C %d' % turn)
+        assert l[turn] == 'C %d' % turn, (n, turn, l)
+        for _ in range(n):
+            m.truth(l is None)
+        m.poke(turn, turn)
+        for _ in range(n):
+            m.truth(0)
+        assert l.index(turn) == turn
+        l[turn + 1] = 'here'
+        for _ in range(n):
+            m.truth(1)
+        assert m.same(l, other) == (l, other)
+        assert m.grow(n) == size + turn + 1 and l[-1] == n
+        for _ in range(n):
+            m.truth(1)
+        m.poke(size + turn, [turn])
+        assert sum(type(x) is list for x in l) == turn + 1, (n, turn, l)
+        assert other == ['other', n]
+for n in (*range(20), 50):
+    left_alone(n, 8)
+    left_alone(n, 700)
+";
+
 const LISTS_THAT_C_KEEPS: &str = "
 def many_lists(turns, seed):
     state = seed
@@ -7630,6 +7695,7 @@ fn values_that_an_extension_builds_and_keeps() {
         ("errors_that_c_clears", ERRORS_THAT_C_CLEARS),
         ("keywords_of_c_calls", KEYWORDS_OF_C_CALLS),
         ("lists_that_c_keeps", LISTS_THAT_C_KEEPS),
+        ("built_and_left_alone", BUILT_AND_LEFT_ALONE),
         (
             "lists_that_a_dictionary_keeps",
             LISTS_THAT_A_DICTIONARY_KEEPS,

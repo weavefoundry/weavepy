@@ -17,7 +17,7 @@ use crate::lock::GilMutex;
 use std::os::raw::{c_char, c_int};
 use std::ptr;
 
-use weavepy_vm::object::Object;
+use weavepy_vm::object::{DictKey, Object};
 
 use crate::object::PyObject;
 
@@ -601,14 +601,48 @@ pub unsafe extern "C" fn _WeavePy_Build_DictFromArrays(
     if n < 0 {
         return ptr::null_mut();
     }
-    let dict = crate::object::into_owned(Object::new_dict());
-    for i in 0..n {
-        let k = unsafe { *keys.add(i as usize) };
-        let v = unsafe { *values.add(i as usize) };
+    let (keys, values) = if n == 0 {
+        (&[][..], &[][..])
+    } else {
+        // SAFETY: the caller's arrays hold `n` references each.
         unsafe {
-            crate::containers::PyDict_SetItem(dict, k, v);
-            crate::object::Py_DecRef(k);
-            crate::object::Py_DecRef(v);
+            (
+                std::slice::from_raw_parts(keys, n as usize),
+                std::slice::from_raw_parts(values, n as usize),
+            )
+        }
+    };
+    let dict = built_dict(keys, values);
+    for &p in keys.iter().chain(values) {
+        unsafe { crate::object::Py_DecRef(p) };
+    }
+    dict
+}
+
+/// A new dictionary of `keys` and their `values`, or null with an error set.
+fn built_dict(keys: &[*mut PyObject], values: &[*mut PyObject]) -> *mut PyObject {
+    // Keys that are strings or integers, as they nearly always are, need
+    // no dictionary that C can see until they're all there.
+    let mut data = weavepy_vm::object::DictData::default();
+    let plain = keys.iter().zip(values).all(|(&k, &v)| {
+        let Some(key) = (unsafe { crate::peek::value_of(k) }) else {
+            return false;
+        };
+        if !crate::peek::plain_key(&key) {
+            return false;
+        }
+        let value = unsafe { crate::object::clone_object(v) };
+        data.insert(DictKey((*key).clone()), value);
+        true
+    });
+    if plain {
+        return crate::object::into_owned(Object::new_dict_of(data));
+    }
+    let dict = crate::object::into_owned(Object::new_dict());
+    for (&k, &v) in keys.iter().zip(values) {
+        if unsafe { crate::containers::PyDict_SetItem(dict, k, v) } != 0 {
+            unsafe { crate::object::Py_DecRef(dict) };
+            return ptr::null_mut();
         }
     }
     dict

@@ -6633,7 +6633,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let keys = self.b.ins().load(ptr, t, block, l.split_keys);
         let ckeys = self.b.ins().load(ptr, t, cls, l.type_shared_keys);
         let len = self.b.ins().uload32(t, block, l.split_len);
-        let cap = self.b.ins().uload32(t, block, l.split_cap);
+        let cap = self.b.ins().uload16(types::I64, t, block, l.split_cap);
         let foreign = self.b.ins().icmp(IntCC::NotEqual, keys, ckeys);
         let elsewhere = self.b.ins().icmp(IntCC::NotEqual, idx, len);
         let full = self

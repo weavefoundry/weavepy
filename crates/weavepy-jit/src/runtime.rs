@@ -239,8 +239,8 @@ pub struct ObjLayout {
     /// names' pointer.
     pub type_attr_version: i32,
     pub type_shared_keys: i32,
-    /// A split block → its names' pointer, its length and capacity
-    /// (`u32`s) and its first value.
+    /// A split block → its names' pointer, its length (`u32`), its capacity
+    /// (`u16`), and its first value.
     pub split_keys: i32,
     pub split_len: i32,
     pub split_cap: i32,

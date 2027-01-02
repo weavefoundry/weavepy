@@ -79,6 +79,9 @@ const MANY: usize = 64;
 /// how many items in all.
 const ALL: usize = 32;
 const ALL_ITEMS: usize = 512;
+/// And for how many calls that C writes in none of them, and that nobody asks
+/// for one in between: then they are sent away.
+const QUIET: u8 = 8;
 /// Of more than that, how many that are here are compared rather than sent
 /// away, with up to how many items.
 const HERE: usize = 4;
@@ -321,6 +324,9 @@ pub(crate) struct Seeded {
     /// How many times those that are here were compared in the middle of a
     /// call since one of them came.
     looks: u8,
+    /// How many calls in a row C wrote in none of the few that are awake
+    /// since one of them came, up to [`QUIET`].
+    quiet: u8,
     /// Which of those that are away is the next to be looked at.
     next: usize,
     /// How many items those that are awake have, all told.
@@ -381,7 +387,7 @@ impl Seeded {
     fn publish_here(&self) {
         let near = self.loose.len() + self.here;
         NEAR.store(near, Relaxed);
-        let busy = near != 0 || !self.woken.is_empty() || self.few_awake();
+        let busy = near != 0 || !self.woken.is_empty() || (self.quiet < QUIET && self.few_awake());
         BUSY.store(busy, Relaxed);
     }
 
@@ -542,7 +548,7 @@ impl Seeded {
     /// Have the settled list at `place`, which is awake, be here: where it
     /// stands from now on.
     fn be_here(&mut self, place: usize) -> usize {
-        self.looks = 0;
+        (self.looks, self.quiet) = (0, 0);
         if place < self.here {
             return place;
         }
@@ -1281,8 +1287,13 @@ impl Seeded {
     #[inline]
     pub(crate) unsafe fn written_in_call(&mut self, sweep: bool) -> Vec<usize> {
         let mut out = self.loose.clone();
-        if self.few_awake() {
+        if self.quiet < QUIET && self.few_awake() {
             unsafe { self.find_differing(0..self.awake, &mut out) };
+            self.quiet = if out.is_empty() { self.quiet + 1 } else { 0 };
+            if self.quiet == QUIET {
+                // (Those that can't be stay here, and are compared on.)
+                unsafe { self.send_away() };
+            }
             return out;
         }
         if !self.few_here(HERE, HERE_ITEMS) {
