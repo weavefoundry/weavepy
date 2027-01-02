@@ -648,7 +648,7 @@ fn time_sleep(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "'{}' object cannot be interpreted as an integer or float",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => return Err(type_error("sleep() takes exactly one argument (0 given)")),
@@ -1092,7 +1092,7 @@ fn time_strftime(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "strftime() argument 1 must be str, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => return Err(type_error("strftime expects format string")),
@@ -1240,7 +1240,7 @@ fn time_ctime(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "ctime() argument must be a number, not '{}'",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };

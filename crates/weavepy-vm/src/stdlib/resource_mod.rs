@@ -68,7 +68,7 @@ fn rlim_from_obj(obj: &Object) -> Result<u64, RuntimeError> {
         other => {
             return Err(type_error(format!(
                 "'{}' object cannot be interpreted as an integer",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };

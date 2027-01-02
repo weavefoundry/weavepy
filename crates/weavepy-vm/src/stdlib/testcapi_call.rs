@@ -282,7 +282,7 @@ pub fn make_vectorcall_class(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "expected a type, got {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };

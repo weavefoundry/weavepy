@@ -17205,12 +17205,12 @@ impl Object {
                 Some(native) => native.contains(item),
                 None => Err(type_error(format!(
                     "argument of type '{}' is not a container or iterable",
-                    self.type_name()
+                    self.type_name_owned()
                 ))),
             },
             _ => Err(type_error(format!(
                 "argument of type '{}' is not a container or iterable",
-                self.type_name()
+                self.type_name_owned()
             ))),
         }
     }
@@ -17551,7 +17551,7 @@ impl Object {
         if let Object::Instance(inst) = self {
             let cls = inst.cls();
             if cls.c_tp_name.get().is_none() {
-                return cls.qualified_display_name();
+                return cls.fully_qualified_name();
             }
         }
         self.type_name_owned()
@@ -17910,7 +17910,7 @@ impl Object {
                     other => format!(
                         "<cell at 0x{:x}: {} object at 0x{:x}>",
                         addr,
-                        other.type_name(),
+                        other.type_name_owned(),
                         crate::builtins::object_identity(other)
                     ),
                 }

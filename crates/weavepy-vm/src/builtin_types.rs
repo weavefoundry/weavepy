@@ -351,13 +351,13 @@ impl BuiltinTypes {
                         } else {
                             Err(crate::error::type_error(format!(
                                 "mappingproxy() argument must be a mapping, not {}",
-                                inst.type_name()
+                                inst.type_name_owned()
                             )))
                         }
                     }
                     Some(other) => Err(crate::error::type_error(format!(
                         "mappingproxy() argument must be a mapping, not {}",
-                        other.type_name()
+                        other.type_name_owned()
                     ))),
                     None => Err(crate::error::type_error(
                         "mappingproxy() missing required argument 'mapping' (pos 1)",
@@ -546,7 +546,7 @@ impl BuiltinTypes {
                         if !matches!(k.0, Object::Str(_) | Object::WStr(_)) {
                             return Err(crate::error::type_error(format!(
                                 "attribute name must be string, not '{}'",
-                                k.0.type_name()
+                                k.0.type_name_owned()
                             )));
                         }
                     }
@@ -2851,7 +2851,7 @@ fn module_init_args(
         Some(other) => {
             return Err(crate::error::type_error(format!(
                 "module.__init__() argument 'name' must be str, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => {
@@ -3798,7 +3798,7 @@ pub fn install_type_dunders(type_: &Rc<TypeObject>) {
         let Object::Type(ty) = &args[0] else {
             return Err(crate::error::type_error(format!(
                 "descriptor '__setattr__' requires a 'type' object but received a '{}'",
-                args[0].type_name()
+                args[0].type_name_owned()
             )));
         };
         let name = match &args[1] {
@@ -3822,7 +3822,7 @@ pub fn install_type_dunders(type_: &Rc<TypeObject>) {
         let Object::Type(ty) = &args[0] else {
             return Err(crate::error::type_error(format!(
                 "descriptor '__delattr__' requires a 'type' object but received a '{}'",
-                args[0].type_name()
+                args[0].type_name_owned()
             )));
         };
         let name = match &args[1] {
@@ -4958,7 +4958,7 @@ fn install_syntax_error_dunders(syntax_error: &Rc<TypeObject>) {
                     let mut it = other.make_iter().map_err(|_| {
                         crate::error::type_error(format!(
                             "'{}' object is not iterable",
-                            other.type_name()
+                            other.type_name_owned()
                         ))
                     })?;
                     let mut out = Vec::new();
@@ -5960,7 +5960,7 @@ pub(crate) fn exception_group_new(
     if !matches!(msg, Object::Str(_)) && !instance_is_subclass(&msg, &bt.str_) {
         return Err(crate::error::type_error(format!(
             "BaseExceptionGroup.__new__() argument 1 must be str, not {}",
-            msg.type_name()
+            msg.type_name_owned()
         )));
     }
     let excs = ctor_args[1].clone();
@@ -6626,7 +6626,7 @@ fn new_wrapper_class<'a>(
         Some(x) => {
             return Err(crate::error::type_error(format!(
                 "{name}.__new__(X): X is not a type object ({})",
-                x.type_name()
+                x.type_name_owned()
             )))
         }
     };
@@ -6840,7 +6840,7 @@ fn install_mutable_container_init(bt: &BuiltinTypes) {
         // CPython's `list___init___impl` empties the list before it reads
         // the source, so `list.__init__(xs, xs)` leaves `xs` empty.
         let old = std::mem::take(&mut *target.borrow_mut());
-        drop(old);
+        crate::release_last_first(old);
         let items = match args.get(1) {
             Some(src) => {
                 let interp = reenter()?;
@@ -7142,7 +7142,7 @@ fn install_numeric_class_methods(bt: &BuiltinTypes) {
             Object::Bool(b) => Ok(Object::Int(i64::from(*b))),
             other => Err(crate::error::type_error(format!(
                 "descriptor '__int__' requires a 'int' object but received a '{}'",
-                other.type_name()
+                other.type_name_owned()
             ))),
         }
     }
@@ -7162,7 +7162,7 @@ fn install_numeric_class_methods(bt: &BuiltinTypes) {
             Object::Float(f) => Ok(Object::Float(*f)),
             other => Err(crate::error::type_error(format!(
                 "descriptor '__float__' requires a 'float' object but received a '{}'",
-                other.type_name()
+                other.type_name_owned()
             ))),
         }
     }
@@ -7192,7 +7192,7 @@ fn install_numeric_class_methods(bt: &BuiltinTypes) {
             }
             other => Err(crate::error::type_error(format!(
                 "descriptor '__int__' requires a 'float' object but received a '{}'",
-                other.type_name()
+                other.type_name_owned()
             ))),
         }
     }

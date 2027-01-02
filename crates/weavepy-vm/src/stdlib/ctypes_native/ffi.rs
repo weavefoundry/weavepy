@@ -280,7 +280,7 @@ fn parse_arg_ty(o: &Object, what: &str) -> Result<ArgTy, RuntimeError> {
         Object::Tuple(_) | Object::List(_) => Ok(ArgTy::Agg(parse_agg(o, what)?)),
         other => Err(type_error(format!(
             "{what}: type codes must be str or aggregate descriptors (got '{}')",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -719,7 +719,7 @@ fn pointer_payload(
             .ok_or_else(|| {
                 type_error(format!(
                     "call_function: cannot convert {} to a pointer argument",
-                    payload.type_name()
+                    payload.type_name_owned()
                 ))
             }),
     }
@@ -738,7 +738,7 @@ fn arg_bits(
             let v = payload_as_u64(payload).ok_or_else(|| {
                 type_error(format!(
                     "call_function: cannot convert {} to an integer argument (code {code:?})",
-                    payload.type_name()
+                    payload.type_name_owned()
                 ))
             })?;
             widen_int(v, size, signed)
@@ -793,7 +793,7 @@ fn list_items(o: Option<&Object>) -> Result<Vec<Object>, RuntimeError> {
         Some(Object::Tuple(rc)) => Ok(rc.to_vec()),
         Some(other) => Err(type_error(format!(
             "call_function: expected a list (got '{}')",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -820,7 +820,7 @@ fn return_ty(o: Option<&Object>, what: &str) -> Result<RetTy, RuntimeError> {
         Some(o @ (Object::Tuple(_) | Object::List(_))) => Ok(RetTy::Agg(parse_agg(o, what)?)),
         Some(other) => Err(type_error(format!(
             "{what}: return code must be str, an aggregate descriptor or None (got '{}')",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }

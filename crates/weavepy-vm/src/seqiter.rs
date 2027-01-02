@@ -7369,10 +7369,39 @@ fn count_cursor_pair(counter: &Object, cursor: &Object) -> Option<(Object, Objec
     Some((Object::Int(std::mem::replace(cur, next)), item))
 }
 
+/// The next items of an `enumerate` over a plain cursor, `e`, and of
+/// another plain cursor, `c`, both taken (`zip(xs, enumerate(ys))`):
+/// `None`, neither taken, for other iterators or unless both have one.
+fn enumerate_cursor_pair(
+    e: &Rc<RefCell<PyIterator>>,
+    c: &Rc<RefCell<PyIterator>>,
+) -> Option<(Object, Object)> {
+    // SAFETY: nothing below runs code; the views are of distinct cells
+    // (tested for the two that could be one) and end with this call.
+    let PyIterator::Enumerate {
+        inner,
+        count,
+        count_big: None,
+    } = (unsafe { e.peek_mut() })?
+    else {
+        return None;
+    };
+    if Rc::ptr_eq(inner, c) || Rc::ptr_eq(e, c) {
+        return None;
+    }
+    let next = count.checked_add(1)?;
+    let v = cursor_peek(c)?;
+    // SAFETY: as above.
+    let item = unsafe { inner.peek_mut() }?.pure_next()?;
+    cursor_advance(c)?;
+    let i = Object::Int(std::mem::replace(count, next));
+    Some((Object::new_tuple_array([i, item]), v))
+}
+
 /// The next items of a two-source `zip`'s commonest sources, both taken:
 /// two plain sequence cursors ([`cursor_pair`]), a machine-int `count`
-/// beside one (`zip(count(), xs)`, either way round), or two arrays'
-/// iterators. `None` (neither taken) otherwise.
+/// or an `enumerate` beside one (`zip(count(), xs)`, either way round), or
+/// two arrays' iterators. `None` (neither taken) otherwise.
 #[inline]
 fn hot_pair(a: &Object, b: &Object) -> Option<(Object, Object)> {
     if let Some(pair) = cursor_pair(a, b) {
@@ -7382,6 +7411,10 @@ fn hot_pair(a: &Object, b: &Object) -> Option<(Object, Object)> {
         (Object::Instance(x), Object::Instance(y)) => {
             crate::stdlib::struct_mod::array_iter_pair(x, y)
         }
+        (Object::Iter(x), Object::Iter(y)) => match enumerate_cursor_pair(y, x) {
+            Some((pair, v)) => Some((v, pair)),
+            None => enumerate_cursor_pair(x, y),
+        },
         (Object::LazyIter(_), Object::Iter(_)) => count_cursor_pair(a, b),
         (Object::Iter(_), Object::LazyIter(_)) => count_cursor_pair(b, a).map(|(n, x)| (x, n)),
         _ => None,
@@ -12557,6 +12590,10 @@ pub(crate) fn quiet_source_step(src: &Object) -> Option<Object> {
             if matches!(cur, PyIterator::DictKeys { .. }) {
                 return crate::Interpreter::core_dict_next_item(cur);
             }
+            // An `enumerate`'s pair (`zip(xs, enumerate(ys))`).
+            if matches!(cur, PyIterator::Enumerate { .. } | PyIterator::Shared(_)) {
+                return quiet::cursor_step(c).flatten();
+            }
             // A file's (or `StringIO`'s) next line waiting in its buffer,
             // as a loop over the file reads it (`enumerate(f)`).
             if let PyIterator::File { file } = cur {
@@ -12659,6 +12696,12 @@ pub(crate) fn enumerate_pure_pair(it: &Object) -> Option<(Object, Object)> {
         }
         let i = std::mem::replace(count, next);
         return Some((Object::Int(i), line));
+    }
+    // Another `enumerate`'s pair.
+    if matches!(src, PyIterator::Enumerate { .. }) {
+        let v = enumerate_quick_next(src)?;
+        let i = std::mem::replace(count, next);
+        return Some((Object::Int(i), v));
     }
     if !src.pure_ready() {
         return None;

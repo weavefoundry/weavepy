@@ -74,6 +74,18 @@ unsafe impl GlobalAlloc for Mimalloc {
 
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        #[cfg(unix)]
+        if new_size > AHEAD_MIN && layout.align() <= MAX_ALIGN {
+            if new_size > layout.size() {
+                // SAFETY: the caller's contract.
+                return unsafe { self.grow_large(ptr, layout, new_size) };
+            }
+            // (mimalloc compares with the whole block, which may have room
+            // ahead, and would copy.)
+            if new_size >= layout.size() / 2 {
+                return ptr;
+            }
+        }
         // SAFETY: `ptr` came from this allocator with `layout`.
         let p: *mut u8 = unsafe {
             if plain(new_size, layout.align()) {
@@ -83,6 +95,65 @@ unsafe impl GlobalAlloc for Mimalloc {
             }
         };
         p
+    }
+}
+
+/// The size past which a block that grows is given room to grow further
+/// (see [`Mimalloc::grow_large`]).
+#[cfg(unix)]
+const AHEAD_MIN: usize = 2 << 20;
+
+#[cfg(unix)]
+impl Mimalloc {
+    /// [`GlobalAlloc::realloc`] of a block that grows to `new_size`, which
+    /// is past [`AHEAD_MIN`]: in place where the block has the room, else in
+    /// a new block of four times the size (for a big one, at most 256 MB
+    /// more). Pages that are never touched take no memory, and a list, a
+    /// dictionary's entries, or a buffer that grows by doubling otherwise
+    /// copies all it holds each time, to memory that the system hands out
+    /// page by page: a dictionary of three million ints spent a third of its
+    /// time on that. (Not on Windows, where memory counts as used once it's
+    /// set aside.)
+    ///
+    /// # Safety
+    ///
+    /// As [`GlobalAlloc::realloc`]'s.
+    #[cold]
+    #[inline(never)]
+    unsafe fn grow_large(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // On macOS, blocks up to this size are kept when they're freed (see
+        // `large`): all growing ones have this size there, so that the next
+        // takes the last one's memory.
+        const KEPT: usize = 32 << 20;
+        // SAFETY: `ptr` is a live block of this allocator.
+        if unsafe { mi_usable_size(ptr.cast::<c_void>().cast_const()) } >= new_size {
+            return ptr;
+        }
+        let ahead = if new_size <= KEPT {
+            if cfg!(target_vendor = "apple") {
+                KEPT
+            } else {
+                (new_size * 4).min(KEPT)
+            }
+        } else {
+            new_size.saturating_add((new_size.saturating_mul(3)).min(256 << 20))
+        };
+        // SAFETY: a fresh block of at least `new_size` bytes (the larger
+        // request is given up where the system refuses it), which takes the
+        // old one's contents.
+        unsafe {
+            let with = |size| Layout::from_size_align_unchecked(size, layout.align());
+            let mut p = self.alloc(with(ahead));
+            if p.is_null() {
+                p = self.alloc(with(new_size));
+                if p.is_null() {
+                    return p;
+                }
+            }
+            std::ptr::copy_nonoverlapping(ptr, p, layout.size());
+            self.dealloc(ptr, layout);
+            p
+        }
     }
 }
 
@@ -293,7 +364,7 @@ pub(crate) fn trim_large_blocks() {
 
 extern "C" {
     fn mi_option_set(option: c_int, value: c_long);
-    #[cfg(target_vendor = "apple")]
+    #[cfg(unix)]
     fn mi_usable_size(p: *const c_void) -> usize;
     fn mi_collect(force: bool);
     #[cfg(unix)]

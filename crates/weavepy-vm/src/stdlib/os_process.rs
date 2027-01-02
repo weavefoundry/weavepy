@@ -369,7 +369,7 @@ fn mapping_keys_values(env: &Object) -> Result<Option<(Vec<Object>, Vec<Object>)
 fn iterate_to_vec(obj: &Object) -> Result<Vec<Object>, RuntimeError> {
     let mut it = obj
         .make_iter()
-        .map_err(|_| type_error(format!("{} object is not iterable", obj.type_name())))?;
+        .map_err(|_| type_error(format!("{} object is not iterable", obj.type_name_owned())))?;
     let mut out = Vec::new();
     while let Some(v) = it.next_value() {
         out.push(v);
@@ -1466,7 +1466,7 @@ fn os_pidfd_open(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object,
         Some(r) => r,
         None => Err(type_error(format!(
             "'{}' object cannot be interpreted as an integer",
-            o.type_name()
+            o.type_name_owned()
         ))),
     };
     let pid = index(vals[0].as_ref().expect("required"))?;
@@ -1992,7 +1992,7 @@ pub(super) fn register_at_fork_kw(
             if !is_callable(v) {
                 return Err(type_error(format!(
                     "register_at_fork() argument '{k}' must be callable, not {}",
-                    v.type_name()
+                    v.type_name_owned()
                 )));
             }
             has_handler = true;

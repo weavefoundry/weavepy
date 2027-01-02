@@ -77,7 +77,7 @@ fn uid_from_obj(obj: &Object) -> Result<Option<libc::uid_t>, RuntimeError> {
         Object::Long(_) => Ok(None),
         _ => Err(type_error(format!(
             "uid should be integer, not {}",
-            obj.type_name()
+            obj.type_name_owned()
         ))),
     }
 }

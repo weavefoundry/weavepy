@@ -171,7 +171,7 @@ fn first_codepoint(args: &[Object], fn_name: &str) -> Result<u32, RuntimeError> 
         }
         Some(other) => Err(type_error(format!(
             "{fn_name}() {arg} must be a unicode character, not {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
         None => Err(type_error(format!("{fn_name}() takes at least 1 argument"))),
     }

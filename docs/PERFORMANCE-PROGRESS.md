@@ -12370,6 +12370,40 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 199 (2027-01-02): what random programs expose. A generator makes
+    programs out of everyday statements, and a fit over 682 of their
+    functions says which cost more than CPython's; errors led the list. The
+    programs take 1.16 times CPython's instructions, not 1.23. The figures
+    below are instructions, CPython 3.14's in parentheses, unless they say
+    otherwise.
+  - An error that leaves a generator, a coroutine, or a comprehension does
+    so in compiled code, with no frame made for it: a loop over a generator
+    that raises takes 17,500 to 8,000 (6,600), and `next()` of one 17,800
+    to 8,100 (6,800).
+  - So does an error that passes `except` clauses that don't match, or that
+    a second clause catches; clauses in comprehensions are followed too. An
+    error that a caller two levels up handles is raised once, not at each
+    level. In wall time, six of nine shapes of handler take 17 to 34
+    percent less, and the others about what they did.
+  - `enumerate` and `zip` over other adapters (`enumerate(zip(a, b))`,
+    `enumerate(enumerate(a))`) step both in place: a 50-item loop takes
+    87,400 to 67,800 (30,800), and 49,400 to 41,900 (26,700).
+  - Lists, sets, and buffers over 2 MB grow where they lie, with room
+    ahead, instead of being copied: a comprehension of 6 million integers
+    takes 156 to 105 ms (223), and adding as many to a set 929 to 808 ms
+    (818) and 345 to 288 MB (739).
+  - About 370 error messages name an object's class where they said
+    "object" (`'Point' object is not iterable`).
+  - Fixed: what only a caught exception's traceback kept alive was freed
+    when the function that caught it returned, not when its `except` clause
+    ended, so that a `__del__` ran late.
+  - Fixed: tuples, and lists emptied by `clear()`, `x[:] = []`, `x *= 0`, or
+    `__init__()`, released their items first to last. CPython releases the
+    last first, and so does WeavePy now.
+  - Another generator makes programs that only raise, catch, and clean up,
+    and compares results, tracebacks with their lines and locals, contexts,
+    and the order of finalizers with CPython's: 300 programs agree, each in
+    three modes.
   - Batch 198 (2027-01-02): a store under the wrong name, warm-up, and
     properties that compute their value once. The figures below are
     instructions, CPython 3.14's in parentheses, unless they say

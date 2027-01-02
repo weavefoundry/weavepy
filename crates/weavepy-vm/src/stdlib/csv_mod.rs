@@ -517,7 +517,7 @@ fn set_char(name: &str, src: Option<&Object>, dflt: char) -> Result<char, Runtim
         }),
         Some(other) => Err(type_error(format!(
             "\"{name}\" must be a unicode character, not {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -538,7 +538,7 @@ fn set_char_or_none(
         }),
         Some(other) => Err(type_error(format!(
             "\"{name}\" must be a unicode character or None, not {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -549,7 +549,7 @@ fn set_str(name: &str, src: Option<&Object>, dflt: &str) -> Result<Option<String
         Some(Object::Str(s)) => Ok(Some(s.to_string())),
         Some(other) => Err(type_error(format!(
             "\"{name}\" must be a string, not {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -1247,7 +1247,7 @@ fn reader_iternext(args: &[Object]) -> Result<Object, RuntimeError> {
                             return Err(csv_error(format!(
                                 "iterator should return strings, not {} \
                                  (the file should be opened in text mode)",
-                                obj.type_name()
+                                obj.type_name_owned()
                             )))
                         }
                     };
@@ -1946,7 +1946,7 @@ fn writer_writerow_inner(
             Err(RuntimeError::PyException(e)) if e.type_name() == "TypeError" => {
                 return Err(csv_error(format!(
                     "iterable expected, not {}",
-                    seq.type_name()
+                    seq.type_name_owned()
                 )))
             }
             Err(e) => return Err(e),

@@ -444,7 +444,7 @@ fn bytesio_file(args: &[Object], kwargs: &[(String, Object)]) -> Result<Rc<PyFil
         Some(o) => crate::builtins::bytes_argview(&o).map_err(|_| {
             type_error(format!(
                 "a bytes-like object is required, not '{}'",
-                o.type_name()
+                o.type_name_owned()
             ))
         })?,
     };
@@ -489,7 +489,7 @@ fn stringio_newline_arg(
         }
         Some(o) => Err(type_error(format!(
             "newline must be str or None, not {}",
-            o.type_name()
+            o.type_name_owned()
         ))),
     }
 }
@@ -672,7 +672,7 @@ fn fileio_new(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
         Some(o) => {
             return Err(type_error(format!(
                 "FileIO() argument 'mode' must be str, not {}",
-                o.type_name()
+                o.type_name_owned()
             )))
         }
     };
@@ -767,7 +767,7 @@ fn fileio_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, R
         Some(o) => {
             return Err(type_error(format!(
                 "FileIO() argument 'mode' must be str, not {}",
-                o.type_name()
+                o.type_name_owned()
             )))
         }
     };
@@ -959,7 +959,7 @@ fn bytesio_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
     if !is_bytes_like {
         return Err(type_error(format!(
             "a bytes-like object is required, not '{}'",
-            initial.type_name()
+            initial.type_name_owned()
         )));
     }
     let me = args
@@ -1001,7 +1001,7 @@ fn stringio_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object,
         Some(o) => {
             return Err(type_error(format!(
                 "initial_value must be str or None, not {}",
-                o.type_name()
+                o.type_name_owned()
             )))
         }
     };
@@ -1417,7 +1417,7 @@ fn ind_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runt
         other => {
             return Err(type_error(format!(
                 "errors must be str, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -1453,7 +1453,7 @@ fn ind_decode(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
             other => {
                 return Err(type_error(format!(
                     "decode() argument must be str when no decoder is set, not {}",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         }
@@ -1463,7 +1463,7 @@ fn ind_decode(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
             other => {
                 return Err(type_error(format!(
                     "decoder.decode() should return str, not {}",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         }
@@ -1521,7 +1521,7 @@ fn ind_getstate(args: &[Object]) -> Result<Object, RuntimeError> {
             other => {
                 return Err(type_error(format!(
                     "getstate() flag should be int, not {}",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         };
@@ -1546,7 +1546,7 @@ fn ind_setstate(args: &[Object]) -> Result<Object, RuntimeError> {
         other => {
             return Err(type_error(format!(
                 "setstate() flag should be int, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -2966,7 +2966,7 @@ fn iobase_readlines(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "'{}' object cannot be interpreted as an integer",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -3012,7 +3012,7 @@ fn iobase_readlines(args: &[Object]) -> Result<Object, RuntimeError> {
                     let lenf = interp.load_attr_public(other, "__len__").map_err(|_| {
                         type_error(format!(
                             "object of type '{}' has no len()",
-                            other.type_name()
+                            other.type_name_owned()
                         ))
                     })?;
                     match interp.call_object(lenf, &[], &[])? {
@@ -3789,7 +3789,7 @@ fn tw_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runti
         Some(other) => {
             return Err(type_error(format!(
                 "TextIOWrapper() argument 'encoding' must be str or None, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -3821,7 +3821,7 @@ fn tw_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runti
         Some(other) => {
             return Err(type_error(format!(
                 "TextIOWrapper() argument 'errors' must be str or None, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -3848,7 +3848,7 @@ fn tw_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runti
         Some(other) => {
             return Err(type_error(format!(
                 "TextIOWrapper() argument 'newline' must be str or None, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     }
@@ -4204,7 +4204,7 @@ fn tw_read_all_from_py(
                 None => {
                     return Err(type_error(format!(
                         "underlying read() should have returned a bytes-like object, not '{}'",
-                        part_obj.type_name()
+                        part_obj.type_name_owned()
                     )))
                 }
             },
@@ -4414,7 +4414,7 @@ fn tw_fill_chunk(inst: &Rc<crate::types::PyInstance>, whole: bool) -> Result<(),
                     None => {
                         return Err(type_error(format!(
                             "underlying read() should have returned a bytes-like object, not '{}'",
-                            part_obj.type_name()
+                            part_obj.type_name_owned()
                         )))
                     }
                 },
@@ -4649,7 +4649,7 @@ fn tw_write(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "write() argument must be str, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => return Err(type_error("write() takes exactly one argument")),
@@ -5204,7 +5204,7 @@ fn tw_next(args: &[Object]) -> Result<Object, RuntimeError> {
             Object::Str(_) | Object::WStr(_) => Ok(line),
             other => Err(crate::error::os_error(format!(
                 "readline() should have returned an str object, not '{}'",
-                other.type_name()
+                other.type_name_owned()
             ))),
         };
     }
@@ -5324,7 +5324,7 @@ fn tw_reconfigure_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Obj
         Some(other) => {
             return Err(type_error(format!(
                 "reconfigure() argument 'encoding' must be str or None, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -5340,7 +5340,7 @@ fn tw_reconfigure_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Obj
         Some(other) => {
             return Err(type_error(format!(
                 "reconfigure() argument 'errors' must be str or None, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -5365,7 +5365,7 @@ fn tw_reconfigure_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Obj
         Some(other) => {
             return Err(type_error(format!(
                 "reconfigure() argument 'newline' must be str or None, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -6125,7 +6125,7 @@ fn bw_size_arg(arg: Option<&Object>) -> Result<Option<i64>, RuntimeError> {
             .map_err(|_| {
                 type_error(format!(
                     "argument should be integer or None, not '{}'",
-                    other.type_name()
+                    other.type_name_owned()
                 ))
             }),
     }

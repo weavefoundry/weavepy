@@ -168,7 +168,7 @@ fn version_arg(arg: Option<&Object>) -> Result<i64, RuntimeError> {
         Some(Object::Bool(b)) => Ok(i64::from(*b)),
         Some(other) => Err(type_error(format!(
             "marshal version must be int, not {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -501,7 +501,7 @@ impl MarshalWriter {
                 if self.in_progress.contains(&id) {
                     return Err(value_error(format!(
                         "cannot marshal recursion {} objects",
-                        value.type_name()
+                        value.type_name_owned()
                     )));
                 }
                 self.write_byte(TYPE_REF);

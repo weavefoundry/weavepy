@@ -8892,7 +8892,7 @@ unsafe fn try_native_ctor(
     if !matches!(init_ret, Object::None) {
         ctx.raised = Some(crate::error::type_error(format!(
             "__init__() should return None, not '{}'",
-            init_ret.type_name()
+            init_ret.type_name_owned()
         )));
         return Some(CallStatus::Raised as i64);
     }

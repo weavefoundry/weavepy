@@ -180,7 +180,7 @@ fn buffer_bytes(arg: Option<&Object>) -> Result<Vec<u8>, RuntimeError> {
     }
     Err(type_error(format!(
         "a bytes-like object is required, not '{}'",
-        obj.type_name()
+        obj.type_name_owned()
     )))
 }
 

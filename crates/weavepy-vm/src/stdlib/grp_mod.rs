@@ -86,7 +86,7 @@ fn grp_getgrgid(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "gid should be integer, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => {
@@ -139,7 +139,7 @@ pub(super) fn name_arg_to_cstring(
         Some(other) => {
             return Err(type_error(format!(
                 "{func}() argument 'name' must be str, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => {

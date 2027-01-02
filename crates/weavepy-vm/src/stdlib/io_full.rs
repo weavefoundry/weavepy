@@ -314,7 +314,7 @@ pub(crate) fn io_open_kw(
             Some(other) => {
                 return Err(type_error(format!(
                     "open() argument 'mode' must be str, not {}",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         };
@@ -710,7 +710,7 @@ fn coerce_open_path(obj: &Object) -> Result<String, RuntimeError> {
         other => {
             return Err(type_error(format!(
                 "expected str, bytes or os.PathLike object, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -779,7 +779,7 @@ pub(crate) fn io_open(args: &[Object]) -> Result<Object, RuntimeError> {
             Some(other) => {
                 return Err(type_error(format!(
                     "open() argument 'mode' must be str, not {}",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         };
@@ -813,7 +813,7 @@ pub(crate) fn io_open(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "open() argument 'mode' must be str, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };

@@ -85,7 +85,7 @@ pub fn check_ast_root(obj: &Object, mode: RootMode) -> Result<(), RuntimeError> 
             return Err(type_error(format!(
                 "expected {} node, got {}",
                 mode.expected_node(),
-                obj.type_name()
+                obj.type_name_owned()
             )))
         }
     };
@@ -364,7 +364,7 @@ fn list_items(obj: &Object, node: &str, fieldname: &str) -> Result<Vec<Object>, 
         // CPython accepts only exact lists here.
         other => Err(type_error(format!(
             "{node} field \"{fieldname}\" must be a list, not a {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -1326,7 +1326,7 @@ fn constant_value(obj: &Object) -> Result<past::Constant, RuntimeError> {
                 // CPython's validate_constant raises TypeError here.
                 return Err(type_error(format!(
                     "got an invalid type in Constant: {}",
-                    other.type_name()
+                    other.type_name_owned()
                 )));
             }
         }

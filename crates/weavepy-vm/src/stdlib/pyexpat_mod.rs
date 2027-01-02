@@ -2148,7 +2148,7 @@ fn float_arg(v: Option<&Object>) -> Result<f32, RuntimeError> {
         Object::Long(_) => Ok(v.as_f64().unwrap_or(f32::INFINITY.into()) as f32),
         other => Err(type_error(format!(
             "must be real number, not {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }

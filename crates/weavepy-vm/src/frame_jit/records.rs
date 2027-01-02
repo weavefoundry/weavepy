@@ -3742,7 +3742,7 @@ impl DirectRec {
             // `f_back`: the return drops it.)
             act.back_for
                 .as_ref()
-                .is_none_or(|(departed, _)| Rc::strong_count(departed) == 1)
+                .is_none_or(|(departed, _)| departed.strong_count() == 0)
                 // (No traceback entry it recorded catching still lives.)
                 && !act.pending_tb.as_ref().is_some_and(crate::object::PendingTb::is_held)
                 && (act.init_inst.is_none() || matches!(made, Object::None))
@@ -3857,10 +3857,10 @@ unsafe fn raise_unseen(st: &mut State, rec: &mut DirectRec, op: Op<'_>) -> Optio
                 &rec.st.err,
                 Some(crate::RuntimeError::PyException(e)) if !e.suppress_tb_once || pending_held
             )
-            || crate::find_handler(&fr.code.exception_table, raise_pc).is_some()
         {
             return None;
         }
+        let at = interp.leaves_at(fr, rec.st.locals, raise_pc, rec.st.err.as_ref())?;
         // A probe's hook (`hasattr`, `getattr` with a default) raised an
         // `AttributeError` nothing else holds: the probe drops it, so no
         // traceback is built for it and the frame's locals go now. The
@@ -3967,7 +3967,7 @@ unsafe fn raise_unseen(st: &mut State, rec: &mut DirectRec, op: Op<'_>) -> Optio
             // (A departed callee's shell it waits on that nothing else
             // holds goes now: see `DirectRec::extra_allows_clean`.)
             match &(*st.lazy).back_for {
-                Some((departed, _)) if Rc::strong_count(departed) > 1 => return None,
+                Some((departed, _)) if departed.strong_count() > 0 => return None,
                 Some(_) => drop((*st.lazy).back_for.take()),
                 None => {}
             }
@@ -3977,21 +3977,14 @@ unsafe fn raise_unseen(st: &mut State, rec: &mut DirectRec, op: Op<'_>) -> Optio
         let Some(crate::RuntimeError::PyException(mut exc)) = rec.st.err.take() else {
             std::hint::unreachable_unchecked()
         };
-        let shell = interp.unwind_unseen(fr, &mut exc, raise_pc);
-        if let Some((departed, _)) = act.back_for.take() {
+        let shell = interp.unwind_unseen(fr, &mut exc, raise_pc, at);
+        if let Some(departed) = act.back_for.take().and_then(|(d, _)| d.upgrade()) {
             departed.depart(Some(&shell));
         }
         if let Some(pending) = act.pending_tb.take() {
             if pending_held {
                 crate::object::PendingTb::adopt(pending, &shell);
             }
-        }
-        // A re-raise's original raise offset is the frame's line (PEP 626;
-        // see `super::h_reraise`).
-        if let Some(orig) = fr.exc.as_mut().and_then(|e| e.pending_lasti.take()) {
-            shell
-                .lasti
-                .store(orig, std::sync::atomic::Ordering::Relaxed);
         }
         match &caller_shell {
             Some(caller) => {
@@ -4000,7 +3993,7 @@ unsafe fn raise_unseen(st: &mut State, rec: &mut DirectRec, op: Op<'_>) -> Optio
             }
             None => {
                 shell.depart(None);
-                (*st.lazy).back_for = Some((shell.clone(), pc));
+                (*st.lazy).back_for = Some((Rc::downgrade(&shell), pc));
                 // (An awaited body's end looks for itself.)
                 if st.in_rec {
                     mark_rare(st);

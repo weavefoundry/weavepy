@@ -2825,7 +2825,7 @@ impl Interpreter {
             Object::Int(i) => Ok(i),
             other => Err(type_error(format!(
                 "'__len__' should return int, not '{}'",
-                other.type_name()
+                other.type_name_owned()
             ))),
         }
     }
@@ -8689,6 +8689,16 @@ impl Interpreter {
                 Object::Type(ty) => Ok(ty.metaclass_or_type().lookup(name).map(|m| {
                     Object::BoundMethod(Rc::new(BoundMethod::dispatch(Object::Type(ty.clone()), m)))
                 })),
+                // (Nothing a `with` can use, whatever its value.)
+                Object::None
+                | Object::Bool(_)
+                | Object::Int(_)
+                | Object::Float(_)
+                | Object::Str(_)
+                | Object::Bytes(_)
+                | Object::List(_)
+                | Object::Tuple(_)
+                | Object::Dict(_) => Ok(None),
                 _ => match vm.load_attr(owner, name) {
                     Ok(m) => Ok(Some(m)),
                     Err(RuntimeError::PyException(e)) if e.type_name() == "AttributeError" => {
@@ -9430,9 +9440,7 @@ impl Interpreter {
                         }
                     }
                     Err(err) => {
-                        // The raise path drops the staged operands wholesale
-                        // (see the `CALL` arm of `step`).
-                        self.flush_lean(frame, shell);
+                        self.flush_raised(frame, shell, &err);
                         if *last != usize::MAX {
                             *prev_pc = Some(*last);
                         }
@@ -9474,7 +9482,7 @@ impl Interpreter {
                             Err(err) => err,
                         };
                         // The `CALL` arm of `step` marks on the raise path.
-                        self.flush_lean(frame, shell);
+                        self.flush_raised(frame, shell, &err);
                         if *last != usize::MAX {
                             *prev_pc = Some(*last);
                         }
@@ -9571,7 +9579,7 @@ impl Interpreter {
                             };
                             // The raise path drops the staged operands
                             // wholesale (see the `CALL` arm of `step`).
-                            self.flush_lean(frame, shell);
+                            self.flush_raised(frame, shell, &err);
                             if *last != usize::MAX {
                                 *prev_pc = Some(*last);
                             }
@@ -9659,7 +9667,7 @@ impl Interpreter {
                                 }
                                 Err(err) => err,
                             };
-                            self.flush_lean(frame, shell);
+                            self.flush_raised(frame, shell, &err);
                             if *last != usize::MAX {
                                 *prev_pc = Some(*last);
                             }
@@ -10247,6 +10255,61 @@ impl Interpreter {
         act
     }
 
+    /// The error of a generator's run that left the quiet loop with `exit`,
+    /// unwound out of its body here when nothing looks at it (see
+    /// [`Self::unwind_gen_unseen`]; `bare`: it has no shell). `Err` gives
+    /// back any other exit.
+    #[inline]
+    fn raised_gen_unseen(
+        &mut self,
+        frame: &mut Frame,
+        exit: QuietExit,
+        bare: bool,
+        exc_depth: usize,
+    ) -> Result<RuntimeError, QuietExit> {
+        match exit {
+            QuietExit::Outcome {
+                stepped: Err(err),
+                cur_pc,
+            } if bare => self
+                .unwind_gen_unseen(frame, err, exc_depth)
+                .map_err(|err| QuietExit::Outcome {
+                    stepped: Err(err),
+                    cur_pc,
+                }),
+            exit => Err(exit),
+        }
+    }
+
+    /// The rest of a generator's run that left the quiet loop with `exit`,
+    /// in the general loop (which saves a suspended generator's handler
+    /// state, as the general prologue's twin epilogue does).
+    #[inline(never)]
+    fn finish_gen_run(
+        &mut self,
+        frame: &mut Frame,
+        exit: QuietExit,
+        shell: Option<Rc<crate::object::FrameShell>>,
+        exc_depth: usize,
+    ) -> Result<FrameOutcome, RuntimeError> {
+        let shell = match shell {
+            Some(shell) => shell,
+            None => {
+                self.flush_pending_callers();
+                let shell = self.push_frame_shell(frame);
+                if frame.shell_cache.is_none() {
+                    frame.shell_cache = Some(shell.clone());
+                }
+                shell
+            }
+        };
+        let pending = match exit {
+            QuietExit::Yield => None,
+            QuietExit::Outcome { stepped, cur_pc } => Some((stepped, cur_pc)),
+        };
+        self.run_activation(frame, shell, None, exc_depth, false, pending)
+    }
+
     /// Finish an inline generator resume that left the quiet loop with
     /// `exit` (the `generator_send_lean` epilogue): a yield parks the
     /// generator again, a return finishes it; anything else runs the
@@ -10274,28 +10337,13 @@ impl Interpreter {
                 },
                 None,
             ) => Ok(FrameOutcome::Returned(v)),
-            // Everything else finishes in the general loop (which saves a
-            // suspended generator's handler state, as the general
-            // prologue's twin epilogue does).
             (exit, shell) => {
-                let shell = match shell {
-                    Some(shell) => shell,
-                    None => {
-                        self.flush_pending_callers();
-                        let shell = self.push_frame_shell(frame);
-                        if frame.shell_cache.is_none() {
-                            frame.shell_cache = Some(shell.clone());
-                        }
-                        shell
-                    }
-                };
-                let pending = match exit {
-                    QuietExit::Yield => None,
-                    QuietExit::Outcome { stepped, cur_pc } => Some((stepped, cur_pc)),
-                };
-                stacker::maybe_grow(512 * 1024, 8 * 1024 * 1024, || {
-                    self.run_activation(frame, shell, None, exc_depth, false, pending)
-                })
+                match self.raised_gen_unseen(frame, exit, shell.is_none(), exc_depth) {
+                    Ok(err) => Err(err),
+                    Err(exit) => stacker::maybe_grow(512 * 1024, 8 * 1024 * 1024, || {
+                        self.finish_gen_run(frame, exit, shell, exc_depth)
+                    }),
+                }
             }
         };
         drop(done.guard.take());
@@ -10576,7 +10624,7 @@ impl Interpreter {
                 Ok(Object::None) => Ok(inst),
                 Ok(other) => Err(type_error(format!(
                     "__init__() should return None, not '{}'",
-                    other.type_name()
+                    other.type_name_owned()
                 ))),
                 Err(e) => Err(e),
             },
@@ -14988,7 +15036,7 @@ impl Interpreter {
             Object::None => Ok(inst),
             other => Err(type_error(format!(
                 "__init__() should return None, not '{}'",
-                other.type_name()
+                other.type_name_owned()
             ))),
         }
     }
@@ -22935,7 +22983,7 @@ impl Interpreter {
             Ok(Object::None) => Ok(inst),
             Ok(other) => Err(type_error(format!(
                 "__init__() should return None, not '{}'",
-                other.type_name()
+                other.type_name_owned()
             ))),
             Err(e) => Err(e),
         })
@@ -30609,9 +30657,11 @@ impl Interpreter {
                             if !data[lo..hi].iter().all(displaced_ok) {
                                 return None;
                             }
-                            for e in data.splice(lo..hi, items.iter().cloned()) {
-                                drop_hot(e);
+                            // (The last displaced item goes first.)
+                            for e in data[lo..hi].iter_mut().rev() {
+                                drop_hot(std::mem::replace(e, Object::None));
                             }
+                            data.splice(lo..hi, items.iter().cloned());
                         } else {
                             let (start, step, count) = strided_slice(n, sl)?;
                             let at = |k: usize| (start + k as i64 * step) as usize;
@@ -43459,7 +43509,7 @@ impl Interpreter {
             Ok(Object::None) => Ok(()),
             Ok(other) => Err(type_error(format!(
                 "__init__() should return None, not '{}'",
-                other.type_name()
+                other.type_name_owned()
             ))),
             Err(e) => Err(e),
         })
@@ -44085,7 +44135,7 @@ impl Interpreter {
                 Object::Bool(_) => Ok(r),
                 other => Err(type_error(format!(
                     "__bool__ should return bool, returned {}",
-                    other.type_name()
+                    other.type_name_owned()
                 ))),
             },
             ExtOne::Len => coerce_len_result(r).map(Object::Int),
@@ -54009,8 +54059,8 @@ impl Interpreter {
                             .get((frame.pc as usize).saturating_sub(1))
                             .copied()
                             .unwrap_or(0),
-                        self_slot.type_name(),
-                        callable.type_name(),
+                        self_slot.type_name_owned(),
+                        callable.type_name_owned(),
                     )));
                 }
                 // RFC 0060 — `MethodDescriptorNopGet` (test_call): its
@@ -54191,7 +54241,7 @@ impl Interpreter {
                     Some(other) => {
                         return Err(crate::error::type_error(format!(
                             "argument after ** must be a mapping, not {}",
-                            other.type_name()
+                            other.type_name_owned()
                         )))
                     }
                 };
@@ -55225,7 +55275,7 @@ impl Interpreter {
                                 return Err(type_error(format!(
                                     "{}.split must return a tuple, not {}",
                                     exc.type_name(),
-                                    other.type_name()
+                                    other.type_name_owned()
                                 )))
                             }
                         }
@@ -55317,7 +55367,7 @@ impl Interpreter {
                     other => {
                         return Err(RuntimeError::Internal(format!(
                             "PREP_RERAISE_STAR expects a list, got {}",
-                            other.type_name()
+                            other.type_name_owned()
                         )))
                     }
                 };
@@ -55438,7 +55488,7 @@ impl Interpreter {
                     other => {
                         return Err(type_error(format!(
                             "level must be int, not '{}'",
-                            other.type_name()
+                            other.type_name_owned()
                         )))
                     }
                 };
@@ -56149,7 +56199,7 @@ impl Interpreter {
                         let get = instance_method(&subject, "get").ok_or_else(|| {
                             crate::error::type_error(format!(
                                 "'{}' object has no attribute 'get'",
-                                subject.type_name()
+                                subject.type_name_owned()
                             ))
                         })?;
                         let sentinel = Object::new_tuple_array([Object::None]);
@@ -56523,6 +56573,121 @@ impl Interpreter {
         Some(matched)
     }
 
+    /// The clause that catches an exception of class `cls` without observing
+    /// it, when its handler isn't the first to get it or the clause isn't
+    /// its handler's first: the handler at `from` (whether its first clause
+    /// is known not to take it), and on through clauses that don't take it
+    /// and comprehensions' cleanups (left in `route`, to run). `None` for
+    /// any other way.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::clause_takes`]'s.
+    #[inline(never)]
+    unsafe fn blind_route(
+        &self,
+        frame: &Frame,
+        ext: &CodeConstObjects,
+        locals: *const Object,
+        from: (usize, bool),
+        cls: &crate::types::TypeObject,
+        route: &mut BlindRoute,
+    ) -> Option<(BlindHandler, usize)> {
+        let code: &CodeObject = &frame.code;
+        let all = handlings(code, ext);
+        let (mut idx, tested) = from;
+        let mut tested = usize::from(tested);
+        for _ in 0..8 {
+            let h = all.get(idx)?;
+            let from = std::mem::take(&mut tested);
+            for (c, blind) in h.clauses.iter().zip(&h.blind).skip(from) {
+                // SAFETY: per the caller.
+                if unsafe { self.clause_takes(frame, ext, locals, c.names, c.nnames, cls) }? {
+                    return Some(((*blind)?, idx));
+                }
+            }
+            let on = if let Some(bare) = h.blind.get(h.clauses.len()) {
+                return Some(((*bare)?, idx));
+            } else if h.miss != u32::MAX {
+                h.miss_again
+            } else {
+                *route.at.get_mut(route.n)? = idx as u32;
+                route.n += 1;
+                h.restore?.again
+            };
+            idx = code
+                .exception_table
+                .iter()
+                .position(|h| on >= h.start && on < h.end)?;
+        }
+        None
+    }
+
+    /// Whether the exception `err`, raised at `raise_pc` of `frame`, leaves
+    /// it with nothing run there: no handler covers the raise but ones
+    /// whose clauses don't take it, or PEP 479's (see [`handled_at`]). The
+    /// instruction whose line the frame stays at: `raise_pc`, or the end of
+    /// the last such clauses.
+    ///
+    /// # Safety
+    ///
+    /// `locals` are the running activation's (`frame`'s).
+    pub(crate) unsafe fn leaves_at(
+        &self,
+        frame: &Frame,
+        locals: *const Object,
+        raise_pc: u32,
+        err: Option<&RuntimeError>,
+    ) -> Option<u32> {
+        match err {
+            Some(RuntimeError::PyException(PyException {
+                instance: Object::Instance(inst),
+                ..
+            })) => {
+                // SAFETY: per the caller.
+                unsafe { self.leaves_from(frame, locals, raise_pc, inst) }
+            }
+            _ => (!handled_at(&frame.code, raise_pc, err)).then_some(raise_pc),
+        }
+    }
+
+    /// [`Self::leaves_at`] of the exception `inst`.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::leaves_at`]'s.
+    pub(crate) unsafe fn leaves_from(
+        &self,
+        frame: &Frame,
+        locals: *const Object,
+        mut pc: u32,
+        inst: &Rc<types::PyInstance>,
+    ) -> Option<u32> {
+        let code: &CodeObject = &frame.code;
+        let mut at = pc;
+        for _ in 0..8 {
+            let Some(idx) = code
+                .exception_table
+                .iter()
+                .position(|h| pc >= h.start && pc < h.end)
+            else {
+                return Some(at);
+            };
+            if passes_on(code, &code.exception_table[idx]) {
+                return (!stops_iteration(inst, code.is_async_generator)).then_some(at);
+            }
+            if !handlings(code, code_vm_ext(code)?).get(idx)?.out {
+                return None;
+            }
+            // SAFETY: per the caller; the class outlives its instance.
+            match unsafe { self.catching_clause(frame, locals, pc, inst.cls_raw()) } {
+                Some((_, Caught::Missed(first, again))) => (at, pc) = (first, again),
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// Where an exception of the class `cls` raised at `raise_pc` of
     /// `frame` goes on, and the handler that says so. `None` when none
     /// covers the raise, or it isn't known without running the handler's
@@ -56544,13 +56709,7 @@ impl Interpreter {
             .exception_table
             .iter()
             .position(|h| raise_pc >= h.start && raise_pc < h.end)?;
-        let all = ext.clauses.get_or_init(|| {
-            code.exception_table
-                .iter()
-                .map(|h| handling(code, h))
-                .collect()
-        });
-        let h = all.get(idx)?;
+        let h = handlings(code, ext).get(idx)?;
         for c in &h.clauses {
             // SAFETY: per the caller.
             if unsafe { self.clause_takes(frame, ext, locals, c.names, c.nnames, cls) }? {
@@ -56560,7 +56719,7 @@ impl Interpreter {
         let on = match h.tail {
             Some(tail) => Caught::Tail(tail),
             None if h.miss != u32::MAX => Caught::Missed(h.miss, h.miss_again),
-            None => return None,
+            None => Caught::Restore(h.restore?),
         };
         Some((code.exception_table[idx], on))
     }
@@ -56641,15 +56800,47 @@ impl Interpreter {
             .exception_table
             .iter()
             .position(|h| raise_pc >= h.start && raise_pc < h.end)?;
-        let blind = (*blind_handlers(code, ext).get(idx)?)?;
+        let blind = *blind_handlers(code, ext).get(idx)?;
+        let mut first = None;
+        if let Some(blind) = blind {
+            // SAFETY: per the caller.
+            if blind.nnames == 0
+                || unsafe { self.clause_takes(frame, ext, locals, blind.names, blind.nnames, cls) }?
+            {
+                first = Some(blind);
+            }
+        }
+        if first.is_none() && !handlings(code, ext).get(idx)?.past {
+            return None;
+        }
+        let mut route = BlindRoute::default();
+        let (blind, idx) = match first {
+            Some(blind) => (blind, idx),
+            // SAFETY: per the caller.
+            None => unsafe {
+                self.blind_route(frame, ext, locals, (idx, blind.is_some()), cls, &mut route)
+            }?,
+        };
         let depth = code.exception_table[idx].depth as usize;
         if len < depth {
             return None;
         }
-        if blind.nnames != 0 {
-            // SAFETY: per the caller.
-            if !unsafe { self.clause_takes(frame, ext, locals, blind.names, blind.nnames, cls) }? {
-                return None;
+        if route.n > 0 {
+            // (What the cleanups on the way put back the body doesn't see.)
+            let body = &code.instructions[blind.body as usize..blind.pop as usize];
+            let mut at = len;
+            for &k in route.cleanups() {
+                let restore = handlings(code, ext)[k as usize].restore?;
+                let d = code.exception_table[k as usize].depth as usize;
+                if at < d
+                    || d < depth + restore.taken()
+                    || body.iter().any(|ins| restore.touches(*ins))
+                    || restore.acts.iter().any(|a| a.1 == blind.bound && a.0 != 0)
+                        && blind.bound != u32::MAX
+                {
+                    return None;
+                }
+                at = d - restore.taken();
             }
         }
         // A name the clause binds the exception to is unbound again at its
@@ -56664,17 +56855,19 @@ impl Interpreter {
         let consts: &[Object] = &ext.objects;
         // SAFETY: the caller's contract; the analysis read the locals the
         // short form names off this code.
-        if unsafe {
-            blind_short(
-                &blind,
-                frame.exc.as_deref_mut(),
-                locals,
-                consts,
-                stack,
-                depth,
-                len,
-            )
-        } {
+        if route.n == 0
+            && unsafe {
+                blind_short(
+                    &blind,
+                    frame.exc.as_deref_mut(),
+                    locals,
+                    consts,
+                    stack,
+                    depth,
+                    len,
+                )
+            }
+        {
             return Some((depth, blind.end));
         }
         let body = &code.instructions[blind.body as usize..blind.pop as usize];
@@ -56691,6 +56884,22 @@ impl Interpreter {
         };
         if peak > cap {
             return None;
+        }
+        // The cleanups on the way, each from its own depth.
+        let mut len = len;
+        for &k in route.cleanups() {
+            let Some(restore) = handlings(code, ext)[k as usize].restore else {
+                continue;
+            };
+            let d = code.exception_table[k as usize].depth as usize;
+            // SAFETY: the caller's contract; the depths were checked above.
+            unsafe {
+                for i in (d..len).rev() {
+                    drop(stack.add(i).read());
+                }
+                restore.run(locals, stack, d, drop);
+            }
+            len = d - restore.taken();
         }
         // The raise's unwind to the handler's depth, then the body over
         // the slot the previous exception would have taken.
@@ -56847,6 +57056,9 @@ impl Interpreter {
                 }
             }
         }
+        if self.leaves_gen_unseen(frame, &err).is_some() {
+            return Err(err);
+        }
         self.quiet_catch_seen(frame, shell, err)
     }
 
@@ -56952,14 +57164,19 @@ impl Interpreter {
     /// shell that stands for it as a departed one's does (see
     /// `FrameShell::depart`), holding its code, namespaces and locals
     /// storage. `frame` takes fresh storage, empty. The shell's caller
-    /// link is the caller's to set.
+    /// link is the caller's to set. `at` is where its line stays (see
+    /// [`Self::leaves_at`]); a re-raise's is where it was first raised (PEP
+    /// 626).
     pub(crate) fn unwind_unseen(
         &mut self,
         frame: &mut Frame,
         exc: &mut PyException,
         raise_pc: u32,
+        at: u32,
     ) -> Rc<crate::object::FrameShell> {
         use crate::object::FrameSlot;
+        let first = frame.exc.as_mut().and_then(|e| e.pending_lasti.take());
+        let at = first.filter(|_| at == raise_pc).unwrap_or(at);
         self.chain_fresh_exception(exc);
         let lineno = frame
             .code
@@ -56998,7 +57215,7 @@ impl Interpreter {
                 m.class_namespace_obj = frame.class_namespace_obj().cloned();
                 m.is_gen = false;
                 *m.gen_owner.get_mut() = frame.gen_owner.weak();
-                m.lasti = std::sync::atomic::AtomicU32::new(raise_pc);
+                m.lasti = std::sync::atomic::AtomicU32::new(at);
                 m.has_materialized = std::sync::atomic::AtomicBool::new(false);
                 *m.materialized.get_mut() = None;
                 pooled.expect("checked above")
@@ -57014,7 +57231,7 @@ impl Interpreter {
                 class_namespace_obj: frame.class_namespace_obj().cloned(),
                 is_gen: false,
                 gen_owner: RefCell::new(frame.gen_owner.weak()),
-                lasti: std::sync::atomic::AtomicU32::new(raise_pc),
+                lasti: std::sync::atomic::AtomicU32::new(at),
                 has_materialized: std::sync::atomic::AtomicBool::new(false),
                 materialized: RefCell::new(None),
                 tb_refs: std::sync::atomic::AtomicU32::new(0),
@@ -57032,6 +57249,77 @@ impl Interpreter {
             );
         }
         shell
+    }
+
+    /// Whether `err`, raised by the instruction before `frame.pc`, leaves
+    /// the generator or coroutine body `frame` with nothing there to handle
+    /// it or to see it go: no handler but PEP 479's, which sends it on as
+    /// it came, nothing observing frames, and no frame object or shell (one
+    /// holds the locals) that looked at the body. Where its line stays, as
+    /// [`Self::leaves_at`] has it.
+    pub(crate) fn leaves_gen_unseen(&self, frame: &Frame, err: &RuntimeError) -> Option<u32> {
+        let code = &frame.code;
+        let unseen = (code.is_generator || code.is_coroutine || code.is_async_generator)
+            && frame.pc != 0
+            && frame.py_frame.is_none()
+            && !frame.locals.is_shared()
+            && matches!(err, RuntimeError::PyException(e) if !e.suppress_tb_once)
+            && crate::hot_gates::loop_gen() & u64::from(crate::hot_gates::THREADS_FREE) == 0
+            && !crate::trace::any_observers_active()
+            && !monitor::unwinds();
+        if !unseen {
+            return None;
+        }
+        let RuntimeError::PyException(PyException {
+            instance: Object::Instance(inst),
+            ..
+        }) = err
+        else {
+            return None;
+        };
+        // (A bare raise's too, which no handler is there to replace.)
+        if stops_iteration(inst, true) {
+            return None;
+        }
+        // SAFETY: the frame's own locals, which a run of it holds in place.
+        unsafe { self.leaves_from(frame, frame.locals.slots().as_ptr(), frame.pc - 1, inst) }
+    }
+
+    /// The unwinding of a body that [`Self::leaves_gen_unseen`] lets `err`
+    /// out of: the traceback's entry and the departed shell behind it, with
+    /// no frame object and no run of the handler. `exc_depth` is the
+    /// handled exceptions' depth as the run began. `Err` gives `err` back
+    /// untouched.
+    pub(crate) fn unwind_gen_unseen(
+        &mut self,
+        frame: &mut Frame,
+        err: RuntimeError,
+        exc_depth: usize,
+    ) -> Result<RuntimeError, RuntimeError> {
+        if self.exc_info_len() != exc_depth {
+            return Err(err);
+        }
+        let Some(at) = self.leaves_gen_unseen(frame, &err) else {
+            return Err(err);
+        };
+        let RuntimeError::PyException(mut exc) = err else {
+            return Err(err);
+        };
+        let shell = self.unwind_unseen(frame, &mut exc, frame.pc - 1, at);
+        // (A generator's frame that is over has no caller.)
+        shell.depart(None);
+        Ok(RuntimeError::PyException(exc))
+    }
+
+    /// The quiet loop's flush before it hands back a raise (the raise path
+    /// drops the staged operands wholesale: see the `CALL` arm of `step`),
+    /// which a body that nothing looks at goes without (see
+    /// [`Self::unwind_gen_unseen`]).
+    #[inline]
+    fn flush_raised(&mut self, frame: &mut Frame, shell: &mut QuietShell<'_>, err: &RuntimeError) {
+        if self.leaves_gen_unseen(frame, err).is_none() {
+            self.flush_lean(frame, shell);
+        }
     }
 
     /// The shell of the running activation `frame`, when it is the spine's
@@ -57054,6 +57342,10 @@ impl Interpreter {
     #[inline(never)]
     pub(crate) fn resolve_back_for(&mut self, act: &mut InlineAct) {
         let Some((departed, call_pc)) = act.back_for.take() else {
+            return;
+        };
+        // (It went with its exception.)
+        let Some(departed) = departed.upgrade() else {
             return;
         };
         if act.act.shell.is_none() {
@@ -57632,7 +57924,7 @@ impl Interpreter {
                 "calling <class '{}'> should have returned an instance of BaseException, \
                  not <class '{}'>",
                 t.qualified_display_name(),
-                inst.type_name()
+                inst.type_name_owned()
             )));
         }
         Ok(inst)
@@ -57668,7 +57960,7 @@ impl Interpreter {
             other => {
                 return Err(type_error(format!(
                     "exceptions must derive from BaseException, not '{}'",
-                    other.type_name()
+                    other.type_name_owned()
                 )));
             }
         };
@@ -57905,7 +58197,7 @@ impl Interpreter {
             if !subscriptable {
                 return Err(type_error(format!(
                     "'{}' object is not subscriptable",
-                    bobj.type_name()
+                    bobj.type_name_owned()
                 )));
             }
             let g = frame.globals.clone();
@@ -58068,7 +58360,7 @@ impl Interpreter {
                 if !matches!(result, Object::Dict(_)) {
                     return Err(type_error(format!(
                         "__annotate__ returned non-dict of type '{}'",
-                        result.type_name()
+                        result.type_name_owned()
                     )));
                 }
                 result
@@ -59503,7 +59795,7 @@ impl Interpreter {
                         _ => {
                             return Err(type_error(format!(
                                 "cannot pickle '{}' object",
-                                obj.type_name()
+                                obj.type_name_owned()
                             )))
                         }
                     };
@@ -59783,7 +60075,7 @@ impl Interpreter {
                             }
                             return Err(attribute_error(format!(
                                 "'{}' object has no attribute '{name}'",
-                                obj.type_name()
+                                obj.type_name_owned()
                             )));
                         }
                         _ => {}
@@ -62554,7 +62846,7 @@ impl Interpreter {
                         }
                         return Err(type_error(format!(
                             "__str__ returned non-string (type {})",
-                            r.type_name()
+                            r.type_name_owned()
                         )));
                     }
                     instance_method(v, "__str__").map(Err)
@@ -62570,7 +62862,7 @@ impl Interpreter {
                 }
                 return Err(type_error(format!(
                     "__str__ returned non-string (type {})",
-                    r.type_name()
+                    r.type_name_owned()
                 )));
             }
             // A `str` subclass without an override hands back its payload
@@ -62601,7 +62893,7 @@ impl Interpreter {
                     // (`object.__str__`'s own check, as CPython words it.)
                     return Err(type_error(format!(
                         "__str__ returned non-string (type {})",
-                        r.type_name()
+                        r.type_name_owned()
                     )));
                 }
             }
@@ -63006,7 +63298,7 @@ impl Interpreter {
                     }
                     other => Err(type_error(format!(
                         "__format__ must return a str, not {}",
-                        other.type_name()
+                        other.type_name_owned()
                     ))),
                 };
             }
@@ -63135,7 +63427,7 @@ impl Interpreter {
                         }
                         return Err(type_error(format!(
                             "__repr__ returned non-string (type {})",
-                            r.type_name()
+                            r.type_name_owned()
                         )));
                     }
                     instance_method(v, "__repr__").map(Err)
@@ -63151,7 +63443,7 @@ impl Interpreter {
                 }
                 return Err(type_error(format!(
                     "__repr__ returned non-string (type {})",
-                    r.type_name()
+                    r.type_name_owned()
                 )));
             }
         }
@@ -64237,7 +64529,7 @@ impl Interpreter {
                     Object::Bool(b) => Ok(b),
                     other => Err(type_error(format!(
                         "__bool__ should return bool, returned {}",
-                        other.type_name()
+                        other.type_name_owned()
                     ))),
                 };
             }
@@ -64260,7 +64552,7 @@ impl Interpreter {
                     Object::Bool(b) => Ok(b),
                     other => Err(type_error(format!(
                         "__bool__ should return bool, returned {}",
-                        other.type_name()
+                        other.type_name_owned()
                     ))),
                 };
             }
@@ -64423,7 +64715,7 @@ impl Interpreter {
                 }
                 Err(type_error(format!(
                     "int() argument must be a string, a bytes-like object or a real number, not '{}'",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         }
@@ -64569,7 +64861,7 @@ impl Interpreter {
                 }
                 Err(type_error(format!(
                     "float() argument must be a string or a real number, not '{}'",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         }
@@ -64619,7 +64911,7 @@ impl Interpreter {
             // rejected outright.
             return Err(crate::error::type_error(format!(
                 "__buffer__ returned non-memoryview object of type '{}'",
-                view.type_name()
+                view.type_name_owned()
             )));
         };
         if v.released.get() || v.restricted.get() {
@@ -66387,7 +66679,7 @@ impl Interpreter {
                             {
                                 return Err(type_error(format!(
                                     "__length_hint__ must be an integer, not {}",
-                                    other.type_name()
+                                    other.type_name_owned()
                                 )));
                             }
                             Ok(_) => {}
@@ -68492,7 +68784,7 @@ impl Interpreter {
                 None if args.len() >= 3 => Ok(args[2].clone()),
                 None => Err(crate::error::attribute_error(format!(
                     "'{}' object has no attribute '{}'",
-                    args[0].type_name(),
+                    args[0].type_name_owned(),
                     name
                 ))),
             };
@@ -69693,7 +69985,7 @@ impl Interpreter {
             }
             return Err(type_error(format!(
                 "'{}' object is not reversible",
-                obj.type_name()
+                obj.type_name_owned()
             )));
         }
         // Generators, iterators and sets aren't reversible; everything
@@ -70163,12 +70455,12 @@ impl Interpreter {
                 Some(Object::WStr(cps)) => Ok(crate::builtins::bridge_encode_cps(cps)),
                 _ => Err(type_error(format!(
                     "{dunder} returned non-string (type {})",
-                    r.type_name()
+                    r.type_name_owned()
                 ))),
             },
             other => Err(type_error(format!(
                 "{dunder} returned non-string (type {})",
-                other.type_name()
+                other.type_name_owned()
             ))),
         }
     }
@@ -70304,7 +70596,7 @@ impl Interpreter {
             Some(method) => self.call(&method, &[], &[], &globals),
             None => Err(type_error(format!(
                 "bad operand type for {name}: '{}'",
-                o.type_name()
+                o.type_name_owned()
             ))),
         }
     }
@@ -70415,7 +70707,7 @@ impl Interpreter {
             Object::Long(b) => Ok(crate::object::py_hash_long_bigint(&b)),
             other => Err(type_error(format!(
                 "__hash__ method should return an integer, not '{}'",
-                other.type_name()
+                other.type_name_owned()
             ))),
         }
     }
@@ -73405,7 +73697,7 @@ impl Interpreter {
             other => {
                 return Err(type_error(format!(
                     "send() requires a generator/coroutine, got '{}'",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         };
@@ -73934,7 +74226,7 @@ impl Interpreter {
                 return Err(type_error(format!(
                     "exceptions must be classes or instances deriving from \
                      BaseException, not {}",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         };
@@ -75395,27 +75687,15 @@ impl Interpreter {
                         },
                         None,
                     ) => Ok(FrameOutcome::Returned(v)),
-                    // Everything else finishes in the general loop (which
-                    // saves a suspended generator's handler state, as the
-                    // general prologue's twin epilogue does).
-                    (exit, shell) => {
-                        let shell = match shell {
-                            Some(shell) => shell,
-                            None => {
-                                self.flush_pending_callers();
-                                let shell = self.push_frame_shell(frame);
-                                if frame.shell_cache.is_none() {
-                                    frame.shell_cache = Some(shell.clone());
-                                }
-                                shell
-                            }
-                        };
-                        let pending = match exit {
-                            QuietExit::Yield => None,
-                            QuietExit::Outcome { stepped, cur_pc } => Some((stepped, cur_pc)),
-                        };
-                        self.run_activation(frame, shell, None, exc_depth_on_entry, false, pending)
-                    }
+                    (exit, shell) => match self.raised_gen_unseen(
+                        frame,
+                        exit,
+                        shell.is_none(),
+                        exc_depth_on_entry,
+                    ) {
+                        Ok(err) => Err(err),
+                        Err(exit) => self.finish_gen_run(frame, exit, shell, exc_depth_on_entry),
+                    },
                 }
             }
         };
@@ -76106,7 +76386,7 @@ impl Interpreter {
                             other => {
                                 return Err(type_error(format!(
                                     "__match_args__ elements must be strings (got {})",
-                                    other.type_name()
+                                    other.type_name_owned()
                                 )))
                             }
                         }
@@ -76117,7 +76397,7 @@ impl Interpreter {
                     return Err(type_error(format!(
                         "{}.__match_args__ must be a tuple (got {})",
                         ty.name,
-                        other.type_name()
+                        other.type_name_owned()
                     )))
                 }
                 None => Vec::new(),
@@ -76459,21 +76739,23 @@ impl Interpreter {
                 } {
                     let mut data = items.borrow_mut();
                     if n <= 0 {
-                        data.clear();
-                    } else {
-                        let unit = data.len();
-                        let times = checked_repeat_count(unit, n, "list")?;
-                        // Reserve up front so `lst *= huge` raises `MemoryError`
-                        // rather than OOM-growing the list one copy at a time
-                        // (the non-in-place `lst * n` path already guards this).
-                        let extra = unit.saturating_mul(times.saturating_sub(1));
-                        if data.try_reserve_exact(extra).is_err() {
-                            return Err(crate::error::memory_error(""));
-                        }
-                        let original = data.clone();
-                        for _ in 1..n {
-                            data.extend_from_slice(&original);
-                        }
+                        let evicted = std::mem::take(&mut *data);
+                        drop(data);
+                        release_last_first(evicted);
+                        return Ok(a.clone());
+                    }
+                    let unit = data.len();
+                    let times = checked_repeat_count(unit, n, "list")?;
+                    // Reserve up front so `lst *= huge` raises `MemoryError`
+                    // rather than OOM-growing the list one copy at a time
+                    // (the non-in-place `lst * n` path already guards this).
+                    let extra = unit.saturating_mul(times.saturating_sub(1));
+                    if data.try_reserve_exact(extra).is_err() {
+                        return Err(crate::error::memory_error(""));
+                    }
+                    let original = data.clone();
+                    for _ in 1..n {
+                        data.extend_from_slice(&original);
                     }
                     drop(data);
                     return Ok(a.clone());
@@ -76697,9 +76979,9 @@ impl Interpreter {
         if tsdbg() {
             eprintln!(
                 "[TSDBG] vm dispatch_binary_op {op:?} a={} ({:?}) b={} ({:?})",
-                a.type_name(),
+                a.type_name_owned(),
                 std::mem::discriminant(a),
-                b.type_name(),
+                b.type_name_owned(),
                 std::mem::discriminant(b)
             );
         }
@@ -81316,7 +81598,7 @@ impl Interpreter {
                 return Err(type_error(format!(
                     "can only assign string to {}.__qualname__, not '{}'",
                     ty.name,
-                    value.type_name()
+                    value.type_name_owned()
                 )));
             };
             *ty.qualname.borrow_mut() = Some(s.to_string());
@@ -81720,7 +82002,7 @@ impl Interpreter {
                     let Object::Type(new_cls) = &value else {
                         return Err(type_error(format!(
                             "__class__ must be set to a class, not '{}' object",
-                            value.type_name()
+                            value.type_name_owned()
                         )));
                     };
                     crate::stdlib::sys::audit_event(
@@ -81868,7 +82150,7 @@ impl Interpreter {
                         let Object::Dict(d) = value else {
                             return Err(type_error(format!(
                                 "__dict__ must be set to a dictionary, not a '{}'",
-                                value.type_name()
+                                value.type_name_owned()
                             )));
                         };
                         *f.attrs.borrow_mut() = Some(d);
@@ -82008,7 +82290,7 @@ impl Interpreter {
                         other => {
                             return Err(type_error(format!(
                                 "expected traceback, got {}",
-                                other.type_name()
+                                other.type_name_owned()
                             )))
                         }
                     }
@@ -82067,7 +82349,7 @@ impl Interpreter {
                             Err(attribute_error(format!(
                                 "attribute '{}' of '{}' objects is not writable",
                                 name,
-                                obj.type_name()
+                                obj.type_name_owned()
                             )))
                         } else {
                             Err(attribute_error(format!(
@@ -82096,7 +82378,7 @@ impl Interpreter {
                 // instance-dict shadow (test_fileio `testAttributes`).
                 "mode" | "closed" | "closefd" => Err(attribute_error(format!(
                     "attribute '{name}' of '{}' objects is not writable",
-                    obj.type_name()
+                    obj.type_name_owned()
                 ))),
                 // CPython's file objects carry a `__dict__`, so user code can
                 // assign arbitrary attributes (and monkeypatch methods) on a
@@ -82148,7 +82430,7 @@ impl Interpreter {
                 if !matches!(value, Object::Type(_)) {
                     return Err(type_error(format!(
                         "__class__ must be set to a class, not '{}' object",
-                        value.type_name()
+                        value.type_name_owned()
                     )));
                 }
                 Err(type_error(
@@ -82423,7 +82705,7 @@ impl Interpreter {
             let Object::Type(new_cls) = &value else {
                 return Err(type_error(format!(
                     "__class__ must be set to a class, not '{}' object",
-                    value.type_name()
+                    value.type_name_owned()
                 )));
             };
             // PEP 578: `object_set_class` audits before the layout checks.
@@ -82492,14 +82774,14 @@ impl Interpreter {
                     _ => {
                         return Err(type_error(format!(
                             "__dict__ must be set to a dictionary, not a '{}'",
-                            value.type_name()
+                            value.type_name_owned()
                         )))
                     }
                 },
                 _ => {
                     return Err(type_error(format!(
                         "__dict__ must be set to a dictionary, not a '{}'",
-                        value.type_name()
+                        value.type_name_owned()
                     )))
                 }
             };
@@ -84055,7 +84337,7 @@ impl Interpreter {
                         .map_err(|_| {
                             type_error(format!(
                                 "a bytes-like object is required, not '{}'",
-                                other.type_name()
+                                other.type_name_owned()
                             ))
                         })?
                         .into(),
@@ -84213,7 +84495,7 @@ impl Interpreter {
                 }
                 Err(type_error(format!(
                     "memoryview: invalid slice key: {}",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
             // A list *does* support assignment; a bad index type is the
@@ -84382,7 +84664,7 @@ impl Interpreter {
         let Some(name) = crate::attr_name_of(&args[1]) else {
             return Err(type_error(format!(
                 "attribute name must be string, not '{}'",
-                args[1].type_name()
+                args[1].type_name_owned()
             )));
         };
         if let Some(d) = crate::builtins::wstr_name_dict(&args[1], &args[0]) {
@@ -84403,7 +84685,7 @@ impl Interpreter {
         let Some(name) = crate::attr_name_of(&args[1]) else {
             return Err(type_error(format!(
                 "attribute name must be string, not '{}'",
-                args[1].type_name()
+                args[1].type_name_owned()
             )));
         };
         if let Some(d) = crate::builtins::wstr_name_dict(&args[1], &args[0]) {
@@ -84606,7 +84888,7 @@ impl Interpreter {
                                 }
                                 other => Err(type_error(format!(
                                     "__anext__ requires an async_generator, got '{}'",
-                                    other.type_name()
+                                    other.type_name_owned()
                                 ))),
                             },
                             ".u.agen_send" => {
@@ -84856,7 +85138,7 @@ impl Interpreter {
                                     if b.as_bytes_view().is_none() {
                                         return Err(type_error(format!(
                                             "__bytes__ returned non-bytes (type {})",
-                                            b.type_name()
+                                            b.type_name_owned()
                                         )));
                                     }
                                     let mut new_args = args.to_vec();
@@ -84923,7 +85205,7 @@ impl Interpreter {
                             other => {
                                 return Err(type_error(format!(
                                     "attribute name must be string, not '{}'",
-                                    other.type_name()
+                                    other.type_name_owned()
                                 )))
                             }
                         };
@@ -85242,7 +85524,7 @@ impl Interpreter {
                             Some(other) => {
                                 return Err(type_error(format!(
                                     "'{}' object cannot be interpreted as an integer",
-                                    other.type_name()
+                                    other.type_name_owned()
                                 )));
                             }
                         };
@@ -85787,7 +86069,7 @@ impl Interpreter {
                                 let name = if matches!(other, Object::None) {
                                     "None".to_owned()
                                 } else {
-                                    other.type_name().to_string()
+                                    other.type_name_owned()
                                 };
                                 return Err(type_error(format!(
                                     "format() argument 2 must be str, not {name}"
@@ -85930,7 +86212,7 @@ impl Interpreter {
                             other => {
                                 return Err(type_error(format!(
                                     "__anext__ requires an async_generator, got '{}'",
-                                    other.type_name()
+                                    other.type_name_owned()
                                 )))
                             }
                         },
@@ -86047,7 +86329,7 @@ impl Interpreter {
                                     Some(other) => {
                                         return Err(type_error(format!(
                                             "attribute name must be string, not '{}'",
-                                            other.type_name()
+                                            other.type_name_owned()
                                         )))
                                     }
                                     None => return Err(type_error(
@@ -86231,14 +86513,6 @@ impl Interpreter {
                     let bound = bind_method(&Object::Instance(inst.clone()), m);
                     self.call(&bound, args, kwargs, outer_globals)
                 } else {
-                    if std::env::var_os("WEAVEPY_TRACE_NOTCALL").is_some() {
-                        eprintln!(
-                            "[NOTCALL] instance of {} nargs={}\n{}",
-                            inst.cls().name,
-                            args.len(),
-                            std::backtrace::Backtrace::force_capture()
-                        );
-                    }
                     Err(type_error(format!(
                         "'{}' object is not callable",
                         inst.cls().error_tp_name()
@@ -86286,20 +86560,10 @@ impl Interpreter {
                 Self::finish_genexp(callable, args[0].clone());
                 Ok(callable.clone())
             }
-            _ => {
-                if std::env::var_os("WEAVEPY_TRACE_NOTCALL").is_some() {
-                    eprintln!(
-                        "[NOTCALL] catch-all {} nargs={}\n{}",
-                        callable.type_name(),
-                        args.len(),
-                        std::backtrace::Backtrace::force_capture()
-                    );
-                }
-                Err(type_error(format!(
-                    "'{}' object is not callable",
-                    callable.type_name()
-                )))
-            }
+            _ => Err(type_error(format!(
+                "'{}' object is not callable",
+                callable.type_name_owned()
+            ))),
         }
     }
 
@@ -86643,7 +86907,7 @@ impl Interpreter {
             other => {
                 return Err(type_error(format!(
                     "function() argument 'code' must be code, not {}",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         };
@@ -86672,7 +86936,7 @@ impl Interpreter {
             other => {
                 return Err(type_error(format!(
                     "function() argument 'globals' must be dict, not {}",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         };
@@ -86682,7 +86946,7 @@ impl Interpreter {
             Some(other) => {
                 return Err(type_error(format!(
                     "function() argument 'name' must be str or None, not {}",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         };
@@ -86733,7 +86997,7 @@ impl Interpreter {
         if let Some(other) = closure.iter().find(|c| !matches!(c, Object::Cell(_))) {
             return Err(type_error(format!(
                 "arg 5 (closure) expected cell, found {}",
-                other.type_name()
+                other.type_name_owned()
             )));
         }
         // Resolve `func_builtins` from the supplied globals now
@@ -87003,7 +87267,7 @@ impl Interpreter {
             return Err(type_error(format!(
                 "{}.__prepare__() must return a mapping, not {}",
                 metaclass.name,
-                result.type_name()
+                result.type_name_owned()
             )));
         }
         // An *empty* plain dict means there's nothing to observe — keep the
@@ -87625,7 +87889,7 @@ impl Interpreter {
                     return Err(type_error(format!(
                         "{}.__prepare__() must return a mapping, not {}",
                         meta_name,
-                        result.type_name()
+                        result.type_name_owned()
                     )));
                 }
                 match &result {
@@ -87930,7 +88194,7 @@ impl Interpreter {
             if !matches!(q, Object::Str(_) | Object::WStr(_)) {
                 return Err(type_error(format!(
                     "type __qualname__ must be a str, not {}",
-                    q.type_name()
+                    q.type_name_owned()
                 )));
             }
         }
@@ -88218,7 +88482,7 @@ impl Interpreter {
                             return Err(type_error(format!(
                                 "{}.__bases__ must be tuple of classes, not '{}'",
                                 ty.name,
-                                other.type_name()
+                                other.type_name_owned()
                             )))
                         }
                     }
@@ -88235,7 +88499,7 @@ impl Interpreter {
                 return Err(type_error(format!(
                     "can only assign tuple to {}.__bases__, not {}",
                     ty.name,
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         };
@@ -88445,7 +88709,10 @@ impl Interpreter {
                 _ if slot_str(&slots).is_some() => vec![slot_str(&slots).unwrap()],
                 other => {
                     let mut it = other.make_iter().map_err(|_| {
-                        type_error(format!("'{}' object is not iterable", other.type_name()))
+                        type_error(format!(
+                            "'{}' object is not iterable",
+                            other.type_name_owned()
+                        ))
                     })?;
                     let mut out = Vec::new();
                     while let Some(v) = it.next_value() {
@@ -90152,7 +90419,7 @@ impl Interpreter {
                     if !matches!(result, Object::None) {
                         return Err(type_error(format!(
                             "__init__() should return None, not '{}'",
-                            result.type_name()
+                            result.type_name_owned()
                         )));
                     }
                 }
@@ -90273,14 +90540,14 @@ impl Interpreter {
                         other => {
                             return Err(type_error(format!(
                                 "expected traceback object or None, got '{}'",
-                                other.type_name()
+                                other.type_name_owned()
                             )))
                         }
                     };
                     let Object::Frame(frame) = &args[1] else {
                         return Err(type_error(format!(
                             "TracebackType() argument 'tb_frame' must be frame, not {}",
-                            args[1].type_name()
+                            args[1].type_name_owned()
                         )));
                     };
                     let (Object::Int(lasti), Object::Int(lineno)) = (&args[2], &args[3]) else {
@@ -90824,7 +91091,7 @@ impl Interpreter {
                         if !matches!(result, Object::None) {
                             return Err(type_error(format!(
                                 "__init__() should return None, not '{}'",
-                                result.type_name()
+                                result.type_name_owned()
                             )));
                         }
                         return Ok(instance);
@@ -90846,7 +91113,7 @@ impl Interpreter {
                         if !matches!(result, Object::None) {
                             return Err(type_error(format!(
                                 "__init__() should return None, not '{}'",
-                                result.type_name()
+                                result.type_name_owned()
                             )));
                         }
                         return Ok(instance);
@@ -90916,7 +91183,7 @@ impl Interpreter {
                 if !matches!(result, Object::None) {
                     return Err(type_error(format!(
                         "__init__() should return None, not '{}'",
-                        result.type_name()
+                        result.type_name_owned()
                     )));
                 }
             } else if !args.is_empty() || !kwargs.is_empty() {
@@ -96177,7 +96444,7 @@ impl Interpreter {
             Some(other) => {
                 return Err(type_error(format!(
                     "INTRINSIC_TYPEALIAS type-params must be a tuple, not '{}'",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         };
@@ -96222,7 +96489,7 @@ impl Interpreter {
                     other => {
                         return Err(RuntimeError::Internal(format!(
                             "INTRINSIC_SUBSCRIPT_GENERIC expects a tuple, got {}",
-                            other.type_name()
+                            other.type_name_owned()
                         )))
                     }
                 };
@@ -96236,7 +96503,7 @@ impl Interpreter {
                     other => {
                         return Err(RuntimeError::Internal(format!(
                             "INTRINSIC_TYPEALIAS expects a 3-tuple, got {}",
-                            other.type_name()
+                            other.type_name_owned()
                         )))
                     }
                 };
@@ -96760,7 +97027,7 @@ impl Interpreter {
         let Some(helper) = self.module_attr("_typing", "_weavepy_ga_subs_parameters") else {
             return Err(type_error(format!(
                 "'{}' object is not subscriptable",
-                un.type_name()
+                un.type_name_owned()
             )));
         };
         let g = self.builtins.clone();
@@ -96971,7 +97238,7 @@ impl Interpreter {
                 other => other.as_i64().ok_or_else(|| {
                     type_error(format!(
                         "'{}' object cannot be interpreted as an integer",
-                        other.type_name()
+                        other.type_name_owned()
                     ))
                 }),
             },
@@ -97832,7 +98099,7 @@ impl Interpreter {
             Some(other) => {
                 return Err(type_error(format!(
                     "compile() argument 'mode' must be str, not {}",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
             None => {
@@ -97862,14 +98129,14 @@ impl Interpreter {
                         r => {
                             return Err(type_error(format!(
                                 "__index__ returned non-int (type {})",
-                                r.type_name()
+                                r.type_name_owned()
                             )))
                         }
                     },
                     None => {
                         return Err(type_error(format!(
                             "compile() argument 'flags' must be int, not {}",
-                            other.type_name()
+                            other.type_name_owned()
                         )))
                     }
                 }
@@ -97899,14 +98166,14 @@ impl Interpreter {
                         r => {
                             return Err(type_error(format!(
                                 "__index__ returned non-int (type {})",
-                                r.type_name()
+                                r.type_name_owned()
                             )))
                         }
                     },
                     None => {
                         return Err(type_error(format!(
                             "compile() argument 'optimize' must be int, not {}",
-                            other.type_name()
+                            other.type_name_owned()
                         )))
                     }
                 }
@@ -100867,7 +101134,7 @@ impl Interpreter {
             },
             other => Err(type_error(format!(
                 "IMPORT_FROM on non-module: '{}'",
-                other.type_name()
+                other.type_name_owned()
             ))),
         }
     }
@@ -100907,7 +101174,7 @@ impl Interpreter {
             other => {
                 return Err(type_error(format!(
                     "IMPORT_STAR on non-module: '{}'",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         };
@@ -100928,7 +101195,7 @@ impl Interpreter {
                         other => Err(type_error(format!(
                             "Item in {}.__all__ must be str, not {}",
                             mod_display,
-                            other.type_name()
+                            other.type_name_owned()
                         ))),
                     })
                     .collect()
@@ -100985,7 +101252,7 @@ impl Interpreter {
                     return Err(type_error(format!(
                         "Key in {}.__dict__ must be str, not {}",
                         mod_display,
-                        other.type_name()
+                        other.type_name_owned()
                     )))
                 }
             };
@@ -101751,7 +102018,7 @@ fn compile_filename_arg(interp: &mut Interpreter, obj: &Object) -> Result<String
     let reject = |o: &Object| {
         type_error(format!(
             "compile() argument 'filename' must be str, bytes or os.PathLike, not {}",
-            o.type_name()
+            o.type_name_owned()
         ))
     };
     match obj {
@@ -101772,7 +102039,7 @@ fn compile_filename_arg(interp: &mut Interpreter, obj: &Object) -> Result<String
                 Object::Bytes(b) => Ok(String::from_utf8_lossy(&b).into_owned()),
                 other => Err(type_error(format!(
                     "expected __fspath__() to return str or bytes, not {}",
-                    other.type_name()
+                    other.type_name_owned()
                 ))),
             }
         }
@@ -102858,7 +103125,7 @@ fn current_package(
         Some(o) if !matches!(o, Object::None) => {
             return Err(type_error(format!(
                 "__package__ not set to a string (got {})",
-                o.type_name()
+                o.type_name_owned()
             )))
         }
         _ => {}
@@ -102957,9 +103224,17 @@ fn resolve_slice_ints(s: &PySlice) -> Result<PySlice, RuntimeError> {
     })
 }
 
+/// The items that left a list, released as a list's own end releases them:
+/// the last first.
+pub(crate) fn release_last_first(items: Vec<Object>) {
+    for v in items.into_iter().rev() {
+        drop(v);
+    }
+}
+
 /// `xs[a:b] = items` on the vector (`a <= b <= len`): the items replaced
 /// where they stand when as many come as the run holds, else spliced in.
-/// The evicted items, in order.
+/// The evicted items, the last first, as they're released.
 pub(crate) fn splice_run(
     d: &mut Vec<Object>,
     a: usize,
@@ -102968,12 +103243,14 @@ pub(crate) fn splice_run(
 ) -> Vec<Object> {
     if b - a == items.len() {
         let mut evicted = Vec::with_capacity(items.len());
-        for (slot, v) in d[a..b].iter_mut().zip(items) {
+        for (slot, v) in d[a..b].iter_mut().zip(items).rev() {
             evicted.push(std::mem::replace(slot, v));
         }
         return evicted;
     }
-    d.splice(a..b, items).collect()
+    let mut evicted: Vec<Object> = d.splice(a..b, items).collect();
+    evicted.reverse();
+    evicted
 }
 
 /// Returns the elements the assignment *evicted* so callers can route them
@@ -105044,7 +105321,7 @@ pub(crate) fn str_result(r: Object) -> Result<Object, RuntimeError> {
     }
     Err(type_error(format!(
         "__str__ returned non-string (type {})",
-        r.type_name()
+        r.type_name_owned()
     )))
 }
 
@@ -105110,7 +105387,7 @@ pub(crate) fn repr_result(r: Object) -> Result<Object, RuntimeError> {
     }
     Err(type_error(format!(
         "__repr__ returned non-string (type {})",
-        r.type_name()
+        r.type_name_owned()
     )))
 }
 
@@ -105126,7 +105403,7 @@ pub(crate) fn format_result(r: Object) -> Result<Object, RuntimeError> {
         }
         other => Err(type_error(format!(
             "__format__ must return a str, not {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -105175,7 +105452,7 @@ pub(crate) fn truth_result(r: Object, from_len: bool) -> Result<bool, RuntimeErr
         Object::Bool(b) => Ok(b),
         other => Err(type_error(format!(
             "__bool__ should return bool, returned {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -105375,8 +105652,9 @@ struct InlineAct {
     /// whose caller link waits for this activation's own shell, and the
     /// call's pc. This activation's own departure gives it one, or its
     /// registration (`Interpreter::resolve_back_for`); a record with one
-    /// pending never returns cleanly.
-    back_for: Option<(Rc<crate::object::FrameShell>, u32)>,
+    /// pending never returns cleanly. (A weak handle: the callee's locals go
+    /// with the exception that keeps them, not with this activation.)
+    back_for: Option<(crate::sync::Weak<crate::object::FrameShell>, u32)>,
     /// The traceback entries this activation recorded catching exceptions
     /// while it ran lazily (see `frame_jit::catch_pending`): its shell
     /// once it registers (`Interpreter::resolve_pending_tb`). A record
@@ -112941,7 +113219,7 @@ fn apply_trailer(value: Object, trailer: &str) -> Result<Object, RuntimeError> {
                 .ok_or_else(|| attribute_error(format!("has no attribute '{attr}'"))),
             _ => Err(attribute_error(format!(
                 "'{}' has no attribute '{}'",
-                value.type_name(),
+                value.type_name_owned(),
                 attr
             ))),
         }
@@ -112995,7 +113273,7 @@ fn apply_trailer(value: Object, trailer: &str) -> Result<Object, RuntimeError> {
                 .ok_or_else(|| key_error("key not found")),
             _ => Err(type_error(format!(
                 "'{}' is not subscriptable",
-                value.type_name()
+                value.type_name_owned()
             ))),
         }
     } else {
@@ -114367,7 +114645,7 @@ pub(crate) fn percent_format_with(
                                 return Err(type_error(format!(
                                     "%c requires an integer in range(256) or a single byte, \
                                      not a {} object of length {}",
-                                    item.type_name(),
+                                    item.type_name_owned(),
                                     b.len()
                                 )));
                             }
@@ -115113,7 +115391,7 @@ fn apply_format_spec_inner(
         {
             return Err(value_error(format!(
                 "Unknown format code 's' for object of type '{}'",
-                value.type_name()
+                value.type_name_owned()
             )));
         }
         Some('s') | None => {
@@ -115208,14 +115486,14 @@ fn apply_format_spec_inner(
             _ => {
                 return Err(value_error(format!(
                     "Unknown format code 'n' for object of type '{}'",
-                    value.type_name()
+                    value.type_name_owned()
                 )))
             }
         },
         Some(other) => {
             return Err(value_error(format!(
                 "Unknown format code '{other}' for object of type '{}'",
-                value.type_name()
+                value.type_name_owned()
             )));
         }
     };
@@ -115436,7 +115714,7 @@ fn obj_as_float(v: &Object, code: char) -> Result<f64, RuntimeError> {
         ))),
         _ => Err(type_error(format!(
             "unsupported format string passed to {}",
-            v.type_name()
+            v.type_name_owned()
         ))),
     }
 }
@@ -116769,6 +117047,39 @@ fn cmp_dunder(op: CompareKind) -> (&'static str, &'static str) {
     }
 }
 
+/// Whether a handler of `code` does anything with the exception `err`
+/// raised at `pc`. (A coroutine's or generator's whole body is under one
+/// that turns a `StopIteration` into a `RuntimeError`, PEP 479's, and sends
+/// any other on as it came.)
+pub(crate) fn handled_at(code: &CodeObject, pc: u32, err: Option<&RuntimeError>) -> bool {
+    let Some(handler) = find_handler(&code.exception_table, pc) else {
+        return false;
+    };
+    if !passes_on(code, handler) {
+        return true;
+    }
+    !matches!(err, Some(RuntimeError::PyException(exc))
+        if matches!(&exc.instance, Object::Instance(i) if !stops_iteration(i, code.is_async_generator)))
+}
+
+/// Whether `handler` of `code` is the one over a generator's body that
+/// turns a `StopIteration` into a `RuntimeError`, and nothing is around it.
+fn passes_on(code: &CodeObject, handler: &ExcHandler) -> bool {
+    let at = handler.handler as usize;
+    matches!(code.instructions.plain().get(at..at + 2),
+        Some([a, b]) if a.op == OpCode::StopIterationError && b.op == OpCode::Reraise)
+        && find_handler(&code.exception_table, at as u32 + 1).is_none()
+}
+
+/// Whether the exception `inst` is a `StopIteration` or, for an async
+/// generator (`agen`), a `StopAsyncIteration`: what PEP 479's handler
+/// replaces.
+pub(crate) fn stops_iteration(inst: &Rc<types::PyInstance>, agen: bool) -> bool {
+    let bt = builtin_types::builtin_types();
+    let cls = inst.cls_raw();
+    cls.is_subclass_of(&bt.stop_iteration) || agen && cls.is_subclass_of(&bt.stop_async_iteration)
+}
+
 fn find_handler(table: &[ExcHandler], pc: u32) -> Option<&ExcHandler> {
     // Innermost-first: nested `compile_try` calls push the inner
     // entry before the outer one, so a forward scan finds the
@@ -116801,6 +117112,21 @@ pub(crate) struct BlindHandler {
     wide: bool,
     /// The body as one step, for the shapes most clauses have.
     short: BlindShort,
+}
+
+/// The comprehensions' cleanups an exception goes through on its way to the
+/// clause that catches it (see `Interpreter::blind_route`), by
+/// exception-table entry.
+#[derive(Default)]
+struct BlindRoute {
+    at: [u32; 4],
+    n: usize,
+}
+
+impl BlindRoute {
+    fn cleanups(&self) -> &[u32] {
+        &self.at[..self.n]
+    }
 }
 
 /// A blind clause's body as one step of its activation (see
@@ -116875,16 +117201,18 @@ const BLIND_BODY: usize = 12;
 /// `sys.exception()`, so a raise such a clause catches needs none of
 /// them (see `Interpreter::blind_catch`).
 pub(crate) fn blind_handler(code: &CodeObject, h: &ExcHandler) -> Option<BlindHandler> {
-    if h.push_lasti {
+    let pc = h.handler as usize;
+    if h.push_lasti || code.instructions.get(pc)?.op != OpCode::PushExcInfo {
         return None;
     }
+    blind_clause(code, pc + 1)
+}
+
+/// [`blind_handler`]'s answer for the clause whose class names, or body,
+/// start at `names`.
+fn blind_clause(code: &CodeObject, names: usize) -> Option<BlindHandler> {
     let at = |pc: usize| code.instructions.get(pc).copied();
-    let mut pc = h.handler as usize;
-    if at(pc)?.op != OpCode::PushExcInfo {
-        return None;
-    }
-    pc += 1;
-    let names = pc;
+    let mut pc = names;
     while matches!(
         at(pc)?.op,
         OpCode::LoadGlobal | OpCode::LoadDeref | OpCode::LoadFast | OpCode::LoadFastBorrow
@@ -117410,6 +117738,139 @@ pub(crate) struct Handling {
     miss: u32,
     miss_again: u32,
     tail: Option<Tail>,
+    /// [`blind_clause`] of each of the clauses, and of a bare `except:`
+    /// past the last.
+    blind: Box<[Option<BlindHandler>]>,
+    restore: Option<Restore>,
+    /// Whether an exception that its first clause doesn't take can get to
+    /// one that ignores it: a later clause, or another handler's that it or
+    /// its cleanup raises it on to.
+    past: bool,
+    /// Whether an exception none of its clauses takes can leave the code,
+    /// none of the handlers on the way running anything.
+    out: bool,
+}
+
+impl Handling {
+    /// Where its clauses go on whose bodies [`Interpreter::blind_catch`]
+    /// runs.
+    pub(crate) fn blind_ends(&self) -> impl Iterator<Item = u32> + '_ {
+        self.blind.iter().flatten().map(|b| b.end)
+    }
+}
+
+/// The most values a [`Restore`] moves or drops.
+const RESTORES: usize = 4;
+
+/// The cleanup of a comprehension that ran in its function's own frame:
+/// what it collected dropped, the locals its targets hid put back, and the
+/// exception raised again.
+#[derive(Clone, Copy)]
+pub(crate) struct Restore {
+    /// What becomes of the stack's top `n` values, in order: each value's
+    /// place from the handler's depth down (one for the top), and the local
+    /// it's put back into (`u32::MAX`: dropped).
+    acts: [(u32, u32); RESTORES],
+    n: u32,
+    /// Its `RERAISE`.
+    pub(crate) again: u32,
+}
+
+/// The [`Restore`] the handler `h` of `code` is, if it is one.
+fn handler_restore(code: &CodeObject, h: &ExcHandler) -> Option<Restore> {
+    if h.push_lasti {
+        return None;
+    }
+    // The places of the values, the exception's (zero) atop.
+    let mut sim: Vec<u32> = (0..=h.depth.min(8)).rev().collect();
+    let mut all = Restore {
+        acts: [(0, 0); RESTORES],
+        n: 0,
+        again: 0,
+    };
+    for pc in h.handler as usize..h.handler as usize + 12 {
+        let ins = code.instructions.get(pc).copied()?;
+        match ins.op {
+            OpCode::Nop => {}
+            OpCode::Swap => {
+                let (n, d) = (sim.len(), ins.arg as usize);
+                if d < 2 || d > n {
+                    return None;
+                }
+                sim.swap(n - 1, n - d);
+            }
+            OpCode::PopTop | OpCode::StoreFast => {
+                let place = sim.pop()?;
+                if place == 0 || all.n as usize == RESTORES {
+                    return None;
+                }
+                let to = if ins.op == OpCode::PopTop {
+                    u32::MAX
+                } else {
+                    // (A cell variable's value is its cell, which isn't
+                    // among the locals alone.)
+                    let name = code.varnames.get(ins.arg as usize)?;
+                    if code.cellvars.contains(name) {
+                        return None;
+                    }
+                    ins.arg
+                };
+                all.acts[all.n as usize] = (place, to);
+                all.n += 1;
+            }
+            OpCode::Reraise if ins.arg == 0 && all.n > 0 => {
+                all.again = pc as u32;
+                // (What stays is what was below them, in its order.)
+                let stays = (all.n + 1..=h.depth.min(8)).rev().chain([0]);
+                return sim.iter().copied().eq(stays).then_some(all);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+impl Restore {
+    /// How many values leave the stack.
+    pub(crate) fn taken(&self) -> usize {
+        self.n as usize
+    }
+
+    /// Whether `ins` reads or writes a local it puts back.
+    fn touches(&self, ins: weavepy_compiler::Instruction) -> bool {
+        matches!(
+            ins.op,
+            OpCode::LoadFast | OpCode::LoadFastBorrow | OpCode::StoreFast
+        ) && self.acts[..self.n as usize].iter().any(|a| a.1 == ins.arg)
+    }
+
+    /// Run the cleanup on the activation's `locals` and its stack, cut to
+    /// the handler's depth `len`, whose top [`Self::taken`] values it moves
+    /// out; what's dropped goes to `release`.
+    ///
+    /// # Safety
+    ///
+    /// `locals` and `stack` are the running activation's, of the code the
+    /// cleanup is from, with at least `len` slots initialized.
+    pub(crate) unsafe fn run(
+        &self,
+        locals: *mut Object,
+        stack: *mut Object,
+        len: usize,
+        mut release: impl FnMut(Object),
+    ) {
+        for &(place, to) in &self.acts[..self.n as usize] {
+            // SAFETY: the caller's contract; each place is moved out once.
+            unsafe {
+                let v = stack.add(len - place as usize).read();
+                release(if to == u32::MAX {
+                    v
+                } else {
+                    std::mem::replace(&mut *locals.add(to as usize), v)
+                });
+            }
+        }
+    }
 }
 
 /// Where an exception raised in an activation goes on.
@@ -117421,6 +117882,8 @@ pub(crate) enum Caught {
     Missed(u32, u32),
     /// Through a cleanup.
     Tail(Tail),
+    /// Through a comprehension's.
+    Restore(Restore),
 }
 
 /// The [`Tail`] the handler `h` of `code` is, if it is one.
@@ -117462,6 +117925,7 @@ pub(crate) fn handling(code: &CodeObject, h: &ExcHandler) -> Handling {
         miss: u32::MAX,
         miss_again: u32::MAX,
         tail: handler_tail(code, h),
+        restore: handler_restore(code, h),
         ..Handling::default()
     };
     let op = |pc: usize| code.instructions.get(pc).map(|i| i.op);
@@ -117511,8 +117975,61 @@ pub(crate) fn handling(code: &CodeObject, h: &ExcHandler) -> Handling {
             }
         }
     }
+    let mut blind: Vec<_> = found
+        .iter()
+        .map(|c| blind_clause(code, c.names as usize))
+        .collect();
+    if op(pc) == Some(OpCode::PopTop) {
+        blind.push(blind_clause(code, pc));
+    }
+    all.blind = blind.into();
     all.clauses = found.into();
     all
+}
+
+/// [`handling`] of each of `code`'s handlers, decided once (`ext` is
+/// `code`'s).
+#[inline]
+fn handlings<'a>(code: &CodeObject, ext: &'a CodeConstObjects) -> &'a [Handling] {
+    ext.clauses.get_or_init(|| {
+        let mut all: Box<[Handling]> = code
+            .exception_table
+            .iter()
+            .map(|h| handling(code, h))
+            .collect();
+        // (A handler leads to ones around it: as many passes as an
+        // exception is followed through.)
+        for _ in 0..8 {
+            let mut settled = true;
+            for i in 0..all.len() {
+                let h = &all[i];
+                let again = match h.restore {
+                    _ if h.miss != u32::MAX => h.miss_again,
+                    Some(r) => r.again,
+                    None => u32::MAX,
+                };
+                let next = code
+                    .exception_table
+                    .iter()
+                    .position(|t| again >= t.start && again < t.end)
+                    .map(|k| &all[k]);
+                let past = h.blind.iter().skip(1).any(Option::is_some)
+                    || next.is_some_and(|n| n.past || n.blind.iter().any(Option::is_some));
+                let out = h.miss != u32::MAX
+                    && (code.is_generator
+                        || code.is_coroutine
+                        || code.is_async_generator
+                        || next.is_none_or(|n| n.out));
+                settled &= (h.past, h.out) == (past, out);
+                all[i].past = past;
+                all[i].out = out;
+            }
+            if settled {
+                break;
+            }
+        }
+        all
+    })
 }
 
 /// [`blind_handler`] of each of `code`'s handlers, decided once (`ext` is

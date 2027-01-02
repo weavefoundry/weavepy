@@ -2547,7 +2547,7 @@ fn ns_load_verify_locations(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "cadata should be an ASCII string or a bytes-like object, not {}",
-                other.type_name()
+                other.type_name_owned()
             )));
         }
     }

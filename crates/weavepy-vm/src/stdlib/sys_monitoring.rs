@@ -151,7 +151,7 @@ fn pop_tool_id(args: &[Object], func: &str) -> Result<usize, RuntimeError> {
         }
         Some(other) => Err(type_error(format!(
             "{func}: tool id must be int, not '{}'",
-            other.type_name()
+            other.type_name_owned()
         ))),
         None => Err(type_error(format!("{func}: missing tool id"))),
     }
@@ -166,7 +166,7 @@ fn code_arg<'a>(
         Some(Object::Code(c)) => Ok(c),
         Some(other) => Err(type_error(format!(
             "{func}: code must be a code object, not '{}'",
-            other.type_name()
+            other.type_name_owned()
         ))),
         None => Err(type_error(format!("{func}: missing code argument"))),
     }
@@ -183,7 +183,7 @@ fn mask_arg(args: &[Object], pos: usize, func: &str) -> Result<u32, RuntimeError
         }
         Some(other) => Err(type_error(format!(
             "{func}: event set must be int, not '{}'",
-            other.type_name()
+            other.type_name_owned()
         ))),
         None => Err(type_error(format!("{func}: missing event set"))),
     }
@@ -196,7 +196,7 @@ fn mon_use_tool_id(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "use_tool_id: name must be str, not '{}'",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => return Err(type_error("use_tool_id: name required")),

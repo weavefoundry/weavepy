@@ -66,7 +66,7 @@ fn arg_str(args: &[Object], i: usize) -> Result<String, RuntimeError> {
         Object::Str(s) => Ok(s.to_string()),
         other => Err(type_error(format!(
             "_ctypes: argument {i} must be str (got '{}')",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -201,7 +201,7 @@ fn b_addressof_buffer(args: &[Object]) -> Result<Object, RuntimeError> {
         }
         other => Err(type_error(format!(
             "addressof_buffer: expected bytearray (got '{}')",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -317,7 +317,7 @@ fn b_memoryview_at(args: &[Object]) -> Result<Object, RuntimeError> {
         other => {
             return Err(type_error(format!(
                 "memoryview_at: size must be int (got '{}')",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -480,7 +480,7 @@ fn b_dlopen(args: &[Object]) -> Result<Object, RuntimeError> {
         other => {
             return Err(type_error(format!(
                 "dlopen: name must be str or None (got '{}')",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -682,7 +682,7 @@ fn b_configure_view(args: &[Object]) -> Result<Object, RuntimeError> {
         other => {
             return Err(type_error(format!(
                 "configure_view: shape must be tuple or None (got '{}')",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     }

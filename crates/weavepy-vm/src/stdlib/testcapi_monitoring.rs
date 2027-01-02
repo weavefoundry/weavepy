@@ -28,7 +28,7 @@ fn codelike_active(cl: &Object) -> Result<Rc<RefCell<Vec<Object>>>, RuntimeError
     }
     Err(type_error(format!(
         "expected a code-like, got {}",
-        cl.type_name()
+        cl.type_name_owned()
     )))
 }
 
@@ -37,7 +37,7 @@ fn int_arg(args: &[Object], pos: usize, func: &str) -> Result<i64, RuntimeError>
         Some(Object::Int(i)) => Ok(*i),
         Some(other) => Err(type_error(format!(
             "{func}: argument {pos} must be int, not {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
         None => Err(type_error(format!("{func}: missing argument {pos}"))),
     }

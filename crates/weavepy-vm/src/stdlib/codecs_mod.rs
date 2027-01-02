@@ -217,7 +217,7 @@ fn arg_bytes<'a>(
         Some(o) => o.bytes_cow().ok_or_else(|| {
             type_error(format!(
                 "a bytes-like object is required, not '{}'",
-                o.type_name()
+                o.type_name_owned()
             ))
         }),
         None => Err(type_error(format!("{name}() missing argument {}", idx + 1))),
@@ -2297,7 +2297,7 @@ fn arg_text_codepoints(args: &[Object], idx: usize, name: &str) -> Result<Vec<u3
         Some(o) => engine::str_codepoints(o).ok_or_else(|| {
             type_error(format!(
                 "{name}() argument 'str' must be str, not {}",
-                o.type_name()
+                o.type_name_owned()
             ))
         }),
         None => Err(type_error(format!("{name}() missing required argument"))),
@@ -2934,7 +2934,7 @@ mod nt_code_page {
             }
             Some(o) => Err(type_error(format!(
                 "{name}() argument 'code_page' must be int, not {}",
-                o.type_name()
+                o.type_name_owned()
             ))),
             None => Err(type_error(format!("{name}() missing required argument"))),
         }

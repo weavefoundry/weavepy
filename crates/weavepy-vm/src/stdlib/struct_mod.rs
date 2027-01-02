@@ -1107,7 +1107,7 @@ fn require_int(v: &Object) -> Result<i128, RuntimeError> {
             Some(r) => r.map(i128::from),
             None => Err(struct_error(format!(
                 "required argument is not an integer (got '{}')",
-                v.type_name()
+                v.type_name_owned()
             ))),
         },
     }

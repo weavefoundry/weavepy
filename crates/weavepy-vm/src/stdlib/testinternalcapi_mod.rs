@@ -800,7 +800,7 @@ fn pending_threadfunc_impl(
         Some(other) => {
             return Err(crate::error::type_error(format!(
                 "pending_threadfunc() num must be an int, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => 1,
@@ -888,7 +888,7 @@ fn pending_identify(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(crate::error::type_error(format!(
                 "pending_identify() interpid must be a non-negative int, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => {
@@ -1314,7 +1314,7 @@ fn run_in_subinterp_with_config(args: &[Object]) -> Result<Object, RuntimeError>
         other => {
             return Err(crate::error::type_error(format!(
                 "run_in_subinterp_with_config: config must be a namespace, not '{}'",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -1326,7 +1326,7 @@ fn run_in_subinterp_with_config(args: &[Object]) -> Result<Object, RuntimeError>
         Some(other) => {
             return Err(crate::error::value_error(format!(
                 "bad interpreter config gil: '{}' object",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => {
@@ -1465,7 +1465,7 @@ fn normalize_interp_id_value(arg: &Object) -> Result<i64, RuntimeError> {
         },
         other => Err(crate::error::type_error(format!(
             "interpreter ID must be an int, got {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -1598,7 +1598,7 @@ fn create_interpreter_fixture(
                 other => {
                     return Err(crate::error::type_error(format!(
                         "create_interpreter: config must be a namespace, not '{}'",
-                        other.type_name()
+                        other.type_name_owned()
                     )))
                 }
             };

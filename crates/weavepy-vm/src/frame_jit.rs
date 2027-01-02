@@ -471,6 +471,115 @@ unsafe fn step_here(st: &mut State, pc: usize, len: usize) -> u32 {
     }
 }
 
+/// The instructions that compiled code left to the core loop and that may
+/// raise: one more than the pc of each, and how often it was left there (see
+/// [`h_leave_here`]).
+#[derive(Default)]
+struct LeaveSites([(u32, u32); 4]);
+
+/// [`LeaveSites`]' count of an instruction that isn't run in place: it did
+/// its work when it was.
+const LEAVES: u32 = u32::MAX;
+
+/// Whether the instruction at the state's pc, which compiled code leaves to
+/// the core loop, is one that raises for operands it can't take, and is
+/// certain not to call into another activation by [`Interpreter::step`].
+unsafe fn may_raise_here(s: &State, ins: weavepy_compiler::bytecode::Instruction) -> bool {
+    match ins.op {
+        OpCode::LoadGlobal
+        | OpCode::LoadFast
+        | OpCode::LoadDeref
+        | OpCode::DeleteFast
+        | OpCode::UnaryOp
+        | OpCode::BinaryOp
+        | OpCode::CompareOp
+        | OpCode::GetIter
+        | OpCode::LoadSpecial
+        | OpCode::UnpackSequence
+        | OpCode::BinarySubscr
+        | OpCode::StoreSubscr
+        | OpCode::DeleteSubscr
+        | OpCode::StoreAttr
+        | OpCode::BuildMap
+        | OpCode::BuildSet => true,
+        // (`None()`.)
+        OpCode::Call => {
+            let Some(f) = s.len.checked_sub(ins.arg as usize + 2) else {
+                return false;
+            };
+            // SAFETY: the state's stack is written out, `len` deep.
+            matches!(
+                unsafe { &*s.stack.add(f) },
+                Object::None
+                    | Object::Bool(_)
+                    | Object::Int(_)
+                    | Object::Float(_)
+                    | Object::Str(_)
+                    | Object::Bytes(_)
+                    | Object::List(_)
+                    | Object::Tuple(_)
+                    | Object::Dict(_)
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Compiled code is about to leave for the core loop, its state written out
+/// (see `Lower::exit`). An instruction that did so [`STEP_AFTER`] times runs
+/// here instead, by the interpreter's own step: where it raises (`1 < "a"`
+/// under a `try`), the handler runs compiled, and so does what follows. One
+/// that does its work here is the core loop's from then on, which has lanes
+/// for what it finds and notes it for the next compile. The status to leave
+/// with.
+///
+/// # Safety
+///
+/// The code passes its live state and its own sites.
+unsafe extern "C" fn h_leave_here(st: *mut State, sites: *mut LeaveSites) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let s = &mut *st;
+        let Some(&ins) = (&*s.frame).code.instructions.get(s.pc) else {
+            return INTERP;
+        };
+        if !may_raise_here(s, ins) {
+            return INTERP;
+        }
+        let pc = s.pc as u32 + 1;
+        let Some(site) = (*sites).0.iter_mut().find(|e| e.0 == pc || e.0 == 0) else {
+            return INTERP;
+        };
+        site.0 = pc;
+        if site.1 < STEP_AFTER {
+            site.1 += 1;
+            return INTERP;
+        }
+        if site.1 == LEAVES {
+            return INTERP;
+        }
+        let (pc, len) = (s.pc, s.len);
+        match step_here(s, pc, len) {
+            CALL_DECLINED => INTERP,
+            RAISED => RAISED,
+            0 => {
+                site.1 = LEAVES;
+                s.last = pc;
+                s.pc = pc + 1;
+                if (*s.maybe_dead).get() {
+                    MARKED
+                } else {
+                    INTERP
+                }
+            }
+            r => {
+                site.1 = LEAVES;
+                r
+            }
+        }
+    }
+}
+
 /// Stop for a queued finalizer past the instruction at `pc`, with the stack
 /// `len` deep (see [`LEFT_MARKED`]).
 ///
@@ -748,6 +857,8 @@ struct Caches {
     inst_methods: Vec<Box<InstMethodSite>>,
     /// The loops tier 2 may take over (see [`LoopHand`]).
     loops: Vec<Box<LoopHand>>,
+    /// The instructions left to the core loop that may run in place.
+    leaves: Vec<Box<LeaveSites>>,
 }
 
 /// A loop of this code that tier 2 may run instead: the code's back edges
@@ -911,6 +1022,7 @@ impl Caches {
             mut calls,
             mut inst_methods,
             mut loops,
+            mut leaves,
         } = other;
         self.globals.append(&mut globals);
         self.global_attrs.append(&mut global_attrs);
@@ -934,6 +1046,7 @@ impl Caches {
         self.calls.append(&mut calls);
         self.inst_methods.append(&mut inst_methods);
         self.loops.append(&mut loops);
+        self.leaves.append(&mut leaves);
     }
 }
 
@@ -7131,7 +7244,7 @@ unsafe fn callback_source(
                 SourceStep::No
             }
             LazyGen::No => SourceStep::No,
-            LazyGen::Switched => {
+            LazyGen::Switched | LazyGen::Raised => {
                 settle(st);
                 let len = it.offset_from(st.stack) as usize + 1;
                 let sw = &*st.sw;
@@ -8688,7 +8801,10 @@ unsafe fn lazy_armed_resume(
             }
             return Some(Ok(v));
         }
-        Some(Err(lazy_armed_ran(st, g, callee, status, &mut cst)))
+        let exc_depth = rec.exc_depth;
+        Some(Err(lazy_armed_ran(
+            st, g, callee, status, &mut cst, exc_depth,
+        )))
     }
 }
 
@@ -8708,6 +8824,7 @@ unsafe fn lazy_armed_ran(
     callee: *mut crate::Frame,
     status: u32,
     cst: &mut State,
+    exc_depth: usize,
 ) -> LazyGen {
     if !cst.lazy.is_null() {
         g.armed.set(0);
@@ -8720,7 +8837,15 @@ unsafe fn lazy_armed_ran(
             || cst.len == 0
             || crate::hot_gates::loop_gen() != st.snap_gen
         {
-            let left = lazy_gen_left(st, callee, status, cst);
+            let raised = if status == RAISED && !cst.lazy.is_null() {
+                lazy_gen_raised(st, Rc::as_ptr(g), callee, exc_depth, cst)
+            } else {
+                None
+            };
+            let left = match raised {
+                Some(raised) => raised,
+                None => lazy_gen_left(st, callee, status, cst),
+            };
             // (Whatever the state still holds goes with it.)
             std::ptr::drop_in_place(cst);
             return left;
@@ -8790,6 +8915,7 @@ unsafe fn for_iter_gen_ran(
                 }
                 FOR_SWITCHED
             }
+            LazyGen::Raised => FOR_RAISED,
             LazyGen::No => for_iter_gen_switch(st, it, pc as u64),
         }
     }
@@ -8940,6 +9066,10 @@ pub(crate) enum LazyGen {
     Yielded(Object),
     /// The generator returned this value and finished.
     Returned(Object),
+    /// The generator raised and finished, never seen by the switch: the
+    /// error is in the consumer's state, past the instruction (see
+    /// [`lazy_gen_raised`]).
+    Raised,
     /// The generator registered (see [`register_lazy`]): the switch went
     /// on from wherever it stopped, synced, as after
     /// [`run_switched_directly`].
@@ -9372,6 +9502,16 @@ unsafe fn chain_run(
                 native = ready;
                 code = Rc::as_ptr(&(*callee).code);
             } else {
+                if status == RAISED
+                    && !cst.lazy.is_null()
+                    && rec.chain.is_null()
+                    && rec.relays.is_null()
+                {
+                    let raised = lazy_gen_raised(st, rec.gen, callee, rec.exc_depth, &mut cst);
+                    if let Some(raised) = raised {
+                        return raised;
+                    }
+                }
                 return lazy_gen_left(st, callee, status, &mut cst);
             }
             // The next frame's turn, in the same state.
@@ -10082,6 +10222,148 @@ impl LazyGenRec {
     }
 }
 
+/// The end of a lazy run of `gen`'s frame `callee`, whose native code
+/// returned `RAISED` with its state `cst`, when nothing looked at the body
+/// or handles the error there (see `Interpreter::leaves_gen_unseen`): the
+/// generator finished, the error the consumer's. One that a clause of the
+/// consumer catches without observing it goes at once, with no traceback
+/// built (see `Interpreter::blind_catch`). `None` touched nothing.
+///
+/// # Safety
+///
+/// As [`chain_run`]'s, with the body's native code just returned, the
+/// consumer synced past its instruction, and no chain or relay above the
+/// generator.
+#[inline(never)]
+unsafe fn lazy_gen_raised(
+    st: &mut State,
+    gen: *const crate::object::PyGenerator,
+    callee: *mut crate::Frame,
+    exc_depth: usize,
+    cst: &mut State,
+) -> Option<LazyGen> {
+    // SAFETY: the caller's contract; the generator is held across the
+    // release of the consumer's operands, which may be its last holder.
+    unsafe {
+        if !st.inl_call.is_null()
+            || st.sw.is_null()
+            || !cst.inl_call.is_null()
+            || cst.inl_gone
+            || cst.caught
+            || cst.wait_pc != usize::MAX
+            || !cst.fold.is_null()
+            || cst.pc == 0
+            || crate::hot_gates::loop_gen() != st.snap_gen
+        {
+            return None;
+        }
+        let interp = &mut *st.interp.cast_mut();
+        let fr = &mut *callee;
+        let err = cst.err.take()?;
+        fr.pc = cst.pc as u32;
+        if interp.exc_info_len() != exc_depth || interp.leaves_gen_unseen(fr, &err).is_none() {
+            cst.err = Some(err);
+            return None;
+        }
+        let caller = &mut *st.frame;
+        let (len, pc) = (caller.stack.len(), caller.pc as usize);
+        Rc::increment_strong_count(gen);
+        let held = Rc::from_raw(gen);
+        let mut sole = false;
+        let caught = match &err {
+            crate::RuntimeError::PyException(exc) => match &exc.instance {
+                Object::Instance(inst) if Rc::strong_count(inst) == 1 => {
+                    sole = true;
+                    let cls: *const crate::types::TypeObject = inst.cls_raw();
+                    interp.blind_catch(
+                        caller,
+                        st.locals,
+                        st.stack,
+                        len,
+                        st.cap,
+                        pc as u32 - 1,
+                        &*cls,
+                    )
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let left = if let Some((len, end)) = caught {
+            caller.stack.set_len(len);
+            st.len = len;
+            st.pc = end as usize + 1;
+            st.last = end as usize;
+            st.caught = true;
+            Err(err)
+        } else {
+            Ok(match interp.unwind_gen_unseen(fr, err, exc_depth) {
+                Ok(e) | Err(e) => e,
+            })
+        };
+        let n = std::mem::replace(&mut cst.len, 0);
+        fr.stack.set_len(0);
+        crate::release_run(cst.stack, n);
+        let left = match left {
+            Ok(err) => Some(err),
+            Err(crate::RuntimeError::PyException(mut exc)) => {
+                let instance = std::mem::replace(&mut exc.instance, Object::None);
+                interp.release(instance);
+                None
+            }
+            Err(_) => None,
+        };
+        interp.retire_gen(&held, Box::from_raw(callee));
+        drop(held);
+        let dc = &*st.depth_cell;
+        dc.set(dc.get() - 1);
+        let Some(err) = left else {
+            return Some(LazyGen::Raised);
+        };
+        if (*st.maybe_dead).get() || crate::hot_gates::loop_gen() != st.snap_gen {
+            settle(st);
+            let sw = &mut *st.sw;
+            *sw.last = pc - 1;
+            sw.pending = Some(crate::CoreExit::Stop(crate::LeafStop::Raised(err)));
+            return Some(LazyGen::Switched);
+        }
+        // (The consumer's clause was looked at above.)
+        st.tried |= u8::from(sole);
+        st.err = Some(err);
+        st.len = len;
+        st.pc = pc;
+        Some(LazyGen::Raised)
+    }
+}
+
+/// What [`lazy_gen_raised`] left in the consumer's state (`Raised`), for a
+/// resume whose caller goes by the switch: the raise left pending there,
+/// or the clause that caught it already run.
+///
+/// # Safety
+///
+/// `st` is a live state of a running activation with a non-null switch.
+#[cold]
+#[inline(never)]
+unsafe fn raised_by_switch(st: &mut State) -> LazyGen {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let caught = std::mem::take(&mut st.caught);
+        let frame = &mut *st.frame;
+        frame.stack.set_len(st.len);
+        frame.pc = st.pc as u32;
+        settle(st);
+        let sw = &mut *st.sw;
+        *sw.last = st.pc - 1;
+        if let Some(err) = st.err.take() {
+            sw.pending = Some(crate::CoreExit::Stop(crate::LeafStop::Raised(err)));
+        } else if caught && (*st.maybe_dead).get() {
+            sw.pending = Some(crate::CoreExit::Stop(crate::LeafStop::Marked));
+        }
+        LazyGen::Switched
+    }
+}
+
 /// The end of [`chain_run`]'s run of the generator frame `callee`, whose
 /// native code returned `status` with its state `cst`, when it's neither a
 /// yield nor a return the driver takes: the core loop goes on with it.
@@ -10180,6 +10462,7 @@ unsafe fn lazy_call_resume(
         let after = start + usize::from(default);
         match lazy_gen_resume(st, g, sent, ops, pc, arg, after, pc + 1, None) {
             LazyGen::No => None,
+            LazyGen::Raised => Some(RAISED),
             LazyGen::Yielded(v) => {
                 if default {
                     crate::release_run(base.add(start), 1);
@@ -10244,6 +10527,19 @@ pub(crate) enum CoreLazy {
     Raised(RuntimeError, usize),
     /// The switch went on elsewhere (synced): the core loop reloads.
     Reload,
+}
+
+/// Where the core loop goes on after a lazy resume raised: to the raise,
+/// or past the clause that caught it there, run already (see
+/// [`lazy_gen_raised`]).
+fn core_lazy_raised(st: &mut State) -> CoreLazy {
+    match st.err.take() {
+        Some(err) => CoreLazy::Raised(err, st.len),
+        None => CoreLazy::Next {
+            len: st.len,
+            pc: st.pc,
+        },
+    }
 }
 
 /// The core loop's `FOR_ITER`, `SEND`, `next(gen)`, `next(gen, default)`
@@ -10343,6 +10639,7 @@ pub(crate) unsafe fn core_lazy_resume(
                         CoreLazy::Exhausted { len: len - 1 }
                     }
                     LazyGen::Switched => CoreLazy::Reload,
+                    LazyGen::Raised => core_lazy_raised(st),
                 }
             }
             // (The compiled loop's own.)
@@ -10377,9 +10674,7 @@ pub(crate) unsafe fn core_lazy_resume(
                         len: st.len,
                         pc: pc + 1,
                     },
-                    Some(RAISED) => {
-                        CoreLazy::Raised(st.err.take().expect("a raise's error"), st.len)
-                    }
+                    Some(RAISED) => core_lazy_raised(st),
                     Some(_) => CoreLazy::Reload,
                 }
             }
@@ -10458,7 +10753,7 @@ unsafe fn run_ahead(st: &mut State, it: *mut Object, pc: usize) -> AheadStep {
                     match resume_ahead(st, it, &g, pc) {
                         LazyGen::Yielded(v) => iterable = Some(v),
                         LazyGen::Returned(v) => drop(v),
-                        LazyGen::Switched => {
+                        LazyGen::Switched | LazyGen::Raised => {
                             if !ahead_here(st, it, pc) {
                                 return AheadStep::Switched;
                             }
@@ -10511,7 +10806,7 @@ unsafe fn run_ahead(st: &mut State, it: *mut Object, pc: usize) -> AheadStep {
                     }
                 }
                 LazyGen::Returned(v) => drop(v),
-                LazyGen::Switched => {
+                LazyGen::Switched | LazyGen::Raised => {
                     if !ahead_here(st, it, pc) {
                         return AheadStep::Switched;
                     }
@@ -10589,6 +10884,7 @@ unsafe fn resume_ahead(
         if g.armed.get() == crate::gen_fast::ARMED_LAZY {
             match lazy_armed_resume(st, g, pc, crate::GEN_AHEAD, len, pc + 1) {
                 Some(Ok(v)) => return LazyGen::Yielded(v),
+                Some(Err(LazyGen::Raised)) => return raised_by_switch(st),
                 Some(Err(ran)) => return ran,
                 None => g.armed.set(0),
             }
@@ -10628,6 +10924,7 @@ unsafe fn resume_ahead(
                 return ran;
             }
             LazyGen::No => {}
+            LazyGen::Raised => return raised_by_switch(st),
             _ => return ran,
         }
         settle(st);
@@ -27349,7 +27646,7 @@ unsafe fn lazy_await_done(
             // the body registers.
             let waits = match &(*cst.lazy).back_for {
                 None => false,
-                Some((departed, _)) if Rc::strong_count(departed) > 1 => true,
+                Some((departed, _)) if departed.strong_count() > 0 => true,
                 Some(_) => {
                     drop((*cst.lazy).back_for.take());
                     false
@@ -27593,10 +27890,10 @@ unsafe fn lazy_await_raise(
             || fr.locals.is_shared()
             || interp.exc_info_len() != act.exc_depth
             || (*cls).is_subclass_of(&crate::builtin_types::builtin_types().stop_iteration)
-            || handled_at(&fr.code, raise_pc, cst.err.as_ref())
         {
             return None;
         }
+        let at = interp.leaves_from(fr, cst.locals, raise_pc, inst)?;
         let caller = &mut *st.frame;
         let sole = Rc::strong_count(inst) == 1;
         // The caller's clause runs first, then what the unwinding, the
@@ -27639,21 +27936,14 @@ unsafe fn lazy_await_raise(
         let Some(crate::RuntimeError::PyException(mut exc)) = cst.err.take() else {
             std::hint::unreachable_unchecked()
         };
-        let shell = interp.unwind_unseen(fr, &mut exc, raise_pc);
-        if let Some((departed, _)) = act.back_for.take() {
+        let shell = interp.unwind_unseen(fr, &mut exc, raise_pc, at);
+        if let Some(departed) = act.back_for.take().and_then(|(d, _)| d.upgrade()) {
             departed.depart(Some(&shell));
         }
         if let Some(pending) = act.pending_tb.take() {
             if pending_held {
                 crate::object::PendingTb::adopt(pending, &shell);
             }
-        }
-        // A re-raise's original raise offset is the frame's line (PEP 626;
-        // see `h_reraise`).
-        if let Some(orig) = fr.exc.as_mut().and_then(|e| e.pending_lasti.take()) {
-            shell
-                .lasti
-                .store(orig, std::sync::atomic::Ordering::Relaxed);
         }
         // (A coroutine's frame that is over has no caller.)
         shell.depart(None);
@@ -32478,40 +32768,12 @@ pub(crate) fn retire_code(code: Rc<CodeObject>) {
     }
 }
 
-/// Whether a handler of `code` does anything with the exception `err`
-/// raised at `pc`. (A coroutine's or generator's whole body is under one
-/// that turns a `StopIteration` into a `RuntimeError`, PEP 479's, and sends
-/// any other on as it came.)
-fn handled_at(code: &CodeObject, pc: u32, err: Option<&crate::RuntimeError>) -> bool {
-    let Some(handler) = crate::find_handler(&code.exception_table, pc) else {
-        return false;
-    };
-    let at = handler.handler as usize;
-    if !matches!(code.instructions.plain().get(at..at + 2),
-        Some([a, b]) if a.op == OpCode::StopIterationError && b.op == OpCode::Reraise)
-        || crate::find_handler(&code.exception_table, at as u32 + 1).is_some()
-    {
-        return true;
-    }
-    !matches!(err, Some(crate::RuntimeError::PyException(exc))
-        if matches!(&exc.instance, Object::Instance(i) if !stops_iteration(i, code.is_async_generator)))
-}
-
-/// Whether the exception `inst` is a `StopIteration` or, for an async
-/// generator (`agen`), a `StopAsyncIteration`: what PEP 479's handler
-/// replaces.
-fn stops_iteration(inst: &Rc<crate::types::PyInstance>, agen: bool) -> bool {
-    let bt = crate::builtin_types::builtin_types();
-    let cls = inst.cls_raw();
-    cls.is_subclass_of(&bt.stop_iteration) || agen && cls.is_subclass_of(&bt.stop_async_iteration)
-}
-
 /// `STOPITERATION_ERROR` of the exception at `at`: `0` leaves it as it is,
 /// anything else is the core loop's (PEP 479's `RuntimeError`).
 unsafe extern "C" fn h_stop_iteration_error(at: *const Object, agen: u64) -> u32 {
     // SAFETY: the code passes its initialized top slot.
     match unsafe { &*at } {
-        Object::Instance(inst) if !stops_iteration(inst, agen != 0) => 0,
+        Object::Instance(inst) if !crate::stops_iteration(inst, agen != 0) => 0,
         _ => 1,
     }
 }
@@ -40852,6 +41114,11 @@ unsafe fn h_send_lazy(st: &mut State, pc: usize, len: usize) -> Option<u32> {
             LazyAux::folding(send_fold_sink(st, pc as usize)).as_ref(),
         ) {
             LazyGen::No => None,
+            // (No status of its own: a raise's would read as a yield.)
+            LazyGen::Raised => {
+                raised_by_switch(st);
+                Some(RELOAD)
+            }
             LazyGen::Yielded(v) => {
                 sent.write(v);
                 st.len = len;
@@ -41573,7 +41840,7 @@ unsafe extern "C" fn h_raise(st: *mut State, pc: u64, len: u64, n: u64) -> u32 {
             st.len = len - 1;
             st.pc = pc as usize + 1;
             let mut again = false;
-            match catch_seen(st, arg, &mut again) {
+            match catch_seen(st, arg, &mut again, None) {
                 Ok(()) => return RAISED,
                 Err(back) if again => {
                     // Raised again by a handler that let it pass.
@@ -41864,13 +42131,11 @@ unsafe extern "C" fn h_catch(st: *mut State) -> u32 {
         // A record's callee nothing looked at yet, with no handler for the
         // raise: its call's end unwinds it as it stands (see
         // `records::raise_unseen`).
-        let leaves = |st: &State| {
-            runs_alone(st)
-                && st.inl_call.is_null()
-                && st.pc != 0
-                && !handled_at(&(&*st.frame).code, st.pc as u32 - 1, st.err.as_ref())
-        };
-        if leaves(st) {
+        // (So does a generator's resume: see `lazy_gen_raised`.)
+        let alone = (runs_alone(st) || st.gen_lazy && !st.lazy.is_null())
+            && st.inl_call.is_null()
+            && st.pc != 0;
+        if alone && !crate::handled_at(&(&*st.frame).code, st.pc as u32 - 1, st.err.as_ref()) {
             return RAISED;
         }
         if st.inl_call.is_null() && st.pc != 0 && tried & 1 == 0 {
@@ -41888,19 +42153,28 @@ unsafe extern "C" fn h_catch(st: *mut State) -> u32 {
                 let instance = std::mem::replace(&mut exc.instance, Object::None);
                 let mut again = exc.suppress_tb_once;
                 let raised = st.pc;
-                match catch_seen(st, instance, &mut again) {
+                let mut leaves = alone;
+                match catch_seen(st, instance, &mut again, Some(&mut leaves)) {
                     Ok(()) => {
                         st.caught = false;
                         return if (*st.maybe_dead).get() { MARKED } else { 0 };
                     }
                     Err(instance) => exc.instance = instance,
                 }
+                if leaves {
+                    st.err = Some(err);
+                    return RAISED;
+                }
                 if st.pc != raised {
                     // A handler it went through raised it again.
                     exc.suppress_tb_once = true;
                     exc.context_settled = true;
                     st.err = Some(err);
-                    if leaves(st) {
+                    if alone
+                        && (*st.interp)
+                            .leaves_at(&*st.frame, st.locals, st.pc as u32 - 1, st.err.as_ref())
+                            .is_some()
+                    {
                         return RAISED;
                     }
                     if let Some(r) = blind_caught(st) {
@@ -41933,6 +42207,10 @@ unsafe extern "C" fn h_catch(st: *mut State) -> u32 {
             return RAISED;
         }
         let interp = &mut *st.interp.cast_mut();
+        if interp.leaves_gen_unseen(frame, &err).is_some() {
+            st.err = Some(err);
+            return RAISED;
+        }
         let depth = (*sw.inl).len();
         let mut tmp = None;
         let (_, _, shell) = sw.activation(depth, &mut tmp);
@@ -42004,12 +42282,21 @@ unsafe fn pending_entry(st: &mut State, line: u32, raise_pc: u32) -> crate::obje
 /// touched, or, if `again` was set meanwhile, the state past the re-raise
 /// that ended the last handler gone through.
 ///
+/// `leaves`, true for an activation that an error may leave unseen: whether
+/// this one does, no handler running anything for it. Nothing is touched.
+///
 /// # Safety
 ///
 /// `st` is a live state synced past the raising instruction, its stack
 /// written out, and `exc` an exception's instance.
 #[inline(never)]
-unsafe fn catch_seen(st: &mut State, exc: Object, again: &mut bool) -> Result<(), Object> {
+unsafe fn catch_seen(
+    st: &mut State,
+    exc: Object,
+    again: &mut bool,
+    leaves: Option<&mut bool>,
+) -> Result<(), Object> {
+    let mut may_leave = leaves.and_then(|l| std::mem::take(l).then_some(l));
     // SAFETY: the caller's contract.
     unsafe {
         if st.sw.is_null()
@@ -42029,6 +42316,13 @@ unsafe fn catch_seen(st: &mut State, exc: Object, again: &mut bool) -> Result<()
         let mut raise_pc = st.pc as u32 - 1;
         let mut ready = false;
         while let Some((handler, on)) = interp.catching_clause(frame, st.locals, raise_pc, &*cls) {
+            if let (crate::Caught::Missed(_, next), Some(leaves)) = (&on, may_leave.take()) {
+                let out = interp.leaves_from(frame, st.locals, *next, inst);
+                if out.is_some() {
+                    *leaves = true;
+                    break;
+                }
+            }
             let depth = handler.depth as usize;
             if st.len < depth || depth + 2 > st.cap {
                 break;
@@ -42128,6 +42422,11 @@ unsafe fn catch_seen(st: &mut State, exc: Object, again: &mut bool) -> Result<()
                     }
                     (kept.unwrap_or(raise_pc), t.again)
                 }
+                crate::Caught::Restore(r) => {
+                    frame.stack.set_len(depth - r.taken());
+                    r.run(st.locals, st.stack, depth, |v| interp.release(v));
+                    (r.again, r.again)
+                }
             };
             // The handler's own `RERAISE` (see `h_reraise`).
             *again = true;
@@ -42135,7 +42434,7 @@ unsafe fn catch_seen(st: &mut State, exc: Object, again: &mut bool) -> Result<()
             frame.pc = next + 1;
             raise_pc = next;
             st.pc = next as usize + 1;
-            st.len = depth;
+            st.len = frame.stack.len();
             st.last = next as usize;
             if !lazy {
                 *(*st.sw).last = st.last;
@@ -43578,6 +43877,7 @@ fn lower_range(
                 calls: std::mem::take(&mut lower.call_sites),
                 inst_methods: std::mem::take(&mut lower.inst_methods),
                 loops: std::mem::take(&mut lower.loop_hands),
+                leaves: std::mem::take(&mut lower.leaves),
             },
         };
         if done {
@@ -44133,9 +44433,11 @@ fn block_starts(code: &CodeObject, depths: &[i64]) -> Vec<bool> {
         }
         // (And one whose clause takes it, after the match: see
         // `catch_seen`.)
-        for c in &crate::handling(code, h).clauses {
-            if (c.body as usize) < n {
-                starts[c.body as usize] = true;
+        let all = crate::handling(code, h);
+        let ends = all.blind_ends().map(|end| end + 1);
+        for at in all.clauses.iter().map(|c| c.body).chain(ends) {
+            if (at as usize) < n {
+                starts[at as usize] = true;
             }
         }
     }
@@ -44317,6 +44619,9 @@ struct Lower<'a> {
     /// whether any may be (see [`LoopHand`]).
     #[allow(clippy::vec_box)]
     loop_hands: Vec<Box<LoopHand>>,
+    /// The exits' counts (see [`h_leave_here`]).
+    #[allow(clippy::vec_box)]
+    leaves: Vec<Box<LeaveSites>>,
     loop_heads: Vec<usize>,
     hands_over: bool,
     /// The flushes' lists (see [`h_copies`]).
@@ -44733,6 +45038,7 @@ impl<'a> Lower<'a> {
             method_sites: Vec::new(),
             inst_methods: Vec::new(),
             loop_hands: Vec::new(),
+            leaves: Vec::new(),
             loop_heads: loop_heads(code),
             hands_over: hands_loops_over(code),
             copies: Vec::new(),
@@ -45291,9 +45597,26 @@ impl<'a> Lower<'a> {
                 let last = self.b.ins().ushr_imm(packed, EXIT_LAST_SHIFT);
                 self.b.ins().store(FLAGS, last, self.st, S_LAST);
             }
+            if status == INTERP {
+                let r = self.leave_here();
+                self.leave(r);
+                continue;
+            }
             let s = self.b.ins().iconst(types::I32, i64::from(status));
             self.b.ins().return_(&[s]);
         }
+    }
+
+    /// The status to leave with for the core loop, the state written out (see
+    /// [`h_leave_here`]).
+    fn leave_here(&mut self) -> Value {
+        if self.leaves.is_empty() {
+            self.leaves.push(Box::default());
+        }
+        let at = std::ptr::from_ref::<LeaveSites>(&self.leaves[0]) as i64;
+        let at = self.b.ins().iconst(self.ptr, at);
+        self.call(h_leave_here as *const () as usize, &[self.st, at], true)
+            .expect("returns")
     }
 
     /// Leave for the core loop at `pc` (the instruction about to run),
@@ -45471,15 +45794,27 @@ impl<'a> Lower<'a> {
             .b
             .ins()
             .icmp_imm(IntCC::Equal, r, i64::from(LEFT_MARKED));
-        let m = self.b.ins().iconst(types::I32, i64::from(MARKED));
-        let i = self.b.ins().iconst(types::I32, i64::from(INTERP));
-        let st = self.b.ins().select(marked, m, i);
+        let (m, i) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(marked, m, &[], i, &[]);
+        self.b.switch_to_block(m);
+        let st = self.b.ins().iconst(types::I32, i64::from(MARKED));
+        self.b.ins().return_(&[st]);
+        self.b.switch_to_block(i);
+        let st = self.leave_here();
+        let raised = self.b.ins().icmp_imm(IntCC::Equal, st, i64::from(RAISED));
+        let ret = self.b.create_block();
+        self.b.ins().brif(raised, catch, &[], ret, &[]);
+        self.b.switch_to_block(ret);
         self.b.ins().return_(&[st]);
     }
 
     /// Fill the side exits' blocks, and the catch block: a raise its
     /// handler caught goes on through the dispatch (at the handler).
     fn side_exits(&mut self) {
+        if !self.inlining() {
+            // (The exits' shared tail goes on there.)
+            self.leave_block();
+        }
         self.leave_tail();
         if let Some(catch) = self.catch {
             self.b.switch_to_block(catch);

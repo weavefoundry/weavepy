@@ -19,7 +19,7 @@ fn frame_arg<'a>(args: &'a [Object], who: &str) -> Result<&'a Rc<PyFrame>, Runti
         Some(Object::Frame(f)) => Ok(f),
         Some(other) => Err(crate::error::type_error(format!(
             "{who} expected a frame, not {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
         None => Err(crate::error::type_error(format!(
             "{who} expected a frame argument"
@@ -32,7 +32,7 @@ fn str_arg<'a>(args: &'a [Object], idx: usize, who: &str) -> Result<&'a str, Run
         Some(Object::Str(s)) => Ok(s.as_ref()),
         Some(other) => Err(crate::error::type_error(format!(
             "{who}: name must be str, not {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
         None => Err(crate::error::type_error(format!("{who}: missing name"))),
     }
@@ -45,7 +45,7 @@ fn check(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(Object::Frame(_)) => Ok(Object::None),
         Some(other) => Err(crate::error::type_error(format!(
             "argument must be a frame, not {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
         None => Err(crate::error::type_error(
             "FrameLocalsProxy expected 1 argument",

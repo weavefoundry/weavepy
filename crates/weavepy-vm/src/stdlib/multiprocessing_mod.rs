@@ -171,7 +171,7 @@ fn nt_socket_arg(
         .ok_or_else(|| {
             type_error(format!(
                 "'{}' object cannot be interpreted as an integer",
-                args[0].type_name()
+                args[0].type_name_owned()
             ))
         })
 }
@@ -235,7 +235,7 @@ fn nt_send(args: &[Object]) -> Result<Object, RuntimeError> {
     let data = args[1].as_bytes_view().ok_or_else(|| {
         type_error(format!(
             "a bytes-like object is required, not '{}'",
-            args[1].type_name()
+            args[1].type_name_owned()
         ))
     })?;
     let size = i32::try_from(data.len()).unwrap_or(i32::MAX);
@@ -1103,7 +1103,7 @@ fn sem_unlink_py(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "sem_unlink() name must be str, got {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => return Err(type_error("sem_unlink() requires a name")),
@@ -1883,7 +1883,7 @@ fn make_shared_memory(args: &[Object]) -> Result<Object, RuntimeError> {
         other => {
             return Err(type_error(format!(
                 "SharedMemory name must be str or None, got {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -2053,7 +2053,7 @@ fn spawn_child(args: &[Object]) -> Result<Object, RuntimeError> {
                     other => {
                         return Err(type_error(format!(
                             "_spawn_child: argv entries must be str, got {}",
-                            other.type_name()
+                            other.type_name_owned()
                         )))
                     }
                 }
@@ -2416,7 +2416,7 @@ fn arg_int(args: &[Object], idx: usize, default: i64) -> Result<i64, RuntimeErro
         Some(other) => Err(type_error(format!(
             "argument {} must be int, got {}",
             idx,
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -2438,7 +2438,7 @@ fn arg_bytes_obj(o: &Object, label: &str) -> Result<Vec<u8>, RuntimeError> {
         Object::Str(s) => Ok(s.to_string().into_bytes()),
         other => Err(type_error(format!(
             "{label}: expected bytes/bytearray, got {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }

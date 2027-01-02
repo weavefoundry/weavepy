@@ -488,7 +488,7 @@ fn append(chunk: &Object, buf: &mut Vec<u8>) -> Result<usize, RuntimeError> {
         }
         other => Err(crate::error::type_error(format!(
             "a bytes-like object is required, not '{}'",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }

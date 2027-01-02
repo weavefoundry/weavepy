@@ -229,7 +229,7 @@ pub fn symtable(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "symtable() argument 'filename' must be str, bytes or os.PathLike, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => return Err(type_error("symtable expected 3 arguments")),
@@ -239,7 +239,7 @@ pub fn symtable(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "symtable() argument 'compile_type' must be str, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => return Err(type_error("symtable expected 3 arguments")),

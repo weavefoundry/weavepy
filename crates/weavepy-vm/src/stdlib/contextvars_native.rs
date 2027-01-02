@@ -160,7 +160,7 @@ fn repr(obj: &Object) -> String {
             let globals = interp.builtins_dict();
             interp
                 .repr_of(obj, &globals)
-                .unwrap_or_else(|_| format!("<{} object>", obj.type_name()))
+                .unwrap_or_else(|_| format!("<{} object>", obj.type_name_owned()))
         }
         Err(_) => format!("<{} object>", obj.type_name()),
     }

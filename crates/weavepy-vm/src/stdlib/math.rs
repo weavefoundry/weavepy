@@ -790,7 +790,7 @@ fn to_f64(args: &[Object], func: &str, idx: usize) -> Result<f64, RuntimeError> 
             Some(f) => Ok(f),
             None => Err(type_error(format!(
                 "{func}() argument must be int or float, not '{}'",
-                other.type_name()
+                other.type_name_owned()
             ))),
         },
         None => Err(type_error(format!(
@@ -828,7 +828,7 @@ pub(crate) fn index_bigint(o: &Object) -> Result<num_bigint::BigInt, RuntimeErro
                 }
                 return Err(type_error(format!(
                     "__index__ returned non-int (type {})",
-                    r.type_name()
+                    r.type_name_owned()
                 )));
             }
         }
@@ -845,7 +845,7 @@ pub(crate) fn index_bigint(o: &Object) -> Result<num_bigint::BigInt, RuntimeErro
     }
     Err(type_error(format!(
         "'{}' object cannot be interpreted as an integer",
-        o.type_name()
+        o.type_name_owned()
     )))
 }
 
@@ -1114,12 +1114,12 @@ fn floor_ceil_trunc(
                 }
                 return Err(type_error(format!(
                     "must be real number, not {}",
-                    obj.type_name()
+                    obj.type_name_owned()
                 )));
             }
             Err(type_error(format!(
                 "type {} doesn't define {dunder} method",
-                obj.type_name(),
+                obj.type_name_owned(),
             )))
         }
     }
@@ -1592,7 +1592,7 @@ fn math_isclose(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
             Some(f) => Ok(f),
             None => Err(type_error(format!(
                 "isclose() {what} must be a real number, not '{}'",
-                obj.type_name()
+                obj.type_name_owned()
             ))),
         }
     }
@@ -1736,7 +1736,7 @@ fn collect_numbers(arg: &Object, func: &str) -> Result<Vec<f64>, RuntimeError> {
     let iter = interp.iter_object(arg.clone()).map_err(|_| {
         type_error(format!(
             "{func}() argument must be iterable, not '{}'",
-            arg.type_name()
+            arg.type_name_owned()
         ))
     })?;
     let mut out = Vec::new();
@@ -1756,7 +1756,7 @@ fn object_to_f64(value: &Object, func: &str) -> Result<f64, RuntimeError> {
             let _ = func;
             Err(type_error(format!(
                 "must be real number, not {}",
-                value.type_name()
+                value.type_name_owned()
             )))
         }
     }
@@ -1916,9 +1916,12 @@ fn math_prod(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Run
         .ok_or_else(|| type_error("prod() requires an active interpreter"))?;
     // SAFETY: published by an enclosing live VM frame; GIL-exclusive.
     let interp = unsafe { &mut *ptr };
-    let iter = interp
-        .iter_object(args[0].clone())
-        .map_err(|_| type_error(format!("'{}' object is not iterable", args[0].type_name())))?;
+    let iter = interp.iter_object(args[0].clone()).map_err(|_| {
+        type_error(format!(
+            "'{}' object is not iterable",
+            args[0].type_name_owned()
+        ))
+    })?;
     let mut acc = start;
     while let Some(item) = interp.iter_next_object(iter.clone())? {
         acc = interp.op_binary(&acc, &item, weavepy_compiler::BinOpKind::Mult)?;
@@ -2083,12 +2086,18 @@ fn math_sumprod(args: &[Object]) -> Result<Object, RuntimeError> {
         .ok_or_else(|| type_error("sumprod() requires an active interpreter"))?;
     // SAFETY: published by an enclosing live VM frame; GIL-exclusive.
     let interp = unsafe { &mut *ptr };
-    let p_iter = interp
-        .iter_object(args[0].clone())
-        .map_err(|_| type_error(format!("'{}' object is not iterable", args[0].type_name())))?;
-    let q_iter = interp
-        .iter_object(args[1].clone())
-        .map_err(|_| type_error(format!("'{}' object is not iterable", args[1].type_name())))?;
+    let p_iter = interp.iter_object(args[0].clone()).map_err(|_| {
+        type_error(format!(
+            "'{}' object is not iterable",
+            args[0].type_name_owned()
+        ))
+    })?;
+    let q_iter = interp.iter_object(args[1].clone()).map_err(|_| {
+        type_error(format!(
+            "'{}' object is not iterable",
+            args[1].type_name_owned()
+        ))
+    })?;
 
     let mut total = Object::Int(0);
     let mut int_total = 0_i64;

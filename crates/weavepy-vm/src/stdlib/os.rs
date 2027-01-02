@@ -1884,7 +1884,7 @@ fn mode_arg(obj: &Object, func: &str) -> Result<u32, RuntimeError> {
         Object::Bool(b) => Ok(u32::from(*b)),
         _ => Err(type_error(format!(
             "{func}: mode should be an integer, not {}",
-            obj.type_name()
+            obj.type_name_owned()
         ))),
     }
 }
@@ -2121,7 +2121,7 @@ fn os_listdir(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other @ (Object::ByteArray(_) | Object::MemoryView(_))) => {
             return Err(type_error(format!(
                 "listdir: path should be string, bytes or os.PathLike, not {}",
-                other.type_name()
+                other.type_name_owned()
             )));
         }
         Some(other) => (path_to_string(other, "listdir")?, false),
@@ -2267,7 +2267,7 @@ fn os_close_stub(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(Object::Str(_)) | None => Ok(Object::None),
         Some(other) => Err(type_error(format!(
             "close() arg must be int, got {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -3405,7 +3405,7 @@ pub(super) fn dir_fd_arg(kwargs: &[(String, Object)]) -> Result<Option<libc::c_i
         )),
         Some(other) => Err(type_error(format!(
             "argument should be integer or None, not {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -3556,7 +3556,7 @@ pub fn os_fspath(args: &[Object]) -> Result<Object, RuntimeError> {
             let ptr = crate::vm_singletons::current_interpreter_ptr().ok_or_else(|| {
                 type_error(format!(
                     "expected str, bytes or os.PathLike object, not {}",
-                    obj.type_name()
+                    obj.type_name_owned()
                 ))
             })?;
             // SAFETY: published by the enclosing VM frame on this thread.
@@ -3589,7 +3589,7 @@ pub fn os_fspath(args: &[Object]) -> Result<Object, RuntimeError> {
         }
         other => Err(type_error(format!(
             "expected str, bytes or os.PathLike object, not {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -3605,13 +3605,13 @@ fn fspath_to_str_or_bytes(obj: &Object, func: &str) -> Result<Object, RuntimeErr
             Some(n @ (Object::Str(_) | Object::WStr(_) | Object::Bytes(_))) => Ok(n),
             _ => Err(type_error(format!(
                 "expected str, bytes or os.PathLike object, not {}",
-                obj.type_name()
+                obj.type_name_owned()
             ))),
         },
         other => Err(type_error(format!(
             "{}() argument must be str, bytes, or os.PathLike object, not {}",
             func,
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -3726,7 +3726,7 @@ fn os_scandir(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "scandir: path should be string, bytes, os.PathLike or integer, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -5815,7 +5815,7 @@ fn os_readinto(args: &[Object]) -> Result<Object, RuntimeError> {
         None => {
             return Err(type_error(format!(
                 "'{}' object cannot be interpreted as an integer",
-                args[0].type_name()
+                args[0].type_name_owned()
             )))
         }
     };
@@ -6412,7 +6412,7 @@ fn id_arg(args: &[Object], idx: usize, what: &str) -> Result<u32, RuntimeError> 
         Some(other) => other.as_i64().ok_or_else(|| {
             type_error(format!(
                 "{what} should be integer, not {}",
-                other.type_name()
+                other.type_name_owned()
             ))
         })?,
         None => return Err(type_error(format!("{what} should be integer"))),
@@ -7080,7 +7080,7 @@ fn os_startfile(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
         Some(Object::Str(s)) => Ok(s.to_string()),
         Some(other) => Err(type_error(format!(
             "startfile() {what} must be str, not {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
     };
     let operation = str_arg(
@@ -8168,7 +8168,7 @@ fn struct_seq_init(
         Some(other) => {
             return Err(type_error(format!(
                 "{name}() argument 2 must be dict, not {}",
-                other.type_name()
+                other.type_name_owned()
             )));
         }
     };
@@ -8662,7 +8662,7 @@ fn path_arg(func: &str, p: &Object) -> Result<Object, RuntimeError> {
     }
     Err(type_error(format!(
         "{func}: path should be string, bytes or os.PathLike, not {}",
-        p.type_name()
+        p.type_name_owned()
     )))
 }
 
@@ -8802,7 +8802,7 @@ fn as_str(obj: &Object, func: &str) -> Result<String, RuntimeError> {
         Object::Str(s) => Ok(s.to_string()),
         _ => Err(type_error(format!(
             "{func}() argument must be str, not '{}'",
-            obj.type_name()
+            obj.type_name_owned()
         ))),
     }
 }
@@ -9366,7 +9366,7 @@ pub(crate) fn path_to_string(obj: &Object, func: &str) -> Result<String, Runtime
         other => {
             return Err(type_error(format!(
                 "{func}: path should be string, bytes or os.PathLike, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };

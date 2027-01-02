@@ -1888,7 +1888,7 @@ fn obj_contains(args: &[Object]) -> Result<Object, RuntimeError> {
         return Err(type_error(match recv {
             Object::Set(_) | Object::FrozenSet(_) | Object::Dict(_) => format!(
                 "{}.__contains__() takes exactly one argument ({given} given)",
-                recv.type_name()
+                recv.type_name_owned()
             ),
             _ => format!("expected 1 argument, got {given}"),
         }));
@@ -2421,7 +2421,7 @@ pub(crate) fn numeric_dunder(self_repr: &Object, name: &str) -> Option<BuiltinFn
                 Some(other) => {
                     return Err(type_error(format!(
                         "__format__() argument 1 must be str, not {}",
-                        other.type_name()
+                        other.type_name_owned()
                     )))
                 }
                 None => String::new(),
@@ -2911,7 +2911,7 @@ fn slot_format(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "__format__() argument 1 must be str, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -3133,7 +3133,7 @@ fn str_slot_str(args: &[Object]) -> Result<Object, RuntimeError> {
             Some(n @ (Object::Str(_) | Object::WStr(_))) => Ok(n),
             _ => Err(type_error(format!(
                 "descriptor '__str__' requires a 'str' object but received a '{}'",
-                o.type_name()
+                o.type_name_owned()
             ))),
         },
     }
@@ -3325,7 +3325,7 @@ pub(crate) fn coerce_index_i64(o: &Object) -> Result<i64, RuntimeError> {
     }
     Err(type_error(format!(
         "'{}' object cannot be interpreted as an integer",
-        o.type_name()
+        o.type_name_owned()
     )))
 }
 
@@ -3342,13 +3342,13 @@ pub(crate) fn coerce_index_object(o: &Object) -> Result<Object, RuntimeError> {
     if !matches!(o, Object::Instance(_) | Object::Foreign(_)) {
         return Err(type_error(format!(
             "'{}' object cannot be interpreted as an integer",
-            o.type_name()
+            o.type_name_owned()
         )));
     }
     let ptr = crate::vm_singletons::current_interpreter_ptr().ok_or_else(|| {
         type_error(format!(
             "'{}' object cannot be interpreted as an integer",
-            o.type_name()
+            o.type_name_owned()
         ))
     })?;
     // SAFETY: published by an enclosing VM frame still live on this thread.
@@ -3374,7 +3374,7 @@ pub(crate) fn coerce_index_object(o: &Object) -> Result<Object, RuntimeError> {
             let Ok(method) = interp.load_attr_public(o, "__index__") else {
                 return Err(type_error(format!(
                     "'{}' object cannot be interpreted as an integer",
-                    o.type_name()
+                    o.type_name_owned()
                 )));
             };
             let globals = interp.builtins_dict();
@@ -3386,7 +3386,7 @@ pub(crate) fn coerce_index_object(o: &Object) -> Result<Object, RuntimeError> {
         Object::Bool(b) => Ok(Object::Int(i64::from(b))),
         other => Err(type_error(format!(
             "__index__ returned non-int (type {})",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -3461,7 +3461,7 @@ pub(crate) fn try_coerce_index_i64(o: &Object) -> Option<Result<i64, RuntimeErro
         }
         Err(type_error(format!(
             "__index__ returned non-int (type {})",
-            r.type_name()
+            r.type_name_owned()
         )))
     })())
 }
@@ -3696,7 +3696,7 @@ fn b_str(args: &[Object]) -> Result<Object, RuntimeError> {
             other => {
                 return Err(type_error(format!(
                     "str() argument 'encoding' must be str, not {}",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         };
@@ -3706,7 +3706,7 @@ fn b_str(args: &[Object]) -> Result<Object, RuntimeError> {
             Some(other) => {
                 return Err(type_error(format!(
                     "str() argument 'errors' must be str, not {}",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         };
@@ -3721,7 +3721,7 @@ fn b_str(args: &[Object]) -> Result<Object, RuntimeError> {
             None => {
                 return Err(type_error(format!(
                     "decoding to str: need a bytes-like object, {} found",
-                    args[0].type_name()
+                    args[0].type_name_owned()
                 )));
             }
         };
@@ -3841,7 +3841,7 @@ fn b_format(args: &[Object]) -> Result<Object, RuntimeError> {
             let name = if matches!(other, Object::None) {
                 "None".to_owned()
             } else {
-                other.type_name().to_string()
+                other.type_name_owned()
             };
             return Err(type_error(format!(
                 "format() argument 2 must be str, not {name}"
@@ -4302,7 +4302,7 @@ pub(crate) fn call_annotate_value(annotate: Option<&Object>) -> Result<Object, R
             if !matches!(result, Object::Dict(_)) {
                 return Err(type_error(format!(
                     "__annotate__ returned non-dict of type '{}'",
-                    result.type_name()
+                    result.type_name_owned()
                 )));
             }
             Ok(result)
@@ -4579,7 +4579,7 @@ fn b_getattr(args: &[Object]) -> Result<Object, RuntimeError> {
         None => {
             return Err(type_error(format!(
                 "attribute name must be string, not '{}'",
-                args[1].type_name()
+                args[1].type_name_owned()
             )))
         }
     };
@@ -4594,7 +4594,7 @@ fn b_getattr(args: &[Object]) -> Result<Object, RuntimeError> {
             Some(d) => Ok(d),
             None => Err(crate::error::attribute_error(format!(
                 "'{}' object has no attribute '{}'",
-                args[0].type_name(),
+                args[0].type_name_owned(),
                 name
             ))),
         },
@@ -4612,7 +4612,7 @@ fn b_setattr(args: &[Object]) -> Result<Object, RuntimeError> {
         None => {
             return Err(type_error(format!(
                 "attribute name must be string, not '{}'",
-                args[1].type_name()
+                args[1].type_name_owned()
             )))
         }
     };
@@ -4636,7 +4636,7 @@ fn b_delattr(args: &[Object]) -> Result<Object, RuntimeError> {
         None => {
             return Err(type_error(format!(
                 "attribute name must be string, not '{}'",
-                args[1].type_name()
+                args[1].type_name_owned()
             )))
         }
     };
@@ -4663,7 +4663,7 @@ fn b_hasattr(args: &[Object]) -> Result<Object, RuntimeError> {
         None => {
             return Err(type_error(format!(
                 "attribute name must be string, not '{}'",
-                args[1].type_name()
+                args[1].type_name_owned()
             )))
         }
     };
@@ -4688,7 +4688,7 @@ fn b_vars(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(Object::Type(t)) => Ok(Object::Dict(t.dict.clone())),
         Some(other) => Err(type_error(format!(
             "vars() argument must have __dict__, not '{}'",
-            other.type_name()
+            other.type_name_owned()
         ))),
         None => Err(type_error("vars() with no argument requires a frame")),
     }
@@ -5506,7 +5506,7 @@ pub(crate) fn code_type_call(
             Object::Int(_) => Err(value_error(format!("code: {field} must be non-negative"))),
             _ => Err(type_error(format!(
                 "code: {field} must be int, not {}",
-                o.type_name()
+                o.type_name_owned()
             ))),
         }
     }
@@ -5515,7 +5515,7 @@ pub(crate) fn code_type_call(
             Object::Bytes(b) => Ok(b.to_vec()),
             _ => Err(type_error(format!(
                 "code: {field} must be bytes, not {}",
-                o.type_name()
+                o.type_name_owned()
             ))),
         }
     }
@@ -5524,7 +5524,7 @@ pub(crate) fn code_type_call(
             Object::Str(s) => Ok(s.to_string()),
             _ => Err(type_error(format!(
                 "code: {field} must be str, not {}",
-                o.type_name()
+                o.type_name_owned()
             ))),
         }
     }
@@ -5533,7 +5533,7 @@ pub(crate) fn code_type_call(
             Object::Tuple(t) => t.iter().map(|it| want_str(it, field)).collect(),
             _ => Err(type_error(format!(
                 "code: {field} must be tuple, not {}",
-                o.type_name()
+                o.type_name_owned()
             ))),
         }
     }
@@ -5552,7 +5552,7 @@ pub(crate) fn code_type_call(
         other => {
             return Err(type_error(format!(
                 "code: constants must be tuple, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -6061,7 +6061,7 @@ fn attr_set(obj: &Object, name: &str, value: Object) -> Result<(), RuntimeError>
         Object::BoundMethod(_) => Err(crate::bound_method_readonly_error(name, false)),
         _ => Err(type_error(format!(
             "'{}' object has no attribute '{}'",
-            obj.type_name(),
+            obj.type_name_owned(),
             name
         ))),
     }
@@ -6166,7 +6166,7 @@ pub(crate) fn b_int_compat(args: &[Object]) -> Result<Object, RuntimeError> {
         }
         _ => Err(type_error(format!(
             "int() argument must be a string, a bytes-like object or a real number, not '{}'",
-            args[0].type_name()
+            args[0].type_name_owned()
         ))),
     }
 }
@@ -6490,7 +6490,7 @@ fn int_bit_length(args: &[Object]) -> Result<Object, RuntimeError> {
     let n = v.as_bigint().ok_or_else(|| {
         type_error(format!(
             "bit_length: '{}' object is not an integer",
-            v.type_name()
+            v.type_name_owned()
         ))
     })?;
     let bits = n.bits();
@@ -6518,7 +6518,7 @@ fn int_bit_count(args: &[Object]) -> Result<Object, RuntimeError> {
     let n = v.as_bigint().ok_or_else(|| {
         type_error(format!(
             "bit_count: '{}' object is not an integer",
-            v.type_name()
+            v.type_name_owned()
         ))
     })?;
     Ok(Object::Int(count(&n) as i64))
@@ -6549,7 +6549,7 @@ fn int_as_integer_ratio(args: &[Object]) -> Result<Object, RuntimeError> {
     let n = v.as_bigint().ok_or_else(|| {
         type_error(format!(
             "as_integer_ratio: '{}' object is not an integer",
-            v.type_name()
+            v.type_name_owned()
         ))
     })?;
     Ok(Object::new_tuple_array([
@@ -7524,12 +7524,12 @@ fn fromhex_string_arg(arg: Option<&Object>) -> Result<String, RuntimeError> {
             Ok(b) => Ok(b.into_iter().map(char::from).collect()),
             Err(_) => Err(type_error(format!(
                 "fromhex() argument must be str or bytes-like, not {}",
-                other.type_name()
+                other.type_name_owned()
             ))),
         },
         Some(other) => Err(type_error(format!(
             "fromhex() argument must be str or bytes-like, not {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
         None => Err(type_error(
             "descriptor 'fromhex' of 'bytes' object needs an argument",
@@ -7582,7 +7582,7 @@ pub(crate) fn b_float_getformat_cls(args: &[Object]) -> Result<Object, RuntimeEr
         Some(other) => {
             return Err(type_error(format!(
                 "__getformat__() argument must be string, not {}",
-                other.type_name()
+                other.type_name_owned()
             )));
         }
         None => return Err(type_error("__getformat__() missing required argument")),
@@ -7847,7 +7847,7 @@ fn b_float(args: &[Object]) -> Result<Object, RuntimeError> {
         }
         _ => Err(type_error(format!(
             "float() argument must be a string or a number, not '{}'",
-            args[0].type_name()
+            args[0].type_name_owned()
         ))),
     }
 }
@@ -8768,7 +8768,7 @@ fn byte_item_value(o: &Object) -> Result<u8, RuntimeError> {
         }
         other => Err(type_error(format!(
             "'{}' object cannot be interpreted as an integer",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -8910,7 +8910,7 @@ fn bytes_from_source_obj(src: &Object, type_name: &str) -> Result<Vec<u8>, Runti
                         return bytes_argview(&r).map_err(|_| {
                             type_error(format!(
                                 "__bytes__ returned non-bytes (type {})",
-                                r.type_name()
+                                r.type_name_owned()
                             ))
                         });
                     }
@@ -8974,7 +8974,7 @@ fn bytes_from_source_obj(src: &Object, type_name: &str) -> Result<Vec<u8>, Runti
             if !iterable {
                 return Err(type_error(format!(
                     "cannot convert '{}' object to {}",
-                    src.type_name(),
+                    src.type_name_owned(),
                     type_name
                 )));
             }
@@ -9006,7 +9006,7 @@ fn bytes_from_source_obj(src: &Object, type_name: &str) -> Result<Vec<u8>, Runti
             {
                 return Err(type_error(format!(
                     "cannot convert '{}' object to {}",
-                    other.type_name(),
+                    other.type_name_owned(),
                     type_name
                 )));
             }
@@ -9033,7 +9033,7 @@ fn bytes_from_iterable_reentrant(src: &Object, type_name: &str) -> Result<Vec<u8
         let mut it = src.make_iter().map_err(|_| {
             type_error(format!(
                 "cannot convert '{}' object to {}",
-                src.type_name(),
+                src.type_name_owned(),
                 type_name
             ))
         })?;
@@ -9080,7 +9080,7 @@ fn bytes_construct(
         Some(o) => {
             return Err(type_error(format!(
                 "{type_name}() argument 'encoding' must be str, not {}",
-                o.type_name()
+                o.type_name_owned()
             )))
         }
     };
@@ -9090,7 +9090,7 @@ fn bytes_construct(
         Some(o) => {
             return Err(type_error(format!(
                 "{type_name}() argument 'errors' must be str, not {}",
-                o.type_name()
+                o.type_name_owned()
             )))
         }
     };
@@ -9172,7 +9172,7 @@ fn b_bytes_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
                     if !is_bytes {
                         return Err(type_error(format!(
                             "__bytes__ returned non-bytes (type {})",
-                            r.type_name()
+                            r.type_name_owned()
                         )));
                     }
                     return Ok(r);
@@ -9298,7 +9298,7 @@ fn open_path_arg(obj: &Object) -> Result<(String, bool, std::ffi::OsString), Run
             let fspath = interp.load_attr_public(obj, "__fspath__").map_err(|_| {
                 type_error(format!(
                     "expected str, bytes or os.PathLike object, not {}",
-                    obj.type_name()
+                    obj.type_name_owned()
                 ))
             })?;
             let resolved = interp.call_object(fspath, &[], &[])?;
@@ -9308,13 +9308,13 @@ fn open_path_arg(obj: &Object) -> Result<(String, bool, std::ffi::OsString), Run
                 Object::Bytes(b) => Ok(from_bytes(&b)),
                 other => Err(type_error(format!(
                     "expected __fspath__() to return str or bytes, not {}",
-                    other.type_name()
+                    other.type_name_owned()
                 ))),
             }
         }
         _ => Err(type_error(format!(
             "expected str, bytes or os.PathLike object, not {}",
-            obj.type_name()
+            obj.type_name_owned()
         ))),
     }
 }
@@ -9627,7 +9627,7 @@ pub(crate) fn b_abs(args: &[Object]) -> Result<Object, RuntimeError> {
         Object::Bool(b) => Ok(Object::Int(i64::from(*b))),
         other => Err(type_error(format!(
             "bad operand type for abs(): '{}'",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -10191,7 +10191,7 @@ pub(crate) fn b_reversed(args: &[Object]) -> Result<Object, RuntimeError> {
     if !sequence {
         return Err(type_error(format!(
             "'{}' object is not reversible",
-            iterable.type_name()
+            iterable.type_name_owned()
         )));
     }
     // Otherwise materialize the source in *forward* order; the Reversed
@@ -10337,7 +10337,10 @@ fn b_any(args: &[Object]) -> Result<Object, RuntimeError> {
 
 fn b_isinstance(args: &[Object]) -> Result<Object, RuntimeError> {
     if args.len() != 2 {
-        return Err(type_error("isinstance expected 2 arguments"));
+        return Err(type_error(format!(
+            "isinstance expected 2 arguments, got {}",
+            args.len()
+        )));
     }
     let obj = &args[0];
     let class = &args[1];
@@ -10563,7 +10566,10 @@ pub fn super_descr_get_impl(args: &[Object]) -> Result<Object, RuntimeError> {
 
 fn b_issubclass(args: &[Object]) -> Result<Object, RuntimeError> {
     if args.len() != 2 {
-        return Err(type_error("issubclass expected 2 arguments"));
+        return Err(type_error(format!(
+            "issubclass expected 2 arguments, got {}",
+            args.len()
+        )));
     }
     let cls = match &args[0] {
         Object::Type(t) => t.clone(),
@@ -11962,7 +11968,7 @@ fn b_ord(args: &[Object]) -> Result<Object, RuntimeError> {
         }
         other => Err(type_error(format!(
             "ord() expected string of length 1, but {} found",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -12215,8 +12221,8 @@ fn pow_simple(base: &Object, exp: &Object) -> Result<Object, RuntimeError> {
         }
         _ => Err(type_error(format!(
             "unsupported operand type(s) for ** or pow(): '{}' and '{}'",
-            base.type_name(),
-            exp.type_name()
+            base.type_name_owned(),
+            exp.type_name_owned()
         ))),
     }
 }
@@ -12371,7 +12377,7 @@ fn bigint_from(o: &Object, fn_name: &str) -> Result<BigInt, RuntimeError> {
         Object::Bool(b) => Ok(BigInt::from(i64::from(*b))),
         _ => Err(type_error(format!(
             "{fn_name}() requires integer arguments, got '{}'",
-            o.type_name()
+            o.type_name_owned()
         ))),
     }
 }
@@ -12497,7 +12503,7 @@ fn b_next(args: &[Object]) -> Result<Object, RuntimeError> {
     } else {
         Err(type_error(format!(
             "'{}' object is not an iterator",
-            it.type_name()
+            it.type_name_owned()
         )))
     }
 }
@@ -12567,7 +12573,10 @@ fn b_anext(_args: &[Object]) -> Result<Object, RuntimeError> {
 
 pub(crate) fn b_divmod(args: &[Object]) -> Result<Object, RuntimeError> {
     if args.len() != 2 {
-        return Err(type_error("divmod expected 2 arguments"));
+        return Err(type_error(format!(
+            "divmod expected 2 arguments, got {}",
+            args.len()
+        )));
     }
     // Float divmod is a single fused operation in CPython with its own
     // ZeroDivisionError message ("division by zero"), and computing `//`
@@ -12684,7 +12693,7 @@ pub(crate) fn b_round(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "'{}' object cannot be interpreted as an integer",
-                other.type_name()
+                other.type_name_owned()
             )));
         }
     };
@@ -12708,7 +12717,10 @@ pub(crate) fn b_round(args: &[Object]) -> Result<Object, RuntimeError> {
             // to `n` decimal places. Fresh object in CPython (NaN identity).
             Some(n) => double_round(*f, n).map(crate::object::fresh_float),
         },
-        _ => Err(type_error("round() argument must be int or float")),
+        other => Err(type_error(format!(
+            "type {} doesn't define __round__ method",
+            other.type_name_owned()
+        ))),
     }
 }
 
@@ -13846,7 +13858,7 @@ fn str_join(args: &[Object]) -> Result<Object, RuntimeError> {
                 _ => {
                     return Err(type_error(format!(
                         "sequence item {index}: expected str instance, {} found",
-                        other.type_name()
+                        other.type_name_owned()
                     )))
                 }
             },
@@ -15737,7 +15749,7 @@ fn str_encode(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
             None => {
                 return Err(type_error(format!(
                     "encode() argument 'encoding' must be str, not {}",
-                    o.type_name()
+                    o.type_name_owned()
                 )))
             }
         },
@@ -16359,7 +16371,7 @@ pub(crate) fn list_imul(args: &[Object]) -> Result<Object, RuntimeError> {
             None => {
                 return Err(type_error(format!(
                     "can't multiply sequence by non-int of type '{}'",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         },
@@ -16367,18 +16379,20 @@ pub(crate) fn list_imul(args: &[Object]) -> Result<Object, RuntimeError> {
     let l = list_self(args)?;
     let mut data = l.borrow_mut();
     if n <= 0 {
-        data.clear();
-    } else {
-        let unit = data.len();
-        let times = crate::checked_repeat_count(unit, n, "list")?;
-        let extra = unit.saturating_mul(times.saturating_sub(1));
-        if data.try_reserve_exact(extra).is_err() {
-            return Err(crate::error::memory_error(""));
-        }
-        let original = data.clone();
-        for _ in 1..n {
-            data.extend_from_slice(&original);
-        }
+        let evicted = std::mem::take(&mut *data);
+        drop(data);
+        crate::release_last_first(evicted);
+        return Ok(args[0].clone());
+    }
+    let unit = data.len();
+    let times = crate::checked_repeat_count(unit, n, "list")?;
+    let extra = unit.saturating_mul(times.saturating_sub(1));
+    if data.try_reserve_exact(extra).is_err() {
+        return Err(crate::error::memory_error(""));
+    }
+    let original = data.clone();
+    for _ in 1..n {
+        data.extend_from_slice(&original);
     }
     drop(data);
     Ok(args[0].clone())
@@ -16828,9 +16842,7 @@ fn list_clear(args: &[Object]) -> Result<Object, RuntimeError> {
         return Err(type_error("clear() takes no arguments (1 given)"));
     }
     let evicted: Vec<Object> = std::mem::take(&mut *list_self(args)?.borrow_mut());
-    for v in evicted {
-        drop(v);
-    }
+    crate::release_last_first(evicted);
     Ok(Object::None)
 }
 
@@ -18288,7 +18300,7 @@ pub(crate) fn dict_ior(args: &[Object]) -> Result<Object, RuntimeError> {
     let mut it = other.make_iter().map_err(|_| {
         type_error(format!(
             "unsupported operand type(s) for |=: 'dict' and '{}'",
-            other.type_name()
+            other.type_name_owned()
         ))
     })?;
     let mut i = 0usize;
@@ -19997,7 +20009,7 @@ fn bytes_argview_owned(arg: &Object) -> Result<Vec<u8>, RuntimeError> {
         }
         _ => Err(type_error(format!(
             "a bytes-like object is required, not '{}'",
-            arg.type_name()
+            arg.type_name_owned()
         ))),
     }
 }
@@ -20279,7 +20291,7 @@ fn bytes_hex_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
                 other => {
                     return Err(type_error(format!(
                         "sep must be str or bytes, not {}",
-                        other.type_name()
+                        other.type_name_owned()
                     )))
                 }
             }
@@ -20297,7 +20309,7 @@ fn bytes_hex_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
         Some(other) => {
             return Err(type_error(format!(
                 "'{}' object cannot be interpreted as an integer",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -20462,7 +20474,7 @@ fn bytes_match_prefix_suffix(
                     type_error(format!(
                         "tuple for {name} must only contain bytes-like objects, \
                          not '{}'",
-                        item.type_name()
+                        item.type_name_owned()
                     ))
                 })?;
                 if test(&needle) {
@@ -21714,7 +21726,7 @@ fn bytes_pad_args<'a>(
                     return Err(type_error(format!(
                         "{name}() argument 2 must be a byte string of length 1, \
                          not '{}'",
-                        o.type_name()
+                        o.type_name_owned()
                     )))
                 }
             }
@@ -21933,7 +21945,7 @@ pub(crate) fn bytearray_byte_arg(arg: &Object) -> Result<u8, RuntimeError> {
         }
         other => Err(type_error(format!(
             "'{}' object cannot be interpreted as an integer",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -22204,9 +22216,12 @@ fn bytearray_extend(args: &[Object]) -> Result<Object, RuntimeError> {
     // as CPython's `bytearray_extend` does via `_getbytevalue`).
     // Generators and user-`__iter__` objects were materialised by the
     // interpreter's dispatch shim before reaching this builtin.
-    let mut it = other
-        .make_iter()
-        .map_err(|_| type_error(format!("can't extend bytearray with {}", other.type_name())))?;
+    let mut it = other.make_iter().map_err(|_| {
+        type_error(format!(
+            "can't extend bytearray with {}",
+            other.type_name_owned()
+        ))
+    })?;
     // Collect first so a mid-iteration error leaves the target
     // unchanged (CPython builds into a fresh buffer too).
     let mut tmp: Vec<u8> = Vec::new();
@@ -22249,7 +22264,7 @@ fn bytearray_resize(args: &[Object]) -> Result<Object, RuntimeError> {
             other => {
                 return Err(type_error(format!(
                     "'{}' object cannot be interpreted as an integer",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         },
@@ -22640,7 +22655,7 @@ pub(crate) fn file_readinto(args: &[Object]) -> Result<Object, RuntimeError> {
                 if mv.readonly.get() || !mv.is_c_contiguous() {
                     return Err(type_error(format!(
                         "readinto() argument must be read-write bytes-like object, not {}",
-                        obj.type_name()
+                        obj.type_name_owned()
                     )));
                 }
                 let capacity = mv.len.get();
@@ -22653,7 +22668,7 @@ pub(crate) fn file_readinto(args: &[Object]) -> Result<Object, RuntimeError> {
                 if wrote.is_none() {
                     return Err(type_error(format!(
                         "readinto() argument must be read-write bytes-like object, not {}",
-                        obj.type_name()
+                        obj.type_name_owned()
                     )));
                 }
                 return Ok(Object::Int(n as i64));
@@ -22674,7 +22689,10 @@ pub(crate) fn file_readinto(args: &[Object]) -> Result<Object, RuntimeError> {
         other => {
             return Err(type_error(format!(
                 "readinto() argument must be read-write bytes-like object, not {}",
-                other.map_or("nothing", |o| o.type_name())
+                other.map_or_else(
+                    || "nothing".to_owned(),
+                    crate::object::Object::type_name_owned
+                )
             )))
         }
     };
@@ -22731,7 +22749,7 @@ pub(crate) fn file_readline(args: &[Object]) -> Result<Object, RuntimeError> {
             Err(_) => {
                 return Err(type_error(format!(
                     "'{}' object cannot be interpreted as an integer",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         },
@@ -23110,7 +23128,7 @@ pub(crate) fn file_write(args: &[Object]) -> Result<Object, RuntimeError> {
             if !f.binary {
                 return Err(type_error(format!(
                     "write() argument must be str, not {}",
-                    other.type_name()
+                    other.type_name_owned()
                 )));
             }
             f.write_bytes(&bytes_argview(other)?)?
@@ -23150,7 +23168,7 @@ pub(crate) fn file_writelines(args: &[Object]) -> Result<Object, RuntimeError> {
             other => {
                 return Err(type_error(format!(
                     "writelines() argument must be a list of strings, not '{}'",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         }
@@ -23926,7 +23944,7 @@ fn memoryview_tobytes(
         Some(other) => {
             return Err(type_error(format!(
                 "tobytes() argument 'order' must be str or None, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -24550,7 +24568,10 @@ pub(crate) fn bytearray_imul(args: &[Object]) -> Result<Object, RuntimeError> {
     let n = args.get(1).and_then(|o| o.as_i64()).ok_or_else(|| {
         type_error(format!(
             "can't multiply sequence by non-int of type '{}'",
-            args.get(1).map_or("NoneType", |o| o.type_name())
+            args.get(1).map_or_else(
+                || "NoneType".to_owned(),
+                crate::object::Object::type_name_owned
+            )
         ))
     })?;
     let mut data = ba.borrow_mut();
@@ -24770,7 +24791,7 @@ pub(crate) fn namespace_reduce(args: &[Object]) -> Result<Object, RuntimeError> 
         .first()
         .ok_or_else(|| type_error("__reduce__() missing self"))?;
     let d = ns_dict_of(recv)
-        .ok_or_else(|| type_error(format!("cannot pickle '{}' object", recv.type_name())))?;
+        .ok_or_else(|| type_error(format!("cannot pickle '{}' object", recv.type_name_owned())))?;
     // A fresh dict object, not the live `ns_dict` Rc: the namespace and
     // its dict would otherwise share one object id, and pickle's memo
     // would resolve the state back to the namespace itself.
@@ -24803,7 +24824,7 @@ pub(crate) fn namespace_replace(
     let self_dict = ns_dict_of(recv).ok_or_else(|| {
         type_error(format!(
             "descriptor '__replace__' requires a 'types.SimpleNamespace' object but received a '{}'",
-            recv.type_name()
+            recv.type_name_owned()
         ))
     })?;
     let cls = ns_class_of(recv);
@@ -24835,7 +24856,7 @@ pub(crate) fn namespace_replace(
         return Err(type_error(format!(
             "expect types.SimpleNamespace type, but {}() returned '{}' object",
             cls_name,
-            new.type_name()
+            new.type_name_owned()
         )));
     };
     let entries: Vec<(DictKey, Object)> = self_dict

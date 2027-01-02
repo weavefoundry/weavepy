@@ -2236,7 +2236,7 @@ fn fi_throw(args: &[Object]) -> Result<Object, RuntimeError> {
         other => {
             return Err(type_error(format!(
                 "exceptions must be classes or instances deriving from BaseException, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };

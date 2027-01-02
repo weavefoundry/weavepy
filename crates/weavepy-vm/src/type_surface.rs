@@ -2112,7 +2112,7 @@ fn buffer_flags_arg(arg: Option<&Object>) -> Result<i64, RuntimeError> {
         )),
         Some(other) => Err(type_error(format!(
             "'{}' object cannot be interpreted as an integer",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -2173,7 +2173,7 @@ fn buffer_builtin(args: &[Object]) -> Result<Object, RuntimeError> {
         }
         other => Err(value_error(format!(
             "__buffer__ not supported for '{}'",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -2192,7 +2192,7 @@ pub(crate) fn release_buffer_builtin(args: &[Object]) -> Result<Object, RuntimeE
         Some(other) => {
             return Err(type_error(format!(
                 "expected a memoryview object, got '{}'",
-                other.type_name()
+                other.type_name_owned()
             )));
         }
         None => {

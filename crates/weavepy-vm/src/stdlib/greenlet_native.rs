@@ -783,7 +783,7 @@ fn green_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
         Some(other) => {
             return Err(type_error(format!(
                 "parent must be a greenlet, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };

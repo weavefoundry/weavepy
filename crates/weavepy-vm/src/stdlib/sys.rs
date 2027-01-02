@@ -1316,7 +1316,7 @@ fn sys_call_tracing(args: &[Object]) -> Result<Object, RuntimeError> {
         other => {
             return Err(type_error(format!(
                 "call_tracing() argument 2 must be tuple, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -1370,7 +1370,7 @@ fn sys_setswitchinterval(args: &[Object]) -> Result<Object, RuntimeError> {
         other => {
             return Err(type_error(format!(
                 "must be real number, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -1882,7 +1882,7 @@ fn sys_default_excepthook(args: &[Object]) -> Result<Object, RuntimeError> {
     if !value_is_exception {
         let msg = format!(
             "TypeError: print_exception(): Exception expected for value, {} found\n",
-            value.type_name()
+            value.type_name_owned()
         );
         if let Ok(interp) = crate::builtins::reentrant_interp() {
             let g = interp.builtins_dict();
@@ -1973,7 +1973,7 @@ fn sys_audit(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(crate::error::type_error(format!(
                 "sys.audit() argument 1 must be str, not '{}'",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => return Err(crate::error::type_error("sys.audit() missing event name")),
@@ -3078,7 +3078,7 @@ fn check_asyncgen_hook(v: &Object, which: &str) -> Result<(), RuntimeError> {
     } else {
         Err(type_error(format!(
             "callable {which} expected, got {}",
-            v.type_name()
+            v.type_name_owned()
         )))
     }
 }

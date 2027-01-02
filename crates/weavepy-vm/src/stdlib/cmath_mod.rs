@@ -713,7 +713,7 @@ fn to_complex(o: &Object, func: &str) -> Result<Cx, RuntimeError> {
                 Some(f) => Ok((f, 0.0)),
                 None => Err(type_error(format!(
                     "{func}() argument must be a number, not '{}'",
-                    o.type_name()
+                    o.type_name_owned()
                 ))),
             };
         }
@@ -722,7 +722,7 @@ fn to_complex(o: &Object, func: &str) -> Result<Cx, RuntimeError> {
         Some(f) => Ok((f, 0.0)),
         None => Err(type_error(format!(
             "must be real number, not {}",
-            o.type_name()
+            o.type_name_owned()
         ))),
     }
 }
@@ -734,7 +734,7 @@ fn to_f64(o: &Object, what: &str) -> Result<f64, RuntimeError> {
         Some(f) => Ok(f),
         None => Err(type_error(format!(
             "{what} must be a real number, not '{}'",
-            o.type_name()
+            o.type_name_owned()
         ))),
     }
 }

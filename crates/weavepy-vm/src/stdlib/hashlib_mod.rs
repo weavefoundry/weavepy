@@ -920,7 +920,7 @@ fn get_builtin_constructor_fn(args: &[Object]) -> Result<Object, RuntimeError> {
         // name isn't a str — a TypeError either way.
         return Err(type_error(format!(
             "can only concatenate str (not \"{}\") to str",
-            name_obj.type_name()
+            name_obj.type_name_owned()
         )));
     }
     let name = name_obj.to_str();
@@ -1596,7 +1596,7 @@ fn kdf_bytes(value: &Object) -> Result<Vec<u8>, RuntimeError> {
         Object::Str(_) | Object::WStr(_) | Object::None | Object::Int(_) => {
             Err(type_error(format!(
                 "a bytes-like object is required, not '{}'",
-                value.type_name()
+                value.type_name_owned()
             )))
         }
         _ => bytes_of(value).map(std::borrow::Cow::into_owned),
@@ -1618,7 +1618,7 @@ fn hash_pbkdf2(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, R
     let Object::Str(name) = &name else {
         return Err(type_error(format!(
             "pbkdf2_hmac() argument 'hash_name' must be str, not {}",
-            name.type_name()
+            name.type_name_owned()
         )));
     };
     let (password, salt) = (kdf_bytes(&password)?, kdf_bytes(&salt)?);

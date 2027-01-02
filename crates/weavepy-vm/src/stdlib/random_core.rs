@@ -350,7 +350,7 @@ fn seed_from_object(arg: &Object) -> Result<Mt, RuntimeError> {
         other => {
             return Err(type_error(format!(
                 "cannot seed from '{}'",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };

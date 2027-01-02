@@ -205,7 +205,7 @@ fn bytes_of(arg: Option<&Object>) -> Result<std::borrow::Cow<'_, [u8]>, RuntimeE
         Some(o) => o.bytes_cow().ok_or_else(|| {
             type_error(format!(
                 "a bytes-like object is required, not '{}'",
-                o.type_name()
+                o.type_name_owned()
             ))
         }),
         None => Err(type_error("missing required argument")),
@@ -1091,7 +1091,7 @@ fn zlib_zlibdecompressor(
         Some(o) => {
             return Err(type_error(format!(
                 "'{}' object cannot be interpreted as an integer",
-                o.type_name()
+                o.type_name_owned()
             )))
         }
     };

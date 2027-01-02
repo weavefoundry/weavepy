@@ -1509,7 +1509,7 @@ fn send_data_arg(arg: Option<&Object>) -> Result<std::borrow::Cow<'_, [u8]>, Run
             .ok_or_else(|| {
                 type_error(format!(
                     "a bytes-like object is required, not '{}'",
-                    o.type_name()
+                    o.type_name_owned()
                 ))
             }),
         None => Err(type_error("a bytes-like object is required")),
@@ -1570,7 +1570,10 @@ fn sock_sendto(args: &[Object]) -> Result<Object, RuntimeError> {
         if args.get(2).and_then(Object::as_i64).is_none() {
             return Err(type_error(format!(
                 "'{}' object cannot be interpreted as an integer",
-                args.get(2).map_or("NoneType", |o| o.type_name())
+                args.get(2).map_or_else(
+                    || "NoneType".to_owned(),
+                    crate::object::Object::type_name_owned
+                )
             )));
         }
         args.get(3)
@@ -1590,7 +1593,10 @@ fn sock_sendto(args: &[Object]) -> Result<Object, RuntimeError> {
         };
         return Err(type_error(format!(
             "sendto(): {fam_name} address must be tuple, not {}",
-            addr_arg.map_or("NoneType", |o| o.type_name())
+            addr_arg.map_or_else(
+                || "NoneType".to_owned(),
+                crate::object::Object::type_name_owned
+            )
         )));
     }
     // The destination for an `AF_UNIX` datagram socket is a bare path
@@ -3520,7 +3526,10 @@ fn mod_if_indextoname(args: &[Object]) -> Result<Object, RuntimeError> {
         None => {
             return Err(type_error(format!(
                 "'{}' object cannot be interpreted as an integer",
-                arg.map_or("NoneType", |o| o.type_name())
+                arg.map_or_else(
+                    || "NoneType".to_owned(),
+                    crate::object::Object::type_name_owned
+                )
             )))
         }
     };

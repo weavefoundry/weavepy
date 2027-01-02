@@ -1674,14 +1674,15 @@ unsafe impl ThinPayload for crate::tuple_storage::TupleStorage {
             let p = Arc::as_ptr(&last);
             // SAFETY: `last` is the tuple's one strong owner, so with no
             // weak handle either (`sole_owner`) nothing else reads its
-            // items. Each item's count is given up once: in place here, or
+            // items. Each item's count is given up once: in place here (the
+            // last first), or
             // by the nested release below (which sees the blanked items as
             // scalars).
             unsafe {
                 if crate::rc::sole_owner(p) {
                     let items: &mut [crate::object::Object] = &mut *p.cast_mut();
                     let mut done = 0;
-                    for item in items.iter() {
+                    for item in items.iter().rev() {
                         match item.strong_word() {
                             Some(word) if !crate::rc::plain_release(word) => break,
                             _ => done += 1,
@@ -1692,9 +1693,13 @@ unsafe impl ThinPayload for crate::tuple_storage::TupleStorage {
                         crate::rc::free_arc(p);
                         return;
                     }
-                    for item in &mut items[..done] {
+                    let (rest, gone) = items.split_at_mut(items.len() - done);
+                    for item in gone {
                         ptr::write(item, crate::object::Object::None);
                     }
+                    // (The release goes front to back; CPython's tuples let
+                    // their last item go first.)
+                    rest.reverse();
                 }
             }
         }

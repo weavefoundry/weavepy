@@ -2780,7 +2780,7 @@ impl TypeObject {
             Some(other) => {
                 return Err(type_error(format!(
                     "type __qualname__ must be a str, not {}",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
             None => None,
@@ -4235,9 +4235,6 @@ impl TypeObject {
         }
     }
 
-    /// CPython's `_PyType_GetFullyQualifiedName(type, '.')` (the `%T`
-    /// format): [`Self::qualified_display_name`], but without a
-    /// `__main__` prefix either.
     /// `f` of [`Self::fully_qualified_name`], borrowed from the memo when
     /// it stands (no copy).
     pub fn with_fully_qualified_name<R>(&self, f: impl FnOnce(&str) -> R) -> R {
@@ -4258,6 +4255,9 @@ impl TypeObject {
         f(&self.fully_qualified_name())
     }
 
+    /// CPython's `_PyType_GetFullyQualifiedName(type, '.')` (the `%T`
+    /// format): [`Self::qualified_display_name`], but without a
+    /// `__main__` prefix either.
     pub fn fully_qualified_name(&self) -> String {
         let (full, main) = self.display_names();
         match full.strip_prefix("__main__.") {

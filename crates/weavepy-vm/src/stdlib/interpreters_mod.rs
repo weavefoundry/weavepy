@@ -1016,7 +1016,7 @@ fn i_run_string(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "run_string: source must be str, not '{}'",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => return Err(type_error("run_string: missing source")),
@@ -1055,7 +1055,7 @@ fn i_set_main_attrs(args: &[Object]) -> Result<Object, RuntimeError> {
     };
     for (_, v) in ns.borrow().iter() {
         if !is_shareable(v) {
-            return Err(shareable_error(v.type_name()));
+            return Err(shareable_error(&v.type_name_owned()));
         }
     }
     let mut reg = registry()
@@ -1131,7 +1131,7 @@ fn c_create(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "channel_create: unboundop must be int, not '{}'",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -1180,7 +1180,7 @@ fn c_send(args: &[Object]) -> Result<Object, RuntimeError> {
     let id = read_id(args.first(), "channel_send")?;
     let value = args.get(1).cloned().unwrap_or(Object::None);
     if !is_shareable(&value) {
-        return Err(shareable_error(value.type_name()));
+        return Err(shareable_error(&value.type_name_owned()));
     }
     let unboundop = match args.get(2) {
         Some(Object::Int(op)) if (1..=3).contains(op) => Some(*op),
@@ -1188,7 +1188,7 @@ fn c_send(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "channel_send: unboundop must be int, not '{}'",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -1200,7 +1200,7 @@ fn c_send(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "channel_send: timeout must be a number, not '{}'",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -1774,7 +1774,7 @@ fn q_put(args: &[Object]) -> Result<Object, RuntimeError> {
     // fmt 1 (`_PICKLED`) arrives as bytes from the wrapper's
     // `pickle.dumps`, which is always shareable.
     if fmt == 0 && !is_shareable(&value) {
-        return Err(shareable_error(value.type_name()));
+        return Err(shareable_error(&value.type_name_owned()));
     }
     // Value-decouple like the channel path: the getter must never see
     // the putter's object (test_interpreters test_queues
@@ -1928,7 +1928,7 @@ fn read_id(arg: Option<&Object>, fn_name: &str) -> Result<u64, RuntimeError> {
         Some(other) => Err(type_error(format!(
             "{}: id must be a non-negative int, not '{}'",
             fn_name,
-            other.type_name()
+            other.type_name_owned()
         ))),
         None => Err(type_error(format!("{}: missing id", fn_name))),
     }

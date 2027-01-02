@@ -211,7 +211,7 @@ fn generation_arg(
         }
         Some(other) => Err(type_error(format!(
             "'{}' object cannot be interpreted as an integer",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
