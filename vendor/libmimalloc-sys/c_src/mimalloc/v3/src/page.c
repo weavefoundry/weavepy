@@ -447,7 +447,14 @@ void _mi_page_retire(mi_page_t* page) mi_attr_noexcept {
   #if MI_RETIRE_CYCLES > 0
   const size_t bsize = mi_page_block_size(page);
   if mi_likely( /* bsize < MI_MAX_RETIRE_SIZE && */ !mi_page_queue_is_special(pq)) {  // not full or huge queue?
-    if (pq->last==page && pq->first==page) { // the only page in the queue?
+    // (WeavePy: or the first page in the queue, for small blocks. A loop whose
+    //  blocks run over the end of a page takes a fresh page each turn, frees a
+    //  block of the full page first, which puts that one back in the queue, and
+    //  then empties the fresh one: freeing it here made a page every turn, 5,000
+    //  instructions. `_mi_theap_collect_retired` looks at the first page alone,
+    //  and a retired page stays first: nothing is put before a page with free
+    //  blocks.)
+    if (pq->first==page && (pq->last==page || bsize <= MI_SMALL_MAX_OBJ_SIZE)) { // the only page in the queue?
       mi_theap_t* theap = mi_page_theap(page);
       #if MI_STAT>0
       mi_theap_stat_counter_increase(theap, pages_retire, 1);

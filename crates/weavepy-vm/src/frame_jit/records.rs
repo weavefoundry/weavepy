@@ -1003,6 +1003,11 @@ pub(super) unsafe extern "C" fn h_direct_enter_kw(
     // SAFETY: the caller's contract.
     unsafe {
         let s = &*st;
+        // (A bound method, or an instance whose class has a Python
+        // `__call__`, calls as its function does, its receiver the self.)
+        if matches!(&*slot, Object::BoundMethod(_) | Object::Instance(_)) {
+            super::h_unpack_callee(slot);
+        }
         let Object::Function(f) = &*slot else {
             return NOT_ENTERED;
         };
@@ -1929,6 +1934,34 @@ pub(super) unsafe fn ctor_direct_kw(
         if *ver != ty.attr_version.peek() {
             return None;
         }
+        // A named tuple: its items placed by field name.
+        if plan.tuple_new.is_some() {
+            let Object::Tuple(names) = &*st.stack.add(len - 1) else {
+                return None;
+            };
+            if names.len() != kwc {
+                return None;
+            }
+            let values = std::slice::from_raw_parts(slot.add(2 + argc), kwc);
+            let mut named = names.iter().zip(values).map(|(k, v)| match k {
+                Object::Str(k) => (&**k, v),
+                _ => ("", v),
+            });
+            let items = std::slice::from_raw_parts(slot.add(2), argc);
+            let fields = Interpreter::named_tuple_items(plan, items, &mut named)?;
+            let ty = ty.clone();
+            let frame = &mut *st.frame;
+            frame.stack.set_len(len);
+            frame.pc = pc as u32;
+            let (inst, tracked) = crate::stdlib::collections_native::new_named_tuple(&ty, fields);
+            interp.release_call_operands(&mut frame.stack, start);
+            frame.stack.push(inst);
+            st.len = start + 1;
+            if tracked && crate::gc_trace::maybe_auto_collect() {
+                interp.run_pending_finalizers();
+            }
+            return Some(0);
+        }
         if plan.user_new.is_some() {
             return new_direct_kw(st, pc, start, len, argc, kwc);
         }
@@ -2092,8 +2125,38 @@ pub(super) unsafe fn ctor_ex_direct(
         }
         // SAFETY: a guard-free read of the memoized plan.
         let (ver, plan) = ty.instance_plan.peek().and_then(Option::as_ref)?;
-        if *ver != ty.attr_version.peek() || plan.user_new.is_some() {
+        if *ver != ty.attr_version.peek() {
             return None;
+        }
+        // A named tuple (`Row(**record)`): its items placed by field name.
+        if plan.tuple_new.is_some() {
+            // SAFETY: a read that runs no code.
+            let values = d.peek()?;
+            let mut named = values.iter().map(|(k, v)| match &k.0 {
+                Object::Str(k) => (&**k, v),
+                _ => ("", v),
+            });
+            let fields = Interpreter::named_tuple_items(plan, items, &mut named)?;
+            let ty = ty.clone();
+            let frame = &mut *st.frame;
+            frame.stack.set_len(len);
+            frame.pc = sync_pc as u32;
+            let (inst, tracked) = crate::stdlib::collections_native::new_named_tuple(&ty, fields);
+            let spread = st.stack.add(items_at).read();
+            let mapping = kw_owned.then(|| kw.read());
+            (*st.frame).stack.set_len(start + 1);
+            let cls = slot.replace(inst);
+            st.len = start + 1;
+            for operand in [mapping, Some(spread), Some(cls)].into_iter().flatten() {
+                interp.release_hot(operand);
+            }
+            if tracked && crate::gc_trace::maybe_auto_collect() {
+                interp.run_pending_finalizers();
+            }
+            return Some(0);
+        }
+        if plan.user_new.is_some() {
+            return new_ex_direct(st, pc, start, items_at, kw, kw_owned, len, sync_pc);
         }
         if plan.payload != crate::types::PayloadKind::No {
             let value = Interpreter::payload_of_mapping(ty, items, d)?;
@@ -2355,6 +2418,154 @@ unsafe fn new_direct_kw(
         rec.extra = true;
         rec.st.clean = false;
         Some(run(st, rec_at, native, None))
+    }
+}
+
+/// [`ctor_ex_direct`] of a class with a plain Python `__new__` that has
+/// native code (`Version(**parts)`): `__new__` entered with the class and
+/// the call's arguments bound by name, its activation carrying the rest of
+/// the construction (see [`new_direct_kw`]). The caller checked the class
+/// and the plan. `None` touched nothing.
+///
+/// # Safety
+///
+/// As [`ctor_ex_direct`]'s.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+unsafe fn new_ex_direct(
+    st: &mut State,
+    pc: usize,
+    start: usize,
+    items_at: usize,
+    kw: *mut Object,
+    kw_owned: bool,
+    len: usize,
+    sync_pc: usize,
+) -> Option<u32> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let slot = st.stack.add(start);
+        let Object::Type(ty) = &*slot else {
+            return None;
+        };
+        let (Object::Tuple(items), Object::Dict(d)) = (&*st.stack.add(items_at), &*kw) else {
+            return None;
+        };
+        let (_, plan) = ty.instance_plan.peek().and_then(Option::as_ref)?;
+        let Some(Object::Function(new_f)) = &plan.user_new else {
+            return None;
+        };
+        if plan.abstract_error.is_some()
+            || !matches!(
+                plan.native,
+                crate::types::NativeKind::Plain | crate::types::NativeKind::Value { .. }
+            )
+            || plan.seeds_exception_args
+            || ty.is_type_subclass()
+            || ty.lazy_ctor.get() != 0
+            || ty.native_ext.get().is_some()
+        {
+            return None;
+        }
+        let code_rc: &Rc<CodeObject> = &*new_f.code.as_ptr();
+        let code: &CodeObject = code_rc;
+        if code.is_generator
+            || code.is_coroutine
+            || code.is_async_generator
+            || !Interpreter::lean_code_ok(code)
+            || new_f.defaults_maybe_overridden()
+        {
+            return None;
+        }
+        let cells = !code.cellvars.is_empty() || !code.freevars.is_empty();
+        if cells && (!code.cellvars.is_empty() || new_f.lean_cells_ref(code).is_none()) {
+            return None;
+        }
+        let ext = crate::code_vm_ext(code)?;
+        let native: &super::Native = init_native(ext, code)?;
+        if !native.enters_at(0) {
+            return None;
+        }
+        let dc = &*st.depth_cell;
+        if dc.get() + 1 > crate::recursion::recursion_limit() {
+            return None;
+        }
+        // (The mapping stays the construction's own, whose `__init__` takes
+        // the keywords too: it never becomes `__new__`'s `**kwargs`.)
+        let mut locals = Vec::with_capacity(code.varnames.len());
+        Interpreter::bind_ex_keywords(
+            new_f,
+            code,
+            Some(&*slot),
+            items,
+            Some(d),
+            false,
+            &mut locals,
+        )?;
+        crate::fill_unbound(&mut locals, code.varnames.len());
+        // (The binding took string keys alone.)
+        let given: Vec<(Object, Object)> = d
+            .try_borrow()
+            .ok()?
+            .iter()
+            .map(|(k, v)| (k.0.clone(), v.clone()))
+            .collect();
+        // Committed: the frame as the core loop's arm has it at the call.
+        let native: *const super::Native = native;
+        let frame = &mut *st.frame;
+        frame.stack.set_len(len);
+        frame.pc = sync_pc as u32;
+        let interp = &mut *st.interp.cast_mut();
+        let (ty, plan, new_f) = (ty.clone(), plan.clone(), new_f.clone());
+        let mut ops = Vec::with_capacity(items.len() + 1);
+        ops.push(Object::Type(ty.clone()));
+        ops.extend(items.iter().cloned());
+        let spread = st.stack.add(items_at).read();
+        let mapping = kw_owned.then(|| kw.read());
+        (*st.frame).stack.set_len(start + 2);
+        let cls = slot.replace(Object::Function(new_f));
+        let Object::Function(f) = &*slot else {
+            std::hint::unreachable_unchecked()
+        };
+        let code_rc: &Rc<CodeObject> = &*f.code.as_ptr();
+        let native = &*native;
+        let bound = enter(
+            st,
+            pc,
+            start,
+            start + 2,
+            Rc::as_ptr(f),
+            code_rc,
+            false,
+            BindArgs::Prebound(&raw mut locals),
+            cells,
+            native.need(),
+            interp.recs.top(),
+            None,
+        );
+        assert!(bound, "the depth was checked above");
+        let rec_at = interp.recs.top();
+        let rec = &mut *rec_at;
+        std::ptr::write(
+            &raw mut (*rec.st.lazy).new_init,
+            Some(Box::new(crate::NewInit {
+                ty,
+                plan,
+                ops,
+                kw: given,
+                names: Object::None,
+            })),
+        );
+        rec.extra = true;
+        rec.st.clean = false;
+        let r = run(st, rec_at, native, None);
+        let interp = &*st.interp;
+        if let Some(m) = mapping {
+            interp.release_hot(m);
+        }
+        interp.release_hot(spread);
+        interp.release_hot(cls);
+        Some(r)
     }
 }
 

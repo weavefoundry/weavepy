@@ -275,6 +275,7 @@ fn abc_init(args: &[Object]) -> Result<Object, RuntimeError> {
                 DictKey(Object::from_static("_abc_collection_flags")),
                 Object::Int(val & COLLECTION_FLAGS),
             );
+            t.bump_attr_version();
         }
         t.dict.borrow_mut().shift_remove(&key);
     }
@@ -369,6 +370,7 @@ fn abc_register(args: &[Object]) -> Result<Object, RuntimeError> {
                 DictKey(Object::from_static("_abc_collection_flags")),
                 Object::Int(flag),
             );
+            sub.bump_attr_version();
         }
     }
     Ok(subclass)

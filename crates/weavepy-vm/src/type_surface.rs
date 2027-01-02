@@ -963,6 +963,9 @@ fn install_value_richcmp(bt: &BuiltinTypes) {
     fn fam_list(o: &Object) -> bool {
         matches!(o, Object::List(_))
     }
+    fn fam_slice(o: &Object) -> bool {
+        matches!(o, Object::Slice(_))
+    }
     fn fam_none(_: &Object) -> bool {
         false
     }
@@ -1061,6 +1064,7 @@ fn install_value_richcmp(bt: &BuiltinTypes) {
         (&bt.bytearray_, fam_bytes),
         (&bt.tuple_, fam_tuple),
         (&bt.list_, fam_list),
+        (&bt.slice_, fam_slice),
     ];
     for (ty, fam) in totally_ordered {
         for (name, op) in ORDERED {

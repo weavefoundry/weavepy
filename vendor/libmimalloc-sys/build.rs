@@ -3,6 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn main() {
+    // (Said outright: where the sources lie in a folder that Git ignores,
+    // Cargo doesn't look at them.)
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=c_src");
     let mut build = cc::Build::new();
 
     let version = if env::var("CARGO_FEATURE_V2").is_ok() {

@@ -46,6 +46,7 @@ import _weave_collections as _native
 from _weave_collections import iterator_index as _deque_iterator_index
 from _weave_collections import _extend_method as _deque_extend_method
 from _weave_collections import _contains_method as _deque_contains_method
+from _weave_collections import _eq_method as _deque_eq_method
 from _weave_collections import _plain_find as _deque_plain_find
 from _weave_collections import _plain_count as _deque_plain_count
 from _weave_collections import _plain_method as _deque_plain_method
@@ -506,6 +507,10 @@ class deque:
         if not isinstance(other, deque):
             return NotImplemented
         return self._flat() != other._flat()
+
+    # (Native for plain items; the methods above for anything else.)
+    __eq__ = _deque_eq_method(__eq__, False)
+    __ne__ = _deque_eq_method(__ne__, True)
 
     def __lt__(self, other):
         if not isinstance(other, deque):

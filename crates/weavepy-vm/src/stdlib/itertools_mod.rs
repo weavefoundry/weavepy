@@ -1262,18 +1262,7 @@ fn fold_positional_keywords(
 /// `iter(x)` for the core loop: an iterator is its own, a native
 /// container builds one; anything that might run code declines.
 fn pure_iter(o: &Object) -> Option<Result<Object, RuntimeError>> {
-    match o {
-        Object::Iter(_) | Object::Generator(_) | Object::LazyIter(_) => Some(Ok(o.clone())),
-        Object::List(_)
-        | Object::Tuple(_)
-        | Object::Str(_)
-        | Object::Range(_)
-        | Object::Dict(_)
-        | Object::Set(_)
-        | Object::FrozenSet(_)
-        | Object::Bytes(_) => Some(Ok(Object::Iter(Rc::new(RefCell::new(o.make_iter().ok()?))))),
-        _ => None,
-    }
+    crate::seqiter::pure_iter(o).map(Ok)
 }
 
 /// `tuple(x)` for the core loop, over a tuple or a list.

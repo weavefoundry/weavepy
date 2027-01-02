@@ -411,6 +411,28 @@ pub(crate) fn deque_iter_lane(v: &Object) -> Option<Object> {
     deque_make_iter(std::slice::from_ref(v), false).ok()
 }
 
+/// `reversed(d)` of a deque whose class keeps the native `__iter__` and
+/// `__reversed__`, as [`deque_iter_lane`] makes `iter(d)`.
+pub(crate) fn deque_reversed_lane(v: &Object) -> Option<Object> {
+    let Object::Instance(inst) = v else {
+        return None;
+    };
+    if !iterates_natively(inst) {
+        return None;
+    }
+    let cls = inst.cls_raw();
+    let native = cls.memo_verdict(crate::types::Verdict::ReversePlain, "", || {
+        matches!(
+            (cls.lookup_with_owner("__reversed__"), cls.lookup_with_owner("__iter__")),
+            (Some((Object::Builtin(_), a)), Some((_, b))) if Rc::ptr_eq(&a, &b)
+        )
+    });
+    if !native {
+        return None;
+    }
+    deque_make_iter(std::slice::from_ref(v), true).ok()
+}
+
 /// [`deque_iter_lane`] for a `for` loop whose `FOR_ITER` takes the
 /// iterator at once, where nothing else sees it: an empty deque's loop
 /// gets `empty()` (an exhausted iterator, which ends it as the deque's
@@ -823,11 +845,22 @@ fn deque_plain_contains(inst: &crate::types::PyInstance, x: &Object) -> Option<b
     // SAFETY: as above.
     let d = unsafe { data.peek() }?;
     for item in &d[h.min(d.len())..] {
-        if plain_eq(item, x)? {
+        let eq = plain_eq(item, x)
+            .or_else(|| crate::plain_compare(item, x, weavepy_compiler::CompareKind::Eq))?;
+        if eq {
             return Some(true);
         }
     }
     Some(false)
+}
+
+/// Whether `inst`'s class keeps the deque's native iteration, length and
+/// equality.
+pub(crate) fn is_deque(inst: &crate::types::PyInstance) -> bool {
+    use crate::types::Dunder;
+    let cls = inst.cls_raw();
+    let kept = |d: Dunder| cls.dunder(d).present() && !cls.dunder(d).is_function();
+    iterates_natively(inst) && kept(Dunder::Eq) && kept(Dunder::Ne)
 }
 
 /// `x in d` for an instance whose class keeps the deque's native
@@ -876,6 +909,41 @@ fn deque_contains_method(args: &[Object]) -> Result<Object, RuntimeError> {
     });
     DEQUE_CONTAINS.with(|c| c.set(Rc::as_ptr(&method) as usize));
     Ok(Object::Builtin(method))
+}
+
+/// `_eq_method(fallback, unequal)`: a deque's `__eq__` (or `__ne__`),
+/// which compares two deques of plain items natively, declines any object
+/// of another built-in kind, and calls the Python function `fallback` with
+/// the same arguments for the rest.
+fn deque_eq_method(args: &[Object]) -> Result<Object, RuntimeError> {
+    use weavepy_compiler::CompareKind;
+    let [fallback, Object::Bool(unequal)] = args else {
+        return Err(type_error("_eq_method() takes a fallback and a bool"));
+    };
+    let fallback = fallback.clone();
+    let (name, op) = if *unequal {
+        ("__ne__", CompareKind::NotEq)
+    } else {
+        ("__eq__", CompareKind::Eq)
+    };
+    Ok(Object::Builtin(Rc::new(BuiltinFn {
+        name,
+        binds_instance: true,
+        call: Box::new(move |a: &[Object]| {
+            if let [x @ Object::Instance(_), y] = a {
+                if !matches!(y, Object::Instance(_) | Object::Foreign(_)) {
+                    return Ok(crate::vm_singletons::not_implemented());
+                }
+                if let Some(r) = crate::deque_items_compare(x, y, op, 0) {
+                    return Ok(Object::Bool(r));
+                }
+            }
+            let interp = crate::builtins::reentrant_interp()?;
+            let globals = interp.builtins_dict();
+            interp.call(&fallback, a, &[], &globals)
+        }),
+        call_kw: None,
+    })))
 }
 
 /// The operations [`deque_plain_method`] serves.
@@ -1798,6 +1866,13 @@ fn deque_iter_at_end(it: &crate::types::PyInstance) -> bool {
         Some(*i >= 0 && *i as usize >= left)
     };
     at_end() == Some(true)
+}
+
+/// Whether `it` is a deque's forward iterator, its class keeping the native
+/// `__next__`, at the end of a deque unchanged since it was made.
+#[cfg(feature = "jit")]
+pub(crate) fn deque_ended(it: &crate::types::PyInstance) -> bool {
+    is_deque_iter(it) && deque_iter_at_end(it)
 }
 
 /// The rest of a deque iterator's items at once (`list(dq)`), when its
@@ -3812,6 +3887,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             "_contains_method",
             deque_contains_method,
         );
+        reg("_eq_method", "_eq_method", deque_eq_method);
         reg("_plain_find", "_plain_find", deque_plain_find);
         reg("_plain_method", "_plain_method", deque_plain_method);
         reg("_plain_count", "_plain_count", deque_plain_count);

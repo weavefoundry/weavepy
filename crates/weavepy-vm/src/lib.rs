@@ -1146,6 +1146,10 @@ pub struct Interpreter {
     /// chains keep the ~[`crate::gil::GIL_CHECK_INTERVAL`]-opcode
     /// checkpoint cadence.
     gil_countdown: u32,
+    /// The countdowns tier 2's native calls ran out (see
+    /// `tier2::native_call_tick`).
+    #[cfg(feature = "jit")]
+    native_ticks: u32,
     /// The instruction that ran before the one at which `step` begins (or
     /// `usize::MAX`), for [`Self::instrumented_step`].
     monitor_prev: usize,
@@ -1563,6 +1567,8 @@ impl Default for Interpreter {
             scratch_pool: ThreadCell::new(Vec::new()),
             kw_scratch_pool: ThreadCell::new(Vec::new()),
             gil_countdown: crate::gil::GIL_CHECK_INTERVAL,
+            #[cfg(feature = "jit")]
+            native_ticks: 0,
             monitor_prev: usize::MAX,
             monitor_resumed: 0,
             monitor_from: (0, 0),
@@ -1843,6 +1849,8 @@ impl Interpreter {
             scratch_pool: ThreadCell::new(Vec::new()),
             kw_scratch_pool: ThreadCell::new(Vec::new()),
             gil_countdown: crate::gil::GIL_CHECK_INTERVAL,
+            #[cfg(feature = "jit")]
+            native_ticks: 0,
             monitor_prev: usize::MAX,
             monitor_resumed: 0,
             monitor_from: (0, 0),
@@ -11979,7 +11987,11 @@ impl Interpreter {
     /// temporary the collector tracks (the `**` mapping a call site
     /// built, say) is reaped at once, so what it held is released with
     /// the callee's own references rather than at the next collection.
-    fn release_call_operands(&mut self, stack: &mut frame_slots::FrameStack, callee_slot: usize) {
+    pub(crate) fn release_call_operands(
+        &mut self,
+        stack: &mut frame_slots::FrameStack,
+        callee_slot: usize,
+    ) {
         let callee = std::mem::replace(&mut stack[callee_slot], Object::Unbound);
         self.release(callee);
         self.reap_call_args(&mut stack[callee_slot + 1..]);
@@ -12405,32 +12417,45 @@ impl Interpreter {
         let name = match kind {
             0 => "__pos__",
             1 => "__neg__",
+            3 if cls.native_kind.get() == 0 => "__invert__",
             _ => return None,
         };
         if cls.native_kind.get() == 0 {
-            // An `int` or `float` subclass's instance that keeps its
-            // base's method (an `IntEnum` member): the payload's.
-            let payload = inst.native.get()?;
-            if !matches!(payload, Object::Int(_) | Object::Long(_) | Object::Float(_))
-                || cls.c_ext_ptr.get() != 0
-                || !cls.memo_verdict(crate::types::Verdict::NumConvPlain, name, || {
-                    matches!(
-                        cls.lookup_with_owner(name),
-                        Some((Object::Builtin(_), owner)) if owner.flags.is_builtin
-                    )
-                })
-            {
-                return None;
-            }
-            let op = if kind == 0 {
-                UnaryKind::Pos
-            } else {
-                UnaryKind::Neg
+            let payload = Self::number_kept(inst, name)?;
+            let op = match kind {
+                0 => UnaryKind::Pos,
+                1 => UnaryKind::Neg,
+                _ => UnaryKind::Invert,
             };
             return unary_op(payload, op).ok();
         }
         let f = Self::native_num_leaf(inst, kind, name)?;
         f(std::slice::from_ref(v))?.ok()
+    }
+
+    /// Whether `o` is an instance of an `int` or `float` subclass.
+    #[inline]
+    pub(crate) fn over_number(o: &Object) -> bool {
+        matches!(o, Object::Instance(i)
+            if matches!(i.native.get(), Some(Object::Int(_) | Object::Long(_) | Object::Float(_))))
+    }
+
+    /// The number that `inst`, an instance of an `int` or `float` subclass
+    /// that keeps its base's method `name` (an `IntEnum` member), stands
+    /// for where that method is all that's asked of it.
+    pub(crate) fn number_kept<'a>(inst: &'a PyInstance, name: &str) -> Option<&'a Object> {
+        let payload = inst.native.get()?;
+        let cls = inst.cls_raw();
+        (matches!(payload, Object::Int(_) | Object::Long(_) | Object::Float(_))
+            && cls.native_kind.get() == 0
+            && cls.c_ext_ptr.get() == 0
+            && cls.memo_verdict(crate::types::Verdict::NumConvPlain, name, || {
+                matches!(
+                    cls.lookup_with_owner(name),
+                    Some((Object::Builtin(_), owner)) if owner.flags.is_builtin
+                )
+            }))
+        .then_some(payload)
     }
 
     /// The leaf half of a natively served class's numeric method `name`
@@ -13367,6 +13392,101 @@ impl Interpreter {
         }
     }
 
+    /// `iter(v)` of an instance whose class's Python `__iter__` runs no code
+    /// to answer it: a generator function (`yield from self.items`), whose
+    /// generator is made, or a pure leaf that answers a native iterator
+    /// (`return iter(self.items)`). `None` for anything else, having run
+    /// nothing observable.
+    pub(crate) fn user_iter(&self, v: &Object) -> Option<Object> {
+        let Object::Instance(inst) = v else {
+            return None;
+        };
+        let cls = inst.cls_raw();
+        // (A class whose `__iter__` is neither, or that has none, is turned
+        // away by its remembered answer.)
+        if crate::trace::any_observers_active()
+            || cls.c_ext_ptr.get() != 0
+            || !cls.memo_verdict(crate::types::Verdict::QuietIter, "", || {
+                matches!(cls.lookup("__iter__"), Some(Object::Function(f)) if {
+                    let code = f.code();
+                    code.is_generator || code_is_pure_leaf(&code)
+                })
+            })
+        {
+            return None;
+        }
+        self.instance_gen_call(v, "__iter__")
+            .filter(|g| matches!(g, Object::Generator(_)))
+            .or_else(|| {
+                let iter = Self::iter_dunder(v)?;
+                if iter.code().is_generator {
+                    return None;
+                }
+                match self.call_pure_leaf_with(&iter, Some(v), &[])? {
+                    it @ (Object::Iter(_) | Object::LazyIter(_)) => Some(it),
+                    _ => None,
+                }
+            })
+    }
+
+    /// The list that a `UserList` wraps, when what iterating it gives is that
+    /// list's items: its class (or a subclass) keeps the standard library's
+    /// `__iter__`, which asks for `self[i]` until an `IndexError`, and its
+    /// `__getitem__` and `__len__`, which read `self.data`. For a caller
+    /// that takes all the items before any code runs.
+    fn user_list_data(v: &Object) -> Option<Object> {
+        let Object::Instance(inst) = v else {
+            return None;
+        };
+        let cls = inst.cls_raw();
+        if cls.flags.is_builtin
+            || inst.native.get().is_some()
+            || crate::trace::any_observers_active()
+            || crate::trace::eval_frame_record_active()
+        {
+            return None;
+        }
+        let plain = cls.memo_verdict(crate::types::Verdict::UserListItems, "", || {
+            let own = |name: &str, qualname: &str, of: &str, file: &str| {
+                matches!(cls.lookup(name), Some(Object::Function(f)) if {
+                    let code = f.code();
+                    &*code.qualname == qualname
+                        && code.filename.contains(of)
+                        && code.filename.ends_with(file)
+                })
+            };
+            let (of, file) = ("collections", "__init__.py");
+            own("__iter__", "Sequence.__iter__", "", "_collections_abc.py")
+                && own("__getitem__", "UserList.__getitem__", of, file)
+                && own("__len__", "UserList.__len__", of, file)
+                && cls.lookup("__length_hint__").is_none()
+                && cls.lookup("data").is_none()
+                && cls.lookup("__getattr__").is_none()
+                && cls
+                    .dunder(crate::types::Dunder::GetAttribute)
+                    .object_owner()
+        });
+        if !plain {
+            return None;
+        }
+        inst.attr_get_str("data")
+            .filter(|data| matches!(data, Object::List(_)))
+    }
+
+    /// [`Self::user_iter`] of an instance of a class written in Python over
+    /// no built-in value: what asks for it ahead of the probes for the kinds
+    /// of container implemented natively, none of which such an instance is.
+    fn plain_user_iter(&self, v: &Object) -> Option<Object> {
+        match v {
+            Object::Instance(inst)
+                if !inst.cls_raw().flags.is_builtin && inst.native.get().is_none() =>
+            {
+                self.user_iter(v)
+            }
+            _ => None,
+        }
+    }
+
     /// The exact list or tuple that `iter(v)` would walk from its start,
     /// for a plain instance whose `__iter__` is `return iter(self.name)`
     /// alone (see [`wrap_call_shape`]) with `iter` the builtin and
@@ -13378,6 +13498,22 @@ impl Interpreter {
     /// instructions. `None`, having run nothing, for anything else and
     /// under an observer (who sees the method's call).
     pub(crate) fn wrapped_sequence(&self, v: &Object) -> Option<Object> {
+        self.wrapped_source(v, |seq| matches!(seq, Object::List(_) | Object::Tuple(_)))
+    }
+
+    /// [`Self::wrapped_sequence`], of a dictionary or a set too, for a
+    /// caller that takes all its items before any code runs.
+    pub(crate) fn wrapped_items(&self, v: &Object) -> Option<Object> {
+        self.wrapped_source(v, |seq| {
+            matches!(
+                seq,
+                Object::List(_) | Object::Tuple(_) | Object::Dict(_) | Object::Set(_)
+            )
+        })
+    }
+
+    /// [`Self::wrapped_sequence`], of what `takes` accepts.
+    fn wrapped_source(&self, v: &Object, takes: impl Fn(&Object) -> bool) -> Option<Object> {
         use crate::types::{vm_key, AttrKey};
         let Object::Instance(inst) = v else {
             return None;
@@ -13404,7 +13540,7 @@ impl Interpreter {
                 return None;
             }
         };
-        if !matches!(seq, Object::List(_) | Object::Tuple(_))
+        if !takes(&seq)
             || !Self::class_lacks(
                 cls,
                 AttrKey::vm(vm_key::LENGTH_HINT_ABSENT),
@@ -13420,6 +13556,8 @@ impl Interpreter {
             let same = match (self.wrapped_read(&len, v, fns.len_ptr).ok()??, &seq) {
                 (Object::List(a), Object::List(b)) => Rc::ptr_eq(&a, b),
                 (Object::Tuple(a), Object::Tuple(b)) => crate::shared_value::ThinArc::ptr_eq(&a, b),
+                (Object::Dict(a), Object::Dict(b)) => Rc::ptr_eq(&a, b),
+                (Object::Set(a), Object::Set(b)) => Rc::ptr_eq(&a, b),
                 _ => false,
             };
             if !same {
@@ -14656,7 +14794,7 @@ impl Interpreter {
     /// field nothing fills), which the generated function then reports,
     /// and while the function's code was replaced or an observer must see
     /// it run.
-    fn named_tuple_items<'k>(
+    pub(crate) fn named_tuple_items<'k>(
         plan: &crate::types::InstancePlan,
         positional: &[Object],
         kw: &mut dyn Iterator<Item = (&'k str, &'k Object)>,
@@ -26162,7 +26300,7 @@ impl Interpreter {
     /// it, so it can't be told from the fresh copy the binder would make.
     /// `Some(true)` then, the last local left for the caller to fill with
     /// the dict once the call is committed.
-    fn bind_ex_keywords(
+    pub(crate) fn bind_ex_keywords(
         f: &PyFunction,
         code: &CodeObject,
         receiver: Option<&Object>,
@@ -30943,12 +31081,19 @@ impl Interpreter {
                     return None;
                 }
                 // SAFETY: `len > depth`, so both slots are initialized.
-                let (Object::Dict(target), Object::Dict(src)) =
-                    (unsafe { &*base.add(len - 1 - depth) }, unsafe {
-                        &*base.add(len - 1)
-                    })
-                else {
+                let (target, held) = unsafe { (&*base.add(len - 1 - depth), &*base.add(len - 1)) };
+                let Object::Dict(target) = target else {
                     return None;
+                };
+                let src = match held {
+                    Object::Dict(src) | Object::MappingProxy(src) => src,
+                    // (A `Counter` or a `defaultdict`: its table, as
+                    // `PyDict_Merge` reads one that keeps `dict`'s
+                    // iteration.)
+                    Object::Instance(_) if Self::core_droppable(held) => {
+                        Self::plain_dict_payload(held)?
+                    }
+                    _ => return None,
                 };
                 if crate::capi_watchers::dicts_active() || Rc::ptr_eq(target, src) {
                     return None;
@@ -31033,17 +31178,15 @@ impl Interpreter {
                         let items = unsafe { l.peek() }?;
                         crate::object::extend_cloned(unsafe { lst.peek_mut() }?, items);
                     }
-                    // (`[*d]`, `[*d.values()]`, `[*s]`: an exact dict's,
-                    // view's or set's contents, read where they lie.)
-                    Object::Dict(_)
-                    | Object::DictView(_)
-                    | Object::Set(_)
-                    | Object::FrozenSet(_) => {
-                        let items = crate::seqiter::plain_contents(src)?;
+                    Object::List(_) => return None,
+                    // (`[*d]`, `[*d.values()]`, `[*s]`, `[*queue]`: what
+                    // iterating any other container yields, read where it
+                    // lies.)
+                    _ => {
+                        let items = crate::seqiter::source_items(src)?;
                         // SAFETY: as above.
                         unsafe { lst.peek_mut() }?.extend(items);
                     }
-                    _ => return None,
                 }
                 // SAFETY: the source leaves the stack (droppable).
                 drop(unsafe { base.add(len - 1).read() });
@@ -37212,7 +37355,7 @@ impl Interpreter {
                     Some(b'*' | b'?') => &p[1..],
                     _ => p,
                 };
-                bare == name
+                bare == name && !bare.starts_with('/')
             })?;
             if i >= KW_MAX || bound[i].is_some() {
                 return None;
@@ -41328,7 +41471,8 @@ impl Interpreter {
                             .get()
                             .is_some_and(|t| crate::seqiter::plain_hashable(t, 0)))
             }
-            _ => false,
+            Object::Builtin(_) | Object::FrozenSet(_) => true,
+            _ => crate::seqiter::plain_hashable(item, 0),
         }
     }
 
@@ -41358,6 +41502,26 @@ impl Interpreter {
             return Some(false);
         }
         None
+    }
+
+    /// `x == item` where either is a natively served value (see
+    /// [`Self::core_native_compare`]) that answers for the pair.
+    #[inline]
+    fn native_kind_eq(x: &Object, item: &Object) -> Option<bool> {
+        Self::native_kind_compare(x, item, CompareKind::Eq)
+    }
+
+    /// `x <op> item`, likewise.
+    pub(crate) fn native_kind_compare(x: &Object, item: &Object, op: CompareKind) -> Option<bool> {
+        let served =
+            |o: &Object| matches!(o, Object::Instance(i) if i.cls_raw().native_kind.get() != 0);
+        if !served(x) && !served(item) {
+            return None;
+        }
+        match Self::core_native_compare(op, x, item)? {
+            Ok(Object::Bool(r)) => Some(r),
+            _ => None,
+        }
     }
 
     /// [`Self::leaf_member_eq`] for a membership test (`in`), which settles
@@ -41401,6 +41565,11 @@ impl Interpreter {
         if let (Some(a), Some(b)) = (Self::int_eq_value(x), Self::int_eq_value(item)) {
             return Some(a == b);
         }
+        // Dates, times, and `Decimal`s (beside a number too), by their
+        // native comparison.
+        if let Some(eq) = Self::native_kind_eq(x, item) {
+            return Some(eq);
+        }
         // A function, or a class under `type`'s own `__eq__`, equals
         // nothing but itself, against anything whose `__eq__` doesn't
         // know it either.
@@ -41427,7 +41596,16 @@ impl Interpreter {
         if (identity(x) && default_eq(item)) || (identity(item) && default_eq(x)) {
             return Some(false);
         }
-        None
+        // Any other pair of built-in values, or of classes that leave `==`
+        // to a built-in base.
+        let python_eq = |o: &Object| {
+            matches!(o, Object::Instance(i)
+                if i.class_dunder(crate::types::Dunder::Eq).is_function())
+        };
+        if python_eq(x) || python_eq(item) {
+            return None;
+        }
+        plain_compare_at(x, item, CompareKind::Eq, 1)
     }
 
     /// The value `o` compares as under `int.__eq__`: a machine `int` or
@@ -42751,6 +42929,21 @@ impl Interpreter {
                 found
             }
         }
+    }
+
+    /// The list that `o += items` extends in place, where `o` is an instance
+    /// of a `list` subclass that keeps `list`'s `__iadd__`.
+    #[cfg(feature = "jit")]
+    pub(crate) fn iadd_payload(o: &Object) -> Option<&Object> {
+        let Object::Instance(inst) = o else {
+            return None;
+        };
+        let payload = inst.native.get().filter(|p| matches!(p, Object::List(_)))?;
+        let key = crate::types::AttrKey::vm(crate::types::vm_key::LIST_IADD);
+        if inst.cls_raw().c_ext_ptr.get() != 0 {
+            return None;
+        }
+        Self::instance_native_dunder(inst, key, "__iadd__", true).map(|_| payload)
     }
 
     /// Whether `o` is an instance of a C extension type (its body is a C
@@ -45505,12 +45698,12 @@ impl Interpreter {
                     ),
                     (
                         "max",
-                        &["/iterable", "*key", "*default"],
+                        &["/iterable", "?/b", "?/c", "*key", "*default"],
                         crate::seqiter::max_kw_fast,
                     ),
                     (
                         "min",
-                        &["/iterable", "*key", "*default"],
+                        &["/iterable", "?/b", "?/c", "*key", "*default"],
                         crate::seqiter::min_kw_fast,
                     ),
                     ("round", &["number", "ndigits"], crate::seqiter::round_fast),
@@ -48003,6 +48196,14 @@ impl Interpreter {
                 && cls.native_kind.get() == 0
                 && cls.verdict_cached(crate::types::Verdict::AttrMissing, name) == Some(true)
                 && !cls.dunder(crate::types::Dunder::GetAttr).present()
+                && inst_dict_misses(inst, name)
+            {
+                return Some(d.clone());
+            }
+            // A natively served value's (`hasattr(when, "isoformat_z")` of a
+            // `datetime`), the same way for any name.
+            if cls.native_kind.get() != 0
+                && cls.verdict_cached(crate::types::Verdict::ProbedMissing, name) == Some(true)
                 && inst_dict_misses(inst, name)
             {
                 return Some(d.clone());
@@ -54470,8 +54671,11 @@ impl Interpreter {
                 // does a dict subclass's instance that keeps dict's
                 // `__iter__`, whose table CPython's `dict_merge` reads
                 // whatever its own `keys` and `__getitem__`.
+                // (An `OrderedDict`, as a dict of its entries in its order.)
                 let other = if let Some(d) = Self::plain_dict_payload(&other) {
                     Object::Dict(d.clone())
+                } else if let Some(d) = crate::stdlib::collections_odict::as_dict(&other) {
+                    d
                 } else {
                     match self.thin_mapping_dict(&other, true) {
                         Some(d) => Object::Dict(d),
@@ -59083,8 +59287,8 @@ impl Interpreter {
                 "__code__" => match &bm.function {
                     Object::Function(f) => Ok(Object::Code(f.code())),
                     _ => Err(attribute_error(format!(
-                        "'method' object has no attribute '{}'",
-                        name
+                        "'{}' object has no attribute '{name}'",
+                        crate::builtins::class_of(obj).name
                     ))),
                 },
                 // A *bound* built-in method (`''.upper`, `[].append`,
@@ -59157,8 +59361,8 @@ impl Interpreter {
                         return Ok(Object::Type(cls));
                     }
                     Err(attribute_error(format!(
-                        "'method' object has no attribute '{}'",
-                        name
+                        "'{}' object has no attribute '{name}'",
+                        crate::builtins::class_of(obj).name
                     )))
                 }
                 // CPython `method_reduce`: a bound method pickles as
@@ -59239,8 +59443,8 @@ impl Interpreter {
                         return Ok(v);
                     }
                     Err(attribute_error(format!(
-                        "'method' object has no attribute '{}'",
-                        name
+                        "'{}' object has no attribute '{name}'",
+                        crate::builtins::class_of(obj).name
                     )))
                 }
             },
@@ -64641,12 +64845,21 @@ impl Interpreter {
         // `dict(el.attrib)` on lxml's `_Attrib` then died with "keys()
         // needs an argument" and `_Attrib.__richcmp__`'s dict conversion
         // collapsed to NotImplemented (RFC 0075 WS9, lxml lane).
-        let bound = self
-            .load_attr(v, "keys")
-            .unwrap_or_else(|_| self.maybe_bind(v, keys_fn));
-        let keys = self.call(&bound, &[], &[], globals)?;
+        // (A `Mapping`'s own `keys()` views what iterating it gives.)
+        let listed = if inst.native.get().is_none()
+            && !crate::trace::any_watchers_active()
+            && self.keys_as_iterated(inst)
+        {
+            self.collect_viewed(v, globals)?
+        } else {
+            let bound = self
+                .load_attr(v, "keys")
+                .unwrap_or_else(|_| self.maybe_bind(v, keys_fn));
+            let keys = self.call(&bound, &[], &[], globals)?;
+            self.listed_keys(&keys, globals)?
+        };
         let mut d = DictData::default();
-        for k in self.listed_keys(&keys, globals)? {
+        for k in listed {
             // Use `__getitem__` if it's defined (the typical case for
             // user mappings); fall back to native subscript for the
             // few built-in iterables that might land here.
@@ -64706,7 +64919,7 @@ impl Interpreter {
                 .then_some(f)
         };
         let keys = own(&mapping, "keys", "Mapping.keys")?;
-        own(&view, "__iter__", "KeysView.__iter__")?;
+        let view_iter = own(&view, "__iter__", "KeysView.__iter__")?;
         let (values, items) = (class("ValuesView")?, class("ItemsView")?);
         own(&values, "__iter__", "ValuesView.__iter__")?;
         own(&items, "__iter__", "ItemsView.__iter__")?;
@@ -64720,6 +64933,7 @@ impl Interpreter {
         }
         *self.abc_keys.borrow_mut() = Some(AbcKeys {
             keys: keys.clone(),
+            view_iter,
             mapping,
             view,
             versions,
@@ -64756,21 +64970,8 @@ impl Interpreter {
         {
             return None;
         }
-        if via_keys {
-            let globals = self.builtins.clone();
-            let abc = self.abc_keys_fn(&globals)?;
-            let at = (std::ptr::from_ref(cls) as usize, ver);
-            if self.abc_keys_class.get() != at {
-                if !matches!(cls.lookup("keys"), Some(Object::Function(f)) if Rc::ptr_eq(&f, &abc))
-                {
-                    return None;
-                }
-                self.abc_keys_class.set(at);
-            }
-            // (An instance's own `keys` shadows the class's.)
-            if inst.attr_get_str("keys").is_some() {
-                return None;
-            }
+        if via_keys && !self.keys_as_iterated(inst) {
+            return None;
         }
         let getitem =
             Self::instance_dunder_function(inst, AttrKey::vm(vm_key::GETITEM_FN), "__getitem__")?;
@@ -64811,6 +65012,73 @@ impl Interpreter {
                 ..
             } if Rc::ptr_eq(walked, &d));
         same.then_some(d)
+    }
+
+    /// Whether `inst.keys()` is `collections.abc.Mapping`'s own, whose view
+    /// iterates as `inst` does (see [`Self::abc_keys_fn`]).
+    fn keys_as_iterated(&mut self, inst: &PyInstance) -> bool {
+        let cls = inst.cls_raw();
+        let ver = cls.attr_version.get();
+        let globals = self.builtins.clone();
+        let Some(abc) = self.abc_keys_fn(&globals) else {
+            return false;
+        };
+        let at = (std::ptr::from_ref(cls) as usize, ver);
+        if ver == 0 || self.abc_keys_class.get() != at {
+            if !matches!(cls.lookup("keys"), Some(Object::Function(f)) if Rc::ptr_eq(&f, &abc)) {
+                return false;
+            }
+            self.abc_keys_class.set(at);
+        }
+        // (An instance's own `keys` shadows the class's.)
+        inst.attr_get_str("keys").is_none()
+    }
+
+    /// The mapping whose iteration `v` gives on, where `v` is a
+    /// `collections.abc` `KeysView` of the stdlib's own class.
+    fn keys_view_mapping(&mut self, v: &Object) -> Option<Object> {
+        let Object::Instance(inst) = v else {
+            return None;
+        };
+        if inst.native.get().is_some() || crate::trace::any_watchers_active() {
+            return None;
+        }
+        let globals = self.builtins.clone();
+        self.abc_keys_fn(&globals)?;
+        if !matches!(&*self.abc_keys.borrow(),
+            Some(c) if std::ptr::eq(inst.cls_raw(), Rc::as_ptr(&c.view)))
+        {
+            return None;
+        }
+        inst.slot_get("_mapping")
+            .filter(|m| !matches!(m, Object::Unbound))
+    }
+
+    /// What `mapping`'s `KeysView` gives: what iterating `mapping` does. An
+    /// error on the way out gets the traceback entry of the view's
+    /// generator, which would have passed it on (`yield from self._mapping`).
+    fn collect_viewed(
+        &mut self,
+        mapping: &Object,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Result<Vec<Object>, RuntimeError> {
+        let mut r = self.collect_iterable(mapping, globals);
+        if let Err(RuntimeError::PyException(exc)) = &mut r {
+            let f = self.abc_keys.borrow().as_ref().map(|c| c.view_iter.clone());
+            if let Some(f) = f {
+                let code = f.code();
+                let at = code
+                    .instructions
+                    .iter()
+                    .position(|i| i.op == OpCode::GetYieldFromIter)
+                    .unwrap_or(0) as u32;
+                let line = code.linetable.get(at as usize).copied().unwrap_or(0);
+                let mut frame =
+                    self.make_frame(code, Vec::new(), Vec::new(), f.globals.clone(), None);
+                self.append_traceback(exc, &mut frame, at, line);
+            }
+        }
+        r
     }
 
     /// The items a consumer that takes all of them (`list`, `sorted`,
@@ -64893,6 +65161,9 @@ impl Interpreter {
         keys: &Object,
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<Vec<Object>, RuntimeError> {
+        if let Some(mapping) = self.keys_view_mapping(keys) {
+            return self.collect_viewed(&mapping, globals);
+        }
         let it = self.make_iter(keys, globals)?;
         let mut out = Vec::new();
         while let Some(k) = self.iter_next(&it, globals)? {
@@ -65012,6 +65283,118 @@ impl Interpreter {
         self.collect_iterable(v, globals)
     }
 
+    /// Whether an instance of `inst`'s class iterates by running Python code,
+    /// or by a `__getitem__`, whatever the instance holds: the class, one
+    /// written in Python over no built-in value, has a Python `__iter__` that
+    /// isn't a generator function and runs code to answer, or has none and a
+    /// Python `__getitem__`. (Every lane for a kind of container or a quiet
+    /// `__iter__` would turn it away, one by one.)
+    fn steps_in_python(inst: &PyInstance) -> bool {
+        let cls = inst.cls_raw();
+        !cls.flags.is_builtin
+            && cls.c_ext_ptr.get() == 0
+            && inst.native.get().is_none()
+            && cls.memo_verdict(crate::types::Verdict::StepsInPython, "", || {
+                match cls.lookup("__iter__") {
+                    Some(Object::Function(f)) => {
+                        let code = f.code();
+                        !code.is_generator && !code_is_pure_leaf(&code)
+                    }
+                    Some(_) => false,
+                    None => matches!(cls.lookup("__getitem__"), Some(Object::Function(_))),
+                }
+            })
+    }
+
+    /// The general arm of [`Self::collect_with`]: `iter(v)`, stepped to its
+    /// end.
+    fn collect_steps(
+        &mut self,
+        v: &Object,
+        globals: &Rc<RefCell<DictData>>,
+        hinted: bool,
+    ) -> Result<Vec<Object>, RuntimeError> {
+        let it = self.make_iter(v, globals)?;
+        if hinted {
+            self.probe_length_hint(v, globals)?;
+        }
+        let mut out = Vec::new();
+        if let Object::Generator(g) = &it {
+            // A fresh generator whose body takes fast steps drains
+            // in one go; where the steps stop short, the resumes
+            // below go on from there.
+            if let Some(v) = self.gen_fast_collect(g, &mut out) {
+                drop(v);
+                return Ok(out);
+            }
+            // A lean resume moves each yield straight into `out`
+            // (see `Interpreter::sum_fold`).
+            loop {
+                let sink = FoldSink::Collect(std::ptr::from_mut(&mut out));
+                match self.gen_drain_next(g, Some(sink))? {
+                    Some(x) => out.push(x),
+                    None => return Ok(out),
+                }
+            }
+        }
+        // A deque's iterator: the rest of its items at once.
+        if let Object::Instance(inst) = &it {
+            if let Some(items) = crate::stdlib::collections_native::deque_iter_rest(inst) {
+                out.extend(items);
+                return Ok(out);
+            }
+        }
+        // An extension type's sequence by index (NumPy's arrays), by
+        // an iterator that nothing else has: its items by the C slot.
+        if let Some(ended) = Self::drain_ext_seqiter(&it, &mut out) {
+            ended?;
+            return Ok(out);
+        }
+        // A native `__next__` with a fast half (`struct.iter_unpack`'s
+        // iterator, an array's): its steps in a row, the half found
+        // once (it runs no code, so the class stays as it was); a
+        // declined step goes on through the general loop.
+        if let Object::Instance(inst) = &it {
+            if !crate::gil::free_threading_enabled() && !crate::trace::any_observers_active() {
+                if let Some(fast) = self.core_leaf_next_fast(inst) {
+                    loop {
+                        match fast(std::slice::from_ref(&it)) {
+                            Some(Ok(x)) => out.push(x),
+                            Some(Err(e)) if crate::seqiter::is_stop_iteration(&e) => {
+                                return Ok(out);
+                            }
+                            Some(Err(e)) => return Err(e),
+                            None => break,
+                        }
+                    }
+                }
+            }
+        }
+        // A native iterator (an `__iter__` returning `iter(range(n))`
+        // or a list's): its steps run no code, so one borrow for the
+        // whole drain, as below for other objects.
+        if let Object::Iter(cell) = &it {
+            let mut cur = cell.borrow_mut();
+            if let Some(n) = cur.remaining() {
+                out.reserve(n.min(1 << 16));
+            }
+            // (A plain cursor's items as compiled loops step them;
+            // its end, and any other iterator, checked.)
+            while let Some(x) = cur.pure_peek() {
+                cur.pure_skip();
+                out.push(x);
+            }
+            while let Some(x) = cur.next_value_checked()? {
+                out.push(x);
+            }
+            return Ok(out);
+        }
+        while let Some(x) = self.iter_next(&it, globals)? {
+            out.push(x);
+        }
+        Ok(out)
+    }
+
     /// [`Self::collect_iterable`], `hinted` where the length is asked for.
     pub(crate) fn collect_with(
         &mut self,
@@ -65075,6 +65458,23 @@ impl Interpreter {
                 }
             }
         }
+        // A plain instance whose `__iter__` runs no code to answer, and with
+        // no length to ask for: what it answers, drained.
+        if let Object::Instance(inst) = v {
+            // (One whose Python `__iter__` or `__next__` runs code, or that
+            // only has a `__getitem__`, is none of the kinds below.)
+            if Self::steps_in_python(inst) {
+                return self.collect_steps(v, globals, hinted);
+            }
+            if let Some(held) = self.wrapped_items(v).or_else(|| Self::user_list_data(v)) {
+                return self.collect_with(&held, globals, false);
+            }
+            if !hinted || Self::no_length(inst.cls_raw()) {
+                if let Some(it) = self.plain_user_iter(v) {
+                    return self.collect_with(&it, globals, false);
+                }
+            }
+        }
         if let Object::Instance(_) = v {
             if let Some(items) = crate::stdlib::struct_mod::array_items(v) {
                 return Ok(items);
@@ -65113,7 +65513,9 @@ impl Interpreter {
                 | Object::Tuple(_)
                 | Object::Dict(_)
                 | Object::Set(_)
-                | Object::FrozenSet(_)),
+                | Object::FrozenSet(_)
+                | Object::Str(_)
+                | Object::Bytes(_)),
             ) = inst.native.get()
             {
                 let cls = inst.cls_raw();
@@ -65362,87 +65764,13 @@ impl Interpreter {
                     }
                     return Ok(items);
                 }
-                let it = self.make_iter(v, globals)?;
-                if hinted {
-                    self.probe_length_hint(v, globals)?;
-                }
-                let mut out = Vec::new();
-                if let Object::Generator(g) = &it {
-                    // A fresh generator whose body takes fast steps drains
-                    // in one go; where the steps stop short, the resumes
-                    // below go on from there.
-                    if let Some(v) = self.gen_fast_collect(g, &mut out) {
-                        drop(v);
-                        return Ok(out);
+                if let Some(mapping) = self.keys_view_mapping(v) {
+                    if hinted {
+                        self.probe_length_hint(v, globals)?;
                     }
-                    // A lean resume moves each yield straight into `out`
-                    // (see `Interpreter::sum_fold`).
-                    loop {
-                        let sink = FoldSink::Collect(std::ptr::from_mut(&mut out));
-                        match self.gen_drain_next(g, Some(sink))? {
-                            Some(x) => out.push(x),
-                            None => return Ok(out),
-                        }
-                    }
+                    return self.collect_viewed(&mapping, globals);
                 }
-                // A deque's iterator: the rest of its items at once.
-                if let Object::Instance(inst) = &it {
-                    if let Some(items) = crate::stdlib::collections_native::deque_iter_rest(inst) {
-                        out.extend(items);
-                        return Ok(out);
-                    }
-                }
-                // An extension type's sequence by index (NumPy's arrays), by
-                // an iterator that nothing else has: its items by the C slot.
-                if let Some(ended) = Self::drain_ext_seqiter(&it, &mut out) {
-                    ended?;
-                    return Ok(out);
-                }
-                // A native `__next__` with a fast half (`struct.iter_unpack`'s
-                // iterator, an array's): its steps in a row, the half found
-                // once (it runs no code, so the class stays as it was); a
-                // declined step goes on through the general loop.
-                if let Object::Instance(inst) = &it {
-                    if !crate::gil::free_threading_enabled()
-                        && !crate::trace::any_observers_active()
-                    {
-                        if let Some(fast) = self.core_leaf_next_fast(inst) {
-                            loop {
-                                match fast(std::slice::from_ref(&it)) {
-                                    Some(Ok(x)) => out.push(x),
-                                    Some(Err(e)) if crate::seqiter::is_stop_iteration(&e) => {
-                                        return Ok(out);
-                                    }
-                                    Some(Err(e)) => return Err(e),
-                                    None => break,
-                                }
-                            }
-                        }
-                    }
-                }
-                // A native iterator (an `__iter__` returning `iter(range(n))`
-                // or a list's): its steps run no code, so one borrow for the
-                // whole drain, as below for other objects.
-                if let Object::Iter(cell) = &it {
-                    let mut cur = cell.borrow_mut();
-                    if let Some(n) = cur.remaining() {
-                        out.reserve(n.min(1 << 16));
-                    }
-                    // (A plain cursor's items as compiled loops step them;
-                    // its end, and any other iterator, checked.)
-                    while let Some(x) = cur.pure_peek() {
-                        cur.pure_skip();
-                        out.push(x);
-                    }
-                    while let Some(x) = cur.next_value_checked()? {
-                        out.push(x);
-                    }
-                    return Ok(out);
-                }
-                while let Some(x) = self.iter_next(&it, globals)? {
-                    out.push(x);
-                }
-                Ok(out)
+                self.collect_steps(v, globals, hinted)
             }
             Object::LazyIter(l) => {
                 let mut out = Vec::new();
@@ -66169,21 +66497,15 @@ impl Interpreter {
         after: usize,
         globals: &Rc<RefCell<DictData>>,
     ) -> Result<Vec<Object>, RuntimeError> {
-        let mut items: Vec<Object> = match v {
-            Object::Tuple(items) => items.iter().cloned().collect(),
-            Object::List(items) => crate::object::cloned_vec(&items.borrow()),
-            Object::Str(s) => s.chars().map(|c| Object::from_str(c.to_string())).collect(),
-            Object::Bytes(b) => b.iter().map(|x| Object::Int(i64::from(*x))).collect(),
-            Object::ByteArray(b) => b
-                .borrow()
-                .iter()
-                .map(|x| Object::Int(i64::from(*x)))
-                .collect(),
-            Object::Set(s) => s.borrow().iter().map(|k| k.0.clone()).collect(),
-            Object::FrozenSet(s) => s.iter().map(|k| k.0.clone()).collect(),
-            Object::Range(r) => range_unpack_items(r),
+        let plain = match v {
+            Object::Range(r) => Some(range_unpack_items(r)),
+            // (What iterating it yields, with no iterator made.)
+            _ => crate::seqiter::source_items(v),
+        };
+        let mut items = match plain {
+            Some(items) => items,
             // Any other value: the general iterator protocol.
-            _ => {
+            None => {
                 let it = self.unpack_iter(v, globals)?;
                 self.collect_list(&it, globals)?
             }
@@ -66339,6 +66661,11 @@ impl Interpreter {
                 ))
             }
             _ => {}
+        }
+        // (An instance whose `__iter__` runs no code to answer: over what it
+        // answers.)
+        if let Some(it) = self.plain_user_iter(&args[0]) {
+            return self.do_sum_call(&[it, acc], &[], globals);
         }
         if let Some(total) = builtins::sum_small_int_sequence(&args[0], &acc) {
             return Ok(total);
@@ -67028,6 +67355,11 @@ impl Interpreter {
                 "{name}() takes exactly one argument ({} given)",
                 args.len()
             )));
+        }
+        // (An instance whose `__iter__` runs no code to answer: over what it
+        // answers.)
+        if let Some(it) = self.plain_user_iter(&args[0]) {
+            return self.do_any_all_call(name, std::slice::from_ref(&it), globals);
         }
         // A generator's items whose truth is known natively and doesn't
         // decide are folded in place by its resume (see `FoldSink::Truth`):
@@ -68892,13 +69224,7 @@ impl Interpreter {
         }
         // An exact `OrderedDict`: its entries in its own order, read with
         // no code run, merged as a dict holding them.
-        if let Some(entries) = crate::stdlib::collections_odict::ordered_entries(other) {
-            let mut ordered =
-                DictData::with_capacity_and_hasher(entries.len(), crate::fasthash::FxBuildHasher);
-            for (k, v) in entries {
-                ordered.insert(DictKey(k), v);
-            }
-            let ordered = Object::Dict(Rc::new(RefCell::new(ordered)));
+        if let Some(ordered) = crate::stdlib::collections_odict::as_dict(other) {
             return self.dict_merge_from(dst, &ordered, globals);
         }
         // A plain dict into a plain dict whose keys' hashing and equality
@@ -69155,6 +69481,9 @@ impl Interpreter {
         let obj = args
             .first()
             .ok_or_else(|| type_error("reversed() missing required argument"))?;
+        if let Some(it) = crate::seqiter::instance_reversed(obj) {
+            return Ok(it);
+        }
         // `reversed(SomeEnum)` — the metaclass's `__reversed__` bound to
         // the class (CPython: `type(x).__reversed__(x)`).
         if let Some(method) = metaclass_method(obj, "__reversed__") {
@@ -70562,10 +70891,21 @@ impl Interpreter {
             }
             Err(e) => return Err(e),
         };
+        self.contains_in_steps(&it, item, globals)
+    }
+
+    /// Whether an item that the iterator `it` gives is `item` or equals it,
+    /// taking no more than the answer needs.
+    fn contains_in_steps(
+        &mut self,
+        it: &Object,
+        item: &Object,
+        globals: &Rc<RefCell<DictData>>,
+    ) -> Result<bool, RuntimeError> {
         loop {
             // (An adapter's calls in a row, for as long as no comparison
             // may run code.)
-            let x = self.iter_next_into(&it, globals, &mut |x| match seq_contains_scalar(
+            let x = self.iter_next_into(it, globals, &mut |x| match seq_contains_scalar(
                 std::slice::from_ref(&x),
                 item,
             ) {
@@ -70639,6 +70979,17 @@ impl Interpreter {
             return self.obj_truthy(&r, globals);
         }
         if let Object::Instance(inst) = &container {
+            if inst.native.get().is_none()
+                && Self::class_lacks(
+                    inst.cls_raw(),
+                    crate::types::AttrKey::vm(crate::types::vm_key::CONTAINS_ABSENT),
+                    "__contains__",
+                )
+            {
+                if let Some(it) = self.plain_user_iter(&container) {
+                    return self.contains_in_steps(&it, item, globals);
+                }
+            }
             if let Some(f) = Self::instance_dunder_function(
                 inst,
                 crate::types::AttrKey::vm(crate::types::vm_key::CONTAINS),
@@ -70994,6 +71345,9 @@ impl Interpreter {
                 self.call(&method, &[], &[], globals)
             }
             Object::Instance(_) => {
+                if let Some(it) = self.plain_user_iter(v) {
+                    return Ok(it);
+                }
                 if let Some(it) = self.ext_one(v, ExtOne::Iter) {
                     return it;
                 }
@@ -73875,7 +74229,16 @@ impl Interpreter {
     /// or `None` touches nothing. A suspended generator's last release
     /// closes this way on the spot instead of queueing its finalizer.
     pub(crate) fn gen_close_quiet_detached(g: &PyGenerator) -> Option<Box<Frame>> {
+        Self::gen_close_quiet_at(g, 0)
+    }
+
+    /// [`Self::gen_close_quiet_detached`] of a generator that `depth`
+    /// others delegate to. One suspended in a `yield from` closes so too
+    /// when what it delegates to is a native iterator, which has nothing to
+    /// close, or a generator that closes so itself (finished here, first).
+    fn gen_close_quiet_at(g: &PyGenerator, depth: u32) -> Option<Box<Frame>> {
         const RESUME_DEPTH1_MASK: u32 = 4;
+        const DEPTH: u32 = 32;
         let Ok(mut state) = g.state().try_borrow_mut() else {
             return None;
         };
@@ -73890,6 +74253,7 @@ impl Interpreter {
             return None;
         }
         let frame: &mut Frame = boxed;
+        let mut inner = None;
         // A Python-visible frame keeps showing the locals (the general
         // path leaves them to it).
         if frame.py_frame.is_some()
@@ -73911,12 +74275,17 @@ impl Interpreter {
                 .plain()
                 .get(frame.pc as usize)
                 .is_some_and(|i| i.op == OpCode::Resume && i.arg & RESUME_DEPTH1_MASK != 0);
-            if detect_yield_from_subiter(frame).is_some() {
-                return None;
+            let delegates = frame.yields_from();
+            if delegates {
+                match frame.stack.last() {
+                    Some(Object::Iter(_) | Object::LazyIter(_)) => {}
+                    Some(Object::Generator(sub)) if depth < DEPTH => inner = Some(sub.clone()),
+                    _ => return None,
+                }
             }
             // (Handlers of its own that a `GeneratorExit` passes straight
             // through count for nothing.)
-            if !depth1 {
+            if !depth1 || delegates {
                 // SAFETY: this thread's interpreter; the check only reads
                 // dicts and fills inline caches.
                 let passes = crate::vm_singletons::current_interpreter_ptr()
@@ -73926,8 +74295,20 @@ impl Interpreter {
                 }
             }
         }
+        // (Last: nothing declines past it.)
+        let inner = match inner {
+            Some(sub) if !sub.is_finished() => {
+                let boxed = Self::gen_close_quiet_at(&sub, depth + 1)?;
+                Some((sub, boxed))
+            }
+            _ => None,
+        };
         let prev = std::mem::replace(&mut *state, GeneratorState::Finished);
         drop(state);
+        if let Some((sub, boxed)) = inner {
+            Self::retire_detached_frame(boxed);
+            Self::release_finished_gen(&sub);
+        }
         let (GeneratorState::Created(boxed) | GeneratorState::Suspended(boxed)) = prev else {
             unreachable!("checked above");
         };
@@ -73964,10 +74345,12 @@ impl Interpreter {
             return false;
         }
         let table = &code.exception_table;
-        // (The yield and the resume after it share their handler.)
+        // (The yield and the resume after it share their handler, but for a
+        // `yield from`'s.)
         let first = find_handler(table, resume as u32 - 1);
         if first.map(std::ptr::from_ref)
             != find_handler(table, resume as u32).map(std::ptr::from_ref)
+            && !frame.yields_from()
         {
             return false;
         }
@@ -73979,6 +74362,11 @@ impl Interpreter {
                 return true;
             };
             let mut hp = h.handler as usize;
+            // (A `yield from`'s own, which sends a `GeneratorExit` on.)
+            if is(hp, OpCode::CleanupThrow) {
+                handler = find_handler(table, h.handler);
+                continue;
+            }
             if is(hp, OpCode::StopIterationError) {
                 if !is(hp + 1, OpCode::Reraise) {
                     return false;
@@ -77326,6 +77714,14 @@ impl Interpreter {
         if let Some(r) = plain_compare(a, b, op) {
             return Ok(Object::Bool(r));
         }
+        // Two slices compare as the tuples of their parts do
+        // (`slice_richcompare`).
+        if let (Object::Slice(x), Object::Slice(y)) = (a, b) {
+            let parts = |s: &crate::object::PySlice| {
+                Object::new_tuple(vec![s.start.clone(), s.stop.clone(), s.step.clone()])
+            };
+            return self.rich_compare_obj(&parts(x), &parts(y), op, globals);
+        }
         // Two exact tuples with an item only its own comparison settles:
         // CPython's `tuplerichcompare`, item by item (the deciding pair's
         // own result), ahead of the layers below.
@@ -77797,7 +78193,8 @@ impl Interpreter {
             let eq = match (x, y) {
                 (Object::Instance(_), Object::Instance(_)) => self
                     .leaf_compare_dunder(x, y, CompareKind::Eq)
-                    .or_else(|| plain_compare_at(x, y, CompareKind::Eq, 1))?,
+                    .or_else(|| plain_compare_at(x, y, CompareKind::Eq, 1))
+                    .or_else(|| Self::native_kind_eq(x, y))?,
                 _ => plain_compare_at(x, y, CompareKind::Eq, 1)?,
             };
             if !eq {
@@ -77835,7 +78232,8 @@ impl Interpreter {
             let eq = match (x, item) {
                 (Object::Instance(_), _) | (_, Object::Instance(_)) => self
                     .leaf_eq(x, item)
-                    .or_else(|| plain_compare_at(x, item, CompareKind::Eq, 1))?,
+                    .or_else(|| plain_compare_at(x, item, CompareKind::Eq, 1))
+                    .or_else(|| Self::native_kind_eq(x, item))?,
                 _ => plain_compare_at(x, item, CompareKind::Eq, 1)?,
             };
             if eq {
@@ -83780,25 +84178,39 @@ impl Interpreter {
                 Err(attribute_error("__delitem__"))
             }
             (Object::MemoryView(_), _) => Err(type_error("cannot delete memory")),
-            // (CPython's text for a type with a sequence's or a mapping's
-            // slots, which every class written in Python has.)
-            _ => Err(type_error(format!(
-                "'{}' object {} support item deletion",
-                container.type_name_owned(),
-                match container {
+            // (CPython's text for an integer deleted from a type with a
+            // sequence's slots, which every class written in Python has,
+            // and for anything else.)
+            _ => {
+                let index = match index {
+                    Object::Int(_) | Object::Bool(_) | Object::Long(_) => true,
+                    Object::Instance(_) => instance_method(index, "__index__").is_some(),
+                    _ => false,
+                };
+                let sequence = match container {
+                    Object::Instance(i) => !i.cls().flags.is_builtin,
                     Object::Tuple(_)
                     | Object::Str(_)
                     | Object::WStr(_)
                     | Object::Bytes(_)
-                    | Object::Instance(_)
                     | Object::MappingProxy(_)
                     | Object::MappingProxyObj(_)
                     | Object::Set(_)
                     | Object::FrozenSet(_)
-                    | Object::Range(_) => "doesn't",
-                    _ => "does not",
-                }
-            ))),
+                    | Object::DictView(_)
+                    | Object::Range(_) => true,
+                    _ => false,
+                };
+                Err(type_error(format!(
+                    "'{}' object {} support item deletion",
+                    container.type_name_owned(),
+                    if index && sequence {
+                        "doesn't"
+                    } else {
+                        "does not"
+                    }
+                )))
+            }
         }
     }
 
@@ -91251,7 +91663,17 @@ impl Interpreter {
             // keyword-only argument is also supplied, CPython switches to
             // the longer form that names both counts
             // (`test_extcall` doctests assert this literally).
-            let defcount = f.defaults.len();
+            // (Defaults assigned since stand in for the function's own.)
+            let assigned = if f.defaults_maybe_overridden() {
+                f.slot("__defaults__")
+            } else {
+                None
+            };
+            let defcount = match &assigned {
+                Some(Object::Tuple(t)) => t.len(),
+                Some(_) => 0,
+                None => f.defaults.len(),
+            };
             let min = total_args.saturating_sub(defcount);
             let sig = if defcount > 0 {
                 format!("from {min} to {total_args}")
@@ -91271,20 +91693,24 @@ impl Interpreter {
                         .is_some_and(|range| range.iter().any(|n| n == name))
                 })
                 .count();
-            // CPython renders these with `co_qualname` (`Class.meth()` /
-            // `outer.<locals>.f()`), not the bare name.
+            // CPython renders these with the function's `__qualname__`
+            // (`Class.meth()` / `outer.<locals>.f()`), not the bare name.
             let msg = if kwonly_given > 0 {
                 let pos_plural = if provided == 1 { "" } else { "s" };
                 let kw_plural = if kwonly_given == 1 { "" } else { "s" };
                 format!(
                     "{}() takes {} positional argument{} but {} positional argument{} (and {} keyword-only argument{}) were given",
-                    code.qualname, sig, plural, provided, pos_plural, kwonly_given, kw_plural
+                    bind_error_name(f, code), sig, plural, provided, pos_plural, kwonly_given, kw_plural
                 )
             } else {
                 let given_verb = if provided == 1 { "was" } else { "were" };
                 format!(
                     "{}() takes {} positional argument{} but {} {} given",
-                    code.qualname, sig, plural, provided, given_verb
+                    bind_error_name(f, code),
+                    sig,
+                    plural,
+                    provided,
+                    given_verb
                 )
             };
             too_many_positional_err = Some(msg);
@@ -91340,11 +91766,12 @@ impl Interpreter {
                 Some(slot) => {
                     if filled[slot] {
                         // CPython renders these argument-binding errors
-                        // with `co_qualname` (`Class.meth()`), not the
-                        // bare `co_name`.
+                        // with the function's `__qualname__`
+                        // (`Class.meth()`), not the bare name.
                         return Err(type_error(format!(
                             "{}() got multiple values for argument '{}'",
-                            code.qualname, name
+                            bind_error_name(f, code),
+                            name
                         )));
                     }
                     positional[slot] = value;
@@ -91383,13 +91810,14 @@ impl Interpreter {
                         return Err(type_error(format!(
                             "{}() got some positional-only arguments passed as \
                              keyword arguments: '{}'",
-                            code.qualname,
+                            bind_error_name(f, code),
                             conflicts.join(", ")
                         )));
                     } else {
                         return Err(type_error(format!(
                             "{}() got an unexpected keyword argument '{}'",
-                            code.qualname, name
+                            bind_error_name(f, code),
+                            name
                         )));
                     }
                 }
@@ -91503,10 +91931,7 @@ impl Interpreter {
         let error_name = if missing_positional.is_empty() {
             String::new()
         } else {
-            f.slot("__qualname__")
-                .as_ref()
-                .map(Object::to_str)
-                .unwrap_or_else(|| code.qualname.to_string())
+            bind_error_name(f, code)
         };
         if !missing_positional.is_empty() {
             return Err(type_error(format_missing_arguments(
@@ -91524,13 +91949,8 @@ impl Interpreter {
             .map(|(i, _)| code.varnames[i].as_str())
             .collect();
         if !missing_kwonly.is_empty() {
-            let error_name = f
-                .slot("__qualname__")
-                .as_ref()
-                .map(Object::to_str)
-                .unwrap_or_else(|| code.qualname.to_string());
             return Err(type_error(format_missing_arguments(
-                &error_name,
+                &bind_error_name(f, code),
                 "keyword-only",
                 &missing_kwonly,
             )));
@@ -108125,7 +108545,7 @@ pub(crate) fn instance_method(obj: &Object, name: &str) -> Option<Object> {
 pub(crate) fn object_is_match_sequence(v: &Object) -> bool {
     match v {
         Object::Tuple(_) | Object::List(_) | Object::Range(_) | Object::MemoryView(_) => true,
-        Object::Instance(inst) => inst.cls().collection_flags() & (1 << 5) != 0,
+        Object::Instance(inst) => inst.cls_raw().matches_collection(false),
         _ => false,
     }
 }
@@ -108136,7 +108556,7 @@ pub(crate) fn object_is_match_sequence(v: &Object) -> bool {
 pub(crate) fn object_is_match_mapping(v: &Object) -> bool {
     match v {
         Object::Dict(_) | Object::MappingProxy(_) => true,
-        Object::Instance(inst) => inst.cls().collection_flags() & (1 << 6) != 0,
+        Object::Instance(inst) => inst.cls_raw().matches_collection(true),
         _ => false,
     }
 }
@@ -108180,6 +108600,11 @@ fn builtin_value_class(obj: &Object) -> Option<Rc<TypeObject>> {
             | Object::Complex(_)
             | Object::Range(_)
             | Object::ByteArray(_)
+            | Object::Slice(_)
+            | Object::DictView(_)
+            | Object::MappingProxy(_)
+            | Object::MappingProxyObj(_)
+            | Object::MemoryView(_)
     )
     .then(|| crate::builtins::class_of(obj))
 }
@@ -108230,13 +108655,16 @@ fn misses_for_all(obj: &Object, cls: &TypeObject, name: &str) -> bool {
 /// no `__getattr__`. What such an instance answers then depends on its
 /// class and its own dictionary alone, so a miss the full read found, the
 /// class holding no attribute of the name, stands for every instance
-/// whose dictionary doesn't hold the name either.
+/// whose dictionary doesn't hold the name either. So it is for any name of
+/// a natively served value (a `datetime`, a `Decimal`), whose fields are
+/// its class's.
 fn probed_miss_class<'a>(obj: &'a Object, name: &str) -> Option<&'a TypeObject> {
     use crate::types::Dunder;
     let Object::Instance(inst) = obj else {
         return None;
     };
-    if !name.starts_with("__")
+    let native = inst.cls_raw().native_kind.get() != 0;
+    if !(native || name.starts_with("__"))
         || inst.c_body.is_struct()
         || inst
             .native
@@ -108248,8 +108676,7 @@ fn probed_miss_class<'a>(obj: &'a Object, name: &str) -> Option<&'a TypeObject> 
     let cls = inst.cls_raw();
     // (A builtin exception class answers nothing of its own under a
     // dunder but the fields every exception has, which never miss.)
-    if cls.native_kind.get() != 0
-        || (cls.flags.is_builtin && !cls.flags.is_exception)
+    if (cls.flags.is_builtin && !cls.flags.is_exception && !native)
         || cls.c_ext_ptr.get() != 0
         || cls.is_super_proxy_type()
         || !Interpreter::default_getattribute(cls)
@@ -108391,6 +108818,28 @@ fn note_method_present(inst: &crate::types::PyInstance, name: &str) {
 
 fn attr_certainly_missing(obj: &Object, name: &str) -> bool {
     default_lookup_misses(obj, name, false)
+}
+
+impl Interpreter {
+    /// Whether `obj`, a value of a built-in type (see
+    /// [`builtin_value_class`]), has no attribute `name`: its class's
+    /// verdict, which the full read, which runs no code for such a value,
+    /// settles the first time.
+    fn value_certainly_lacks(&mut self, obj: &Object, name: &str) -> bool {
+        let Some(cls) = builtin_value_class(obj) else {
+            return false;
+        };
+        if let Some(known) = cls.verdict_cached(crate::types::Verdict::ValueAttrMissing, name) {
+            return known;
+        }
+        let lacks = match self.load_attr(obj, name) {
+            Ok(_) => false,
+            Err(e) if self.is_attribute_error(&e) => true,
+            Err(_) => return false,
+        };
+        cls.verdict_record(crate::types::Verdict::ValueAttrMissing, name, lacks);
+        lacks
+    }
 }
 
 /// Where a class finds one of its attributes, if to read it is only that: the
@@ -108826,7 +109275,7 @@ fn default_lookup_misses(obj: &Object, name: &str, hooked: bool) -> bool {
     }
     let cls = inst.cls();
     if cls.native_kind.get() != 0 {
-        return false;
+        return probed();
     }
     // (A builtin exception class's own verdict below is never "missing"
     // for a dunder, and isn't kept: the earlier read's answer alone.)
@@ -108925,7 +109374,11 @@ pub(crate) fn certain_miss_error_memo(
                 crate::error::attribute_error_parts_memo(obj, name, name_obj, qual, memo)
             })
         }
-        _ => crate::error::attribute_error_named_memo(obj, name, name_obj, memo),
+        Object::Instance(_) => crate::error::attribute_error_named_memo(obj, name, name_obj, memo),
+        _ => {
+            let cls = crate::builtins::class_of(obj);
+            crate::error::attribute_error_parts_memo(obj, name, name_obj, &cls.name, memo)
+        }
     }
 }
 
@@ -109674,6 +110127,8 @@ pub(crate) enum Delegated {
 /// `Interpreter::abc_keys_fn`).
 struct AbcKeys {
     keys: Rc<crate::object::PyFunction>,
+    /// `KeysView.__iter__`.
+    view_iter: Rc<crate::object::PyFunction>,
     mapping: Rc<TypeObject>,
     view: Rc<TypeObject>,
     versions: (u64, u64),
@@ -113861,6 +114316,16 @@ fn ascii_escape(r: &str) -> String {
     unsafe { String::from_utf8_unchecked(out) }
 }
 
+/// The name an argument-binding error of `f` (running `code`) gives the
+/// function: its `__qualname__` as it stands (`namedtuple`'s `__new__` and
+/// `functools.wraps` assign one).
+#[cold]
+fn bind_error_name(f: &PyFunction, code: &CodeObject) -> String {
+    f.slot("__qualname__")
+        .as_ref()
+        .map_or_else(|| code.qualname.to_string(), Object::to_str)
+}
+
 /// Render a "missing required argument(s)" `TypeError` message in
 /// CPython's exact phrasing (`Python/ceval.c` `format_missing`):
 ///
@@ -117750,6 +118215,19 @@ fn numeric_data_attr(obj: &Object, name: &str) -> Option<Object> {
     }
 }
 
+impl Frame {
+    /// Whether the frame is suspended in a `yield from` or an `await`, what
+    /// it delegates to on top of its stack.
+    fn yields_from(&self) -> bool {
+        let pc = self.pc as usize;
+        let is = |at: usize, op: OpCode| {
+            let code = self.code.instructions.plain();
+            code.get(at).is_some_and(|i| i.op == op)
+        };
+        pc >= 2 && is(pc - 1, OpCode::YieldValue) && is(pc - 2, OpCode::Send)
+    }
+}
+
 /// Detect whether `frame` is paused inside a ``yield from``
 /// delegation. The canonical bytecode shape is
 /// ``SEND -> YIELD_VALUE -> JUMP_BACKWARD``; if the most recently
@@ -118077,6 +118555,10 @@ struct CodeConstObjects {
     /// Whether tier 2's compiled form of this loop-free code calls Python
     /// functions (see [`calls_out`]).
     calls_out: std::sync::atomic::AtomicBool,
+    /// Self-recursive code whose calls tier 2 claims on trial (see
+    /// `tier2::RECURSIVE_TRIAL`): one more than the calls compiled callers
+    /// have left to it since; `0` off trial.
+    claim_refusals: std::sync::atomic::AtomicU32,
     /// Calls left before this code, refused a kept activation, is looked
     /// at again (see `Interpreter::lean_keep_for`).
     keep_wait: std::sync::atomic::AtomicU8,
@@ -119817,6 +120299,44 @@ pub(crate) fn tier2_takes_calls(code: &CodeObject) -> bool {
         && !hint.is_not_jitable()
         && !crate::tier2::jit_off_for_process()
         && !short_loops(code)
+}
+
+/// The calls of self-recursive code compiled callers leave to tier 2 before
+/// its trial there must have ended (see [`claim_refused`]).
+#[cfg(feature = "jit")]
+const CLAIM_REFUSALS: u32 = 256;
+
+/// A compiled caller left a call of `code` to tier 2 (see
+/// [`tier2_takes_calls`]). Where the claim is still on trial after
+/// [`CLAIM_REFUSALS`] of them, the calls don't get to tier 2 at all: the
+/// core loop evaluates them in place, or the frames they start make a call
+/// or two that it does (`fib(3)`). The claim falls then, and the callers
+/// run the code's own native body.
+#[cfg(feature = "jit")]
+#[cold]
+#[inline(never)]
+pub(crate) fn claim_refused(code: &CodeObject) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(ext) = code_vm_ext_existing(code) else {
+        return;
+    };
+    let n = ext.claim_refusals.load(Relaxed);
+    if n == 0 {
+        return;
+    }
+    ext.claim_refusals.store(n + 1, Relaxed);
+    if n >= CLAIM_REFUSALS {
+        crate::tier2::recursion_unseen(code);
+    }
+}
+
+/// Start (`true`) or end the count of [`claim_refused`].
+#[cfg(feature = "jit")]
+pub(crate) fn claim_on_trial(code: &CodeObject, on: bool) {
+    if let Some(ext) = code_vm_ext_existing(code) {
+        ext.claim_refusals
+            .store(u32::from(on), std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Record the loop iterations an activation of `code` ran while it was
@@ -124081,6 +124601,23 @@ fn scalar_seq_repr(items: &[Object], open: char, close: char) -> Option<String> 
     Some(out)
 }
 
+/// The text (`str` and `repr` alike) of a value that renders with no code
+/// run and whose release runs none: a byte string, a range, an int past a
+/// machine word within the digit limit's smallest setting, or a list or
+/// tuple of scalars.
+#[inline(never)]
+fn plain_text(v: &Object) -> Option<String> {
+    match v {
+        Object::Bytes(_) | Object::Range(_) => Some(v.repr()),
+        // (`sys.set_int_max_str_digits` takes no limit under 640 digits.)
+        Object::Long(b) if b.bits() < 2000 => Some(v.repr()),
+        // SAFETY: a read with nothing running.
+        Object::List(l) => scalar_seq_repr(unsafe { l.peek() }?, '[', ']'),
+        Object::Tuple(t) => scalar_seq_repr(t, '(', ')'),
+        _ => None,
+    }
+}
+
 /// `CONVERT_VALUE` (`arg`'s low bits: `1` for `!s`, `2` for `!r`) of the
 /// value at `top`, in place, for the exact scalars and strings whose
 /// conversion runs no Python (an f-string's pieces): `false` touches
@@ -124130,11 +124667,16 @@ pub(crate) unsafe fn convert_in_place(top: *mut Object, arg: u32) -> bool {
                 None => return false,
             }
         }
+        (1 | 2, v) => match plain_text(v) {
+            Some(r) => Object::from_str(r),
+            None => return false,
+        },
         _ => return false,
     };
     // SAFETY: the replaced value is a scalar, which owes no drop, or a
-    // string, or a list or tuple of scalars, or an instance another owner
-    // holds, released here (no release of theirs runs Python).
+    // string, a byte string, a range, or a list or tuple of scalars, or an
+    // instance another owner holds, released here (no release of theirs
+    // runs Python).
     unsafe { top.replace(v) };
     true
 }
@@ -124169,7 +124711,18 @@ pub(crate) unsafe fn format_simple_in_place(top: *mut Object) -> bool {
                 drop_hot_at(top);
                 top.write(Object::from_str(r));
             }
-            _ => return false,
+            Object::None => top.write(Object::from_static("None")),
+            Object::Bool(b) => {
+                top.write(Object::from_static(if *b { "True" } else { "False" }));
+            }
+            // (The rest's `__format__` with no spec is `str`.)
+            v => {
+                let Some(r) = plain_text(v) else {
+                    return false;
+                };
+                drop_hot_at(top);
+                top.write(Object::from_str(r));
+            }
         }
     }
     true
@@ -125353,6 +125906,7 @@ impl CodeConstObjects {
             calls: std::sync::atomic::AtomicU8::new(0),
             loop_iters: std::sync::atomic::AtomicU8::new(0),
             calls_out: std::sync::atomic::AtomicBool::new(false),
+            claim_refusals: std::sync::atomic::AtomicU32::new(0),
             keep_wait: std::sync::atomic::AtomicU8::new(0),
             name_memos: std::sync::OnceLock::new(),
             gen_names: std::sync::OnceLock::new(),
@@ -129714,6 +130268,10 @@ fn eq_class(o: &Object) -> Option<EqClass> {
         Object::Range(_) => EqClass::Value(8),
         Object::Slice(_) => EqClass::Value(9),
         Object::BoundMethod(_) => EqClass::Value(10),
+        // (A view against a set or another view is compared ahead of this;
+        // a proxy compares as its dict, which knows only dicts.)
+        Object::DictView(_) => EqClass::Value(11),
+        Object::MappingProxy(_) => EqClass::Value(5),
         Object::Instance(i) => {
             let cls = i.cls_raw();
             if i.native.get().is_some()
@@ -129754,6 +130312,14 @@ fn eq_group(o: &Object) -> Option<EqClass> {
         }
         // (A `date` against anything but another one: a `datetime` too is
         // another kind here, as it is to `datetime.c`.)
+        // (An `OrderedDict` or a deque against another kind: two of them
+        // are compared ahead of this.)
+        Object::Instance(i) if crate::stdlib::collections_odict::is_exact(i) => {
+            Some(EqClass::Value(5))
+        }
+        Object::Instance(i) if crate::stdlib::collections_native::is_deque(i) => {
+            Some(EqClass::Value(EQ_DEQUE))
+        }
         Object::Instance(i) => crate::stdlib::datetime_native::plain_eq_kind(i.cls_raw())
             .map(|kind| EqClass::Value(20 + kind)),
         _ => None,
@@ -129763,6 +130329,7 @@ fn eq_group(o: &Object) -> Option<EqClass> {
 const EQ_DECIMAL: u8 = 30;
 const EQ_ARRAY: u8 = 31;
 const EQ_VIEW: u8 = 32;
+const EQ_DEQUE: u8 = 33;
 
 /// Whether `==` and `!=` of the class `t` are `type`'s own, which compare
 /// by identity: no C struct behind it, and a metaclass that keeps both.
@@ -130013,9 +130580,31 @@ fn plain_compare_at(a: &Object, b: &Object, op: CompareKind, depth: u32) -> Opti
         (Object::Set(_) | Object::FrozenSet(_), Object::Set(_) | Object::FrozenSet(_)) => {
             return native_set_compare(a, b, op);
         }
+        // (A proxy of an exact dict compares as the dict.)
+        (Object::MappingProxy(x), Object::MappingProxy(y) | Object::Dict(y))
+        | (Object::Dict(x), Object::MappingProxy(y))
+            if matches!(op, CompareKind::Eq | CompareKind::NotEq) =>
+        {
+            return equal_dicts(x, y, depth).map(|eq| eq == (op == CompareKind::Eq));
+        }
+        // (Two items views are equal when the dicts are.)
+        (Object::DictView(x), Object::DictView(y))
+            if matches!(op, CompareKind::Eq | CompareKind::NotEq)
+                && matches!(x.kind, crate::object::DictViewKind::Items)
+                && matches!(y.kind, crate::object::DictViewKind::Items) =>
+        {
+            return equal_dicts(&x.dict, &y.dict, depth).map(|eq| eq == (op == CompareKind::Eq));
+        }
         (Object::DictView(_), Object::Set(_) | Object::FrozenSet(_) | Object::DictView(_))
         | (Object::Set(_) | Object::FrozenSet(_), Object::DictView(_)) => {
             return native_keys_compare(a, b, op);
+        }
+        // Two slices: as the tuples of their parts.
+        (Object::Slice(x), Object::Slice(y)) => {
+            let parts = |s: &crate::object::PySlice| {
+                Object::new_tuple_array([s.start.clone(), s.stop.clone(), s.step.clone()])
+            };
+            return native_seq_compare(&parts(x), &parts(y), op, depth);
         }
         // A complex number against a number, and two ranges: equal by value.
         (
@@ -130047,7 +130636,7 @@ fn plain_compare_at(a: &Object, b: &Object, op: CompareKind, depth: u32) -> Opti
         return native_seq_compare(x, y, op, depth);
     }
     if !matches!(op, CompareKind::Eq | CompareKind::NotEq) {
-        return payload_order(a, b, op, depth);
+        return payload_order(a, b, op, depth).or_else(|| array_pair(a, b, op, depth));
     }
     // Two `OrderedDict`s: as dicts, then by their orders.
     if let Some((x, y)) = crate::stdlib::collections_odict::two_odicts(a, b) {
@@ -130120,6 +130709,10 @@ fn plain_compare_at(a: &Object, b: &Object, op: CompareKind, depth: u32) -> Opti
             return plain_compare_at(va.unwrap_or(a), vb.unwrap_or(b), op, depth);
         }
     }
+    // Two deques, item by item.
+    if let Some(eq) = deque_pair(a, b, op, depth) {
+        return Some(eq);
+    }
     let same = match (eq_group(a)?, eq_group(b)?) {
         (EqClass::Identity, EqClass::Identity) => a.is_same(b),
         // (An instance may be a rational number, or have a buffer.)
@@ -130140,14 +130733,77 @@ fn plain_compare_at(a: &Object, b: &Object, op: CompareKind, depth: u32) -> Opti
             crate::builtins::plain_view_eq(a, b)?
         }
         (EqClass::Identity, EqClass::Value(_)) | (EqClass::Value(_), EqClass::Identity) => false,
-        // (`str` against `bytes` warns under `-b`.)
-        (EqClass::Value(1), EqClass::Value(2)) | (EqClass::Value(2), EqClass::Value(1)) => {
-            return None;
+        (EqClass::Value(EQ_ARRAY), EqClass::Value(EQ_ARRAY)) => {
+            return array_pair(a, b, op, depth);
         }
         (EqClass::Value(x), EqClass::Value(y)) if x != y => false,
         _ => return None,
     };
     Some(same == matches!(op, CompareKind::Eq))
+}
+
+/// `a <op> b` of two instances of the `array` class itself: their items',
+/// numbers or characters, as sequences.
+#[inline(never)]
+fn array_pair(a: &Object, b: &Object, op: CompareKind, depth: u32) -> Option<bool> {
+    let items = |o: &Object| match o {
+        Object::Instance(i) if crate::stdlib::struct_mod::is_plain_array(i) => {
+            let items = crate::stdlib::struct_mod::array_items(o)?;
+            // (A NaN is made anew by each read, never the same object as
+            // another: the array's own comparison's.)
+            let nan = |x: &Object| matches!(x, Object::Float(f) if f.is_nan());
+            (!items.iter().any(nan)).then(|| Object::new_tuple(items))
+        }
+        _ => None,
+    };
+    native_seq_compare(&items(a)?, &items(b)?, op, depth)
+}
+
+/// `a == b` or `a != b` of two deques whose class keeps `deque`'s
+/// equality, when their items compare with no code run.
+#[inline]
+fn deque_pair(a: &Object, b: &Object, op: CompareKind, depth: u32) -> Option<bool> {
+    use crate::types::Dunder;
+    let (Object::Instance(x), Object::Instance(y)) = (a, b) else {
+        return None;
+    };
+    // (One class, so neither side's method comes first.)
+    let cls = x.cls_raw();
+    if !std::ptr::eq(cls, y.cls_raw()) || cls.dunder(Dunder::Eq).object_owner() {
+        return None;
+    }
+    let kept = |d: Dunder| cls.dunder(d).present() && !cls.dunder(d).is_function();
+    if !kept(Dunder::Eq) || !kept(Dunder::Ne) {
+        return None;
+    }
+    deque_items_compare(a, b, op, depth)
+}
+
+/// `a == b` or `a != b` of two deques as their items compare, with no code
+/// run.
+pub(crate) fn deque_items_compare(
+    a: &Object,
+    b: &Object,
+    op: CompareKind,
+    depth: u32,
+) -> Option<bool> {
+    let (x, y) = (
+        crate::stdlib::collections_native::deque_items(a)?,
+        crate::stdlib::collections_native::deque_items(b)?,
+    );
+    // (Deques of two lengths are unequal whatever they hold.)
+    if x.len() != y.len() {
+        return Some(op == CompareKind::NotEq);
+    }
+    native_seq_compare(&Object::new_tuple(x), &Object::new_tuple(y), op, depth)
+}
+
+/// Whether two dicts are equal (see [`native_dict_eq`]).
+fn equal_dicts(x: &Rc<RefCell<DictData>>, y: &Rc<RefCell<DictData>>, depth: u32) -> Option<bool> {
+    if Rc::ptr_eq(x, y) {
+        return Some(true);
+    }
+    native_dict_eq(&Object::Dict(x.clone()), &Object::Dict(y.clone()), depth)
 }
 
 /// `a == b` for two exact dicts whose keys hash and compare natively and

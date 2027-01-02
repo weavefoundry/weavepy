@@ -12370,6 +12370,59 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 195 (2027-01-01): every statement with every kind of value. A
+    script ran 3,613 combinations of a statement and the kind of value it
+    works on (a comparison of two `OrderedDict`s, a loop over `reversed`
+    of an array, an iterable class in `any`). Of these, 861 took clearly
+    more instructions than CPython 3.14 does, most of them because a lane
+    knew lists and dictionaries but no other kind. On geometric mean those
+    861 are at 1.5 times CPython's now. The figures below are
+    instructions, CPython's in parentheses.
+  - What takes all of a container's items (`list`, `sorted`, `min`, `max`,
+    `set`, a star call, an unpacking, `dict.update`, `list.extend`) reads
+    them where they lie, whatever the container: a deque, an array, a view
+    of a mapping, an `OrderedDict`, a `UserList`, or an object whose class
+    defines `__iter__` as `return iter(self.items)` or as a generator.
+    `list` of a `UserList` takes 26,376 to 3,297 (9,942), `sorted` of one
+    25,126 to 2,031 (10,508), and `any` of an object whose `__iter__` is
+    `yield from self.items` 17,565 to 4,512 (4,680). `dict` of a
+    `ChainMap` takes 37,393 to 23,023 (15,730).
+  - Comparisons of every pair of built-in kinds are settled natively, as
+    are memberships, indexes, and dictionary keys of every kind: `!=` of
+    two `OrderedDict`s takes 13,883 to 1,703 (1,018), a range as a
+    dictionary's key 8,912 to 1,804 (2,638), and one added to a set 9,243
+    to 1,579 (2,911). A list subclass's `+=` takes 11,775 to 3,774
+    (2,446). Keys that a `Counter` doesn't have are answered within the
+    generators that ask for them: `<=` of two takes 34,404 to 18,010
+    (13,400), and a loop over such reads 28,433 to 6,187 (6,788).
+  - A function that calls itself only a few levels deep was kept for the
+    optimizing compiler, which never took it. After 256 refusals it's the
+    frame compiler's: three levels of `fib` take 7,017 to 1,538 (3,049),
+    `gcd` 3,633 to 1,071 (2,697), and ten levels of a plain recursion
+    8,895 to 4,736 (6,334).
+  - Callables that a class holds (a `partial`, a bound method, or another
+    class, under `staticmethod` or not) are remembered where they're
+    called: 10,032 to 1,537 (3,290). A named tuple made from a mapping
+    (`Row(**d)`) takes 13,298 to 4,702 (7,574).
+  - Some programs took twice as long as others for the same loop, and which
+    ones did depended on where their objects happened to lie: a longer
+    environment variable was enough. There were two causes. The allocator
+    made a page and freed it again in each turn of a loop whose objects ran
+    over the end of a page, about 5,000 instructions a turn
+    (`OrderedDict.fromkeys("ab")` took 11,300 or 6,000); it now keeps such
+    a page for a while. And the table that remembers where a class's
+    attributes are had one place for each name and class, so that two of
+    them in the same place replaced each other at every lookup; now there
+    are two places.
+  - Fixed: an attribute that an object doesn't have is reported as CPython
+    words it for bound built-in methods; an argument error names the
+    function's `__qualname__` as it is now, not the one that its code was
+    compiled with; `slice(1) < slice(2)` raised; and deleting an item of a
+    type that doesn't support it has CPython's wording again, which batch
+    194 had turned around (the tests of `attrs` check for it).
+  - Left: loops over an object that is its own iterator, and over one that
+    has only `__getitem__`, take 2 to 3 times CPython's instructions under
+    `enumerate`, `zip`, and `chain`; so do most operations on arrays.
   - Batch 194 (2027-01-01): what 24 more packages showed (OpenTelemetry,
     GitPython, griffe, Rich, cibuildwheel, pre-commit, protobuf's Python
     code, and others). Calls that were fast through one spelling were slow

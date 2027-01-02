@@ -382,6 +382,23 @@ pub(crate) enum Verdict {
     /// could be a data descriptor (see
     /// `stdlib::functools_mod::update_wrapper_plain`); `name` unused.
     PlainWrapper = 49,
+    /// Instances of the class match sequence patterns, or mapping ones (see
+    /// [`TypeObject::collection_flags`]); `name` unused.
+    MatchesSequence = 50,
+    MatchesMapping = 51,
+    /// `reversed` of an instance of the class, over a built-in sequence or
+    /// dict, goes by what its base has for it (see
+    /// `seqiter::instance_reversed`); `name` unused.
+    ReversePlain = 52,
+    /// Iterating an instance gives the items of the list in its `data` (a
+    /// `UserList`, see `Interpreter::user_list_data`).
+    UserListItems = 53,
+    /// The class's `__iter__` is a generator function or a pure leaf (see
+    /// `Interpreter::user_iter`).
+    QuietIter = 54,
+    /// The class iterates by running Python code (see
+    /// `Interpreter::steps_in_python`).
+    StepsInPython = 55,
 }
 
 pub struct AttrVersion(std::sync::atomic::AtomicU64);
@@ -974,7 +991,20 @@ pub(crate) mod type_cache {
         // Mix the type identity in so the same dunder on many classes
         // does not pile into one slot; the version keeps a class's
         // entries moving after each mutation so stale slots recycle.
-        ((name_hash ^ (ty as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ver) as usize) & MASK
+        // (The product's high bits: type objects lie a power of two apart,
+        // so the low ones are the same for all of them.)
+        let ty = (ty as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40;
+        ((name_hash ^ ty ^ ver) as usize) & MASK
+    }
+
+    /// An entry's other place. A fill moves what the first place held there,
+    /// so two keys that meet in a slot both stay: in a table with one place
+    /// a key, each lookup of one evicted the other, and a program with such
+    /// a pair in its hot loop (one in ten or so, by where its classes
+    /// happened to lie) walked the bases for both every time.
+    #[inline]
+    fn other(slot: usize) -> usize {
+        slot ^ 1
     }
 
     /// Probe the cache. `ver` is the type's *current* version.
@@ -984,21 +1014,25 @@ pub(crate) mod type_cache {
         if table.is_null() {
             return None;
         }
+        let at = slot(ty, ver, name_hash);
         // SAFETY: a live table of `SIZE` entries (see `TABLE`), indexed
         // below `SIZE`.
-        let e = unsafe { &*table.add(slot(ty, ver, name_hash)) };
-        if e.ver == ver && e.name.as_deref().is_some_and(|n| name_eq(n, name)) {
-            Some(if e.mro_idx == ABSENT {
-                Hit::Absent
-            } else {
-                Hit::At {
-                    mro_idx: e.mro_idx,
-                    dict_idx: e.dict_idx,
-                }
-            })
-        } else {
-            None
+        let mut e = unsafe { &*table.add(at) };
+        if e.ver != ver || !e.name.as_deref().is_some_and(|n| name_eq(n, name)) {
+            // SAFETY: as above.
+            e = unsafe { &*table.add(other(at)) };
+            if e.ver != ver || !e.name.as_deref().is_some_and(|n| name_eq(n, name)) {
+                return None;
+            }
         }
+        Some(if e.mro_idx == ABSENT {
+            Hit::Absent
+        } else {
+            Hit::At {
+                mro_idx: e.mro_idx,
+                dict_idx: e.dict_idx,
+            }
+        })
     }
 
     /// Record the outcome of a full walk.
@@ -1012,8 +1046,13 @@ pub(crate) mod type_cache {
             Hit::At { mro_idx, dict_idx } => (mro_idx, dict_idx),
             Hit::Absent => (ABSENT, 0),
         };
-        // SAFETY: as in `probe`; no other reference to the entry is live.
-        let entry = unsafe { &mut *table.add(slot(ty, ver, name_hash)) };
+        let at = slot(ty, ver, name_hash);
+        // SAFETY: as in `probe`; no other reference to the entries is live.
+        let (entry, second) = unsafe { (&mut *table.add(at), &mut *table.add(other(at))) };
+        let same_name = entry.name.as_deref() == Some(name);
+        if entry.name.is_some() && !(same_name && entry.ver == ver) {
+            std::mem::swap(entry, second);
+        }
         if entry.name.as_deref() != Some(name) {
             entry.name = Some(Rc::from(name));
         }
@@ -1033,7 +1072,7 @@ pub(crate) mod type_cache {
             let first_version = 41;
             let second_version = 42;
             let first_hash = 17;
-            let mix = |ty: usize| (ty as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mix = |ty: usize| (ty as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40;
             let second_hash =
                 first_hash ^ mix(first_type) ^ first_version ^ mix(second_type) ^ second_version;
             assert_eq!(
@@ -1054,7 +1093,17 @@ pub(crate) mod type_cache {
                 probe(second_type, second_version, "value", second_hash),
                 Some(hit)
             );
+            // (Both stay, until a third key meets them.)
+            assert_eq!(
+                probe(first_type, first_version, "value", first_hash),
+                Some(Hit::Absent)
+            );
+            fill(second_type, second_version, "third", second_hash, hit);
             assert_eq!(probe(first_type, first_version, "value", first_hash), None);
+            assert_eq!(
+                probe(second_type, second_version, "value", second_hash),
+                Some(hit)
+            );
         }
 
         #[test]
@@ -1074,7 +1123,8 @@ pub(crate) mod type_cache {
             };
             fill(123, 4, "present", collision, hit);
             assert_eq!(probe(123, 4, "present", collision), Some(hit));
-            assert_eq!(probe(123, 4, "missing", collision), None);
+            assert_eq!(probe(123, 4, "missing", collision), Some(Hit::Absent));
+            assert_eq!(probe(123, 4, "absent", collision), None);
             assert_eq!(probe(123, 5, "present", collision), None);
         }
     }
@@ -1358,6 +1408,8 @@ pub(crate) mod vm_key {
     /// iter(self.name)`, see `Interpreter::wrapped_sequence`); the answer
     /// "no" is in `TypeObject::wrap_no`.
     pub(crate) const WRAP_ITER: u32 = 212;
+    /// `list`'s own `__iadd__`, under a `list` subclass that keeps it.
+    pub(crate) const LIST_IADD: u32 = 213;
     /// The native special methods an extension type's class resolves (its
     /// C slots' shims), for `Interpreter::ext_slot`: per binary operator
     /// (sixteen each) the forward, reflected and in-place method, per
@@ -3248,6 +3300,37 @@ impl TypeObject {
             }
         }
         0
+    }
+
+    /// Whether an instance of this class matches sequence patterns, or with
+    /// `mapping` mapping ones (see [`Self::collection_flags`]), remembered
+    /// until the class or a base of it changes. (An extension's type may
+    /// set its C flag at any time: looked up each time.)
+    pub(crate) fn matches_collection(&self, mapping: bool) -> bool {
+        let family = if mapping {
+            Verdict::MatchesMapping
+        } else {
+            Verdict::MatchesSequence
+        };
+        if let Some(known) = self.verdict_cached(family, "") {
+            return known;
+        }
+        let flags = self.collection_flags();
+        let (sequence, maps) = (flags & (1 << 5) != 0, flags & (1 << 6) != 0);
+        if self
+            .mro
+            .borrow()
+            .iter()
+            .all(|t| crate::descr_registry::ext_type_c_flags(t).is_none())
+        {
+            self.verdict_record(Verdict::MatchesSequence, "", sequence);
+            self.verdict_record(Verdict::MatchesMapping, "", maps);
+        }
+        if mapping {
+            maps
+        } else {
+            sequence
+        }
     }
 
     /// Reset the cached `__getattribute__` / `__setattr__` classifications

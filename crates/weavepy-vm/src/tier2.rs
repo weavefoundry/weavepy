@@ -507,6 +507,11 @@ struct Artifacts {
     /// round-trips they made (see [`note_callee_exit`]).
     callee_entries: Cell<u32>,
     callee_roundtrips: Cell<u32>,
+    /// The interpreter's calls come here because the code calls itself:
+    /// the entries left of the trial, and the calls its activations from
+    /// there made natively so far (see [`RECURSIVE_CALLS`]).
+    recursive_trial: Cell<u32>,
+    recursive_calls: Cell<u32>,
     /// Whether the body works on floats in their lanes (a float local,
     /// field or return, or a `math` intrinsic): see [`float_work`].
     float_work: bool,
@@ -1255,6 +1260,15 @@ pub(crate) enum Caller {
     Python,
     Builtin,
 }
+
+/// The native calls a call of a self-recursive function from the
+/// interpreter must make, on average over the first [`RECURSIVE_TRIAL`],
+/// for tier 2 to keep those calls: an entry costs some 4,000 instructions,
+/// and each nested call 100 where the frame JIT's takes 380. (A `gcd`, a
+/// parser's rule that seldom nests, and a list flattened took two to six
+/// times the instructions in tier 2.)
+const RECURSIVE_CALLS: u32 = 16;
+const RECURSIVE_TRIAL: u32 = 16;
 
 /// Whether tier 2 analyzes `code`, a loop-free body, only when a hot loop
 /// calls it (see [`want`]), or a built-in does, over and over: whatever else
@@ -2424,6 +2438,8 @@ impl JitState {
                     }
                     if recursive || hot_loop {
                         code.jit_hint.mark_compiled();
+                        // (Recursion on trial: see [`RECURSIVE_CALLS`].)
+                        super::claim_on_trial(code, recursive && !hot_loop);
                     } else if !long_calls {
                         // A loop of a few iterations a call: a mid-loop
                         // entry rarely has enough left to pay for itself.
@@ -2467,6 +2483,12 @@ impl JitState {
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                         callee_entries: Cell::new(0),
                         callee_roundtrips: Cell::new(0),
+                        recursive_trial: Cell::new(if recursive && !hot_loop {
+                            RECURSIVE_TRIAL
+                        } else {
+                            0
+                        }),
+                        recursive_calls: Cell::new(0),
                         float_work,
                         frame_jit_recursion,
                         carved_for_code: carved.code_heads().to_vec(),
@@ -7571,11 +7593,7 @@ unsafe fn try_native_call(
     // point (RFC 0067 WS2): hand the GIL off inline; route pending
     // interpreter work — and active observers, which need the callee's
     // trace events fired — through the interpreter path.
-    interp.gil_countdown = interp.gil_countdown.wrapping_sub(1);
-    if interp.gil_countdown == 0 {
-        interp.gil_countdown = crate::gil::GIL_CHECK_INTERVAL;
-        crate::gil::yield_checkpoint();
-    }
+    native_call_tick(interp);
     if crate::hot_gates::load() != 0 || crate::trace::any_watchers_active() {
         return None;
     }
@@ -9710,11 +9728,7 @@ unsafe extern "C" fn wpjit_self_enter(frame: *mut JitFrame) -> i64 {
     // SAFETY: the `&mut Interpreter` that entered native code is dormant
     // while the helper runs.
     let interp = unsafe { &mut *ctx.interp };
-    interp.gil_countdown = interp.gil_countdown.wrapping_sub(1);
-    if interp.gil_countdown == 0 {
-        interp.gil_countdown = crate::gil::GIL_CHECK_INTERVAL;
-        crate::gil::yield_checkpoint();
-    }
+    native_call_tick(interp);
     if crate::hot_gates::load() != 0 || crate::trace::any_watchers_active() {
         return 1;
     }
@@ -9753,11 +9767,7 @@ unsafe extern "C" fn wpjit_method_enter(frame: *mut JitFrame, pin: i64, token: i
     let interp = unsafe { &mut *ctx.interp };
     // The checkpoint first: another thread may rebind the method while
     // this one waits for the GIL.
-    interp.gil_countdown = interp.gil_countdown.wrapping_sub(1);
-    if interp.gil_countdown == 0 {
-        interp.gil_countdown = crate::gil::GIL_CHECK_INTERVAL;
-        crate::gil::yield_checkpoint();
-    }
+    native_call_tick(interp);
     if crate::hot_gates::load() != 0 || crate::trace::any_watchers_active() {
         return 1;
     }
@@ -9916,6 +9926,98 @@ unsafe extern "C" fn wpjit_self_slow(
             }
             deliver_call_result(jf, ctx, v, expect_tag as u32)
         }
+    }
+}
+
+/// A native call's share of the countdown to the next hand-off of the GIL.
+#[inline(always)]
+fn native_call_tick(interp: &mut super::Interpreter) {
+    interp.gil_countdown = interp.gil_countdown.wrapping_sub(1);
+    if interp.gil_countdown == 0 {
+        interp.gil_countdown = crate::gil::GIL_CHECK_INTERVAL;
+        interp.native_ticks = interp.native_ticks.wrapping_add(1);
+        crate::gil::yield_checkpoint();
+    }
+}
+
+/// Where the countdown of [`native_call_tick`] stands, to tell how many
+/// calls an entry made.
+#[derive(Clone, Copy)]
+struct NativeCalls {
+    countdown: u32,
+    ticks: u32,
+}
+
+impl NativeCalls {
+    #[inline(always)]
+    fn now(interp: &super::Interpreter) -> Self {
+        Self {
+            countdown: interp.gil_countdown,
+            ticks: interp.native_ticks,
+        }
+    }
+
+    /// The native calls made since (about: other code counts there too).
+    fn since(self, interp: &super::Interpreter) -> u32 {
+        interp
+            .native_ticks
+            .wrapping_sub(self.ticks)
+            .saturating_mul(crate::gil::GIL_CHECK_INTERVAL)
+            .saturating_add(self.countdown)
+            .saturating_sub(interp.gil_countdown)
+    }
+}
+
+/// An entry of self-recursive code from the interpreter while tier 2's
+/// claim on such calls is on trial: whether the claim has fallen (see
+/// [`RECURSIVE_CALLS`]).
+#[cold]
+#[inline(never)]
+fn recursion_falls(art: &Artifacts, calls: u32) -> bool {
+    let left = art.recursive_trial.get();
+    let made = art.recursive_calls.get().saturating_add(calls);
+    art.recursive_calls.set(made);
+    art.recursive_trial.set(left - 1);
+    if left > 1 {
+        return false;
+    }
+    super::claim_on_trial(&art.code, false);
+    if made / RECURSIVE_TRIAL >= RECURSIVE_CALLS {
+        return false;
+    }
+    drop_claim(art);
+    true
+}
+
+/// Self-recursive code whose calls don't get to tier 2 (see
+/// `crate::claim_refused`): the claim on them falls, the trial undecided.
+#[cold]
+#[inline(never)]
+pub(crate) fn recursion_unseen(code: &CodeObject) {
+    super::claim_on_trial(code, false);
+    JIT.with(|cell| {
+        let Ok(mut st) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(ce) = st.cache.get_mut(&std::ptr::from_ref(code)) else {
+            return;
+        };
+        let Tier::Compiled(art) = &ce.tier else {
+            return;
+        };
+        if art.recursive_trial.replace(0) != 0 {
+            drop_claim(art);
+            ce.no_interp_entry = true;
+        }
+    });
+}
+
+/// Tier 2's claim on the calls of `art`'s self-recursive code falls.
+fn drop_claim(art: &Artifacts) {
+    // (The frame JIT's from here on; native callers keep their own entry.)
+    art.code.jit_hint.unmark_compiled();
+    if let Some(ext) = super::code_vm_ext(&art.code) {
+        ext.frame_jit.forget_fails();
     }
 }
 
@@ -15053,11 +15155,7 @@ unsafe fn try_borrowed_dyn_scalar(
         // The cache is this thread's, and this checkpoint runs no Python.
         // Another thread may replace the function's code while it holds the
         // GIL, so validate the live identity again after reacquiring it.
-        interp.gil_countdown = interp.gil_countdown.wrapping_sub(1);
-        if interp.gil_countdown == 0 {
-            interp.gil_countdown = crate::gil::GIL_CHECK_INTERVAL;
-            crate::gil::yield_checkpoint();
-        }
+        native_call_tick(interp);
         if crate::hot_gates::load() != 0
             || crate::trace::any_watchers_active()
             || code.jit_hint.is_not_jitable()
@@ -18390,6 +18488,7 @@ pub(crate) fn try_call_native_direct(
     // `cf` lives in this thread's `JIT` state for the process
     // lifetime; `ctx` outlives the call. Stack growth mirrors
     // `try_native_call`.
+    let before = NativeCalls::now(interp);
     let status = if crate::stdlib::greenlet_native::on_greenlet_stack() {
         unsafe { cf.enter(&raw mut jf) }
     } else {
@@ -18405,6 +18504,13 @@ pub(crate) fn try_call_native_direct(
     // ran each `satisfy` through an activation shell and a framed call,
     // 6% of the benchmark's instructions).
     note_callee_exit(&entry.art, code, &ctx);
+    if entry.art.recursive_trial.get() != 0 && recursion_falls(&entry.art, before.since(interp)) {
+        JIT.with(|cell| {
+            if let Some(ce) = cell.borrow_mut().cache.get_mut(&key) {
+                ce.no_interp_entry = true;
+            }
+        });
+    }
 
     let out = match status {
         JitStatus::Returned => Ok(unpack_pins(jf.ret_bits, jf.ret_tag, &ctx.pins)),
@@ -19558,6 +19664,7 @@ fn enter_compiled(
     // `JIT` thread-local for the process lifetime; `ctx` outlives the
     // call and is only touched by the `wpjit_call_py` helper.
     let jf_ptr: *mut JitFrame = &raw mut jf;
+    let before = NativeCalls::now(interp);
     // SAFETY: as above.
     let status = with_native_frame(frame.locals.shared(), jf_ptr, || unsafe {
         cf.enter(jf_ptr)
@@ -19576,7 +19683,16 @@ fn enter_compiled(
     }
     // A cold exit is an expected hand-off, never a deopt charge.
     let cold_exit = matches!(status, JitStatus::Deopt) && cf.cold_exits.contains(&jf.deopt_pc);
-    note_native_exit(frame, &jf, status, ctx.pin_pressure_exit, cold_exit, trips);
+    let calls = (entry_pc == 0).then(|| before.since(interp));
+    note_native_exit(
+        frame,
+        &jf,
+        status,
+        ctx.pin_pressure_exit,
+        cold_exit,
+        trips,
+        calls,
+    );
     retire_if_call_dense(&ctx);
     // A raise before the first poll left native code after a short run,
     // and the handler's loop enters again: charged like a deopt, so a loop
@@ -19661,6 +19777,7 @@ fn note_native_exit(
     pin_pressure_exit: bool,
     cold_exit: bool,
     trips: u64,
+    calls: Option<u32>,
 ) {
     JIT.with(|cell| {
         let mut st = cell.borrow_mut();
@@ -19698,6 +19815,11 @@ fn note_native_exit(
             if let Some(ce) = st.cache.get_mut(&key) {
                 ce.native_trips = ce.native_trips.saturating_add(trips);
                 ce.native_entries = ce.native_entries.saturating_add(1);
+                if let (Some(calls), Tier::Compiled(art)) = (calls, &ce.tier) {
+                    if art.recursive_trial.get() != 0 && recursion_falls(art, calls) {
+                        ce.no_interp_entry = true;
+                    }
+                }
                 if ce.native_entries >= GENERIC_RETIRE_MIN_ENTRIES
                     && ce.generic_dyn_calls / ce.native_entries >= GENERIC_CALL_RETIRE_RATIO
                     && !matches!(ce.tier, Tier::NotJitable)
@@ -20560,7 +20682,15 @@ fn resume_parked(interp: &mut super::Interpreter, frame: &mut super::Frame) -> J
         u64::from(ctx.polls) * weavepy_jit::JIT_POLL_STRIDE as u64
             + (weavepy_jit::JIT_POLL_STRIDE - left) as u64
     };
-    note_native_exit(frame, &jf, status, ctx.pin_pressure_exit, cold_exit, trips);
+    note_native_exit(
+        frame,
+        &jf,
+        status,
+        ctx.pin_pressure_exit,
+        cold_exit,
+        trips,
+        None,
+    );
     if matches!(status, JitStatus::Yielded) {
         if let Some(plan) = park_plan(frame, &entry, &jf) {
             // Re-park in place: same box, same buffers, zero moves.

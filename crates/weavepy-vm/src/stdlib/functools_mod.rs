@@ -1676,9 +1676,9 @@ pub(crate) fn lru_probe(inst: &crate::types::PyInstance, args: &[Object]) -> Opt
             |typed| CallProbe::sole(key, typed),
             |typed| sole_key(key, typed),
         ),
-        // Other native positional arguments key on their tuple, probed
-        // without building it unless the call misses.
-        [_, ..] if args.len() <= LRU_ARGS_MAX => lru_probe_with::<_, true>(
+        // Other native positional arguments, and a call with none, key on
+        // their tuple, probed without building it unless the call misses.
+        _ if args.len() <= LRU_ARGS_MAX => lru_probe_with::<_, true>(
             inst,
             |typed| CallProbe::args(args, typed),
             |typed| lru_make_key(args, &[], typed),
@@ -1775,7 +1775,7 @@ fn lru_hit(inst: &crate::types::PyInstance, args: &[Object]) -> Option<Object> {
             |typed| CallProbe::sole(key, typed),
             |_| unreachable!("no miss is run"),
         ),
-        [_, ..] if args.len() <= LRU_ARGS_MAX => lru_probe_with::<_, false>(
+        _ if args.len() <= LRU_ARGS_MAX => lru_probe_with::<_, false>(
             inst,
             |typed| CallProbe::args(args, typed),
             |_| unreachable!("no miss is run"),

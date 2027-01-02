@@ -4969,6 +4969,8 @@ impl<'a> LeafProbe<'a> {
             // A float but a NaN, which hashes by identity (an `int` of
             // equal value marks the probe foreign, as above).
             Object::Float(f) if !f.is_nan() => py_hash_double(*f),
+            // A frozenset: by the hashes that its table holds.
+            Object::FrozenSet(_) => py_hash_value(key)?,
             // A generic alias whose parts hash and compare natively
             // (`dict[str, int]`).
             Object::SimpleNamespace(d) if leaf_alias(d, 0) => {
@@ -4991,6 +4993,8 @@ impl<'a> LeafProbe<'a> {
             {
                 identity_hash(key)
             }
+            // A range, a slice, a complex number.
+            _ if crate::seqiter::plain_hashable(key, 0) => py_hash_value(key)?,
             _ => return None,
         })
     }
@@ -5424,6 +5428,14 @@ impl LeafProbe<'_> {
                     }
                 }
             }
+            // Two frozensets, as far as their items compare natively.
+            (Object::FrozenSet(a), Object::FrozenSet(b)) => {
+                Rc::ptr_eq(a, b)
+                    || crate::setalg::pure(|| crate::setalg::equal(a, b)).unwrap_or_else(|| {
+                        self.foreign.set(true);
+                        false
+                    })
+            }
             (Object::SimpleNamespace(a), Object::SimpleNamespace(b)) => {
                 match leaf_aliases_eq(a, b, 0) {
                     Some(equal) => equal,
@@ -5453,9 +5465,13 @@ impl LeafProbe<'_> {
                     }
                 }
             }
-            _ => {
-                self.foreign.set(true);
-                false
+            // Any other pair a comparison settles with no code run
+            // (`2 ** 70` against `2.0 ** 70`, two ranges).
+            (a, b) => {
+                crate::plain_compare(a, b, weavepy_compiler::CompareKind::Eq).unwrap_or_else(|| {
+                    self.foreign.set(true);
+                    false
+                })
             }
         }
     }
@@ -5833,7 +5849,9 @@ pub(crate) fn member_eq(a: &Object, b: &Object) -> Result<bool, RuntimeError> {
             | Object::Dict(_)
             | Object::Set(_)
             | Object::FrozenSet(_)
-            | Object::Slice(_) => true,
+            | Object::Slice(_)
+            | Object::DictView(_)
+            | Object::MappingProxy(_) => true,
             Object::Instance(inst) => matches!(
                 inst.native.get(),
                 Some(
@@ -16851,6 +16869,10 @@ impl Object {
                 Ok(a.borrow()[..].cmp(&bv[..]))
             }
             (O::Tuple(a), O::Tuple(b)) => seq_cmp(a, b),
+            (O::Slice(a), O::Slice(b)) => seq_cmp(
+                &[a.start.clone(), a.stop.clone(), a.step.clone()],
+                &[b.start.clone(), b.stop.clone(), b.step.clone()],
+            ),
             (O::List(a), O::List(b)) => {
                 let a = a.borrow();
                 let b = b.borrow();
@@ -20045,6 +20067,9 @@ pub(crate) fn py_hash_value(obj: &Object) -> Option<i64> {
         // with `eq_value` above — equal ranges (same generated sequence) share
         // a hash and can therefore key a `dict`/`set` (or a pandas index).
         Object::Range(r) => {
+            if let Some(h) = small_range_hash(r) {
+                return Some(h);
+            }
             let len = range_len_bigint(r);
             let zero = BigInt::from(0);
             let (start_obj, step_obj) = if len == zero {
@@ -20060,6 +20085,28 @@ pub(crate) fn py_hash_value(obj: &Object) -> Option<i64> {
         }
         _ => None,
     }
+}
+
+/// A `range`'s hash where its length and bounds are machine ints.
+fn small_range_hash(r: &Range) -> Option<i64> {
+    if r.big.is_some() || r.step == 0 {
+        return None;
+    }
+    let n = if r.step > 0 {
+        r.stop.checked_sub(r.start)?.checked_add(r.step - 1)?.max(0) / r.step
+    } else {
+        r.start
+            .checked_sub(r.stop)?
+            .checked_add(r.step.checked_neg()? - 1)?
+            .max(0)
+            / -r.step
+    };
+    let part = |v: i128| i64::try_from(v).ok().map(py_hash_long_i64);
+    let mut hash = TupleHasher::new();
+    hash.push(part(n)?);
+    hash.push(if n == 0 { PY_HASH_NONE } else { part(r.start)? });
+    hash.push(if n <= 1 { PY_HASH_NONE } else { part(r.step)? });
+    Some(hash.finish(3))
 }
 
 pub(crate) fn bigint_from_f64_trunc(f: f64) -> BigInt {

@@ -230,6 +230,14 @@ pub(crate) fn drops_quietly(o: &Object) -> bool {
                 Some(LazyIterKind::Ahead { item, rest }) => maybe(item) && go(rest, depth),
                 _ => false,
             },
+            // (A deque's or an array's iterator, by what it holds.)
+            Object::Instance(it)
+                if crate::stdlib::collections_native::is_deque_iter(it)
+                    || crate::stdlib::struct_mod::is_array_iter(it) =>
+            {
+                unsafe { it.slots.peek() }
+                    .is_some_and(|slots| slots.iter().all(|(_, v)| go(v, depth)))
+            }
             _ => false,
         }
     }

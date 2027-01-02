@@ -3168,6 +3168,19 @@ pub(crate) fn array_iter_source(it: &crate::types::PyInstance) -> Option<(Object
     }
 }
 
+/// Whether the array iterator `it` is at the end of an array it still
+/// holds.
+#[cfg(feature = "jit")]
+pub(crate) fn array_iter_ended(it: &crate::types::PyInstance) -> bool {
+    array_iter_source(it).is_some_and(|(array, at)| {
+        with_array(&array, |typecode, buf| {
+            // SAFETY: a read that runs no code, ending with the count.
+            let n = unsafe { buf.peek() }?.len() / array_item_size(typecode)?;
+            Some(at >= n)
+        }) == Some(true)
+    })
+}
+
 /// Whether [`array_for_step`] would give `it`'s next item (not its end)
 /// in place: an adapter with several sources (`zip(a, b)`) checks every
 /// source before it steps any.

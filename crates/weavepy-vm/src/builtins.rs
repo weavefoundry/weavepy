@@ -481,22 +481,31 @@ pub fn lookup_method(obj: &Object, name: &str) -> Option<Object> {
         return lookup_method_uncached(obj, name);
     };
     // A call site's name sits at one address: its last answer, checked by
-    // the name's text (another string may come to sit there).
+    // the name's text (another string may come to sit there). A second
+    // place holds what another name pushed out of the first, or two names
+    // whose addresses meet there, read by turns, would each time go the
+    // long way.
     let slot = ((name.as_ptr() as usize >> 3) ^ usize::from(tag)) % RECENT_METHODS;
+    let second = slot ^ 1;
     if let Ok(Some(hit)) = RECENT_METHOD.try_with(|r| {
         // SAFETY: a thread-local array no code reaches while this reads.
-        let e = unsafe { &(*r.get())[slot] };
-        (e.0 == tag && *e.1 == *name).then(|| e.2.clone())
+        let recent = unsafe { &*r.get() };
+        [slot, second].into_iter().find_map(|at| {
+            let e = &recent[at];
+            (e.0 == tag && *e.1 == *name).then(|| e.2.clone())
+        })
     }) {
         return hit;
     }
     let found = lookup_method_memo(obj, name, tag);
     let _ = RECENT_METHOD.try_with(|r| {
-        // SAFETY: as above; the replaced entry drops after the write.
-        let old = std::mem::replace(
-            unsafe { &mut (*r.get())[slot] },
-            (tag, name.into(), found.clone()),
-        );
+        let new = (tag, name.into(), found.clone());
+        // SAFETY: as above; the replaced entry drops after the writes.
+        let old = {
+            let recent = unsafe { &mut *r.get() };
+            let first = std::mem::replace(&mut recent[slot], new);
+            std::mem::replace(&mut recent[second], first)
+        };
         drop(old);
     });
     found
@@ -507,7 +516,7 @@ const RECENT_METHODS: usize = 64;
 
 std::thread_local! {
     /// The last few `(receiver kind, name)` answers of [`lookup_method`],
-    /// direct-mapped by the name's address.
+    /// each in one of two places that the name's address gives.
     static RECENT_METHOD: crate::gil::ReleaseUnderGil<std::cell::UnsafeCell<[(u8, Box<str>, Option<Object>); RECENT_METHODS]>> = crate::gil::ReleaseUnderGil::new(std::cell::UnsafeCell::new(std::array::from_fn(|_| (u8::MAX, Box::from(""), None))));
 }
 

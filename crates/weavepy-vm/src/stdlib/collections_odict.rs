@@ -643,6 +643,24 @@ fn od_iter(args: &[Object]) -> Result<Object, RuntimeError> {
     ))
 }
 
+/// `reversed(od)` of an exact `OrderedDict`: its iterator, made with no code
+/// run. `None` for anything else.
+pub(crate) fn reversed_lane(v: &Object) -> Option<Object> {
+    let Object::Instance(inst) = v else {
+        return None;
+    };
+    if !is_exact(inst)
+        || inst.slots.try_borrow_mut().is_err()
+        || !matches!(
+            inst.cls_raw().lookup("__reversed__"),
+            Some(Object::Builtin(_))
+        )
+    {
+        return None;
+    }
+    od_reversed(std::slice::from_ref(v)).ok()
+}
+
 /// `OrderedDict.__reversed__(self)`.
 fn od_reversed(args: &[Object]) -> Result<Object, RuntimeError> {
     let (inst, main) = receiver(args, "__reversed__")?;
@@ -897,6 +915,12 @@ fn keys_eq_plain(oa: &Rc<RefCell<DictData>>, ob: &Rc<RefCell<DictData>>) -> Opti
         }
     }
     Some(da.len() == db.len())
+}
+
+/// Whether `inst` is an `OrderedDict`, and of no subclass.
+pub(crate) fn is_exact(inst: &PyInstance) -> bool {
+    inst.cls_raw().collections_kind.get() == KIND_ODICT
+        && matches!(inst.native.get(), Some(Object::Dict(_)))
 }
 
 /// The dict payloads of `a` and `b` when both are `OrderedDict`s (of the
@@ -1435,6 +1459,16 @@ pub(crate) fn ordered_entries(v: &Object) -> Option<Vec<(Object, Object)>> {
         out.push((k.0.clone(), m.get(&probe)?.clone()));
     }
     Some(out)
+}
+
+/// [`ordered_entries`] as a dict: what merging `v` into another merges.
+pub(crate) fn as_dict(v: &Object) -> Option<Object> {
+    let entries = ordered_entries(v)?;
+    let mut d = DictData::with_capacity_and_hasher(entries.len(), crate::fasthash::FxBuildHasher);
+    for (k, v) in entries {
+        d.insert(DictKey(k), v);
+    }
+    Some(Object::Dict(Rc::new(RefCell::new(d))))
 }
 
 /// `OrderedDict()` of the exact class, while its `__init__` is still the

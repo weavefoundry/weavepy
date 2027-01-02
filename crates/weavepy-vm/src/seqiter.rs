@@ -120,7 +120,7 @@ pub(crate) fn lazy_map1(func: Object, it: Object) -> Object {
 /// `iter(obj)` for a constructor argument when it needs no interpreter:
 /// an iterator is its own iterator, and the native containers build
 /// theirs directly. `None` for anything that might run Python code.
-fn pure_iter(obj: &Object) -> Option<Object> {
+pub(crate) fn pure_iter(obj: &Object) -> Option<Object> {
     match obj {
         Object::Iter(_) | Object::Generator(_) | Object::LazyIter(_) => Some(obj.clone()),
         Object::List(_)
@@ -130,13 +130,20 @@ fn pure_iter(obj: &Object) -> Option<Object> {
         | Object::Dict(_)
         | Object::Set(_)
         | Object::FrozenSet(_)
-        | Object::Bytes(_) => Some(Object::Iter(Rc::new(RefCell::new(obj.make_iter().ok()?)))),
+        | Object::Bytes(_)
+        | Object::ByteArray(_)
+        | Object::DictView(_)
+        | Object::MappingProxy(_)
+        | Object::MemoryView(_) => Some(Object::Iter(Rc::new(RefCell::new(obj.make_iter().ok()?)))),
         // A list or tuple subclass inheriting `__iter__` (a named tuple's
         // `_asdict`, `dict(zip(self._fields, self))`): its value's iterator,
         // as `h_get_iter` makes it.
         Object::Instance(inst) => {
-            let native @ (Object::List(_) | Object::Tuple(_)) = inst.native.get()? else {
-                return None;
+            let native @ (Object::List(_) | Object::Tuple(_)) = (match inst.native.get() {
+                Some(native) => native,
+                None => return container_iter(obj),
+            }) else {
+                return container_iter(obj);
             };
             let cls = inst.cls_raw();
             if cls.native_kind.get() != 0
@@ -152,6 +159,81 @@ fn pure_iter(obj: &Object) -> Option<Object> {
         }
         _ => None,
     }
+}
+
+/// `iter(v)` of an array, a deque, an `OrderedDict` or a view of one, or an
+/// instance of another class over a built-in container, whose class keeps
+/// the native `__iter__`: its iterator, made with no code run, and that of
+/// an instance whose class's Python `__iter__` runs none either (see
+/// [`Interpreter::user_iter`]). `None` for anything else.
+fn container_iter(v: &Object) -> Option<Object> {
+    let Object::Instance(inst) = v else {
+        return None;
+    };
+    if let Some(payload) = plain_payload(v) {
+        // (One with a `__del__` must live as long as its iterator.)
+        if inst.cls_raw().instances_need_finalize() {
+            return None;
+        }
+        return Some(Object::Iter(Rc::new(RefCell::new(
+            payload.make_iter().ok()?,
+        ))));
+    }
+    if let Some(it) = crate::stdlib::collections_native::deque_iter_lane(v) {
+        return Some(it);
+    }
+    // (A tracer would see an array's `__iter__` run.)
+    if !crate::trace::any_observers_active() {
+        if let Some(it) = crate::stdlib::struct_mod::array_iter_lane(v) {
+            return Some(it);
+        }
+    }
+    let d = inst.class_dunder(crate::types::Dunder::Iter);
+    if d.is_function() {
+        // SAFETY: the running thread's interpreter; what it makes needs no
+        // code run.
+        return unsafe { &*crate::vm_singletons::current_interpreter_ptr()? }.user_iter(v);
+    }
+    if d.present() {
+        return crate::stdlib::collections_odict::iter_lane(v);
+    }
+    None
+}
+
+/// `reversed(v)` of an instance of a class over a built-in sequence or
+/// dict that keeps what its base reverses by, or of a deque: made with no
+/// code run. `None` for anything else.
+pub(crate) fn instance_reversed(v: &Object) -> Option<Object> {
+    let Object::Instance(inst) = v else {
+        return None;
+    };
+    let cls = inst.cls_raw();
+    if let Some(payload) = plain_payload(v) {
+        let bt = builtin_types();
+        let (base, own) = match payload {
+            Object::List(_) => (&bt.list_, true),
+            Object::Dict(_) => (&bt.dict_, true),
+            Object::Tuple(_) => (&bt.tuple_, false),
+            Object::Str(_) => (&bt.str_, false),
+            _ => return None,
+        };
+        let from_base = |name: &str| matches!(cls.lookup_with_owner(name), Some((_, owner)) if Rc::ptr_eq(&owner, base));
+        // (A tuple or a string has no `__reversed__`: its items by their
+        // places.)
+        let plain = cls.memo_verdict(crate::types::Verdict::ReversePlain, "", || {
+            if own {
+                from_base("__reversed__")
+            } else {
+                cls.lookup("__reversed__").is_none() && from_base("__getitem__")
+            }
+        });
+        if !plain || cls.instances_need_finalize() {
+            return None;
+        }
+        return crate::builtins::b_reversed(std::slice::from_ref(payload)).ok();
+    }
+    crate::stdlib::collections_native::deque_reversed_lane(v)
+        .or_else(|| crate::stdlib::collections_odict::reversed_lane(v))
 }
 
 /// Whether `e` is a `StopIteration` (or a subclass's) being raised.
@@ -693,6 +775,7 @@ impl Interpreter {
         if crate::trace::any_watchers_active() {
             return None;
         }
+        let _kept = settle_calls(l);
         // SAFETY: a read that runs no code, ending with the match.
         match unsafe { l.state.peek() }? {
             LazyIterKind::Map { strict, iters, .. } if iters.len() == 2 => {
@@ -4318,7 +4401,12 @@ fn cursors_next(iters: &[Object]) -> Option<[Object; CURSORS_MAX]> {
 pub(crate) fn lazy_collect(l: &PyLazyIter, with_filter: bool) -> Option<Vec<Object>> {
     // SAFETY: a tag read that runs no code; the view ends with the match.
     match unsafe { l.state.peek() }? {
-        LazyIterKind::Filter { .. } if with_filter => filter_collect(l),
+        LazyIterKind::Filter { .. } if with_filter => {
+            let kept = settle_calls(l);
+            let items = filter_collect(l);
+            drop(kept);
+            items
+        }
         LazyIterKind::Islice { .. } => islice_collect(l),
         LazyIterKind::Accumulate { .. } => {
             let kept = settle_source(l);
@@ -4498,6 +4586,38 @@ fn settle_source(l: &PyLazyIter) -> Vec<Object> {
             source, func: None, ..
         }) => {
             let plain = |items: &[Object]| items.iter().all(plain_value);
+            settle(source, usize::MAX, plain, &mut kept);
+        }
+        _ => {}
+    }
+    kept
+}
+
+/// Before a `map` or `filter` whose callback runs no code is drained: its
+/// sources settled (see [`settle`]), where no item is more than plain data,
+/// so that no call can change what a source reads.
+fn settle_calls(l: &PyLazyIter) -> Vec<Object> {
+    let mut kept = Vec::new();
+    let calm = |f: &Object| match f {
+        Object::None | Object::Builtin(_) => true,
+        Object::Type(t) => t.flags.is_builtin,
+        Object::BoundMethod(bm) => {
+            matches!(bm.function, Object::Builtin(_)) && plain_value(&bm.receiver)
+        }
+        // SAFETY: a function's code is only replaced under the GIL, and
+        // the reference ends here.
+        Object::Function(f) => crate::code_is_pure_leaf(unsafe { &*f.code.as_ptr() }),
+        _ => false,
+    };
+    let plain = |items: &[Object]| items.iter().all(plain_value);
+    // SAFETY: nothing below runs code; the view ends with this call.
+    match unsafe { l.state.peek_mut() } {
+        Some(LazyIterKind::Map { func, iters, .. }) if calm(func) => {
+            for it in iters {
+                settle(it, usize::MAX, plain, &mut kept);
+            }
+        }
+        Some(LazyIterKind::Filter { func, source }) if calm(func) => {
             settle(source, usize::MAX, plain, &mut kept);
         }
         _ => {}
@@ -6510,6 +6630,66 @@ pub(crate) fn lazy_stop_quietly(l: &Rc<PyLazyIter>) -> bool {
         true
     }
     lazy_stops_quietly(l) && ended(l)
+}
+
+/// Whether the adapter `l` ends at its next step because the source that
+/// step asks first is at its end, found with no code run: a deque's or an
+/// array's iterator, or a dict's over an unchanged dict (`for i, x in
+/// enumerate(dq)`, `for x in map(f, d)`), left as the general step leaves
+/// it. The loop lets the adapter go; `false`, nothing touched, for any
+/// other.
+#[cfg(feature = "jit")]
+pub(crate) fn source_ended(l: &PyLazyIter) -> bool {
+    use crate::stdlib::{collections_native::deque_ended, struct_mod};
+    // SAFETY: nothing below runs code; the view ends with this call.
+    let src = match unsafe { l.state.peek() } {
+        Some(
+            LazyIterKind::Enumerate { source, .. }
+            | LazyIterKind::Filter { source, .. }
+            | LazyIterKind::FilterFalse { source, .. }
+            | LazyIterKind::StarMap { source, .. }
+            | LazyIterKind::TakeWhile { source, .. }
+            | LazyIterKind::DropWhile { source, .. },
+        ) => source,
+        Some(LazyIterKind::Map { iters, strict, .. }) if !*strict || iters.len() == 1 => {
+            let Some(src) = iters.first() else {
+                return false;
+            };
+            src
+        }
+        Some(LazyIterKind::Zip {
+            iters,
+            held,
+            strict: false,
+            ..
+        }) if held.is_empty() => {
+            let Some(src) = iters.first() else {
+                return false;
+            };
+            src
+        }
+        _ => return false,
+    };
+    // (Its container dies with it, or what it holds: the general step's.)
+    if matches!(src, Object::Instance(_)) && !drops_quietly(src) {
+        return false;
+    }
+    match src {
+        Object::Instance(inst) if struct_mod::is_array_iter(inst) => {
+            struct_mod::array_iter_ended(inst)
+                && match struct_mod::array_for_step(inst, true) {
+                    struct_mod::ArrayStep::End(array) => {
+                        drop(array);
+                        true
+                    }
+                    _ => false,
+                }
+        }
+        Object::Instance(inst) => deque_ended(inst),
+        // SAFETY: as above.
+        Object::Iter(c) => unsafe { c.peek_mut() }.is_some_and(dict_cursor_end),
+        _ => false,
+    }
 }
 
 /// `chain`'s end, as its general step finds it, where letting go of its
@@ -10374,6 +10554,17 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
                     count_big: None,
                 }))
             }
+            // Another container: over its iterator.
+            [x] => Some(lazy(LazyIterKind::Enumerate {
+                source: pure_iter(x)?,
+                count: 0,
+                count_big: None,
+            })),
+            [x, Object::Int(start)] => Some(lazy(LazyIterKind::Enumerate {
+                source: pure_iter(x)?,
+                count: *start,
+                count_big: None,
+            })),
             _ => None,
         };
     }
@@ -10384,7 +10575,10 @@ pub(crate) fn builtin_ctor_arms(cls: &Rc<TypeObject>, args: &[Object]) -> Option
             | Object::Range(_)
             | Object::Dict(_)
             | Object::Str(_)
-            | Object::Bytes(_)] => crate::builtins::b_reversed(args).ok(),
+            | Object::Bytes(_)
+            | Object::ByteArray(_)
+            | Object::DictView(_)] => crate::builtins::b_reversed(args).ok(),
+            [v @ Object::Instance(_)] => instance_reversed(v),
             _ => None,
         };
     }
@@ -10420,6 +10614,7 @@ pub(crate) fn iter_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>>
         | Object::Set(_)
         | Object::FrozenSet(_)
         | Object::Bytes(_) => Object::Iter(Rc::new(RefCell::new(x.make_iter().ok()?))),
+        Object::Instance(_) | Object::ByteArray(_) | Object::MemoryView(_) => pure_iter(x)?,
         _ => return None,
     }))
 }
@@ -10473,7 +10668,14 @@ fn min_max_fast(args: &[Object], want_max: bool) -> Option<Result<Object, Runtim
         [Object::Instance(_), Object::Instance(_)] => return min_max_leaf(args, want_max),
         _ => {}
     }
-    let items = scan_items(args, true)?;
+    let items = match (scan_items(args, true), args) {
+        (Some(items), _) => items,
+        // A string's extreme character, and what any other container's
+        // iteration yields.
+        (None, [Object::Str(s)]) => return extreme_char(s, want_max).map(Ok),
+        (None, [x]) => std::borrow::Cow::Owned(source_items(x)?),
+        _ => return None,
+    };
     if items
         .iter()
         .all(|x| matches!(x, Object::Instance(i) if i.native.get().is_none()))
@@ -10488,7 +10690,9 @@ fn min_max_fast(args: &[Object], want_max: bool) -> Option<Result<Object, Runtim
         .iter()
         .any(|x| matches!(x, Object::Instance(_) | Object::Long(_)))
     {
-        return min_max_integers(&items, want_max).map(Ok);
+        return min_max_integers(&items, want_max)
+            .or_else(|| min_max_plain(&items, want_max))
+            .map(Ok);
     }
     let mut best = first;
     match first {
@@ -10536,25 +10740,48 @@ fn min_max_fast(args: &[Object], want_max: bool) -> Option<Result<Object, Runtim
                 }
             }
         }
-        // Tuples whose comparisons run no code (`min(pairs)`).
-        Object::Tuple(_) => {
-            let op = if want_max {
-                crate::CompareKind::Gt
-            } else {
-                crate::CompareKind::Lt
-            };
-            for x in rest {
-                if !matches!(x, Object::Tuple(_)) {
-                    return None;
-                }
-                if crate::plain_compare(x, best, op)? {
-                    best = x;
-                }
-            }
-        }
-        _ => return None,
+        // Anything else whose comparisons run no code (`min(pairs)`).
+        _ => return min_max_plain(&items, want_max).map(Ok),
     }
     Some(Ok(best.clone()))
+}
+
+/// The greatest or least character of `s`, when it has any.
+fn extreme_char(s: &str, want_max: bool) -> Option<Object> {
+    let c = if s.is_ascii() {
+        let b = s.bytes();
+        char::from(if want_max { b.max() } else { b.min() }?)
+    } else if want_max {
+        s.chars().max()?
+    } else {
+        s.chars().min()?
+    };
+    Some(Object::from_char(c))
+}
+
+/// [`min_max_fast`] over values of any kind, each of whose comparisons
+/// with the best so far runs no code: `None` at the first that might, or
+/// that isn't defined.
+fn min_max_plain(items: &[Object], want_max: bool) -> Option<Object> {
+    let (first, rest) = items.split_first()?;
+    let mut best = first;
+    for x in rest {
+        if beyond_plain(x, best, want_max)? {
+            best = x;
+        }
+    }
+    Some(best.clone())
+}
+
+/// Whether `a` is strictly beyond `b` (above it for `max`), when that
+/// comparison runs no code.
+fn beyond_plain(a: &Object, b: &Object, want_max: bool) -> Option<bool> {
+    let op = if want_max {
+        crate::CompareKind::Gt
+    } else {
+        crate::CompareKind::Lt
+    };
+    crate::plain_compare(a, b, op).or_else(|| Interpreter::native_kind_compare(a, b, op))
 }
 
 /// [`min_max_fast`] over integers: machine ints, big ints, and instances
@@ -10722,6 +10949,12 @@ pub(crate) fn round_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>
         // A natively served value's own `__round__` (a `Decimal`'s),
         // where it runs no Python code.
         [Object::Instance(i)] | [Object::Instance(i), Object::Int(_)] => {
+            if let Some(payload) = crate::Interpreter::number_kept(i, "__round__") {
+                return match args {
+                    [_, digits] => round_fast(&[payload.clone(), digits.clone()]),
+                    _ => round_fast(std::slice::from_ref(payload)),
+                };
+            }
             crate::Interpreter::native_num_leaf(i, 3, "__round__")?(args)
         }
         _ => None,
@@ -11412,19 +11645,30 @@ pub(crate) fn abs_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> 
         // A natively served value's own `__abs__` (a `Decimal`'s, a
         // `timedelta`'s), where it runs no Python code.
         [Object::Instance(i)] => {
-            return crate::Interpreter::native_num_leaf(i, 2, "__abs__")?(args)
+            if let Some(payload) = crate::Interpreter::number_kept(i, "__abs__") {
+                return abs_fast(std::slice::from_ref(payload));
+            }
+            return crate::Interpreter::native_num_leaf(i, 2, "__abs__")?(args);
         }
         _ => return None,
     }))
 }
 
 /// Whether hashing `x` runs no Python code and can't fail: a native
-/// scalar, a `str` or `bytes`, or a tuple of such (nested a few levels at
-/// most). A NaN is left out: it hashes by identity.
+/// scalar, a `str` or `bytes`, a range, or a tuple or slice of such (nested
+/// a few levels at most). A NaN is left out: it hashes by identity.
 pub(crate) fn plain_hashable(x: &Object, depth: u32) -> bool {
     match x {
         Object::Int(_) | Object::Bool(_) | Object::None | Object::Str(_) | Object::Bytes(_) => true,
         Object::Float(f) => !f.is_nan(),
+        Object::Complex(c) => !(c.real.is_nan() || c.imag.is_nan()),
+        Object::Long(_) | Object::WStr(_) | Object::Range(_) => true,
+        Object::Slice(s) => {
+            depth < 4
+                && [&s.start, &s.stop, &s.step]
+                    .into_iter()
+                    .all(|e| plain_hashable(e, depth + 1))
+        }
         // (An element that's a scalar or a string is settled here: only a
         // nested tuple or a float costs a call.)
         Object::Tuple(t) => {
@@ -11859,7 +12103,10 @@ fn min_max_leaf(items: &[Object], want_max: bool) -> Option<Result<Object, Runti
     };
     let mut best = first;
     for x in rest {
-        if interp.leaf_compare_dunder(x, best, op)? {
+        // (Dates, times and `Decimal`s by their native comparison.)
+        let beyond = Interpreter::native_kind_compare(x, best, op)
+            .or_else(|| interp.leaf_compare_dunder(x, best, op))?;
+        if beyond {
             best = x;
         }
     }
@@ -11878,6 +12125,7 @@ pub(crate) fn max_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> 
 /// `leaf_builtins::register_fast_kw`): the iterable, then `key` and
 /// `default`, each `Unbound` when the call left it out. No key: the
 /// positional half's answer, or the default for an empty list or tuple.
+/// (Two or three values to compare may take the iterable's place.)
 pub(crate) fn min_kw_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     min_max_kw_fast(args, false)
 }
@@ -11888,10 +12136,23 @@ pub(crate) fn max_kw_fast(args: &[Object]) -> Option<Result<Object, RuntimeError
 }
 
 fn min_max_kw_fast(args: &[Object], want_max: bool) -> Option<Result<Object, RuntimeError>> {
-    let [iterable, key, default] = args else {
+    let [iterable, b, c, key, default] = args else {
         return None;
     };
-    if !matches!(key, Object::Unbound | Object::None) {
+    let keyed = !matches!(key, Object::Unbound | Object::None);
+    if !matches!(b, Object::Unbound) {
+        let values = if matches!(c, Object::Unbound) {
+            &args[..2]
+        } else {
+            &args[..3]
+        };
+        return match default {
+            Object::Unbound if keyed => min_max_by(values, key, want_max),
+            Object::Unbound => min_max_fast(values, want_max),
+            _ => None,
+        };
+    }
+    if keyed {
         return min_max_keyed(iterable, key, default, want_max);
     }
     let empty = match iterable {
@@ -11924,13 +12185,13 @@ fn min_max_keyed(
         Object::Dict(d) => d.try_borrow().ok()?.keys().map(|k| k.0.clone()).collect(),
         // (A `Counter`'s or a `defaultdict`'s keys, `max(counts,
         // key=counts.get)`.)
-        Object::Instance(_) => {
-            let d = Interpreter::plain_dict_payload(iterable)?;
-            d.try_borrow().ok()?.keys().map(|k| k.0.clone()).collect()
-        }
+        Object::Instance(_) => match Interpreter::plain_dict_payload(iterable) {
+            Some(d) => d.try_borrow().ok()?.keys().map(|k| k.0.clone()).collect(),
+            None => source_items(iterable)?,
+        },
         Object::Set(s) => s.try_borrow().ok()?.iter().map(|k| k.0.clone()).collect(),
         Object::FrozenSet(s) => s.iter().map(|k| k.0.clone()).collect(),
-        _ => return None,
+        _ => source_items(iterable)?,
     };
     if items.is_empty() {
         return match default {
@@ -11938,6 +12199,15 @@ fn min_max_keyed(
             d => Some(Ok(d.clone())),
         };
     }
+    min_max_by(&items, key, want_max)
+}
+
+/// [`min_max_keyed`] over `items`, at least one.
+fn min_max_by(
+    items: &[Object],
+    key: &Object,
+    want_max: bool,
+) -> Option<Result<Object, RuntimeError>> {
     // (Whether `a` replaces the best so far `b`: strictly beyond it.)
     let beyond = |a: &Object, b: &Object| -> Option<bool> {
         Some(match (a, b) {
@@ -11963,17 +12233,9 @@ fn min_max_keyed(
                     x < y
                 }
             }
-            // (`key=lambda p: (counts[p], p)`: tuples whose comparison runs
-            // no code.)
-            (Object::Tuple(_), Object::Tuple(_)) => {
-                let op = if want_max {
-                    crate::CompareKind::Gt
-                } else {
-                    crate::CompareKind::Lt
-                };
-                crate::plain_compare(a, b, op)?
-            }
-            _ => return None,
+            // (`key=lambda p: (counts[p], p)`, or a key that's a date:
+            // what compares with no code run.)
+            _ => beyond_plain(a, b, want_max)?,
         })
     };
     // (The first item's key has to be one of the plain kinds: a function's
@@ -11982,7 +12244,7 @@ fn min_max_keyed(
         let first = native_sort_keys(&items[..1], key)?;
         beyond(&first[0], &first[0])?;
     }
-    let keys = native_sort_keys(&items, key)?;
+    let keys = native_sort_keys(items, key)?;
     beyond(&keys[0], &keys[0])?;
     let mut best = 0;
     for i in 1..keys.len() {
@@ -12939,9 +13201,12 @@ impl Interpreter {
             },
             Object::BoundMethod(bm) if !bm.redispatch_descriptor => match &bm.function {
                 Object::Function(f) => self.call_pure_leaf_with(f, Some(&bm.receiver), args),
+                // (A class method takes its class first likewise:
+                // `map(dict.fromkeys, maps)`.)
                 Object::Builtin(b)
-                    if b.binds_instance
-                        && crate::builtins::method_memo_tag(&bm.receiver).is_some() =>
+                    if matches!(bm.receiver, Object::Type(_))
+                        || b.binds_instance
+                            && crate::builtins::method_memo_tag(&bm.receiver).is_some() =>
                 {
                     // (The receiver first, then up to two arguments:
                     // `iter(xs.pop, None)`, `starmap(d.get, pairs)`.)
