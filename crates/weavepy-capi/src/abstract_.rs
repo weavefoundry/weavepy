@@ -2972,6 +2972,9 @@ pub unsafe extern "C" fn PyObject_IsInstance(o: *mut PyObject, cls: *mut PyObjec
             return c_int::from(answer);
         }
     }
+    if let Some(answer) = weavepy_vm::isinstance_quick(&ob, &classinfo) {
+        return c_int::from(answer);
+    }
     // Route through the interpreter's full `isinstance()` protocol so ABCMeta
     // virtual subclasses (`numbers.Number`, `collections.abc`, pandas'
     // `ABCSeries`/`ABCIndex`), tuples of classinfos and PEP 604 unions all

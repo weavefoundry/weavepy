@@ -732,12 +732,47 @@ fn json_make_scanner(args: &[Object]) -> Result<Object, RuntimeError> {
             native_int,
             parse_constant,
         });
-        Ok(Object::Builtin(Rc::new(BuiltinFn {
+        let held = Rc::downgrade(&cfg);
+        // (`_CONSTANTS.__getitem__`, the usual `parse_constant`, is none of
+        // the program's.)
+        let hooked = [
+            &cfg.object_hook,
+            &cfg.object_pairs_hook,
+            &cfg.parse_constant,
+        ]
+        .into_iter()
+        .any(|f| match f {
+            Object::None | Object::Builtin(_) | Object::Type(_) => false,
+            Object::BoundMethod(m) => !matches!(m.receiver, Object::Dict(_)),
+            _ => true,
+        }) || !cfg.native_float
+            || !cfg.native_int;
+        let scanner = Rc::new(BuiltinFn {
             name: "scanner",
             binds_instance: false,
             call: Box::new(move |a| scanner_call(&cfg, a)),
             call_kw: None,
-        })))
+        });
+        // A decoder's hooks may well be its own methods, and the scanner is
+        // an attribute of the decoder.
+        if hooked {
+            crate::gc_trace::register_builtin_referents(
+                &scanner,
+                Box::new(move |visit| {
+                    let Some(cfg) = held.upgrade() else { return };
+                    for f in [
+                        &cfg.object_hook,
+                        &cfg.object_pairs_hook,
+                        &cfg.parse_float,
+                        &cfg.parse_int,
+                        &cfg.parse_constant,
+                    ] {
+                        visit(f);
+                    }
+                }),
+            );
+        }
+        Ok(Object::Builtin(scanner))
     })
 }
 

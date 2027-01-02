@@ -206,6 +206,10 @@ const F_CAND: u8 = 4;
 /// The collection in progress found the candidate reachable from outside
 /// the candidates (its marking color is grey or black).
 const F_REACHED: u8 = 8;
+/// The collection in progress leaves the object, garbage, to the finalizers
+/// it queued: it stays young, for the collection that follows them (see
+/// [`GcState::after_finalizers`]).
+const F_AGAIN: u8 = 16;
 
 /// The collector's mark on an object's header: the top half of its weak
 /// count, which no count of handles reaches. `0` is no mark; otherwise the
@@ -1146,6 +1150,9 @@ pub struct GcState {
     /// Consecutive automatic young collections that reclaimed nothing
     /// (see [`GcState::maybe_auto_collect`]).
     idle_collections: AtomicUsize,
+    /// Whether garbage waits for finalizers ([`AGAIN_QUEUED`]), or, they
+    /// having run, for the collection that frees it ([`AGAIN_DUE`]).
+    again: std::sync::atomic::AtomicU8,
     /// Instances born since the last collection and still alive (see
     /// [`YoungSet`]). Births count toward the gen-0 threshold and deaths
     /// against it, as CPython's count does, and every collection, reflective
@@ -1211,6 +1218,7 @@ impl GcState {
             deferred_limit: AtomicUsize::new(DEFERRED_FLOOR),
             old_deaths: AtomicUsize::new(0),
             idle_collections: AtomicUsize::new(0),
+            again: std::sync::atomic::AtomicU8::new(0),
             young: RefCell::new(YoungSet::new()),
             young_fns: RefCell::new(YoungSet::new()),
             young_gens: RefCell::new(YoungSet::new()),
@@ -2445,6 +2453,16 @@ impl GcState {
         if !due || self.observed_span.load(Ordering::Acquire) {
             return false;
         }
+        // The garbage whose finalizers just ran is young (see
+        // `Self::after_finalizers`).
+        let again = self
+            .again
+            .compare_exchange(AGAIN_DUE, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        if again {
+            self.collect_automatically(0);
+            return true;
+        }
         crate::memory_tick();
         // A program whose young collections keep finding no cycles (its
         // objects die by reference count, or live on) collects less often:
@@ -2483,21 +2501,49 @@ impl GcState {
             self.sync_gen0_gauge(restart, None);
             return false;
         }
-        // Automatic young collection: a single pass (see `collect_impl`'s
-        // `exact` discussion), with whatever observes collections around it.
-        let collected = match crate::vm_singletons::current_interpreter_ptr() {
-            // SAFETY: this thread's interpreter. Every poll is at a safe
-            // point where the caller goes on to run Python code (the
-            // finalizers this collection queues).
-            Some(interp) => unsafe { (*interp).automatic_collection(eligible) },
-            None => self.collect_impl(eligible, false),
-        };
-        if collected == 0 {
+        let collected = self.collect_automatically(eligible);
+        if collected == 0 && self.again.load(Ordering::Acquire) != AGAIN_QUEUED {
             self.idle_collections.fetch_add(1, Ordering::Relaxed);
         } else {
             self.idle_collections.store(0, Ordering::Relaxed);
         }
         true
+    }
+
+    /// An automatic collection of generations `0..=eligible`: a single pass
+    /// (see `collect_impl`'s `exact` discussion), with whatever observes
+    /// collections around it. Returns how many objects it reclaimed.
+    fn collect_automatically(&self, eligible: usize) -> usize {
+        match crate::vm_singletons::current_interpreter_ptr() {
+            // SAFETY: this thread's interpreter. Every poll is at a safe
+            // point where the caller goes on to run Python code (the
+            // finalizers this collection queues).
+            Some(interp) => unsafe { (*interp).automatic_collection(eligible) },
+            None => self.collect_impl(eligible, false),
+        }
+    }
+
+    /// The finalizers that a collection queued have run: what they left as
+    /// garbage is freed by a young collection at the next safe point, as
+    /// CPython's collection goes on to free it. (It would otherwise grow old
+    /// with the survivors, and wait for a collection of their generation.)
+    pub(crate) fn after_finalizers(&self) {
+        if self
+            .again
+            .compare_exchange(AGAIN_QUEUED, AGAIN_DUE, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let threshold = self.thresholds.borrow()[0];
+        if threshold == 0 || !self.is_enabled() {
+            return;
+        }
+        let mut counts = self.counts.borrow_mut();
+        counts[0] = counts[0].max(threshold);
+        self.sync_gen0_gauge(counts[0], None);
+        drop(counts);
+        crate::hot_gates::set(crate::hot_gates::GC_DUE);
     }
 
     /// Total population (across all generations + frozen).
@@ -2831,6 +2877,7 @@ impl GcState {
                 edges: &mut *edges,
                 parent_is_iter: matches!(node, CChild::Vm(Object::Iter(_))),
                 parent_is_frame: matches!(node, CChild::Vm(Object::Frame(_))),
+                depth: 0,
                 hooks,
                 extra: 0,
             };
@@ -3145,8 +3192,10 @@ impl GcState {
             graph.propagate(&mut protect);
             for (slot, _) in &unreachable {
                 let e = reg.entry(*slot);
-                e.set(F_REACHED, nodes.refs_at(nodes.node(e)).get() > 0);
+                let waits = nodes.refs_at(nodes.node(e)).get() > 0;
+                e.set(F_REACHED | F_AGAIN, waits);
             }
+            self.again.store(AGAIN_QUEUED, Ordering::Release);
         }
 
         // (Most often all of it goes, with no callback to ask what is trash:
@@ -3170,7 +3219,23 @@ impl GcState {
         // cycle's mutable anchor is cleared below. CPython counts each
         // (`test_tuple` asserts the closing tuple is counted alongside its
         // list).
+        let mut folded = Folded {
+            count: 0,
+            cells: Vec::new(),
+            depth: 0,
+        };
+        for obj in &dead {
+            folded.inside(obj);
+        }
+        for t in temps.iter().filter(|t| !t.reached.get()) {
+            folded.inside(&t.obj);
+            if matches!(t.obj, Object::Cell(_)) {
+                folded.cells.push(t.obj.clone());
+            }
+        }
         let reported = collected
+            + folded.count
+            + folded.cells.len()
             + temps
                 .iter()
                 .filter(|t| {
@@ -3181,6 +3246,7 @@ impl GcState {
                                 | Object::LazyIter(_)
                                 | Object::Tuple(_)
                                 | Object::FrozenSet(_)
+                                | Object::BoundMethod(_)
                         )
                 })
                 .count();
@@ -3210,6 +3276,12 @@ impl GcState {
             }
             for obj in shared_dict_holders {
                 clear_object_fields(obj);
+            }
+            // A function keeps its closure, so the cells are what a local
+            // function that refers to itself is freed by. Nothing that's
+            // left alive has one of these.
+            for cell in &folded.cells {
+                clear_object_fields(cell);
             }
         }
 
@@ -3314,7 +3386,7 @@ impl GcState {
         let mut lists: [Vec<u32>; N_GENERATIONS] = Default::default();
         let mut dead = Vec::new();
         for g in 0..=upto {
-            let target = (g + 1).min(N_GENERATIONS - 1);
+            let older = (g + 1).min(N_GENERATIONS - 1);
             for slot in std::mem::take(&mut reg.gens[g]) {
                 let e = reg.list_entry(slot);
                 if !e.has(F_CAND) {
@@ -3322,7 +3394,8 @@ impl GcState {
                     continue;
                 }
                 let reached = e.has(F_REACHED);
-                e.set(F_CAND | F_REACHED, false);
+                let target = if e.has(F_AGAIN) { 0 } else { older };
+                e.set(F_CAND | F_REACHED | F_AGAIN, false);
                 if reached {
                     reg.slab[slot as usize].gen = target as u8;
                     lists[target].push(slot);
@@ -3347,6 +3420,11 @@ impl GcState {
         drop(dead);
     }
 }
+
+/// [`GcState::again`]: a collection queued finalizers.
+const AGAIN_QUEUED: u8 = 1;
+/// [`GcState::again`]: they have run.
+const AGAIN_DUE: u8 = 2;
 
 /// Whether a list or dict holds nothing but numbers, strings and the like,
 /// as far as a look that takes no guard can tell (`false` for any other
@@ -3477,6 +3555,9 @@ struct Tally<'a> {
     edges: &'a mut Vec<u32>,
     parent_is_iter: bool,
     parent_is_frame: bool,
+    /// How many children the walk is in that are walked as their holder's
+    /// part (see [`Self::fold`]).
+    depth: u32,
     hooks: Option<&'static CHooks>,
     /// How many references C has to the walked object over those that its
     /// strong count has.
@@ -3599,6 +3680,12 @@ impl Tally<'_> {
         match self.finder.find(child) {
             Some(v) => self.tally(v),
             None => {
+                if let Object::Tuple(t) = child {
+                    if ThinArc::strong_count(t) == 1 && self.depth < FOLD_DEPTH {
+                        self.fold(|walk| t.iter().for_each(|x| walk.visit(x)));
+                        return;
+                    }
+                }
                 let from_c = matches!(child, Object::List(_) | Object::Dict(_))
                     && self.parent_is_cs(marked_as(child));
                 if may_be_temporary(child)
@@ -3614,6 +3701,18 @@ impl Tally<'_> {
         }
     }
 
+    /// Walk what a child of the walked object holds as part of the object.
+    fn fold(&mut self, walk: impl FnOnce(&mut Self)) {
+        let (parent_iter, parent_frame) = (self.parent_is_iter, self.parent_is_frame);
+        self.parent_is_iter = false;
+        self.parent_is_frame = false;
+        self.depth += 1;
+        walk(self);
+        self.depth -= 1;
+        self.parent_is_iter = parent_iter;
+        self.parent_is_frame = parent_frame;
+    }
+
     /// Walk `child`, an untracked bound method or cell the walked object
     /// alone holds (an event loop handle's callback, say), as part of it:
     /// nothing else can reach it, so as a node of its own it would only ever
@@ -3622,31 +3721,73 @@ impl Tally<'_> {
     /// walk). `false` leaves any other to become a temporary, as it does a
     /// weakly referenced one, which must outlive the clearing of the dead
     /// (a weak reference's callback that dies with the cycle isn't called).
+    /// (A tuple, which [`Self::edge`] does the same for, can't be.)
     fn inline_sole(&mut self, child: &Object) -> bool {
         if crate::weakref_registry::may_have_weakrefs(id_of(child)) {
             return false;
         }
-        let (parent_iter, parent_frame) = (self.parent_is_iter, self.parent_is_frame);
+        if self.depth >= FOLD_DEPTH {
+            return false;
+        }
         match child {
-            Object::BoundMethod(b) if crate::sync::Rc::strong_count(b) == 1 => {
-                self.parent_is_iter = false;
-                self.parent_is_frame = false;
-                self.visit(&b.function);
-                self.visit(&b.receiver);
-            }
+            Object::BoundMethod(b) if crate::sync::Rc::strong_count(b) == 1 => self.fold(|walk| {
+                walk.visit(&b.function);
+                walk.visit(&b.receiver);
+            }),
             Object::Cell(c) if crate::sync::Rc::strong_count(c) == 1 => {
                 let Ok(v) = c.try_borrow() else {
                     return false;
                 };
-                self.parent_is_iter = false;
-                self.parent_is_frame = false;
-                self.visit(&v);
+                self.fold(|walk| walk.visit(&v));
             }
             _ => return false,
         }
-        self.parent_is_iter = parent_iter;
-        self.parent_is_frame = parent_frame;
         true
+    }
+}
+
+/// How deep a collection walks children as their holder's part: a tuple in a
+/// tuple, and so on. One deeper is a node of its own.
+const FOLD_DEPTH: u32 = 32;
+
+/// Finds what a collection walked as part of its holders (see
+/// [`Tally::fold`]), when the holders died: how many tuples and bound methods,
+/// and the cells.
+struct Folded {
+    count: usize,
+    cells: Vec<Object>,
+    depth: u32,
+}
+
+impl Folded {
+    fn inside(&mut self, holder: &Object) {
+        self.depth += 1;
+        traverse_collected(holder, self);
+        self.depth -= 1;
+    }
+}
+
+impl Visit for Folded {
+    fn visit(&mut self, child: &Object) {
+        if self.depth > FOLD_DEPTH {
+            return;
+        }
+        match child {
+            Object::Tuple(t) if ThinArc::strong_count(t) == 1 => {
+                // (CPython untracks a tuple of atomic values.)
+                self.count += usize::from(t.iter().any(|x| !is_atomic(x)));
+                self.inside(child);
+            }
+            Object::BoundMethod(b) if crate::sync::Rc::strong_count(b) == 1 => {
+                self.count += 1;
+                self.inside(child);
+            }
+            Object::Cell(c) if crate::sync::Rc::strong_count(c) == 1 => {
+                self.inside(child);
+                self.cells.push(child.clone());
+            }
+            _ => {}
+        }
     }
 }
 
@@ -3766,7 +3907,7 @@ fn may_be_temporary(child: &Object) -> bool {
             | Object::List(_)
             | Object::Instance(_)
             | Object::Dict(_)
-    )
+    ) || matches!(child, Object::Builtin(b) if has_builtin_referents(b))
 }
 
 /// Id → candidate position, for one collection.
@@ -3794,6 +3935,7 @@ fn promotes_temporarily(child: &Object, parent_is_iter: bool, parent_is_frame: b
         | Object::StaticMethod(_)
         | Object::ClassMethod(_)
         | Object::Property(_) => true,
+        Object::Builtin(b) => has_builtin_referents(b),
         // A tuple of atomic values can't take part in a cycle (CPython
         // untracks it at creation), and a list of edges or a dict of
         // coordinates holds thousands.
@@ -4413,7 +4555,8 @@ fn traverse_impl<const PEEK: bool, V: Visit + ?Sized>(obj: &Object, visit: &mut 
         Object::Generator(g) | Object::Coroutine(g) | Object::AsyncGenerator(g) => {
             crate::generator_frame_traverse::<PEEK, V>(g, visit);
         }
-        Object::Builtin(_) | Object::Iter(_) | Object::Frame(_) | Object::Traceback(_) => {
+        Object::Builtin(b) => visit_builtin_referents(b, &mut |c| visit.visit(c)),
+        Object::Iter(_) | Object::Frame(_) | Object::Traceback(_) => {
             // The fields of these variants are private to the
             // module that defined them; the GC cooperates with
             // them via the external `*_traverse` helper, but
@@ -4441,6 +4584,78 @@ fn run_external_traverse(obj: &Object, visit: &mut dyn FnMut(&Object)) {
         if matches(obj) {
             traverse(obj, visit);
         }
+    }
+}
+
+/// Walks the objects that a built-in function's closure holds, each once.
+pub type BuiltinReferents = Box<dyn Fn(&mut dyn FnMut(&Object)) + Send + Sync>;
+
+/// What the closures of some built-in functions hold, by the function's
+/// address: those that hold objects of the program's, which may lead back to
+/// the function (see [`register_builtin_referents`]).
+static BUILTIN_REFERENTS: parking_lot::RwLock<
+    Option<std::collections::HashMap<usize, BuiltinReferents, BuildHasherDefault<ObjectIdHasher>>>,
+> = parking_lot::RwLock::new(None);
+
+/// How many entries [`BUILTIN_REFERENTS`] has.
+static N_BUILTIN_REFERENTS: AtomicUsize = AtomicUsize::new(0);
+
+/// `walk` walks what the closure of `f`, a built-in function just made, holds.
+/// It mustn't hold references of its own.
+pub fn register_builtin_referents(
+    f: &crate::sync::Rc<crate::object::BuiltinFn>,
+    walk: BuiltinReferents,
+) {
+    let mut table = BUILTIN_REFERENTS.write();
+    let table = table.get_or_insert_with(Default::default);
+    table.insert(crate::sync::Rc::as_ptr(f) as usize, walk);
+    N_BUILTIN_REFERENTS.store(table.len(), Ordering::Release);
+}
+
+/// The built-in function at `address` is dying.
+#[inline]
+pub(crate) fn forget_builtin_referents(address: usize) {
+    if N_BUILTIN_REFERENTS.load(Ordering::Acquire) != 0 {
+        forget_builtin_referents_slow(address);
+    }
+}
+
+#[cold]
+fn forget_builtin_referents_slow(address: usize) {
+    let mut table = BUILTIN_REFERENTS.write();
+    let Some(entries) = table.as_mut() else {
+        return;
+    };
+    let gone = entries.remove(&address);
+    N_BUILTIN_REFERENTS.store(entries.len(), Ordering::Release);
+    drop(table);
+    drop(gone);
+}
+
+/// Whether [`visit_builtin_referents`] knows `f`.
+#[inline]
+pub(crate) fn has_builtin_referents(f: &crate::sync::Rc<crate::object::BuiltinFn>) -> bool {
+    N_BUILTIN_REFERENTS.load(Ordering::Acquire) != 0
+        && BUILTIN_REFERENTS
+            .read()
+            .as_ref()
+            .is_some_and(|t| t.contains_key(&(crate::sync::Rc::as_ptr(f) as usize)))
+}
+
+/// Walk what `f`'s closure holds, if [`register_builtin_referents`] was told.
+fn visit_builtin_referents(
+    f: &crate::sync::Rc<crate::object::BuiltinFn>,
+    visit: &mut dyn FnMut(&Object),
+) {
+    if N_BUILTIN_REFERENTS.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    if let Some(walk) = BUILTIN_REFERENTS
+        .read()
+        .as_ref()
+        .and_then(|t| t.get(&(crate::sync::Rc::as_ptr(f) as usize)))
+    {
+        walk(visit);
     }
 }
 
@@ -4700,9 +4915,10 @@ pub fn clear_object_fields(obj: &Object) -> bool {
             }
         }
         Object::Cell(c) => {
-            if let Ok(mut v) = c.try_borrow_mut() {
-                *v = Object::None;
-            }
+            let held = c
+                .try_borrow_mut()
+                .map(|mut v| std::mem::replace(&mut *v, Object::Unbound));
+            drop(held);
         }
         Object::MemoryView(m) => {
             // Drop the `view->obj` edge (CPython `memory_clear` releases
@@ -5282,10 +5498,17 @@ const DEFERRED_CAP: usize = 4096;
 /// atomic values itself, so `container -> instance -> scalars` is as far
 /// as the chain goes. The first non-atomic store into such an instance
 /// tracks it, and the sweep then re-reads its holders and promotes them.
+///
+/// An instance refers to its class too. That can't matter while the class is
+/// a module's, but one made in a function may lead back to the container
+/// through its methods' closures.
 #[inline]
 fn element_is_inert(obj: &Object) -> bool {
     match obj {
-        Object::Instance(i) => i.is_gc_deferred(),
+        // SAFETY: a read that runs no code.
+        Object::Instance(i) => {
+            i.is_gc_deferred() && unsafe { i.class.peek() }.is_some_and(|cls| !cls.may_die)
+        }
         other => is_atomic(other),
     }
 }
@@ -5416,6 +5639,12 @@ fn finalize_ran(obj: &Object) -> bool {
         }
         _ => false,
     }
+}
+
+/// See [`GcState::after_finalizers`].
+#[inline]
+pub(crate) fn after_finalizers() {
+    with_state(GcState::after_finalizers);
 }
 
 /// Convenience: mark `id`'s finalizer as finished on the current thread's GC

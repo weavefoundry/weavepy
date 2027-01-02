@@ -90,7 +90,7 @@ pub(crate) unsafe fn shed_new() {
 
 /// How many seeded lists there may be for more to be seeded only because C
 /// keeps them. (Those that nobody writes in cost nothing but their memory.)
-const MOST: usize = 1 << 16;
+const MOST: usize = 1 << 20;
 /// Whether there were more: C may write in some that no table has.
 static UNTOLD: AtomicBool = AtomicBool::new(false);
 

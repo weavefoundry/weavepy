@@ -4037,7 +4037,10 @@ unsafe fn raise_unseen(st: &mut State, rec: &mut DirectRec, op: Op<'_>) -> Optio
             interp.attr_error_context(&err, &recv, name);
             interp.release(recv);
         }
-        if (*st.maybe_dead).get() || crate::hot_gates::loop_gen() != st.snap_gen {
+        // (An operator's error is its helper's to look at first: the default
+        // that a `getattr` has for it, say. What is due waits for the next
+        // check.)
+        if op.is_none() && ((*st.maybe_dead).get() || crate::hot_gates::loop_gen() != st.snap_gen) {
             caller_frame.stack.set_len(start);
             caller_frame.pc = pc + 1;
             super::settle(st);

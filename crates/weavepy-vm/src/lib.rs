@@ -719,6 +719,9 @@ fn py_frame_traverse(obj: &Object, visit: &mut dyn FnMut(&Object)) {
     if let Some(namespace) = &f.class_namespace_obj {
         visit(namespace);
     }
+    if let Some(namespace) = &f.class_namespace {
+        visit(&Object::Dict(namespace.clone()));
+    }
     if let Ok(trace) = f.trace.try_borrow() {
         visit(&trace);
     }
@@ -3565,6 +3568,9 @@ impl Interpreter {
             let pending = crate::vm_singletons::drain_pending_finalizers();
             let callbacks = crate::vm_singletons::drain_pending_weakref_callbacks();
             if pending.is_empty() && callbacks.is_empty() {
+                if finalizers_run > 0 {
+                    crate::gc_trace::after_finalizers();
+                }
                 return finalizers_run;
             }
             // Finalizers stay traced: an unfinished generator's implicit
@@ -3614,6 +3620,9 @@ impl Interpreter {
                 && !crate::vm_singletons::has_pending_weakref_callbacks()
                 && crate::hot_gates::load() & crate::hot_gates::PENDING_FINALIZERS == 0
             {
+                if finalizers_run > 0 {
+                    crate::gc_trace::after_finalizers();
+                }
                 return finalizers_run;
             }
         }
@@ -6434,8 +6443,12 @@ impl Interpreter {
                 {
                     internal += 1;
                 }
-                if Rc::strong_count(py_frame) > internal {
-                    py_frame.take_ownership_of_locals();
+                // (A traceback entry that holds the shell keeps the object
+                // too.)
+                if Rc::strong_count(py_frame) > internal
+                    || shell.tb_refs.load(std::sync::atomic::Ordering::Relaxed) != 0
+                {
+                    shell.hand_over_locals(py_frame);
                 } else {
                     py_frame.invalidate_locals();
                 }
@@ -7389,6 +7402,10 @@ impl Interpreter {
                 // while suspended.
                 if shell.is_gen {
                     py.set_back(None);
+                }
+                // (As `FrameShell::depart` does for one without an object.)
+                if unwound && shell.keeps_a_traceback() {
+                    shell.hand_over_locals(py);
                 }
             }
         }
@@ -57139,8 +57156,12 @@ impl Interpreter {
         shell.refresh_materialized(&py);
         // The shell's cell and `py`; see `run_activation`.
         let internal = 2 + usize::from(frame.py_frame.as_ref().is_some_and(|p| Rc::ptr_eq(p, &py)));
-        if returned && Rc::strong_count(&py) > internal {
-            py.take_ownership_of_locals();
+        // (A traceback entry that holds the shell keeps the object too.)
+        if returned
+            && (Rc::strong_count(&py) > internal
+                || shell.tb_refs.load(std::sync::atomic::Ordering::Relaxed) != 0)
+        {
+            shell.hand_over_locals(&py);
         } else {
             py.invalidate_locals();
         }
@@ -57253,7 +57274,9 @@ impl Interpreter {
                 frame.stack.push(Object::Int(i64::from(lasti_slot)));
             }
             // Push the exception instance for the handler to bind /
-            // CHECK_EXC_MATCH to inspect.
+            // CHECK_EXC_MATCH to inspect. (Once Python code can keep it, its
+            // traceback leads back to whatever frame does.)
+            crate::gc_trace::track(&exc.instance);
             frame.stack.push(exc.instance);
             frame.pc = handler.handler;
         }
@@ -57357,8 +57380,13 @@ impl Interpreter {
         // One probe of the slot table: replace an existing chain's head in
         // place, else add the slot.
         if let Object::Instance(inst) = exc {
+            // (`raise e`: the frame that raises it may hold it too, which
+            // the traceback makes a cycle of. One that nothing else holds
+            // waits to be caught.)
+            if Rc::strong_count(inst) > 1 {
+                crate::gc_trace::track(exc);
+            }
             let new_tb = Object::Traceback(new_tb);
-            inst.note_slot_store(&new_tb);
             let mut slots = inst.slots.borrow_mut();
             match slots.exc_tail_place(crate::types::ExcTail::Traceback) {
                 Some(slot) => {
@@ -90960,13 +90988,7 @@ impl Interpreter {
             } else {
                 crate::types::SlotStorage::exception(args_tuple, [])
             };
-            let inst = PyInstance::with_slots(cls, slots);
-            let obj = Object::Instance(Rc::new(inst));
-            // See the GC note at the end.
-            if args.iter().any(|x| !crate::gc_trace::is_atomic(x)) {
-                crate::gc_trace::track(&obj);
-            }
-            return obj;
+            return Self::new_exception_object(cls, slots, args);
         }
         // `OSError(errno, strerror[, filename])` of a plain `OSError`
         // family class, every field given: `args` keeps the first two and
@@ -90988,12 +91010,7 @@ impl Interpreter {
                     [("errno", e), ("strerror", s)],
                 ),
             };
-            let inst = PyInstance::with_slots(cls, slots);
-            let obj = Object::Instance(Rc::new(inst));
-            if args.iter().any(|x| !crate::gc_trace::is_atomic(x)) {
-                crate::gc_trace::track(&obj);
-            }
-            return obj;
+            return Self::new_exception_object(cls, slots, args);
         }
         // `StopIteration` or `StopIteration(value)` (a Python `__next__`'s
         // end): `value` goes in with `args`, in one step.
@@ -91005,12 +91022,7 @@ impl Interpreter {
                 Object::tuple_from_slice(args),
                 [("value", value)],
             );
-            let inst = PyInstance::with_slots(cls, slots);
-            let obj = Object::Instance(Rc::new(inst));
-            if args.iter().any(|x| !crate::gc_trace::is_atomic(x)) {
-                crate::gc_trace::track(&obj);
-            }
-            return obj;
+            return Self::new_exception_object(cls, slots, args);
         }
         let mro_has = |name: &str| families & exc_family_bit(name) != 0;
         let is_stop_iteration = mro_has("StopIteration");
@@ -91179,7 +91191,33 @@ impl Interpreter {
         // overwhelmingly common atomic-only exception (`ValueError("msg")`,
         // `KeyError('k')`, every internal `raise`) stays off the GC books,
         // matching the container-untracking fast path used for list/dict/set.
+        // It's tracked once it's given an attribute that could close a cycle,
+        // or caught, or raised by something that keeps it (see
+        // `Self::link_traceback`).
         if exception_holds_nonatomic(&obj) {
+            crate::gc_trace::track(&obj);
+        } else if let Object::Instance(inst) = &obj {
+            inst.defer_tracking();
+        }
+        obj
+    }
+
+    /// The exception of class `cls` with `slots`, made from `args`: tracked
+    /// by the collector, or deferred, as at the end of
+    /// [`Self::build_exception_instance`].
+    #[inline]
+    fn new_exception_object(
+        cls: Rc<TypeObject>,
+        slots: crate::types::SlotStorage,
+        args: &[Object],
+    ) -> Object {
+        let inst = PyInstance::with_slots(cls, slots);
+        let atomic = args.iter().all(crate::gc_trace::is_atomic);
+        if atomic {
+            inst.defer_tracking();
+        }
+        let obj = Object::Instance(Rc::new(inst));
+        if !atomic {
             crate::gc_trace::track(&obj);
         }
         obj
@@ -109155,6 +109193,16 @@ fn attr_error_context_laid_out(exc: &PyInstance, obj: &Object, name: &str) -> bo
     attribute_error_about(exc, obj, || Object::from_str(name))
 }
 
+/// `isinstance(obj, spec)` where it's settled without running anything: for
+/// one class, a tuple of them, or a union, abstract classes that have been
+/// asked about the same class before among them.
+pub fn isinstance_quick(obj: &Object, spec: &Object) -> Option<bool> {
+    match Interpreter::core_isinstance_pair(obj, spec) {
+        Some(Ok(Object::Bool(b))) => Some(b),
+        _ => None,
+    }
+}
+
 /// `isinstance(obj, cls)` for an `obj` of the class `of`, where the two
 /// classes settle it: `cls`'s metaclass has `type`'s own check, and an `obj`
 /// that isn't one has no `__class__` of its own to say otherwise, as with a
@@ -123680,6 +123728,11 @@ impl MethodSlot {
 
     #[inline]
     fn set_leaf(&self, f: &Rc<crate::object::BuiltinFn>, kind: LeafKind) {
+        // (Nor does a site keep one that holds the program's objects, which
+        // may lead back to it: a JSON decoder's scanner with its hooks.)
+        if crate::gc_trace::has_builtin_referents(f) {
+            return;
+        }
         // SAFETY: as `set`.
         unsafe { *self.0.get() = (0, MethodSlotFn::Leaf(f.clone(), kind)) };
     }
@@ -123702,7 +123755,7 @@ impl MethodSlot {
         // One that only this call holds was made for it (`x.wait` of a
         // native object, a closure over `x`): the next call has another,
         // and the site would keep this one's object alive.
-        if Rc::strong_count(f) <= 1 {
+        if Rc::strong_count(f) <= 1 || crate::gc_trace::has_builtin_referents(f) {
             return;
         }
         // SAFETY: as `set`.

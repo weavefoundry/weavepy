@@ -12370,6 +12370,32 @@ branch and pull request.
   - The checks for what C wrote cost something where C calls Python often:
     YAML takes 6 to 9 percent more instructions (loading 2.03 times
     CPython's, dumping 2.52).
+  - Batch 197 (2027-01-01): the rest of the memory that was never given
+    back. A script makes about 140 shapes of reference cycle, one at a
+    time, and counts who still holds the object in each; the ones that
+    CPython frees are all freed now, and about 80 of them are a test.
+  - Fixed: a local function that refers to itself (a recursive helper, or a
+    callback that removes itself) was never freed, at about 3.8 KB a call.
+    Neither were kept tracebacks and `sys.exc_info()` results, instances of
+    a class that a function defines when a list or dictionary held them,
+    and JSON decoders whose hooks are their own methods.
+  - Fixed: garbage that has a `__del__` was found, finalized, and then kept
+    for an older generation's rare collection, so that a program that made
+    it steadily grew. It's freed by the next young collection now. Four
+    times as many rounds of `click` command groups took 46 to 65 MB and
+    take 46 to 50, and of `datamodel-code-generator` 136 to 188 and take
+    112 to 113; GitPython's and cfgv's are flat.
+  - Fixed: `getattr(x, name, default)` let the `AttributeError` of a
+    class's `__getattr__` through where the hook kept the error and a
+    collection came due just then.
+  - A big list that C reads one item at a time is no longer compared whole
+    at each call (100,000 items: 75 microseconds to 8), and C's
+    `isinstance` against an abstract base class asks the interpreter's
+    memo first.
+  - The price is in exceptions that a function keeps in a local variable
+    other than the `as` name: 6,600 to 14,300 instructions (4,100), since
+    the cycle is collected. `except E as e` itself is unchanged, and so is
+    the everyday battery.
   - Batch 196 (2027-01-01): memory that was never given back, arrays, and
     what pydantic asks for. The figures below are instructions, CPython
     3.14's in parentheses, unless they say otherwise.

@@ -2137,6 +2137,11 @@ pub struct TypeObject {
     /// A weak proxy's class (`weakref.proxy`): a read or a store of an
     /// attribute is its referent's.
     pub weak_proxy: Cell<bool>,
+    /// Whether the class was made in a function, by its qualified name, or
+    /// by a call of `type`: one that may be garbage while the program runs,
+    /// so that its instances' references to it matter to the collector (see
+    /// `gc_trace::element_is_inert`).
+    pub may_die: bool,
     /// Non-zero for an exact `itertools` class whose calls build the
     /// native adapter directly (see `stdlib::itertools_mod::native_new`):
     /// the adapter's kind. A subclass has its own (zero) value.
@@ -2786,10 +2791,13 @@ impl TypeObject {
         for k in dict.keys() {
             crate::object::note_class_dict_key(k);
         }
+        let may_die =
+            !flags.is_builtin && qualname.as_deref().is_none_or(|q| q.contains("<locals>"));
         let ty = Rc::new(TypeObject {
             name: name.to_owned(),
             gc_slot: crate::gc_trace::GcSlot::new(),
             qualname: RefCell::new(qualname),
+            may_die,
             bases: RefCell::new(bases.clone()),
             mro: RefCell::new(Vec::new()),
             dict: Rc::new(RefCell::new(dict)),

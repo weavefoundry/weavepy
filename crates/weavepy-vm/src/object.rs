@@ -1472,6 +1472,12 @@ impl PyFrame {
             // Already detached: nothing to own.
             return;
         };
+        // What the frame holds may lead back to it: a traceback or an
+        // exception kept in a local variable, or the frame itself. (A
+        // module's namespace isn't the frame's own.)
+        if !self.is_module_scope {
+            crate::gc_trace::track_built(&dict);
+        }
         *self.locals_cache.borrow_mut() = Some(dict);
         // Sever the live link: future reads return the frozen snapshot
         // (`refresh_locals` early-returns once the mirror is `None`),
@@ -1853,6 +1859,47 @@ impl FrameShell {
         self.departed
             .flag
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        if self.keeps_a_traceback() {
+            self.materialize_departed().take_ownership_of_locals();
+        }
+    }
+
+    /// Whether a local variable holds a traceback or a frame, alone or in a
+    /// tuple (`sys.exc_info()`'s). It may lead back to this activation, and
+    /// the collector finds such a cycle through the frame object's own
+    /// locals (see [`PyFrame::take_ownership_of_locals`]). An exception that
+    /// Python code could keep is tracked itself.
+    pub(crate) fn keeps_a_traceback(&self) -> bool {
+        fn is_one(v: &Object) -> bool {
+            matches!(v, Object::Traceback(_) | Object::Frame(_))
+        }
+        self.locals.try_borrow().is_ok_and(|locals| {
+            locals.iter().any(|v| match v {
+                Object::Tuple(t) => t.len() <= 3 && t.iter().any(is_one),
+                v => is_one(v),
+            })
+        })
+    }
+
+    /// Give the values of an activation that is over to its frame object,
+    /// `py` (see [`PyFrame::take_ownership_of_locals`]). What else holds this
+    /// shell (a traceback's entry, a callee frame's `f_back`) holds the object
+    /// by it, and not the values a second time, which the collector would
+    /// take for references from outside.
+    pub(crate) fn hand_over_locals(&self, py: &PyFrame) {
+        py.take_ownership_of_locals();
+        if self.is_gen || self.tb_refs.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return;
+        }
+        let Ok(mut locals) = self.locals.try_borrow_mut() else {
+            return;
+        };
+        let values: Vec<Object> = locals
+            .iter_mut()
+            .map(|v| std::mem::replace(v, Object::Unbound))
+            .collect();
+        drop(locals);
+        drop(values);
     }
 
     /// Whether the activation departed (see [`Self::depart`]).
@@ -8190,7 +8237,9 @@ impl Drop for BuiltinFn {
     fn drop(&mut self) {
         // The descriptor side tables key on this allocation's address;
         // a reused address must not inherit its tags.
-        crate::descr_registry::forget(std::ptr::from_ref(self).cast::<()>() as usize);
+        let address = std::ptr::from_ref(self).cast::<()>() as usize;
+        crate::descr_registry::forget(address);
+        crate::gc_trace::forget_builtin_referents(address);
     }
 }
 

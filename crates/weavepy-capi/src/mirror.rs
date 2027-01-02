@@ -5324,14 +5324,28 @@ pub(crate) unsafe fn list_len_now(p: *mut PyObject) -> Option<usize> {
     let n = unsafe { list_size(p) }.max(0) as usize;
     match unsafe { &(*prefix_of(p)).obj } {
         Object::List(rc) => {
+            // (As it is: for C to read its own side, what it may have written
+            // there needn't be looked for, which takes time by the list's
+            // length.)
             // SAFETY: nothing runs before the length is read.
-            let len = match unsafe { rc.peek() } {
+            let len = match unsafe { rc.peek_as_it_is() } {
                 Some(items) => items.len(),
                 None => rc.try_borrow().ok()?.len(),
             };
             (len == n).then_some(n)
         }
         _ => unsafe { crate::bare::is_bare_list(p) }.then_some(n),
+    }
+}
+
+/// What the VM's list `rc` has at `i`, whatever C may have written in it
+/// meanwhile.
+#[inline]
+fn vm_item(rc: &weavepy_vm::sync::RefCell<Vec<Object>>, i: usize) -> Option<Object> {
+    // SAFETY: copying an item runs no code.
+    match unsafe { rc.peek_as_it_is() } {
+        Some(items) => items.get(i).cloned(),
+        None => rc.try_borrow().ok()?.get(i).cloned(),
     }
 }
 
@@ -5346,8 +5360,7 @@ pub(crate) unsafe fn list_item_now(p: *mut PyObject, i: usize) -> Option<*mut Py
     let Object::List(rc) = (unsafe { &(*prefix_of(p)).obj }) else {
         return Some(q);
     };
-    let items = rc.try_borrow().ok()?;
-    let value = items.get(i)?;
+    let value = &vm_item(rc, i)?;
     // (A container's contents would have to be reconciled too.)
     let same = match value {
         Object::None | Object::Bool(_) => unsafe { crate::object::clone_object(q) }.is_same(value),
@@ -5383,8 +5396,7 @@ pub(crate) unsafe fn list_item_box(p: *mut PyObject, i: usize) -> Option<*mut Py
     let Object::List(rc) = (unsafe { &(*prefix_of(p)).obj }) else {
         return None;
     };
-    let items = rc.try_borrow().ok()?;
-    let value = items.get(i)?;
+    let value = &vm_item(rc, i)?;
     if !matches!(
         value,
         Object::List(_) | Object::Tuple(_) | Object::Dict(_) | Object::Set(_)
@@ -5392,9 +5404,7 @@ pub(crate) unsafe fn list_item_box(p: *mut PyObject, i: usize) -> Option<*mut Py
     {
         return None;
     }
-    let of_list = matches!(value, Object::List(_));
-    drop(items);
-    if of_list {
+    if matches!(value, Object::List(_)) {
         return Some(crate::containers::reuse_box(q));
     }
     Some(q)
@@ -5530,7 +5540,15 @@ pub(crate) unsafe fn list_at(p: *mut PyObject, i: PySsizeT) -> Option<*mut PyObj
     let Object::List(rc) = &pre.obj else {
         return unsafe { crate::bare::is_bare_list(p) }.then_some(q);
     };
-    let items = rc.try_borrow().ok()?;
+    let guard;
+    // SAFETY: nothing runs before the item is looked at.
+    let items = match unsafe { rc.peek_as_it_is() } {
+        Some(items) => items,
+        None => {
+            guard = rc.try_borrow().ok()?;
+            &*guard
+        }
+    };
     if items.len() != n as usize {
         return None;
     }
@@ -5543,7 +5561,6 @@ pub(crate) unsafe fn list_at(p: *mut PyObject, i: PySsizeT) -> Option<*mut PyObj
             return same.then_some(q);
         }
     }
-    drop(items);
     unsafe { list_item_now(p, i as usize) }
 }
 

@@ -42033,6 +42033,8 @@ unsafe fn catch_seen(st: &mut State, exc: Object, again: &mut bool) -> Result<()
             });
             let (first, next) = match on {
                 crate::Caught::Clause(body) => {
+                    // (As in `Interpreter::enter_handler`.)
+                    crate::gc_trace::track(&exc);
                     let prev = interp.exc_info_push(exc.clone());
                     frame.stack.push(prev);
                     frame.stack.push(exc);
