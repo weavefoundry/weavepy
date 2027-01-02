@@ -37,6 +37,7 @@ use crate::object::{BuiltinFn, DictData, DictKey, Object, PyModule};
 use crate::sync::Rc;
 use crate::sync::RefCell;
 
+pub(crate) mod fast;
 mod ffi;
 
 // ----------------------------------------------------------------
@@ -65,7 +66,7 @@ fn arg_str(args: &[Object], i: usize) -> Result<String, RuntimeError> {
         Object::Str(s) => Ok(s.to_string()),
         other => Err(type_error(format!(
             "_ctypes: argument {i} must be str (got '{}')",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -200,7 +201,7 @@ fn b_addressof_buffer(args: &[Object]) -> Result<Object, RuntimeError> {
         }
         other => Err(type_error(format!(
             "addressof_buffer: expected bytearray (got '{}')",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -227,7 +228,7 @@ fn b_read_mem(args: &[Object]) -> Result<Object, RuntimeError> {
         return Err(value_error("read_mem: NULL pointer access"));
     }
     let slice = unsafe { std::slice::from_raw_parts(addr as *const u8, n) };
-    Ok(Object::new_bytes(slice.to_vec()))
+    Ok(Object::new_bytes(slice))
 }
 
 /// `write_mem(addr, data)` — copy `data` into raw memory.
@@ -316,7 +317,7 @@ fn b_memoryview_at(args: &[Object]) -> Result<Object, RuntimeError> {
         other => {
             return Err(type_error(format!(
                 "memoryview_at: size must be int (got '{}')",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -346,7 +347,7 @@ fn b_wstring_at(args: &[Object]) -> Result<Object, RuntimeError> {
         return Err(value_error("wstring_at: NULL pointer access"));
     }
     let (wsize, _) = wchar_info();
-    let mut s = String::new();
+    let mut cps: Vec<u32> = Vec::new();
     let mut p = addr;
     let mut count = 0i64;
     loop {
@@ -361,15 +362,26 @@ fn b_wstring_at(args: &[Object]) -> Result<Object, RuntimeError> {
         if size < 0 && cp == 0 {
             break;
         }
-        if let Some(ch) = char::from_u32(cp) {
-            s.push(ch);
-        } else {
-            s.push('\u{fffd}');
+        match cps.last_mut() {
+            // (Two units make a character above U+FFFF on Windows.)
+            Some(hi)
+                if wsize == 2
+                    && (0xD800..0xDC00).contains(hi)
+                    && (0xDC00..0xE000).contains(&cp) =>
+            {
+                *hi = 0x10000 + ((*hi - 0xD800) << 10) + (cp - 0xDC00);
+            }
+            _ if cp > 0x10_FFFF => {
+                return Err(value_error(format!(
+                    "character U+{cp:x} is not in range [U+0000; U+10ffff]"
+                )))
+            }
+            _ => cps.push(cp),
         }
         p += wsize;
         count += 1;
     }
-    Ok(Object::from_str(s))
+    Ok(Object::str_from_codepoints(cps))
 }
 
 // ----------------------------------------------------------------
@@ -401,7 +413,7 @@ mod rtld {
 // ANSI — `GetProcAddress` has no wide variant.
 #[cfg(windows)]
 extern "system" {
-    fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
     fn GetModuleHandleW(name: *const u16) -> *mut c_void;
     fn GetProcAddress(handle: *mut c_void, name: *const c_char) -> *mut c_void;
     fn FreeLibrary(handle: *mut c_void) -> i32;
@@ -420,6 +432,9 @@ fn b_dlopen(args: &[Object]) -> Result<Object, RuntimeError> {
     #[cfg(unix)]
     let mode =
         args.get(1).and_then(Object::as_i64).unwrap_or(rtld::LOCAL) as c_int | rtld::NOW as c_int;
+    // ctypes' `winmode`: 0 is the loader's own search order.
+    #[cfg(windows)]
+    let flags = args.get(1).and_then(Object::as_i64).unwrap_or(0) as u32;
     let handle = match arg(args, 0)? {
         Object::None => {
             #[cfg(unix)]
@@ -441,7 +456,7 @@ fn b_dlopen(args: &[Object]) -> Result<Object, RuntimeError> {
             #[cfg(windows)]
             {
                 let wname = super::nt_support::wide(s);
-                unsafe { LoadLibraryW(wname.as_ptr()) }
+                unsafe { LoadLibraryExW(wname.as_ptr(), std::ptr::null_mut(), flags) }
             }
         }
         // CPython accepts a bytes path and hands it to dlopen() verbatim
@@ -459,13 +474,13 @@ fn b_dlopen(args: &[Object]) -> Result<Object, RuntimeError> {
                 // `LoadLibrary` requires str); decode lossily into the
                 // wide API rather than reject outright.
                 let wname = super::nt_support::wide(&String::from_utf8_lossy(b));
-                unsafe { LoadLibraryW(wname.as_ptr()) }
+                unsafe { LoadLibraryExW(wname.as_ptr(), std::ptr::null_mut(), flags) }
             }
         }
         other => {
             return Err(type_error(format!(
                 "dlopen: name must be str or None (got '{}')",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -495,7 +510,7 @@ fn b_dlsym(args: &[Object]) -> Result<Object, RuntimeError> {
         // text (callers map it: CDLL attribute -> AttributeError, in_dll ->
         // ValueError). A NULL result with no pending dlerror (GNU IFUNC
         // resolving to NULL) is still an error since gh-126554.
-        let msg = last_dlerror().unwrap_or_else(|| format!("symbol {name:?} not found"));
+        let msg = last_dlerror().unwrap_or_else(|| format!("symbol '{name}' not found"));
         return Err(os_error(msg));
     }
     Ok(addr_obj(sym as usize))
@@ -552,6 +567,14 @@ fn os_error(msg: impl Into<String>) -> RuntimeError {
 
 thread_local! {
     static CTYPES_ERRNO: Cell<i32> = const { Cell::new(0) };
+}
+
+/// For an OS thread that goes on to run another Python thread (see
+/// `thread_real`'s worker pool): ctypes' private `errno` (and `GetLastError`) at zero, as a new thread starts with.
+pub(crate) fn reset_thread() {
+    let _ = CTYPES_ERRNO.try_with(|e| e.set(0));
+    #[cfg(windows)]
+    let _ = CTYPES_LAST_ERROR.try_with(|e| e.set(0));
 }
 
 fn b_get_errno(_args: &[Object]) -> Result<Object, RuntimeError> {
@@ -638,7 +661,7 @@ fn b_configure_view(args: &[Object]) -> Result<Object, RuntimeError> {
     };
     let fmt = arg_str(args, 1)?;
     let itemsize = arg_usize(args, 2)?;
-    *mv.format.borrow_mut() = fmt;
+    *mv.format.borrow_mut() = crate::shared_value::SharedStr::from(fmt);
     mv.itemsize.set(itemsize);
     mv.strides.borrow_mut().clear();
     match arg(args, 3)? {
@@ -659,7 +682,7 @@ fn b_configure_view(args: &[Object]) -> Result<Object, RuntimeError> {
         other => {
             return Err(type_error(format!(
                 "configure_view: shape must be tuple or None (got '{}')",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     }
@@ -798,6 +821,13 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         );
         // FFI bridge (libffi) — defined in the `ffi` submodule. All three
         // are positional (the frozen `_ctypes.py` calls them positionally).
+        register(&mut d, "accelerate", fast::b_accelerate);
+        for (name, at) in [
+            ("memmove_address", libc::memmove as *const () as usize),
+            ("memset_address", libc::memset as *const () as usize),
+        ] {
+            d.insert(DictKey(Object::from_static(name)), addr_obj(at));
+        }
         register(&mut d, "call_function", ffi::b_call_function);
         register(&mut d, "create_closure", ffi::b_create_closure);
         register(&mut d, "free_closure", ffi::b_free_closure);

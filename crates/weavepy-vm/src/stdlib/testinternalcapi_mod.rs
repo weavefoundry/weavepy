@@ -270,6 +270,12 @@ static NOMEM_START: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static NOMEM_STOP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 static NOMEM_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Whether [`nomem_alloc_fails`] counts allocations at all.
+#[inline]
+pub(crate) fn nomem_enabled() -> bool {
+    NOMEM_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Consulted by the VM's instance allocation path. Counts one
 /// allocation and reports whether it must fail (CPython's `hook_fmalloc`:
 /// fail while `start <= ++count <= stop`).
@@ -297,6 +303,7 @@ fn set_nomemory(args: &[Object]) -> Result<Object, RuntimeError> {
     NOMEM_STOP.store(stop, Ordering::Relaxed);
     NOMEM_COUNT.store(0, Ordering::Relaxed);
     NOMEM_ENABLED.store(true, Ordering::Relaxed);
+    crate::hot_gates::bump_loop_gen();
     Ok(Object::None)
 }
 
@@ -793,7 +800,7 @@ fn pending_threadfunc_impl(
         Some(other) => {
             return Err(crate::error::type_error(format!(
                 "pending_threadfunc() num must be an int, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => 1,
@@ -881,7 +888,7 @@ fn pending_identify(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(crate::error::type_error(format!(
                 "pending_identify() interpid must be a non-negative int, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => {
@@ -1307,7 +1314,7 @@ fn run_in_subinterp_with_config(args: &[Object]) -> Result<Object, RuntimeError>
         other => {
             return Err(crate::error::type_error(format!(
                 "run_in_subinterp_with_config: config must be a namespace, not '{}'",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -1319,7 +1326,7 @@ fn run_in_subinterp_with_config(args: &[Object]) -> Result<Object, RuntimeError>
         Some(other) => {
             return Err(crate::error::value_error(format!(
                 "bad interpreter config gil: '{}' object",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => {
@@ -1458,7 +1465,7 @@ fn normalize_interp_id_value(arg: &Object) -> Result<i64, RuntimeError> {
         },
         other => Err(crate::error::type_error(format!(
             "interpreter ID must be an int, got {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -1591,7 +1598,7 @@ fn create_interpreter_fixture(
                 other => {
                     return Err(crate::error::type_error(format!(
                         "create_interpreter: config must be a namespace, not '{}'",
-                        other.type_name()
+                        other.type_name_owned()
                     )))
                 }
             };

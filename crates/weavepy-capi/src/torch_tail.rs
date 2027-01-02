@@ -40,28 +40,6 @@ use crate::types::PyTypeObject;
 // Integer conversion
 // ---------------------------------------------------------------------------
 
-/// `PyLong_AsSize_t(o)` — like `PyLong_AsSsize_t` but unsigned:
-/// negative values raise `OverflowError` and report `(size_t)-1`.
-#[no_mangle]
-pub unsafe extern "C" fn PyLong_AsSize_t(o: *mut PyObject) -> usize {
-    let v = unsafe { crate::numbers::PyLong_AsSsize_t(o) };
-    if v == -1 && crate::errors::has_pending() {
-        return usize::MAX;
-    }
-    if v < 0 {
-        crate::errors::set_pending(
-            Some(
-                weavepy_vm::builtin_types::builtin_types()
-                    .overflow_error
-                    .clone(),
-            ),
-            Object::from_static("can't convert negative value to size_t"),
-        );
-        return usize::MAX;
-    }
-    v as usize
-}
-
 // ---------------------------------------------------------------------------
 // Warnings
 // ---------------------------------------------------------------------------
@@ -94,19 +72,6 @@ pub unsafe extern "C" fn PyErr_WarnExplicit(
 #[no_mangle]
 pub extern "C" fn PyEval_GetFrame() -> *mut PyObject {
     ptr::null_mut()
-}
-
-/// `PyEval_SetProfileAllThreads(func, arg)` — install a profile hook on
-/// every thread. The C-level profile hook surface is not wired (Python-
-/// level `sys.setprofile` is); accept and drop, like `PyEval_SetProfile`.
-#[no_mangle]
-pub extern "C" fn PyEval_SetProfileAllThreads(_func: *mut c_void, _arg: *mut PyObject) {}
-
-/// `PyFrame_GetLasti(frame)` — last executed instruction offset. With no
-/// faithful frame surface, -1 ("not executing") is the honest constant.
-#[no_mangle]
-pub extern "C" fn PyFrame_GetLasti(_frame: *mut PyObject) -> c_int {
-    -1
 }
 
 // ---------------------------------------------------------------------------
@@ -179,7 +144,7 @@ pub unsafe extern "C" fn PyFunction_GetKwDefaults(func: *mut PyObject) -> *mut P
 /// VM's per-instruction line table (instruction = 2 bytes in CPython's
 /// addressing, which torch's profiler uses only for display).
 #[no_mangle]
-pub unsafe extern "C" fn PyCode_Addr2Line(code: *mut PyObject, addr: PySsizeT) -> c_int {
+pub unsafe extern "C" fn PyCode_Addr2Line(code: *mut PyObject, addr: c_int) -> c_int {
     let Object::Code(c) = (unsafe { clone_object(code) }) else {
         crate::errors::set_type_error("PyCode_Addr2Line: not a code object");
         return -1;
@@ -267,8 +232,8 @@ static CODE_EXTRA: Mutex<Option<HashMap<(usize, usize), usize>>> = Mutex::new(No
 /// `PyUnstable_Eval_RequestCodeExtraIndex(free)` — allocate an extra slot
 /// index on code objects.
 #[no_mangle]
-pub extern "C" fn PyUnstable_Eval_RequestCodeExtraIndex(_free: *mut c_void) -> c_int {
-    CODE_EXTRA_NEXT.fetch_add(1, Ordering::Relaxed) as c_int
+pub extern "C" fn PyUnstable_Eval_RequestCodeExtraIndex(_free: *mut c_void) -> PySsizeT {
+    CODE_EXTRA_NEXT.fetch_add(1, Ordering::Relaxed) as PySsizeT
 }
 
 /// `PyUnstable_Code_GetExtra(code, index, &extra)` — read an extra slot

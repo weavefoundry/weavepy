@@ -76,10 +76,8 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
 }
 
 /// The NT `_multiprocessing` (RFC 0063 WS2). CPython's Windows module
-/// exports exactly `SemLock` + the kind/limit constants — no
-/// `sem_unlink` (that's `#ifndef MS_WINDOWS` in
-/// `Modules/_multiprocessing/semaphore.c`; the frozen callers guard on
-/// platform), no `_posixshmem` surface (shared memory on NT goes
+/// exports exactly `SemLock` + the kind/limit constants, `sem_unlink`,
+/// and the socket calls — no `_posixshmem` surface (shared memory on NT goes
 /// through `_winapi.CreateFileMapping` in the frozen layer), and no
 /// Connection/Pipe (frozen `connection.py`'s win32 branch is built on
 /// `_winapi` named pipes).
@@ -117,12 +115,139 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             DictKey(Object::from_static("SEM_VALUE_MAX")),
             Object::Int(NT_SEM_VALUE_MAX),
         );
+        for (name, body) in [
+            ("closesocket", nt_closesocket as fn(&[Object]) -> _),
+            ("recv", nt_recv),
+            ("send", nt_send),
+            ("sem_unlink", nt_sem_unlink),
+        ] {
+            d.insert(DictKey(Object::from_static(name)), nt_builtin(name, body));
+        }
     }
     Rc::new(PyModule {
         name: "_multiprocessing".to_owned(),
         filename: None,
         dict,
     })
+}
+
+#[cfg(windows)]
+fn nt_builtin(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeError>) -> Object {
+    Object::Builtin(Rc::new(BuiltinFn {
+        name,
+        binds_instance: false,
+        call: crate::plain_args::call(name, body),
+        call_kw: None,
+    }))
+}
+
+/// `sem_unlink(name)`: a named semaphore goes with its last handle here, so
+/// there's nothing to do, but `multiprocessing.synchronize` imports it.
+#[cfg(windows)]
+fn nt_sem_unlink(args: &[Object]) -> Result<Object, RuntimeError> {
+    match args {
+        [Object::Str(_)] => Ok(Object::None),
+        _ => Err(type_error("sem_unlink() argument must be str")),
+    }
+}
+
+/// A SOCKET, as `socket.detach()` gives it out.
+#[cfg(windows)]
+fn nt_socket_arg(
+    args: &[Object],
+    count: usize,
+    name: &str,
+) -> Result<windows_sys::Win32::Networking::WinSock::SOCKET, RuntimeError> {
+    if args.len() != count {
+        return Err(type_error(format!(
+            "{name}() takes exactly {count} argument{} ({} given)",
+            if count == 1 { "" } else { "s" },
+            args.len()
+        )));
+    }
+    args[0]
+        .as_i64()
+        .map(|h| h as usize as windows_sys::Win32::Networking::WinSock::SOCKET)
+        .ok_or_else(|| {
+            type_error(format!(
+                "'{}' object cannot be interpreted as an integer",
+                args[0].type_name_owned()
+            ))
+        })
+}
+
+/// The error of the Winsock call just made. (`WSAGetLastError` has to run
+/// before the GIL is taken back.)
+#[cfg(windows)]
+fn nt_socket_error(code: i32) -> RuntimeError {
+    crate::error::io_error_to_py(&std::io::Error::from_raw_os_error(code))
+}
+
+/// `_multiprocessing.closesocket(handle)`
+#[cfg(windows)]
+fn nt_closesocket(args: &[Object]) -> Result<Object, RuntimeError> {
+    use windows_sys::Win32::Networking::WinSock as ws;
+    let handle = nt_socket_arg(args, 1, "closesocket")?;
+    // SAFETY: Winsock checks the handle.
+    let error = crate::gil::allow_threads_then(|| unsafe {
+        if ws::closesocket(handle) == 0 {
+            0
+        } else {
+            ws::WSAGetLastError()
+        }
+    });
+    if error != 0 {
+        return Err(nt_socket_error(error));
+    }
+    Ok(Object::None)
+}
+
+/// `_multiprocessing.recv(handle, size)`
+#[cfg(windows)]
+fn nt_recv(args: &[Object]) -> Result<Object, RuntimeError> {
+    use windows_sys::Win32::Networking::WinSock as ws;
+    let handle = nt_socket_arg(args, 2, "recv")?;
+    let size = args[1]
+        .as_i64()
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or_else(|| type_error("recv() size must be an int"))?;
+    if size < 0 {
+        return Err(value_error("negative size"));
+    }
+    let mut buf = vec![0u8; size as usize];
+    // SAFETY: the call writes at most `size` bytes to `buf`.
+    let (read, error) = crate::gil::allow_threads_then(|| unsafe {
+        let read = ws::recv(handle, buf.as_mut_ptr(), size, 0);
+        (read, if read < 0 { ws::WSAGetLastError() } else { 0 })
+    });
+    if read < 0 {
+        return Err(nt_socket_error(error));
+    }
+    buf.truncate(read as usize);
+    Ok(Object::new_bytes(buf))
+}
+
+/// `_multiprocessing.send(handle, data)`: how many bytes went.
+#[cfg(windows)]
+fn nt_send(args: &[Object]) -> Result<Object, RuntimeError> {
+    use windows_sys::Win32::Networking::WinSock as ws;
+    let handle = nt_socket_arg(args, 2, "send")?;
+    let data = args[1].as_bytes_view().ok_or_else(|| {
+        type_error(format!(
+            "a bytes-like object is required, not '{}'",
+            args[1].type_name_owned()
+        ))
+    })?;
+    let size = i32::try_from(data.len()).unwrap_or(i32::MAX);
+    // SAFETY: the call reads `size` bytes of `data`.
+    let (sent, error) = crate::gil::allow_threads_then(|| unsafe {
+        let sent = ws::send(handle, data.as_ptr(), size, 0);
+        (sent, if sent < 0 { ws::WSAGetLastError() } else { 0 })
+    });
+    if sent < 0 {
+        return Err(nt_socket_error(error));
+    }
+    Ok(Object::Int(i64::from(sent)))
 }
 
 #[cfg(unix)]
@@ -318,7 +443,7 @@ unsafe impl Sync for SemInner {}
 
 #[cfg(unix)]
 thread_local! {
-    static SEMLOCK_TYPE: RefCell<Option<Rc<TypeObject>>> = const { RefCell::new(None) };
+    static SEMLOCK_TYPE: crate::gil::ReleaseUnderGil<RefCell<Option<Rc<TypeObject>>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
 }
 
 /// The `_multiprocessing.SemLock` type. Built lazily so
@@ -349,6 +474,9 @@ fn semlock_type() -> Rc<TypeObject> {
             DictKey(Object::from_static("_rebuild")),
             b("_rebuild", semlock_rebuild),
         );
+        for (name, method) in semlock_methods() {
+            d.insert(DictKey(Object::from_static(name)), method);
+        }
         d.insert(
             DictKey(Object::from_static("SEM_VALUE_MAX")),
             Object::Int(SEM_VALUE_MAX),
@@ -389,14 +517,9 @@ fn semlock_init(_args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::None)
 }
 
-/// `_multiprocessing.SemLock(kind, value, maxvalue, name, unlink)` —
-/// `sem_open(3)` a fresh named semaphore (`O_CREAT|O_EXCL` so a name
-/// collision raises `FileExistsError`, which `synchronize.SemLock`
-/// retries). `unlink=True` (the fork start method / Windows) unlinks
-/// the name immediately and forgets it; otherwise the name is kept so a
-/// `spawn`ed child can re-open it and `resource_tracker` can clean up.
-#[cfg(unix)]
-fn semlock_new(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+/// What `SemLock(…)` was given, the class first, each argument given by name in
+/// its place.
+fn semlock_args(args: &[Object], kwargs: &[(String, Object)]) -> Result<Vec<Object>, RuntimeError> {
     // args[0] is the class object (SemLock); the constructor params
     // follow it. CPython parses with `PyArg_ParseTupleAndKeywords`
     // (kwlist: kind, value, maxvalue, name, unlink) — joblib's
@@ -423,6 +546,18 @@ fn semlock_new(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, R
             args.push(v.clone());
         }
     }
+    Ok(args)
+}
+
+/// `_multiprocessing.SemLock(kind, value, maxvalue, name, unlink)` —
+/// `sem_open(3)` a fresh named semaphore (`O_CREAT|O_EXCL` so a name
+/// collision raises `FileExistsError`, which `synchronize.SemLock`
+/// retries). `unlink=True` (the fork start method / Windows) unlinks
+/// the name immediately and forgets it; otherwise the name is kept so a
+/// `spawn`ed child can re-open it and `resource_tracker` can clean up.
+#[cfg(unix)]
+fn semlock_new(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+    let args = semlock_args(args, kwargs)?;
     let args = &args[..];
     let kind = sem_arg_int(args, 1, "kind")?;
     let value = sem_arg_int(args, 2, "value")?;
@@ -502,99 +637,162 @@ fn semlock_rebuild(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(make_semlock_instance(inner))
 }
 
-/// Build the Python-visible `SemLock` instance: attributes plus the
-/// method closures that capture the shared [`SemInner`].
+/// The keeper of a `SemLock`'s state (see `thread_real::keeper`).
+#[cfg(unix)]
+static SEM_KEEPER: &str = "_multiprocessing.SemLock state";
+
+/// The state of the `SemLock` that `method` was called on.
+#[cfg(unix)]
+fn sem_of<'a>(args: &'a [Object], method: &str) -> Result<&'a SemInner, RuntimeError> {
+    args.first()
+        .and_then(|o| super::thread_real::held(o, SEM_KEEPER))
+        .ok_or_else(|| match args.first() {
+            Some(obj) => type_error(format!(
+                "descriptor '{method}' for '_multiprocessing.SemLock' objects doesn't apply to a '{}' object",
+                crate::builtins::class_of(obj).name
+            )),
+            None => type_error(format!("unbound method SemLock.{method}() needs an argument")),
+        })
+}
+
+/// `acquire()`'s and `__enter__()`'s leaf half: an acquire that needn't
+/// wait.
+#[cfg(unix)]
+fn sem_acquire_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv] = args else {
+        return None;
+    };
+    let inner = super::thread_real::held::<SemInner>(recv, SEM_KEEPER)?;
+    let me = crate::gil::current_thread_id();
+    if !inner.held_again(me) {
+        if !matches!(sem_trywait(inner), Ok(true)) {
+            return None;
+        }
+        inner.taken_by(me);
+    }
+    Some(Ok(Object::Bool(true)))
+}
+
+#[cfg(unix)]
+impl SemInner {
+    /// Whether this is a recursive lock that thread `me` holds, which it now
+    /// holds once more.
+    fn held_again(&self, me: u64) -> bool {
+        let again = self.kind == RECURSIVE_MUTEX_KIND
+            && self.last_tid.load(Ordering::SeqCst) == me
+            && self.count.load(Ordering::SeqCst) > 0;
+        if again {
+            self.count.fetch_add(1, Ordering::SeqCst);
+        }
+        again
+    }
+
+    /// Thread `me` took the semaphore.
+    fn taken_by(&self, me: u64) {
+        self.count.fetch_add(1, Ordering::SeqCst);
+        self.last_tid.store(me, Ordering::SeqCst);
+    }
+}
+
+/// `SemLock`'s methods, which live on the type, as CPython's do.
+#[cfg(unix)]
+fn semlock_methods() -> [(&'static str, Object); 9] {
+    use super::thread_real::{lock_method, lock_method_kw};
+    let acquire = lock_method_kw("acquire", |args, kwargs| {
+        sem_acquire(sem_of(args, "acquire")?, &args[1..], kwargs)
+    });
+    let enter = lock_method_kw("__enter__", |args, kwargs| {
+        sem_acquire(sem_of(args, "__enter__")?, &args[1..], kwargs)
+    });
+    let release = lock_method("release", |args| sem_release(sem_of(args, "release")?));
+    let exit = lock_method("__exit__", |args| sem_release(sem_of(args, "__exit__")?));
+    // (None of these runs Python code; the acquires' leaf halves don't
+    // wait.)
+    for m in [&acquire, &enter] {
+        if let Object::Builtin(b) = m {
+            crate::leaf_builtins::register_fast(b, sem_acquire_leaf);
+        }
+    }
+    for m in [&release, &exit] {
+        if let Object::Builtin(b) = m {
+            crate::leaf_builtins::register(b);
+        }
+    }
+    [
+        ("acquire", acquire),
+        ("release", release),
+        ("__enter__", enter),
+        ("__exit__", exit),
+        (
+            "_get_value",
+            lock_method("_get_value", |args| {
+                sem_get_value(sem_of(args, "_get_value")?)
+            }),
+        ),
+        (
+            "_count",
+            lock_method("_count", |args| {
+                Ok(Object::Int(
+                    sem_of(args, "_count")?.count.load(Ordering::SeqCst),
+                ))
+            }),
+        ),
+        (
+            "_is_mine",
+            lock_method("_is_mine", |args| {
+                let inner = sem_of(args, "_is_mine")?;
+                let me = crate::gil::current_thread_id();
+                Ok(Object::Bool(
+                    inner.last_tid.load(Ordering::SeqCst) == me
+                        && inner.count.load(Ordering::SeqCst) > 0,
+                ))
+            }),
+        ),
+        (
+            "_is_zero",
+            lock_method("_is_zero", |args| sem_is_zero(sem_of(args, "_is_zero")?)),
+        ),
+        (
+            "_after_fork",
+            lock_method("_after_fork", |args| {
+                sem_of(args, "_after_fork")?
+                    .count
+                    .store(0, Ordering::SeqCst);
+                Ok(Object::None)
+            }),
+        ),
+    ]
+}
+
+/// Build the Python-visible `SemLock` instance: its attributes, and its
+/// state in a hidden slot that the type's methods read.
 #[cfg(unix)]
 fn make_semlock_instance(inner: Arc<SemInner>) -> Object {
     let dict = Rc::new(RefCell::new(DictData::default()));
     {
         let mut d = dict.borrow_mut();
-        d.insert(
-            DictKey(Object::from_static("handle")),
-            Object::Int(inner.handle as i64),
-        );
-        d.insert(
-            DictKey(Object::from_static("kind")),
-            Object::Int(inner.kind),
-        );
-        d.insert(
-            DictKey(Object::from_static("maxvalue")),
-            Object::Int(inner.maxvalue),
-        );
-        d.insert(
-            DictKey(Object::from_static("name")),
-            match &*inner.name.lock().unwrap() {
-                Some(n) => Object::from_str(n.clone()),
-                None => Object::None,
-            },
-        );
-        let a = inner.clone();
-        d.insert(
-            DictKey(Object::from_static("acquire")),
-            b_dyn_kw("acquire", move |args, kwargs| sem_acquire(&a, args, kwargs)),
-        );
-        let r = inner.clone();
-        d.insert(
-            DictKey(Object::from_static("release")),
-            b_dyn("release", move |_| sem_release(&r)),
-        );
-        let gv = inner.clone();
-        d.insert(
-            DictKey(Object::from_static("_get_value")),
-            b_dyn("_get_value", move |_| sem_get_value(&gv)),
-        );
-        let ct = inner.clone();
-        d.insert(
-            DictKey(Object::from_static("_count")),
-            b_dyn("_count", move |_| {
-                Ok(Object::Int(ct.count.load(Ordering::SeqCst)))
-            }),
-        );
-        let im = inner.clone();
-        d.insert(
-            DictKey(Object::from_static("_is_mine")),
-            b_dyn("_is_mine", move |_| {
-                let me = crate::gil::current_thread_id();
-                Ok(Object::Bool(
-                    im.last_tid.load(Ordering::SeqCst) == me && im.count.load(Ordering::SeqCst) > 0,
-                ))
-            }),
-        );
-        let iz = inner.clone();
-        d.insert(
-            DictKey(Object::from_static("_is_zero")),
-            b_dyn("_is_zero", move |_| sem_is_zero(&iz)),
-        );
-        let af = inner.clone();
-        d.insert(
-            DictKey(Object::from_static("_after_fork")),
-            b_dyn("_after_fork", move |_| {
-                af.count.store(0, Ordering::SeqCst);
-                Ok(Object::None)
-            }),
-        );
-        let en = inner.clone();
-        d.insert(
-            DictKey(Object::from_static("__enter__")),
-            b_dyn_kw("__enter__", move |args, kwargs| {
-                sem_acquire(&en, args, kwargs)
-            }),
-        );
-        let ex = inner.clone();
-        d.insert(
-            DictKey(Object::from_static("__exit__")),
-            b_dyn("__exit__", move |_| {
-                sem_release(&ex)?;
-                Ok(Object::None)
-            }),
-        );
+        let name = match &*inner.name.lock().unwrap() {
+            Some(n) => Object::from_str(n.clone()),
+            None => Object::None,
+        };
+        for (key, value) in [
+            ("handle", Object::Int(inner.handle as i64)),
+            ("kind", Object::Int(inner.kind)),
+            ("maxvalue", Object::Int(inner.maxvalue)),
+            ("name", name),
+        ] {
+            d.insert(DictKey(Object::from_static(key)), value);
+        }
     }
     let inst = Rc::new(PyInstance {
         class: crate::sync::RefCell::new(semlock_type()),
         dict: dict.into(),
         native: crate::sync::OnceBox::new(),
         inline_values: crate::sync::Cell::new(true),
-        slots: crate::sync::RefCell::new(crate::types::SlotStorage::default()),
+        slots: crate::sync::RefCell::new(crate::types::SlotStorage::from_layout(
+            super::thread_real::lock_layout().clone(),
+            vec![super::thread_real::keeper(SEM_KEEPER, inner)],
+        )),
         hash_cache: crate::sync::CachedHash::new(None),
         finalize_ran: crate::sync::Cell::new(false),
         deferred: crate::sync::Cell::new(false),
@@ -607,10 +805,16 @@ fn make_semlock_instance(inner: Arc<SemInner>) -> Object {
 /// `SemLock.acquire(block=True, timeout=None)`.
 #[cfg(unix)]
 fn sem_acquire(
-    inner: &Arc<SemInner>,
+    inner: &SemInner,
     args: &[Object],
     kwargs: &[(String, Object)],
 ) -> Result<Object, RuntimeError> {
+    if args.len() + kwargs.len() > 2 {
+        return Err(type_error(format!(
+            "acquire() takes at most 2 arguments ({} given)",
+            args.len() + kwargs.len()
+        )));
+    }
     let mut block_obj = args.first().cloned();
     let mut timeout_obj = args.get(1).cloned();
     for (k, v) in kwargs {
@@ -638,23 +842,27 @@ fn sem_acquire(
     };
     let me = crate::gil::current_thread_id();
     // Recursive-mutex re-entry: already mine → just bump the count.
-    if inner.kind == RECURSIVE_MUTEX_KIND
-        && inner.last_tid.load(Ordering::SeqCst) == me
-        && inner.count.load(Ordering::SeqCst) > 0
-    {
-        inner.count.fetch_add(1, Ordering::SeqCst);
+    if inner.held_again(me) {
         return Ok(Object::Bool(true));
     }
     if !block {
         return match sem_trywait(inner) {
             Ok(true) => {
-                inner.count.fetch_add(1, Ordering::SeqCst);
-                inner.last_tid.store(me, Ordering::SeqCst);
+                inner.taken_by(me);
                 Ok(Object::Bool(true))
             }
             Ok(false) => Ok(Object::Bool(false)),
             Err(e) => Err(io_error_to_py(&e)),
         };
+    }
+    // A free semaphore is taken with the GIL held, as CPython takes it.
+    match sem_trywait(inner) {
+        Ok(true) => {
+            inner.taken_by(me);
+            return Ok(Object::Bool(true));
+        }
+        Ok(false) => {}
+        Err(e) => return Err(io_error_to_py(&e)),
     }
     // Blocking (optionally timed). Drop the GIL across each wait slice
     // and service signals between slices so KeyboardInterrupt works.
@@ -669,8 +877,7 @@ fn sem_acquire(
                     // deadline (covers timeout=0).
                     return match sem_trywait(inner) {
                         Ok(true) => {
-                            inner.count.fetch_add(1, Ordering::SeqCst);
-                            inner.last_tid.store(me, Ordering::SeqCst);
+                            inner.taken_by(me);
                             Ok(Object::Bool(true))
                         }
                         Ok(false) => Ok(Object::Bool(false)),
@@ -682,11 +889,19 @@ fn sem_acquire(
             None => SEM_POLL_SLICE,
         };
         let h = inner.handle;
+        // (Darwin's timed wait polls: a wait without a deadline ends with
+        // the semaphore or a signal instead, as CPython's does.)
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let res = if deadline.is_none() {
+            crate::gil::allow_threads_then(|| sem_wait_once(h))
+        } else {
+            crate::gil::allow_threads_then(|| sem_wait_slice(h, slice))
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         let res = crate::gil::allow_threads_then(|| sem_wait_slice(h, slice));
         match res {
             Ok(true) => {
-                inner.count.fetch_add(1, Ordering::SeqCst);
-                inner.last_tid.store(me, Ordering::SeqCst);
+                inner.taken_by(me);
                 return Ok(Object::Bool(true));
             }
             Ok(false) => {}
@@ -741,6 +956,20 @@ fn sem_wait_slice(handle: *mut libc::sem_t, slice: Duration) -> std::io::Result<
     }
 }
 
+/// Wait for the semaphore until it comes or a signal does (`Ok(false)`).
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn sem_wait_once(handle: *mut libc::sem_t) -> std::io::Result<bool> {
+    // SAFETY: the semaphore's own handle.
+    if unsafe { libc::sem_wait(handle) } == 0 {
+        return Ok(true);
+    }
+    let e = std::io::Error::last_os_error();
+    if e.raw_os_error() == Some(libc::EINTR) {
+        return Ok(false);
+    }
+    Err(e)
+}
+
 #[cfg(all(unix, any(target_os = "macos", target_os = "ios")))]
 fn sem_wait_slice(handle: *mut libc::sem_t, slice: Duration) -> std::io::Result<bool> {
     // Darwin has no sem_timedwait; poll sem_trywait until the slice ends.
@@ -764,7 +993,7 @@ fn sem_wait_slice(handle: *mut libc::sem_t, slice: Duration) -> std::io::Result<
 
 /// `SemLock.release()`.
 #[cfg(unix)]
-fn sem_release(inner: &Arc<SemInner>) -> Result<Object, RuntimeError> {
+fn sem_release(inner: &SemInner) -> Result<Object, RuntimeError> {
     let me = crate::gil::current_thread_id();
     if inner.kind == RECURSIVE_MUTEX_KIND {
         if !(inner.last_tid.load(Ordering::SeqCst) == me && inner.count.load(Ordering::SeqCst) > 0)
@@ -820,7 +1049,7 @@ fn sem_release(inner: &Arc<SemInner>) -> Result<Object, RuntimeError> {
 /// `SemLock._get_value()` — `sem_getvalue`, raising on Darwin (which
 /// lacks it, exactly as CPython does).
 #[cfg(unix)]
-fn sem_get_value(inner: &Arc<SemInner>) -> Result<Object, RuntimeError> {
+fn sem_get_value(inner: &SemInner) -> Result<Object, RuntimeError> {
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     {
         let mut v: libc::c_int = 0;
@@ -843,7 +1072,7 @@ fn sem_get_value(inner: &Arc<SemInner>) -> Result<Object, RuntimeError> {
 /// `SemLock._is_zero()` — value == 0. Probes with a non-blocking
 /// acquire/undo on Darwin (no `sem_getvalue`).
 #[cfg(unix)]
-fn sem_is_zero(inner: &Arc<SemInner>) -> Result<Object, RuntimeError> {
+fn sem_is_zero(inner: &SemInner) -> Result<Object, RuntimeError> {
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     {
         let mut v: libc::c_int = 0;
@@ -874,7 +1103,7 @@ fn sem_unlink_py(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "sem_unlink() name must be str, got {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => return Err(type_error("sem_unlink() requires a name")),
@@ -997,7 +1226,7 @@ impl Drop for NtSemInner {
 
 #[cfg(windows)]
 thread_local! {
-    static NT_SEMLOCK_TYPE: RefCell<Option<Rc<TypeObject>>> = const { RefCell::new(None) };
+    static NT_SEMLOCK_TYPE: crate::gil::ReleaseUnderGil<RefCell<Option<Rc<TypeObject>>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
 }
 
 /// The `_multiprocessing.SemLock` type (NT arm). Built lazily so
@@ -1016,7 +1245,7 @@ fn nt_semlock_type() -> Rc<TypeObject> {
         );
         d.insert(
             DictKey(Object::from_static("__new__")),
-            nt_b_dyn("__new__", nt_semlock_new),
+            crate::stdlib::os::builtin_kw("__new__", nt_semlock_new),
         );
         d.insert(
             DictKey(Object::from_static("__init__")),
@@ -1063,7 +1292,8 @@ fn nt_sem_arg_int(args: &[Object], idx: usize, what: &str) -> Result<i64, Runtim
 /// see `reduction.py`), so `name`/`unlink` only feed the Python-level
 /// attribute and are otherwise ignored.
 #[cfg(windows)]
-fn nt_semlock_new(args: &[Object]) -> Result<Object, RuntimeError> {
+fn nt_semlock_new(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+    let args = &semlock_args(args, kwargs)?[..];
     // args[0] is the class object (SemLock); the constructor params
     // follow it.
     let kind = nt_sem_arg_int(args, 1, "kind")?;
@@ -1407,7 +1637,7 @@ fn nt_b_dyn(
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }))
 }
@@ -1653,7 +1883,7 @@ fn make_shared_memory(args: &[Object]) -> Result<Object, RuntimeError> {
         other => {
             return Err(type_error(format!(
                 "SharedMemory name must be str or None, got {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -1823,7 +2053,7 @@ fn spawn_child(args: &[Object]) -> Result<Object, RuntimeError> {
                     other => {
                         return Err(type_error(format!(
                             "_spawn_child: argv entries must be str, got {}",
-                            other.type_name()
+                            other.type_name_owned()
                         )))
                     }
                 }
@@ -2159,7 +2389,7 @@ fn b(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeError>) ->
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }))
 }
@@ -2172,7 +2402,7 @@ fn b_dyn(
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }))
 }
@@ -2186,7 +2416,7 @@ fn arg_int(args: &[Object], idx: usize, default: i64) -> Result<i64, RuntimeErro
         Some(other) => Err(type_error(format!(
             "argument {} must be int, got {}",
             idx,
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -2208,7 +2438,7 @@ fn arg_bytes_obj(o: &Object, label: &str) -> Result<Vec<u8>, RuntimeError> {
         Object::Str(s) => Ok(s.to_string().into_bytes()),
         other => Err(type_error(format!(
             "{label}: expected bytes/bytearray, got {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }

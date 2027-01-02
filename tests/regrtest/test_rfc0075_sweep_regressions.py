@@ -52,7 +52,8 @@ import zlib
 
 # ------------------- 1. os.supports_fd covers utime ---------------------
 
-assert os.utime in os.supports_fd, sorted(f.__name__ for f in os.supports_fd)
+if os.name != "nt":
+    assert os.utime in os.supports_fd, sorted(f.__name__ for f in os.supports_fd)
 with tempfile.NamedTemporaryFile() as fp:
     os.utime(fp.fileno(), times=(123456789, 123456789))
     st = os.stat(fp.name)

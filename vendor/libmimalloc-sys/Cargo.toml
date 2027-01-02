@@ -1,0 +1,35 @@
+# WeavePy's copy of `libmimalloc-sys` 0.1.49 (see README.md for what differs).
+[package]
+name        = "libmimalloc-sys"
+version     = "0.1.49"
+edition     = "2018"
+authors     = ["Octavian Oncescu <octavonce@gmail.com>"]
+description = "Sys crate wrapping the mimalloc allocator"
+license     = "MIT"
+repository  = "https://github.com/purpleprotocol/mimalloc_rust/tree/master/libmimalloc-sys"
+build       = "build.rs"
+links       = "mimalloc"
+publish     = false
+autotests   = false
+
+[lib]
+name = "libmimalloc_sys"
+path = "src/lib.rs"
+
+[features]
+arena              = []
+debug              = []
+debug_in_debug     = []
+extended           = ["cty"]
+local_dynamic_tls  = []
+no_thp             = []
+override           = []
+secure             = []
+v2                 = []
+win_direct_tls     = []
+
+[dependencies]
+cty = { version = "0.2", optional = true }
+
+[build-dependencies]
+cc = "1.2"

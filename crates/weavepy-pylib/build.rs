@@ -35,6 +35,7 @@ pub const VARARGS_C_EXPORTS: &[&str] = &[
     "PyErr_FormatV",
     "PyErr_WarnFormat",
     "PyOS_snprintf",
+    "PyOS_vsnprintf",
     "PySys_Audit",
     "PySys_FormatStderr",
     "PySys_FormatStdout",
@@ -51,6 +52,15 @@ pub const VARARGS_C_EXPORTS: &[&str] = &[
     "Py_BuildValue",
     "Py_VaBuildValue",
     "_PyErr_FormatFromCause",
+    "_PyArg_Parse_SizeT",
+    "_PyArg_ParseTuple_SizeT",
+    "_PyArg_ParseTupleAndKeywords_SizeT",
+    "_PyArg_VaParse_SizeT",
+    "_PyArg_VaParseTupleAndKeywords_SizeT",
+    "_PyObject_CallFunction_SizeT",
+    "_PyObject_CallMethod_SizeT",
+    "_Py_BuildValue_SizeT",
+    "_Py_VaBuildValue_SizeT",
 ];
 
 fn main() {

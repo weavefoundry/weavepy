@@ -73,4 +73,53 @@ assert counter.zero() == (1 << 63) - 1
 assert counter.one() == (1 << 63) + 3
 assert counter.many() == (1 << 63) + 6
 assert exercise(200) == 480400
+
+
+def drive(counter, n):
+    total = 0
+    for _ in range(n):
+        total += counter.zero()
+        total += counter.one()
+        total += counter.many()
+    return total
+
+
+for _ in range(40):
+    assert drive(Counter(), 200) == 480400
+
+# The methods' int lanes overflow inside the compiled loop's native calls.
+counter = Counter()
+counter.value = (1 << 63) - 30
+expected = 0
+v = counter.value
+for _ in range(5):
+    v += 1
+    expected += v
+    v += 4
+    expected += v
+    v += 3
+    expected += v
+assert drive(counter, 5) == expected
+assert counter.value == v
+
+
+def poke(counter, n, last):
+    t = 0
+    for i in range(n):
+        t += counter.divide(5 if i < n - 1 else last)
+    return t
+
+
+for _ in range(40):
+    assert poke(Counter(), 200, 5) == 4000
+
+# A nested native callee raises: the loop's call unwinds through it.
+counter = Counter()
+try:
+    poke(counter, 200, 0)
+except ZeroDivisionError:
+    pass
+else:
+    raise AssertionError("a nested native call must propagate its exception")
+assert counter.value == 200
 print("native call scratch: ok")

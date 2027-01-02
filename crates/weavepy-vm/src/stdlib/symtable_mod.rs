@@ -197,7 +197,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         let bf = BuiltinFn {
             name: "symtable",
             binds_instance: false,
-            call: Box::new(symtable),
+            call: crate::plain_args::call("symtable", symtable),
             call_kw: None,
         };
         d.insert(
@@ -229,7 +229,7 @@ pub fn symtable(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "symtable() argument 'filename' must be str, bytes or os.PathLike, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => return Err(type_error("symtable expected 3 arguments")),
@@ -239,7 +239,7 @@ pub fn symtable(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "symtable() argument 'compile_type' must be str, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => return Err(type_error("symtable expected 3 arguments")),
@@ -715,10 +715,10 @@ impl Builder {
                 }
             }
             S::Assign { targets, value } => {
-                self.visit_expr(value);
                 for t in targets {
                     self.bind_target(t);
                 }
+                self.visit_expr(value);
             }
             S::AugAssign { target, value, .. } => {
                 // CPython visits the augmented target as a Store (DEF_LOCAL
@@ -1467,7 +1467,7 @@ fn to_object(arena: &[Block], idx: usize) -> Object {
     }
     d.insert(
         DictKey(Object::from_static("symbols")),
-        Object::Dict(Rc::new(RefCell::new(syms))),
+        crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(syms)))),
     );
 
     let varnames = b
@@ -1486,5 +1486,5 @@ fn to_object(arena: &[Block], idx: usize) -> Object {
         Object::new_list(children),
     );
 
-    Object::Dict(Rc::new(RefCell::new(d)))
+    crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(d))))
 }

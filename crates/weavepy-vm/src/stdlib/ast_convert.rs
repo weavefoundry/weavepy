@@ -27,7 +27,7 @@ use weavepy_lexer::token::Span;
 use weavepy_parser::ast as past;
 
 use crate::error::{type_error, value_error, RuntimeError};
-use crate::object::{Object, StrKey};
+use crate::object::Object;
 use crate::types::PyInstance;
 
 /// Which root node a `compile()` mode requires.
@@ -85,7 +85,7 @@ pub fn check_ast_root(obj: &Object, mode: RootMode) -> Result<(), RuntimeError> 
             return Err(type_error(format!(
                 "expected {} node, got {}",
                 mode.expected_node(),
-                obj.type_name()
+                obj.type_name_owned()
             )))
         }
     };
@@ -177,11 +177,11 @@ impl PosCollector {
         }
         match obj {
             Object::Instance(inst) => {
-                let d = inst.dict_cell().borrow();
-                let int_of = |name: &str| -> Option<i64> {
-                    match d.get(&StrKey(name)) {
-                        Some(Object::Int(i)) => Some(*i),
-                        Some(Object::Bool(b)) => Some(i64::from(*b)),
+                let attrs = inst.attrs();
+                let int_of = |name: &'static str| -> Option<i64> {
+                    match attrs.get(name, crate::object::literal_hash(name))?? {
+                        Object::Int(i) => Some(*i),
+                        Object::Bool(b) => Some(i64::from(*b)),
                         _ => None,
                     }
                 };
@@ -193,20 +193,14 @@ impl PosCollector {
                 }
                 // Recurse into attribute values (fields hold the child
                 // nodes; unrelated attributes are harmless to scan).
-                let children: Vec<Object> = d
-                    .iter()
-                    .filter(|(_, v)| matches!(v, Object::Instance(_) | Object::List(_)))
-                    .map(|(_, v)| v.clone())
-                    .collect();
-                drop(d);
-                for child in children {
-                    self.walk(&child, depth + 1)?;
-                }
+                attrs.try_each(|child| match child {
+                    Object::Instance(_) | Object::List(_) => self.walk(child, depth + 1),
+                    _ => Ok(()),
+                })?;
             }
             Object::List(items) => {
-                let snapshot: Vec<Object> = items.borrow().clone();
-                for item in snapshot {
-                    self.walk(&item, depth + 1)?;
+                for item in items.borrow().iter() {
+                    self.walk(item, depth + 1)?;
                 }
             }
             _ => {}
@@ -283,9 +277,9 @@ impl PosMap {
 // Field access helpers
 // ---------------------------------------------------------------------------
 
-fn field(inst: &Rc<PyInstance>, name: &str) -> Option<Object> {
-    if let Some(v) = inst.dict_cell().borrow().get(&StrKey(name)) {
-        return Some(v.clone());
+fn field(inst: &Rc<PyInstance>, name: &'static str) -> Option<Object> {
+    if let Some(v) = inst.attr_get_literal(name) {
+        return Some(v);
     }
     // Class-level defaults (CPython's obj2ast reads through
     // `PyObject_GetAttr`, which sees class attributes too).
@@ -370,7 +364,7 @@ fn list_items(obj: &Object, node: &str, fieldname: &str) -> Result<Vec<Object>, 
         // CPython accepts only exact lists here.
         other => Err(type_error(format!(
             "{node} field \"{fieldname}\" must be a list, not a {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -406,7 +400,7 @@ impl Conv<'_> {
 
     /// Optional positions (keyword / alias nodes may omit them).
     fn span_opt(&self, inst: &Rc<PyInstance>, fallback: Span) -> Span {
-        let int_of = |name: &str| -> Option<i64> {
+        let int_of = |name: &'static str| -> Option<i64> {
             match field(inst, name) {
                 Some(Object::Int(i)) => Some(i),
                 _ => None,
@@ -464,7 +458,12 @@ impl Conv<'_> {
         Ok(self.opt_expr(obj)?.map(Box::new))
     }
 
-    fn req(&self, inst: &Rc<PyInstance>, name: &str, node: &str) -> Result<Object, RuntimeError> {
+    fn req(
+        &self,
+        inst: &Rc<PyInstance>,
+        name: &'static str,
+        node: &str,
+    ) -> Result<Object, RuntimeError> {
         field(inst, name).ok_or_else(|| missing_field(name, node))
     }
 
@@ -475,7 +474,7 @@ impl Conv<'_> {
     fn req_node(
         &self,
         inst: &Rc<PyInstance>,
-        name: &str,
+        name: &'static str,
         node: &str,
     ) -> Result<Object, RuntimeError> {
         match field(inst, name) {
@@ -896,15 +895,16 @@ impl Conv<'_> {
 
     fn arguments(&mut self, obj: &Object) -> Result<past::Arguments, RuntimeError> {
         let (inst, _name) = node_name(obj, "arguments")?;
-        let args_of = |conv: &mut Self, fieldname: &str| -> Result<Vec<past::Arg>, RuntimeError> {
-            match field(&inst, fieldname) {
-                None | Some(Object::None) => Ok(Vec::new()),
-                Some(v) => list_items(&v, "arguments", fieldname)?
-                    .iter()
-                    .map(|a| conv.arg(a))
-                    .collect(),
-            }
-        };
+        let args_of =
+            |conv: &mut Self, fieldname: &'static str| -> Result<Vec<past::Arg>, RuntimeError> {
+                match field(&inst, fieldname) {
+                    None | Some(Object::None) => Ok(Vec::new()),
+                    Some(v) => list_items(&v, "arguments", fieldname)?
+                        .iter()
+                        .map(|a| conv.arg(a))
+                        .collect(),
+                }
+            };
         let posonlyargs = args_of(self, "posonlyargs")?;
         let args = args_of(self, "args")?;
         let kwonlyargs = args_of(self, "kwonlyargs")?;
@@ -1326,7 +1326,7 @@ fn constant_value(obj: &Object) -> Result<past::Constant, RuntimeError> {
                 // CPython's validate_constant raises TypeError here.
                 return Err(type_error(format!(
                     "got an invalid type in Constant: {}",
-                    other.type_name()
+                    other.type_name_owned()
                 )));
             }
         }

@@ -529,7 +529,11 @@ def _urlsplit(url, scheme=None, allow_fragments=True):
         url, fragment = url.split('#', 1)
     if '?' in url:
         url, query = url.split('?', 1)
-    _checknetloc(netloc)
+    # (An ASCII netloc has nothing to check, so the check isn't called:
+    # its loop never runs, which leaves it interpreted for thousands of
+    # calls before the frame JIT takes it.)
+    if netloc and not netloc.isascii():
+        _checknetloc(netloc)
     return (scheme, netloc, url, query, fragment)
 
 def urlunparse(components):

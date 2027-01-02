@@ -58,6 +58,10 @@ pub struct BuiltinTypes {
     pub map_: Rc<TypeObject>,
     pub filter_: Rc<TypeObject>,
     pub zip_: Rc<TypeObject>,
+    /// `callable_iterator`, the type of `iter(callable, sentinel)`: no
+    /// constructor of its own, its instances native adapters (see
+    /// `crate::seqiter`).
+    pub callable_iterator_: Rc<TypeObject>,
     pub none_type: Rc<TypeObject>,
     pub ellipsis_: Rc<TypeObject>,
     pub not_implemented_type_: Rc<TypeObject>,
@@ -219,6 +223,11 @@ impl BuiltinTypes {
             TypeObject::new_exception(name, base).expect("built-in exception must linearise")
         };
         let object_ = mk("object", vec![]);
+        // `object()`: a bare instance (as `b_object` builds it).
+        object_.pure_new.set(Some(|cls, args| {
+            args.is_empty()
+                .then(|| Object::Instance(Rc::new(crate::types::PyInstance::new(cls.clone()))))
+        }));
         // `object()` instances carry no `__dict__` (tp_dictoffset 0 in
         // CPython): attribute writes on a plain object raise
         // AttributeError, and weak references to one are refused.
@@ -250,6 +259,22 @@ impl BuiltinTypes {
         let float_ = mk("float", vec![object_.clone()]);
         let bool_ = mk("bool", vec![int_.clone()]);
         let complex_ = mk("complex", vec![object_.clone()]);
+        // `complex()`, `complex(x)` and `complex(x, y)` of plain numbers.
+        complex_.pure_new.set(Some(|_, args| {
+            let num = |o: &Object| match o {
+                Object::Int(i) => Some(*i as f64),
+                Object::Float(f) => Some(*f),
+                Object::Bool(b) => Some(f64::from(u8::from(*b))),
+                _ => None,
+            };
+            let (re, im) = match args {
+                [] => (0.0, 0.0),
+                [a] => (num(a)?, 0.0),
+                [a, b] => (num(a)?, num(b)?),
+                _ => return None,
+            };
+            Some(Object::new_complex(re, im))
+        }));
         let str_ = mk("str", vec![object_.clone()]);
         let bytes_ = mk("bytes", vec![object_.clone()]);
         let bytearray_ = mk("bytearray", vec![object_.clone()]);
@@ -259,9 +284,44 @@ impl BuiltinTypes {
         let set_ = mk("set", vec![object_.clone()]);
         let frozenset_ = mk("frozenset", vec![object_.clone()]);
         let range_ = mk("range", vec![object_.clone()]);
+        // `range(...)` of machine ints (a step not zero), which runs no
+        // code and can't fail.
+        range_.pure_new.set(Some(|_, args| {
+            let small = |o: &Object| match o {
+                Object::Int(i) => Some(i128::from(*i)),
+                _ => None,
+            };
+            let (a, b, c) = match args {
+                [b] => (0, small(b)?, 1),
+                [a, b] => (small(a)?, small(b)?, 1),
+                [a, b, c] => (small(a)?, small(b)?, small(c).filter(|&c| c != 0)?),
+                _ => return None,
+            };
+            Some(Object::Range(Rc::new(crate::object::Range::new(a, b, c))))
+        }));
         let slice_ = mk("slice", vec![object_.clone()]);
         let memoryview_ = mk("memoryview", vec![object_.clone()]);
+        // `memoryview(b)` of a `bytes` or `bytearray`.
+        memoryview_.pure_new.set(Some(|_, args| match args {
+            [Object::Bytes(_) | Object::ByteArray(_)] => crate::builtins::b_memoryview(args).ok(),
+            [Object::MemoryView(mv)] if !mv.released.get() && !mv.restricted.get() => {
+                crate::builtins::b_memoryview(args).ok()
+            }
+            // (An `array`'s, in its items' format.)
+            [a @ Object::Instance(_)] => {
+                let view = Object::MemoryView(Rc::new(crate::stdlib::struct_mod::array_view(a)?));
+                crate::gc_trace::track_memoryview_exporter(&view, a);
+                Some(view)
+            }
+            _ => None,
+        }));
         let mappingproxy_ = mk("mappingproxy", vec![object_.clone()]);
+        // `MappingProxyType(d)` of an exact dict (an enum's `__members__`):
+        // the view, as `proxy_new` below makes it.
+        mappingproxy_.pure_new.set(Some(|_, args| match args {
+            [Object::Dict(d)] => Some(Object::MappingProxy(d.clone())),
+            _ => None,
+        }));
         // `types.MappingProxyType(mapping)` is a live read-only *view*:
         // wrapping a dict shares the underlying storage (CPython's
         // `mappingproxy_new`; enum's `__members__` builds one per access).
@@ -291,13 +351,13 @@ impl BuiltinTypes {
                         } else {
                             Err(crate::error::type_error(format!(
                                 "mappingproxy() argument must be a mapping, not {}",
-                                inst.type_name()
+                                inst.type_name_owned()
                             )))
                         }
                     }
                     Some(other) => Err(crate::error::type_error(format!(
                         "mappingproxy() argument must be a mapping, not {}",
-                        other.type_name()
+                        other.type_name_owned()
                     ))),
                     None => Err(crate::error::type_error(
                         "mappingproxy() missing required argument 'mapping' (pos 1)",
@@ -309,7 +369,7 @@ impl BuiltinTypes {
                 Object::Builtin(Rc::new(BuiltinFn {
                     name: "__new__",
                     binds_instance: false,
-                    call: Box::new(proxy_new),
+                    call: crate::plain_args::call("__new__", proxy_new),
                     call_kw: None,
                 })),
             );
@@ -380,6 +440,7 @@ impl BuiltinTypes {
         let map_ = mk("map", vec![object_.clone()]);
         let filter_ = mk("filter", vec![object_.clone()]);
         let zip_ = mk("zip", vec![object_.clone()]);
+        let callable_iterator_ = mk("callable_iterator", vec![object_.clone()]);
         let none_type = mk("NoneType", vec![object_.clone()]);
         let ellipsis_ = mk("ellipsis", vec![object_.clone()]);
         let not_implemented_type_ = mk("NotImplementedType", vec![object_.clone()]);
@@ -485,7 +546,7 @@ impl BuiltinTypes {
                         if !matches!(k.0, Object::Str(_) | Object::WStr(_)) {
                             return Err(crate::error::type_error(format!(
                                 "attribute name must be string, not '{}'",
-                                k.0.type_name()
+                                k.0.type_name_owned()
                             )));
                         }
                     }
@@ -517,8 +578,8 @@ impl BuiltinTypes {
                 Object::Builtin(Rc::new(BuiltinFn {
                     name: "__new__",
                     binds_instance: false,
-                    call: Box::new(move |args| build_ns(args, &[])),
-                    call_kw: Some(Box::new(build_ns)),
+                    call: crate::plain_args::call("__new__", move |args| build_ns(args, &[])),
+                    call_kw: Some(crate::plain_args::call_kw("__new__", build_ns)),
                 })),
             );
             // CPython tp_name is "types.SimpleNamespace"; pickle's
@@ -536,7 +597,7 @@ impl BuiltinTypes {
                 Object::Builtin(Rc::new(BuiltinFn {
                     name: "__reduce__",
                     binds_instance: true,
-                    call: Box::new(crate::builtins::namespace_reduce),
+                    call: crate::plain_args::call("__reduce__", crate::builtins::namespace_reduce),
                     call_kw: None,
                 })),
             );
@@ -545,7 +606,10 @@ impl BuiltinTypes {
                 Object::Builtin(Rc::new(BuiltinFn {
                     name: "__reduce_ex__",
                     binds_instance: true,
-                    call: Box::new(crate::builtins::namespace_reduce),
+                    call: crate::plain_args::call(
+                        "__reduce_ex__",
+                        crate::builtins::namespace_reduce,
+                    ),
                     call_kw: None,
                 })),
             );
@@ -587,7 +651,7 @@ impl BuiltinTypes {
                 crate::object::BuiltinFn {
                     name: "__class_getitem__",
                     binds_instance: true,
-                    call: Box::new(crate::union_class_getitem),
+                    call: crate::plain_args::call("__class_getitem__", crate::union_class_getitem),
                     call_kw: None,
                 },
             )))),
@@ -961,6 +1025,37 @@ impl BuiltinTypes {
             }
         }
 
+        // The builtin types `seqiter::builtin_ctor_arms` builds for some
+        // arguments, and the lazy adapters: their constructors' pure halves
+        // (any other builtin type's call skips them at a load).
+        for ty in [
+            &bool_,
+            &bytearray_,
+            &bytes_,
+            &dict_,
+            &enumerate_,
+            &float_,
+            &frozenset_,
+            &int_,
+            &list_,
+            &method_,
+            &reversed_,
+            &set_,
+            &slice_,
+            &str_,
+            &super_,
+            &tuple_,
+            &type_,
+        ] {
+            ty.pure_new.set(Some(crate::seqiter::builtin_ctor_arms));
+        }
+        for ty in [&map_, &filter_, &zip_] {
+            ty.pure_new.set(Some(crate::seqiter::seq_ctor_pure));
+        }
+        property_.pure_new.set(Some(crate::builtins::property_pure));
+        for ty in [&staticmethod_, &classmethod_] {
+            ty.pure_new.set(Some(crate::builtins::method_wrapper_pure));
+        }
         let bt = BuiltinTypes {
             object_: object_.clone(),
             type_: type_.clone(),
@@ -992,6 +1087,7 @@ impl BuiltinTypes {
             map_,
             filter_,
             zip_,
+            callable_iterator_,
             none_type,
             ellipsis_,
             not_implemented_type_,
@@ -1119,6 +1215,7 @@ impl BuiltinTypes {
         // the final, fully-populated descriptor type dicts.
         install_builtin_descriptor_get(&bt.method_descriptor_);
         install_builtin_descriptor_get(&bt.wrapper_descriptor_);
+        install_getset_get(&bt.getset_descriptor_);
         crate::seqiter::install(&bt);
         install_classmethod_descriptor_get(&bt.classmethod_descriptor_);
         // NOT on `builtin_function_or_method`: CPython's PyCFunction type
@@ -1184,6 +1281,8 @@ impl BuiltinTypes {
             // in Python 3 (`IOError is OSError`), kept as builtin aliases.
             pair!(os_error, "IOError"),
             pair!(os_error, "EnvironmentError"),
+            #[cfg(windows)]
+            pair!(os_error, "WindowsError"),
             pair!(overflow_error, "OverflowError"),
             pair!(floating_point_error, "FloatingPointError"),
             pair!(runtime_error, "RuntimeError"),
@@ -1290,6 +1389,8 @@ impl BuiltinTypes {
             "NameError" => Some(self.name_error.clone()),
             "NotImplementedError" => Some(self.not_implemented_error.clone()),
             "OSError" | "IOError" | "EnvironmentError" => Some(self.os_error.clone()),
+            #[cfg(windows)]
+            "WindowsError" => Some(self.os_error.clone()),
             "OverflowError" => Some(self.overflow_error.clone()),
             "FloatingPointError" => Some(self.floating_point_error.clone()),
             "RuntimeError" => Some(self.runtime_error.clone()),
@@ -1354,10 +1455,8 @@ impl BuiltinTypes {
 thread_local! {
     // The registry handles are local to this thread; only the referenced
     // type objects are shared. Borrowing a handle needs no object lock.
-    static BUILTIN_TYPES: std::cell::RefCell<Option<Rc<BuiltinTypes>>> =
-        const { std::cell::RefCell::new(None) };
-    static PROPERTY_CLASS: std::cell::RefCell<Option<Rc<TypeObject>>> =
-        const { std::cell::RefCell::new(None) };
+    static BUILTIN_TYPES: crate::gil::ReleaseUnderGil<std::cell::RefCell<Option<Rc<BuiltinTypes>>>> = const { crate::gil::ReleaseUnderGil::new(std::cell::RefCell::new(None)) };
+    static PROPERTY_CLASS: crate::gil::ReleaseUnderGil<std::cell::RefCell<Option<Rc<TypeObject>>>> = const { crate::gil::ReleaseUnderGil::new(std::cell::RefCell::new(None)) };
     /// The adopted registry behind [`builtin_types`]'s fast path.
     static BUILTIN_TYPES_PTR: std::cell::Cell<*const BuiltinTypes> =
         const { std::cell::Cell::new(std::ptr::null()) };
@@ -1660,7 +1759,7 @@ pub fn make_unicode_decode_error(
         .unwrap_or_else(|| bt.value_error.clone());
     let inst = PyInstance::new(class);
     let enc = Object::from_str(encoding);
-    let obj = Object::new_bytes(object.to_vec());
+    let obj = Object::new_bytes(object);
     let start_o = Object::Int(start as i64);
     let end_o = Object::Int(end as i64);
     let reason_o = Object::from_str(reason);
@@ -1725,6 +1824,77 @@ fn any_elements(obj: &Object) -> Option<Vec<Object>> {
     concrete_elements(obj).or_else(|| elements_via_interp(obj))
 }
 
+/// What `object.__new__` asks of a user class's bases, from one walk of its
+/// MRO: the position in `kinds` (see [`native_seed_for_new`]) of the value or
+/// container type it derives from, and whether it derives from `module`,
+/// `type` or `types.GenericAlias`. Memoized by the class's version, which is
+/// unique across classes and moves with any reshaping of its MRO.
+#[derive(Clone, Copy)]
+struct BaseFacts {
+    seed: Option<usize>,
+    module: bool,
+    type_: bool,
+    alias: bool,
+}
+
+fn base_facts(cls: &Rc<TypeObject>, kinds: &[&Rc<TypeObject>; 11]) -> BaseFacts {
+    thread_local! {
+        static SEEN: [std::cell::Cell<(u64, u8)>; 64] =
+            const { [const { std::cell::Cell::new((0, 0)) }; 64] };
+    }
+    const NONE: u8 = 0x0f;
+    let ver = cls.attr_version.get();
+    let slot = (ver as usize ^ (ver >> 6) as usize) & 63;
+    let unpack = |tag: u8| BaseFacts {
+        seed: (tag & NONE != NONE).then_some(usize::from(tag & NONE)),
+        module: tag & 0x10 != 0,
+        type_: tag & 0x20 != 0,
+        alias: tag & 0x40 != 0,
+    };
+    let memo = SEEN.with(|s| s[slot].get());
+    if ver != 0 && memo.0 == ver {
+        return unpack(memo.1);
+    }
+    let bt = builtin_types();
+    let mut tag = NONE;
+    for t in cls.mro.borrow().iter().skip(1) {
+        if tag & NONE == NONE {
+            if let Some(i) = kinds.iter().position(|k| Rc::ptr_eq(t, k)) {
+                tag = (tag & !NONE) | i as u8;
+            }
+        }
+        if Rc::ptr_eq(t, &bt.module_) {
+            tag |= 0x10;
+        } else if Rc::ptr_eq(t, &bt.type_) {
+            tag |= 0x20;
+        } else if Rc::ptr_eq(t, &bt.generic_alias_) {
+            tag |= 0x40;
+        }
+    }
+    if ver != 0 {
+        SEEN.with(|s| s[slot].set((ver, tag)));
+    }
+    unpack(tag)
+}
+
+/// The value or container kinds [`native_seed_for_new`] seeds, in the order
+/// [`BaseFacts::seed`] numbers them.
+fn seed_kinds(bt: &BuiltinTypes) -> [&Rc<TypeObject>; 11] {
+    [
+        &bt.int_,
+        &bt.float_,
+        &bt.complex_,
+        &bt.str_,
+        &bt.bytearray_,
+        &bt.bytes_,
+        &bt.tuple_,
+        &bt.frozenset_,
+        &bt.list_,
+        &bt.set_,
+        &bt.dict_,
+    ]
+}
+
 /// Build the native payload `object.__new__(cls, value?)` should stash
 /// on an instance of a value/container built-in subclass, or `None` for
 /// an ordinary `object` subclass. Mutable containers (`list`/`dict`/
@@ -1737,7 +1907,14 @@ fn native_seed_for_new(cls: &Rc<TypeObject>, value: Option<&Object>) -> Option<O
         return None;
     }
     let bt = builtin_types();
-    let is_strict = |base: &Rc<TypeObject>| cls.is_subclass_of(base) && !Rc::ptr_eq(cls, base);
+    // The one value or container type among these the class derives from
+    // (no class derives from two: their layouts conflict), found in one
+    // walk of its MRO instead of a subclass test per kind.
+    let kinds = seed_kinds(bt);
+    let found = base_facts(cls, &kinds).seed;
+    let is_strict = |base: &Rc<TypeObject>| {
+        found.is_some_and(|i| Rc::ptr_eq(kinds[i], base)) && !Rc::ptr_eq(cls, base)
+    };
     if is_strict(&bt.int_) {
         return Some(match value {
             None => Object::Int(0),
@@ -1812,7 +1989,9 @@ fn native_seed_for_new(cls: &Rc<TypeObject>, value: Option<&Object>) -> Option<O
         return Some(Object::new_set_from(Vec::<Object>::new()));
     }
     if is_strict(&bt.dict_) {
-        return Some(Object::Dict(Rc::new(RefCell::new(DictData::default()))));
+        return Some(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+            DictData::default(),
+        )))));
     }
     None
 }
@@ -1826,12 +2005,11 @@ pub(crate) fn object_new(args: &[Object]) -> Result<Object, RuntimeError> {
     use crate::types::PyInstance;
     let cls = match args.first() {
         Some(Object::Type(t)) => t.clone(),
-        _ => {
-            return Err(crate::error::type_error(
-                "object.__new__(): first arg must be a class".to_owned(),
-            ))
-        }
+        _ => new_wrapper_class(&builtin_types().object_, args)?.clone(),
     };
+    if args.len() > 1 && Rc::ptr_eq(&cls, &builtin_types().object_) {
+        return Err(crate::error::type_error("object() takes no arguments"));
+    }
     // `object.__new__(cls)` of a class its memoized construction plan
     // proved plain: the allocation every check below would reach.
     if args.len() == 1 {
@@ -1839,7 +2017,7 @@ pub(crate) fn object_new(args: &[Object]) -> Result<Object, RuntimeError> {
             .instance_plan
             .borrow()
             .as_ref()
-            .is_some_and(|(v, plan)| *v == cls.attr_version.get() && plan.object_new_plain);
+            .is_some_and(|(v, plan)| *v == cls.attr_version.peek() && plan.object_new_plain);
         if plain {
             return Ok(plain_instance(cls));
         }
@@ -1848,7 +2026,7 @@ pub(crate) fn object_new(args: &[Object]) -> Result<Object, RuntimeError> {
     // `.args` but never runs `__init__` (CPython `BaseException_new`).
     // `UnicodeDecodeError.__new__(UnicodeDecodeError)` must succeed
     // with zero constructor arguments.
-    if cls.mro.borrow().iter().any(|t| t.name == "BaseException") {
+    if cls.flags.is_exception && cls.mro.borrow().iter().any(|t| t.name == "BaseException") {
         let new_args = if args.len() > 1 { &args[1..] } else { &[][..] };
         if let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() {
             // SAFETY: published by an enclosing VM frame still live on
@@ -1859,7 +2037,7 @@ pub(crate) fn object_new(args: &[Object]) -> Result<Object, RuntimeError> {
         let inst = Rc::new(PyInstance::new(cls));
         inst.dict_cell().borrow_mut().insert(
             DictKey(Object::from_static("args")),
-            Object::new_tuple(new_args.to_vec()),
+            Object::tuple_from_slice(new_args),
         );
         let obj = Object::Instance(inst);
         crate::gc_trace::track(&obj);
@@ -1872,7 +2050,8 @@ pub(crate) fn object_new(args: &[Object]) -> Result<Object, RuntimeError> {
     // `module.__new__(module)` allocates an *uninitialized* module —
     // empty dict, no `__name__` — exactly CPython's `module_new` (the
     // name/doc seeding lives in `module.__init__` only).
-    if cls.is_subclass_of(&builtin_types().module_) {
+    let facts = base_facts(&cls, &seed_kinds(builtin_types()));
+    if facts.module || Rc::ptr_eq(&cls, &builtin_types().module_) {
         let inst = Object::Instance(Rc::new(PyInstance::new(cls)));
         crate::gc_trace::track(&inst);
         return Ok(inst);
@@ -1882,7 +2061,7 @@ pub(crate) fn object_new(args: &[Object]) -> Result<Object, RuntimeError> {
     // intercepted upstream (the 4-arg `__new__` route / `Meta(name,
     // bases, ns)`), so e.g. `type(typing.Any)()` must raise like
     // CPython's `type_new` ("takes exactly 3 arguments (0 given)").
-    if cls.is_subclass_of(&builtin_types().type_) && args.len() != 4 {
+    if (facts.type_ || Rc::ptr_eq(&cls, &builtin_types().type_)) && args.len() != 4 {
         return Err(crate::error::type_error(format!(
             "type.__new__() takes exactly 3 arguments ({} given)",
             args.len() - 1
@@ -1906,11 +2085,7 @@ pub(crate) fn object_new(args: &[Object]) -> Result<Object, RuntimeError> {
     // duck-typed generic alias. (numpy's `_array_like` builds
     // `collections.abc.Callable[..., Any]` exactly this way during import.)
     {
-        let bt = builtin_types();
-        if args.len() == 3
-            && !Rc::ptr_eq(&cls, &bt.generic_alias_)
-            && cls.is_subclass_of(&bt.generic_alias_)
-        {
+        if args.len() == 3 && facts.alias {
             let alias = crate::make_generic_alias_public(args[1].clone(), args[2].clone());
             // CPython `ga_new` allocates through `cls`, so the instance
             // reports the subclass as its type (test_dataclasses
@@ -1940,52 +2115,49 @@ pub(crate) fn object_new(args: &[Object]) -> Result<Object, RuntimeError> {
             )));
         }
     }
-    // `str.__new__(cls, value[, encoding[, errors]])` on a subclass
-    // converts exactly like `str(value, …)` (CPython `unicode_new` calls
-    // `unicode_new_impl` then re-wraps in the subclass) — a non-str seed
-    // (`str.__new__(IntSeeded, 1)` from a mixed-in enum's
-    // `_new_member_`) must yield `'1'`, and bad `encoding`/`errors`
-    // arguments must raise str()'s own TypeError.
-    {
+    // A value type's `__new__(cls, value, ...)` on a subclass converts
+    // exactly like `T(value, ...)` and re-wraps the result (CPython's
+    // `long_subtype_new` and the others): only a value that is one already
+    // seeds the payload as it is. `str.__new__(IntSeeded, 1)`, a mixed-in
+    // enum's `_new_member_`, must yield `'1'`, `float.__new__(F, "1.5")` 1.5,
+    // and a value the constructor refuses its own error.
+    if args.len() > 1 && !cls.flags.is_builtin {
         let bt = builtin_types();
-        if cls.is_subclass_of(&bt.str_) && !Rc::ptr_eq(&cls, &bt.str_) && args.len() > 1 {
-            let needs_convert = args.len() > 2 || !matches!(args[1], Object::Str(_));
-            if needs_convert {
-                if let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() {
-                    // SAFETY: published by an enclosing VM frame still live
-                    // on this thread; the GIL keeps the access exclusive.
-                    let interp = unsafe { &mut *ptr };
-                    let s = interp.type_call_default(&bt.str_, &args[1..], &[])?;
-                    let inst = Object::Instance(Rc::new(PyInstance::with_native(cls.clone(), s)));
-                    crate::gc_trace::track(&inst);
-                    return Ok(inst);
-                }
-            }
-        }
-    }
-    // `int.__new__(cls, value[, base])` on a subclass converts exactly like
-    // `int(value[, base])` (CPython `long_new` builds the int, then
-    // `long_subtype_new` re-wraps it): pickletester's ComplexNewObj seeds
-    // from `('FACE', 16)` via `__getnewargs__`, and a str/bytes/float seed
-    // must coerce through the real constructor rather than default to 0.
-    {
-        let bt = builtin_types();
-        if cls.is_subclass_of(&bt.int_) && !Rc::ptr_eq(&cls, &bt.int_) && args.len() > 1 {
-            let needs_convert = args.len() > 2
-                || matches!(
-                    args[1],
-                    Object::Str(_) | Object::Bytes(_) | Object::ByteArray(_) | Object::Float(_)
-                );
-            if needs_convert {
-                if let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() {
-                    // SAFETY: published by an enclosing VM frame still live
-                    // on this thread; the GIL keeps the access exclusive.
-                    let interp = unsafe { &mut *ptr };
-                    let v = interp.type_call_default(&bt.int_, &args[1..], &[])?;
-                    let inst = Object::Instance(Rc::new(PyInstance::with_native(cls.clone(), v)));
-                    crate::gc_trace::track(&inst);
-                    return Ok(inst);
-                }
+        let kinds = seed_kinds(bt);
+        let base = facts.seed.map(|i| kinds[i]);
+        let is = |ty: &Rc<TypeObject>| base.is_some_and(|base| Rc::ptr_eq(base, ty));
+        let ready = args.len() == 2
+            && match &args[1] {
+                Object::Int(_) | Object::Long(_) | Object::Bool(_) => is(&bt.int_),
+                Object::Str(_) => is(&bt.str_),
+                Object::Float(_) => is(&bt.float_),
+                Object::Complex(_) => is(&bt.complex_),
+                Object::Bytes(_) => is(&bt.bytes_),
+                Object::Tuple(_) | Object::List(_) => is(&bt.tuple_),
+                Object::FrozenSet(_) => is(&bt.frozenset_),
+                _ => false,
+            };
+        let value_type = [
+            &bt.int_,
+            &bt.str_,
+            &bt.float_,
+            &bt.complex_,
+            &bt.bytes_,
+            &bt.tuple_,
+            &bt.frozenset_,
+        ]
+        .into_iter()
+        .any(is);
+        if value_type && !ready {
+            if let (Some(base), Some(ptr)) = (base, crate::vm_singletons::current_interpreter_ptr())
+            {
+                // SAFETY: published by an enclosing VM frame still live
+                // on this thread; the GIL keeps the access exclusive.
+                let interp = unsafe { &mut *ptr };
+                let value = interp.type_call_default(base, &args[1..], &[])?;
+                let inst = Object::Instance(Rc::new(PyInstance::with_native(cls, value)));
+                crate::gc_trace::track(&inst);
+                return Ok(inst);
             }
         }
     }
@@ -2052,27 +2224,19 @@ pub(crate) fn overrides_dunder_new(cls: &Rc<TypeObject>) -> bool {
 
 /// Does `cls` (or a non-`object` base) define a *user* `__init__`?
 pub(crate) fn overrides_dunder_init(cls: &Rc<TypeObject>) -> bool {
-    for ty in cls.mro.borrow().iter() {
-        if let Some(init) = ty
-            .dict
-            .borrow()
-            .get(&DictKey(Object::from_static("__init__")))
-        {
-            // Surface-only default-`__init__` mirrors (RFC 0056 WS4)
-            // are not overrides.
-            if crate::descr_registry::is_surface_only(init) {
-                continue;
-            }
-            // `object.__init__` itself stored on a subclass (`typing`'s
-            // protocol init does `cls.__init__ = object.__init__`) leaves
-            // CPython's `tp_init` at `object_init`: not an override.
-            if matches!(init, Object::Builtin(b) if crate::is_object_init(b)) {
-                return false;
-            }
-            return ty.name != "object";
-        }
+    // (Through the class's type cache: the first `__init__` along the MRO,
+    // past the surface-only default mirrors of RFC 0056 WS4, which aren't
+    // overrides.)
+    let Some((init, owner)) = cls.lookup_with_owner("__init__") else {
+        return false;
+    };
+    // `object.__init__` itself stored on a subclass (`typing`'s protocol
+    // init does `cls.__init__ = object.__init__`) leaves CPython's
+    // `tp_init` at `object_init`: not an override.
+    if matches!(&init, Object::Builtin(b) if crate::is_object_init(b)) {
+        return false;
     }
-    false
+    owner.name != "object"
 }
 
 /// A fresh `Object::Builtin("__new__")` wrapping [`object_new`]. Each
@@ -2091,7 +2255,10 @@ fn make_default_new() -> Object {
     let obj = Object::Builtin(Rc::new(BuiltinFn {
         name: "__new__",
         binds_instance: false,
-        call: Box::new(object_new),
+        call: Box::new(|args| {
+            new_wrapper_class(&builtin_types().object_, args)?;
+            object_new(args)
+        }),
         // CPython's `object.__new__(cls, *args, **kwargs)` ignores excess
         // arguments when `cls` overrides `__init__` but not `__new__`
         // (`tp_new_wrapper` → `excess_args` rules): `Future.__new__(Future,
@@ -2180,7 +2347,7 @@ fn install_gen_name_getsets(ty: &Rc<TypeObject>, kind: &'static str) {
                 Object::Builtin(Rc::new(BuiltinFn {
                     name: attr,
                     binds_instance: true,
-                    call: Box::new(f),
+                    call: crate::plain_args::call(attr, f),
                     call_kw: None,
                 })),
                 Object::None,
@@ -2229,7 +2396,7 @@ fn install_frame_getsets(frame_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "f_locals",
             binds_instance: true,
-            call: Box::new(get_f_locals),
+            call: crate::plain_args::call("f_locals", get_f_locals),
             call_kw: None,
         })),
         Object::None,
@@ -2304,7 +2471,7 @@ fn install_function_methods(function_: &Rc<TypeObject>) {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: attr,
                 binds_instance: true,
-                call: Box::new(f),
+                call: crate::plain_args::call(attr, f),
                 call_kw: None,
             })),
             Object::None,
@@ -2319,15 +2486,101 @@ fn install_function_methods(function_: &Rc<TypeObject>) {
     }
 }
 
+/// The receiver of a class's `__dict__` or `__weakref__` getset, checked to
+/// be a real instance of the class that has it (CPython's `descr_check`).
+fn instance_getset_receiver<'a>(
+    slot: &crate::object::SlotDescriptor,
+    obj: &'a Object,
+) -> Result<&'a Rc<crate::types::PyInstance>, RuntimeError> {
+    if let Object::Instance(inst) = obj {
+        let owner = slot.objclass.borrow().as_ref().and_then(|w| w.upgrade());
+        if owner.is_some_and(|t| inst.cls_raw().is_subclass_of(&t)) {
+            return Ok(inst);
+        }
+    }
+    Err(crate::error::type_error(format!(
+        "descriptor '{}' for '{}' objects doesn't apply to a '{}' object",
+        slot.name,
+        slot.class_name,
+        crate::builtins::class_of(obj).name
+    )))
+}
+
+/// `getset_descriptor.__get__` of a class's `__dict__` or `__weakref__`
+/// (`B.__dict__['__dict__'].__get__(self)`, the recipe of a class that
+/// defines a `__dict__` of its own), and of any other getset.
+fn getset_get(args: &[Object]) -> Result<Object, RuntimeError> {
+    let obj = args.get(1).unwrap_or(&Object::None);
+    let slot = match args.first() {
+        Some(Object::SlotDescriptor(slot)) => slot,
+        Some(Object::Property(_)) => return crate::builtins::property_dunder_get(args),
+        _ => return crate::builtins::builtin_descriptor_get(args),
+    };
+    if matches!(obj, Object::None) {
+        if matches!(args.get(2), None | Some(Object::None)) {
+            return Err(crate::error::type_error("__get__(None, None) is invalid"));
+        }
+        return Ok(args[0].clone());
+    }
+    let inst = instance_getset_receiver(slot, obj)?;
+    if slot.name == "__weakref__" {
+        return Ok(crate::stdlib::weakref_real::basic_ref_for(obj).unwrap_or(Object::None));
+    }
+    // (A dict subclass after `self.__dict__ = self`.)
+    if inst.dict_is_own_payload() {
+        return Ok(obj.clone());
+    }
+    Ok(Object::Dict(inst.dict_shared()))
+}
+
+/// `getset_descriptor.__set__` (`args` the instance and the value) or
+/// `__delete__` (the instance alone) of a class's `__dict__` or
+/// `__weakref__`.
+pub(crate) fn instance_getset_store(
+    slot: &crate::object::SlotDescriptor,
+    args: &[Object],
+) -> Result<Object, RuntimeError> {
+    let obj = args
+        .first()
+        .ok_or_else(|| crate::error::type_error("__set__ expected 2 arguments, got 0"))?;
+    let inst = instance_getset_receiver(slot, obj)?;
+    let vm = crate::vm_singletons::current_interpreter_ptr();
+    let (true, Some(vm)) = (slot.name == "__dict__", vm) else {
+        return Err(crate::error::attribute_error(format!(
+            "attribute '{}' of '{}' objects is not writable",
+            slot.name, slot.class_name
+        )));
+    };
+    // SAFETY: builtins run on the interpreter thread that owns the pointer,
+    // under the GIL.
+    let vm = unsafe { &mut *vm };
+    match args.get(1) {
+        Some(value) => vm.generic_setattr_instance(inst, obj, "__dict__", value.clone())?,
+        None => vm.generic_delattr_instance(inst, obj, "__dict__")?,
+    }
+    Ok(Object::None)
+}
+
 /// Expose `__get__` on a native-callable *type* dict (see
 /// `install_function_methods`; this is the `builtin_function_or_method`
 /// / descriptor analogue, backed by `builtin_descriptor_get`).
 fn install_builtin_descriptor_get(ty: &Rc<TypeObject>) {
+    install_get(ty, crate::builtins::builtin_descriptor_get);
+}
+
+/// [`install_builtin_descriptor_get`] of the getset type, whose instances
+/// are properties underneath but for a class's `__dict__` and
+/// `__weakref__`.
+fn install_getset_get(ty: &Rc<TypeObject>) {
+    install_get(ty, getset_get);
+}
+
+fn install_get(ty: &Rc<TypeObject>, get: fn(&[Object]) -> Result<Object, RuntimeError>) {
     use crate::object::BuiltinFn;
     let get = Object::Builtin(Rc::new(BuiltinFn {
         name: "__get__",
         binds_instance: true,
-        call: Box::new(crate::builtins::builtin_descriptor_get),
+        call: crate::plain_args::call("__get__", get),
         call_kw: None,
     }));
     crate::descr_registry::register(
@@ -2374,7 +2627,7 @@ fn install_classmethod_descriptor_get(ty: &Rc<TypeObject>) {
     let get = Object::Builtin(Rc::new(BuiltinFn {
         name: "__get__",
         binds_instance: true,
-        call: Box::new(cmd_get),
+        call: crate::plain_args::call("__get__", cmd_get),
         call_kw: None,
     }));
     crate::descr_registry::register(
@@ -2430,7 +2683,7 @@ fn install_member_descriptor_methods(member_: &Rc<TypeObject>) {
             "descriptor '{}' for '{}' objects doesn't apply to a '{}' object",
             slot.name,
             slot.class_name,
-            obj.type_name()
+            crate::builtins::class_of(obj).name
         )))
     }
     fn member_get(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -2461,11 +2714,7 @@ fn install_member_descriptor_methods(member_: &Rc<TypeObject>) {
         let (slot, obj) = slot_and_receiver(args, "__delete__")?;
         let inst = check_receiver(slot, obj)?;
         if !inst.slot_del(&slot.name) {
-            return Err(crate::error::attribute_error(format!(
-                "'{}' object has no attribute '{}'",
-                inst.cls().name,
-                slot.name
-            )));
+            return Err(crate::error::attribute_error(slot.name.clone()));
         }
         Ok(Object::None)
     }
@@ -2483,7 +2732,7 @@ fn install_member_descriptor_methods(member_: &Rc<TypeObject>) {
             Object::Builtin(Rc::new(BuiltinFn {
                 name,
                 binds_instance: true,
-                call: Box::new(f),
+                call: crate::plain_args::call(name, f),
                 call_kw: None,
             })),
         );
@@ -2507,7 +2756,7 @@ fn install_descriptor_init(ty: &Rc<TypeObject>, is_static: bool) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(call),
+            call: crate::plain_args::call("__init__", call),
             call_kw: None,
         })),
     );
@@ -2541,7 +2790,7 @@ fn install_super_methods(super_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(crate::builtins::super_init_impl),
+            call: crate::plain_args::call("__init__", crate::builtins::super_init_impl),
             call_kw: None,
         })),
     );
@@ -2550,7 +2799,7 @@ fn install_super_methods(super_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__get__",
             binds_instance: true,
-            call: Box::new(crate::builtins::super_descr_get_impl),
+            call: crate::plain_args::call("__get__", crate::builtins::super_descr_get_impl),
             call_kw: None,
         })),
     );
@@ -2559,49 +2808,115 @@ fn install_super_methods(super_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__repr__",
             binds_instance: true,
-            call: Box::new(super_repr),
+            call: crate::plain_args::call("__repr__", super_repr),
             call_kw: None,
         })),
     );
 }
 
+/// `module.__init__`'s arguments, `self` left out: the name (a `str`) and
+/// the documentation.
+fn module_init_args(
+    args: &[Object],
+    kwargs: &[(String, Object)],
+) -> Result<(Object, Object), RuntimeError> {
+    if args.len() + kwargs.len() > 2 {
+        return Err(crate::error::type_error(format!(
+            "module.__init__() takes at most 2 arguments ({} given)",
+            args.len() + kwargs.len()
+        )));
+    }
+    let mut bound = [args.first().cloned(), args.get(1).cloned()];
+    for (key, value) in kwargs {
+        let at = match key.as_str() {
+            "name" => 0,
+            "doc" => 1,
+            other => {
+                return Err(crate::error::type_error(format!(
+                    "module.__init__() got an unexpected keyword argument '{other}'"
+                )))
+            }
+        };
+        if bound[at].is_some() {
+            return Err(crate::error::type_error(format!(
+                "argument for module.__init__() given by name ('{key}') and position ({})",
+                at + 1
+            )));
+        }
+        bound[at] = Some(value.clone());
+    }
+    let [name, doc] = bound;
+    let name = match name {
+        Some(name) if crate::builtins::text_of(&name).is_some() => name,
+        Some(other) => {
+            return Err(crate::error::type_error(format!(
+                "module.__init__() argument 'name' must be str, not {}",
+                other.type_name_owned()
+            )))
+        }
+        None => {
+            return Err(crate::error::type_error(
+                "module.__init__() missing required argument 'name' (pos 1)".to_owned(),
+            ))
+        }
+    };
+    Ok((name, doc.unwrap_or(Object::None)))
+}
+
+/// What `module.__init__` leaves in a module's namespace.
+fn fill_module_dict(dict: &mut DictData, name: Object, doc: Object) {
+    dict.insert(DictKey(Object::from_static("__name__")), name);
+    dict.insert(DictKey(Object::from_static("__doc__")), doc);
+    dict.insert(DictKey(Object::from_static("__package__")), Object::None);
+    dict.insert(DictKey(Object::from_static("__loader__")), Object::None);
+    dict.insert(DictKey(Object::from_static("__spec__")), Object::None);
+}
+
+/// `types.ModuleType(name, doc=None)`: a module like the ones that the
+/// import system makes itself, so that `importlib.import_module` (whose
+/// loader calls this) and a plain `import` give the same kind of object.
+/// (An object of a subclass is an instance of that class.)
+pub(crate) fn new_module(
+    args: &[Object],
+    kwargs: &[(String, Object)],
+) -> Result<Object, RuntimeError> {
+    let (name, doc) = module_init_args(args, kwargs)?;
+    let text = crate::builtins::text_of(&name).map_or_else(String::new, Object::to_str);
+    let mut dict = DictData::default();
+    fill_module_dict(&mut dict, name, doc);
+    let module = Object::Module(Rc::new(crate::object::PyModule {
+        name: text,
+        filename: Some(crate::object::PyModule::MADE_BY_HAND.to_owned()),
+        dict: Rc::new(RefCell::new(dict)),
+    }));
+    crate::gc_trace::track(&module);
+    Ok(module)
+}
+
 fn install_module_init(module_: &Rc<TypeObject>) {
     use crate::object::BuiltinFn;
     fn module_init(args: &[Object]) -> Result<Object, RuntimeError> {
-        let inst = match args.first() {
-            Some(Object::Instance(i)) => i.clone(),
+        module_init_kw(args, &[])
+    }
+    fn module_init_kw(
+        args: &[Object],
+        kwargs: &[(String, Object)],
+    ) -> Result<Object, RuntimeError> {
+        match args.first() {
+            Some(Object::Instance(inst)) => {
+                let (name, doc) = module_init_args(&args[1..], kwargs)?;
+                fill_module_dict(&mut inst.dict_cell().borrow_mut(), name, doc);
+            }
+            Some(Object::Module(module)) => {
+                let (name, doc) = module_init_args(&args[1..], kwargs)?;
+                fill_module_dict(&mut module.dict.borrow_mut(), name, doc);
+            }
             _ => {
                 return Err(crate::error::type_error(
                     "module.__init__() requires a module instance".to_owned(),
                 ))
             }
-        };
-        if args.len() > 3 {
-            return Err(crate::error::type_error(format!(
-                "module.__init__() takes at most 2 arguments ({} given)",
-                args.len() - 1
-            )));
         }
-        let name = match args.get(1) {
-            Some(Object::Str(s)) => Object::Str(s.clone()),
-            Some(_) => {
-                return Err(crate::error::type_error(
-                    "module.__init__() argument 1 must be str".to_owned(),
-                ))
-            }
-            None => {
-                return Err(crate::error::type_error(
-                    "module.__init__() missing required argument: 'name' (pos 1)".to_owned(),
-                ))
-            }
-        };
-        let doc = args.get(2).cloned().unwrap_or(Object::None);
-        let mut dict = inst.dict_cell().borrow_mut();
-        dict.insert(DictKey(Object::from_static("__name__")), name);
-        dict.insert(DictKey(Object::from_static("__doc__")), doc);
-        dict.insert(DictKey(Object::from_static("__package__")), Object::None);
-        dict.insert(DictKey(Object::from_static("__loader__")), Object::None);
-        dict.insert(DictKey(Object::from_static("__spec__")), Object::None);
         Ok(Object::None)
     }
     module_.dict.borrow_mut().insert(
@@ -2609,18 +2924,18 @@ fn install_module_init(module_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(module_init),
-            call_kw: None,
+            call: crate::plain_args::call("__init__", module_init),
+            call_kw: Some(crate::plain_args::call_kw("__init__", module_init_kw)),
         })),
     );
 }
 
-/// CPython `moduleobject.c` surface on the module *type*. Imported
-/// modules are `Object::Module` and take the native fast paths in
-/// `lib.rs` (`load_attr`'s Module arm, the `Object::Module` repr arm);
-/// modules built *from Python* — `types.ModuleType('foo')` and module
-/// subclasses — are plain `Object::Instance`s of this class and reach
-/// the same behavior through the generic protocol instead
+/// CPython `moduleobject.c` surface on the module *type*. Modules are
+/// `Object::Module` and take the native fast paths in `lib.rs`
+/// (`load_attr`'s Module arm, the `Object::Module` repr arm); objects of
+/// a module *subclass*, and what `ModuleType.__new__` alone makes, are
+/// plain `Object::Instance`s and reach the same behavior through the
+/// generic protocol instead
 /// (test_module's repr/getattr/annotations matrix).
 fn install_module_methods(module_: &Rc<TypeObject>) {
     use crate::object::{BuiltinFn, PyProperty};
@@ -2779,7 +3094,7 @@ fn install_module_methods(module_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name,
             binds_instance: true,
-            call: Box::new(f),
+            call: crate::plain_args::call(name, f),
             call_kw: None,
         }))
     }
@@ -2900,7 +3215,7 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
             ));
         }
         let name = match &args[1] {
-            Object::Str(s) => s.to_string(),
+            Object::Str(s) => s.clone(),
             _ => return Err(crate::error::type_error("attribute name must be str")),
         };
         match &args[0] {
@@ -2909,7 +3224,12 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
                     // SAFETY: published by an enclosing VM frame still
                     // live on this thread; the GIL keeps access exclusive.
                     let interp = unsafe { &mut *ptr };
-                    interp.generic_setattr_instance(inst, &args[0], &name, args[2].clone())?;
+                    interp.generic_setattr_instance_shared(
+                        inst,
+                        &args[0],
+                        &name,
+                        args[2].clone(),
+                    )?;
                 } else if matches!(inst.cls().lookup(&name), Some(Object::SlotDescriptor(_))) {
                     // No VM frame on this thread (e.g. a bare C-API embed):
                     // we can't run a Python property setter, but a
@@ -2930,9 +3250,26 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
             // plain dict insert (CPython `module_setattro` ends in the
             // generic dict write too).
             Object::Module(m) => {
-                m.dict
-                    .borrow_mut()
-                    .insert(DictKey(Object::from_str(name)), args[2].clone());
+                let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() else {
+                    let old = m
+                        .dict
+                        .borrow_mut()
+                        .insert(DictKey(Object::from_str(name)), args[2].clone());
+                    drop(old);
+                    return Ok(Object::None);
+                };
+                // SAFETY: as above.
+                let interp = unsafe { &mut *ptr };
+                interp.generic_store_module(m, &args[0], &name, Some(args[2].clone()))?;
+                Ok(Object::None)
+            }
+            Object::Foreign(_) => {
+                let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() else {
+                    return Err(dictless_setattr_error(&args[0], &name));
+                };
+                // SAFETY: as above.
+                let interp = unsafe { &mut *ptr };
+                interp.generic_set_attr_foreign(&args[0], &name, Some(args[2].clone()))?;
                 Ok(Object::None)
             }
             // CPython's "Carlo Verre hack" guard (`hackcheck`): applying the
@@ -2946,17 +3283,20 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
                 "can't apply this __setattr__ to {} object",
                 crate::builtins::class_of(&args[0]).name
             ))),
-            // Kinds that keep a `__dict__` of their own, which this
-            // default doesn't write.
-            other @ (Object::Function(_)
-            | Object::Foreign(_)
+            // Kinds that keep a `__dict__` of their own.
+            Object::Function(_)
             | Object::SimpleNamespace(_)
             | Object::StaticMethod(_)
             | Object::ClassMethod(_)
-            | Object::File(_)) => Err(crate::error::type_error(format!(
-                "object.__setattr__() requires an instance, got '{}'",
-                other.type_name()
-            ))),
+            | Object::File(_) => {
+                let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() else {
+                    return Err(dictless_setattr_error(&args[0], &name));
+                };
+                // SAFETY: as above.
+                let interp = unsafe { &mut *ptr };
+                interp.store_attr_public(&args[0], &name, args[2].clone())?;
+                Ok(Object::None)
+            }
             other => Err(dictless_setattr_error(other, &name)),
         }
     }
@@ -2997,6 +3337,24 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
                 }
                 Ok(Object::None)
             }
+            Object::Foreign(_) => {
+                let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() else {
+                    return Err(dictless_setattr_error(&args[0], &name));
+                };
+                // SAFETY: as above.
+                let interp = unsafe { &mut *ptr };
+                interp.generic_set_attr_foreign(&args[0], &name, None)?;
+                Ok(Object::None)
+            }
+            Object::Module(m) => {
+                let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() else {
+                    return Err(dictless_setattr_error(&args[0], &name));
+                };
+                // SAFETY: as above.
+                let interp = unsafe { &mut *ptr };
+                interp.generic_store_module(m, &args[0], &name, None)?;
+                Ok(Object::None)
+            }
             // Carlo Verre hack guard (see `object_setattr`): the base
             // `object.__delattr__` can't be applied to a type — that bypasses
             // `type.__delattr__`. Metaclass overrides chain through
@@ -3005,15 +3363,20 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
                 "can't apply this __delattr__ to {} object",
                 crate::builtins::class_of(&args[0]).name
             ))),
-            other @ (Object::Function(_)
-            | Object::Foreign(_)
+            // Kinds that keep a `__dict__` of their own.
+            Object::Function(_)
             | Object::SimpleNamespace(_)
             | Object::StaticMethod(_)
             | Object::ClassMethod(_)
-            | Object::File(_)) => Err(crate::error::type_error(format!(
-                "object.__delattr__() requires an instance, got '{}'",
-                other.type_name()
-            ))),
+            | Object::File(_) => {
+                let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() else {
+                    return Err(dictless_setattr_error(&args[0], &name));
+                };
+                // SAFETY: as above.
+                let interp = unsafe { &mut *ptr };
+                interp.delete_attr_public(&args[0], &name)?;
+                Ok(Object::None)
+            }
             other => Err(dictless_setattr_error(other, &name)),
         }
     }
@@ -3030,6 +3393,10 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
         let obj = args.first().ok_or_else(|| {
             crate::error::type_error("object.__hash__() takes exactly 1 argument")
         })?;
+        // (`None` hashes as its class does.)
+        if matches!(obj, Object::None) {
+            return crate::builtins::hash_object(obj);
+        }
         Ok(Object::Int(crate::object::identity_hash(obj)))
     }
     let mut dict = object_.dict.borrow_mut();
@@ -3038,7 +3405,7 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__hash__",
             binds_instance: true,
-            call: Box::new(object_hash),
+            call: crate::plain_args::call("__hash__", object_hash),
             call_kw: None,
         })),
     );
@@ -3050,25 +3417,111 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(object_init),
+            call: crate::plain_args::call("__init__", object_init),
             call_kw: None,
         })),
     );
+    /// `object.__setattr__(obj, name, value)`'s leaf half (see
+    /// `leaf_builtins::register_fast`), for the stores the default
+    /// `__setattr__` makes without running any code: a plain instance's
+    /// own attribute in its split dict or its real dictionary (where the
+    /// class holds nothing that would intercept the name) or a writable
+    /// `__slots__` member. What a
+    /// frozen dataclass's `__init__` pays per field. `None` leaves the
+    /// rest to the full store.
+    fn object_setattr_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+        let [Object::Instance(inst), Object::Str(name), value] = args else {
+            return None;
+        };
+        let n: &str = name;
+        let cls = inst.cls_raw();
+        // (Dunders and `args` have stores of their own; a bound method
+        // value is tracked first.)
+        if n.starts_with("__")
+            || n == "args"
+            || inst.native.get().is_some()
+            || cls.native_kind.get() != 0
+            || cls.is_super_proxy_type()
+            || matches!(value, Object::BoundMethod(_))
+            || crate::object::exotic_str_keys_possible()
+            || crate::capi_watchers::dicts_active()
+        {
+            return None;
+        }
+        match cls.lookup(n) {
+            Some(Object::SlotDescriptor(sd)) if sd.name == n && !sd.readonly => {
+                inst.note_slot_store(value);
+                let old = inst
+                    .slots
+                    .try_borrow_mut()
+                    .ok()?
+                    .insert_shared(name, value.clone());
+                drop(old);
+                Some(Ok(Object::None))
+            }
+            None
+            | Some(
+                Object::Function(_)
+                | Object::Int(_)
+                | Object::Float(_)
+                | Object::Bool(_)
+                | Object::None
+                | Object::Str(_),
+            ) if !cls.forbids_dict => {
+                let key = crate::stdlib::sys::intern_shared_memo(name);
+                match inst.split_store(&key, value.clone()) {
+                    Ok(old) => {
+                        drop(old);
+                        Some(Ok(Object::None))
+                    }
+                    // An instance with a real dictionary (its `__dict__`
+                    // was taken, as a `Mock`'s `__init__` takes it): the
+                    // store is that dictionary's, as the full store makes
+                    // it.
+                    Err(value)
+                        if inst.dict.published().is_some()
+                            && !crate::gil::free_threading_enabled() =>
+                    {
+                        let old = {
+                            let mut dict = inst.dict_cell().try_borrow_mut().ok()?;
+                            let dict = &mut *dict;
+                            let dict = if value.is_gc_atomic() {
+                                dict.map_mut_atomic_store()
+                            } else {
+                                &mut **dict
+                            };
+                            dict.insert(DictKey(Object::Str(key)), value)
+                        };
+                        drop(old);
+                        Some(Ok(Object::None))
+                    }
+                    Err(_) => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    let setattr = Rc::new(BuiltinFn {
+        name: "__setattr__",
+        binds_instance: true,
+        call: crate::plain_args::call("__setattr__", object_setattr),
+        call_kw: None,
+    });
+    crate::leaf_builtins::register_fast(&setattr, object_setattr_fast);
+    OBJECT_SETATTR.store(
+        Rc::as_ptr(&setattr) as usize,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     dict.insert(
         DictKey(Object::from_static("__setattr__")),
-        Object::Builtin(Rc::new(BuiltinFn {
-            name: "__setattr__",
-            binds_instance: true,
-            call: Box::new(object_setattr),
-            call_kw: None,
-        })),
+        Object::Builtin(setattr),
     );
     dict.insert(
         DictKey(Object::from_static("__delattr__")),
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__delattr__",
             binds_instance: true,
-            call: Box::new(object_delattr),
+            call: crate::plain_args::call("__delattr__", object_delattr),
             call_kw: None,
         })),
     );
@@ -3119,19 +3572,19 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "__class__",
                 binds_instance: true,
-                call: Box::new(object_class_get),
+                call: crate::plain_args::call("__class__", object_class_get),
                 call_kw: None,
             })),
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "__class__",
                 binds_instance: true,
-                call: Box::new(object_class_set),
+                call: crate::plain_args::call("__class__", object_class_set),
                 call_kw: None,
             })),
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "__class__",
                 binds_instance: true,
-                call: Box::new(object_class_set),
+                call: crate::plain_args::call("__class__", object_class_set),
                 call_kw: None,
             })),
             Object::None,
@@ -3156,7 +3609,7 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
         Object::ClassMethod(MethodWrapper::new(Object::Builtin(Rc::new(BuiltinFn {
             name: "__init_subclass__",
             binds_instance: true,
-            call: Box::new(object_no_op),
+            call: crate::plain_args::call("__init_subclass__", object_no_op),
             call_kw: None,
         })))),
     );
@@ -3172,7 +3625,7 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
         Object::ClassMethod(MethodWrapper::new(Object::Builtin(Rc::new(BuiltinFn {
             name: "__subclasshook__",
             binds_instance: true,
-            call: Box::new(object_subclasshook),
+            call: crate::plain_args::call("__subclasshook__", object_subclasshook),
             call_kw: None,
         })))),
     );
@@ -3197,7 +3650,7 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: ".object_reduce_ex",
             binds_instance: true,
-            call: Box::new(object_reduce_ex_sentinel),
+            call: crate::plain_args::call(".object_reduce_ex", object_reduce_ex_sentinel),
             call_kw: None,
         })),
     );
@@ -3206,7 +3659,7 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: ".object_reduce",
             binds_instance: true,
-            call: Box::new(object_reduce_sentinel),
+            call: crate::plain_args::call(".object_reduce", object_reduce_sentinel),
             call_kw: None,
         })),
     );
@@ -3237,38 +3690,74 @@ fn install_object_dunders(object_: &Rc<TypeObject>) {
         };
         let name: &str = name;
         let cls = inst.cls_raw();
+        // `__dict__` of an instance whose class keeps the default member
+        // (`inspect.getattr_static`'s `_check_instance`, behind every
+        // `isinstance` against a runtime-checkable protocol): its managed
+        // dict, as a plain read gives it.
+        if name == "__dict__" {
+            if !crate::dict_read_is_own(inst) || !crate::Interpreter::managed_dict_member(cls) {
+                return None;
+            }
+            return Some(Ok(Object::Dict(inst.dict_shared())));
+        }
+        if name == "__class__"
+            && !cls.flags.is_builtin
+            && cls.dunder(crate::types::Dunder::Class).object_owner()
+            && !cls.weak_proxy.get()
+        {
+            return Some(Ok(Object::Type(inst.cls())));
+        }
         // (Dunders may be the object's or a builtin base's own.)
         if name.starts_with("__") && name.ends_with("__")
-            || inst.native.get().is_some()
-            || inst.c_body.get() != 0
+            || !crate::dict_read_is_own(inst)
             || cls.native_kind.get() != 0
             || cls.is_super_proxy_type()
             || crate::object::exotic_str_keys_possible()
         {
             return None;
         }
+        let own = |inst: &crate::types::PyInstance| inst.attr_get_str(name);
         match cls.lookup(name) {
-            Some(Object::SlotDescriptor(slot)) if slot.name == name => {
-                inst.slots.try_borrow().ok()?.get(name).cloned().map(Ok)
-            }
-            // Nothing on the class, or something the instance's own
-            // attribute shadows (a function, a plain value).
-            None
-            | Some(
-                Object::Function(_)
-                | Object::Int(_)
+            // What the instance doesn't shadow: a method, bound, or a value.
+            Some(f @ Object::Function(_)) => Some(Ok(own(inst).unwrap_or_else(|| {
+                Object::BoundMethod(Rc::new(crate::object::BoundMethod::new(args[0].clone(), f)))
+            }))),
+            Some(
+                v @ (Object::Int(_)
                 | Object::Float(_)
                 | Object::Bool(_)
                 | Object::None
-                | Object::Str(_),
-            ) => inst.attr_get_str(name).map(Ok),
+                | Object::Str(_)
+                | Object::Tuple(_)
+                | Object::List(_)
+                | Object::Dict(_)
+                | Object::Set(_)
+                | Object::FrozenSet(_)),
+            ) => Some(Ok(own(inst).unwrap_or(v))),
+            Some(Object::StaticMethod(w)) => match w.func() {
+                f @ Object::Function(_) => Some(Ok(own(inst).unwrap_or(f))),
+                _ => None,
+            },
+            Some(Object::ClassMethod(w)) => match w.func() {
+                f @ Object::Function(_) => Some(Ok(own(inst).unwrap_or_else(|| {
+                    Object::BoundMethod(Rc::new(crate::object::BoundMethod::py_method(
+                        Object::Type(inst.cls()),
+                        f,
+                    )))
+                }))),
+                _ => None,
+            },
+            Some(Object::SlotDescriptor(slot)) if slot.name == name => {
+                inst.slots.try_borrow().ok()?.get(name).cloned().map(Ok)
+            }
+            None => own(inst).map(Ok),
             Some(_) => None,
         }
     }
     let getattribute = Rc::new(BuiltinFn {
         name: ".object_getattribute",
         binds_instance: true,
-        call: Box::new(object_getattribute_sentinel),
+        call: crate::plain_args::call(".object_getattribute", object_getattribute_sentinel),
         call_kw: None,
     });
     crate::leaf_builtins::register_fast(&getattribute, object_getattribute_fast);
@@ -3309,7 +3798,7 @@ pub fn install_type_dunders(type_: &Rc<TypeObject>) {
         let Object::Type(ty) = &args[0] else {
             return Err(crate::error::type_error(format!(
                 "descriptor '__setattr__' requires a 'type' object but received a '{}'",
-                args[0].type_name()
+                args[0].type_name_owned()
             )));
         };
         let name = match &args[1] {
@@ -3333,7 +3822,7 @@ pub fn install_type_dunders(type_: &Rc<TypeObject>) {
         let Object::Type(ty) = &args[0] else {
             return Err(crate::error::type_error(format!(
                 "descriptor '__delattr__' requires a 'type' object but received a '{}'",
-                args[0].type_name()
+                args[0].type_name_owned()
             )));
         };
         let name = match &args[1] {
@@ -3533,13 +4022,10 @@ pub fn install_type_dunders(type_: &Rc<TypeObject>) {
         if ty.mro.borrow().is_empty() && !ty.flags.is_builtin {
             return Ok(Object::None);
         }
-        Ok(Object::new_tuple(
-            ty.mro
-                .borrow()
-                .iter()
-                .map(|b| Object::Type(b.clone()))
-                .collect(),
-        ))
+        // (One tuple while the links stand: `C.__mro__ is C.__mro__`.)
+        Ok(ty
+            .links_tuple(false)
+            .unwrap_or_else(|| Object::new_tuple(Vec::new())))
     }
     fn type_mro_set(_args: &[Object]) -> Result<Object, RuntimeError> {
         Err(crate::error::attribute_error("readonly attribute"))
@@ -3559,6 +4045,9 @@ pub fn install_type_dunders(type_: &Rc<TypeObject>) {
             .get(&DictKey(Object::from_static("__weavepy_bases_obj__")))
         {
             return Ok(orig.clone());
+        }
+        if let Some(t) = ty.links_tuple(true) {
+            return Ok(t);
         }
         Ok(Object::new_tuple(
             ty.bases
@@ -3749,19 +4238,19 @@ pub fn install_type_dunders(type_: &Rc<TypeObject>) {
             Object::Builtin(Rc::new(BuiltinFn {
                 name,
                 binds_instance: true,
-                call: Box::new(get),
+                call: crate::plain_args::call(name, get),
                 call_kw: None,
             })),
             Object::Builtin(Rc::new(BuiltinFn {
                 name,
                 binds_instance: true,
-                call: Box::new(set),
+                call: crate::plain_args::call(name, set),
                 call_kw: None,
             })),
             Object::Builtin(Rc::new(BuiltinFn {
                 name,
                 binds_instance: true,
-                call: Box::new(del),
+                call: crate::plain_args::call(name, del),
                 call_kw: None,
             })),
             Object::None,
@@ -3839,7 +4328,7 @@ pub fn install_type_dunders(type_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__setattr__",
             binds_instance: true,
-            call: Box::new(type_setattr),
+            call: crate::plain_args::call("__setattr__", type_setattr),
             call_kw: None,
         })),
     );
@@ -3848,7 +4337,7 @@ pub fn install_type_dunders(type_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__delattr__",
             binds_instance: true,
-            call: Box::new(type_delattr),
+            call: crate::plain_args::call("__delattr__", type_delattr),
             call_kw: None,
         })),
     );
@@ -3857,7 +4346,7 @@ pub fn install_type_dunders(type_: &Rc<TypeObject>) {
         Object::StaticMethod(MethodWrapper::new(Object::Builtin(Rc::new(BuiltinFn {
             name: "__new__",
             binds_instance: true,
-            call: Box::new(type_new_sentinel),
+            call: crate::plain_args::call("__new__", type_new_sentinel),
             call_kw: None,
         })))),
     );
@@ -3866,7 +4355,7 @@ pub fn install_type_dunders(type_: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(type_init),
+            call: crate::plain_args::call("__init__", type_init),
             call_kw: None,
         })),
     );
@@ -3902,7 +4391,7 @@ fn install_import_error_init(import_error: &Rc<TypeObject>) {
                     }
                 }
             }
-            inst_rc.slot_set("args", Object::new_tuple(rest.to_vec()));
+            inst_rc.slot_set("args", Object::tuple_from_slice(rest));
             inst_rc.slot_set(
                 "msg",
                 if rest.len() == 1 {
@@ -3929,6 +4418,17 @@ fn install_import_error_init(import_error: &Rc<TypeObject>) {
             })),
         })),
     );
+}
+
+/// The address of `OSError.__init__`'s builtin (see [`is_os_error_init`]).
+static OS_ERROR_INIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether `init` is `OSError`'s own `__init__`, whose work a built
+/// exception instance already holds (`Interpreter::build_exception_instance`
+/// sets the same fields).
+pub(crate) fn is_os_error_init(init: &Object) -> bool {
+    matches!(init, Object::Builtin(b)
+        if Rc::as_ptr(b) as usize == OS_ERROR_INIT.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 fn install_os_error_init(os_error: &Rc<TypeObject>) {
@@ -3981,7 +4481,7 @@ fn install_os_error_init(os_error: &Rc<TypeObject>) {
                 .is_subclass_of(&builtin_types().blocking_io_error);
             if is_blocking && rest.len() == 3 && matches!(rest[2], Object::Int(_) | Object::Long(_))
             {
-                inst_rc.slot_set("args", Object::new_tuple(rest.to_vec()));
+                inst_rc.slot_set("args", Object::tuple_from_slice(rest));
                 inst_rc.slot_set("errno", rest[0].clone());
                 inst_rc.slot_set("strerror", rest[1].clone());
                 inst_rc.slot_set("characters_written", rest[2].clone());
@@ -3993,9 +4493,9 @@ fn install_os_error_init(os_error: &Rc<TypeObject>) {
             // tuple is stored and the fields stay None.
             let populated = (2..=5).contains(&rest.len());
             let args_tuple = if populated {
-                Object::new_tuple(rest[..2].to_vec())
+                Object::tuple_from_slice(&rest[..2])
             } else {
-                Object::new_tuple(rest.to_vec())
+                Object::tuple_from_slice(rest)
             };
             inst_rc.slot_set("args", args_tuple);
             let pick = |i: usize| {
@@ -4060,21 +4560,26 @@ fn install_os_error_init(os_error: &Rc<TypeObject>) {
         }
     }
     let mut dict = os_error.dict.borrow_mut();
+    let init = Rc::new(BuiltinFn {
+        name: "__init__",
+        binds_instance: true,
+        call: crate::plain_args::call("__init__", oserror_init),
+        call_kw: None,
+    });
+    OS_ERROR_INIT.store(
+        Rc::as_ptr(&init) as usize,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     dict.insert(
         DictKey(Object::from_static("__init__")),
-        Object::Builtin(Rc::new(BuiltinFn {
-            name: "__init__",
-            binds_instance: true,
-            call: Box::new(oserror_init),
-            call_kw: None,
-        })),
+        Object::Builtin(init),
     );
     dict.insert(
         DictKey(Object::from_static("__str__")),
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__str__",
             binds_instance: true,
-            call: Box::new(oserror_str),
+            call: crate::plain_args::call("__str__", oserror_str),
             call_kw: None,
         })),
     );
@@ -4202,7 +4707,7 @@ fn install_unicode_error_dunders(ty: &Rc<TypeObject>, kind: UnicodeErrorKind) {
                 check(is_str(&rest[3]), 3, "str", &rest[3])?;
             }
         }
-        inst_rc.slot_set("args", Object::new_tuple(rest.to_vec()));
+        inst_rc.slot_set("args", Object::tuple_from_slice(rest));
         let mut i = 0;
         if kind != UnicodeErrorKind::Translate {
             inst_rc.slot_set("encoding", rest[i].clone());
@@ -4384,7 +4889,7 @@ fn install_unicode_error_dunders(ty: &Rc<TypeObject>, kind: UnicodeErrorKind) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(init),
+            call: crate::plain_args::call("__init__", init),
             call_kw: None,
         })),
     );
@@ -4393,7 +4898,7 @@ fn install_unicode_error_dunders(ty: &Rc<TypeObject>, kind: UnicodeErrorKind) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__str__",
             binds_instance: true,
-            call: Box::new(str_fn),
+            call: crate::plain_args::call("__str__", str_fn),
             call_kw: None,
         })),
     );
@@ -4422,7 +4927,7 @@ fn install_syntax_error_dunders(syntax_error: &Rc<TypeObject>) {
             return Ok(Object::None);
         };
         let rest = if args.len() > 1 { &args[1..] } else { &[][..] };
-        inst_rc.slot_set("args", Object::new_tuple(rest.to_vec()));
+        inst_rc.slot_set("args", Object::tuple_from_slice(rest));
         // Defaults — CPython always defines these slots.
         for name in [
             "msg",
@@ -4453,7 +4958,7 @@ fn install_syntax_error_dunders(syntax_error: &Rc<TypeObject>) {
                     let mut it = other.make_iter().map_err(|_| {
                         crate::error::type_error(format!(
                             "'{}' object is not iterable",
-                            other.type_name()
+                            other.type_name_owned()
                         ))
                     })?;
                     let mut out = Vec::new();
@@ -4546,7 +5051,7 @@ fn install_syntax_error_dunders(syntax_error: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(syntaxerror_init),
+            call: crate::plain_args::call("__init__", syntaxerror_init),
             call_kw: None,
         })),
     );
@@ -4556,7 +5061,7 @@ fn install_syntax_error_dunders(syntax_error: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__str__",
             binds_instance: true,
-            call: Box::new(syntaxerror_str),
+            call: crate::plain_args::call("__str__", syntaxerror_str),
             call_kw: None,
         })),
     );
@@ -4578,6 +5083,33 @@ fn syntax_basename(filename: &Object) -> String {
 /// on the instance so every subclass — built-in or user-defined
 /// — exposes `e.args` automatically. Module-scope so the docs surface
 /// pass (RFC 0056 WS4) can mint per-exception-type mirrors of it.
+/// The address of `BaseException.__init__`'s builtin (see [`exc_init`]),
+/// for compiled code's lane (`frame_jit::h_call_native`).
+static EXC_INIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The address of `object.__setattr__`'s builtin, for compiled code's
+/// lane (`frame_jit::setattr_direct`).
+static OBJECT_SETATTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether `f` is `object.__setattr__`'s builtin.
+#[inline]
+pub(crate) fn is_object_setattr(f: &Rc<crate::BuiltinFn>) -> bool {
+    Rc::as_ptr(f) as usize == OBJECT_SETATTR.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `f` is `BaseException.__init__`'s builtin.
+#[inline]
+pub(crate) fn is_exc_init(f: *const crate::BuiltinFn) -> bool {
+    f as usize == EXC_INIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`exc_init`] as a leaf half (see `leaf_builtins::Fast`), as a
+/// subclass's `super().__init__(*args, **kw)` of no keywords reaches it:
+/// it stores the instance's fields and runs no code.
+pub(crate) fn exc_init_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    Some(exc_init(args))
+}
+
 pub(crate) fn exc_init(args: &[Object]) -> Result<Object, RuntimeError> {
     {
         let inst = args
@@ -4600,71 +5132,181 @@ pub(crate) fn exc_init(args: &[Object]) -> Result<Object, RuntimeError> {
             let old = inst_rc
                 .slots
                 .borrow_mut()
-                .insert("args", Object::tuple_from_exact(rest.iter().cloned()));
+                .insert("args", Object::tuple_from_slice(rest));
             drop(old);
         }
         Ok(Object::None)
     }
 }
 
+/// [`exc_init`] called with keywords: the fields CPython's `*_init` slots
+/// take by keyword (`AttributeError(name=, obj=)`, `NameError(name=)`,
+/// `ImportError(name=, path=, name_from=)`), for a subclass constructed
+/// through the inherited `__init__` or one that passes them on to
+/// `super().__init__`. Any other keyword is refused as CPython refuses it.
+fn exc_init_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+    if !kwargs.is_empty() {
+        let Some(Object::Instance(inst)) = args.first() else {
+            return Err(crate::error::type_error(
+                "BaseException() takes no keyword arguments".to_owned(),
+            ));
+        };
+        let bt = builtin_types();
+        let cls = inst.cls();
+        let (family, allowed): (&str, &[&str]) = if cls.is_subclass_of(&bt.import_error) {
+            ("ImportError", &["name", "path", "name_from"])
+        } else if cls.is_subclass_of(&bt.attribute_error) {
+            ("AttributeError", &["name", "obj"])
+        } else if cls.is_subclass_of(&bt.name_error) {
+            ("NameError", &["name"])
+        } else {
+            return Err(crate::error::type_error(format!(
+                "{}() takes no keyword arguments",
+                cls.name
+            )));
+        };
+        if let Some((k, _)) = kwargs.iter().find(|(k, _)| !allowed.contains(&k.as_str())) {
+            return Err(crate::error::type_error(format!(
+                "{family}() got an unexpected keyword argument '{k}'"
+            )));
+        }
+        // (Exception pseudo-slots: the class's slot descriptors read them.)
+        for (k, v) in kwargs {
+            inst.slot_set(k, v.clone());
+        }
+    }
+    exc_init(args)
+}
+
 /// CPython's `BaseException.__str__` — `str(args[0])` for a single
 /// argument, tuple repr for several. Module-scope for the docs surface
 /// pass (see [`exc_init`]).
 fn exc_str(args: &[Object]) -> Result<Object, RuntimeError> {
-    {
-        let inst = args
-            .first()
-            .ok_or_else(|| crate::error::type_error("expected exception instance".to_owned()))?;
-        if let Object::Instance(inst_rc) = inst {
+    let inst = args
+        .first()
+        .ok_or_else(|| crate::error::type_error("expected exception instance".to_owned()))?;
+    match inst {
+        Object::Instance(inst_rc) => {
+            exc_str_text(inst_rc, false).unwrap_or_else(|| Ok(Object::from_static("")))
+        }
+        _ => Ok(Object::from_static("")),
+    }
+}
+
+/// The address of `BaseException.__str__`'s function (see
+/// [`is_base_exception_str`]).
+static BASE_EXC_STR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether `f` is `BaseException.__str__`.
+pub(crate) fn is_base_exception_str(f: &crate::object::BuiltinFn) -> bool {
+    std::ptr::from_ref(f) as usize == BASE_EXC_STR.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `o`'s `str` and `repr` are native text, running no code of
+/// anyone's (a container's could reach an instance's `__repr__`).
+fn native_text_item(o: &Object) -> bool {
+    matches!(
+        o,
+        Object::Str(_)
+            | Object::WStr(_)
+            | Object::Int(_)
+            | Object::Bool(_)
+            | Object::None
+            | Object::Float(_)
+            | Object::Bytes(_)
+    )
+}
+
+/// `BaseException.__str__(inst)`'s text, or the error a lone argument's
+/// own `__str__` raised. With `leaf`, `None` unless every argument's
+/// text is native (see [`native_text_item`]) and `args` is a tuple, for
+/// the caller's full path.
+pub(crate) fn exc_str_text(
+    inst_rc: &Rc<crate::types::PyInstance>,
+    leaf: bool,
+) -> Option<Result<Object, RuntimeError>> {
+    let args = inst_rc
+        .exc_args_get()
+        .or_else(|| inst_rc.attr_get_str("args"));
+    let Some(Object::Tuple(items)) = args else {
+        return if leaf {
+            None
+        } else {
+            Some(Ok(Object::from_static("")))
+        };
+    };
+    Some(Ok(match &items[..] {
+        [] => Object::from_static(""),
+        _ if leaf && !items.iter().all(native_text_item) => return None,
+        [single] => {
             // CPython's ``KeyError.__str__`` overrides the default to
             // render the key via ``repr`` — so ``str(KeyError('x'))``
             // is ``"'x'"`` not ``'x'``. We special-case KeyError here
             // because the runtime constructs them from Rust and we
             // can't easily install a per-subclass ``__str__``.
-            let is_key_error = is_subclass_by_name(&inst_rc.cls(), "KeyError");
-            if let Some(Object::Tuple(items)) = exc_attr(inst_rc, "args") {
-                return Ok(match &items[..] {
-                    [] => Object::from_static(""),
-                    [single] => {
-                        if is_key_error {
-                            Object::from_str(single.repr())
-                        } else if matches!(single, Object::Str(_) | Object::WStr(_)) {
-                            // `str(args[0])` of a str IS args[0] — round-
-                            // tripping through a Rust String would mangle
-                            // lone surrogates (test_getargs's surrogate
-                            // keyword message).
-                            single.clone()
-                        } else if matches!(single, Object::Instance(_) | Object::Foreign(_)) {
-                            // A nested exception, other instance, or a
-                            // *foreign* extension object (e.g. a numpy
-                            // scalar) needs its own `__str__`/`tp_str`
-                            // dispatched: CPython's `BaseException.__str__`
-                            // is `str(args[0])`, not `repr`. Without this a
-                            // `OutOfBoundsTimedelta(np.timedelta64(...))`
-                            // stringified to its repr
-                            // (`np.timedelta64(...,'h')`) instead of
-                            // `"... hours"`.
-                            Object::from_str(
-                                crate::builtins::str_reentrant(single)
-                                    .unwrap_or_else(|| single.to_str()),
-                            )
-                        } else {
-                            Object::from_str(single.to_str())
-                        }
-                    }
-                    _ => Object::from_str(format!(
-                        "({})",
-                        items
-                            .iter()
-                            .map(|x| x.repr())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )),
-                });
+            let cls = inst_rc.cls_raw();
+            if cls.memo_verdict(crate::types::Verdict::ExcBaseStr, "k", || {
+                cls.is_subclass_of(&builtin_types().key_error)
+            }) {
+                Object::from_str(single.repr())
+            } else if matches!(single, Object::Str(_) | Object::WStr(_)) {
+                // `str(args[0])` of a str IS args[0] — round-
+                // tripping through a Rust String would mangle
+                // lone surrogates (test_getargs's surrogate
+                // keyword message).
+                single.clone()
+            } else if matches!(single, Object::Instance(_) | Object::Foreign(_)) {
+                // A nested exception, other instance, or a
+                // *foreign* extension object (e.g. a numpy
+                // scalar) needs its own `__str__`/`tp_str`
+                // dispatched: CPython's `BaseException.__str__`
+                // is `str(args[0])`, not `repr`. Without this a
+                // `OutOfBoundsTimedelta(np.timedelta64(...))`
+                // stringified to its repr
+                // (`np.timedelta64(...,'h')`) instead of
+                // `"... hours"`.
+                match crate::builtins::str_reentrant_result(single) {
+                    Some(Ok(text)) => Object::from_str(text),
+                    Some(Err(e)) => return Some(Err(e)),
+                    None => Object::from_str(single.to_str()),
+                }
+            } else {
+                Object::from_str(single.to_str())
             }
         }
-        Ok(Object::from_static(""))
+        _ => Object::from_str(format!(
+            "({})",
+            items
+                .iter()
+                .map(|x| x.repr())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }))
+}
+
+/// `repr(e)` of an exception whose class keeps `BaseException.__repr__`
+/// and whose arguments are plain values: its text, with no code run.
+pub(crate) fn exc_repr_leaf(inst: &Rc<crate::types::PyInstance>) -> Option<Object> {
+    let cls = inst.cls_raw();
+    if !cls.flags.is_exception {
+        return None;
     }
+    let (_, owner) = cls.lookup_with_owner("__repr__")?;
+    if !Rc::ptr_eq(&owner, &builtin_types().base_exception) {
+        return None;
+    }
+    let plain = |o: &Object| {
+        matches!(
+            o,
+            Object::Str(_) | Object::Int(_) | Object::Float(_) | Object::Bool(_) | Object::None
+        )
+    };
+    match exc_attr(inst, "args") {
+        Some(Object::Tuple(items)) if items.iter().all(plain) => {}
+        _ => return None,
+    }
+    exc_repr(&[Object::Instance(inst.clone())]).ok()
 }
 
 /// CPython's `BaseException.__repr__` — `ClsName(arg_reprs…)`.
@@ -4726,7 +5368,9 @@ fn install_exception_str_repr(base_exception: &Rc<TypeObject>) {
                 None => {
                     dict.insert(
                         key,
-                        Object::List(Rc::new(crate::sync::GilCell::new(vec![note.clone()]))),
+                        crate::gc_trace::built(Object::List(Rc::new(crate::sync::GilCell::new(
+                            vec![note.clone()],
+                        )))),
                     );
                 }
             }
@@ -4902,26 +5546,31 @@ fn install_exception_str_repr(base_exception: &Rc<TypeObject>) {
             Object::new_tuple_array([
                 cls_obj,
                 args_obj,
-                Object::Dict(Rc::new(RefCell::new(state))),
+                crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(state)))),
             ])
         })
     }
     let mut dict = base_exception.dict.borrow_mut();
+    let init = Rc::new(BuiltinFn {
+        name: "__init__",
+        binds_instance: true,
+        call: crate::plain_args::call("__init__", exc_init),
+        call_kw: Some(crate::plain_args::call_kw("__init__", exc_init_kw)),
+    });
+    EXC_INIT.store(
+        Rc::as_ptr(&init) as usize,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     dict.insert(
         DictKey(Object::from_static("__init__")),
-        Object::Builtin(Rc::new(BuiltinFn {
-            name: "__init__",
-            binds_instance: true,
-            call: Box::new(exc_init),
-            call_kw: None,
-        })),
+        Object::Builtin(init),
     );
     dict.insert(
         DictKey(Object::from_static("__setstate__")),
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__setstate__",
             binds_instance: true,
-            call: Box::new(exc_setstate),
+            call: crate::plain_args::call("__setstate__", exc_setstate),
             call_kw: None,
         })),
     );
@@ -4930,25 +5579,30 @@ fn install_exception_str_repr(base_exception: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__reduce__",
             binds_instance: true,
-            call: Box::new(exc_reduce),
+            call: crate::plain_args::call("__reduce__", exc_reduce),
             call_kw: None,
         })),
     );
+    let str_fn = Rc::new(BuiltinFn {
+        name: "__str__",
+        binds_instance: true,
+        call: crate::plain_args::call("__str__", exc_str),
+        call_kw: None,
+    });
+    BASE_EXC_STR.store(
+        Rc::as_ptr(&str_fn) as usize,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     dict.insert(
         DictKey(Object::from_static("__str__")),
-        Object::Builtin(Rc::new(BuiltinFn {
-            name: "__str__",
-            binds_instance: true,
-            call: Box::new(exc_str),
-            call_kw: None,
-        })),
+        Object::Builtin(str_fn),
     );
     dict.insert(
         DictKey(Object::from_static("__repr__")),
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__repr__",
             binds_instance: true,
-            call: Box::new(exc_repr),
+            call: crate::plain_args::call("__repr__", exc_repr),
             call_kw: None,
         })),
     );
@@ -4957,7 +5611,7 @@ fn install_exception_str_repr(base_exception: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "add_note",
             binds_instance: true,
-            call: Box::new(exc_add_note),
+            call: crate::plain_args::call("add_note", exc_add_note),
             call_kw: None,
         })),
     );
@@ -4966,7 +5620,7 @@ fn install_exception_str_repr(base_exception: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "with_traceback",
             binds_instance: true,
-            call: Box::new(exc_with_traceback),
+            call: crate::plain_args::call("with_traceback", exc_with_traceback),
             call_kw: None,
         })),
     );
@@ -5073,7 +5727,7 @@ fn install_exception_group_init(base: &Rc<TypeObject>) {
             .first()
             .ok_or_else(|| crate::error::type_error("expected exception instance"))?;
         if let Object::Instance(inst_rc) = inst {
-            inst_rc.slot_set("args", Object::new_tuple(args[1..].to_vec()));
+            inst_rc.slot_set("args", Object::tuple_from_slice(&args[1..]));
         }
         Ok(Object::None)
     }
@@ -5178,7 +5832,7 @@ fn install_exception_group_init(base: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(eg_init),
+            call: crate::plain_args::call("__init__", eg_init),
             call_kw: None,
         })),
     );
@@ -5187,7 +5841,7 @@ fn install_exception_group_init(base: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__str__",
             binds_instance: true,
-            call: Box::new(eg_str),
+            call: crate::plain_args::call("__str__", eg_str),
             call_kw: None,
         })),
     );
@@ -5196,7 +5850,7 @@ fn install_exception_group_init(base: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__repr__",
             binds_instance: true,
-            call: Box::new(eg_repr),
+            call: crate::plain_args::call("__repr__", eg_repr),
             call_kw: None,
         })),
     );
@@ -5205,7 +5859,7 @@ fn install_exception_group_init(base: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "derive",
             binds_instance: true,
-            call: Box::new(eg_derive),
+            call: crate::plain_args::call("derive", eg_derive),
             call_kw: None,
         })),
     );
@@ -5214,7 +5868,7 @@ fn install_exception_group_init(base: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "split",
             binds_instance: true,
-            call: Box::new(eg_split),
+            call: crate::plain_args::call("split", eg_split),
             call_kw: None,
         })),
     );
@@ -5223,7 +5877,7 @@ fn install_exception_group_init(base: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "subgroup",
             binds_instance: true,
-            call: Box::new(eg_subgroup),
+            call: crate::plain_args::call("subgroup", eg_subgroup),
             call_kw: None,
         })),
     );
@@ -5236,7 +5890,7 @@ fn install_exception_group_init(base: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__new__",
             binds_instance: true,
-            call: Box::new(eg_new),
+            call: crate::plain_args::call("__new__", eg_new),
             call_kw: None,
         })),
     );
@@ -5306,7 +5960,7 @@ pub(crate) fn exception_group_new(
     if !matches!(msg, Object::Str(_)) && !instance_is_subclass(&msg, &bt.str_) {
         return Err(crate::error::type_error(format!(
             "BaseExceptionGroup.__new__() argument 1 must be str, not {}",
-            msg.type_name()
+            msg.type_name_owned()
         )));
     }
     let excs = ctor_args[1].clone();
@@ -5776,7 +6430,7 @@ fn exception_matches_type(exc: &Object, type_pred: &Object) -> bool {
     }
 }
 
-fn is_subclass_by_name(class: &Rc<TypeObject>, ancestor: &str) -> bool {
+fn is_subclass_by_name(class: &TypeObject, ancestor: &str) -> bool {
     for t in class.mro.borrow().iter() {
         if t.name == ancestor {
             return true;
@@ -5865,15 +6519,11 @@ fn install_value_type_new(bt: &BuiltinTypes) {
         &bt.set_,
         &bt.frozenset_,
     ] {
-        // `int.__new__` carries its owner so the `tp_new_wrapper` safety
-        // check can reject `int.__new__(bool, 0)` (bool's tp_new differs
-        // from int's in CPython) while `bool.__new__(bool, 0)` still works.
-        let wrapper = if Rc::ptr_eq(ty, &bt.int_) {
-            make_owned_new("int")
-        } else {
-            make_default_new()
-        };
+        let (wrapper, fast) = make_typed_new(bt, ty);
         register_new_metadata(&wrapper, ty);
+        if let (Object::Builtin(b), Some(fast)) = (&wrapper, fast) {
+            crate::leaf_builtins::register_fast(b, fast);
+        }
         ty.dict
             .borrow_mut()
             .insert(DictKey(Object::from_static("__new__")), wrapper);
@@ -5898,51 +6548,57 @@ fn register_new_metadata(wrapper: &Object, ty: &Rc<TypeObject>) {
     crate::descr_registry::set_builtin_module(wrapper, Object::None);
 }
 
-/// Like [`make_default_new`], but the wrapper knows which built-in type it
-/// was installed on, mirroring CPython's `tp_new_wrapper` "staticbase"
-/// check: calling `A.__new__(B, …)` when `B` overrides `A`'s `tp_new`
-/// raises "A.__new__(B) is not safe, use B.__new__()". Only the
-/// `int`/`bool` pair matters among WeavePy's built-ins (bool is the one
-/// built-in subclass with its own constructor semantics).
-fn make_owned_new(owner: &'static str) -> Object {
-    use crate::object::BuiltinFn;
-    fn reject_bool(owner: &str, args: &[Object]) -> Result<(), RuntimeError> {
-        if owner == "int" {
-            if let Some(Object::Type(cls)) = args.first() {
-                if cls.flags.is_builtin && cls.name == "bool" {
-                    return Err(crate::error::type_error(
-                        "int.__new__(bool) is not safe, use bool.__new__()".to_owned(),
-                    ));
-                }
+/// A built-in type's own `__new__`, and its half that runs no code. The
+/// wrapper knows its type, for the checks of CPython's `tp_new_wrapper`
+/// (`dict.__new__(SomeList)` is refused) and to build a subclass's value as
+/// the type would.
+#[allow(clippy::type_complexity)]
+fn make_typed_new(
+    bt: &BuiltinTypes,
+    ty: &Rc<TypeObject>,
+) -> (
+    Object,
+    Option<fn(&[Object]) -> Option<Result<Object, RuntimeError>>>,
+) {
+    macro_rules! of {
+        ($($kind:literal)*) => {
+            match seed_kinds(bt).iter().position(|k| Rc::ptr_eq(k, ty)) {
+                $(Some($kind) => (typed_new_of::<$kind>(), Some(typed_new_fast::<$kind>)),)*
+                // (`bool`, which has no subclasses.)
+                _ => (typed_new_of::<BOOL_KIND>(), None),
             }
-        }
-        Ok(())
+        };
     }
-    let owner2 = owner;
-    // Raw builtin, like `make_default_new` — CPython type dicts hold the
+    of!(0 1 2 3 4 5 6 7 8 9 10)
+}
+
+/// `bool`'s number beside [`seed_kinds`]'s.
+const BOOL_KIND: usize = 11;
+
+/// The type whose `__new__` has the number `kind`.
+fn kind_type(bt: &BuiltinTypes, kind: usize) -> &Rc<TypeObject> {
+    seed_kinds(bt).get(kind).copied().unwrap_or(&bt.bool_)
+}
+
+/// Whether the values of [`seed_kinds`]'s `kind` are filled by `__init__`:
+/// its `__new__` takes any arguments and ignores them.
+fn kind_fills_later(kind: usize) -> bool {
+    matches!(kind, 4 | 8..=10)
+}
+
+/// The wrapper of [`make_typed_new`].
+fn typed_new_of<const K: usize>() -> Object {
+    use crate::object::BuiltinFn;
+    // Raw builtin, like `make_default_new`: CPython type dicts hold the
     // bare `PyCFunction`, never a staticmethod wrapper.
     let obj = Object::Builtin(Rc::new(BuiltinFn {
         name: "__new__",
         binds_instance: false,
-        call: Box::new(move |args| {
-            reject_bool(owner, args)?;
-            object_new(args)
-        }),
-        // `int.__new__(cls, x, base=…)` — the argument clinic exposes
-        // `base` by keyword (pickletester's ComplexNewObjEx round-trips
-        // through NEWOBJ_EX exactly this way).
-        call_kw: Some(Box::new(move |args, kwargs| {
-            reject_bool(owner2, args)?;
-            if kwargs.is_empty() {
-                return object_new(args);
-            }
-            if let Some(res) = int_new_kw(args, kwargs) {
-                return res;
-            }
-            Err(crate::error::type_error(
-                "__new__() takes no keyword arguments".to_owned(),
-            ))
-        })),
+        call: Box::new(|args| typed_new::<K>(args, &[])),
+        // (By keyword: `int.__new__(cls, x, base=…)`, `str.__new__(cls, b,
+        // encoding=…)`; pickletester's ComplexNewObjEx goes through
+        // NEWOBJ_EX exactly this way.)
+        call_kw: Some(Box::new(typed_new::<K>)),
     }));
     crate::descr_registry::mark_default_new(&obj);
     // CPython `object.__new__`'s clinic string — `inspect.signature(
@@ -5953,38 +6609,111 @@ fn make_owned_new(owner: &'static str) -> Object {
     obj
 }
 
-/// `int.__new__(cls, …, base=…)`: forward the keyword form to the real int
-/// constructor, then re-wrap in `cls` when it's a strict subclass (CPython
-/// `long_new` → `long_subtype_new`). Returns `None` when `cls` isn't an
-/// int-family user type (the caller falls back to its arity policy).
-fn int_new_kw(
+/// The class that `of.__new__` (`of` a built-in type) is called for, its
+/// first argument, as CPython's `tp_new_wrapper` checks it.
+fn new_wrapper_class<'a>(
+    of: &Rc<TypeObject>,
+    args: &'a [Object],
+) -> Result<&'a Rc<TypeObject>, RuntimeError> {
+    let name = of.name.as_str();
+    let cls = match args.first() {
+        Some(Object::Type(cls)) => cls,
+        None => {
+            return Err(crate::error::type_error(format!(
+                "{name}.__new__(): not enough arguments"
+            )))
+        }
+        Some(x) => {
+            return Err(crate::error::type_error(format!(
+                "{name}.__new__(X): X is not a type object ({})",
+                x.type_name_owned()
+            )))
+        }
+    };
+    if !Rc::ptr_eq(cls, of) && !cls.is_subclass_of(of) {
+        return Err(crate::error::type_error(format!(
+            "{name}.__new__({0}): {0} is not a subtype of {name}",
+            cls.name
+        )));
+    }
+    Ok(cls)
+}
+
+/// `T.__new__(cls, ...)` for the built-in type `T` numbered `K`.
+fn typed_new<const K: usize>(
     args: &[Object],
     kwargs: &[(String, Object)],
-) -> Option<Result<Object, RuntimeError>> {
-    use crate::types::PyInstance;
-    let Some(Object::Type(cls)) = args.first() else {
-        return None;
-    };
+) -> Result<Object, RuntimeError> {
     let bt = builtin_types();
-    if !cls.is_subclass_of(&bt.int_) {
-        return None;
+    let of = kind_type(bt, K);
+    let cls = new_wrapper_class(of, args)?;
+    if kind_fills_later(K) {
+        // (`dict.__new__(dict, x)` is an empty dict.)
+        let builtin = cls.flags.is_builtin;
+        let other = builtin && kwargs.is_empty() && !Rc::ptr_eq(cls, of);
+        return object_new(if other { args } else { &args[..1] });
     }
-    if cls.flags.is_builtin && !Rc::ptr_eq(cls, &bt.int_) {
-        // bool (and any other builtin int-family type) rejects kwargs.
-        return None;
+    // `bool`'s own constructor makes its two values only.
+    if K == 0 && Rc::ptr_eq(cls, &bt.bool_) {
+        return Err(crate::error::type_error(
+            "int.__new__(bool) is not safe, use bool.__new__()",
+        ));
     }
-    let ptr = crate::vm_singletons::current_interpreter_ptr()?;
+    if kwargs.is_empty() {
+        return object_new(args);
+    }
+    let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() else {
+        return object_new(args);
+    };
     // SAFETY: published by an enclosing VM frame still live on this
     // thread; the GIL keeps the access exclusive.
     let interp = unsafe { &mut *ptr };
-    let v = match interp.type_call_default(&bt.int_, &args[1..], kwargs) {
-        Ok(v) => v,
-        Err(e) => return Some(Err(e)),
-    };
-    if Rc::ptr_eq(cls, &bt.int_) {
-        return Some(Ok(v));
+    let v = interp.type_call_default(of, &args[1..], kwargs)?;
+    if cls.flags.is_builtin {
+        return Ok(v);
     }
-    let inst = Object::Instance(Rc::new(PyInstance::with_native(cls.clone(), v)));
+    let inst = Object::Instance(Rc::new(crate::types::PyInstance::with_native(
+        cls.clone(),
+        v,
+    )));
+    crate::gc_trace::track(&inst);
+    Ok(inst)
+}
+
+/// [`typed_new`] of a class written in Python, its value one of the type
+/// already or none (a subclass's `super().__new__(cls, value)`, as
+/// `email`'s `Terminal` tokens make): the allocation, which runs no code.
+/// `None` touched nothing.
+fn typed_new_fast<const K: usize>(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Type(cls), rest @ ..] = args else {
+        return None;
+    };
+    if cls.flags.is_builtin || !cls.is_subclass_of(kind_type(builtin_types(), K)) {
+        return None;
+    }
+    let native = match (K, rest) {
+        (0, [v @ (Object::Int(_) | Object::Long(_))])
+        | (1, [v @ Object::Float(_)])
+        | (2, [v @ Object::Complex(_)])
+        | (3, [v @ Object::Str(_)])
+        | (5, [v @ Object::Bytes(_)])
+        | (6, [v @ Object::Tuple(_)])
+        | (7, [v @ Object::FrozenSet(_)]) => v.clone(),
+        (0, []) => Object::Int(0),
+        (1, []) => Object::Float(0.0),
+        (1, [Object::Int(n)]) => Object::Float(*n as f64),
+        (3, []) => Object::from_static(""),
+        (6, []) => Object::new_tuple(Vec::new()),
+        (4 | 7, []) => return Some(object_new(args)),
+        (8, _) => Object::new_list(Vec::new()),
+        (9, _) => Object::new_set_from(Vec::<Object>::new()),
+        (10, _) => Object::Dict(Rc::new(RefCell::new(DictData::default()))),
+        _ => return None,
+    };
+    let inst = Object::Instance(Rc::new(crate::types::PyInstance::with_native(
+        cls.clone(),
+        native,
+    )));
     crate::gc_trace::track(&inst);
     Some(Ok(inst))
 }
@@ -6029,11 +6758,12 @@ fn install_mutable_container_init(bt: &BuiltinTypes) {
         for (i, pair) in items.into_iter().enumerate() {
             let kv = interp.collect_iterable(&pair, globals)?;
             if kv.len() != 2 {
-                return Err(crate::error::type_error(format!(
+                return Err(crate::error::value_error(format!(
                     "dictionary update sequence element #{i} has length {}; 2 is required",
                     kv.len()
                 )));
             }
+            crate::builtins::ensure_dict_key(&kv[0])?;
             out.push((DictKey(kv[0].clone()), kv[1].clone()));
         }
         Ok(out)
@@ -6052,7 +6782,25 @@ fn install_mutable_container_init(bt: &BuiltinTypes) {
                 args.len() - 1
             )));
         }
-        if let Some(src) = args.get(1) {
+        // An exact dict into an empty one (`MyDict(d)`, what a dict
+        // subclass's construction from a dict comes to): its table copied
+        // whole, as `dict(d)` copies it, the keys hashed and told apart
+        // when they were stored.
+        let mut copied = false;
+        if let Some(Object::Dict(from)) = args.get(1) {
+            if !Rc::ptr_eq(from, target) {
+                let copy = from.try_borrow().ok().map(|from| from.clone());
+                if let (Some(copy), Ok(mut t)) = (copy, target.try_borrow_mut()) {
+                    if t.is_empty() {
+                        let old = std::mem::replace(&mut *t, copy);
+                        drop(t);
+                        drop(old);
+                        copied = true;
+                    }
+                }
+            }
+        }
+        if let Some(src) = args.get(1).filter(|_| !copied) {
             let interp = reenter()?;
             let globals = interp.builtins_dict();
             let merged: Vec<(DictKey, Object)> =
@@ -6063,9 +6811,11 @@ fn install_mutable_container_init(bt: &BuiltinTypes) {
                     dict_pairs_from_iterable(interp, src, &globals)?
                 };
             let mut t = target.borrow_mut();
-            for (k, v) in merged {
-                t.insert(k, v);
-            }
+            crate::object::key_cmp_scope(|| {
+                for (k, v) in merged {
+                    t.insert(k, v);
+                }
+            })?;
         }
         let mut t = target.borrow_mut();
         for (k, v) in kwargs {
@@ -6087,17 +6837,19 @@ fn install_mutable_container_init(bt: &BuiltinTypes) {
                 args.len() - 1
             )));
         }
+        // CPython's `list___init___impl` empties the list before it reads
+        // the source, so `list.__init__(xs, xs)` leaves `xs` empty.
+        let old = std::mem::take(&mut *target.borrow_mut());
+        crate::release_last_first(old);
         let items = match args.get(1) {
             Some(src) => {
                 let interp = reenter()?;
                 let globals = interp.builtins_dict();
-                interp.collect_iterable(src, &globals)?
+                interp.collect_list(src, &globals)?
             }
             None => Vec::new(),
         };
-        let mut t = target.borrow_mut();
-        t.clear();
-        t.extend(items);
+        target.borrow_mut().extend(items);
         Ok(Object::None)
     }
 
@@ -6113,6 +6865,33 @@ fn install_mutable_container_init(bt: &BuiltinTypes) {
                 "set expected at most 1 argument, got {}",
                 args.len() - 1
             )));
+        }
+        // Another set (`S(s)`, `S(other_s)`; a subclass's instance too,
+        // whatever its `__iter__`, as CPython's `set_update_internal`
+        // reads any set's table): the table copied whole, its elements
+        // hashed and told apart when they were stored.
+        let whole = match args.get(1) {
+            Some(Object::Set(s)) => Some(s),
+            Some(Object::Instance(inst)) => match inst.native.get() {
+                Some(Object::Set(s)) => {
+                    let cls = inst.cls_raw();
+                    (cls.native_kind.get() == 0 && cls.c_ext_ptr.get() == 0).then_some(s)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(from) = whole.filter(|from| !Rc::ptr_eq(from, target)) {
+            let copy = from.try_borrow().ok().map(|from| from.clone());
+            if let Some(copy) = copy {
+                if let Ok(mut t) = target.try_borrow_mut() {
+                    let old = std::mem::replace(&mut *t, copy);
+                    drop(t);
+                    // (The old elements go with no borrow held.)
+                    drop(old);
+                    return Ok(Object::None);
+                }
+            }
         }
         let items = match args.get(1) {
             Some(src) => {
@@ -6150,8 +6929,8 @@ fn install_mutable_container_init(bt: &BuiltinTypes) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(dict_init),
-            call_kw: Some(Box::new(dict_init_kw)),
+            call: crate::plain_args::call("__init__", dict_init),
+            call_kw: Some(crate::plain_args::call_kw("__init__", dict_init_kw)),
         })),
     );
     bt.list_.dict.borrow_mut().insert(
@@ -6159,7 +6938,7 @@ fn install_mutable_container_init(bt: &BuiltinTypes) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(list_init),
+            call: crate::plain_args::call("__init__", list_init),
             call_kw: None,
         })),
     );
@@ -6168,7 +6947,7 @@ fn install_mutable_container_init(bt: &BuiltinTypes) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(set_init),
+            call: crate::plain_args::call("__init__", set_init),
             call_kw: None,
         })),
     );
@@ -6180,8 +6959,11 @@ fn install_mutable_container_init(bt: &BuiltinTypes) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(crate::builtins::bytearray_init),
-            call_kw: Some(Box::new(crate::builtins::bytearray_init_kw)),
+            call: crate::plain_args::call("__init__", crate::builtins::bytearray_init),
+            call_kw: Some(crate::plain_args::call_kw(
+                "__init__",
+                crate::builtins::bytearray_init_kw,
+            )),
         })),
     );
 }
@@ -6201,7 +6983,7 @@ fn install_numeric_class_methods(bt: &BuiltinTypes) {
         let builtin = Object::Builtin(Rc::new(BuiltinFn {
             name,
             binds_instance: true,
-            call: Box::new(f),
+            call: crate::plain_args::call(name, f),
             call_kw: None,
         }));
         // Wrap as `classmethod` so descriptor binding skips the
@@ -6221,8 +7003,8 @@ fn install_numeric_class_methods(bt: &BuiltinTypes) {
         let builtin = Object::Builtin(Rc::new(BuiltinFn {
             name,
             binds_instance: true,
-            call: Box::new(move |args| f(args, &[])),
-            call_kw: Some(Box::new(f)),
+            call: crate::plain_args::call(name, move |args| f(args, &[])),
+            call_kw: Some(crate::plain_args::call_kw(name, f)),
         }));
         let cm = Object::ClassMethod(MethodWrapper::new(builtin));
         ty.dict
@@ -6292,7 +7074,7 @@ fn install_numeric_class_methods(bt: &BuiltinTypes) {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "__hash__",
                 binds_instance: true,
-                call: Box::new(value_hash),
+                call: crate::plain_args::call("__hash__", value_hash),
                 call_kw: None,
             })),
         );
@@ -6305,8 +7087,28 @@ fn install_numeric_class_methods(bt: &BuiltinTypes) {
         &bt.bytes_,
         &bt.tuple_,
         &bt.frozenset_,
+        &bt.method_,
+        &bt.builtin_function_,
+        &bt.method_wrapper_,
     ] {
         install_hash(ty);
+    }
+    // The comparisons of methods: of one function, or native method, bound to
+    // one object.
+    for ty in [&bt.method_, &bt.builtin_function_, &bt.method_wrapper_] {
+        install_method(ty, "__eq__", |args| method_equality(args, false));
+        install_method(ty, "__ne__", |args| method_equality(args, true));
+    }
+    fn method_equality(args: &[Object], negated: bool) -> Result<Object, RuntimeError> {
+        let [a, b] = args else {
+            return Err(crate::error::type_error("expected 1 argument, got 0"));
+        };
+        let same_class = Rc::ptr_eq(&crate::builtins::class_of(a), &crate::builtins::class_of(b));
+        Ok(if same_class {
+            Object::Bool(a.eq_value(b) != negated)
+        } else {
+            crate::vm_singletons::not_implemented()
+        })
     }
 
     // Expose the inherited numeric coercion dunders so a subclass that does
@@ -6324,7 +7126,7 @@ fn install_numeric_class_methods(bt: &BuiltinTypes) {
             Object::Builtin(Rc::new(BuiltinFn {
                 name,
                 binds_instance: true,
-                call: Box::new(f),
+                call: crate::plain_args::call(name, f),
                 call_kw: None,
             })),
         );
@@ -6340,20 +7142,27 @@ fn install_numeric_class_methods(bt: &BuiltinTypes) {
             Object::Bool(b) => Ok(Object::Int(i64::from(*b))),
             other => Err(crate::error::type_error(format!(
                 "descriptor '__int__' requires a 'int' object but received a '{}'",
-                other.type_name()
+                other.type_name_owned()
             ))),
+        }
+    }
+    /// The `float` that an instance of a subclass holds, C's included.
+    fn float_payload(o: &Object) -> Option<Object> {
+        match o {
+            Object::Foreign(s) => crate::foreign::number(s),
+            _ => o.native_value(),
         }
     }
     fn self_as_float(args: &[Object]) -> Result<Object, RuntimeError> {
         let o = args
             .first()
             .ok_or_else(|| crate::error::type_error("__float__ requires an argument"))?;
-        let native = o.native_value();
+        let native = float_payload(o);
         match native.as_ref().unwrap_or(o) {
             Object::Float(f) => Ok(Object::Float(*f)),
             other => Err(crate::error::type_error(format!(
                 "descriptor '__float__' requires a 'float' object but received a '{}'",
-                other.type_name()
+                other.type_name_owned()
             ))),
         }
     }
@@ -6364,7 +7173,7 @@ fn install_numeric_class_methods(bt: &BuiltinTypes) {
         let o = args
             .first()
             .ok_or_else(|| crate::error::type_error("__int__ requires an argument"))?;
-        let native = o.native_value();
+        let native = float_payload(o);
         match native.as_ref().unwrap_or(o) {
             Object::Float(f) => {
                 if f.is_nan() {
@@ -6383,10 +7192,16 @@ fn install_numeric_class_methods(bt: &BuiltinTypes) {
             }
             other => Err(crate::error::type_error(format!(
                 "descriptor '__int__' requires a 'float' object but received a '{}'",
-                other.type_name()
+                other.type_name_owned()
             ))),
         }
     }
+    install_method(&bt.none_type, "__bool__", |_| Ok(Object::Bool(false)));
+    install_method(&bt.not_implemented_type_, "__bool__", |_| {
+        Err(crate::error::type_error(
+            "NotImplemented should not be used in a boolean context",
+        ))
+    });
     install_method(&bt.int_, "__int__", self_as_int);
     install_method(&bt.int_, "__index__", self_as_int);
     install_method(&bt.float_, "__float__", self_as_float);

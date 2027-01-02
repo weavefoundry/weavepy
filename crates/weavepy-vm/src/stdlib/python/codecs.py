@@ -47,6 +47,8 @@ latin_1_encode = _codecs.latin_1_encode
 latin_1_decode = _codecs.latin_1_decode
 raw_unicode_escape_encode = _codecs.raw_unicode_escape_encode
 raw_unicode_escape_decode = _codecs.raw_unicode_escape_decode
+escape_decode = _codecs.escape_decode
+escape_encode = _codecs.escape_encode
 unicode_escape_encode = _codecs.unicode_escape_encode
 unicode_escape_decode = _codecs.unicode_escape_decode
 readbuffer_encode = _codecs.readbuffer_encode
@@ -331,122 +333,6 @@ def _alias_resolve(encoding):
 # faithful pure-Python equivalents only drive the on-demand frozen codepages.
 
 
-def escape_decode(data, errors="strict"):
-    """Decode Python string-literal escapes in a bytes object.
-
-    CPython exposes this from `_codecs` (re-exported by `codecs` via its
-    star-import); `pickle` uses it to load protocol-0 STRING opcodes
-    (`test_datetime.test_compat_unpickle` round-trips Python-2 pickles
-    through it). Returns `(decoded_bytes, consumed_length)`.
-    """
-    if isinstance(data, str):
-        data = data.encode("latin-1")
-    data = bytes(data)
-    simple = {
-        0x5C: 0x5C,  # backslash
-        0x27: 0x27,  # '
-        0x22: 0x22,  # "
-        0x61: 0x07,  # \a
-        0x62: 0x08,  # \b
-        0x66: 0x0C,  # \f
-        0x6E: 0x0A,  # \n
-        0x72: 0x0D,  # \r
-        0x74: 0x09,  # \t
-        0x76: 0x0B,  # \v
-    }
-    out = bytearray()
-    i = 0
-    n = len(data)
-    first_invalid = None  # deferred DeprecationWarning message
-    while i < n:
-        c = data[i]
-        if c != 0x5C:
-            out.append(c)
-            i += 1
-            continue
-        i += 1
-        if i >= n:
-            raise ValueError("Trailing \\ in string")
-        c = data[i]
-        i += 1
-        if c == 0x0A:
-            pass  # line continuation: swallowed
-        elif c in simple:
-            out.append(simple[c])
-        elif 0x30 <= c <= 0x37:
-            # Octal escape: up to three digits.
-            v = c - 0x30
-            for _ in range(2):
-                if i < n and 0x30 <= data[i] <= 0x37:
-                    v = (v << 3) + (data[i] - 0x30)
-                    i += 1
-                else:
-                    break
-            if v > 0o377 and first_invalid is None:
-                first_invalid = (
-                    'b"\\%o" is an invalid octal escape sequence. '
-                    'Such sequences will not work in the future. ' % v)
-            out.append(v & 0xFF)
-        elif c == 0x78:  # \xHH
-            hexdig = b"0123456789abcdefABCDEF"
-            if i + 2 <= n and data[i] in hexdig and data[i + 1] in hexdig:
-                out.append(int(data[i:i + 2], 16))
-                i += 2
-            else:
-                if errors == "strict":
-                    raise ValueError(
-                        "invalid \\x escape at position %d" % (i - 2))
-                elif errors == "replace":
-                    out.append(0x3F)  # '?'
-                elif errors != "ignore":
-                    raise ValueError(
-                        "decoding error; unknown error handling code: %s"
-                        % errors)
-                # CPython skips the (single) hexdigit of a truncated escape.
-                if i < n and data[i] in hexdig:
-                    i += 1
-        else:
-            # Unknown escape: kept verbatim (backslash included), with a
-            # DeprecationWarning for the first one (CPython
-            # `_PyBytes_DecodeEscape2`).
-            if first_invalid is None:
-                first_invalid = (
-                    'b"\\%s" is an invalid escape sequence. '
-                    'Such sequences will not work in the future. ' % chr(c))
-            out.append(0x5C)
-            out.append(c)
-    if first_invalid is not None:
-        import warnings
-        warnings.warn(first_invalid, DeprecationWarning, stacklevel=2)
-    return bytes(out), n
-
-
-def escape_encode(data, errors="strict"):
-    """Inverse of `escape_decode`: bytes → Python-literal escaped bytes."""
-    # CPython's `escape_encode` takes exactly `bytes` (`O!` converter):
-    # even `bytearray` is a TypeError.
-    if type(data) is not bytes:
-        raise TypeError(
-            "escape_encode() argument 'data' must be bytes, not %s"
-            % type(data).__name__)
-    out = bytearray()
-    for c in bytes(data):
-        if c in (0x27, 0x5C):  # ' and backslash
-            out.append(0x5C)
-            out.append(c)
-        elif c == 0x09:
-            out += b"\\t"
-        elif c == 0x0A:
-            out += b"\\n"
-        elif c == 0x0D:
-            out += b"\\r"
-        elif c < 0x20 or c >= 0x7F:
-            out += ("\\x%02x" % c).encode("ascii")
-        else:
-            out.append(c)
-    return bytes(out), len(data)
-
-
 def make_identity_dict(rng):
     """`{i: i for i in rng}` (CPython ``codecs.make_identity_dict``)."""
     return {i: i for i in rng}
@@ -512,6 +398,10 @@ def charmap_decode(input, errors="strict", mapping=None):
     data = bytes(input)
     if mapping is None:
         return (data.decode("latin-1", errors), len(data))
+    if type(mapping) is str:
+        text = _codecs._charmap_text(data, mapping)
+        if text is not None:
+            return (text, len(data))
     out = []
     i = 0
     n = len(data)
@@ -579,6 +469,10 @@ def charmap_encode(input, errors="strict", mapping=None):
             % type(input).__name__)
     if mapping is None:
         return (input.encode("latin-1", errors), len(input))
+    if type(mapping) is dict and type(input) is str:
+        out = _codecs._charmap_bytes(input, mapping)
+        if out is not None:
+            return (out, len(input))
     out = bytearray()
     i = 0
     n = len(input)
@@ -1741,8 +1635,32 @@ _CJK_DBCS_NAMES = frozenset((
 # relies on `TextIOWrapper`'s internal re-lookup seeing the change.
 _CODEC_CACHE = {}
 
+# The codec each spelling of a name last resolved to (the object
+# `_CODEC_CACHE` holds for its normalised name), so a repeated lookup
+# skips the normalisation: `'utf-8'` and `'UTF8'` are two entries for
+# one codec. Emptied with `_CODEC_CACHE`, and bounded.
+_LOOKUP_MEMO = {}
+
+# The names that no `encodings` module has (`encodings._cache` keeps these
+# too): each was looked for along the import path. Emptied and bounded as
+# `_LOOKUP_MEMO`.
+_NO_MODULE = {}
+
 
 def lookup(encoding):
+    if type(encoding) is str and not _USER_CODECS:
+        info = _LOOKUP_MEMO.get(encoding)
+        if info is not None:
+            return info
+    info = _lookup(encoding)
+    if type(encoding) is str and not _USER_CODECS:
+        if len(_LOOKUP_MEMO) >= 256:
+            _LOOKUP_MEMO.clear()
+        _LOOKUP_MEMO[encoding] = info
+    return info
+
+
+def _lookup(encoding):
     # CPython's `_codecs.lookup` receives the name as a C string (the `s`
     # format code), which (1) requires ``str`` and (2) rejects an embedded NUL
     # with ``ValueError`` before any registry lookup — so e.g.
@@ -1905,9 +1823,14 @@ def _frozen_encodings_lookup(norm):
     miss (``None``)."""
     if not norm or not norm.replace("_", "").isalnum():
         return None
+    if norm in _NO_MODULE:
+        return None
     try:
         mod = __import__("encodings." + norm, fromlist=["getregentry"])
     except ImportError:
+        if len(_NO_MODULE) >= 256:
+            _NO_MODULE.clear()
+        _NO_MODULE[norm] = None
         return None
     getreg = getattr(mod, "getregentry", None)
     if getreg is None:
@@ -1939,7 +1862,24 @@ def _note_codec_failure(exc, operation, encoding):
         pass
 
 
+# The spellings of the text codecs that `str.encode` and `bytes.decode`
+# run themselves, with the result their registry entries give: for these
+# `encode` and `decode` skip the lookup and the `(result, length)` pair.
+_DIRECT_TEXT_CODECS = frozenset((
+    "utf-8", "utf8", "utf_8", "UTF-8", "UTF8",
+    "ascii", "ASCII", "us-ascii",
+    "latin-1", "latin1", "latin_1", "iso-8859-1", "ISO-8859-1",
+))
+
+
 def encode(obj, encoding="utf-8", errors="strict"):
+    if (type(obj) is str and encoding in _DIRECT_TEXT_CODECS
+            and type(encoding) is str and not _USER_CODECS):
+        try:
+            return obj.encode(encoding, errors)
+        except BaseException as exc:
+            _note_codec_failure(exc, "encoding", encoding)
+            raise
     info = lookup(encoding)
     try:
         out, _ = info.encode(obj, errors)
@@ -1950,6 +1890,13 @@ def encode(obj, encoding="utf-8", errors="strict"):
 
 
 def decode(obj, encoding="utf-8", errors="strict"):
+    if (type(obj) is bytes and encoding in _DIRECT_TEXT_CODECS
+            and type(encoding) is str and not _USER_CODECS):
+        try:
+            return obj.decode(encoding, errors)
+        except BaseException as exc:
+            _note_codec_failure(exc, "decoding", encoding)
+            raise
     info = lookup(encoding)
     try:
         out, _ = info.decode(obj, errors)
@@ -1996,6 +1943,8 @@ def unregister(search_function):
     # CPython clears `interp->codec_search_cache` when the function was
     # registered, so a stale entry it served can't survive.
     _CODEC_CACHE.clear()
+    _LOOKUP_MEMO.clear()
+    _NO_MODULE.clear()
 
 
 _SEARCH_FUNCS = []

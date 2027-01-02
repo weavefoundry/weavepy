@@ -446,7 +446,9 @@ class SignalDict(SignalDictMixin, dict):
 
     def copy(self):
         self._check_valid()
-        return dict(self)
+        # (The mapping's own entries, as `dict(self)` reads them through
+        # the checked `__getitem__`, without a call a key.)
+        return dict.copy(self)
 
 ##### Context Functions ##################################################
 
@@ -670,7 +672,18 @@ class Decimal(object):
         # From a string
         # REs insist on real strings, so we can too.
         if isinstance(value, str):
-            m = _parser(value.strip().replace("_", ""))
+            text = value.strip().replace("_", "")
+            # WeavePy: a bare infinity or NaN (how a sentinel is spelled)
+            # is read here; every other string goes to the pattern.
+            if 3 <= len(text) <= 9 and text.isascii():
+                kind = _SPECIAL_TEXTS.get(text.lstrip('+-').lower())
+                if kind is not None and len(text.lstrip('+-')) >= len(text) - 1:
+                    self._sign = 1 if text[0] == '-' else 0
+                    self._int = '0' if kind == 'F' else ''
+                    self._exp = kind
+                    self._is_special = True
+                    return self
+            m = _parser(text)
             if m is None:
                 context = _resolve_context(context)
                 return context._raise_error(ConversionSyntax,
@@ -685,14 +698,14 @@ class Decimal(object):
                 # finite number
                 fracpart = m.group('frac') or ''
                 exp = int(m.group('exp') or '0')
-                self._int = str(int(intpart+fracpart))
+                self._int = _int_to_str(_str_to_int(intpart+fracpart))
                 self._exp = exp - len(fracpart)
                 self._is_special = False
             else:
                 diag = m.group('diag')
                 if diag is not None:
                     # NaN
-                    self._int = str(int(diag or '0')).lstrip('0')
+                    self._int = _int_to_str(_str_to_int(diag or '0')).lstrip('0')
                     if m.group('signal'):
                         self._exp = 'N'
                     else:
@@ -726,7 +739,7 @@ class Decimal(object):
         # From an internal working value
         if isinstance(value, _WorkRep):
             self._sign = value.sign
-            self._int = str(value.int)
+            self._int = _int_to_str(value.int)
             self._exp = int(value.exp)
             self._is_special = False
             return self
@@ -753,9 +766,9 @@ class Decimal(object):
                 digits = []
                 for digit in value[1]:
                     if isinstance(digit, int) and 0 <= digit <= 9:
-                        # skip leading zeros
+                        # skip leading zeros (a bool digit is its int)
                         if digits or digit != 0:
-                            digits.append(digit)
+                            digits.append(int(digit))
                     else:
                         raise ValueError("The second value in the tuple must "
                                          "be composed of integers in the range "
@@ -834,7 +847,7 @@ class Decimal(object):
         if isinstance(f, int):                # handle integer inputs
             sign = 0 if f >= 0 else 1
             k = 0
-            coeff = str(abs(f))
+            coeff = _int_to_str(abs(f))
         elif isinstance(f, float):
             if _math.isinf(f) or _math.isnan(f):
                 return cls(repr(f))
@@ -1454,7 +1467,7 @@ class Decimal(object):
         op1 = _WorkRep(self)
         op2 = _WorkRep(other)
 
-        ans = _dec_from_triple(resultsign, str(op1.int * op2.int), resultexp)
+        ans = _dec_from_triple(resultsign, _int_to_str(op1.int * op2.int), resultexp)
         ans = ans._fix(context)
 
         return ans
@@ -1515,7 +1528,7 @@ class Decimal(object):
                     coeff //= 10
                     exp += 1
 
-        ans = _dec_from_triple(sign, str(coeff), exp)
+        ans = _dec_from_triple(sign, _int_to_str(coeff), exp)
         return ans._fix(context)
 
     def _divide(self, /, other, context):
@@ -1543,8 +1556,8 @@ class Decimal(object):
                 op2.int *= 10**(op2.exp - op1.exp)
             q, r = divmod(op1.int, op2.int)
             if q < 10**context.prec:
-                return (_dec_from_triple(sign, str(q), 0),
-                        _dec_from_triple(self._sign, str(r), ideal_exp))
+                return (_dec_from_triple(sign, _int_to_str(q), 0),
+                        _dec_from_triple(self._sign, _int_to_str(r), ideal_exp))
 
         # Here the quotient is too large to be representable
         ans = context._raise_error(DivisionImpossible,
@@ -1716,7 +1729,7 @@ class Decimal(object):
             sign = 1-sign
             r = -r
 
-        ans = _dec_from_triple(sign, str(r), ideal_exponent)
+        ans = _dec_from_triple(sign, _int_to_str(r), ideal_exponent)
         return ans._fix(context)
 
     def __floordiv__(self, /, other, context=None):
@@ -1866,7 +1879,7 @@ class Decimal(object):
             changed = rounding_method(self, digits)
             coeff = self._int[:digits] or '0'
             if changed > 0:
-                coeff = str(int(coeff)+1)
+                coeff = _int_to_str(_str_to_int(coeff)+1)
                 if len(coeff) > context.prec:
                     coeff = coeff[:-1]
                     exp_min += 1
@@ -2207,7 +2220,7 @@ class Decimal(object):
             base = pow(base, 10, modulo)
         base = pow(base, exponent.int, modulo)
 
-        return _dec_from_triple(sign, str(base), 0)
+        return _dec_from_triple(sign, _int_to_str(base), 0)
 
     def _power_exact(self, /, other, p):
         """Attempt to compute self**other exactly.
@@ -2384,7 +2397,7 @@ class Decimal(object):
             # possible at this point.
             assert xc > 1, self
             assert xc % 10 != 0, self
-            strxc = str(xc)
+            strxc = _int_to_str(xc)
             if len(strxc) > p:
                 return None
             xe = -e-xe
@@ -2394,10 +2407,10 @@ class Decimal(object):
         if ye >= 0:
             m, n = yc*10**ye, 1
         else:
-            if xe != 0 and len(str(abs(yc*xe))) <= -ye:
+            if xe != 0 and len(_int_to_str(abs(yc*xe))) <= -ye:
                 return None
             xc_bits = _nbits(xc)
-            if len(str(abs(yc)*xc_bits)) <= -ye:
+            if len(_int_to_str(abs(yc)*xc_bits)) <= -ye:
                 return None
             m, n = yc, 10**(-ye)
             while m % 2 == n % 2 == 0:
@@ -2615,11 +2628,11 @@ class Decimal(object):
             extra = 3
             while True:
                 coeff, exp = _dpower(xc, xe, yc, ye, p+extra)
-                if coeff % (5*10**(len(str(coeff))-p-1)):
+                if coeff % (5*10**(len(_int_to_str(coeff))-p-1)):
                     break
                 extra += 3
 
-            ans = _dec_from_triple(result_sign, str(coeff), exp)
+            ans = _dec_from_triple(result_sign, _int_to_str(coeff), exp)
 
         # unlike exp, ln and log10, the power function respects the
         # rounding mode; no need to switch to ROUND_HALF_EVEN here
@@ -2821,7 +2834,7 @@ class Decimal(object):
         changed = this_function(self, digits)
         coeff = self._int[:digits] or '0'
         if changed == 1:
-            coeff = str(int(coeff)+1)
+            coeff = _int_to_str(_str_to_int(coeff)+1)
         return _dec_from_triple(self._sign, coeff, exp)
 
     def _round(self, /, places, rounding):
@@ -2983,7 +2996,7 @@ class Decimal(object):
             if n % 5 == 0:
                 n += 1
 
-        ans = _dec_from_triple(0, str(n), e)
+        ans = _dec_from_triple(0, _int_to_str(n), e)
 
         # round, and fit to current context
         context = context._shallow_copy()
@@ -3270,11 +3283,11 @@ class Decimal(object):
             extra = 3
             while True:
                 coeff, exp = _dexp(c, e, p+extra)
-                if coeff % (5*10**(len(str(coeff))-p-1)):
+                if coeff % (5*10**(len(_int_to_str(coeff))-p-1)):
                     break
                 extra += 3
 
-            ans = _dec_from_triple(0, str(coeff), exp)
+            ans = _dec_from_triple(0, _int_to_str(coeff), exp)
 
         # at this stage, ans should round correctly with *any*
         # rounding mode, not just with ROUND_HALF_EVEN
@@ -3357,11 +3370,11 @@ class Decimal(object):
         c, e = op.int, op.exp
         if adj == 0:
             # 1 < self < 10
-            num = str(c-10**-e)
-            den = str(c)
+            num = _int_to_str(c-10**-e)
+            den = _int_to_str(c)
             return len(num) - len(den) - (num < den)
         # adj == -1, 0.1 <= self < 1
-        return e + len(str(10**-e - c)) - 1
+        return e + len(_int_to_str(10**-e - c)) - 1
 
 
     def ln(self, /, context=None):
@@ -3402,10 +3415,10 @@ class Decimal(object):
         while True:
             coeff = _dlog(c, e, places)
             # assert len(str(abs(coeff)))-p >= 1
-            if coeff % (5*10**(len(str(abs(coeff)))-p-1)):
+            if coeff % (5*10**(len(_int_to_str(abs(coeff)))-p-1)):
                 break
             places += 3
-        ans = _dec_from_triple(int(coeff<0), str(abs(coeff)), -places)
+        ans = _dec_from_triple(int(coeff<0), _int_to_str(abs(coeff)), -places)
 
         context = context._shallow_copy()
         rounding = context._set_rounding(ROUND_HALF_EVEN)
@@ -3436,11 +3449,11 @@ class Decimal(object):
         c, e = op.int, op.exp
         if adj == 0:
             # 1 < self < 10
-            num = str(c-10**-e)
-            den = str(231*c)
+            num = _int_to_str(c-10**-e)
+            den = _int_to_str(231*c)
             return len(num) - len(den) - (num < den) + 2
         # adj == -1, 0.1 <= self < 1
-        num = str(10**-e-c)
+        num = _int_to_str(10**-e-c)
         return len(num) + e - (num < "231") - 1
 
     def log10(self, /, context=None):
@@ -3482,10 +3495,10 @@ class Decimal(object):
             while True:
                 coeff = _dlog10(c, e, places)
                 # assert len(str(abs(coeff)))-p >= 1
-                if coeff % (5*10**(len(str(abs(coeff)))-p-1)):
+                if coeff % (5*10**(len(_int_to_str(abs(coeff)))-p-1)):
                     break
                 places += 3
-            ans = _dec_from_triple(int(coeff<0), str(abs(coeff)), -places)
+            ans = _dec_from_triple(int(coeff<0), _int_to_str(abs(coeff)), -places)
 
         context = context._shallow_copy()
         rounding = context._set_rounding(ROUND_HALF_EVEN)
@@ -3904,15 +3917,12 @@ class Decimal(object):
     def __reduce__(self, /):
         return (self.__class__, (str(self),))
 
+    # (A subclass's instance too, as the C class has it.)
     def __copy__(self, /):
-        if type(self) is Decimal:
-            return self     # I'm immutable; therefore I am my own clone
-        return self.__class__(str(self))
+        return self     # I'm immutable; therefore I am my own clone
 
-    def __deepcopy__(self, /, memo):
-        if type(self) is Decimal:
-            return self     # My components are also immutable
-        return self.__class__(str(self))
+    def __deepcopy__(self, memo, /):
+        return self     # My components are also immutable
 
     # PEP 3101 support.  the _localeconv keyword argument should be
     # considered private: it's provided for ease of testing only.
@@ -3945,7 +3955,7 @@ class Decimal(object):
         # uppercased 'n' (with a DeprecationWarning).
         if specifier and specifier[-1] == 'N':
             lowered = specifier[:-1] + 'n'
-            if _parse_format_specifier_regex.match(lowered) is not None:
+            if _format_specifier_match(lowered) is not None:
                 import warnings
                 warnings.warn("Format specifier 'N' is deprecated. "
                               "Use 'n' instead.",
@@ -4037,8 +4047,9 @@ def _validate_localeconv_override(lc):
     if not isinstance(lc, dict):
         raise TypeError("optional argument must be a dict")
     try:
+        import locale as _locale
         char_max = _locale.CHAR_MAX
-    except (NameError, AttributeError):
+    except (ImportError, AttributeError):
         char_max = 127
     dp = lc.get('decimal_point', '.')
     if not isinstance(dp, str) or len(dp) != 1:
@@ -4151,14 +4162,14 @@ class Context(object):
         if traps is None:
             self.traps = dc.traps.copy()
         elif not isinstance(traps, dict):
-            self.traps = dict((s, int(s in traps)) for s in _signals + traps)
+            self.traps = dict((s, s in traps) for s in _signals + traps)
         else:
             self.traps = traps
 
         if flags is None:
-            self.flags = dict.fromkeys(_signals, 0)
+            self.flags = dict.fromkeys(_signals, False)
         elif not isinstance(flags, dict):
-            self.flags = dict((s, int(s in flags)) for s in _signals + flags)
+            self.flags = dict((s, s in flags) for s in _signals + flags)
         else:
             self.flags = flags
 
@@ -4213,6 +4224,9 @@ class Context(object):
                 return self._set_signal_dict(name, value)
             elif name == '_ignored_flags':
                 return object.__setattr__(self, name, value)
+            elif type(self) is not Context:
+                # (A subclass has a dictionary of its own.)
+                return object.__setattr__(self, name, value)
             else:
                 raise AttributeError(
                     "'decimal.Context' object has no attribute '%s'" % name)
@@ -4222,7 +4236,7 @@ class Context(object):
             _context_changed()
 
     def __delattr__(self, /, name):
-        raise AttributeError("%s cannot be deleted" % name)
+        raise AttributeError("context attributes cannot be deleted")
 
     # Support for pickling, copy, and deepcopy
     def __reduce__(self, /):
@@ -4265,10 +4279,26 @@ class Context(object):
 
     def copy(self, /):
         """Returns a deep copy from self."""
-        nc = Context(self.prec, self.rounding, self.Emin, self.Emax,
-                     self.capitals, self.clamp,
-                     self.flags.copy(), self.traps.copy())
-        nc._ignored_flags = self._ignored_flags
+        # WEAVEPY: the source's values are a context's, already checked, so
+        # the copy (a plain Context, as the C type's is) takes them as they
+        # are; its flag and trap mappings are new ones it owns.
+        nc = object.__new__(Context)
+        _set = object.__setattr__
+        _set(nc, 'prec', self.prec)
+        _set(nc, 'rounding', self.rounding)
+        _set(nc, 'Emin', self.Emin)
+        _set(nc, 'Emax', self.Emax)
+        _set(nc, 'capitals', self.capitals)
+        _set(nc, 'clamp', self.clamp)
+        # (In `__init__`'s order, so the copy keeps the class's attribute
+        # layout.)
+        _set(nc, '_ignored_flags', self._ignored_flags)
+        owner = _weakref.ref(nc)
+        for name in ('traps', 'flags'):
+            d = SignalDict(dict.copy(getattr(self, name)))
+            d._owner = owner
+            _set(nc, name, d)
+        _context_changed()
         return nc
     __copy__ = copy
 
@@ -5908,8 +5938,8 @@ def _normalize(op1, op2, prec = 0):
     # as adding any positive quantity smaller than 10**exp; similarly
     # for subtraction.  So if other is smaller than 10**exp we replace
     # it with 10**exp.  This avoids tmp.exp - other.exp getting too large.
-    tmp_len = len(str(tmp.int))
-    other_len = len(str(other.int))
+    tmp_len = len(_int_to_str(tmp.int))
+    other_len = len(_int_to_str(other.int))
     exp = tmp.exp + min(-1, tmp_len - prec - 2)
     if other_len + other.exp - 1 < exp:
         other.int = 1
@@ -5940,7 +5970,7 @@ def _decimal_lshift_exact(n, e):
         return n * 10**e
     else:
         # val_n = largest power of 10 dividing n.
-        str_n = str(abs(n))
+        str_n = _int_to_str(abs(n))
         val_n = len(str_n) - len(str_n.rstrip('0'))
         return None if val_n < -e else n // 10**-e
 
@@ -6015,7 +6045,7 @@ def _ilog(x, M, L = 8):
         R += 1
 
     # Taylor series with T terms
-    T = -int(-10*len(str(M))//(3*L))
+    T = -int(-10*len(_int_to_str(M))//(3*L))
     yshift = _rshift_nearest(y, R)
     w = _div_nearest(M, T)
     for k in range(T-1, 0, -1):
@@ -6036,7 +6066,7 @@ def _dlog10(c, e, p):
     #   f >= 0 and 1 <= d <= 10, or
     #   f <= 0 and 0.1 <= d <= 1.
     # Thus for c*10**e close to 1, f = 0
-    l = len(str(c))
+    l = len(_int_to_str(c))
     f = e+l - (e+l >= 1)
 
     if p > 0:
@@ -6069,7 +6099,7 @@ def _dlog(c, e, p):
     # rewrite c*10**e as d*10**f with either f >= 0 and 1 <= d <= 10,
     # or f <= 0 and 0.1 <= d <= 1.  Then we can compute 10**p * log(c*10**e)
     # as 10**p * log(d) + 10**p*f * log(10).
-    l = len(str(c))
+    l = len(_int_to_str(c))
     f = e+l - (e+l >= 1)
 
     # compute approximation to 10**p*log(d), with error < 27
@@ -6088,7 +6118,7 @@ def _dlog(c, e, p):
 
     # compute approximation to f*10**p*log(10), with error < 11.
     if f:
-        extra = len(str(abs(f)))-1
+        extra = len(_int_to_str(abs(f)))-1
         if p + extra >= 0:
             # error in f * _log10_digits(p+extra) < |f| * 1 = |f|
             # after division, error < |f|/10**extra + 0.5 < 10 + 0.5 < 11
@@ -6127,14 +6157,14 @@ class _Log10Memoize(object):
             while True:
                 # compute p+extra digits, correct to within 1ulp
                 M = 10**(p+extra+2)
-                digits = str(_div_nearest(_ilog(10*M, M), 100))
+                digits = _int_to_str(_div_nearest(_ilog(10*M, M), 100))
                 if digits[-extra:] != '0'*extra:
                     break
                 extra += 3
             # keep all reliable digits so far; remove trailing zeros
             # and next nonzero digit
             self.digits = digits.rstrip('0')[:-1]
-        return int(self.digits[:p+1])
+        return _str_to_int(self.digits[:p+1])
 
 _log10_digits = _Log10Memoize().getdigits
 
@@ -6162,7 +6192,7 @@ def _iexp(x, M, L=8):
     R = _nbits((x<<L)//M)
 
     # Taylor series.  (2**L)**T > M
-    T = -int(-10*len(str(M))//(3*L))
+    T = -int(-10*len(_int_to_str(M))//(3*L))
     y = _div_nearest(x, T)
     Mshift = M<<R
     for i in range(T-1, 0, -1):
@@ -6193,7 +6223,7 @@ def _dexp(c, e, p):
     p += 2
 
     # compute log(10) with extra precision = adjusted exponent of c*10**e
-    extra = max(0, e + len(str(c)) - 1)
+    extra = max(0, e + len(_int_to_str(c)) - 1)
     q = p + extra
 
     # compute quotient c*10**e/(log(10)) = c*10**(e+q)/(log(10)*10**q),
@@ -6227,7 +6257,7 @@ def _dpower(xc, xe, yc, ye, p):
     """
 
     # Find b such that 10**(b-1) <= |y| <= 10**b
-    b = len(str(abs(yc))) + ye
+    b = len(_int_to_str(abs(yc))) + ye
 
     # log(x) = lxc*10**(-p-b-1), to p+b+1 places after the decimal point
     lxc = _dlog(xc, xe, p+b+1)
@@ -6242,7 +6272,7 @@ def _dpower(xc, xe, yc, ye, p):
     if pc == 0:
         # we prefer a result that isn't exactly 1; this makes it
         # easier to compute a correctly rounded result in __pow__
-        if ((len(str(xc)) + xe >= 1) == (yc > 0)): # if x**y > 1:
+        if ((len(_int_to_str(xc)) + xe >= 1) == (yc > 0)): # if x**y > 1:
             coeff, exp = 10**(p-1)+1, 1-p
         else:
             coeff, exp = 10**p-1, -p
@@ -6259,7 +6289,7 @@ def _log10_lb(c, correction = {
     """Compute a lower bound for 100*log10(c) for a positive integer c."""
     if c <= 0:
         raise ValueError("The argument to _log10_lb should be nonnegative.")
-    str_c = str(c)
+    str_c = _int_to_str(c)
     return 100*len(str_c) - correction[str_c[0]]
 
 ##### Helper Functions ####################################################
@@ -6368,8 +6398,20 @@ ExtendedContext = Context(
 # at least one decimal digit, possibly after the decimal point.  The
 # lookahead expression '(?=\d|\.\d)' checks this.
 
-import re
-_parser = re.compile(r"""        # A numeric string consists of:
+# WeavePy: the patterns below are compiled when first used. The native
+# core parses plain numeric strings without them, so a program that only
+# does arithmetic never imports `re` (or `locale`, further down) on
+# account of this module, as one using CPython's C accelerator doesn't:
+# importing them cost twice what the rest of this module does.
+
+# The exponent field of the special values `_from_value` reads without
+# the pattern, by their text in lower case after an optional sign.
+_SPECIAL_TEXTS = {'inf': 'F', 'infinity': 'F', 'nan': 'n', 'snan': 'N'}
+
+def _parser(string):
+    global _parser
+    import re
+    _parser = re.compile(r"""        # A numeric string consists of:
 #    \s*
     (?P<sign>[-+])?              # an optional sign, followed by either...
     (
@@ -6387,9 +6429,24 @@ _parser = re.compile(r"""        # A numeric string consists of:
 #    \s*
     \z
 """, re.VERBOSE | re.IGNORECASE).match
+    return _parser(string)
 
-_all_zeros = re.compile('0*$').match
-_exact_half = re.compile('50*$').match
+# What CPython's `_pydecimal` asks of the patterns '0*$' and '50*$',
+# matched at `pos` in a coefficient's digits, without a pattern: the
+# rounding of every result that is worked out in Python asks one of them.
+
+def _all_zeros(digits, pos=0):
+    """Whether `digits` is zeros from `pos` to its end."""
+    if pos < 0:
+        pos = 0
+    n = len(digits)
+    return pos >= n or digits.count('0', pos) == n - pos
+
+def _exact_half(digits, pos=0):
+    """Whether `digits` from `pos` is a 5 and then zeros to its end."""
+    if pos < 0:
+        pos = 0
+    return digits[pos:pos+1] == '5' and _all_zeros(digits, pos + 1)
 
 ##### PEP3101 support functions ##############################################
 # The functions in this section have little to do with the Decimal
@@ -6400,7 +6457,14 @@ _exact_half = re.compile('50*$').match
 #
 #   [[fill]align][sign][z][#][0][minimumwidth][,][.precision][type]
 
-_parse_format_specifier_regex = re.compile(r"""\A
+_format_specifier_regex = None
+
+def _format_specifier_match(format_spec):
+    global _format_specifier_regex
+    regex = _format_specifier_regex
+    if regex is None:
+        import re
+        regex = _format_specifier_regex = re.compile(r"""\A
 (?:
    (?P<fill>.)?
    (?P<align>[<>=^])
@@ -6419,16 +6483,18 @@ _parse_format_specifier_regex = re.compile(r"""\A
 (?P<type>[eEfFgGn%])?
 \z
 """, re.VERBOSE|re.DOTALL)
+    return regex.match(format_spec)
 
-del re
+def __getattr__(name):
+    # The compiled pattern under the name it has in CPython's
+    # `_pydecimal`, for code that reaches for it.
+    if name == '_parse_format_specifier_regex':
+        _format_specifier_match('')
+        return _format_specifier_regex
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-# The locale module is only needed for the 'n' format specifier.  The
-# rest of the PEP 3101 code functions quite happily without it, so we
-# don't care too much if locale isn't present.
-try:
-    import locale as _locale
-except ImportError:
-    pass
+# The locale module is only needed for the 'n' format specifier and for
+# grouping.  WeavePy: it is imported where one of them asks for it.
 
 def _parse_format_specifier(format_spec, _localeconv=None):
     """Parse and validate a format specifier.
@@ -6449,7 +6515,7 @@ def _parse_format_specifier(format_spec, _localeconv=None):
       type: one of the characters 'eEfFgG%', or None
 
     """
-    m = _parse_format_specifier_regex.match(format_spec)
+    m = _format_specifier_match(format_spec)
     if m is None:
         raise ValueError("Invalid format specifier: " + format_spec)
 
@@ -6503,6 +6569,7 @@ def _parse_format_specifier(format_spec, _localeconv=None):
         # apart from separators, 'n' behaves just like 'g'
         format_dict['type'] = 'g'
         if _localeconv is None:
+            import locale as _locale
             _localeconv = _locale.localeconv()
         if format_dict['thousands_sep'] is not None:
             raise ValueError("Explicit thousands separator conflicts with "
@@ -6566,9 +6633,10 @@ def _group_lengths(grouping):
         return []
     elif grouping[-1] == 0 and len(grouping) >= 2:
         return chain(grouping[:-1], repeat(grouping[-2]))
-    elif grouping[-1] == _locale.CHAR_MAX:
-        return grouping[:-1]
     else:
+        import locale as _locale
+        if grouping[-1] == _locale.CHAR_MAX:
+            return grouping[:-1]
         raise ValueError('unrecognised format for grouping')
 
 def _insert_thousands_sep(digits, spec, min_width=1):
@@ -6664,9 +6732,12 @@ def _format_number(is_negative, intpart, fracpart, exp, spec):
 ##### Useful Constants (internal use only) ################################
 
 # Reusable defaults
-_Infinity = Decimal('Inf')
-_NegativeInfinity = Decimal('-Inf')
-_NaN = Decimal('NaN')
+# (WeavePy: built from their parts, as the constructor builds them from
+# 'Inf', '-Inf' and 'NaN', so that importing this module parses no
+# string and compiles no pattern.)
+_Infinity = _dec_from_triple(0, '0', 'F', True)
+_NegativeInfinity = _dec_from_triple(1, '0', 'F', True)
+_NaN = _dec_from_triple(0, '', 'n', True)
 _Zero = Decimal(0)
 _One = Decimal(1)
 _NegativeOne = Decimal(-1)
@@ -6698,8 +6769,10 @@ else:
     import contextvars as _contextvars
     _getcontext = _install_native(Decimal, Context, SignalDict, DecimalTuple,
                                   _signals, _current_context_var,
-                                  None, _rounding_modes,
+                                  (setcontext, DefaultContext, BasicContext,
+                                   ExtendedContext),
+                                  _rounding_modes,
                                   getcontext)
     if _getcontext is not None:
-        getcontext, _context_changed = _getcontext
+        getcontext, _context_changed, setcontext = _getcontext
     del _install_native, _contextvars, _getcontext

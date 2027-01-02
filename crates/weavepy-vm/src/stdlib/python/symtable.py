@@ -16,6 +16,8 @@ Everything else — the ``SymbolTable``/``Function``/``Class``/``Symbol``
 API and its semantics — matches CPython.
 """
 
+from enum import StrEnum
+
 import _symtable
 from _symtable import (
     USE,
@@ -82,16 +84,7 @@ class SymbolTableFactory:
 _newSymbolTable = SymbolTableFactory()
 
 
-class SymbolTableType:
-    """Named string constants for symbol-table block kinds.
-
-    CPython exposes these as ``enum.StrEnum`` members; WeavePy's ``enum``
-    has no ``StrEnum`` (and ``str`` subclassing is incomplete), so the
-    members are plain ``str`` constants. ``get_type()`` returns these, so
-    the comparisons users perform (``table.get_type() == "module"`` and
-    ``== SymbolTableType.MODULE``) both work.
-    """
-
+class SymbolTableType(StrEnum):
     MODULE = "module"
     FUNCTION = "function"
     CLASS = "class"

@@ -21,6 +21,7 @@ safe to run from a handler at any point of `get`.
 import _thread
 from collections import deque
 from time import monotonic as time
+import _weave_queue as _native
 from _weave_queue import simplequeue_pop as _pop
 
 __all__ = ['Empty', 'SimpleQueue']
@@ -51,12 +52,12 @@ class SimpleQueue:
     # blocking. Being a builtin matters — `SimpleQueue.put.__get__(inst)`
     # must produce a `builtin_function_or_method`, matching the C
     # accelerator (test_types.test_method_descriptor_crash).
-    from _weave_queue import simplequeue_put as put
+    put = _native.simplequeue_put
 
     # Native builtin (`_weave_queue.simplequeue_get`), as `put` is: an item
     # that is already waiting is popped there, and an empty queue or a
     # timeout comes to `_get_slow` below.
-    from _weave_queue import simplequeue_get as get
+    get = _native.simplequeue_get
 
     def _get_slow(self, block=True, timeout=None):
         '''Remove and return an item from the queue.
@@ -102,8 +103,8 @@ class SimpleQueue:
                 pass
 
     # `put(item, block=False)` and `get(block=False)`, native as they are.
-    from _weave_queue import simplequeue_put_nowait as put_nowait
-    from _weave_queue import simplequeue_get_nowait as get_nowait
+    put_nowait = _native.simplequeue_put_nowait
+    get_nowait = _native.simplequeue_get_nowait
 
     def empty(self):
         '''Return True if the queue is empty, False otherwise (not reliable!).'''

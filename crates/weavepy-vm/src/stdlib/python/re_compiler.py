@@ -765,6 +765,11 @@ def dis(code):
 _WARN_MARKS = ('[[', '--', '&&', '~~', '||')
 _WARN_MARKS_B = (b'[[', b'--', b'&&', b'~~', b'||')
 
+# Whether `_sre._cache_put` still keeps what it is given: it takes a
+# process's first few hundred programs, and one that compiles more (a
+# fuzzer, a generated lexer) stops serializing the rest.
+_cache_keeps = True
+
 def _cache_key(p, flags):
     t = type(p)
     if t is str:
@@ -786,6 +791,7 @@ def _cache_key(p, flags):
 
 def compile(p, flags=0):
     # internal: convert pattern list to internal format
+    global _cache_keeps
 
     key = _cache_key(p, flags)
     if key is not None:
@@ -822,9 +828,9 @@ def compile(p, flags=0):
     # the user-visible Pattern / Match objects live in the frozen
     # re._engine module (so callable re.sub, scanner, etc. stay in Python).
     indexgroup = tuple(indexgroup)
-    if key is not None:
+    if key is not None and _cache_keeps:
         try:
-            _sre._cache_put(key, _marshal.dumps(
+            _cache_keeps = _sre._cache_put(key, _marshal.dumps(
                 (p.state.flags, [int(c) for c in code], p.state.groups-1,
                  groupindex, indexgroup)))
         except Exception:

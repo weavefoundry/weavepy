@@ -6,6 +6,10 @@ round-trips, and synchronous in-process delivery via `raise_signal`.
 """
 
 import signal
+import unittest
+
+if not hasattr(signal, "SIGUSR1"):
+    raise unittest.SkipTest("POSIX signals only")
 
 
 # ---------------------------------------------------------------------------

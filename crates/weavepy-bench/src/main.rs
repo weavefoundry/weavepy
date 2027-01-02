@@ -427,6 +427,45 @@ fn cmd_gate(args: &[String]) -> io::Result<bool> {
     }
 }
 
+/// How many fresh copies of the two binaries the A/B gate tries before it
+/// calls a fixture regressed.
+const AB_RETRIES: usize = 3;
+
+/// Copies of the two binaries that an A/B comparison runs, deleted with
+/// this. Their paths have one length.
+struct FreshCopies {
+    dir: PathBuf,
+    new: PathBuf,
+    base: PathBuf,
+}
+
+impl FreshCopies {
+    /// `None` where they can't be made, and on Windows, where a binary
+    /// needs the files next to it.
+    fn of(new: &Path, base: &Path) -> Option<Self> {
+        if cfg!(windows) {
+            return None;
+        }
+        let dir = std::env::temp_dir().join(format!("weavepy-bench-ab-{}", std::process::id()));
+        let copies = FreshCopies {
+            new: dir.join("a").join("weavepy"),
+            base: dir.join("b").join("weavepy"),
+            dir,
+        };
+        for (from, to) in [(new, &copies.new), (base, &copies.base)] {
+            std::fs::create_dir_all(to.parent()?).ok()?;
+            std::fs::copy(from, to).ok()?;
+        }
+        Some(copies)
+    }
+}
+
+impl Drop for FreshCopies {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 /// The A/B gate: measure the PR binary against the merge-base binary
 /// interleaved on this machine and gate on the PR/base ratio.
 ///
@@ -464,8 +503,14 @@ fn cmd_gate_ab(opts: &RunOpts, base: &Path, pct: f64, baseline_pct: f64) -> io::
 
     // The same noise-rejection retry as the baseline gate: an
     // excursion can only inflate the leg it lands on, so re-measure
-    // regressed fixtures once and keep the lower PR/base ratio; a
+    // regressed fixtures and compare each binary's best time so far; a
     // genuine regression reproduces and still fails.
+    // Each retry runs fresh copies of both binaries. The physical pages
+    // that a file's code lies in stay the same for as long as the system
+    // caches the file, and an unlucky set of them evicts its own lines
+    // from the instruction cache (Apple's is larger, per way, than a
+    // page): every run of that one file is slow, where most copies'
+    // aren't. A copy can be unlucky too, hence more than one try.
     let retry_names = report.ab_regressed_fixture_names(pct);
     if !retry_names.is_empty() {
         println!(
@@ -480,34 +525,29 @@ fn cmd_gate_ab(opts: &RunOpts, base: &Path, pct: f64, baseline_pct: f64) -> io::
             None
         };
         let mut rows = report.rows;
-        for fix in discover_fixtures() {
-            if !retry_names.contains(&fix.name) {
-                continue;
-            }
-            let retry = run_one_ab(&fix, opts, &weavepy, base, python.as_deref())?;
-            let slot = rows
-                .iter_mut()
-                .find(|r| r.name == fix.name)
-                .expect("regressed fixture has a report row");
-            let better = match (retry.base_ratio, slot.base_ratio) {
-                (Some(nr), Some(or)) => nr < or,
-                _ => false,
+        for _ in 0..AB_RETRIES {
+            let copies = FreshCopies::of(&weavepy, base);
+            let (weavepy, base) = match &copies {
+                Some(c) => (c.new.as_path(), c.base.as_path()),
+                None => (weavepy.as_path(), base),
             };
-            if let (Some(or), Some(nr)) = (slot.base_ratio, retry.base_ratio) {
-                println!(
-                    "  {}: {:.3}× -> {:.3}× vs merge-base on retry ({})",
-                    fix.name,
-                    or,
-                    nr,
-                    if better {
-                        "kept retry"
-                    } else {
-                        "kept original"
-                    }
-                );
-            }
-            if better {
-                *slot = retry;
+            for fix in discover_fixtures() {
+                let slow = |r: &&mut weavepy_bench::report::Row| {
+                    r.name == fix.name && r.base_ratio.is_some_and(|br| br > 1.0 + pct / 100.0)
+                };
+                let Some(slot) = rows.iter_mut().find(slow) else {
+                    continue;
+                };
+                let retry = run_one_ab(&fix, opts, weavepy, base, python.as_deref())?;
+                let (was, now) = (slot.base_ratio, retry.base_ratio);
+                *slot = slot.clone().best_of(retry);
+                if let (Some(was), Some(now), Some(kept)) = (was, now, slot.base_ratio) {
+                    println!(
+                        "  {}: {was:.3}× -> {now:.3}× vs merge-base on retry \
+                         ({kept:.3}× by each binary's best)",
+                        fix.name
+                    );
+                }
             }
         }
         report = Report::new(rows);

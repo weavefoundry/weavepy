@@ -1982,54 +1982,69 @@ class BaseEventLoop(events.AbstractEventLoop):
         'call_later' callbacks.
         """
 
-        sched_count = len(self._scheduled)
-        if (sched_count > _MIN_SCHEDULED_TIMER_HANDLES and
-            self._timer_cancelled_count / sched_count >
-                _MIN_CANCELLED_TIMER_HANDLES_FRACTION):
-            # Remove delayed calls that were cancelled if their number
-            # is too high
-            new_scheduled = []
-            for handle in self._scheduled:
-                if handle._cancelled:
-                    handle._scheduled = False
+        # WeavePy: a stock loop's turn runs natively (`_weave_asyncio`).
+        # `_loop_turn` returns True when that's done; or how many ready
+        # handles are left to run below; or the selector's events, for
+        # them and the rest to run here; or None, for all of it to.
+        ntodo = _loop_turn(self)
+        if ntodo is True:
+            return
+        if ntodo is None or ntodo.__class__ is list:
+            event_list = ntodo
+            if event_list is None:
+                sched_count = len(self._scheduled)
+                if (sched_count > _MIN_SCHEDULED_TIMER_HANDLES and
+                    self._timer_cancelled_count / sched_count >
+                        _MIN_CANCELLED_TIMER_HANDLES_FRACTION):
+                    # Remove delayed calls that were cancelled if their number
+                    # is too high
+                    new_scheduled = []
+                    for handle in self._scheduled:
+                        if handle._cancelled:
+                            handle._scheduled = False
+                        else:
+                            new_scheduled.append(handle)
+
+                    heapq.heapify(new_scheduled)
+                    self._scheduled = new_scheduled
+                    self._timer_cancelled_count = 0
                 else:
-                    new_scheduled.append(handle)
+                    # Remove delayed calls that were cancelled from head of queue.
+                    while self._scheduled and self._scheduled[0]._cancelled:
+                        self._timer_cancelled_count -= 1
+                        handle = heapq.heappop(self._scheduled)
+                        handle._scheduled = False
 
-            heapq.heapify(new_scheduled)
-            self._scheduled = new_scheduled
-            self._timer_cancelled_count = 0
-        else:
-            # Remove delayed calls that were cancelled from head of queue.
-            while self._scheduled and self._scheduled[0]._cancelled:
-                self._timer_cancelled_count -= 1
-                handle = heapq.heappop(self._scheduled)
-                handle._scheduled = False
+                timeout = None
+                if self._ready or self._stopping:
+                    timeout = 0
+                elif self._scheduled:
+                    # Compute the desired timeout.
+                    timeout = self._scheduled[0]._when - self.time()
+                    if timeout > MAXIMUM_SELECT_TIMEOUT:
+                        timeout = MAXIMUM_SELECT_TIMEOUT
+                    elif timeout < 0:
+                        timeout = 0
 
-        timeout = None
-        if self._ready or self._stopping:
-            timeout = 0
-        elif self._scheduled:
-            # Compute the desired timeout.
-            timeout = self._scheduled[0]._when - self.time()
-            if timeout > MAXIMUM_SELECT_TIMEOUT:
-                timeout = MAXIMUM_SELECT_TIMEOUT
-            elif timeout < 0:
-                timeout = 0
+                event_list = self._selector.select(timeout)
+            self._process_events(event_list)
+            # Needed to break cycles when an exception occurs.
+            event_list = None
 
-        event_list = self._selector.select(timeout)
-        self._process_events(event_list)
-        # Needed to break cycles when an exception occurs.
-        event_list = None
-
-        # Handle 'later' callbacks that are ready.
-        end_time = self.time() + self._clock_resolution
-        while self._scheduled:
-            handle = self._scheduled[0]
-            if handle._when >= end_time:
-                break
-            handle = heapq.heappop(self._scheduled)
-            handle._scheduled = False
-            self._ready.append(handle)
+            ntodo = _loop_ready(self)
+            if ntodo is True:
+                return
+            if ntodo is None:
+                # Handle 'later' callbacks that are ready.
+                end_time = self.time() + self._clock_resolution
+                while self._scheduled:
+                    handle = self._scheduled[0]
+                    if handle._when >= end_time:
+                        break
+                    handle = heapq.heappop(self._scheduled)
+                    handle._scheduled = False
+                    self._ready.append(handle)
+                ntodo = len(self._ready)
 
         # This is the only place where callbacks are actually *called*.
         # All other places just add them to ready.
@@ -2037,7 +2052,6 @@ class BaseEventLoop(events.AbstractEventLoop):
         # callbacks scheduled by callbacks run this time around --
         # they will be run the next time (after another I/O poll).
         # Use an idiom that is thread-safe without using locks.
-        ntodo = len(self._ready)
         for i in range(ntodo):
             handle = self._ready.popleft()
             if handle._cancelled:
@@ -2088,7 +2102,11 @@ class BaseEventLoop(events.AbstractEventLoop):
 try:
     import _weave_asyncio
 except ImportError:
-    pass
+    def _loop_turn(loop):
+        return None
+    _loop_ready = _loop_turn
 else:
     _weave_asyncio.install_loop(BaseEventLoop, globals())
+    _loop_turn = _weave_asyncio.loop_turn
+    _loop_ready = _weave_asyncio.loop_ready
     del _weave_asyncio

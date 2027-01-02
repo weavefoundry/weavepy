@@ -31,7 +31,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "request",
                 binds_instance: false,
-                call: Box::new(https_request),
+                call: crate::plain_args::call("request", https_request),
                 call_kw: None,
             })),
         );
@@ -40,7 +40,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "open",
                 binds_instance: false,
-                call: Box::new(https_open),
+                call: crate::plain_args::call("open", https_open),
                 call_kw: None,
             })),
         );
@@ -49,7 +49,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "send",
                 binds_instance: false,
-                call: Box::new(https_send),
+                call: crate::plain_args::call("send", https_send),
                 call_kw: None,
             })),
         );
@@ -58,7 +58,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "recv",
                 binds_instance: false,
-                call: Box::new(https_recv),
+                call: crate::plain_args::call("recv", https_recv),
                 call_kw: None,
             })),
         );
@@ -67,7 +67,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "close",
                 binds_instance: false,
-                call: Box::new(https_close),
+                call: crate::plain_args::call("close", https_close),
                 call_kw: None,
             })),
         );

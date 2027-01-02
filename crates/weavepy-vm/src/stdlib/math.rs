@@ -282,6 +282,18 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             crate::leaf_builtins::register_fast(b, fast);
         }
     }
+    // `prod(xs, start=2)`.
+    if let Some(Object::Builtin(b)) = dict.borrow().get(&crate::object::StrKey("prod")) {
+        crate::leaf_builtins::register_fast_kw(b, &["/iterable", "*start"], prod_kw_fast);
+    }
+    // `isclose(a, b, rel_tol=1e-6)`, `isclose(a, b, abs_tol=1e-9)`.
+    if let Some(Object::Builtin(b)) = dict.borrow().get(&crate::object::StrKey("isclose")) {
+        crate::leaf_builtins::register_fast_kw(
+            b,
+            &["a", "b", "*rel_tol", "*abs_tol"],
+            isclose_kw_fast,
+        );
+    }
     Rc::new(PyModule {
         name: "math".to_owned(),
         filename: None,
@@ -289,12 +301,26 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
     })
 }
 
+/// Whether `half` is the fast half of `fsum()` or `prod()`, which fold the
+/// numbers of an iterable.
+#[cfg(feature = "jit")]
+pub(crate) fn is_fold(half: crate::leaf_builtins::Fast) -> bool {
+    [fsum_fast as crate::leaf_builtins::Fast, prod_fast]
+        .into_iter()
+        .any(|f| std::ptr::fn_addr_eq(f, half))
+}
+
 /// The fast halves of the commonest functions: the full body's result for
 /// plain `float` and `int` arguments whose result is an ordinary number,
 /// computed without the body's argument conversion and result checks. A
 /// domain or range error, or a NaN (which the body re-tags), declines to
 /// the full body.
-const FAST_HALVES: [(&str, crate::leaf_builtins::Fast); 12] = [
+const FAST_HALVES: [(&str, crate::leaf_builtins::Fast); 23] = [
+    ("gcd", gcd_fast),
+    ("prod", prod_fast),
+    ("sumprod", sumprod_fast),
+    ("dist", dist_fast),
+    ("fsum", fsum_fast),
     ("floor", floor_fast),
     ("ceil", ceil_fast),
     ("sqrt", sqrt_fast),
@@ -307,14 +333,124 @@ const FAST_HALVES: [(&str, crate::leaf_builtins::Fast); 12] = [
     ("hypot", hypot_fast),
     ("isfinite", isfinite_fast),
     ("isnan", isnan_fast),
+    ("trunc", trunc_fast),
+    ("isinf", isinf_fast),
+    ("log2", log2_fast),
+    ("log10", log10_fast),
+    ("tan", tan_fast),
+    ("atan", atan_fast),
 ];
 
-/// Whether `f` is one of [`FAST_HALVES`] (all pure).
-pub(crate) fn is_fast_half(f: crate::leaf_builtins::Fast) -> bool {
-    FAST_HALVES.iter().any(|&(_, g)| std::ptr::fn_addr_eq(g, f))
+/// The module's fast halves, which read their arguments and build a fresh
+/// result (see `pure_fast_half`).
+pub(crate) fn fast_halves() -> impl Iterator<Item = crate::leaf_builtins::Fast> {
+    FAST_HALVES.iter().map(|&(_, g)| g)
 }
 
 type FastResult = Option<Result<Object, RuntimeError>>;
+
+/// A list's or tuple's items, when every one is a plain `int` or `float`
+/// (reading them runs no code), handed to `f`.
+fn plain_numbers<R>(seq: &Object, f: impl FnOnce(&[Object]) -> Option<R>) -> Option<R> {
+    let plain = |xs: &[Object]| {
+        xs.iter()
+            .all(|x| matches!(x, Object::Int(_) | Object::Float(_)))
+    };
+    match seq {
+        Object::List(l) => {
+            let xs = l.try_borrow().ok()?;
+            plain(&xs).then(|| f(&xs)).flatten()
+        }
+        Object::Tuple(t) => plain(t).then(|| f(t)).flatten(),
+        Object::Str(_) => None,
+        // (Any other container whose items are read with no code run.)
+        _ => {
+            let xs = crate::seqiter::source_items(seq)?;
+            plain(&xs).then(|| f(&xs)).flatten()
+        }
+    }
+}
+
+/// `math.prod(xs)` (no `start`) of a list or tuple of plain numbers: the
+/// left-to-right product, machine ints while they don't overflow, then
+/// doubles once a `float` comes, as CPython's int and float paths compute
+/// it. An overflowing int product declines to the full body.
+fn prod_fast(args: &[Object]) -> FastResult {
+    let [seq] = args else {
+        return None;
+    };
+    prod_from(seq, &Object::Int(1))
+}
+
+/// `prod(xs, start=s)` with `start` a plain int or float (or not given):
+/// [`prod_fast`] from that start.
+fn prod_kw_fast(args: &[Object]) -> FastResult {
+    match args {
+        [seq] | [seq, Object::Unbound] => prod_from(seq, &Object::Int(1)),
+        [seq, start @ (Object::Int(_) | Object::Float(_))] => prod_from(seq, start),
+        _ => None,
+    }
+}
+
+fn prod_from(seq: &Object, start: &Object) -> FastResult {
+    let (int_start, flt_start) = match start {
+        Object::Int(i) => (*i, None),
+        Object::Float(f) => (1, Some(*f)),
+        _ => return None,
+    };
+    plain_numbers(seq, |xs| {
+        let mut int_acc: i64 = int_start;
+        let mut flt: Option<f64> = flt_start;
+        for (k, x) in xs.iter().enumerate() {
+            match (flt, x) {
+                (None, Object::Int(i)) => match int_acc.checked_mul(*i) {
+                    Some(v) => int_acc = v,
+                    // The ints that are left, by the factor.
+                    None => {
+                        let mut big = num_bigint::BigInt::from(int_acc);
+                        for x in &xs[k..] {
+                            match x {
+                                Object::Int(i) => big *= *i,
+                                Object::Long(b) => big *= &**b,
+                                _ => return None,
+                            }
+                        }
+                        return Some(Ok(Object::int_from_bigint(big)));
+                    }
+                },
+                (None, Object::Float(f)) => flt = Some(int_acc as f64 * f),
+                (Some(a), Object::Float(f)) => flt = Some(a * f),
+                (Some(a), Object::Int(i)) => flt = Some(a * *i as f64),
+                _ => return None,
+            }
+        }
+        Some(Ok(match flt {
+            Some(f) => Object::Float(f),
+            None => Object::Int(int_acc),
+        }))
+    })
+}
+
+/// `math.fsum(xs)` of a list or tuple of plain numbers: the full body,
+/// which reads such items with no code run.
+fn fsum_fast(args: &[Object]) -> FastResult {
+    let [seq] = args else {
+        return None;
+    };
+    plain_numbers(seq, |xs| {
+        // Ints each exact as a double (a weight vector, counts): the
+        // exact sum rounded once, which is what the partials compute.
+        const EXACT: i64 = 1 << 53;
+        let mut total: i128 = 0;
+        for x in xs {
+            match x {
+                Object::Int(i) if (-EXACT..=EXACT).contains(i) => total += i128::from(*i),
+                _ => return Some(math_fsum(args)),
+            }
+        }
+        Some(Ok(Object::Float(total as f64)))
+    })
+}
 
 /// A plain `float` or `int` argument's value.
 #[inline]
@@ -355,12 +491,45 @@ fn round_fast(args: &[Object], op: fn(f64) -> f64) -> FastResult {
     }
 }
 
+/// `gcd` of machine ints (`functools.reduce(math.gcd, xs)`): the binary
+/// GCD of their magnitudes, declining a result past `i64` (2**63).
+fn gcd_fast(args: &[Object]) -> FastResult {
+    let mut g = 0u64;
+    for a in args {
+        let Object::Int(i) = a else {
+            return None;
+        };
+        g = gcd_u64(g, i.unsigned_abs());
+    }
+    Some(Ok(Object::Int(i64::try_from(g).ok()?)))
+}
+
 fn floor_fast(args: &[Object]) -> FastResult {
     round_fast(args, f64::floor)
 }
 
 fn ceil_fast(args: &[Object]) -> FastResult {
     round_fast(args, f64::ceil)
+}
+
+fn trunc_fast(args: &[Object]) -> FastResult {
+    round_fast(args, f64::trunc)
+}
+
+fn log2_fast(args: &[Object]) -> FastResult {
+    unary_fast(args, |x| x > 0.0 && x.is_finite(), f64::log2)
+}
+
+fn log10_fast(args: &[Object]) -> FastResult {
+    unary_fast(args, |x| x > 0.0 && x.is_finite(), f64::log10)
+}
+
+fn tan_fast(args: &[Object]) -> FastResult {
+    unary_fast(args, f64::is_finite, f64::tan)
+}
+
+fn atan_fast(args: &[Object]) -> FastResult {
+    unary_fast(args, |x| !x.is_nan(), f64::atan)
 }
 
 fn sqrt_fast(args: &[Object]) -> FastResult {
@@ -407,11 +576,51 @@ fn hypot_fast(args: &[Object]) -> FastResult {
     Some(Ok(Object::Float(vector_norm(&mut [x, y], x.max(y), false))))
 }
 
+/// `math.dist(p, q)` of two lists or tuples of up to sixteen plain
+/// numbers each, the same number in both: the full body's norm of the
+/// differences, read in place with no vectors made. Points of different
+/// sizes decline to the full body, which raises.
+fn dist_fast(args: &[Object]) -> FastResult {
+    let [p, q] = args else {
+        return None;
+    };
+    plain_numbers(p, |ps| {
+        plain_numbers(q, |qs| {
+            if ps.len() != qs.len() || ps.len() > 16 {
+                return None;
+            }
+            let mut diffs = [0.0_f64; 16];
+            let (mut max, mut found_nan) = (0.0_f64, false);
+            for (slot, (a, b)) in diffs.iter_mut().zip(ps.iter().zip(qs)) {
+                let x = (plain_f64(a)? - plain_f64(b)?).abs();
+                found_nan |= x.is_nan();
+                if x > max {
+                    max = x;
+                }
+                *slot = x;
+            }
+            let n = ps.len();
+            Some(Ok(Object::Float(vector_norm(
+                &mut diffs[..n],
+                max,
+                found_nan,
+            ))))
+        })
+    })
+}
+
 fn isfinite_fast(args: &[Object]) -> FastResult {
     let [x] = args else {
         return None;
     };
     Some(Ok(Object::Bool(plain_f64(x)?.is_finite())))
+}
+
+fn isinf_fast(args: &[Object]) -> FastResult {
+    let [x] = args else {
+        return None;
+    };
+    Some(Ok(Object::Bool(plain_f64(x)?.is_infinite())))
 }
 
 fn isnan_fast(args: &[Object]) -> FastResult {
@@ -581,7 +790,7 @@ fn to_f64(args: &[Object], func: &str, idx: usize) -> Result<f64, RuntimeError> 
             Some(f) => Ok(f),
             None => Err(type_error(format!(
                 "{func}() argument must be int or float, not '{}'",
-                other.type_name()
+                other.type_name_owned()
             ))),
         },
         None => Err(type_error(format!(
@@ -597,7 +806,7 @@ fn to_f64(args: &[Object], func: &str, idx: usize) -> Result<f64, RuntimeError> 
 /// raise the CPython "object cannot be interpreted as an integer" TypeError
 /// (note: `__int__`/`__trunc__` are deliberately *not* honoured, matching
 /// `comb`/`perm`/`gcd`/`factorial`).
-fn index_bigint(o: &Object) -> Result<num_bigint::BigInt, RuntimeError> {
+pub(crate) fn index_bigint(o: &Object) -> Result<num_bigint::BigInt, RuntimeError> {
     if let Some(bi) = o.as_bigint() {
         return Ok(bi);
     }
@@ -619,7 +828,7 @@ fn index_bigint(o: &Object) -> Result<num_bigint::BigInt, RuntimeError> {
                 }
                 return Err(type_error(format!(
                     "__index__ returned non-int (type {})",
-                    r.type_name()
+                    r.type_name_owned()
                 )));
             }
         }
@@ -636,7 +845,7 @@ fn index_bigint(o: &Object) -> Result<num_bigint::BigInt, RuntimeError> {
     }
     Err(type_error(format!(
         "'{}' object cannot be interpreted as an integer",
-        o.type_name()
+        o.type_name_owned()
     )))
 }
 
@@ -905,12 +1114,12 @@ fn floor_ceil_trunc(
                 }
                 return Err(type_error(format!(
                     "must be real number, not {}",
-                    obj.type_name()
+                    obj.type_name_owned()
                 )));
             }
             Err(type_error(format!(
                 "type {} doesn't define {dunder} method",
-                obj.type_name(),
+                obj.type_name_owned(),
             )))
         }
     }
@@ -985,10 +1194,11 @@ fn math_gcd(args: &[Object]) -> Result<Object, RuntimeError> {
         Object::Bool(b) => Some(u64::from(*b)),
         _ => None,
     };
-    if let Some(words) = args.iter().map(small).collect::<Option<Vec<u64>>>() {
-        let g = words
-            .into_iter()
-            .fold(0u64, |a, b| gcd_u128(u128::from(a), u128::from(b)) as u64);
+    // (Folded as they come, no list of them built.)
+    if let Some(g) = args
+        .iter()
+        .try_fold(0u64, |a, o| small(o).map(|b| gcd_u64(a, b)))
+    {
         return Ok(i64::try_from(g).map_or_else(
             |_| Object::int_from_bigint(num_bigint::BigInt::from(g)),
             Object::Int,
@@ -1000,6 +1210,28 @@ fn math_gcd(args: &[Object]) -> Result<Object, RuntimeError> {
         acc = gcd_bigint(&acc, &v);
     }
     Ok(Object::int_from_bigint(acc))
+}
+
+/// Binary GCD of two words (half the work of [`gcd_u128`]'s steps).
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    if a == 0 {
+        return b;
+    }
+    if b == 0 {
+        return a;
+    }
+    let shift = (a | b).trailing_zeros();
+    a >>= a.trailing_zeros();
+    loop {
+        b >>= b.trailing_zeros();
+        if a > b {
+            std::mem::swap(&mut a, &mut b);
+        }
+        b -= a;
+        if b == 0 {
+            return a << shift;
+        }
+    }
 }
 
 /// Binary GCD of two machine words.
@@ -1031,7 +1263,6 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
 /// (a single remainder reduces the other to a word).
 pub(crate) fn gcd_bigint(a: &num_bigint::BigInt, b: &num_bigint::BigInt) -> num_bigint::BigInt {
     use num_bigint::{BigInt, BigUint};
-    use num_integer::Integer;
     use num_traits::{ToPrimitive, Zero};
     let (a, b) = (a.magnitude(), b.magnitude());
     if a.is_zero() {
@@ -1057,16 +1288,247 @@ pub(crate) fn gcd_bigint(a: &num_bigint::BigInt, b: &num_bigint::BigInt) -> num_
         let r = (&b % x).to_u64().expect("a remainder below a word");
         BigUint::from(gcd_u128(u128::from(r), u128::from(x)))
     } else {
-        a.gcd(&b)
+        gcd_lehmer(&a, &b)
     };
     BigInt::from(odd << shift)
 }
 
+/// The greatest common divisor of two nonzero magnitudes by Lehmer's
+/// algorithm, as CPython's `_PyLong_GCD` has it: the leading 62 bits of the
+/// two decide a run of Euclid's quotients, and one pass over the digits
+/// takes all of its steps, about 30 bits off each of the numbers.
+fn gcd_lehmer(a: &num_bigint::BigUint, b: &num_bigint::BigUint) -> num_bigint::BigUint {
+    use num_bigint::BigUint;
+    fn trim(v: &mut Vec<u64>) {
+        while v.last() == Some(&0) {
+            v.pop();
+        }
+    }
+    fn number(v: &[u64]) -> BigUint {
+        let halves = v.iter().flat_map(|&w| [w as u32, (w >> 32) as u32]);
+        BigUint::new(halves.collect())
+    }
+    let (a, b) = if a < b { (b, a) } else { (a, b) };
+    let (mut a, mut b) = (a.to_u64_digits(), b.to_u64_digits());
+    // (`a >= b` throughout.)
+    while a.len() > 2 {
+        let n = a.len();
+        if b.is_empty() {
+            return number(&a);
+        }
+        // The top 62 bits of `a`, and the bits of `b` at the same places.
+        let up = a[n - 1].leading_zeros();
+        let top = |v: &[u64]| {
+            let digit = |i: usize| u128::from(v.get(i).copied().unwrap_or(0));
+            let two = digit(n - 1) << 64 | digit(n - 2);
+            ((two << up) >> 66) as i64
+        };
+        let (mut x, mut y) = (top(&a), top(&b));
+        let (mut ca, mut cb, mut cc, mut cd) = (1i64, 0i64, 0i64, 1i64);
+        let mut steps = 0u32;
+        // (Collins's condition: the quotient is the numbers' own while it
+        // doesn't depend on the digits left out.)
+        while y != cc {
+            let q = (x + (ca - 1)) / (y - cc);
+            let s = cb + q * cd;
+            let t = x - q * y;
+            if s > t {
+                break;
+            }
+            (x, y) = (y, t);
+            (ca, cb, cc, cd) = (cd, cc, s, ca + q * cc);
+            steps += 1;
+        }
+        if steps == 0 {
+            let mut r = (number(&a) % number(&b)).to_u64_digits();
+            std::mem::swap(&mut a, &mut b);
+            std::mem::swap(&mut b, &mut r);
+            continue;
+        }
+        if steps & 1 == 1 {
+            (ca, cb, cc, cd) = (-cb, -ca, -cd, -cc);
+        }
+        b.resize(n, 0);
+        let (ca, cb) = (i128::from(ca), i128::from(cb));
+        let (cc, cd) = (i128::from(cc), i128::from(cd));
+        let (mut over_a, mut over_b) = (0i128, 0i128);
+        for (p, q) in a.iter_mut().zip(&mut b) {
+            let (u, v) = (i128::from(*p), i128::from(*q));
+            over_a += ca * u - cb * v;
+            over_b += cd * v - cc * u;
+            *p = over_a as u64;
+            *q = over_b as u64;
+            over_a >>= 64;
+            over_b >>= 64;
+        }
+        trim(&mut a);
+        trim(&mut b);
+    }
+    let small = |v: &[u64]| v.iter().rev().fold(0u128, |w, &d| w << 64 | u128::from(d));
+    BigUint::from(gcd_u128(small(&a), small(&b)))
+}
+
+/// The product of the numbers from `lo` to `hi`, both included (1 for none):
+/// halves of about the same size, so that a multiplication that is quicker
+/// than digit by digit has something to work on.
+fn product_of_range(lo: u64, hi: u64) -> num_bigint::BigUint {
+    if lo > hi {
+        return num_bigint::BigUint::from(1u8);
+    }
+    if hi - lo < 24 {
+        // (Factors gathered a machine word at a time.)
+        let mut acc = num_bigint::BigUint::from(1u8);
+        let mut word = 1u64;
+        for i in lo..=hi {
+            match word.checked_mul(i) {
+                Some(w) => word = w,
+                None => {
+                    acc *= word;
+                    word = i;
+                }
+            }
+        }
+        return acc * word;
+    }
+    let mid = lo + (hi - lo) / 2;
+    product_of_range(lo, mid) * product_of_range(mid + 1, hi)
+}
+
+/// The product of `words`, by halves.
+fn product_of_words(words: &[u64]) -> num_bigint::BigUint {
+    if words.len() <= 16 {
+        return words
+            .iter()
+            .fold(num_bigint::BigUint::from(1u8), |acc, &w| acc * w);
+    }
+    let (a, b) = words.split_at(words.len() / 2);
+    product_of_words(a) * product_of_words(b)
+}
+
+/// `C(n, k)` for `0 < k <= n / 2`.
+fn binomial(n: u64, k: u64) -> num_bigint::BigUint {
+    // A count of factors near the size of `n`: the answer from its prime
+    // factors, each to the power of the carries that adding `k` and `n - k`
+    // in its base makes (Kummer's theorem). No division, and every
+    // multiplication is one of the answer's own.
+    if n <= 1 << 26 && k >= 64 && n / k <= 64 {
+        let n = n as usize;
+        let mut composite = vec![false; n / 2 + 1];
+        let mut words = Vec::new();
+        let mut word = 1u64;
+        let mut take = |p: u64| {
+            let (mut a, mut b, mut carry) = (k, n as u64 - k, 0);
+            while a > 0 || b > 0 {
+                carry = u64::from(a % p + b % p + carry >= p);
+                if carry == 1 {
+                    match word.checked_mul(p) {
+                        Some(w) => word = w,
+                        None => words.push(std::mem::replace(&mut word, p)),
+                    }
+                }
+                a /= p;
+                b /= p;
+            }
+        };
+        take(2);
+        // (`composite[i]` is about the odd number `2 * i + 1`.)
+        for i in 1..n.div_ceil(2) {
+            if composite[i] {
+                continue;
+            }
+            let p = 2 * i + 1;
+            let mut j = p.saturating_mul(p) / 2;
+            while j < composite.len() {
+                composite[j] = true;
+                j += p;
+            }
+            take(p as u64);
+        }
+        words.push(word);
+        return product_of_words(&words);
+    }
+    if k <= 32 {
+        return product_of_range(n - k + 1, n) / product_of_range(1, k);
+    }
+    // C(n, k) = C(n, j) * C(n - j, k - j) / C(k, j), as CPython halves it.
+    let j = k / 2;
+    let rest = |n: u64, k: u64| if k == 0 { 1u8.into() } else { binomial(n, k) };
+    binomial(n, j) * rest(n - j, k - j) / rest(k, j)
+}
+
+/// `floor(sqrt(n))`.
+pub(crate) fn isqrt_magnitude(n: &num_bigint::BigUint) -> num_bigint::BigUint {
+    match u64::try_from(n) {
+        Ok(word) => isqrt_u64(word).into(),
+        Err(_) => isqrt_big(n),
+    }
+}
+
+/// `floor(sqrt(n))` for `n` past a machine word. Each step doubles the
+/// digits of the root that are right, so all of them together cost little
+/// more than the last one's division (`_approximate_isqrt` and `math_isqrt`
+/// in CPython's mathmodule.c, whose comments prove it).
+fn isqrt_big(n: &num_bigint::BigUint) -> num_bigint::BigUint {
+    use num_bigint::BigUint;
+    use num_traits::ToPrimitive;
+    let c = (n.bits() - 1) / 2;
+    let mut s = 64 - c.leading_zeros();
+    // (A start of up to 32 bits, exact, from the leading 64.)
+    while s > 0 && c >> (s - 1) <= 31 {
+        s -= 1;
+    }
+    let mut d = c >> s;
+    let head = (n >> (2 * (c - d))).to_u64().unwrap_or(u64::MAX);
+    let mut a = BigUint::from(isqrt_u64(head));
+    while s > 0 {
+        s -= 1;
+        let e = d;
+        d = c >> s;
+        a = (&a << (d - e - 1)) + (n >> (2 * c - e - d + 1)) / &a;
+    }
+    if &a * &a > *n {
+        a -= 1u8;
+    }
+    a
+}
+
+/// `floor(sqrt(n))`: the float root's estimate, which is within one of it,
+/// put right.
+fn isqrt_u64(n: u64) -> u64 {
+    let n = u128::from(n);
+    let mut r = (n as f64).sqrt() as u128;
+    while r * r > n {
+        r -= 1;
+    }
+    while (r + 1) * (r + 1) <= n {
+        r += 1;
+    }
+    r as u64
+}
+
 fn math_lcm(args: &[Object]) -> Result<Object, RuntimeError> {
-    use num_integer::Integer;
     use num_traits::{Signed, Zero};
     if args.is_empty() {
         return Ok(Object::Int(1));
+    }
+    // Machine-word arguments whose least common multiple stays one: in
+    // words, no big integers built (a zero argument makes it zero).
+    let small = |o: &Object| match o {
+        Object::Int(i) => Some(i.unsigned_abs()),
+        Object::Bool(b) => Some(u64::from(*b)),
+        _ => None,
+    };
+    if args.iter().all(|o| small(o).is_some()) {
+        let word = args.iter().try_fold(1u64, |acc, o| {
+            let v = small(o)?;
+            if acc == 0 || v == 0 {
+                return Some(0);
+            }
+            (acc / gcd_u64(acc, v)).checked_mul(v)
+        });
+        if let Some(l) = word.and_then(|l| i64::try_from(l).ok()) {
+            return Ok(Object::Int(l));
+        }
     }
     let mut acc = index_bigint(&args[0])?.abs();
     for a in &args[1..] {
@@ -1080,7 +1542,7 @@ fn math_lcm(args: &[Object]) -> Result<Object, RuntimeError> {
             acc = num_bigint::BigInt::from(0);
             continue;
         }
-        acc = acc.lcm(&v);
+        acc = &acc / gcd_bigint(&acc, &v) * v.abs();
     }
     Ok(Object::int_from_bigint(acc))
 }
@@ -1091,6 +1553,11 @@ fn math_lcm(args: &[Object]) -> Result<Object, RuntimeError> {
 /// `index_bigint`). Shared by `factorial` and the one-argument `perm`.
 fn factorial_impl(o: &Object) -> Result<Object, RuntimeError> {
     use num_traits::{Signed, ToPrimitive};
+    // (`20!` is the last a machine int holds: a plain product, where each
+    // step multiplied a heap integer.)
+    if let Object::Int(n @ 0..=20) = *o {
+        return Ok(Object::Int((2..=n).product()));
+    }
     let n = index_bigint(o)?;
     let n64 = match n.to_i64() {
         Some(v) if !n.is_negative() => v,
@@ -1103,11 +1570,9 @@ fn factorial_impl(o: &Object) -> Result<Object, RuntimeError> {
             return Err(value_error("factorial() not defined for negative values"));
         }
     };
-    let mut acc = num_bigint::BigInt::from(1);
-    for i in 2..=n64 {
-        acc *= i;
-    }
-    Ok(Object::int_from_bigint(acc))
+    Ok(Object::int_from_bigint(
+        product_of_range(2, n64 as u64).into(),
+    ))
 }
 
 fn math_factorial(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -1127,11 +1592,25 @@ fn math_isclose(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
             Some(f) => Ok(f),
             None => Err(type_error(format!(
                 "isclose() {what} must be a real number, not '{}'",
-                obj.type_name()
+                obj.type_name_owned()
             ))),
         }
     }
 
+    // Two plain numbers at the default tolerances: compared at once.
+    if kwargs.is_empty() {
+        let plain = |o: &Object| match *o {
+            Object::Float(f) => Some(f),
+            // (Exactly as `float(i)` rounds it.)
+            Object::Int(i) => Some(i as f64),
+            _ => None,
+        };
+        if let [x, y] = args {
+            if let (Some(a), Some(b)) = (plain(x), plain(y)) {
+                return Ok(Object::Bool(isclose_f64(a, b, 1e-9, 0.0)));
+            }
+        }
+    }
     if args.len() > 2 {
         return Err(type_error(format!(
             "isclose() takes at most 2 positional arguments ({} given)",
@@ -1176,16 +1655,44 @@ fn math_isclose(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
     if rel_tol < 0.0 || abs_tol < 0.0 {
         return Err(value_error("tolerances must be non-negative"));
     }
+    Ok(Object::Bool(isclose_f64(a, b, rel_tol, abs_tol)))
+}
+
+/// `math.isclose(a, b, *, rel_tol, abs_tol)`'s keyword half: plain
+/// `float` and `int` operands and tolerances (an absent tolerance is
+/// `Unbound`), compared at once. A negative tolerance declines to the
+/// full call, which raises.
+fn isclose_kw_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let plain = |o: &Object| match *o {
+        Object::Float(f) => Some(f),
+        // (Exactly as `float(i)` rounds it.)
+        Object::Int(i) => Some(i as f64),
+        _ => None,
+    };
+    let tol = |o: Option<&Object>, default: f64| match o {
+        None | Some(Object::Unbound) => Some(default),
+        Some(o) => plain(o).filter(|t| *t >= 0.0),
+    };
+    let (a, b) = (plain(args.first()?)?, plain(args.get(1)?)?);
+    if args.len() > 4 {
+        return None;
+    }
+    let rel_tol = tol(args.get(2), 1e-9)?;
+    let abs_tol = tol(args.get(3), 0.0)?;
+    Some(Ok(Object::Bool(isclose_f64(a, b, rel_tol, abs_tol))))
+}
+
+/// `math.isclose`'s comparison of `a` and `b` at non-negative tolerances.
+fn isclose_f64(a: f64, b: f64, rel_tol: f64, abs_tol: f64) -> bool {
     #[allow(clippy::float_cmp)]
     if a == b {
-        return Ok(Object::Bool(true));
+        return true;
     }
     if a.is_infinite() || b.is_infinite() {
-        return Ok(Object::Bool(false));
+        return false;
     }
     let diff = (b - a).abs();
-    let result = diff <= (rel_tol * b).abs() || diff <= (rel_tol * a).abs() || diff <= abs_tol;
-    Ok(Object::Bool(result))
+    diff <= (rel_tol * b).abs() || diff <= (rel_tol * a).abs() || diff <= abs_tol
 }
 
 // ---------------------------------------------------------------------
@@ -1196,6 +1703,28 @@ fn math_isclose(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
 /// ``_PyIter_GetIter`` flow: try to make an iterator and pull values
 /// until exhaustion, coercing each to f64 along the way.
 fn collect_numbers(arg: &Object, func: &str) -> Result<Vec<f64>, RuntimeError> {
+    // An exact list or tuple of floats and machine ints: read in place.
+    let plain = |items: &[Object]| -> Option<Vec<f64>> {
+        items
+            .iter()
+            .map(|x| match *x {
+                Object::Float(f) => Some(f),
+                // (Exactly as `float(i)` rounds it.)
+                Object::Int(i) => Some(i as f64),
+                Object::Bool(b) => Some(f64::from(u8::from(b))),
+                _ => None,
+            })
+            .collect()
+    };
+    let read = match arg {
+        Object::List(l) => l.try_borrow().ok().and_then(|v| plain(&v)),
+        Object::Tuple(t) => plain(t),
+        Object::Str(_) => None,
+        src => crate::seqiter::source_items(src).and_then(|v| plain(&v)),
+    };
+    if let Some(values) = read {
+        return Ok(values);
+    }
     // Iterate through the interpreter so tuple subclasses, generators, and
     // user `__iter__` work (CPython's `dist`/`fsum` accept any iterable):
     // `dist(T((1,2,3)), ...)` for a `tuple` subclass `T` reaches here as an
@@ -1207,7 +1736,7 @@ fn collect_numbers(arg: &Object, func: &str) -> Result<Vec<f64>, RuntimeError> {
     let iter = interp.iter_object(arg.clone()).map_err(|_| {
         type_error(format!(
             "{func}() argument must be iterable, not '{}'",
-            arg.type_name()
+            arg.type_name_owned()
         ))
     })?;
     let mut out = Vec::new();
@@ -1223,27 +1752,73 @@ fn object_to_f64(value: &Object, func: &str) -> Result<f64, RuntimeError> {
     // take `FloatLike` and `Fraction`-style operands).
     match crate::builtins::coerce_f64_opt(value)? {
         Some(f) => Ok(f),
-        None => Err(type_error(format!(
-            "{func}() element must be a real number, not '{}'",
-            value.type_name()
-        ))),
+        None => {
+            let _ = func;
+            Err(type_error(format!(
+                "must be real number, not {}",
+                value.type_name_owned()
+            )))
+        }
     }
 }
 
 fn math_fsum(args: &[Object]) -> Result<Object, RuntimeError> {
+    expect_nargs(args, "fsum", 1)?;
+    let plain = |x: &Object| match *x {
+        Object::Float(f) => Some(f),
+        // (Exactly as `float(i)` rounds it.)
+        Object::Int(i) => Some(i as f64),
+        Object::Bool(b) => Some(f64::from(u8::from(b))),
+        _ => None,
+    };
+    // An exact list or tuple of floats and machine ints: summed where the
+    // items are, the partials on the stack while they fit (CPython's
+    // `NUM_PARTIALS` buffer).
+    let in_place = |items: &[Object]| {
+        if !items.iter().all(|x| plain(x).is_some()) {
+            return None;
+        }
+        let mut stack = [0.0_f64; 32];
+        let mut heap = Vec::new();
+        let partials: &mut [f64] = if items.len() <= stack.len() {
+            &mut stack
+        } else {
+            heap.resize(items.len(), 0.0);
+            &mut heap
+        };
+        Some(fsum_values(items.iter().filter_map(plain), partials))
+    };
+    let summed = match &args[0] {
+        Object::List(l) => l.try_borrow().ok().and_then(|v| in_place(&v)),
+        Object::Tuple(t) => in_place(t),
+        Object::Str(_) => None,
+        src => crate::seqiter::source_items(src).and_then(|v| in_place(&v)),
+    };
+    if let Some(r) = summed {
+        return r;
+    }
+    let values = collect_numbers(&args[0], "fsum")?;
+    let mut partials = vec![0.0_f64; values.len()];
+    fsum_values(values.into_iter(), &mut partials)
+}
+
+/// The correctly rounded sum of `values`, with `partials` room for as many
+/// partial sums as there are values (each value adds at most one).
+fn fsum_values(
+    values: impl Iterator<Item = f64>,
+    partials: &mut [f64],
+) -> Result<Object, RuntimeError> {
     // Faithful port of CPython's `math_fsum` (Shewchuk / Hettinger msum):
     // maintain a set of non-overlapping partial sums so the final result is
     // correctly rounded, with explicit handling of intermediate overflow
     // (OverflowError), inf/nan summands, and a half-even fixup at the end.
-    expect_nargs(args, "fsum", 1)?;
-    let values = collect_numbers(&args[0], "fsum")?;
-    let mut partials: Vec<f64> = Vec::new();
+    let mut len = 0usize;
     let mut special_sum = 0.0_f64;
     let mut inf_sum = 0.0_f64;
     for xsave in values {
         let mut x = xsave;
         let mut i = 0usize;
-        for j in 0..partials.len() {
+        for j in 0..len {
             let mut y = partials[j];
             if x.abs() < y.abs() {
                 std::mem::swap(&mut x, &mut y);
@@ -1256,7 +1831,7 @@ fn math_fsum(args: &[Object]) -> Result<Object, RuntimeError> {
             }
             x = hi;
         }
-        partials.truncate(i);
+        len = i;
         if x != 0.0 {
             if !x.is_finite() {
                 // A nonfinite running total comes either from intermediate
@@ -1268,12 +1843,14 @@ fn math_fsum(args: &[Object]) -> Result<Object, RuntimeError> {
                     inf_sum += xsave;
                 }
                 special_sum += xsave;
-                partials.clear();
+                len = 0;
             } else {
-                partials.push(x);
+                partials[len] = x;
+                len += 1;
             }
         }
     }
+    let partials = &partials[..len];
     if special_sum != 0.0 {
         if inf_sum.is_nan() {
             return Err(value_error("-inf + inf in fsum"));
@@ -1339,9 +1916,12 @@ fn math_prod(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Run
         .ok_or_else(|| type_error("prod() requires an active interpreter"))?;
     // SAFETY: published by an enclosing live VM frame; GIL-exclusive.
     let interp = unsafe { &mut *ptr };
-    let iter = interp
-        .iter_object(args[0].clone())
-        .map_err(|_| type_error(format!("'{}' object is not iterable", args[0].type_name())))?;
+    let iter = interp.iter_object(args[0].clone()).map_err(|_| {
+        type_error(format!(
+            "'{}' object is not iterable",
+            args[0].type_name_owned()
+        ))
+    })?;
     let mut acc = start;
     while let Some(item) = interp.iter_next_object(iter.clone())? {
         acc = interp.op_binary(&acc, &item, weavepy_compiler::BinOpKind::Mult)?;
@@ -1361,6 +1941,50 @@ fn math_prod(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Run
 /// like `sumprod((-5,-5,10), (1.5, 2**62, 2**61))` — the exact answer is
 /// `-7.5`, which test_math's `test_sumprod_stress` checks against a
 /// `Fraction` oracle.
+/// `math.sumprod(p, q)` of two lists or tuples of one length holding
+/// plain ints and floats: the full body's sums over the items where they
+/// lie (machine ints with no overflow, or the float path from a first
+/// pair that isn't two ints), with no code run. Anything else declines.
+fn sumprod_fast(args: &[Object]) -> FastResult {
+    let [p, q] = args else {
+        return None;
+    };
+    plain_numbers(p, |a| {
+        plain_numbers(q, |b| {
+            if a.len() != b.len() || a.is_empty() {
+                return None;
+            }
+            let ints = a.iter().zip(b).try_fold(0_i64, |t, pair| match pair {
+                (Object::Int(x), Object::Int(y)) => t.checked_add(x.checked_mul(*y)?),
+                _ => None,
+            });
+            if let Some(t) = ints {
+                return Some(Ok(Object::Int(t)));
+            }
+            if matches!((&a[0], &b[0]), (Object::Int(_), Object::Int(_))) {
+                return None;
+            }
+            let f = |o: &Object| match o {
+                Object::Float(f) => *f,
+                Object::Int(i) => *i as f64,
+                _ => f64::NAN,
+            };
+            let mut t = TripleLength::ZERO;
+            for (x, y) in a.iter().zip(b) {
+                // (Two ints mid-way go through the full body's int path.)
+                if matches!((x, y), (Object::Int(_), Object::Int(_))) {
+                    return None;
+                }
+                t = t.fma(f(x), f(y));
+                if !t.hi.is_finite() {
+                    return None;
+                }
+            }
+            Some(Ok(Object::Float(0.0 + t.to_f64())))
+        })
+    })
+}
+
 fn math_sumprod(args: &[Object]) -> Result<Object, RuntimeError> {
     if args.len() != 2 {
         return Err(type_error(format!(
@@ -1414,16 +2038,66 @@ fn math_sumprod(args: &[Object]) -> Result<Object, RuntimeError> {
         }
     }
 
+    // Two exact lists or tuples of one length whose pairs are all machine
+    // ints with no overflow, or all on the float path from the first pair
+    // on (the commonest calls: two vectors of floats): the same sums over
+    // the items where they lie, with no iterator made or stepped. The
+    // general loop below takes anything else from the start, nothing
+    // having run.
+    fn plain_items(o: &Object) -> Option<&[Object]> {
+        match o {
+            // SAFETY: a read that runs no code; the view ends before any
+            // code can run (the sums below are native).
+            Object::List(l) => unsafe { l.peek() }.map(Vec::as_slice),
+            Object::Tuple(t) => Some(&t[..]),
+            _ => None,
+        }
+    }
+    if let (Some(a), Some(b)) = (plain_items(&args[0]), plain_items(&args[1])) {
+        if a.len() == b.len() && !a.is_empty() {
+            let ints = a.iter().zip(b).try_fold(0_i64, |t, pair| match pair {
+                (Object::Int(x), Object::Int(y)) => t.checked_add(x.checked_mul(*y)?),
+                _ => None,
+            });
+            if let Some(t) = ints {
+                return Ok(Object::Int(t));
+            }
+            // (A first pair of two ints starts on the int path, whose
+            // partial sum joins the total ahead of the floats'.)
+            let int = |o: &Object| matches!(o, Object::Int(_) | Object::Long(_));
+            if !(int(&a[0]) && int(&b[0])) {
+                let mut t = TripleLength::ZERO;
+                let all = a.iter().zip(b).all(|(p, q)| match try_float_pair(p, q) {
+                    Ok(Some((fp, fq))) => {
+                        t = t.fma(fp, fq);
+                        t.hi.is_finite()
+                    }
+                    _ => false,
+                });
+                if all {
+                    // (The int zero the total starts from, added as the
+                    // general path adds it: a sum of `-0.0` is `0.0`.)
+                    return Ok(Object::Float(0.0 + t.to_f64()));
+                }
+            }
+        }
+    }
     let ptr = crate::vm_singletons::current_interpreter_ptr()
         .ok_or_else(|| type_error("sumprod() requires an active interpreter"))?;
     // SAFETY: published by an enclosing live VM frame; GIL-exclusive.
     let interp = unsafe { &mut *ptr };
-    let p_iter = interp
-        .iter_object(args[0].clone())
-        .map_err(|_| type_error(format!("'{}' object is not iterable", args[0].type_name())))?;
-    let q_iter = interp
-        .iter_object(args[1].clone())
-        .map_err(|_| type_error(format!("'{}' object is not iterable", args[1].type_name())))?;
+    let p_iter = interp.iter_object(args[0].clone()).map_err(|_| {
+        type_error(format!(
+            "'{}' object is not iterable",
+            args[0].type_name_owned()
+        ))
+    })?;
+    let q_iter = interp.iter_object(args[1].clone()).map_err(|_| {
+        type_error(format!(
+            "'{}' object is not iterable",
+            args[1].type_name_owned()
+        ))
+    })?;
 
     let mut total = Object::Int(0);
     let mut int_total = 0_i64;
@@ -1817,6 +2491,33 @@ fn math_modf(args: &[Object]) -> Result<Object, RuntimeError> {
     ]))
 }
 
+/// `comb(n, k)` or `perm(n, k)` of two machine ints whose product stays
+/// within 128 bits at every step (each step of `comb` is exact:
+/// `C(n, i + 1) = C(n, i) * (n - i) / (i + 1)`). `None` for a negative
+/// argument (whose error the general path raises) or an overflow (which
+/// it computes with big ints).
+fn comb_perm_small(n: i64, k: i64, comb: bool) -> Option<Object> {
+    if n < 0 || k < 0 {
+        return None;
+    }
+    if k > n {
+        return Some(Object::Int(0));
+    }
+    let (n, k) = (n as u128, k as u128);
+    let steps = if comb { k.min(n - k) } else { k };
+    let mut r: u128 = 1;
+    for i in 0..steps {
+        r = r.checked_mul(n - i)?;
+        if comb {
+            r /= i + 1;
+        }
+    }
+    Some(match i64::try_from(r) {
+        Ok(v) => Object::Int(v),
+        Err(_) => Object::int_from_bigint(num_bigint::BigInt::from(r)),
+    })
+}
+
 fn math_comb(args: &[Object]) -> Result<Object, RuntimeError> {
     use num_traits::{Signed, ToPrimitive};
     if args.len() != 2 {
@@ -1824,6 +2525,11 @@ fn math_comb(args: &[Object]) -> Result<Object, RuntimeError> {
             "comb() takes exactly 2 arguments ({} given)",
             args.len()
         )));
+    }
+    if let [Object::Int(n), Object::Int(k)] = args {
+        if let Some(r) = comb_perm_small(*n, *k, true) {
+            return Ok(r);
+        }
     }
     let n = index_bigint(&args[0])?;
     let k = index_bigint(&args[1])?;
@@ -1847,6 +2553,9 @@ fn math_comb(args: &[Object]) -> Result<Object, RuntimeError> {
             ))
         }
     };
+    if let Some(n) = n.to_u64().filter(|_| kk64 > 0) {
+        return Ok(Object::int_from_bigint(binomial(n, kk64 as u64).into()));
+    }
     // Incremental, exact: result_i = C(n, i+1) = C(n, i) * (n - i) / (i + 1).
     let mut result = num_bigint::BigInt::from(1);
     for i in 0..kk64 {
@@ -1868,6 +2577,11 @@ fn math_perm(args: &[Object]) -> Result<Object, RuntimeError> {
     if matches!(args.get(1), None | Some(Object::None)) {
         return factorial_impl(&args[0]);
     }
+    if let [Object::Int(n), Object::Int(k)] = args {
+        if let Some(r) = comb_perm_small(*n, *k, false) {
+            return Ok(r);
+        }
+    }
     let n = index_bigint(&args[0])?;
     let k = index_bigint(&args[1])?;
     if n.is_negative() {
@@ -1883,6 +2597,12 @@ fn math_perm(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(v) => v,
         None => return Err(overflow_error("k must not exceed 9223372036854775807")),
     };
+    if let Some(n) = n.to_u64().filter(|_| k64 > 0) {
+        let k = k64 as u64;
+        return Ok(Object::int_from_bigint(
+            product_of_range(n - k + 1, n).into(),
+        ));
+    }
     // n * (n-1) * ... * (n-k+1): a falling factorial of k terms.
     let mut result = num_bigint::BigInt::from(1);
     for i in 0..k64 {
@@ -2408,6 +3128,13 @@ fn math_lgamma(args: &[Object]) -> Result<Object, RuntimeError> {
 fn math_isqrt(args: &[Object]) -> Result<Object, RuntimeError> {
     use num_traits::Signed;
     expect_nargs(args, "isqrt", 1)?;
+    // A non-negative machine int: the float root's estimate, corrected to
+    // the exact floor (the estimate is within one of it).
+    if let Object::Int(n) = &args[0] {
+        if let Ok(n) = u64::try_from(*n) {
+            return Ok(Object::Int(isqrt_u64(n) as i64));
+        }
+    }
     // Accept any integer, including big and `__index__`-able values
     // (CPython uses `_PyNumber_Index`). A float approximation overflows for
     // large inputs, so we take the exact integer square root over BigInt.
@@ -2415,7 +3142,9 @@ fn math_isqrt(args: &[Object]) -> Result<Object, RuntimeError> {
     if n.is_negative() {
         return Err(value_error("isqrt() argument must be nonnegative"));
     }
-    Ok(Object::int_from_bigint(n.sqrt()))
+    Ok(Object::int_from_bigint(
+        isqrt_magnitude(n.magnitude()).into(),
+    ))
 }
 
 fn math_cbrt(args: &[Object]) -> Result<Object, RuntimeError> {

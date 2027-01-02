@@ -13,10 +13,13 @@
 //! *exact* classes with a [`TypeObject::native_kind`], puts the native
 //! callables in their class dicts, and records the resulting class
 //! versions. A native body serves only exact-class operands whose fields
-//! hold plain ints and whose `tzinfo` is `None` or an exact `timezone`;
-//! anything else — subclasses, custom `tzinfo`s, unusual arguments, and
-//! every error whose message the Python code owns — calls the original
-//! Python method it replaced, so observable behavior is unchanged. The
+//! hold plain ints. A value keeps any `tzinfo` object; what needs its
+//! offset is served for `None`, an exact `timezone`, and a
+//! `zoneinfo.ZoneInfo` (whose data `stdlib::zoneinfo_native` reads in
+//! place). Anything else — subclasses, other `tzinfo` classes' offsets,
+//! unusual arguments, and every error whose message the Python code
+//! owns — calls the original Python method it replaced, so observable
+//! behavior is unchanged. The
 //! pure fast halves are registered as leaf entries, so the dispatch loop
 //! runs them inline; the loop's operator and field shortcuts
 //! ([`leaf_binop`], [`leaf_compare`], [`leaf_field`]) apply only while a
@@ -42,7 +45,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::error::{overflow_error, type_error, RuntimeError};
 use crate::object::{BuiltinFn, DictKey, Object};
 use crate::shared_value::{SharedSlice, SharedStr};
-use crate::sync::{Rc, RefCell, Weak};
+use crate::sync::{Rc, Weak};
 use crate::types::{PyInstance, SlotStorage, TypeObject};
 
 pub(crate) const KIND_TIMEDELTA: u8 = 1;
@@ -74,6 +77,22 @@ const DT_US: usize = 6;
 const DT_TZINFO: usize = 7;
 const DT_FOLD: usize = 9;
 const TZ_OFFSET: usize = 0;
+// A `time`'s slots, in the order its `__slots__` names them.
+const T_HOUR: usize = 0;
+const T_MINUTE: usize = 1;
+const T_SECOND: usize = 2;
+const T_US: usize = 3;
+const T_TZINFO: usize = 4;
+const T_FOLD: usize = 6;
+const TIME_SLOTS: [&str; 7] = [
+    "_hour",
+    "_minute",
+    "_second",
+    "_microsecond",
+    "_tzinfo",
+    "_hashcode",
+    "_fold",
+];
 
 // ---------------------------------------------------------------------
 // Packed storage.
@@ -562,7 +581,6 @@ struct Names {
     f_days: SharedStr,
     f_seconds: SharedStr,
     f_microseconds: SharedStr,
-    f_fromisoformat: SharedStr,
 }
 
 fn interned(s: &str) -> SharedStr {
@@ -601,7 +619,6 @@ impl Names {
             f_days: interned("days"),
             f_seconds: interned("seconds"),
             f_microseconds: interned("microseconds"),
-            f_fromisoformat: interned("fromisoformat"),
         }
     }
 }
@@ -611,9 +628,14 @@ impl Names {
 struct State {
     timedelta: Weak<TypeObject>,
     date: Weak<TypeObject>,
+    time: Weak<TypeObject>,
     datetime: Weak<TypeObject>,
     timezone: Weak<TypeObject>,
+    /// `tzinfo`, the base of `timezone`.
+    tzinfo: Weak<TypeObject>,
     utc: Weak<PyInstance>,
+    /// The tuple class `isocalendar()` returns.
+    iso_calendar_date: Weak<TypeObject>,
     names: Names,
     /// The slot layouts natively built instances share (see
     /// `SlotStorage::from_layout`), in the order `new_td` / `new_date` /
@@ -621,6 +643,13 @@ struct State {
     td_layout: SharedSlice<DictKey>,
     date_layout: SharedSlice<DictKey>,
     dt_layout: SharedSlice<DictKey>,
+    /// The `time` class's own slot layout, when it is the seven slots
+    /// [`new_time`] fills (a `time` is built over it unpacked).
+    time_layout: Option<SharedSlice<DictKey>>,
+    /// The `datetime` class's own slot layout (an instance the Python
+    /// `__new__` built is laid out over it), and where it holds each
+    /// field `dt_fields_slow` reads, in that function's order.
+    dt_own: Option<(SharedSlice<DictKey>, [u8; 9])>,
     /// `(kind, name)` → the replaced Python implementation.
     orig: HashMap<(u8, &'static str), Object>,
     /// The `attr_version` at which each exact class was last verified to
@@ -632,9 +661,10 @@ struct State {
     expect: std::sync::OnceLock<Vec<(u8, &'static str, Object)>>,
     /// Dead instances kept for reuse (see [`Pool`]).
     pool: Pool,
-    /// The native `datetime.fromisoformat` (the function its
-    /// `classmethod` wraps).
-    fromiso: std::sync::OnceLock<Object>,
+    /// The native class methods (`datetime.fromisoformat`, `now`,
+    /// `fromtimestamp`, `date.today`): the class kind, the interned name,
+    /// the function the `classmethod` wraps and its fast half.
+    classmethods: std::sync::OnceLock<Vec<(u8, SharedStr, Object, Fast)>>,
 }
 
 /// The dunders and fields the dispatch-loop shortcuts serve without a
@@ -687,6 +717,38 @@ const SHORTCUT_NAMES: &[(u8, &str)] = &[
     (KIND_DATETIME, "tzinfo"),
     (KIND_DATETIME, "fold"),
     (KIND_DATETIME, "fromisoformat"),
+    (KIND_DATETIME, "strptime"),
+    (KIND_DATETIME, "fromtimestamp"),
+    (KIND_DATETIME, "now"),
+    (KIND_DATE, "today"),
+    (KIND_DATE, "fromisoformat"),
+    (KIND_DATE, "strptime"),
+    (KIND_DATE, "fromordinal"),
+    (KIND_DATETIME, "combine"),
+    (KIND_TIMEDELTA, "__hash__"),
+    (KIND_DATE, "__hash__"),
+    (KIND_DATETIME, "__hash__"),
+    (KIND_TIME, "__hash__"),
+    (KIND_TIME, "__eq__"),
+    (KIND_TIME, "__ne__"),
+    (KIND_TIME, "__lt__"),
+    (KIND_TIME, "__le__"),
+    (KIND_TIME, "__gt__"),
+    (KIND_TIME, "__ge__"),
+    (KIND_TIME, "__new__"),
+    (KIND_TIME, "__init__"),
+    (KIND_TIME, "hour"),
+    (KIND_TIME, "minute"),
+    (KIND_TIME, "second"),
+    (KIND_TIME, "microsecond"),
+    (KIND_TIME, "tzinfo"),
+    (KIND_TIME, "fold"),
+    (KIND_TIME, "_hour"),
+    (KIND_TIME, "_minute"),
+    (KIND_TIME, "_second"),
+    (KIND_TIME, "_microsecond"),
+    (KIND_TIME, "_tzinfo"),
+    (KIND_TIME, "_fold"),
     // The slots behind the fields, which `leaf_field` reads by name too.
     (KIND_TIMEDELTA, "_days"),
     (KIND_TIMEDELTA, "_seconds"),
@@ -712,8 +774,12 @@ const SHORTCUT_NAMES: &[(u8, &str)] = &[
 #[inline]
 fn verified(st: &State, cls: &TypeObject, kind: u8) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
+    // (Another module's kind, a `Decimal`'s: `timedelta + Decimal`.)
+    let Some(sealed) = st.sealed.get(kind as usize) else {
+        return false;
+    };
     let ver = cls.attr_version.get();
-    if st.sealed[kind as usize].load(Relaxed) == ver {
+    if sealed.load(Relaxed) == ver {
         return true;
     }
     verify_slow(st, cls, kind, ver)
@@ -903,6 +969,24 @@ fn dt_packed(i: &PyInstance) -> Option<(u64, *const PyInstance)> {
 #[inline(never)]
 fn dt_fields_slow(s: &SlotStorage, st: &State) -> Option<Dt> {
     let n = &st.names;
+    // An instance the Python `__new__` built (an aware value whose
+    // `tzinfo` the natives don't build with): its slots by position.
+    if let Some((layout, at)) = &st.dt_own {
+        if let Some(v) = s.values_for_layout(layout) {
+            let at = |k: usize| v.get(at[k] as usize);
+            return Some(Dt {
+                y: as_int(at(0)?)?,
+                m: as_int(at(1)?)?,
+                d: as_int(at(2)?)?,
+                hh: as_int(at(3)?)?,
+                mm: as_int(at(4)?)?,
+                ss: as_int(at(5)?)?,
+                us: as_int(at(6)?)?,
+                tz: at(7)?.clone(),
+                fold: as_int(at(8)?)?,
+            });
+        }
+    }
     if let Some(v) = s.values_for_layout(&st.dt_layout) {
         return Some(Dt {
             y: as_int(&v[D_YEAR])?,
@@ -965,6 +1049,202 @@ fn tz_of(tz: &Object, st: &State) -> Option<Tz> {
             Some(Tz::Fixed(td_us(td_fields(td, st)?)))
         }
     }
+}
+
+/// Whether the natives build a value with `tz` for its `tzinfo`: `None`,
+/// or an instance of a `tzinfo` subclass (what `_check_tzinfo_arg`
+/// takes). The value keeps the object; only what needs its offset asks
+/// more of it ([`tz_at`]).
+fn tz_ok(tz: &Object, st: &State) -> Option<()> {
+    match tz {
+        Object::None => Some(()),
+        Object::Instance(i) => {
+            let cls = i.cls_raw();
+            let ok = std::ptr::eq(cls, st.timezone.as_ptr())
+                || cls.mro.try_borrow().is_ok_and(|mro| {
+                    mro.iter()
+                        .any(|t| std::ptr::eq(Rc::as_ptr(t), st.tzinfo.as_ptr()))
+                });
+            ok.then_some(())
+        }
+        _ => None,
+    }
+}
+
+/// An offset a zone handed back, in microseconds: an exact `timedelta`
+/// strictly within a day (what `_check_utc_offset` lets through).
+fn off_us(off: &Object, st: &State) -> Option<i128> {
+    let us = td_us(td_fields(inst(off, KIND_TIMEDELTA)?, st)?);
+    (us.abs() < US_PER_DAY).then_some(us)
+}
+
+/// What the zone of the aware value `f` (a `zoneinfo.ZoneInfo`, see
+/// `stdlib::zoneinfo_native`) says of its local time, taken with `fold`.
+fn zone_info(f: &Dt, fold: i64) -> Option<crate::stdlib::zoneinfo_native::Info> {
+    if !valid_date(f.y, f.m, f.d) {
+        return None;
+    }
+    crate::stdlib::zoneinfo_native::local_info(
+        &f.tz,
+        ymd2ord(f.y, f.m, f.d),
+        f.hh * 3600 + f.mm * 60 + f.ss,
+        f.y,
+        fold,
+    )
+}
+
+/// `f.utcoffset()` in microseconds for a zone's value, taken with `fold`.
+fn zone_off(f: &Dt, st: &State, fold: i64) -> Option<i128> {
+    off_us(&zone_info(f, fold)?.utcoff()?, st)
+}
+
+/// [`tz_of`] for the `tzinfo` of the value `f` itself, a zone's offset at
+/// `f`'s local time counting as fixed: what `f.utcoffset()` is.
+fn tz_at(f: &Dt, st: &State) -> Option<Tz> {
+    match tz_of(&f.tz, st) {
+        Some(tz) => Some(tz),
+        None => zone_off(f, st, f.fold).map(Tz::Fixed),
+    }
+}
+
+/// The value `utc` (a UTC time) in the zone `tz`, as `tz.fromutc` gives
+/// it: shifted by the offset in force, `fold` set for the second of two
+/// equal local times.
+fn zone_from_utc(st: &State, utc: Dt, tz: &Object) -> Option<Dt> {
+    if !valid_date(utc.y, utc.m, utc.d) {
+        return None;
+    }
+    let (info, fold) = crate::stdlib::zoneinfo_native::utc_info(
+        tz,
+        ymd2ord(utc.y, utc.m, utc.d),
+        utc.hh * 3600 + utc.mm * 60 + utc.ss,
+        utc.y,
+        |off| off_us(off, st),
+    )?;
+    let mut g = dt_shift(utc, off_us(&info.utcoff()?, st)?)?;
+    g.tz = tz.clone();
+    g.fold = i64::from(fold);
+    Some(g)
+}
+
+/// The exact `datetime` `dt`'s state and fields, while its class is as
+/// [`install`] left it.
+fn exact_dt(dt: &Object) -> Option<(&State, Dt)> {
+    let i = inst(dt, KIND_DATETIME)?;
+    let cls = i.cls_raw();
+    let st = state_of_cls(cls)?;
+    if !std::ptr::eq(cls, st.datetime.as_ptr()) || !verified(st, cls, KIND_DATETIME) {
+        return None;
+    }
+    let f = dt_fields(i, st)?;
+    valid_date(f.y, f.m, f.d).then_some((st, f))
+}
+
+/// What a zone's lookup reads of `dt`, an exact `datetime` (see
+/// `stdlib::zoneinfo_native`): its day's ordinal, the seconds into the
+/// day, its year and its fold.
+pub(crate) fn local_parts(dt: &Object) -> Option<(i64, i64, i64, i64)> {
+    let (_, f) = exact_dt(dt)?;
+    Some((
+        ymd2ord(f.y, f.m, f.d),
+        f.hh * 3600 + f.mm * 60 + f.ss,
+        f.y,
+        f.fold,
+    ))
+}
+
+/// `tz.fromutc(dt)` for a zone `tz` and an exact `datetime` whose
+/// `tzinfo` it is (any other raises in the Python method).
+pub(crate) fn zone_fromutc(tz: &Object, dt: &Object) -> Option<Object> {
+    let (st, f) = exact_dt(dt)?;
+    if !f.tz.is_same(tz) {
+        return None;
+    }
+    let g = zone_from_utc(st, f, tz)?;
+    new_dt(st, g)
+}
+
+/// A `time`'s fields (its storage is never packed).
+struct Tm {
+    hh: i64,
+    mm: i64,
+    ss: i64,
+    us: i64,
+    tz: Object,
+    fold: i64,
+}
+
+impl Tm {
+    fn valid(&self) -> bool {
+        (0..24).contains(&self.hh)
+            && (0..60).contains(&self.mm)
+            && (0..60).contains(&self.ss)
+            && (0..1_000_000).contains(&self.us)
+            && (0..=1).contains(&self.fold)
+    }
+}
+
+fn time_fields(i: &PyInstance, st: &State) -> Option<Tm> {
+    let n = &st.names;
+    with_slots(i, |s| {
+        if s.as_packed().is_some() {
+            return None;
+        }
+        // (Laid out over the class's own slots, as every exact `time`
+        // is: the fields at their positions, with no name compared.)
+        if let Some(v) = st
+            .time_layout
+            .as_ref()
+            .and_then(|layout| s.values_for_layout(layout))
+        {
+            let int = |o: &Object| match o {
+                Object::Int(v) => Some(*v),
+                _ => None,
+            };
+            return Some(Tm {
+                hh: int(v.get(T_HOUR)?)?,
+                mm: int(v.get(T_MINUTE)?)?,
+                ss: int(v.get(T_SECOND)?)?,
+                us: int(v.get(T_US)?)?,
+                tz: v.get(T_TZINFO)?.clone(),
+                fold: int(v.get(T_FOLD)?)?,
+            });
+        }
+        let int = |ix: usize, name: &SharedStr| match s.get_hinted(ix, name)? {
+            Object::Int(v) => Some(*v),
+            _ => None,
+        };
+        Some(Tm {
+            hh: int(T_HOUR, &n.hour)?,
+            mm: int(T_MINUTE, &n.minute)?,
+            ss: int(T_SECOND, &n.second)?,
+            us: int(T_US, &n.microsecond)?,
+            tz: s.get_hinted(T_TZINFO, &n.tzinfo)?.clone(),
+            fold: int(T_FOLD, &n.fold)?,
+        })
+    })
+}
+
+/// An exact `time` with validated fields, laid out as its `__new__`
+/// fills it (the hash not yet computed).
+fn new_time(st: &State, f: Tm) -> Option<Object> {
+    if !f.valid() {
+        return None;
+    }
+    let cls = st.time.upgrade()?;
+    Some(instance_fixed(
+        cls,
+        st.time_layout.as_ref()?,
+        vec![
+            Object::Int(f.hh),
+            Object::Int(f.mm),
+            Object::Int(f.ss),
+            Object::Int(f.us),
+            f.tz,
+            Object::Int(-1),
+            Object::Int(f.fold),
+        ],
+    ))
 }
 
 // ---------------------------------------------------------------------
@@ -1030,8 +1310,7 @@ fn entry(k: &SharedStr, v: Object) -> (DictKey, Object) {
 }
 
 fn instance(cls: Rc<TypeObject>, entries: Vec<(DictKey, Object)>) -> Object {
-    let mut i = PyInstance::new(cls);
-    i.slots = RefCell::new(SlotStorage::from_entries(entries));
+    let i = PyInstance::with_slots(cls, SlotStorage::from_entries(entries));
     Object::Instance(Rc::new(i))
 }
 
@@ -1041,12 +1320,11 @@ fn instance_fixed(
     layout: &SharedSlice<DictKey>,
     values: Vec<Object>,
 ) -> Object {
-    let mut i = PyInstance::new(cls);
-    i.slots = RefCell::new(SlotStorage::from_layout(layout.clone(), values));
+    let i = PyInstance::with_slots(cls, SlotStorage::from_layout(layout.clone(), values));
     Object::Instance(Rc::new(i))
 }
 
-/// `timedelta(...)`, `date(...)` and `datetime(...)` of the exact classes
+/// `timedelta(...)`, `date(...)`, `time(...)` and `datetime(...)` of the exact classes
 /// with plain `int` fields (by position or keyword) and, for `datetime`, a
 /// naive or fixed-offset zone: the instance the replaced `__new__` builds,
 /// built natively. `None` for every other shape, which the Python
@@ -1095,6 +1373,7 @@ const TD_PARAMS: [&str; 7] = [
     "weeks",
 ];
 const DATE_PARAMS: [&str; 3] = ["year", "month", "day"];
+const TIME_PARAMS: [&str; 6] = ["hour", "minute", "second", "microsecond", "tzinfo", "fold"];
 const DT_PARAMS: [&str; 9] = [
     "year",
     "month",
@@ -1119,16 +1398,17 @@ fn construct_with<'a>(
         KIND_TIMEDELTA => (st.timedelta.as_ptr(), &TD_PARAMS),
         KIND_DATE => (st.date.as_ptr(), &DATE_PARAMS),
         // `fold` is keyword-only.
+        KIND_TIME => (st.time.as_ptr(), &TIME_PARAMS),
         KIND_DATETIME => (st.datetime.as_ptr(), &DT_PARAMS),
         _ => return None,
     };
     if !std::ptr::eq(cls, exact) || !verified(st, cls, kind) {
         return None;
     }
-    let npos = if kind == KIND_DATETIME {
-        8
-    } else {
-        params.len()
+    let npos = match kind {
+        KIND_DATETIME => 8,
+        KIND_TIME => 5,
+        _ => params.len(),
     };
     if args.len() > npos {
         return None;
@@ -1147,6 +1427,10 @@ fn construct_with<'a>(
         }
         slots[ix] = Some(v);
     }
+    // (As `pickle` calls them, with what `__reduce__` gave.)
+    if let (Some(Object::Bytes(packed)), 0) = (slots[0], nkw) {
+        return from_pickled(st, kind, packed, &args[1..]).map(Ok);
+    }
     let int = |ix: usize, default: Option<i64>| -> Option<i64> {
         match slots[ix] {
             Some(Object::Int(v)) => Some(*v),
@@ -1155,6 +1439,9 @@ fn construct_with<'a>(
         }
     };
     match kind {
+        KIND_TIMEDELTA if slots.iter().any(|s| matches!(s, Some(Object::Float(_)))) => {
+            new_td(st, 0, 0, td_float_us(&slots)?)
+        }
         KIND_TIMEDELTA => {
             let mut v = [0i128; 7];
             for (ix, slot) in v.iter_mut().enumerate() {
@@ -1174,6 +1461,18 @@ fn construct_with<'a>(
                 .then(|| new_date(st, y, m, d))
                 .flatten()
                 .map(Ok)
+        }
+        KIND_TIME => {
+            let f = Tm {
+                hh: int(0, Some(0))?,
+                mm: int(1, Some(0))?,
+                ss: int(2, Some(0))?,
+                us: int(3, Some(0))?,
+                tz: slots[4].cloned().unwrap_or(Object::None),
+                fold: int(5, Some(0))?,
+            };
+            tz_ok(&f.tz, st)?;
+            new_time(st, f).map(Ok)
         }
         _ => {
             let f = Dt {
@@ -1196,10 +1495,103 @@ fn construct_with<'a>(
             if !ok {
                 return None;
             }
-            tz_of(&f.tz, st)?;
+            tz_ok(&f.tz, st)?;
             new_dt(st, f).map(Ok)
         }
     }
+}
+
+/// `date(packed)`, `time(packed[, tzinfo])`, or `datetime(packed[, tzinfo])`
+/// of the bytes that `__reduce__` gives.
+fn from_pickled(st: &State, kind: u8, packed: &[u8], zone: &[Object]) -> Option<Object> {
+    let tz = match zone {
+        [] => Object::None,
+        [tz] => tz.clone(),
+        _ => return None,
+    };
+    let of = |b: &[u8]| b.iter().fold(0i64, |n, b| n << 8 | i64::from(*b));
+    // (The top bit of the month, or of a `time`'s hour, is the `fold`.)
+    let folded = |b: u8| (i64::from(b & 0x7F), i64::from(b >> 7));
+    match (kind, packed) {
+        (KIND_DATE, [yh, yl, m, d]) if zone.is_empty() => {
+            let (y, m, d) = (of(&[*yh, *yl]), i64::from(*m), i64::from(*d));
+            valid_date(y, m, d).then(|| new_date(st, y, m, d)).flatten()
+        }
+        (KIND_TIME, [hh, mm, ss, us @ ..]) if us.len() == 3 => {
+            tz_ok(&tz, st)?;
+            let (hh, fold) = folded(*hh);
+            let f = Tm {
+                hh,
+                mm: i64::from(*mm),
+                ss: i64::from(*ss),
+                us: of(us),
+                tz,
+                fold,
+            };
+            new_time(st, f)
+        }
+        (KIND_DATETIME, [yh, yl, m, d, hh, mm, ss, us @ ..]) if us.len() == 3 => {
+            tz_ok(&tz, st)?;
+            let (m, fold) = folded(*m);
+            let f = Dt {
+                y: of(&[*yh, *yl]),
+                m,
+                d: i64::from(*d),
+                hh: i64::from(*hh),
+                mm: i64::from(*mm),
+                ss: i64::from(*ss),
+                us: of(us),
+                tz,
+                fold,
+            };
+            let ok = valid_date(f.y, f.m, f.d)
+                && (0..24).contains(&f.hh)
+                && (0..60).contains(&f.mm)
+                && (0..60).contains(&f.ss)
+                && f.us < 1_000_000;
+            ok.then(|| new_dt(st, f)).flatten()
+        }
+        _ => None,
+    }
+}
+
+/// The microseconds of `timedelta(...)`'s components, some of them floats
+/// (`timedelta(seconds=0.5)`), as CPython's `delta_new` adds them: each
+/// whole part exactly, the fractions of a microsecond as floats and rounded
+/// half to even once, at the end. `None` for a component that isn't a plain
+/// number, or is out of any `timedelta`'s range.
+fn td_float_us(slots: &[Option<&Object>; 9]) -> Option<i128> {
+    // (Each parameter's size in microseconds, in the order they're added.)
+    const UNITS: [(usize, i128); 7] = [
+        (2, 1),
+        (3, 1_000),
+        (1, 1_000_000),
+        (4, 60_000_000),
+        (5, 3_600_000_000),
+        (0, US_PER_DAY),
+        (6, 7 * US_PER_DAY),
+    ];
+    let (mut total, mut left) = (0i128, 0f64);
+    for (ix, unit) in UNITS {
+        match slots[ix] {
+            None => {}
+            Some(Object::Int(v)) => total += i128::from(*v) * unit,
+            Some(Object::Float(v)) if v.abs() < 1e18 => {
+                let whole = v.trunc();
+                total += whole as i128 * unit;
+                let part = (v - whole) * unit as f64;
+                total += part.trunc() as i128;
+                left += part.fract();
+            }
+            _ => return None,
+        }
+    }
+    let mut whole = left.round();
+    if (whole - left).abs() == 0.5 {
+        let odd = f64::from(u8::from(total & 1 != 0));
+        whole = 2.0 * f64::midpoint(left, odd).round() - odd;
+    }
+    Some(total + whole as i128)
 }
 
 /// A normalized exact `timedelta` from unnormalized components.
@@ -1375,8 +1767,10 @@ fn new_packed(
         drop(Rc::into_arc(inst));
     }
     let cls = cls.upgrade()?;
-    let mut i = PyInstance::new(cls);
-    *i.slots.get_mut() = SlotStorage::from_packed(PackedSlots::new(kind, word, aux));
+    let i = PyInstance::with_slots(
+        cls,
+        SlotStorage::from_packed(PackedSlots::new(kind, word, aux)),
+    );
     Some(Object::Instance(Rc::new(i)))
 }
 
@@ -1549,6 +1943,21 @@ fn td_neg(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     new_td(st, -i128::from(p.0), -i128::from(p.1), -i128::from(p.2))
 }
 
+/// `td.total_seconds()`: the microseconds over a million, where both are
+/// exact as floats (under 2**53 microseconds, 285 years: one correctly
+/// rounded division, as the method's int division gives); a longer span
+/// is the method's own.
+fn td_total_seconds(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [x] = a else { return None };
+    let st = state_of(x)?;
+    let p = td_fields(inst(x, KIND_TIMEDELTA)?, st)?;
+    let total = i128::from(p.0) * US_PER_DAY + i128::from(p.1) * 1_000_000 + i128::from(p.2);
+    if total.unsigned_abs() >= 1 << 53 {
+        return None;
+    }
+    Some(Ok(Object::Float(total as f64 / 1e6)))
+}
+
 fn td_mul(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let [x, k] = a else { return None };
     let k = i128::from(as_int(k)?);
@@ -1560,6 +1969,110 @@ fn td_mul(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
         i128::from(p.1) * k,
         i128::from(p.2) * k,
     )
+}
+
+/// `delta * x` of a `float` (`times`), or `delta / x` of an `int` or a
+/// `float`: the microseconds multiplied or divided exactly and rounded to
+/// the nearest, ties to even, as `_divide_and_round` rounds them. `None`
+/// where the exact value doesn't fit, or for a divisor of zero.
+fn td_scale(a: &[Object], times: bool) -> Option<Result<Object, RuntimeError>> {
+    let [x, k] = a else { return None };
+    let st = state_of(x)?;
+    let us = td_us(td_fields(inst(x, KIND_TIMEDELTA)?, st)?);
+    let (n, d) = match k {
+        Object::Float(f) => {
+            // `f` as `p / 2**q`.
+            if !f.is_finite() {
+                return None;
+            }
+            let bits = f.to_bits();
+            let biased = ((bits >> 52) & 0x7ff) as i32;
+            if biased == 0 && *f != 0.0 {
+                return None;
+            }
+            let mut p = i128::from((bits & ((1 << 52) - 1)) | 1 << 52);
+            let mut q = 1075 - biased;
+            if *f == 0.0 {
+                (p, q) = (0, 0);
+            }
+            while q > 0 && p & 1 == 0 {
+                p >>= 1;
+                q -= 1;
+            }
+            let p = if *f < 0.0 { -p } else { p };
+            let (num, den) = if q >= 0 {
+                (p, 1i128.checked_shl(q as u32).filter(|_| q < 126)?)
+            } else {
+                (
+                    p.checked_mul(1i128.checked_shl(-q as u32).filter(|_| q > -73)?)?,
+                    1,
+                )
+            };
+            if times {
+                (us.checked_mul(num)?, den)
+            } else {
+                (us.checked_mul(den)?, num)
+            }
+        }
+        _ if times => return None,
+        _ => (us, i128::from(as_int(k)?)),
+    };
+    if d == 0 {
+        return None;
+    }
+    let (n, d) = if d < 0 {
+        (n.checked_neg()?, -d)
+    } else {
+        (n, d)
+    };
+    let (mut q, r) = match (i64::try_from(n), i64::try_from(d)) {
+        (Ok(n), Ok(d)) => (i128::from(n.div_euclid(d)), i128::from(n.rem_euclid(d))),
+        _ => (n.div_euclid(d), n.rem_euclid(d)),
+    };
+    if r > d - r || (r == d - r && q & 1 == 1) {
+        q += 1;
+    }
+    new_td(st, 0, 0, q)
+}
+
+/// `delta / other`, `delta // other` and `delta % other` of two deltas,
+/// and `delta // n` of an `int`. `None` for a divisor of zero, or where a
+/// quotient needs more than a machine number.
+fn td_divide(
+    a: &[Object],
+    op: weavepy_compiler::BinOpKind,
+) -> Option<Result<Object, RuntimeError>> {
+    use weavepy_compiler::BinOpKind as B;
+    let [x, y] = a else { return None };
+    let st = state_of(x)?;
+    let n = td_us(td_fields(inst(x, KIND_TIMEDELTA)?, st)?);
+    let (d, delta) = match y {
+        Object::Instance(j) if kind_of(y) == KIND_TIMEDELTA => (td_us(td_fields(j, st)?), true),
+        _ => (i128::from(as_int(y)?), false),
+    };
+    if d == 0 {
+        return None;
+    }
+    // (Floor division: the quotient rounds down for either sign.)
+    let floor = || {
+        let (q, r) = (n / d, n % d);
+        if r != 0 && (r < 0) != (d < 0) {
+            (q - 1, r + d)
+        } else {
+            (q, r)
+        }
+    };
+    match (op, delta) {
+        (B::Div, true) => {
+            // (Both exact as floats: one correctly rounded division.)
+            let exact = |v: i128| (v.unsigned_abs() <= 1 << 53).then_some(v as f64);
+            Some(Ok(Object::Float(exact(n)? / exact(d)?)))
+        }
+        (B::FloorDiv, true) => Some(Ok(Object::Int(i64::try_from(floor().0).ok()?))),
+        (B::FloorDiv, false) => new_td(st, 0, 0, floor().0),
+        (B::Mod, true) => new_td(st, 0, 0, floor().1),
+        _ => None,
+    }
 }
 
 fn td_bool(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
@@ -1596,9 +2109,10 @@ fn date_hash(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     Some(Ok(Object::Int(crate::object::combine_tuple_hash(&[h]))))
 }
 
-/// The replaced `datetime.__hash__` for a naive or fixed-offset value:
-/// the state bytes' hash when naive, else the hash of the UTC value as a
-/// `timedelta` since 0001-01-01 (`fold` never changes a fixed offset).
+/// The replaced `datetime.__hash__` for a naive, fixed-offset or zone
+/// value: the state bytes' hash when naive, else the hash of the UTC
+/// value as a `timedelta` since 0001-01-01 (`fold` never changes a fixed
+/// offset; a zone's is read as `fold=0` has it).
 fn dt_hash(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let [x] = a else { return None };
     let st = state_of(x)?;
@@ -1606,7 +2120,13 @@ fn dt_hash(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     if !valid_date(f.y, f.m, f.d) {
         return None;
     }
-    let h = match tz_of(&f.tz, st)? {
+    // (A zone's offset as `fold=0` has it, which the Python code hashes
+    // by.)
+    let tz = match tz_of(&f.tz, st) {
+        Some(tz) => tz,
+        None => Tz::Fixed(zone_off(&f, st, 0)?),
+    };
+    let h = match tz {
         Tz::Naive => {
             let state = [
                 (f.y / 256) as u8,
@@ -1660,6 +2180,177 @@ cmp_fast!(td_le, td_cmp, |o| o.is_le());
 cmp_fast!(td_gt, td_cmp, |o| o.is_gt());
 cmp_fast!(td_ge, td_cmp, |o| o.is_ge());
 
+/// The replaced `time.__hash__` for a naive value or one at a zero
+/// fixed offset: the hash of its state bytes (`fold` never changes it).
+/// Another offset is the Python method's.
+fn time_hash(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [x] = a else { return None };
+    let st = state_of(x)?;
+    let f = time_fields(inst(x, KIND_TIME)?, st)?;
+    if !f.valid() || !matches!(tz_of(&f.tz, st)?, Tz::Naive | Tz::Fixed(0)) {
+        return None;
+    }
+    let state = [
+        f.hh as u8,
+        f.mm as u8,
+        f.ss as u8,
+        (f.us >> 16) as u8,
+        (f.us >> 8 & 0xff) as u8,
+        (f.us & 0xff) as u8,
+    ];
+    Some(Ok(Object::Int(crate::object::py_bytes_hash(&state))))
+}
+
+/// `hash(x)` of a natively served `timedelta`, `date`, `time`,
+/// `datetime`, `timezone` or `Decimal` whose class keeps the native
+/// `__hash__`, for
+/// the leaf hashing paths (`hash()`, a dict or set probe).
+pub(crate) fn leaf_hash(x: &Object) -> Option<i64> {
+    let Object::Instance(i) = x else {
+        return None;
+    };
+    let cls = i.cls_raw();
+    let kind = cls.native_kind.get();
+    if kind == KIND_DECIMAL {
+        return super::decimal_native::leaf_hash(i);
+    }
+    if !matches!(
+        kind,
+        KIND_TIMEDELTA | KIND_DATE | KIND_TIME | KIND_DATETIME | KIND_TIMEZONE
+    ) {
+        return None;
+    }
+    let st = state_of_cls(cls)?;
+    if !verified(st, cls, kind) {
+        return None;
+    }
+    // SAFETY: a shallow copy the fast halves only read; never dropped.
+    let args = std::mem::ManuallyDrop::new(unsafe { [std::ptr::read(x)] });
+    let r = match kind {
+        KIND_TIMEDELTA => td_hash(&args[..]),
+        KIND_DATE => date_hash(&args[..]),
+        KIND_TIME => time_hash(&args[..]),
+        KIND_TIMEZONE => tz_hash(&args[..]),
+        _ => dt_hash(&args[..]),
+    }?;
+    match r {
+        Ok(Object::Int(h)) => Some(h),
+        _ => None,
+    }
+}
+
+/// Two exact `time`s that are both naive or share one zone object, by
+/// their fields (`fold` doesn't count). Other pairs compare offsets:
+/// the Python method's.
+fn time_cmp(a: &[Object]) -> Option<std::cmp::Ordering> {
+    let [x, y] = a else { return None };
+    let st = state_of(x)?;
+    let p = time_fields(inst(x, KIND_TIME)?, st)?;
+    let q = time_fields(inst(y, KIND_TIME)?, st)?;
+    let same_zone = match (&p.tz, &q.tz) {
+        (Object::None, Object::None) => true,
+        (Object::Instance(a), Object::Instance(b)) => Rc::ptr_eq(a, b),
+        _ => false,
+    };
+    same_zone.then(|| (p.hh, p.mm, p.ss, p.us).cmp(&(q.hh, q.mm, q.ss, q.us)))
+}
+
+cmp_fast!(time_eq, time_cmp, |o| o.is_eq());
+cmp_fast!(time_lt, time_cmp, |o| o.is_lt());
+cmp_fast!(time_le, time_cmp, |o| o.is_le());
+cmp_fast!(time_gt, time_cmp, |o| o.is_gt());
+cmp_fast!(time_ge, time_cmp, |o| o.is_ge());
+
+/// `dt.time()`: the naive `time` of an exact `datetime`'s fields.
+fn dt_time(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    dt_time_with(a, false)
+}
+
+/// `dt.timetz()`: as `dt.time()`, keeping the zone.
+fn dt_timetz(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    dt_time_with(a, true)
+}
+
+fn dt_time_with(a: &[Object], zone: bool) -> Option<Result<Object, RuntimeError>> {
+    let [x] = a else { return None };
+    let st = state_of(x)?;
+    let f = dt_fields(inst(x, KIND_DATETIME)?, st)?;
+    tz_ok(&f.tz, st)?;
+    let tz = if zone { f.tz } else { Object::None };
+    new_time(
+        st,
+        Tm {
+            hh: f.hh,
+            mm: f.mm,
+            ss: f.ss,
+            us: f.us,
+            tz,
+            fold: f.fold,
+        },
+    )
+    .map(Ok)
+}
+
+/// `datetime.combine(date, time)` of the exact classes (a `datetime`
+/// counts as a date): the date's day at the time's fields, in the
+/// time's zone. A `tzinfo` argument is the Python method's.
+fn dt_combine(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Type(cls), d, t] = a else {
+        return None;
+    };
+    let st = state_of_cls(cls)?;
+    if !std::ptr::eq(Rc::as_ptr(cls), st.datetime.as_ptr()) {
+        return None;
+    }
+    let di = match kind_of(d) {
+        KIND_DATE | KIND_DATETIME => match d {
+            Object::Instance(i) => i,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let (y, m, day) = date_fields(di, st)?;
+    let f = time_fields(inst(t, KIND_TIME)?, st)?;
+    if !valid_date(y, m, day) || !f.valid() {
+        return None;
+    }
+    tz_ok(&f.tz, st)?;
+    new_dt(
+        st,
+        Dt {
+            y,
+            m,
+            d: day,
+            hh: f.hh,
+            mm: f.mm,
+            ss: f.ss,
+            us: f.us,
+            tz: f.tz,
+            fold: f.fold,
+        },
+    )
+    .map(Ok)
+}
+
+/// `date.fromordinal(n)` of the exact class, for an ordinal in range.
+fn date_fromordinal(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Type(cls), Object::Int(n)] = a else {
+        return None;
+    };
+    let st = state_of_cls(cls)?;
+    if !std::ptr::eq(Rc::as_ptr(cls), st.date.as_ptr()) || !(1..=MAX_ORDINAL).contains(n) {
+        return None;
+    }
+    let (y, m, d) = ord2ymd(*n);
+    Some(Ok(new_date(st, y, m, d)?))
+}
+
+/// `str(dt)`: `dt.isoformat(sep=' ')`.
+fn dt_str(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [x] = a else { return None };
+    dt_isoformat(&[x.clone(), Object::from_static(" ")])
+}
+
 fn date_toordinal(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let [x] = a else { return None };
     let st = state_of(x)?;
@@ -1692,6 +2383,49 @@ fn date_isoweekday(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
         0 => 7,
         r => r,
     })))
+}
+
+/// `d.isocalendar()` of a `date` or `datetime` (a subclass's too): the
+/// ISO year, week and weekday as an `IsoCalendarDate`, as the Python
+/// method computes them.
+fn date_isocalendar(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let Ok(Object::Int(today)) = date_toordinal(a)? else {
+        return None;
+    };
+    let st = state_of(&a[0])?;
+    let cls = st.iso_calendar_date.upgrade()?;
+    let mut year = date_fields(inst_any_date(&a[0])?, st)?.0;
+    let week1monday = |y: i64| {
+        let first = ymd2ord(y, 1, 1);
+        let wd = (first + 6) % 7;
+        first - wd + if wd > 3 { 7 } else { 0 }
+    };
+    let mut mon = week1monday(year);
+    let (mut week, mut day) = ((today - mon).div_euclid(7), (today - mon).rem_euclid(7));
+    if week < 0 {
+        year -= 1;
+        mon = week1monday(year);
+        (week, day) = ((today - mon).div_euclid(7), (today - mon).rem_euclid(7));
+    } else if week >= 52 && today >= week1monday(year + 1) {
+        year += 1;
+        week = 0;
+    }
+    let t = Object::new_tuple_array([
+        Object::Int(year),
+        Object::Int(week + 1),
+        Object::Int(day + 1),
+    ]);
+    Some(Ok(Object::Instance(Rc::new(PyInstance::with_native(
+        cls, t,
+    )))))
+}
+
+/// A `date` or `datetime` instance (a subclass's too).
+fn inst_any_date(x: &Object) -> Option<&PyInstance> {
+    match (kind_of(x), x) {
+        (KIND_DATE | KIND_DATETIME, Object::Instance(i)) => Some(i),
+        _ => None,
+    }
 }
 
 /// `date + timedelta` / `date - timedelta` (only whole days count).
@@ -1758,6 +2492,155 @@ fn date_isoformat(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let mut out = Vec::with_capacity(10);
     push_ymd(&mut out, y, m, d);
     Some(Ok(text_object(&out)))
+}
+
+/// `repr(d)` of an exact `date`: `datetime.date(2024, 5, 17)`. A
+/// subclass's (its own module and name) is the Python method's.
+fn date_repr(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [x] = a else { return None };
+    let st = state_of(x)?;
+    let i = inst(x, KIND_DATE)?;
+    if !std::ptr::eq(i.cls_raw(), st.date.as_ptr()) {
+        return None;
+    }
+    let (y, m, d) = date_fields(i, st)?;
+    let mut out = Vec::with_capacity(28);
+    out.extend_from_slice(b"datetime.date(");
+    for (k, v) in [y, m, d].into_iter().enumerate() {
+        if k > 0 {
+            out.extend_from_slice(b", ");
+        }
+        push_num(&mut out, v, 1);
+    }
+    out.push(b')');
+    Some(Ok(text_object(&out)))
+}
+
+/// `repr(dt)` of an exact naive `datetime`: its fields, the microseconds
+/// and then the seconds left out while zero, and `fold=1` when set. An
+/// aware one (its `tzinfo`'s repr) or a subclass's is the Python
+/// method's.
+fn dt_repr(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [x] = a else { return None };
+    let st = state_of(x)?;
+    let i = inst(x, KIND_DATETIME)?;
+    if !std::ptr::eq(i.cls_raw(), st.datetime.as_ptr()) {
+        return None;
+    }
+    let f = dt_fields(i, st)?;
+    if !matches!(f.tz, Object::None) {
+        return None;
+    }
+    let mut parts = [f.y, f.m, f.d, f.hh, f.mm, f.ss, f.us];
+    let mut n = parts.len();
+    if parts[n - 1] == 0 {
+        n -= 1;
+        if parts[n - 1] == 0 {
+            n -= 1;
+        }
+    }
+    let mut out = Vec::with_capacity(48);
+    out.extend_from_slice(b"datetime.datetime(");
+    for (k, v) in parts.iter_mut().take(n).enumerate() {
+        if k > 0 {
+            out.extend_from_slice(b", ");
+        }
+        push_num(&mut out, *v, 1);
+    }
+    if f.fold != 0 {
+        out.extend_from_slice(b", fold=1");
+    }
+    out.push(b')');
+    Some(Ok(text_object(&out)))
+}
+
+/// `str(td)`: `[D day[s], ]H:MM:SS[.UUUUUU]`.
+fn td_str(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [x] = a else { return None };
+    let st = state_of(x)?;
+    let (d, s, us) = td_fields(inst(x, KIND_TIMEDELTA)?, st)?;
+    if !(0..86_400).contains(&s) || !(0..1_000_000).contains(&us) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(32);
+    if d != 0 {
+        push_num(&mut out, d, 1);
+        out.extend_from_slice(if d.unsigned_abs() != 1 {
+            b" days, "
+        } else {
+            b" day, "
+        });
+    }
+    push_num(&mut out, s / 3600, 1);
+    out.push(b':');
+    push_num(&mut out, s / 60 % 60, 2);
+    out.push(b':');
+    push_num(&mut out, s % 60, 2);
+    if us != 0 {
+        out.push(b'.');
+        push_num(&mut out, us, 6);
+    }
+    Some(Ok(text_object(&out)))
+}
+
+/// `repr(td)` of an exact `timedelta`: `datetime.timedelta(days=1,
+/// seconds=3723)`, its zero fields left out (`datetime.timedelta(0)` for
+/// none). A subclass's is the Python method's.
+fn td_repr(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [x] = a else { return None };
+    let st = state_of(x)?;
+    let i = inst(x, KIND_TIMEDELTA)?;
+    if !std::ptr::eq(i.cls_raw(), st.timedelta.as_ptr()) {
+        return None;
+    }
+    let (d, s, us) = td_fields(i, st)?;
+    let mut out = Vec::with_capacity(48);
+    out.extend_from_slice(b"datetime.timedelta(");
+    let mut first = true;
+    for (name, v) in [(&b"days="[..], d), (b"seconds=", s), (b"microseconds=", us)] {
+        if v == 0 {
+            continue;
+        }
+        if !first {
+            out.extend_from_slice(b", ");
+        }
+        first = false;
+        out.extend_from_slice(name);
+        push_num(&mut out, v, 1);
+    }
+    if first {
+        out.push(b'0');
+    }
+    out.push(b')');
+    Some(Ok(text_object(&out)))
+}
+
+/// A `timezone`'s offset as its `timedelta`'s fields.
+fn tz_offset_fields(o: &Object, st: &State) -> Option<(i64, i64, i64)> {
+    let i = inst(o, KIND_TIMEZONE)?;
+    let off = {
+        let s = i.slots.try_borrow().ok()?;
+        s.get_hinted(TZ_OFFSET, &st.names.offset)?.clone()
+    };
+    td_fields(inst(&off, KIND_TIMEDELTA)?, st)
+}
+
+/// `tz == other` of two `timezone`s: their offsets equal (the names don't
+/// count). Anything else is the Python method's `NotImplemented`.
+fn tz_eq(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [x, y] = a else { return None };
+    let st = state_of(x)?;
+    let p = tz_offset_fields(x, st)?;
+    let q = tz_offset_fields(y, st)?;
+    Some(Ok(Object::Bool(p == q)))
+}
+
+/// `hash(tz)`: its offset's hash.
+fn tz_hash(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [x] = a else { return None };
+    let st = state_of(x)?;
+    let (d, s, us) = tz_offset_fields(x, st)?;
+    Some(Ok(Object::Int(td_tuple_hash(d, s, us)?)))
 }
 
 /// Append `v` in decimal, zero-padded to `width` digits:
@@ -1835,7 +2718,8 @@ fn date_replace(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
         return None;
     }
     for (i, v) in rest.iter().enumerate() {
-        if matches!(v, Object::None) {
+        // (`Unbound`: a keyword call's gap.)
+        if matches!(v, Object::None | Object::Unbound) {
             continue;
         }
         let v = as_int(v)?;
@@ -1851,22 +2735,37 @@ fn date_replace(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     Some(Ok(new_date(st, y, m, d)?))
 }
 
-/// A packed `datetime` shifted by `delta_us` within its day: the same
-/// date, new time fields, fold cleared, the `tzinfo` shared. `None` when
-/// `xi` is not packed or the result leaves the day.
+/// A packed `datetime` shifted by `delta_us`: new fields straight from
+/// its word (a day count that stays in the month moves only the day),
+/// fold cleared, the `tzinfo` shared. `None` when `xi` is not packed or
+/// the result leaves the representable range (the general path raises).
 #[inline]
-fn dt_shift_in_day(st: &State, xi: &PyInstance, delta_us: i128) -> Option<Object> {
+fn dt_shift_packed(st: &State, xi: &PyInstance, delta_us: i128) -> Option<Object> {
     let (w, tz) = dt_packed(xi)?;
-    if delta_us.unsigned_abs() >= US_PER_DAY as u128 {
-        return None;
-    }
+    let delta = i64::try_from(delta_us).ok()?;
     let (hh, mm, ss, us, _) = word_time(w);
-    let n = ((hh * 3600 + mm * 60 + ss) * 1_000_000 + us) + delta_us as i64;
-    if !(0..US_PER_DAY as i64).contains(&n) {
-        return None;
-    }
+    let n = ((hh * 3600 + mm * 60 + ss) * 1_000_000 + us).checked_add(delta)?;
+    let per_day = US_PER_DAY as i64;
+    let days = n.div_euclid(per_day);
+    let n = n.rem_euclid(per_day);
+    let date = if days == 0 {
+        w & !((1u64 << W_DAY) - 1)
+    } else {
+        let (y, m, d) = word_ymd(w);
+        let nd = d + days;
+        let (y, m, d) = if (1..=days_in_month(y, m)).contains(&nd) {
+            (y, m, nd)
+        } else {
+            let ord = ymd2ord(y, m, d) + days;
+            if !(1..=MAX_ORDINAL).contains(&ord) {
+                return None;
+            }
+            ord2ymd(ord)
+        };
+        ((y as u64) << W_YEAR) | ((m as u64) << W_MONTH) | ((d as u64) << W_DAY)
+    };
     let (secs, us) = (n / 1_000_000, n % 1_000_000);
-    let word = (w & !((1u64 << W_DAY) - 1))
+    let word = date
         | (((secs / 3600) as u64) << W_HH)
         | (((secs % 3600 / 60) as u64) << W_MM)
         | (((secs % 60) as u64) << W_SS)
@@ -1888,7 +2787,7 @@ fn dt_add(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let st = state_of(x)?;
     let xi = inst(x, KIND_DATETIME)?;
     let delta = td_us(td_fields(inst(y, KIND_TIMEDELTA)?, st)?);
-    if let Some(r) = dt_shift_in_day(st, xi, delta) {
+    if let Some(r) = dt_shift_packed(st, xi, delta) {
         return Some(Ok(r));
     }
     let f = dt_fields(xi, st)?;
@@ -1908,7 +2807,7 @@ fn dt_sub(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     match kind_of(y) {
         KIND_TIMEDELTA => {
             let delta = td_us(td_fields(inst(y, KIND_TIMEDELTA)?, st)?);
-            if let Some(r) = dt_shift_in_day(st, xi, -delta) {
+            if let Some(r) = dt_shift_packed(st, xi, -delta) {
                 return Some(Ok(r));
             }
             let f = dt_fields(xi, st)?;
@@ -1924,14 +2823,19 @@ fn dt_sub(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
             let j = inst(y, KIND_DATETIME)?;
             if let (Some((wf, tf)), Some((wg, tg))) = (dt_packed(xi), dt_packed(j)) {
                 let mut diff = i128::from(word_us(wf) - word_us(wg));
+                // (A zone's offset is read with the fields, below.)
+                let mut settled = true;
                 if !std::ptr::eq(tf, tg) {
-                    match (tz_of_ptr(tf, st)?, tz_of_ptr(tg, st)?) {
-                        (Tz::Naive, Tz::Naive) => {}
-                        (Tz::Fixed(a), Tz::Fixed(b)) => diff += b - a,
-                        _ => return None,
+                    match (tz_of_ptr(tf, st), tz_of_ptr(tg, st)) {
+                        (Some(Tz::Naive), Some(Tz::Naive)) => {}
+                        (Some(Tz::Fixed(a)), Some(Tz::Fixed(b))) => diff += b - a,
+                        (Some(Tz::Naive), _) | (_, Some(Tz::Naive)) => return None,
+                        _ => settled = false,
                     }
                 }
-                return new_td(st, 0, 0, diff);
+                if settled {
+                    return new_td(st, 0, 0, diff);
+                }
             }
             let f = dt_fields(xi, st)?;
             if !valid_date(f.y, f.m, f.d) {
@@ -1943,7 +2847,7 @@ fn dt_sub(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
             }
             let mut diff = dt_us(&f) - dt_us(&g);
             if !f.tz.is_same(&g.tz) {
-                match (tz_of(&f.tz, st)?, tz_of(&g.tz, st)?) {
+                match (tz_at(&f, st)?, tz_at(&g, st)?) {
                     (Tz::Naive, Tz::Naive) => {}
                     (Tz::Fixed(a), Tz::Fixed(b)) => diff += b - a,
                     // The mixed case raises in the Python code.
@@ -1957,8 +2861,10 @@ fn dt_sub(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
 }
 
 /// `datetime` ordering: `(ordering, comparable)`; `comparable` is false
-/// for a naive/aware pair (equality says unequal, ordering raises).
-fn dt_cmp_raw(a: &[Object]) -> Option<(std::cmp::Ordering, bool)> {
+/// for a naive/aware pair (equality says unequal, ordering raises) and,
+/// for equality (`eq`), for a zone's value whose offset depends on its
+/// `fold` (a time in a gap or a fold never equals one of another zone).
+fn dt_cmp_raw(a: &[Object], eq: bool) -> Option<(std::cmp::Ordering, bool)> {
     let [x, y] = a else { return None };
     let st = state_of(x)?;
     let (xi, yi) = (inst(x, KIND_DATETIME)?, inst(y, KIND_DATETIME)?);
@@ -1967,14 +2873,19 @@ fn dt_cmp_raw(a: &[Object]) -> Option<(std::cmp::Ordering, bool)> {
         if std::ptr::eq(tf, tg) {
             return Some(((wf >> 1).cmp(&(wg >> 1)), true));
         }
-        return match (tz_of_ptr(tf, st)?, tz_of_ptr(tg, st)?) {
-            (Tz::Naive, Tz::Naive) => Some(((wf >> 1).cmp(&(wg >> 1)), true)),
-            (Tz::Fixed(a), Tz::Fixed(b)) => Some((
-                (i128::from(word_us(wf)) - a).cmp(&(i128::from(word_us(wg)) - b)),
-                true,
-            )),
-            _ => Some((std::cmp::Ordering::Equal, false)),
-        };
+        match (tz_of_ptr(tf, st), tz_of_ptr(tg, st)) {
+            (Some(Tz::Naive), Some(Tz::Naive)) => {
+                return Some(((wf >> 1).cmp(&(wg >> 1)), true));
+            }
+            (Some(Tz::Fixed(a)), Some(Tz::Fixed(b))) => {
+                return Some((
+                    (i128::from(word_us(wf)) - a).cmp(&(i128::from(word_us(wg)) - b)),
+                    true,
+                ));
+            }
+            // (A zone's offset is read with the fields, below.)
+            _ => {}
+        }
     }
     let f = dt_fields(xi, st)?;
     let g = dt_fields(yi, st)?;
@@ -1984,22 +2895,38 @@ fn dt_cmp_raw(a: &[Object]) -> Option<(std::cmp::Ordering, bool)> {
     if f.tz.is_same(&g.tz) {
         return Some((dt_us(&f).cmp(&dt_us(&g)), true));
     }
-    match (tz_of(&f.tz, st)?, tz_of(&g.tz, st)?) {
-        (Tz::Naive, Tz::Naive) => Some((dt_us(&f).cmp(&dt_us(&g)), true)),
-        (Tz::Fixed(a), Tz::Fixed(b)) => Some(((dt_us(&f) - a).cmp(&(dt_us(&g) - b)), true)),
+    // Each side's offset; for equality, `None` inside when its `fold`
+    // changes it.
+    let side = |f: &Dt| -> Option<Option<Tz>> {
+        match tz_of(&f.tz, st) {
+            Some(tz) => Some(Some(tz)),
+            None => {
+                let off = zone_off(f, st, f.fold)?;
+                if eq && zone_off(f, st, 1 - f.fold)? != off {
+                    return Some(None);
+                }
+                Some(Some(Tz::Fixed(off)))
+            }
+        }
+    };
+    match (side(&f)?, side(&g)?) {
+        (Some(Tz::Naive), Some(Tz::Naive)) => Some((dt_us(&f).cmp(&dt_us(&g)), true)),
+        (Some(Tz::Fixed(a)), Some(Tz::Fixed(b))) => {
+            Some(((dt_us(&f) - a).cmp(&(dt_us(&g) - b)), true))
+        }
         _ => Some((std::cmp::Ordering::Equal, false)),
     }
 }
 
 fn dt_eq(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
-    let (o, comparable) = dt_cmp_raw(a)?;
+    let (o, comparable) = dt_cmp_raw(a, true)?;
     Some(Ok(Object::Bool(comparable && o.is_eq())))
 }
 
 macro_rules! dt_order {
     ($name:ident, $pred:expr) => {
         fn $name(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
-            let (o, comparable) = dt_cmp_raw(a)?;
+            let (o, comparable) = dt_cmp_raw(a, false)?;
             if !comparable {
                 // The Python code raises (with its own message).
                 return None;
@@ -2046,23 +2973,11 @@ fn format_offset(out: &mut Vec<u8>, off: i128, sep: &[u8]) {
     }
 }
 
-/// `datetime.isoformat(sep='T', timespec='auto')`, positional form.
-fn dt_isoformat(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
-    let (x, rest) = a.split_first()?;
-    let sep = match rest.first() {
-        None => 'T',
-        Some(Object::Str(s)) => {
-            let mut cs = s.chars();
-            let c = cs.next()?;
-            if cs.next().is_some() {
-                return None;
-            }
-            c
-        }
-        Some(_) => return None,
-    };
-    let spec = match rest.get(1) {
-        None => "auto",
+/// The `timespec` names `isoformat` takes, the omitted one (`Unbound`, a
+/// keyword call's gap) as `auto`.
+fn timespec_of(v: Option<&Object>) -> Option<&'static str> {
+    Some(match v {
+        None | Some(Object::Unbound) => "auto",
         Some(Object::Str(s)) => match &**s {
             "auto" => "auto",
             "hours" => "hours",
@@ -2073,7 +2988,56 @@ fn dt_isoformat(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
             _ => return None,
         },
         Some(_) => return None,
+    })
+}
+
+/// `_format_time(hh, mm, ss, us, timespec)`.
+fn push_clock(out: &mut Vec<u8>, hh: i64, mm: i64, ss: i64, us: i64, spec: &str) {
+    match spec {
+        "hours" => push_num(out, hh, 2),
+        "minutes" => {
+            push_num(out, hh, 2);
+            out.push(b':');
+            push_num(out, mm, 2);
+        }
+        "milliseconds" => {
+            push_hms(out, hh, mm, ss);
+            out.push(b'.');
+            push_num(out, us / 1000, 3);
+        }
+        "microseconds" => {
+            push_hms(out, hh, mm, ss);
+            out.push(b'.');
+            push_num(out, us, 6);
+        }
+        "seconds" => push_hms(out, hh, mm, ss),
+        _ => {
+            push_hms(out, hh, mm, ss);
+            if us != 0 {
+                out.push(b'.');
+                push_num(out, us, 6);
+            }
+        }
+    }
+}
+
+/// `datetime.isoformat(sep='T', timespec='auto')`, positional form (an
+/// `Unbound` argument is an omitted one).
+fn dt_isoformat(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (x, rest) = a.split_first()?;
+    let sep = match rest.first() {
+        None | Some(Object::Unbound) => 'T',
+        Some(Object::Str(s)) => {
+            let mut cs = s.chars();
+            let c = cs.next()?;
+            if cs.next().is_some() {
+                return None;
+            }
+            c
+        }
+        Some(_) => return None,
     };
+    let spec = timespec_of(rest.get(1))?;
     if rest.len() > 2 {
         return None;
     }
@@ -2082,51 +3046,92 @@ fn dt_isoformat(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     if !valid_date(f.y, f.m, f.d) {
         return None;
     }
-    let tz = tz_of(&f.tz, st)?;
+    let tz = tz_at(&f, st)?;
     let mut out = Vec::with_capacity(40);
     push_ymd(&mut out, f.y, f.m, f.d);
     out.extend_from_slice(sep.encode_utf8(&mut [0; 4]).as_bytes());
-    match spec {
-        "hours" => push_num(&mut out, f.hh, 2),
-        "minutes" => {
-            push_num(&mut out, f.hh, 2);
-            out.push(b':');
-            push_num(&mut out, f.mm, 2);
-        }
-        "milliseconds" => {
-            push_hms(&mut out, f.hh, f.mm, f.ss);
-            out.push(b'.');
-            push_num(&mut out, f.us / 1000, 3);
-        }
-        "microseconds" => {
-            push_hms(&mut out, f.hh, f.mm, f.ss);
-            out.push(b'.');
-            push_num(&mut out, f.us, 6);
-        }
-        "seconds" => push_hms(&mut out, f.hh, f.mm, f.ss),
-        _ => {
-            push_hms(&mut out, f.hh, f.mm, f.ss);
-            if f.us != 0 {
-                out.push(b'.');
-                push_num(&mut out, f.us, 6);
-            }
-        }
-    }
+    push_clock(&mut out, f.hh, f.mm, f.ss, f.us, spec);
     if let Tz::Fixed(off) = tz {
         format_offset(&mut out, off, b":");
     }
     Some(Ok(text_object(&out)))
 }
 
-/// `strftime` for the numeric directives (no locale involvement); any
-/// other directive declines. The result is UTF-8: literal text is copied
-/// byte for byte, and a directive is ASCII.
-fn strftime_numeric(
+/// `str(t)`: [`time_isoformat_spec`] with the default `timespec`.
+fn time_isoformat(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [_] = a else { return None };
+    time_isoformat_spec(a)
+}
+
+/// `time.isoformat(timespec='auto')`, positional form (an `Unbound`
+/// argument is an omitted one): the fields to the `timespec`, and a fixed
+/// zone's offset.
+fn time_isoformat_spec(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (x, rest) = a.split_first()?;
+    if rest.len() > 1 {
+        return None;
+    }
+    let spec = timespec_of(rest.first())?;
+    let st = state_of(x)?;
+    let f = time_fields(inst(x, KIND_TIME)?, st)?;
+    if !f.valid() {
+        return None;
+    }
+    let tz = tz_of(&f.tz, st)?;
+    let mut out = Vec::with_capacity(24);
+    push_clock(&mut out, f.hh, f.mm, f.ss, f.us, spec);
+    if let Tz::Fixed(off) = tz {
+        format_offset(&mut out, off, b":");
+    }
+    Some(Ok(text_object(&out)))
+}
+
+/// `strftime` over the fields a `date`, a `time` (on the first day of
+/// 1900) or a `datetime` holds: numeric directives rendered here, a format
+/// with names of days or months or another of the locale's directives by
+/// the platform's `strftime`, as `_wrap_strftime` hands it over.
+fn strftime_text(
     y: i64,
     m: i64,
     d: i64,
     time: Option<(i64, i64, i64, i64)>,
-    tz: Option<&Tz>,
+    tz: &Tz,
+    fmt: &str,
+) -> Option<Object> {
+    if let Some(s) = strftime_numeric::<false>(y, m, d, time, tz, fmt) {
+        return Some(text_object(&s));
+    }
+    #[cfg(unix)]
+    {
+        if !fmt.is_ascii() || fmt.as_bytes().contains(&0) {
+            return None;
+        }
+        let left = strftime_numeric::<true>(y, m, d, time, tz, fmt)?;
+        let (hh, mm, ss, _) = time.unwrap_or((0, 0, 0, 0));
+        let yday = DAYS_BEFORE_MONTH[(m - 1) as usize] + i64::from(m > 2 && is_leap(y)) + d;
+        // (Sunday is 0 here, and the ordinal 7 a Sunday.)
+        let wday = ymd2ord(y, m, d) % 7;
+        let out = super::time::strftime_fields(
+            std::str::from_utf8(&left).ok()?,
+            [y, m, d, hh, mm, ss, wday, yday],
+        );
+        Some(crate::builtins::bridge_to_object(&out))
+    }
+    #[cfg(not(unix))]
+    None
+}
+
+/// The numeric directives of `fmt` (no locale involvement) rendered. With
+/// `REST` the locale's own are left in place for the platform's `strftime`
+/// to render, percent signs doubled; without, one of them declines, and
+/// any other directive does either way. The result is UTF-8: literal text
+/// is copied byte for byte, and a directive is ASCII.
+fn strftime_numeric<const REST: bool>(
+    y: i64,
+    m: i64,
+    d: i64,
+    time: Option<(i64, i64, i64, i64)>,
+    tz: &Tz,
     fmt: &str,
 ) -> Option<Vec<u8>> {
     let (hh, mm, ss, us) = time.unwrap_or((0, 0, 0, 0));
@@ -2164,8 +3169,13 @@ fn strftime_numeric(
             }
             b'F' => push_ymd(&mut out, y, m, d),
             b'T' => push_hms(&mut out, hh, mm, ss),
-            b'%' => out.push(b'%'),
-            b'z' => match tz? {
+            b'%' => {
+                out.push(b'%');
+                if REST {
+                    out.push(b'%');
+                }
+            }
+            b'z' => match tz {
                 Tz::Naive => {}
                 Tz::Fixed(off) => format_offset(&mut out, *off, b""),
             },
@@ -2174,15 +3184,43 @@ fn strftime_numeric(
                     return None;
                 }
                 i += 1;
-                match tz? {
+                match tz {
                     Tz::Naive => {}
                     Tz::Fixed(off) => format_offset(&mut out, *off, b":"),
                 }
+            }
+            // (A naive object's `%Z` is empty.)
+            b'Z' if matches!(tz, Tz::Naive) => {}
+            b'a' | b'A' | b'b' | b'B' | b'h' | b'p' | b'e' | b'D' | b'R' | b'U' | b'W' | b'V'
+            | b'u' | b'w'
+                if REST =>
+            {
+                out.extend_from_slice(&[b'%', k]);
+            }
+            // (Its century may need the zeros the platform leaves out, and
+            // the locale's own forms may name the zone.)
+            b'G' if REST && y > 1000 => out.extend_from_slice(b"%G"),
+            b'c' | b'x' | b'X' | b'r' if REST && matches!(tz, Tz::Naive) => {
+                out.extend_from_slice(&[b'%', k]);
             }
             _ => return None,
         }
     }
     Some(out)
+}
+
+/// `time.strftime`, on the first day of 1900 as `_pydatetime` has it.
+fn time_strftime(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [x, Object::Str(fmt)] = a else {
+        return None;
+    };
+    let st = state_of(x)?;
+    let f = time_fields(inst(x, KIND_TIME)?, st)?;
+    if !f.valid() {
+        return None;
+    }
+    let tz = tz_of(&f.tz, st)?;
+    strftime_text(1900, 1, 1, Some((f.hh, f.mm, f.ss, f.us)), &tz, fmt).map(Ok)
 }
 
 fn dt_strftime(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
@@ -2194,16 +3232,8 @@ fn dt_strftime(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     if !valid_date(f.y, f.m, f.d) {
         return None;
     }
-    let tz = tz_of(&f.tz, st)?;
-    let s = strftime_numeric(
-        f.y,
-        f.m,
-        f.d,
-        Some((f.hh, f.mm, f.ss, f.us)),
-        Some(&tz),
-        fmt,
-    )?;
-    Some(Ok(text_object(&s)))
+    let tz = tz_at(&f, st)?;
+    strftime_text(f.y, f.m, f.d, Some((f.hh, f.mm, f.ss, f.us)), &tz, fmt).map(Ok)
 }
 
 fn date_strftime(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
@@ -2216,8 +3246,7 @@ fn date_strftime(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
         return None;
     }
     // A date has no time or offset: `%z` formats as empty, like CPython.
-    let s = strftime_numeric(y, m, d, None, Some(&Tz::Naive), fmt)?;
-    Some(Ok(text_object(&s)))
+    strftime_text(y, m, d, None, &Tz::Naive, fmt).map(Ok)
 }
 
 fn digits(b: &[u8]) -> Option<i64> {
@@ -2306,6 +3335,65 @@ fn dt_fromisoformat(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     Some(Ok(new_dt(st, f)?))
 }
 
+/// `datetime.strptime` for the usual formats (see `strptime_native`).
+fn dt_strptime(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Type(cls), Object::Str(s), Object::Str(format)] = a else {
+        return None;
+    };
+    let st = state_of_cls(cls)?;
+    if !std::ptr::eq(Rc::as_ptr(cls), st.datetime.as_ptr()) {
+        return None;
+    }
+    let p = super::strptime_native::parse(s, format)?;
+    if !valid_date(p.year, p.month, p.day) || p.second > 59 {
+        return None;
+    }
+    let tz = match p.offset {
+        None => Object::None,
+        Some(0) => Object::Instance(st.utc.upgrade()?),
+        Some(s) if s.abs() < 86400 => new_timezone(st, i128::from(s) * 1_000_000)?,
+        Some(_) => return None,
+    };
+    Some(Ok(new_dt(
+        st,
+        Dt {
+            y: p.year,
+            m: p.month,
+            d: p.day,
+            hh: p.hour,
+            mm: p.minute,
+            ss: p.second,
+            us: p.micro,
+            tz,
+            fold: 0,
+        },
+    )?))
+}
+
+/// `date.strptime`, likewise.
+fn date_strptime(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Type(cls), Object::Str(s), Object::Str(format)] = a else {
+        return None;
+    };
+    let st = state_of_cls(cls)?;
+    if !std::ptr::eq(Rc::as_ptr(cls), st.date.as_ptr()) {
+        return None;
+    }
+    let p = super::strptime_native::parse(s, format)?;
+    if !valid_date(p.year, p.month, p.day) {
+        return None;
+    }
+    Some(Ok(new_date(st, p.year, p.month, p.day)?))
+}
+
+/// The day of the week (Monday is 0) and of the year of a valid date.
+pub(crate) fn week_and_year_day(y: i64, m: i64, d: i64) -> Option<(i64, i64)> {
+    valid_date(y, m, d).then(|| {
+        let n = ymd2ord(y, m, d);
+        ((n + 6) % 7, n - ymd2ord(y, 1, 1) + 1)
+    })
+}
+
 /// `HH[:MM[:SS[.f{1,6}]]]` (colon-separated only).
 fn parse_hms(t: &[u8]) -> Option<(i64, i64, i64, i64)> {
     let hh = digits(t.get(0..2)?)?;
@@ -2345,6 +3433,497 @@ fn parse_hms(t: &[u8]) -> Option<(i64, i64, i64, i64)> {
     Some((hh, mm, ss, us))
 }
 
+// ---------------------------------------------------------------------
+// Local time: `_pydatetime`'s `_mktime` and `_local_timezone`, through
+// the libc `localtime_r` that `time.localtime` uses.
+
+/// Seconds since the epoch of naive wall-clock fields.
+fn epoch_secs(y: i64, m: i64, d: i64, hh: i64, mm: i64, ss: i64) -> i64 {
+    (ymd2ord(y, m, d) - ymd2ord(1970, 1, 1)) * 86_400 + hh * 3600 + mm * 60 + ss
+}
+
+/// `time.localtime(u)`'s wall-clock fields, `tm_gmtoff` and `tm_zone`;
+/// `None` where it would raise (or a leap second, which `datetime`
+/// rejects).
+#[cfg(unix)]
+fn local_tm(u: i64) -> Option<([i64; 6], i64, Option<Vec<u8>>)> {
+    let t = libc::time_t::try_from(u).ok()?;
+    // SAFETY: plain C structs, filled by `localtime_r`.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&raw const t, &raw mut tm) }.is_null() || tm.tm_sec > 59 {
+        return None;
+    }
+    let named = !tm.tm_zone.is_null();
+    // SAFETY: a NUL-terminated name libc keeps for the process.
+    let zone = named.then(|| unsafe { std::ffi::CStr::from_ptr(tm.tm_zone) });
+    let zone = zone.map(|z| z.to_bytes().to_vec());
+    let f = [
+        i64::from(tm.tm_year) + 1900,
+        i64::from(tm.tm_mon) + 1,
+        i64::from(tm.tm_mday),
+        i64::from(tm.tm_hour),
+        i64::from(tm.tm_min),
+        i64::from(tm.tm_sec),
+    ];
+    Some((f, tm.tm_gmtoff as i64, zone))
+}
+
+#[cfg(not(unix))]
+fn local_tm(_u: i64) -> Option<([i64; 6], i64, Option<Vec<u8>>)> {
+    None
+}
+
+/// `_mktime()` of naive fields with `fold`: the POSIX timestamp whose
+/// local time they are (`_pydatetime`'s search, step for step).
+fn mktime(f: &Dt, fold: i64) -> Option<i64> {
+    const MAX_FOLD_SECONDS: i64 = 24 * 3600;
+    let t = epoch_secs(f.y, f.m, f.d, f.hh, f.mm, f.ss);
+    let local = |u: i64| -> Option<i64> {
+        let ([y, m, d, hh, mm, ss], _, _) = local_tm(u)?;
+        Some(epoch_secs(y, m, d, hh, mm, ss))
+    };
+    let a = local(t)? - t;
+    let u1 = t - a;
+    let t1 = local(u1)?;
+    let b = if t1 == t {
+        let u2 = u1
+            + if fold == 0 {
+                -MAX_FOLD_SECONDS
+            } else {
+                MAX_FOLD_SECONDS
+            };
+        let b = local(u2)? - u2;
+        if a == b {
+            return Some(u1);
+        }
+        b
+    } else {
+        t1 - u1
+    };
+    let u2 = t - b;
+    if local(u2)? == t {
+        return Some(u2);
+    }
+    if t1 == t {
+        return Some(u1);
+    }
+    // In a gap: neither offset solves it.
+    Some(if fold == 0 { u1.max(u2) } else { u1.min(u2) })
+}
+
+/// The timestamp `_local_timezone` reads the local zone at, for naive
+/// fields (`None` for an aware value, whose own offset decides).
+fn local_ts(f: &Dt) -> Option<i64> {
+    let ts = mktime(f, f.fold)?;
+    let ts2 = mktime(f, 1 - f.fold)?;
+    // A gap or a fold.
+    Some(if ts2 != ts && (ts2 > ts) == (f.fold == 1) {
+        ts2
+    } else {
+        ts
+    })
+}
+
+/// Microseconds since the epoch of fields at a fixed UTC offset `off`.
+fn epoch_us(f: &Dt, off: i128) -> i128 {
+    dt_us(f) - off - i128::from(ymd2ord(1970, 1, 1)) * US_PER_DAY
+}
+
+/// `datetime.timestamp()` of a naive or fixed-offset value.
+fn dt_timestamp(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [x] = a else { return None };
+    let st = state_of(x)?;
+    let f = dt_fields(inst(x, KIND_DATETIME)?, st)?;
+    if !valid_date(f.y, f.m, f.d) {
+        return None;
+    }
+    let secs = match tz_at(&f, st)? {
+        Tz::Naive => mktime(&f, f.fold)? as f64 + f.us as f64 / 1e6,
+        Tz::Fixed(off) => {
+            // (Exact as a float, so the division rounds as the Python
+            // code's integer true division does.)
+            let n = epoch_us(&f, off);
+            if n.unsigned_abs() >= 1 << 53 {
+                return None;
+            }
+            n as f64 / 1e6
+        }
+    };
+    Some(Ok(Object::Float(secs)))
+}
+
+/// `datetime.replace(...)` of the fields by position (`year` to `tzinfo`;
+/// an absent or `Unbound` one keeps the value's, as does `None` for any
+/// but `tzinfo`, whose own default is `True`), `tzinfo` `None` or an
+/// instance of a `tzinfo` subclass. `fold` (keyword-only) is the Python
+/// method's.
+fn dt_replace(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (x, rest) = a.split_first()?;
+    if rest.len() > 8 {
+        return None;
+    }
+    let st = state_of(x)?;
+    let mut f = dt_fields(inst(x, KIND_DATETIME)?, st)?;
+    for (i, v) in rest.iter().enumerate() {
+        if matches!(v, Object::Unbound) || (i < 7 && matches!(v, Object::None)) {
+            continue;
+        }
+        if i == 7 {
+            if !matches!(v, Object::Bool(true)) {
+                tz_ok(v, st)?;
+                f.tz = v.clone();
+            }
+            continue;
+        }
+        let v = as_int(v)?;
+        match i {
+            0 => f.y = v,
+            1 => f.m = v,
+            2 => f.d = v,
+            3 => f.hh = v,
+            4 => f.mm = v,
+            5 => f.ss = v,
+            _ => f.us = v,
+        }
+    }
+    let ok = valid_date(f.y, f.m, f.d)
+        && (0..24).contains(&f.hh)
+        && (0..60).contains(&f.mm)
+        && (0..60).contains(&f.ss)
+        && (0..1_000_000).contains(&f.us);
+    if !ok {
+        return None;
+    }
+    Some(Ok(new_dt(st, f)?))
+}
+
+/// `datetime.astimezone(tz)` of a naive, fixed-offset or zone value, to
+/// an exact `timezone`, a zone (see `stdlib::zoneinfo_native`) or (no
+/// `tz`) the local zone.
+fn dt_astimezone(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (x, rest) = a.split_first()?;
+    let target = match rest {
+        [] | [Object::None | Object::Unbound] => None,
+        [t] => Some(t),
+        _ => return None,
+    };
+    let st = state_of(x)?;
+    let f = dt_fields(inst(x, KIND_DATETIME)?, st)?;
+    if !valid_date(f.y, f.m, f.d) {
+        return None;
+    }
+    let mine = tz_at(&f, st)?;
+    let my_off = match mine {
+        Tz::Fixed(off) => off,
+        Tz::Naive => i128::from(local_tm(local_ts(&f)?)?.1) * 1_000_000,
+    };
+    // (A zone's offset, `None` here, is settled from the UTC value.)
+    let (tz, tz_off) = match target {
+        Some(t) => match tz_of(t, st) {
+            Some(Tz::Fixed(off)) => (t.clone(), Some(off)),
+            Some(Tz::Naive) => return None,
+            None if crate::stdlib::zoneinfo_native::is_zone(t) => (t.clone(), None),
+            None => return None,
+        },
+        None => {
+            let ts = match mine {
+                Tz::Naive => local_ts(&f)?,
+                Tz::Fixed(off) => i64::try_from(epoch_us(&f, off).div_euclid(1_000_000)).ok()?,
+            };
+            let (_, gmtoff, zone) = local_tm(ts)?;
+            let name = Object::from_str(String::from_utf8(zone?).ok()?);
+            let off = i128::from(gmtoff) * 1_000_000;
+            (new_named_timezone(st, off, name)?, Some(off))
+        }
+    };
+    if matches!(mine, Tz::Fixed(_)) && f.tz.is_same(&tz) {
+        return Some(Ok(x.clone()));
+    }
+    // (Two steps, as the Python code takes them, so an intermediate
+    // overflow raises there.)
+    let utc = dt_shift(f, -my_off)?;
+    let g = match tz_off {
+        Some(off) => {
+            let mut g = dt_shift(utc, off)?;
+            g.tz = tz;
+            g
+        }
+        None => zone_from_utc(st, utc, &tz)?,
+    };
+    Some(Ok(new_dt(st, g)?))
+}
+
+/// `_fromtimestamp(t, tz is not None, tz)` of whole seconds `t` and
+/// microseconds `us` (rounded and carried as `_fromtimestamp` does) into
+/// an exact `datetime`, for no `tzinfo` (local time, its fold found as
+/// the Python code finds it), an exact `timezone` (UTC, then
+/// `timezone.fromutc`) or a zone (UTC, then what its `fromutc` settles).
+/// `None` for anything the Python method must run.
+fn dt_from_epoch(st: &State, t: i64, us: i64, tz: &Object) -> Option<Object> {
+    // (A zone's offset, `None` here, is settled from the UTC value.)
+    let off = match tz_of(tz, st) {
+        Some(Tz::Naive) => return dt_from_epoch_local(st, t, us),
+        Some(Tz::Fixed(off)) => Some(off),
+        None if crate::stdlib::zoneinfo_native::is_zone(tz) => None,
+        None => return None,
+    };
+    let ord = t.div_euclid(86_400) + ymd2ord(1970, 1, 1);
+    if !(1..=MAX_ORDINAL).contains(&ord) {
+        return None;
+    }
+    let (y, m, d) = ord2ymd(ord);
+    let rest = t.rem_euclid(86_400);
+    let f = Dt {
+        y,
+        m,
+        d,
+        hh: rest / 3600,
+        mm: rest % 3600 / 60,
+        ss: rest % 60,
+        us,
+        tz: Object::None,
+        fold: 0,
+    };
+    let g = match off {
+        Some(off) => {
+            let mut g = dt_shift(f, off)?;
+            g.tz = tz.clone();
+            g
+        }
+        None => zone_from_utc(st, f, tz)?,
+    };
+    new_dt(st, g)
+}
+
+/// [`dt_from_epoch`] for no `tzinfo`: local time.
+fn dt_from_epoch_local(st: &State, t: i64, us: i64) -> Option<Object> {
+    // As of version 2015f max fold in IANA database is 23 hours
+    // (`_fromtimestamp`'s probe a day back).
+    const MAX_FOLD_SECONDS: i64 = 24 * 3600;
+    // (A date out of range is the Python method's to reject.)
+    let local = |u: i64| -> Option<Dt> {
+        let ([y, m, d, hh, mm, ss], _, _) = local_tm(u)?;
+        if !valid_date(y, m, d) {
+            return None;
+        }
+        Some(Dt {
+            y,
+            m,
+            d,
+            hh,
+            mm,
+            ss,
+            us,
+            tz: Object::None,
+            fold: 0,
+        })
+    };
+    let mut f = local(t)?;
+    if !(cfg!(windows) && t < MAX_FOLD_SECONDS) {
+        let probe1 = local(t.checked_sub(MAX_FOLD_SECONDS)?)?;
+        let trans = dt_us(&f) - dt_us(&probe1) - i128::from(MAX_FOLD_SECONDS) * 1_000_000;
+        if trans < 0 {
+            let t2 = t.checked_add(i64::try_from(trans.div_euclid(1_000_000)).ok()?)?;
+            if dt_us(&local(t2)?) == dt_us(&f) {
+                f.fold = 1;
+            }
+        }
+    }
+    new_dt(st, f)
+}
+
+/// `dt.utcoffset()` (`part` 0), `dt.dst()` (1) and `dt.tzname()` (2):
+/// `None` for a naive value, a zone's answer for its local time (checked
+/// as the Python methods check it), an exact `timezone`'s offset and its
+/// lack of a daylight shift.
+fn dt_zone_part(a: &[Object], part: u8) -> Option<Result<Object, RuntimeError>> {
+    let [x] = a else { return None };
+    let st = state_of(x)?;
+    let f = dt_fields(inst(x, KIND_DATETIME)?, st)?;
+    if matches!(f.tz, Object::None) {
+        return Some(Ok(Object::None));
+    }
+    if let Some(tz) = inst(&f.tz, KIND_TIMEZONE) {
+        if !std::ptr::eq(tz.cls_raw(), st.timezone.as_ptr()) {
+            return None;
+        }
+        return match part {
+            0 => {
+                let off = tz
+                    .slots
+                    .try_borrow()
+                    .ok()?
+                    .get_hinted(TZ_OFFSET, &st.names.offset)?
+                    .clone();
+                off_us(&off, st)?;
+                Some(Ok(off))
+            }
+            1 => Some(Ok(Object::None)),
+            _ => None,
+        };
+    }
+    let info = zone_info(&f, f.fold)?;
+    match part {
+        0 => {
+            let off = info.utcoff()?;
+            off_us(&off, st)?;
+            Some(Ok(off))
+        }
+        1 => {
+            let off = info.dstoff()?;
+            if !matches!(off, Object::None) {
+                off_us(&off, st)?;
+            }
+            Some(Ok(off))
+        }
+        _ => {
+            let name = info.tzname()?;
+            matches!(name, Object::None | Object::Str(_)).then_some(Ok(name))
+        }
+    }
+}
+
+fn dt_utcoffset(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    dt_zone_part(a, 0)
+}
+
+fn dt_dst(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    dt_zone_part(a, 1)
+}
+
+fn dt_tzname(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    dt_zone_part(a, 2)
+}
+
+/// A timestamp's whole seconds and microseconds as `_fromtimestamp`
+/// splits a `float` (`modf`, the fraction rounded half to even, carried)
+/// or takes an `int`; `None` for anything else or out of range.
+fn epoch_parts(t: &Object) -> Option<(i64, i64)> {
+    match *t {
+        Object::Int(i) => Some((i, 0)),
+        Object::Bool(b) => Some((i64::from(b), 0)),
+        Object::Float(x) => {
+            if !x.is_finite() || x.abs() >= 1e15 {
+                return None;
+            }
+            let whole = x.trunc();
+            let mut us = ((x - whole) * 1e6).round_ties_even() as i64;
+            let mut secs = whole as i64;
+            if us >= 1_000_000 {
+                secs += 1;
+                us -= 1_000_000;
+            } else if us < 0 {
+                secs -= 1;
+                us += 1_000_000;
+            }
+            Some((secs, us))
+        }
+        _ => None,
+    }
+}
+
+/// The system clock now: whole seconds and microseconds (the nanoseconds
+/// rounded half to even, as `datetime.now()` in CPython rounds them).
+fn clock_now() -> Option<(i64, i64)> {
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    let mut secs = i64::try_from(d.as_secs()).ok()?;
+    let nanos = i64::from(d.subsec_nanos());
+    let (q, r) = (nanos / 1000, nanos % 1000);
+    let mut us = q + i64::from(r > 500 || (r == 500 && q % 2 == 1));
+    if us == 1_000_000 {
+        secs += 1;
+        us = 0;
+    }
+    Some((secs, us))
+}
+
+/// `datetime.fromtimestamp(t, tz=None)` of the exact class.
+fn dt_fromtimestamp(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (cls, t, tz) = match a {
+        [Object::Type(c), t] => (c, t, &Object::None),
+        [Object::Type(c), t, tz] => (c, t, tz),
+        _ => return None,
+    };
+    let st = state_of_cls(cls)?;
+    if !std::ptr::eq(Rc::as_ptr(cls), st.datetime.as_ptr()) {
+        return None;
+    }
+    let (secs, us) = epoch_parts(t)?;
+    Some(Ok(dt_from_epoch(st, secs, us, tz)?))
+}
+
+/// `datetime.now(tz=None)` of the exact class.
+fn dt_now(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (cls, tz) = match a {
+        [Object::Type(c)] => (c, &Object::None),
+        [Object::Type(c), tz] => (c, tz),
+        _ => return None,
+    };
+    let st = state_of_cls(cls)?;
+    if !std::ptr::eq(Rc::as_ptr(cls), st.datetime.as_ptr()) {
+        return None;
+    }
+    let (secs, us) = clock_now()?;
+    Some(Ok(dt_from_epoch(st, secs, us, tz)?))
+}
+
+/// `date.today()` of the exact class: `time.localtime()`'s date.
+/// `date.fromisoformat` for an ASCII `YYYY-MM-DD` or `YYYYMMDD` naming a
+/// real date, on the exact class. Anything else (week dates, a subclass,
+/// a bad field) declines to the Python method, which raises its errors.
+fn date_fromisoformat(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Type(cls), Object::Str(s)] = a else {
+        return None;
+    };
+    let st = state_of_cls(cls)?;
+    if !std::ptr::eq(Rc::as_ptr(cls), st.date.as_ptr()) {
+        return None;
+    }
+    let b = s.as_bytes();
+    let (y, m, d) = match b.len() {
+        10 if b[4] == b'-' && b[7] == b'-' => {
+            (digits(&b[0..4])?, digits(&b[5..7])?, digits(&b[8..10])?)
+        }
+        8 => (digits(&b[0..4])?, digits(&b[4..6])?, digits(&b[6..8])?),
+        _ => return None,
+    };
+    if !valid_date(y, m, d) {
+        return None;
+    }
+    Some(Ok(new_date(st, y, m, d)?))
+}
+
+fn date_today(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Type(cls)] = a else { return None };
+    let st = state_of_cls(cls)?;
+    if !std::ptr::eq(Rc::as_ptr(cls), st.date.as_ptr()) {
+        return None;
+    }
+    let (secs, _) = clock_now()?;
+    let ([y, m, d, ..], _, _) = local_tm(secs)?;
+    if !valid_date(y, m, d) {
+        return None;
+    }
+    Some(Ok(new_date(st, y, m, d)?))
+}
+
+/// An exact `timezone` with the offset `us` and the name `name`, as
+/// `timezone(offset, name)` builds it (even for a zero offset).
+fn new_named_timezone(st: &State, us: i128, name: Object) -> Option<Object> {
+    if us.unsigned_abs() >= US_PER_DAY as u128 {
+        return None;
+    }
+    let off = new_td(st, 0, 0, us)?.ok()?;
+    let cls = st.timezone.upgrade()?;
+    let n = &st.names;
+    Some(instance(
+        cls,
+        vec![entry(&n.offset, off), entry(&n.name, name)],
+    ))
+}
+
 /// An exact `timezone` with the fixed offset `us` (non-zero, in range)
 /// and no name.
 fn new_timezone(st: &State, us: i128) -> Option<Object> {
@@ -2355,6 +3934,71 @@ fn new_timezone(st: &State, us: i128) -> Option<Object> {
         cls,
         vec![entry(&n.offset, off), entry(&n.name, Object::None)],
     ))
+}
+
+/// Whether [`copied`] knows the instances of `cls`.
+pub(crate) fn has_kind(cls: &TypeObject) -> bool {
+    matches!(
+        cls.native_kind.get(),
+        KIND_TIMEDELTA | KIND_DATE | KIND_TIME | KIND_DATETIME | KIND_TIMEZONE
+    )
+}
+
+/// The value `i` made again as `copy` makes it, from what its `__reduce__`
+/// gives, the zone of a time as `zone` copies it. `None` for a value of an
+/// unusual shape.
+pub(crate) fn copied(
+    i: &Rc<PyInstance>,
+    zone: impl FnOnce(&Object) -> Option<Object>,
+) -> Option<Object> {
+    let cls = i.cls_raw();
+    let st = state_of_cls(cls)?;
+    let kind = cls.native_kind.get();
+    if !verified(st, cls, kind) {
+        return None;
+    }
+    match kind {
+        KIND_TIMEDELTA => {
+            let (d, s, us) = td_fields(i, st)?;
+            new_td(st, d.into(), s.into(), us.into())?.ok()
+        }
+        KIND_DATE => {
+            let (y, m, d) = date_fields(i, st)?;
+            valid_date(y, m, d).then(|| new_date(st, y, m, d)).flatten()
+        }
+        KIND_DATETIME => {
+            let mut f = dt_fields(i, st)?;
+            f.tz = zone(&f.tz)?;
+            tz_ok(&f.tz, st)?;
+            valid_date(f.y, f.m, f.d).then(|| new_dt(st, f)).flatten()
+        }
+        KIND_TIME => {
+            let mut f = time_fields(i, st)?;
+            f.tz = zone(&f.tz)?;
+            tz_ok(&f.tz, st)?;
+            new_time(st, f)
+        }
+        KIND_TIMEZONE => {
+            // (`timezone(timedelta(0))` is `timezone.utc`.)
+            if std::ptr::eq(Rc::as_ptr(i), st.utc.as_ptr()) {
+                return Some(Object::Instance(i.clone()));
+            }
+            let n = &st.names;
+            let (off, name) = with_slots(i, |s| {
+                Some((
+                    s.get_hinted(TZ_OFFSET, &n.offset)?.clone(),
+                    s.get_hinted(TZ_OFFSET + 1, &n.name)?.clone(),
+                ))
+            })?;
+            let us = off_us(&off, st)?;
+            match name {
+                Object::None if us != 0 => new_timezone(st, us),
+                Object::Str(_) => new_named_timezone(st, us, name),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Whether a dying natively served instance may simply be dropped: it is
@@ -2396,7 +4040,9 @@ pub(crate) fn leaf_binop(
     b: &Object,
 ) -> Option<Result<Object, RuntimeError>> {
     use weavepy_compiler::BinOpKind as B;
-    let Object::Instance(i) = a else { return None };
+    let Object::Instance(i) = a else {
+        return leaf_rbinop(op, a, b);
+    };
     let cls = i.cls_raw();
     let kind = cls.native_kind.get();
     if kind == 0 {
@@ -2412,24 +4058,75 @@ pub(crate) fn leaf_binop(
     // The right operand's reflected method wins first only when its type
     // is a proper subclass of the left's; every natively served pair has
     // exact types, so that never applies.
+    let mut other = 0;
     if let Object::Instance(j) = b {
-        let k = j.cls_raw().native_kind.get();
-        if k == 0 || !verified(st, j.cls_raw(), k) {
+        other = j.cls_raw().native_kind.get();
+        if other == 0 || !verified(st, j.cls_raw(), other) {
             return None;
         }
     }
     // SAFETY: a shallow copy the fast halves only read; never dropped.
     let args = std::mem::ManuallyDrop::new(unsafe { [std::ptr::read(a), std::ptr::read(b)] });
+    // `delta + day`: the day's reflected method, which adds as `day +
+    // delta` does.
+    if let (KIND_TIMEDELTA, B::Add, KIND_DATE | KIND_DATETIME) = (kind, op, other) {
+        // SAFETY: as above.
+        let args = std::mem::ManuallyDrop::new(unsafe { [std::ptr::read(b), std::ptr::read(a)] });
+        return if other == KIND_DATE {
+            date_add(&args[..])
+        } else {
+            dt_add(&args[..])
+        };
+    }
     match (kind, op) {
         (KIND_TIMEDELTA, B::Add) => td_add(&args[..]),
         (KIND_TIMEDELTA, B::Sub) => td_sub(&args[..]),
-        (KIND_TIMEDELTA, B::Mult) => td_mul(&args[..]),
+        (KIND_TIMEDELTA, B::Mult) => td_mul(&args[..]).or_else(|| td_scale(&args[..], true)),
+        (KIND_TIMEDELTA, B::Div) if other == 0 => td_scale(&args[..], false),
+        (KIND_TIMEDELTA, B::Div | B::FloorDiv | B::Mod) => td_divide(&args[..], op),
         (KIND_DATE, B::Add) => date_add(&args[..]),
         (KIND_DATE, B::Sub) => date_sub(&args[..]),
         (KIND_DATETIME, B::Add) => dt_add(&args[..]),
         (KIND_DATETIME, B::Sub) => dt_sub(&args[..]),
         _ => None,
     }
+}
+
+/// `a OP b` for a plain number left of a natively served value: the
+/// value's reflected method (`2 * delta`, `1 - Decimal(x)`), the number's
+/// own answering `NotImplemented`. `None` for anything else.
+fn leaf_rbinop(
+    op: weavepy_compiler::BinOpKind,
+    a: &Object,
+    b: &Object,
+) -> Option<Result<Object, RuntimeError>> {
+    let Object::Instance(j) = b else { return None };
+    let cls = j.cls_raw();
+    match cls.native_kind.get() {
+        KIND_DECIMAL => super::decimal_native::leaf_rbinop(op, a, b),
+        KIND_TIMEDELTA
+            if op == weavepy_compiler::BinOpKind::Mult
+                && matches!(a, Object::Int(_) | Object::Bool(_) | Object::Float(_))
+                && verified(state_of_cls(cls)?, cls, KIND_TIMEDELTA) =>
+        {
+            // SAFETY: a shallow copy the halves only read; never dropped.
+            let args =
+                std::mem::ManuallyDrop::new(unsafe { [std::ptr::read(b), std::ptr::read(a)] });
+            td_mul(&args[..]).or_else(|| td_scale(&args[..], true))
+        }
+        _ => None,
+    }
+}
+
+/// The kind of an instance of `cls`, a natively served `timedelta`,
+/// `date`, `time` or `datetime` class whose `==` and `!=` are the original
+/// ones: they answer their own kind only. `None` for any other class.
+pub(crate) fn plain_eq_kind(cls: &TypeObject) -> Option<u8> {
+    let kind = cls.native_kind.get();
+    if !matches!(kind, KIND_TIMEDELTA | KIND_DATE | KIND_TIME | KIND_DATETIME) {
+        return None;
+    }
+    verified(state_of_cls(cls)?, cls, kind).then_some(kind)
 }
 
 /// `a OP b` comparison for natively served operands, or `None`.
@@ -2439,16 +4136,41 @@ pub(crate) fn leaf_compare(
     b: &Object,
 ) -> Option<Result<Object, RuntimeError>> {
     use weavepy_compiler::CompareKind as C;
-    let (Object::Instance(i), Object::Instance(j)) = (a, b) else {
-        return None;
+    let Object::Instance(i) = a else {
+        // (A number left of a `Decimal`, whose own comparison knows
+        // nothing of it: the `Decimal`'s, mirrored.)
+        let mirrored = match op {
+            C::Eq | C::NotEq => op,
+            C::Lt => C::Gt,
+            C::LtE => C::GtE,
+            C::Gt => C::Lt,
+            C::GtE => C::LtE,
+        };
+        return match b {
+            Object::Instance(j)
+                if j.cls_raw().native_kind.get() == KIND_DECIMAL
+                    && matches!(
+                        a,
+                        Object::Int(_) | Object::Bool(_) | Object::Long(_) | Object::Float(_)
+                    ) =>
+            {
+                super::decimal_native::leaf_compare(mirrored, b, a)
+            }
+            _ => None,
+        };
     };
-    let (ci, cj) = (i.cls_raw(), j.cls_raw());
+    let ci = i.cls_raw();
     let kind = ci.native_kind.get();
-    if kind == 0 || cj.native_kind.get() != kind {
-        return None;
-    }
+    // (A `Decimal` compares with numbers too.)
     if kind == KIND_DECIMAL {
         return super::decimal_native::leaf_compare(op, a, b);
+    }
+    let Object::Instance(j) = b else {
+        return None;
+    };
+    let cj = j.cls_raw();
+    if kind == 0 || cj.native_kind.get() != kind {
+        return None;
     }
     let st = state_of_cls(ci)?;
     if !verified(st, ci, kind) || !verified(st, cj, kind) {
@@ -2459,7 +4181,20 @@ pub(crate) fn leaf_compare(
     let r = match kind {
         KIND_TIMEDELTA => td_cmp(&args[..]).map(|o| (o, true)),
         KIND_DATE => date_cmp(&args[..]).map(|o| (o, true)),
-        KIND_DATETIME => dt_cmp_raw(&args[..]),
+        KIND_TIME => time_cmp(&args[..]).map(|o| (o, true)),
+        KIND_DATETIME => dt_cmp_raw(&args[..], matches!(op, C::Eq | C::NotEq)),
+        // (Two `timezone`s are equal by their offsets, and don't order.)
+        KIND_TIMEZONE if matches!(op, C::Eq | C::NotEq) => {
+            let same = tz_offset_fields(a, st)? == tz_offset_fields(b, st)?;
+            Some((
+                if same {
+                    std::cmp::Ordering::Equal
+                } else {
+                    std::cmp::Ordering::Less
+                },
+                true,
+            ))
+        }
         _ => None,
     }?;
     let (o, comparable) = r;
@@ -2475,21 +4210,28 @@ pub(crate) fn leaf_compare(
 }
 
 /// The function under the native class method `name` of the exact class
-/// `cls` while the class still has it (`datetime.fromisoformat`), for
-/// the dispatch loop to bind to `cls` without the descriptor protocol.
+/// `cls` while the class still has it (`datetime.fromisoformat`,
+/// `datetime.now`, `date.today`, …), for the dispatch loop to bind to
+/// `cls` without the descriptor protocol.
 pub(crate) fn type_classmethod(cls: &TypeObject, name: &SharedStr) -> Option<Object> {
     let kind = cls.native_kind.get();
-    if kind != KIND_DATETIME {
+    if kind != KIND_DATETIME && kind != KIND_DATE {
         return None;
     }
     let st = state_of_cls(cls)?;
-    if !SharedStr::ptr_eq(name, &st.names.f_fromisoformat)
-        || !std::ptr::eq(cls, st.datetime.as_ptr())
-        || !verified(st, cls, kind)
-    {
+    let exact = if kind == KIND_DATETIME {
+        st.datetime.as_ptr()
+    } else {
+        st.date.as_ptr()
+    };
+    if !std::ptr::eq(cls, exact) || !verified(st, cls, kind) {
         return None;
     }
-    st.fromiso.get().cloned()
+    st.classmethods
+        .get()?
+        .iter()
+        .find(|(k, n, _, _)| *k == kind && SharedStr::ptr_eq(name, n))
+        .map(|(_, _, f, _)| f.clone())
 }
 
 /// The fast half of `function` bound to `receiver` when that is a native
@@ -2499,13 +4241,16 @@ pub(crate) fn bound_fast(function: &Object, receiver: &Object) -> Option<Fast> {
     let (Object::Builtin(f), Object::Type(cls)) = (function, receiver) else {
         return None;
     };
-    if cls.native_kind.get() != KIND_DATETIME {
+    let kind = cls.native_kind.get();
+    if kind != KIND_DATETIME && kind != KIND_DATE {
         return None;
     }
-    match state_of_cls(cls)?.fromiso.get()? {
-        Object::Builtin(g) if Rc::ptr_eq(f, g) => Some(dt_fromisoformat),
-        _ => None,
-    }
+    state_of_cls(cls)?
+        .classmethods
+        .get()?
+        .iter()
+        .find(|(_, _, g, _)| matches!(g, Object::Builtin(g) if Rc::ptr_eq(f, g)))
+        .map(|&(.., fast)| fast)
 }
 
 /// A public field (`dt.hour`, `d.year`, …) of a natively served instance
@@ -2513,7 +4258,7 @@ pub(crate) fn bound_fast(function: &Object, receiver: &Object) -> Option<Fast> {
 pub(crate) fn leaf_field(i: &PyInstance, name: &SharedStr) -> Option<Object> {
     let cls = i.cls_raw();
     let kind = cls.native_kind.get();
-    if kind != KIND_DATE && kind != KIND_DATETIME && kind != KIND_TIMEDELTA {
+    if !matches!(kind, KIND_TIMEDELTA | KIND_DATE | KIND_TIME | KIND_DATETIME) {
         return None;
     }
     let st = state_of_cls(cls)?;
@@ -2526,6 +4271,27 @@ pub(crate) fn leaf_field(i: &PyInstance, name: &SharedStr) -> Option<Object> {
     let is = |public: &SharedStr, private: &SharedStr| {
         SharedStr::ptr_eq(name, public) || SharedStr::ptr_eq(name, private)
     };
+    if kind == KIND_TIME {
+        let (idx, slot) = if is(&n.f_hour, &n.hour) {
+            (T_HOUR, &n.hour)
+        } else if is(&n.f_minute, &n.minute) {
+            (T_MINUTE, &n.minute)
+        } else if is(&n.f_second, &n.second) {
+            (T_SECOND, &n.second)
+        } else if is(&n.f_microsecond, &n.microsecond) {
+            (T_US, &n.microsecond)
+        } else if is(&n.f_tzinfo, &n.tzinfo) {
+            (T_TZINFO, &n.tzinfo)
+        } else if is(&n.f_fold, &n.fold) {
+            (T_FOLD, &n.fold)
+        } else {
+            return None;
+        };
+        return with_slots(i, |s| match s.as_packed() {
+            Some(_) => None,
+            None => Some(s.get_hinted(idx, slot)?.clone()),
+        });
+    }
     if kind == KIND_TIMEDELTA {
         let ix = if is(&n.f_days, &n.days) {
             0
@@ -2608,26 +4374,45 @@ fn with_interp<R>(
 /// One native method: its name, the class kind it lives on, and the
 /// pure fast half.
 /// A keyword call of a native method whose fast half takes its optional
-/// parameters by position, `None` standing for an omitted one: the
-/// positional argument list (receiver first), or `None` for the replaced
-/// Python method (unknown or repeated names, other methods).
+/// parameters by position, `None` standing for an omitted one (`Unbound`
+/// where the method tells an omitted one from `None`): `fast` on the
+/// positional argument list (receiver first), built on the stack, or
+/// `None` for the replaced Python method (unknown or repeated names,
+/// other methods, or a fast half that declines).
 fn kw_positional(
     key: (u8, &'static str),
     a: &[Object],
     kw: &[(String, Object)],
-) -> Option<Vec<Object>> {
+    fast: Fast,
+) -> Option<Result<Object, RuntimeError>> {
     let params: &[&str] = match key {
         (KIND_DATE, "replace") => &["year", "month", "day"],
+        (KIND_DATETIME, "replace") => &[
+            "year",
+            "month",
+            "day",
+            "hour",
+            "minute",
+            "second",
+            "microsecond",
+            "tzinfo",
+        ],
+        (KIND_DATETIME, "astimezone" | "now") => &["tz"],
+        (KIND_DATETIME, "fromtimestamp") => &["timestamp", "tz"],
+        (KIND_DATETIME, "isoformat") => &["sep", "timespec"],
+        (KIND_TIME, "isoformat") => &["timespec"],
         _ => return None,
     };
     let (recv, pos) = a.split_first()?;
-    if pos.len() > params.len() {
+    let n = params.len() + 1;
+    if pos.len() > params.len() || n > 9 {
         return None;
     }
-    let mut out = Vec::with_capacity(params.len() + 1);
-    out.push(recv.clone());
-    out.extend(pos.iter().cloned());
-    out.resize(params.len() + 1, Object::Unbound);
+    let mut out: [Object; 9] = std::array::from_fn(|_| Object::Unbound);
+    out[0] = recv.clone();
+    for (o, v) in out[1..].iter_mut().zip(pos) {
+        *o = v.clone();
+    }
     for (name, v) in kw {
         let ix = params.iter().position(|p| p == name)? + 1;
         if !matches!(out[ix], Object::Unbound) {
@@ -2635,12 +4420,43 @@ fn kw_positional(
         }
         out[ix] = v.clone();
     }
-    for o in &mut out {
-        if matches!(o, Object::Unbound) {
-            *o = Object::None;
+    // (A datetime's `replace` tells an omitted `tzinfo` from `None`, and
+    // `isoformat` an omitted `sep` or `timespec` from a given `None`.)
+    if !matches!(
+        key,
+        (KIND_DATETIME, "replace" | "isoformat") | (KIND_TIME, "isoformat")
+    ) {
+        for o in &mut out[..n] {
+            if matches!(o, Object::Unbound) {
+                *o = Object::None;
+            }
         }
     }
-    Some(out)
+    fast(&out[..n])
+}
+
+/// The parameters of a native method whose fast half takes keyword calls
+/// with an omitted parameter `Unbound` (see `leaf_builtins::register_fast_kw`;
+/// `?` marks an optional one). `fold`, keyword-only, isn't listed: a call
+/// naming it takes the replaced Python method.
+fn kw_names(key: (u8, &'static str)) -> Option<crate::leaf_builtins::KwNames> {
+    Some(match key {
+        (KIND_DATETIME, "isoformat") => &["?sep", "?timespec"],
+        (KIND_TIME, "isoformat") => &["?timespec"],
+        (KIND_DATE, "replace") => &["?year", "?month", "?day"],
+        (KIND_DATETIME, "replace") => &[
+            "?year",
+            "?month",
+            "?day",
+            "?hour",
+            "?minute",
+            "?second",
+            "?microsecond",
+            "?tzinfo",
+        ],
+        (KIND_DATETIME, "astimezone") => &["?tz"],
+        _ => return None,
+    })
 }
 
 struct Spec {
@@ -2652,6 +4468,132 @@ struct Spec {
 }
 
 const SPECS: &[Spec] = &[
+    Spec {
+        kind: KIND_DATE,
+        name: "__repr__",
+        fast: date_repr,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_DATETIME,
+        name: "__repr__",
+        fast: dt_repr,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIMEDELTA,
+        name: "__str__",
+        fast: td_str,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIMEDELTA,
+        name: "__repr__",
+        fast: td_repr,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIMEZONE,
+        name: "__eq__",
+        fast: tz_eq,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIMEZONE,
+        name: "__hash__",
+        fast: tz_hash,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIME,
+        name: "__hash__",
+        fast: time_hash,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIME,
+        name: "__eq__",
+        fast: time_eq,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIME,
+        name: "__lt__",
+        fast: time_lt,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIME,
+        name: "__le__",
+        fast: time_le,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIME,
+        name: "__gt__",
+        fast: time_gt,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIME,
+        name: "__ge__",
+        fast: time_ge,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIME,
+        name: "isoformat",
+        fast: time_isoformat_spec,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIME,
+        name: "__str__",
+        fast: time_isoformat,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIME,
+        name: "strftime",
+        fast: time_strftime,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_DATETIME,
+        name: "time",
+        fast: dt_time,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_DATETIME,
+        name: "timetz",
+        fast: dt_timetz,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_DATETIME,
+        name: "combine",
+        fast: dt_combine,
+        classmethod: true,
+    },
+    Spec {
+        kind: KIND_DATE,
+        name: "fromordinal",
+        fast: date_fromordinal,
+        classmethod: true,
+    },
+    Spec {
+        kind: KIND_DATE,
+        name: "__str__",
+        fast: date_isoformat,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_DATETIME,
+        name: "__str__",
+        fast: dt_str,
+        classmethod: false,
+    },
     Spec {
         kind: KIND_TIMEDELTA,
         name: "__add__",
@@ -2674,6 +4616,12 @@ const SPECS: &[Spec] = &[
         kind: KIND_TIMEDELTA,
         name: "__neg__",
         fast: td_neg,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_TIMEDELTA,
+        name: "total_seconds",
+        fast: td_total_seconds,
         classmethod: false,
     },
     Spec {
@@ -2710,6 +4658,24 @@ const SPECS: &[Spec] = &[
         kind: KIND_DATETIME,
         name: "__hash__",
         fast: dt_hash,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_DATETIME,
+        name: "utcoffset",
+        fast: dt_utcoffset,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_DATETIME,
+        name: "dst",
+        fast: dt_dst,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_DATETIME,
+        name: "tzname",
+        fast: dt_tzname,
         classmethod: false,
     },
     Spec {
@@ -2758,6 +4724,12 @@ const SPECS: &[Spec] = &[
         kind: KIND_DATE,
         name: "isoweekday",
         fast: date_isoweekday,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_DATE,
+        name: "isocalendar",
+        fast: date_isocalendar,
         classmethod: false,
     },
     Spec {
@@ -2894,8 +4866,62 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         kind: KIND_DATETIME,
+        name: "replace",
+        fast: dt_replace,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_DATETIME,
+        name: "timestamp",
+        fast: dt_timestamp,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_DATETIME,
+        name: "astimezone",
+        fast: dt_astimezone,
+        classmethod: false,
+    },
+    Spec {
+        kind: KIND_DATETIME,
         name: "fromisoformat",
         fast: dt_fromisoformat,
+        classmethod: true,
+    },
+    Spec {
+        kind: KIND_DATETIME,
+        name: "strptime",
+        fast: dt_strptime,
+        classmethod: true,
+    },
+    Spec {
+        kind: KIND_DATE,
+        name: "strptime",
+        fast: date_strptime,
+        classmethod: true,
+    },
+    Spec {
+        kind: KIND_DATETIME,
+        name: "fromtimestamp",
+        fast: dt_fromtimestamp,
+        classmethod: true,
+    },
+    Spec {
+        kind: KIND_DATETIME,
+        name: "now",
+        fast: dt_now,
+        classmethod: true,
+    },
+    Spec {
+        kind: KIND_DATE,
+        name: "today",
+        fast: date_today,
+        classmethod: true,
+    },
+    Spec {
+        kind: KIND_DATE,
+        name: "fromisoformat",
+        fast: date_fromisoformat,
         classmethod: true,
     },
 ];
@@ -2904,10 +4930,17 @@ const SPECS: &[Spec] = &[
 /// methods on the exact classes (see the module docs). Idempotent per
 /// class set; returns `None`.
 pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
-    let [Object::Type(td), Object::Type(date), Object::Type(time), Object::Type(dt), Object::Type(tz)] =
-        args
+    // (The sixth, `IsoCalendarDate`, optional.)
+    let (
+        [Object::Type(td), Object::Type(date), Object::Type(time), Object::Type(dt), Object::Type(tz)],
+        rest,
+    ) = args.split_at(args.len().min(5))
     else {
         return Err(type_error("install() expects the five datetime classes"));
+    };
+    let iso_calendar_date = match rest {
+        [Object::Type(c)] => Rc::downgrade(c),
+        _ => Weak::new(),
     };
     if dt.native_ext.get().is_some() {
         return Ok(Object::None);
@@ -2954,21 +4987,58 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
     }
     let names = Names::new();
     let [td_layout, date_layout, dt_layout, _] = layouts().clone();
+    let time_layout = time.own_slot_layout().cloned().filter(|layout| {
+        layout.len() == TIME_SLOTS.len()
+            && layout
+                .iter()
+                .zip(TIME_SLOTS)
+                .all(|(k, n)| matches!(&k.0, Object::Str(s) if s.as_ref() == n))
+    });
+    let dt_own = dt.own_slot_layout().cloned().and_then(|layout| {
+        let at = |name: &str| {
+            layout
+                .iter()
+                .position(|k| matches!(&k.0, Object::Str(s) if s.as_ref() == name))
+                .and_then(|i| u8::try_from(i).ok())
+        };
+        let at = [
+            at("_year")?,
+            at("_month")?,
+            at("_day")?,
+            at("_hour")?,
+            at("_minute")?,
+            at("_second")?,
+            at("_microsecond")?,
+            at("_tzinfo")?,
+            at("_fold")?,
+        ];
+        Some((layout, at))
+    });
+    // (`timezone`'s base.)
+    let tzinfo = match tz.mro.borrow().get(1) {
+        Some(t) => Rc::downgrade(t),
+        None => return Err(type_error("install(): timezone has no base")),
+    };
     let state = Rc::new(State {
         timedelta: Rc::downgrade(td),
         date: Rc::downgrade(date),
+        time: Rc::downgrade(time),
         datetime: Rc::downgrade(dt),
         timezone: Rc::downgrade(tz),
+        tzinfo,
         utc,
+        iso_calendar_date,
         names,
         td_layout,
         date_layout,
         dt_layout,
+        time_layout,
+        dt_own,
         orig,
         sealed: Default::default(),
         expect: std::sync::OnceLock::new(),
         pool: Pool::default(),
-        fromiso: std::sync::OnceLock::new(),
+        classmethods: std::sync::OnceLock::new(),
     });
     // Each class carries the state (a class in `native_ext` resolves to
     // it from any of its instances).
@@ -2978,6 +5048,7 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
             .set(crate::rc_unsize!(state.clone() => dyn std::any::Any + Send + Sync));
         cls.native_kind.set(*kind);
     }
+    let mut classmethods = Vec::new();
     for spec in SPECS {
         let cls = classes
             .iter()
@@ -3003,7 +5074,7 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
                     if let Some(r) = fast(a) {
                         return r;
                     }
-                } else if let Some(r) = kw_positional(key, a, kw).and_then(|a| fast(&a)) {
+                } else if let Some(r) = kw_positional(key, a, kw, fast) {
                     return r;
                 }
                 let f = st_kw.orig.get(&key).cloned().unwrap_or(Object::None);
@@ -3011,10 +5082,18 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
             })),
         });
         crate::leaf_builtins::register_fast(&b, fast);
+        // (Its keyword calls bind in place, an omitted parameter
+        // `Unbound`: see `Interpreter::core_native_kw_call`.)
+        if let Some(names) = kw_names(key) {
+            crate::leaf_builtins::register_fast_kw(&b, names, fast);
+        }
         let value = if spec.classmethod {
-            if spec.name == "fromisoformat" {
-                let _ = state.fromiso.set(Object::Builtin(b.clone()));
-            }
+            classmethods.push((
+                spec.kind,
+                interned(spec.name),
+                Object::Builtin(b.clone()),
+                fast,
+            ));
             Object::ClassMethod(crate::object::MethodWrapper::new(Object::Builtin(b)))
         } else {
             Object::Builtin(b)
@@ -3023,6 +5102,7 @@ pub(crate) fn install(args: &[Object]) -> Result<Object, RuntimeError> {
             .borrow_mut()
             .insert(DictKey(Object::Str(interned(spec.name))), value);
     }
+    let _ = state.classmethods.set(classmethods);
     for (_, cls) in &classes {
         cls.bump_attr_version();
     }

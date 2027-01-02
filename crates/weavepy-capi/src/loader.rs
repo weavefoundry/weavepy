@@ -221,7 +221,7 @@ pub fn load_extension_module(
         })));
     }
 
-    let trace_loader = std::env::var_os("WEAVEPY_TRACE_LOADER").is_some();
+    let trace_loader = env_flag!("WEAVEPY_TRACE_LOADER");
     if trace_loader {
         eprintln!("[LOADER] dlopen path={path:?} module={module_name}");
     }
@@ -392,8 +392,12 @@ pub fn load_extension_module(
     // Copy in __file__ / __loader__ stubs.
     {
         let mut d = module.dict.borrow_mut();
-        d.entry(DictKey(Object::from_static("__file__")))
-            .or_insert_with(|| Object::from_str(path.display().to_string()));
+        // (A module with an init function that does all the work has whatever
+        // it set replaced, as in CPython's `import_run_extension`.)
+        let file = DictKey(Object::from_static("__file__"));
+        if single_phase.get() || !d.contains_key(&file) {
+            d.insert(file, Object::from_str(path.display().to_string()));
+        }
         // Always the *dotted import name*, not the def's `m_name` leaf:
         // CPython swaps `_Py_PackageContext` around the init call, so a
         // single-phase `PyModule_Create2` names the fresh module
@@ -430,7 +434,7 @@ pub fn load_extension_module(
     // none. SAFETY: plain field replacement through the shared handle
     // under the GIL, before the module is published — same pattern as
     // `_imp._fix_co_filename`.
-    if module.filename.is_none() {
+    if module.filename.is_none() || module.made_by_hand() {
         unsafe {
             let f = std::ptr::addr_of!(module.filename).cast_mut();
             *f = Some(path.display().to_string());
@@ -480,6 +484,14 @@ pub fn load_extension_module(
 /// maturin/PyO3 default), which the loader resolves eagerly regardless.
 #[cfg(not(windows))]
 fn open_extension_library(path: &Path, _leaf: &str) -> Result<Library, LoadError> {
+    // (The system's own directories are searched for a name with no slash.)
+    let here;
+    let path = if path.components().count() == 1 {
+        here = Path::new(".").join(path);
+        &here
+    } else {
+        path
+    };
     unsafe { Library::new(path) }.map_err(|e| LoadError::Dlopen(format!("{path:?}: {e}")))
 }
 
@@ -535,52 +547,91 @@ pub fn try_load(
     Some(load_extension_module(interp, path, module_name))
 }
 
-/// Locate an extension on `sys.path` for the given module name.
-/// Mirrors CPython's `_bootstrap_external.ExtensionFileLoader`
-/// search: try `<dir>/<module-leaf>.<ext>` for each known extension.
+/// What [`find_extension_on_path`] finds.
+pub enum Found {
+    /// A module's file.
+    Module(std::path::PathBuf),
+    /// The file of a package's `__init__`.
+    Package(std::path::PathBuf),
+}
+
+/// Locate an extension for the given module name on `sys.path`, a dotted
+/// name's in its parent's directory there. As CPython's `FileFinder` does,
+/// a directory answers for the package `<leaf>/__init__` first and then for
+/// the module `<leaf>`, and for an extension before a source: one directory's
+/// source hides the extensions of those after it.
 pub fn find_extension_on_path(
-    interp: &weavepy_vm::Interpreter,
+    interp: &mut weavepy_vm::Interpreter,
     module_name: &str,
-) -> Option<std::path::PathBuf> {
-    let leaf = module_name.rsplit('.').next().unwrap_or(module_name);
+) -> Option<Found> {
+    use weavepy_vm::import::dir_listing;
+    let (parent, leaf) = match module_name.rsplit_once('.') {
+        Some((parent, leaf)) => (parent.replace('.', "/"), leaf),
+        None => (String::new(), module_name),
+    };
     let exts = extension_suffixes();
-    // The nested form (`<dir>/pkg/leaf.<ext>`) is a distinct probe only
-    // for a dotted name; candidates are checked against the cached
-    // directory listings (one `stat` per directory, not per candidate).
-    let nested_dir = module_name
+    let files = |stem: &str| exts.iter().map(|ext| format!("{stem}{ext}")).collect();
+    let (inits, modules): (Vec<_>, Vec<_>) = (files("__init__"), files(leaf));
+    let sources = [format!("{leaf}.py"), format!("{leaf}.pyc")];
+    // The first of `files` that `dir`, which has `names`, holds. (Candidates
+    // are checked against the cached directory listings: one `stat` per
+    // directory, not one per candidate.)
+    type Names = std::collections::HashSet<std::ffi::OsString>;
+    let held = |dir: &Path, names: &Names, files: &[String]| {
+        files
+            .iter()
+            .filter(|f| names.contains(std::ffi::OsStr::new(f)))
+            .map(|f| dir.join(f))
+            .find(|p| p.is_file())
+    };
+    let mut nested = false;
+    // A loaded package's own `__path__` says where its submodules are; the
+    // places a package of that name would have on `sys.path` stand in for
+    // one that has none.
+    let package = module_name
         .rsplit_once('.')
-        .map(|(parent, _)| std::path::PathBuf::from(parent.replace('.', "/")));
-    for dir in interp.module_cache().search_dirs() {
-        let top = weavepy_vm::import::dir_listing(&dir);
-        let nested = nested_dir
-            .as_ref()
-            .map(|p| dir.join(p))
-            .and_then(|d| weavepy_vm::import::dir_listing(&d).map(|names| (d, names)));
-        if top.is_none() && nested.is_none() {
-            continue;
+        .and_then(|(name, _)| interp.module_cache().get(name))
+        .and_then(|package| interp.module_search_path_dirs(&package))
+        .filter(|dirs| !dirs.is_empty());
+    let dirs = package.unwrap_or_else(|| {
+        let mut dirs = interp.module_cache().search_dirs();
+        if !parent.is_empty() {
+            dirs.iter_mut().for_each(|dir| dir.push(&parent));
         }
-        for ext in exts {
-            let file = format!("{leaf}{ext}");
-            if top
-                .as_ref()
-                .is_some_and(|names| names.contains(std::ffi::OsStr::new(&file)))
-            {
-                let candidate = dir.join(&file);
-                if candidate.is_file() {
-                    return Some(candidate);
+        dirs
+    });
+    for dir in dirs {
+        let Some(names) = dir_listing(&dir) else {
+            continue;
+        };
+        nested = true;
+        if names.contains(std::ffi::OsStr::new(leaf)) {
+            let package = dir.join(leaf);
+            if let Some(names) = dir_listing(&package) {
+                if let Some(p) = held(&package, &names, &inits) {
+                    return Some(Found::Package(p));
+                }
+                let source = ["__init__.py".to_owned(), "__init__.pyc".to_owned()];
+                if held(&package, &names, &source).is_some() {
+                    return None;
                 }
             }
-            if let Some((d, names)) = &nested {
-                if names.contains(std::ffi::OsStr::new(&file)) {
-                    let candidate = d.join(&file);
-                    if candidate.is_file() {
-                        return Some(candidate);
-                    }
-                }
-            }
+        }
+        if let Some(p) = held(&dir, &names, &modules) {
+            return Some(Found::Module(p));
+        }
+        if held(&dir, &names, &sources).is_some() {
+            return None;
         }
     }
-    None
+    if parent.is_empty() || nested {
+        return None;
+    }
+    // A name whose parent has no directory: the file itself, wherever it is.
+    interp.module_cache().search_dirs().iter().find_map(|dir| {
+        let names = dir_listing(dir)?;
+        held(dir, &names, &modules).map(Found::Module)
+    })
 }
 
 /// Extension-file suffixes the loader recognises, in priority order.
@@ -663,10 +714,17 @@ fn vm_load_extension(
     // origin may name a multi-init `.so` whose filename doesn't match
     // the module (CPython's `_testmultiphase` exports thirty-odd
     // `PyInit_<variant>` symbols from one file; RFC 0068 WS4).
-    let path = match weavepy_vm::ext_loader::take_explicit_path(full_name)
-        .or_else(|| find_extension_on_path(interp, full_name))
-    {
-        Some(p) => p,
+    let found = weavepy_vm::ext_loader::take_explicit_path(full_name)
+        .map(Found::Module)
+        .or_else(|| find_extension_on_path(interp, full_name));
+    let path = match found {
+        Some(Found::Module(p)) => p,
+        // (A package's `__path__` and the rest are `importlib`'s to set.)
+        // Its finders are there once it is imported.
+        Some(Found::Package(_)) => {
+            interp.import_path("importlib.machinery")?;
+            return interp.try_meta_path_import(full_name);
+        }
         None => return Ok(None),
     };
     let interp_ptr: *mut weavepy_vm::Interpreter = interp;

@@ -242,6 +242,34 @@ assert repeat(counter, 4000) == 8002000.0
 counter.value = 10
 assert repeat(counter, 3) == 36.0
 assert counter.value == 13 and type(counter.value) is int
+
+# The loop is compiled while the method gives floats, the method while it
+# gives integers.
+class MixedCounter:
+    def __init__(self, value):
+        self.value = value
+    def tick(self):
+        self.value += 1
+        return self.value
+
+def repeat_spaced(counter, n):
+    total = 0.0
+    for _ in range(n):
+        for _ in range(500):
+            total += 0.5
+        total += counter.tick()
+    return total
+
+mixed = MixedCounter(0.0)
+assert repeat_spaced(mixed, 20) == 20 * 250.0 + 210.0
+integers = MixedCounter(0)
+for _ in range(4000):
+    integers.tick()
+assert integers.value == 4000
+mixed.value = 10
+for step in range(1, 4):
+    assert repeat_spaced(mixed, 1) == 250.0 + 10 + step
+    assert mixed.value == 10 + step and type(mixed.value) is int
 print('native completed result transition: ok')
 
 # Saved bound methods retain their binding, code changes, and receiver lifetime.

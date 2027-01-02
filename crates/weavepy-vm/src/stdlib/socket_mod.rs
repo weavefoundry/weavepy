@@ -36,7 +36,6 @@
 
 use crate::sync::Rc;
 use crate::sync::RefCell;
-use std::collections::HashMap;
 // Only the unix-gated interface/name lookups use `CStr` directly.
 #[cfg(unix)]
 use std::ffi::CStr;
@@ -44,7 +43,9 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, ToSocketAddrs};
 use std::time::Duration;
 
-use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+#[cfg(not(unix))]
+use socket2::{Domain, Protocol, Type};
+use socket2::{SockAddr, Socket};
 
 use crate::error::{
     blocking_io_error, io_error_to_py, os_error, os_error_with_errno, overflow_error,
@@ -146,11 +147,13 @@ fn release_socket(sock: Socket) {
 // result (`run_in_executor`, `call_soon_threadsafe`) deadlocked forever.
 // `Rc`/`RefCell` here alias `Arc`/`GilCell` (RFC 0025), so the stored
 // `SocketState` handles are already `Send + Sync`.
-fn registry() -> &'static parking_lot::Mutex<HashMap<i64, Rc<RefCell<SocketState>>>> {
-    static REGISTRY: std::sync::OnceLock<
-        parking_lot::Mutex<HashMap<i64, Rc<RefCell<SocketState>>>>,
-    > = std::sync::OnceLock::new();
-    REGISTRY.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+/// The live sockets' states by handle (hashed with FxHash: every method
+/// call looks its socket up).
+type Registry = crate::fasthash::FxHashMap<i64, Rc<RefCell<SocketState>>>;
+
+fn registry() -> &'static parking_lot::Mutex<Registry> {
+    static REGISTRY: std::sync::OnceLock<parking_lot::Mutex<Registry>> = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| parking_lot::Mutex::new(Registry::default()))
 }
 
 fn next_handle(state: Rc<RefCell<SocketState>>) -> i64 {
@@ -274,447 +277,9 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             Object::from_static("Low-level networking interface."),
         );
 
-        // Address families.
-        d.insert(
-            DictKey(Object::from_static("AF_INET")),
-            Object::Int(libc_af_inet()),
-        );
-        d.insert(
-            DictKey(Object::from_static("AF_INET6")),
-            Object::Int(libc_af_inet6()),
-        );
-        #[cfg(unix)]
-        d.insert(DictKey(Object::from_static("AF_UNIX")), Object::Int(1));
-        d.insert(DictKey(Object::from_static("AF_UNSPEC")), Object::Int(0));
-
-        // Socket kinds.
-        d.insert(
-            DictKey(Object::from_static("SOCK_STREAM")),
-            Object::Int(libc_sock_stream()),
-        );
-        d.insert(
-            DictKey(Object::from_static("SOCK_DGRAM")),
-            Object::Int(libc_sock_dgram()),
-        );
-        d.insert(DictKey(Object::from_static("SOCK_RAW")), Object::Int(3));
-        // SOCK_RDM/SOCK_SEQPACKET share their numbering across unix
-        // platforms (test_socket's testCrucialConstants touches both).
-        d.insert(DictKey(Object::from_static("SOCK_RDM")), Object::Int(4));
-        d.insert(
-            DictKey(Object::from_static("SOCK_SEQPACKET")),
-            Object::Int(5),
-        );
-        // SOCK_NONBLOCK/SOCK_CLOEXEC are Linux-only `socket(2)` type flags;
-        // CPython gates them on the platform headers. Exporting them on
-        // macOS makes `socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK)` reach
-        // the kernel verbatim, which rejects the unknown type bits with
-        // EPROTONOSUPPORT (test_base_events.test_create_server_stream_bittype
-        // gates on `hasattr(socket, 'SOCK_NONBLOCK')`).
-        #[cfg(target_os = "linux")]
-        {
-            d.insert(
-                DictKey(Object::from_static("SOCK_NONBLOCK")),
-                Object::Int(i64::from(libc::SOCK_NONBLOCK)),
-            );
-            d.insert(
-                DictKey(Object::from_static("SOCK_CLOEXEC")),
-                Object::Int(i64::from(libc::SOCK_CLOEXEC)),
-            );
+        for &(name, value) in super::socket_constants::TABLE {
+            d.insert(DictKey(Object::from_static(name)), Object::Int(value));
         }
-
-        // Protocol numbers.
-        d.insert(DictKey(Object::from_static("IPPROTO_IP")), Object::Int(0));
-        d.insert(DictKey(Object::from_static("IPPROTO_TCP")), Object::Int(6));
-        d.insert(DictKey(Object::from_static("IPPROTO_UDP")), Object::Int(17));
-        d.insert(
-            DictKey(Object::from_static("IPPROTO_IPV6")),
-            Object::Int(41),
-        );
-        d.insert(DictKey(Object::from_static("IPPROTO_ICMP")), Object::Int(1));
-
-        // IPv6 socket options. `IPV6_V6ONLY` differs by platform
-        // (BSD/macOS use 27, Linux uses 26); asyncio's `create_server`
-        // sets it on dual-stack listeners.
-        d.insert(
-            DictKey(Object::from_static("IPV6_V6ONLY")),
-            Object::Int(if cfg!(any(target_os = "macos", target_os = "ios")) {
-                27
-            } else {
-                26
-            }),
-        );
-        // RFC 3542 advanced-API options (test_socket's test3542SocketOptions
-        // asserts every one of these exists). The numbering below is the
-        // Darwin <netinet6/in6.h> set; Linux uses different values for most.
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        for (name, val) in [
-            ("IPV6_CHECKSUM", 26),
-            ("IPV6_DONTFRAG", 62),
-            ("IPV6_DSTOPTS", 50),
-            ("IPV6_HOPLIMIT", 47),
-            ("IPV6_HOPOPTS", 49),
-            ("IPV6_NEXTHOP", 48),
-            ("IPV6_PATHMTU", 44),
-            ("IPV6_PKTINFO", 46),
-            ("IPV6_RECVDSTOPTS", 40),
-            ("IPV6_RECVHOPLIMIT", 37),
-            ("IPV6_RECVHOPOPTS", 39),
-            ("IPV6_RECVPATHMTU", 43),
-            ("IPV6_RECVPKTINFO", 61),
-            ("IPV6_RECVRTHDR", 38),
-            ("IPV6_RECVTCLASS", 35),
-            ("IPV6_RTHDR", 51),
-            ("IPV6_RTHDRDSTOPTS", 57),
-            ("IPV6_RTHDR_TYPE_0", 0),
-            ("IPV6_TCLASS", 36),
-            ("IPV6_USE_MIN_MTU", 42),
-            ("IPV6_JOIN_GROUP", 12),
-            ("IPV6_LEAVE_GROUP", 13),
-            ("IPV6_MULTICAST_HOPS", 10),
-            ("IPV6_MULTICAST_IF", 9),
-            ("IPV6_MULTICAST_LOOP", 11),
-            ("IPV6_UNICAST_HOPS", 4),
-        ] {
-            d.insert(DictKey(Object::from_static(name)), Object::Int(val));
-        }
-        #[cfg(target_os = "linux")]
-        for (name, val) in [
-            ("IPV6_CHECKSUM", 7),
-            ("IPV6_DONTFRAG", 62),
-            ("IPV6_DSTOPTS", 59),
-            ("IPV6_HOPLIMIT", 52),
-            ("IPV6_HOPOPTS", 54),
-            ("IPV6_NEXTHOP", 9),
-            ("IPV6_PATHMTU", 61),
-            ("IPV6_PKTINFO", 50),
-            ("IPV6_RECVDSTOPTS", 58),
-            ("IPV6_RECVHOPLIMIT", 51),
-            ("IPV6_RECVHOPOPTS", 53),
-            ("IPV6_RECVPATHMTU", 60),
-            ("IPV6_RECVPKTINFO", 49),
-            ("IPV6_RECVRTHDR", 56),
-            ("IPV6_RECVTCLASS", 66),
-            ("IPV6_RTHDR", 57),
-            ("IPV6_RTHDRDSTOPTS", 55),
-            ("IPV6_RTHDR_TYPE_0", 0),
-            ("IPV6_TCLASS", 67),
-            ("IPV6_USE_MIN_MTU", 63),
-            ("IPV6_JOIN_GROUP", 20),
-            ("IPV6_LEAVE_GROUP", 21),
-            ("IPV6_MULTICAST_HOPS", 18),
-            ("IPV6_MULTICAST_IF", 17),
-            ("IPV6_MULTICAST_LOOP", 19),
-            ("IPV6_UNICAST_HOPS", 16),
-        ] {
-            d.insert(DictKey(Object::from_static(name)), Object::Int(val));
-        }
-
-        // Option levels.
-        d.insert(
-            DictKey(Object::from_static("SOL_SOCKET")),
-            Object::Int(libc_sol_socket()),
-        );
-        d.insert(DictKey(Object::from_static("SOL_TCP")), Object::Int(6));
-        d.insert(DictKey(Object::from_static("SOL_UDP")), Object::Int(17));
-
-        // SO_* socket options.
-        d.insert(
-            DictKey(Object::from_static("SO_REUSEADDR")),
-            Object::Int(libc_so_reuseaddr()),
-        );
-        d.insert(
-            DictKey(Object::from_static("SO_REUSEPORT")),
-            Object::Int(libc_so_reuseport()),
-        );
-        d.insert(
-            DictKey(Object::from_static("SO_BROADCAST")),
-            Object::Int(libc_so_broadcast()),
-        );
-        d.insert(
-            DictKey(Object::from_static("SO_KEEPALIVE")),
-            Object::Int(libc_so_keepalive()),
-        );
-        d.insert(
-            DictKey(Object::from_static("SO_LINGER")),
-            Object::Int(libc_so_linger()),
-        );
-        // These five must be the platform's *real* numbering: the old
-        // Linux-shaped virtualization collided on macOS, where SO_REUSEADDR
-        // is 4 — the same number the fake SO_ERROR used — so
-        // `getsockopt(SOL_SOCKET, SO_REUSEADDR)` read the wrong option
-        // (testSetSockOpt's set/get round-trip caught it).
-        #[cfg(unix)]
-        {
-            d.insert(
-                DictKey(Object::from_static("SO_OOBINLINE")),
-                Object::Int(i64::from(libc::SO_OOBINLINE)),
-            );
-            d.insert(
-                DictKey(Object::from_static("SO_SNDTIMEO")),
-                Object::Int(i64::from(libc::SO_SNDTIMEO)),
-            );
-            d.insert(
-                DictKey(Object::from_static("SO_RCVTIMEO")),
-                Object::Int(i64::from(libc::SO_RCVTIMEO)),
-            );
-            d.insert(
-                DictKey(Object::from_static("SO_ERROR")),
-                Object::Int(i64::from(libc::SO_ERROR)),
-            );
-            d.insert(
-                DictKey(Object::from_static("SO_TYPE")),
-                Object::Int(i64::from(libc::SO_TYPE)),
-            );
-        }
-        #[cfg(not(unix))]
-        {
-            d.insert(
-                DictKey(Object::from_static("SO_OOBINLINE")),
-                Object::Int(10),
-            );
-            d.insert(DictKey(Object::from_static("SO_SNDTIMEO")), Object::Int(21));
-            d.insert(DictKey(Object::from_static("SO_RCVTIMEO")), Object::Int(20));
-            d.insert(DictKey(Object::from_static("SO_ERROR")), Object::Int(4));
-            d.insert(DictKey(Object::from_static("SO_TYPE")), Object::Int(3));
-        }
-        d.insert(
-            DictKey(Object::from_static("SO_SNDBUF")),
-            Object::Int(libc_so_sndbuf()),
-        );
-        d.insert(
-            DictKey(Object::from_static("SO_RCVBUF")),
-            Object::Int(libc_so_rcvbuf()),
-        );
-
-        // TCP_*
-        d.insert(DictKey(Object::from_static("TCP_NODELAY")), Object::Int(1));
-        d.insert(DictKey(Object::from_static("TCP_MAXSEG")), Object::Int(2));
-        d.insert(DictKey(Object::from_static("TCP_KEEPIDLE")), Object::Int(4));
-        d.insert(
-            DictKey(Object::from_static("TCP_KEEPINTVL")),
-            Object::Int(5),
-        );
-        d.insert(DictKey(Object::from_static("TCP_KEEPCNT")), Object::Int(6));
-        // Darwin's spelling of the keepalive-idle option (<netinet/tcp.h>
-        // TCP_KEEPALIVE = 0x10) — TestMacOSTCPFlags asserts it exists.
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        d.insert(
-            DictKey(Object::from_static("TCP_KEEPALIVE")),
-            Object::Int(0x10),
-        );
-
-        // IP_*
-        d.insert(DictKey(Object::from_static("IP_TOS")), Object::Int(1));
-        d.insert(DictKey(Object::from_static("IP_TTL")), Object::Int(2));
-        d.insert(
-            DictKey(Object::from_static("IP_MULTICAST_TTL")),
-            Object::Int(10),
-        );
-        d.insert(
-            DictKey(Object::from_static("IP_MULTICAST_LOOP")),
-            Object::Int(11),
-        );
-
-        // Send/recv flags — real libc values (test_socket's
-        // testCrucialConstants and the RecvmsgTests assert on
-        // MSG_CTRUNC/MSG_TRUNC/MSG_EOR presence, RFC 0068 WS8).
-        #[cfg(unix)]
-        for (name, val) in [
-            ("MSG_OOB", libc::MSG_OOB),
-            ("MSG_PEEK", libc::MSG_PEEK),
-            ("MSG_DONTROUTE", libc::MSG_DONTROUTE),
-            ("MSG_TRUNC", libc::MSG_TRUNC),
-            ("MSG_CTRUNC", libc::MSG_CTRUNC),
-            ("MSG_WAITALL", libc::MSG_WAITALL),
-            ("MSG_DONTWAIT", libc::MSG_DONTWAIT),
-            ("MSG_EOR", libc::MSG_EOR),
-        ] {
-            d.insert(DictKey(Object::from_str(name)), Object::Int(i64::from(val)));
-        }
-        #[cfg(not(unix))]
-        {
-            d.insert(DictKey(Object::from_static("MSG_OOB")), Object::Int(1));
-            d.insert(DictKey(Object::from_static("MSG_PEEK")), Object::Int(2));
-            d.insert(DictKey(Object::from_static("MSG_WAITALL")), Object::Int(8));
-        }
-        // Ancillary-data control-message types. `SCM_RIGHTS` carries file
-        // descriptors over an AF_UNIX socket via `sendmsg`/`recvmsg`; it is
-        // what `multiprocessing.reduction.send_handle`/`recv_handle` (and so
-        // the `forkserver` start method, `resource_sharer`, and Connection fd
-        // handoff) require. Its presence here is what makes
-        // `reduction.HAVE_SEND_HANDLE` true.
-        #[cfg(unix)]
-        d.insert(
-            DictKey(Object::from_static("SCM_RIGHTS")),
-            Object::Int(i64::from(libc::SCM_RIGHTS)),
-        );
-        #[cfg(target_os = "linux")]
-        d.insert(
-            DictKey(Object::from_static("SCM_CREDENTIALS")),
-            Object::Int(i64::from(libc::SCM_CREDENTIALS)),
-        );
-
-        // shutdown(how) — match CPython numbering.
-        d.insert(DictKey(Object::from_static("SHUT_RD")), Object::Int(0));
-        d.insert(DictKey(Object::from_static("SHUT_WR")), Object::Int(1));
-        d.insert(DictKey(Object::from_static("SHUT_RDWR")), Object::Int(2));
-
-        // getaddrinfo flags — real libc values (they are passed straight
-        // into `hints.ai_flags`, and differ per platform: AI_NUMERICSERV
-        // is 0x1000 on Darwin, 0x400 on Linux). aiohttp's resolver reads
-        // `AI_ADDRCONFIG` at import.
-        #[cfg(unix)]
-        for (name, val) in [
-            ("AI_PASSIVE", libc::AI_PASSIVE),
-            ("AI_CANONNAME", libc::AI_CANONNAME),
-            ("AI_NUMERICHOST", libc::AI_NUMERICHOST),
-            ("AI_NUMERICSERV", libc::AI_NUMERICSERV),
-            ("AI_ADDRCONFIG", libc::AI_ADDRCONFIG),
-            ("AI_ALL", libc::AI_ALL),
-            ("AI_V4MAPPED", libc::AI_V4MAPPED),
-        ] {
-            d.insert(DictKey(Object::from_str(name)), Object::Int(i64::from(val)));
-        }
-        // On non-unix these are the ws2tcpip.h values — they are passed
-        // straight into Winsock's `getaddrinfo` hints.
-        #[cfg(not(unix))]
-        {
-            d.insert(DictKey(Object::from_static("AI_PASSIVE")), Object::Int(1));
-            d.insert(DictKey(Object::from_static("AI_CANONNAME")), Object::Int(2));
-            d.insert(
-                DictKey(Object::from_static("AI_NUMERICHOST")),
-                Object::Int(4),
-            );
-            d.insert(
-                DictKey(Object::from_static("AI_NUMERICSERV")),
-                Object::Int(8),
-            );
-            d.insert(
-                DictKey(Object::from_static("AI_ADDRCONFIG")),
-                Object::Int(0x0400),
-            );
-            d.insert(DictKey(Object::from_static("AI_ALL")), Object::Int(0x0100));
-            d.insert(
-                DictKey(Object::from_static("AI_V4MAPPED")),
-                Object::Int(0x0800),
-            );
-        }
-
-        // getaddrinfo error codes — `gaierror.errno` values, published with
-        // the platform's own numbering exactly as CPython does (negative on
-        // Linux, positive on Darwin). gevent's resolver package imports
-        // `EAI_NONAME`/`EAI_SERVICE` from `_socket` at module scope
-        // (RFC 0072 WS2).
-        #[cfg(unix)]
-        for (name, val) in [
-            ("EAI_AGAIN", libc::EAI_AGAIN),
-            ("EAI_BADFLAGS", libc::EAI_BADFLAGS),
-            ("EAI_FAIL", libc::EAI_FAIL),
-            ("EAI_FAMILY", libc::EAI_FAMILY),
-            ("EAI_MEMORY", libc::EAI_MEMORY),
-            ("EAI_NONAME", libc::EAI_NONAME),
-            ("EAI_OVERFLOW", libc::EAI_OVERFLOW),
-            ("EAI_SERVICE", libc::EAI_SERVICE),
-            ("EAI_SOCKTYPE", libc::EAI_SOCKTYPE),
-            ("EAI_SYSTEM", libc::EAI_SYSTEM),
-        ] {
-            d.insert(DictKey(Object::from_str(name)), Object::Int(i64::from(val)));
-        }
-        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-        d.insert(
-            DictKey(Object::from_static("EAI_NODATA")),
-            Object::Int(i64::from(libc::EAI_NODATA)),
-        );
-        // glibc netdb.h value; the libc crate doesn't expose the
-        // deprecated EAI_ADDRFAMILY for linux-gnu.
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        d.insert(
-            DictKey(Object::from_static("EAI_ADDRFAMILY")),
-            Object::Int(-9),
-        );
-        // Darwin-only codes CPython also publishes there (netdb.h values;
-        // the libc crate doesn't carry the deprecated EAI_ADDRFAMILY).
-        #[cfg(target_os = "macos")]
-        for (name, val) in [
-            ("EAI_ADDRFAMILY", 1i32),
-            ("EAI_BADHINTS", 12),
-            ("EAI_PROTOCOL", 13),
-            ("EAI_MAX", 15),
-        ] {
-            d.insert(DictKey(Object::from_str(name)), Object::Int(i64::from(val)));
-        }
-        // Winsock spelling (ws2tcpip.h maps EAI_* onto WSA error codes).
-        #[cfg(not(unix))]
-        for (name, val) in [
-            ("EAI_AGAIN", 11002i64),
-            ("EAI_BADFLAGS", 10022),
-            ("EAI_FAIL", 11003),
-            ("EAI_FAMILY", 10047),
-            ("EAI_MEMORY", 8),
-            ("EAI_NODATA", 11004),
-            ("EAI_NONAME", 11001),
-            ("EAI_SERVICE", 10109),
-            ("EAI_SOCKTYPE", 10044),
-        ] {
-            d.insert(DictKey(Object::from_str(name.to_owned())), Object::Int(val));
-        }
-
-        // getnameinfo flags — like AI_*, these reach the resolver verbatim,
-        // so publish the platform's own numbering (ws2tcpip.h on Windows,
-        // where NI_NUMERICHOST is 2 and NI_NUMERICSERV is 8).
-        #[cfg(windows)]
-        for (name, val) in [
-            ("NI_NOFQDN", 0x01),
-            ("NI_NUMERICHOST", 0x02),
-            ("NI_NAMEREQD", 0x04),
-            ("NI_NUMERICSERV", 0x08),
-            ("NI_DGRAM", 0x10),
-        ] {
-            d.insert(DictKey(Object::from_static(name)), Object::Int(val));
-        }
-        // POSIX doesn't fix the NI_* numbering: Linux uses 1/2/4/8/16 for
-        // NOFQDN..DGRAM but macOS/BSD use 1/2/4/8/16 in a *different order*
-        // (NUMERICHOST=2, NAMEREQD=4, NUMERICSERV=8). Take libc's values so
-        // the flags reach getnameinfo(3) meaning what the caller asked
-        // (test_getnameinfo_ipv6_scopeid_symbolic passes NI_NUMERICSERV and
-        // asserts the port comes back numeric).
-        #[cfg(unix)]
-        for (name, val) in [
-            ("NI_NOFQDN", libc::NI_NOFQDN),
-            ("NI_NUMERICHOST", libc::NI_NUMERICHOST),
-            ("NI_NAMEREQD", libc::NI_NAMEREQD),
-            ("NI_NUMERICSERV", libc::NI_NUMERICSERV),
-            ("NI_DGRAM", libc::NI_DGRAM),
-        ] {
-            d.insert(
-                DictKey(Object::from_static(name)),
-                Object::Int(i64::from(val)),
-            );
-        }
-        #[cfg(not(any(windows, unix)))]
-        {
-            d.insert(
-                DictKey(Object::from_static("NI_NUMERICHOST")),
-                Object::Int(1),
-            );
-            d.insert(
-                DictKey(Object::from_static("NI_NUMERICSERV")),
-                Object::Int(2),
-            );
-            d.insert(DictKey(Object::from_static("NI_NAMEREQD")), Object::Int(4));
-            d.insert(DictKey(Object::from_static("NI_DGRAM")), Object::Int(16));
-        }
-
-        // Sentinels.
-        d.insert(DictKey(Object::from_static("INADDR_ANY")), Object::Int(0));
-        d.insert(
-            DictKey(Object::from_static("INADDR_LOOPBACK")),
-            Object::Int(0x7F00_0001),
-        );
-        d.insert(
-            DictKey(Object::from_static("INADDR_BROADCAST")),
-            Object::Int(0xFFFF_FFFF_i64.wrapping_neg()),
-        );
         d.insert(DictKey(Object::from_static("has_ipv6")), Object::Bool(true));
 
         // Capabilities.
@@ -756,8 +321,11 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "getaddrinfo",
                 binds_instance: false,
-                call: Box::new(mod_getaddrinfo),
-                call_kw: Some(Box::new(mod_getaddrinfo_kw)),
+                call: crate::plain_args::call("getaddrinfo", mod_getaddrinfo),
+                call_kw: Some(crate::plain_args::call_kw(
+                    "getaddrinfo",
+                    mod_getaddrinfo_kw,
+                )),
             })),
         );
     }
@@ -773,7 +341,7 @@ fn b(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeError>) ->
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }))
 }
@@ -822,12 +390,44 @@ fn herror_class() -> Rc<TypeObject> {
 
 // ---- socket class construction ----
 
+/// The `_socket.socket` class, once made (see [`socket_class`]).
+static SOCKET_CLASS: std::sync::OnceLock<Rc<TypeObject>> = std::sync::OnceLock::new();
+
+/// Whether a dying instance's finalizer would do nothing: a closed socket
+/// (its handle -1, or never set) whose class keeps the native `__del__`,
+/// which returns at once then, as CPython's `sock_finalize` does. Its
+/// release skips queueing the finalizer.
+pub(crate) fn finalizer_is_noop(inst: &PyInstance) -> bool {
+    use crate::types::Verdict;
+    let Some(sock_cls) = SOCKET_CLASS.get() else {
+        return false;
+    };
+    let native = inst.class.try_borrow().is_ok_and(|cls| {
+        Rc::ptr_eq(&cls, sock_cls)
+            || cls.memo_verdict(Verdict::NativeFinalizer, "socket", || {
+                cls.is_subclass_of(sock_cls)
+                    && sock_cls
+                        .dict
+                        .try_borrow()
+                        .ok()
+                        .and_then(|d| d.get(&DictKey(Object::from_static("__del__"))).cloned())
+                        .is_some_and(|own| {
+                            cls.lookup("__del__").is_some_and(|del| del.is_same(&own))
+                        })
+            })
+    });
+    native
+        && inst
+            .dict_cell()
+            .try_borrow()
+            .is_ok_and(|d| matches!(d.get(&sock_key(0)), None | Some(Object::Int(-1))))
+}
+
 fn socket_class() -> Rc<TypeObject> {
     // Process-global (shared across threads) so a socket built on a worker
     // thread is an instance of the *same* class object as `socket.socket`
     // exported from the module, keeping `isinstance` correct cross-thread.
     // Construction never re-enters `socket_class()`, so `get_or_init` is safe.
-    static SOCKET_CLASS: std::sync::OnceLock<Rc<TypeObject>> = std::sync::OnceLock::new();
     SOCKET_CLASS
         .get_or_init(|| {
             let bt = crate::builtin_types::builtin_types();
@@ -862,7 +462,7 @@ fn socket_methods() -> Vec<(&'static str, Object)> {
                 Object::Builtin(Rc::new(BuiltinFn {
                     name: $name,
                     binds_instance: true,
-                    call: Box::new($body),
+                    call: crate::plain_args::call($name, $body),
                     call_kw: None,
                 })),
             )
@@ -877,8 +477,8 @@ fn socket_methods() -> Vec<(&'static str, Object)> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "__init__",
                 binds_instance: true,
-                call: Box::new(|args| sock_init_kw(args, &[])),
-                call_kw: Some(Box::new(sock_init_kw)),
+                call: crate::plain_args::call("__init__", |args| sock_init_kw(args, &[])),
+                call_kw: Some(crate::plain_args::call_kw("__init__", sock_init_kw)),
             })),
         ),
         m!("__enter__", sock_enter),
@@ -967,9 +567,15 @@ fn extract_self(args: &[Object]) -> Result<Rc<PyInstance>, RuntimeError> {
     match args.first() {
         // Accept the native `socket` and any subclass of it (e.g. the public
         // `socket.socket` wrapper and `ssl.SSLSocket`) by checking the whole
-        // MRO, not just the instance's immediate class name.
+        // MRO, not just the instance's immediate class name. (The class
+        // borrowed, not cloned: every method call asks.)
         Some(Object::Instance(inst))
-            if inst.cls().mro.borrow().iter().any(|t| t.name == "socket") =>
+            if inst.class.try_borrow().is_ok_and(|cls| {
+                SOCKET_CLASS.get().is_some_and(|sc| {
+                    Rc::ptr_eq(&cls, sc) || cls.mro.borrow().iter().any(|t| Rc::ptr_eq(t, sc))
+                }) || cls.name == "socket"
+                    || cls.mro.borrow().iter().any(|t| t.name == "socket")
+            }) =>
         {
             Ok(inst.clone())
         }
@@ -977,9 +583,30 @@ fn extract_self(args: &[Object]) -> Result<Rc<PyInstance>, RuntimeError> {
     }
 }
 
+/// The names of a socket's `_handle`, `family`, `type` and `proto`.
+const SOCK_KEY_NAMES: [&str; 4] = ["_handle", "family", "type", "proto"];
+
+/// The interned key of a socket's `_handle`, `family`, `type` or `proto`
+/// (`i` indexes [`SOCK_KEY_NAMES`]), its hash kept: each method call reads
+/// `_handle`. The keys are the thread's own, as `Object::from_static`
+/// keeps its table: interned strings come from the thread's pool, and
+/// one thread's shared with every other raced on their counts (a
+/// process-global table hung multiprocessing's manager tests).
+fn sock_key(i: usize) -> DictKey {
+    thread_local! {
+        // (Released under the GIL as the thread exits.)
+        static KEYS: crate::gil::ReleaseUnderGil<[DictKey; 4]> = crate::gil::ReleaseUnderGil::new(
+            SOCK_KEY_NAMES.map(|n| DictKey(crate::stdlib::sys::intern_name(n))),
+        );
+    }
+    KEYS.try_with(|k| k[i].clone())
+        // (A socket released after this thread's keys dropped.)
+        .unwrap_or_else(|_| DictKey(Object::from_static(SOCK_KEY_NAMES[i])))
+}
+
 fn extract_handle(inst: &PyInstance) -> Result<i64, RuntimeError> {
     let dict = inst.dict_cell().borrow();
-    match dict.get(&DictKey(Object::from_static("_handle"))) {
+    match dict.get(&sock_key(0)) {
         Some(Object::Int(h)) => Ok(*h),
         _ => Err(closed_socket_error()),
     }
@@ -1103,9 +730,13 @@ fn run_pending_signals_after_eintr() -> Result<(), RuntimeError> {
 /// `internal_select`, socketmodule.c). GIL released for the wait; `0`
 /// ready descriptors at the deadline surfaces as `socket.timeout`,
 /// a `SOCKET_ERROR` as the WSA-code `OSError` via the WS1 error bridge.
+/// Waits until `sock` can be read, for [`POLL_IN`], or written: a connection
+/// being made comes up as one that can be written, or, when it's refused, as
+/// an exceptional one.
 #[cfg(windows)]
-fn wait_readable_win(
+fn wait_ready_win(
     sock: windows_sys::Win32::Networking::WinSock::SOCKET,
+    events: libc::c_short,
     timeout: Duration,
 ) -> Result<(), RuntimeError> {
     use windows_sys::Win32::Networking::WinSock as ws;
@@ -1114,6 +745,7 @@ fn wait_readable_win(
         fd_array: [0; 64],
     };
     fds.fd_array[0] = sock;
+    let mut failed = fds;
     // Round the timeout *up* so we wait at least the requested span.
     let mut us = timeout.as_micros();
     if u128::from(timeout.subsec_nanos()) % 1_000 != 0 {
@@ -1125,17 +757,16 @@ fn wait_readable_win(
         tv_usec: (us % 1_000_000) as i32,
     };
     let n = crate::gil::allow_threads_then(|| {
-        // SAFETY: `fds` and `tv` outlive the call; nfds is ignored on
-        // Windows; NULL write/except sets are allowed.
-        unsafe {
-            ws::select(
-                0,
-                &raw mut fds,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &raw const tv,
-            )
-        }
+        let none = std::ptr::null_mut();
+        let fds = &raw mut fds;
+        let (read, write, except) = if events == POLL_IN {
+            (fds, none, none)
+        } else {
+            (none, fds, &raw mut failed)
+        };
+        // SAFETY: the sets and `tv` outlive the call; nfds is ignored on
+        // Windows; a set may be null.
+        unsafe { ws::select(0, read, write, except, &raw const tv) }
     });
     match n {
         0 => Err(timeout_error("timed out")),
@@ -1216,9 +847,9 @@ fn poll_timeout_ms_ceil(remain: Duration) -> libc::c_int {
 }
 
 /// Readiness masks for [`blocking_socket_io`]. On unix these are the real
-/// `poll(2)` bits; on Windows the wait leg (`wait_readable_win`) ignores
-/// the mask (Winsock `select` is used instead), so only the type has to
-/// line up — `libc` does not export `POLLIN`/`POLLOUT` there.
+/// `poll(2)` bits; on Windows `wait_ready_win` only tells them apart
+/// (Winsock `select` is used instead): `libc` does not export
+/// `POLLIN`/`POLLOUT` there.
 #[cfg(unix)]
 const POLL_IN: libc::c_short = libc::POLLIN;
 #[cfg(unix)]
@@ -1263,8 +894,11 @@ fn blocking_socket_io<R>(
         #[cfg(windows)]
         if let Some(t) = win_timeout {
             let sock = snapshot_raw_fd(state)?;
-            let _ = events;
-            wait_readable_win(sock as windows_sys::Win32::Networking::WinSock::SOCKET, t)?;
+            wait_ready_win(
+                sock as windows_sys::Win32::Networking::WinSock::SOCKET,
+                events,
+                t,
+            )?;
         }
         match socket_call_once(state, &mut f)? {
             Ok(v) => return Ok(v),
@@ -1472,12 +1106,7 @@ fn sock_init_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
                 proto = 0;
             }
             (
-                Socket::new(
-                    Domain::from(family),
-                    Type::from(kind),
-                    Some(Protocol::from(proto)),
-                )
-                .map_err(|e| io_error_to_py(&e))?,
+                open_socket(family, kind, proto).map_err(|e| io_error_to_py(&e))?,
                 true,
             )
         }
@@ -1497,10 +1126,21 @@ fn sock_init_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
     // module-wide default timeout, and a non-None default puts the fd in
     // non-blocking mode right away (testDefaultTimeout / the accept
     // inheritance dance in socket.py's accept()).
-    let timeout = (*default_timeout().lock()).map(Duration::from_secs_f64);
+    // (`SOCK_NONBLOCK` in the type asks for a timeout of zero instead, and
+    // neither flag is part of the type the socket reports.)
+    #[cfg(target_os = "linux")]
+    let asked = kind & libc::SOCK_NONBLOCK != 0;
+    #[cfg(not(target_os = "linux"))]
+    let asked = false;
+    let kind = plain_sock_type(kind);
+    let timeout = if asked {
+        Some(Duration::ZERO)
+    } else {
+        (*default_timeout().lock()).map(Duration::from_secs_f64)
+    };
     if timeout.is_some() {
-        let _ = inner.set_nonblocking(true);
-        mirror_timeout_sockopts(&inner, timeout);
+        let _ = set_nonblocking(&inner, true);
+        mirror_timeout_sockopts(&inner, None, timeout);
     }
     let state = Rc::new(RefCell::new(SocketState {
         inner: Some(inner),
@@ -1522,19 +1162,10 @@ fn sock_init_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
         next_handle(state)
     };
     let mut dict = inst.dict_cell().borrow_mut();
-    dict.insert(DictKey(Object::from_static("_handle")), Object::Int(handle));
-    dict.insert(
-        DictKey(Object::from_static("family")),
-        Object::Int(i64::from(family)),
-    );
-    dict.insert(
-        DictKey(Object::from_static("type")),
-        Object::Int(i64::from(kind)),
-    );
-    dict.insert(
-        DictKey(Object::from_static("proto")),
-        Object::Int(i64::from(proto)),
-    );
+    dict.insert(sock_key(0), Object::Int(handle));
+    dict.insert(sock_key(1), Object::Int(i64::from(family)));
+    dict.insert(sock_key(2), Object::Int(i64::from(kind)));
+    dict.insert(sock_key(3), Object::Int(i64::from(proto)));
     Ok(Object::None)
 }
 
@@ -1563,7 +1194,7 @@ fn sock_exit(args: &[Object]) -> Result<Object, RuntimeError> {
         // object is a no-op even when the close itself errors).
         inst.dict_cell()
             .borrow_mut()
-            .insert(DictKey(Object::from_static("_handle")), Object::Int(-1));
+            .insert(sock_key(0), Object::Int(-1));
         if let Some(state) = state {
             let (sock, owns) = {
                 let mut b = state.borrow_mut();
@@ -1585,7 +1216,7 @@ fn sock_exit(args: &[Object]) -> Result<Object, RuntimeError> {
     }
     inst.dict_cell()
         .borrow_mut()
-        .insert(DictKey(Object::from_static("_handle")), Object::Int(-1));
+        .insert(sock_key(0), Object::Int(-1));
     Ok(Object::Bool(false))
 }
 
@@ -1661,19 +1292,10 @@ fn sock_accept(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = Rc::new(PyInstance::new(cls));
     {
         let mut d = inst.dict_cell().borrow_mut();
-        d.insert(DictKey(Object::from_static("_handle")), Object::Int(handle));
-        d.insert(
-            DictKey(Object::from_static("family")),
-            Object::Int(i64::from(family)),
-        );
-        d.insert(
-            DictKey(Object::from_static("type")),
-            Object::Int(i64::from(kind)),
-        );
-        d.insert(
-            DictKey(Object::from_static("proto")),
-            Object::Int(i64::from(proto)),
-        );
+        d.insert(sock_key(0), Object::Int(handle));
+        d.insert(sock_key(1), Object::Int(i64::from(family)));
+        d.insert(sock_key(2), Object::Int(i64::from(kind)));
+        d.insert(sock_key(3), Object::Int(i64::from(proto)));
     }
     let addr_tuple = sockaddr_to_tuple(&addr, family);
     Ok(Object::new_tuple_array([
@@ -1725,14 +1347,19 @@ fn accept_parts(
     // subsequent `recv()` drains the buffered data then sees EOF.
     // `_test_multiprocessing`'s `WithProcessesTestListenerClient.test_issue14725`
     // exercises exactly this race (child writes, closes, exits; parent accepts).
-    let (new_sock, addr) = blocking_socket_io(&state, POLL_IN, |sock| sock.accept_raw())?;
+    // (On Linux `accept` is one call that also does the next step's work.)
+    #[cfg(target_os = "linux")]
+    let accept = |sock: &Socket| sock.accept();
+    #[cfg(not(target_os = "linux"))]
+    let accept = |sock: &Socket| sock.accept_raw();
+    let (new_sock, addr) = blocking_socket_io(&state, POLL_IN, accept)?;
     // PEP 446: accepted descriptors are non-inheritable. `F_SETFD` acts on the
     // descriptor-table entry (not the connection), so it succeeds even for a
     // peer-closed connection; ignore any error to stay non-fatal regardless.
     // `set_cloexec` is a POSIX (`FD_CLOEXEC`) helper; non-inheritability is
     // handled differently on Windows, so the call is Unix-only.
-    #[cfg(unix)]
-    let _ = new_sock.set_cloexec(true);
+    #[cfg(all(unix, not(target_os = "linux")))]
+    crate::stdlib::os_process::close_on_exec(std::os::unix::io::AsRawFd::as_raw_fd(&new_sock));
     let (family, kind, proto) = {
         let s = state.borrow();
         (s.family, s.kind, s.proto)
@@ -1746,10 +1373,6 @@ fn sock_connect(args: &[Object]) -> Result<Object, RuntimeError> {
         let b = state.borrow();
         (b.family, b.timeout)
     };
-    // The connect-timeout poll leg below is unix-only; keep the binding
-    // from tripping `-D unused_variables` on Windows.
-    #[cfg(windows)]
-    let _ = timeout;
     let sockaddr = parse_sockaddr2(args.get(1), family)?;
     let mut connect_fn = |sock: &Socket| sock.connect(&sockaddr);
     // Single attempt — *no* EINTR retry: a signal-interrupted blocking
@@ -1792,6 +1415,35 @@ fn sock_connect(args: &[Object]) -> Result<Object, RuntimeError> {
                     return Ok(Object::None);
                 }
             }
+            // (Winsock says WSAEWOULDBLOCK for a connection in progress.)
+            #[cfg(windows)]
+            if e.raw_os_error() == Some(crate::py_errno::EWOULDBLOCK) {
+                if let Some(t) = timeout.filter(|t| !t.is_zero()) {
+                    use windows_sys::Win32::Networking::WinSock as ws;
+                    let sock = snapshot_raw_fd(&state)? as ws::SOCKET;
+                    wait_ready_win(sock, POLL_OUT, t)?;
+                    let mut err: i32 = 0;
+                    let mut len = size_of::<i32>() as i32;
+                    // SAFETY: both outlive the call, and `len` is `err`'s size.
+                    let r = unsafe {
+                        ws::getsockopt(
+                            sock,
+                            ws::SOL_SOCKET,
+                            ws::SO_ERROR,
+                            (&raw mut err).cast(),
+                            &raw mut len,
+                        )
+                    };
+                    if r != 0 {
+                        // SAFETY: reads this thread's last error.
+                        err = unsafe { ws::WSAGetLastError() };
+                    }
+                    if err != 0 {
+                        return Err(io_error_to_py(&std::io::Error::from_raw_os_error(err)));
+                    }
+                    return Ok(Object::None);
+                }
+            }
             Err(io_error_to_py(&e))
         }
     }
@@ -1811,7 +1463,7 @@ fn sock_connect_ex(args: &[Object]) -> Result<Object, RuntimeError> {
                 // errno (CPython's internal_connect reports EWOULDBLOCK for
                 // it — test_timeout_connect_ex asserts EAGAIN/EWOULDBLOCK).
                 if p.type_name() == "TimeoutError" {
-                    i64::from(libc::EWOULDBLOCK)
+                    i64::from(crate::py_errno::EWOULDBLOCK)
                 } else {
                     i64::from(libc::EINVAL)
                 }
@@ -1837,7 +1489,14 @@ fn errno_of_exception(p: &crate::error::PyException) -> Option<i64> {
 /// converter — `str` is *not* bytes-like ("a bytes-like object is required,
 /// not 'str'", testSendtoErrors), and arbitrary buffer exporters work via
 /// `tobytes()`.
-fn send_data_arg(arg: Option<&Object>) -> Result<Vec<u8>, RuntimeError> {
+fn send_data_arg(arg: Option<&Object>) -> Result<std::borrow::Cow<'_, [u8]>, RuntimeError> {
+    // (Read where they lie when nothing can change them meanwhile.)
+    if let Some(bytes) = arg.and_then(super::os::fixed_bytes) {
+        return Ok(std::borrow::Cow::Borrowed(bytes));
+    }
+    if let Some(data) = arg {
+        data.check_simple_buffer()?;
+    }
     match arg {
         Some(Object::Str(_)) | Some(Object::WStr(_)) => Err(type_error(
             "a bytes-like object is required, not 'str'".to_string(),
@@ -1846,10 +1505,11 @@ fn send_data_arg(arg: Option<&Object>) -> Result<Vec<u8>, RuntimeError> {
             .ok()
             .filter(|_| !matches!(o, Object::Str(_)))
             .or_else(|| buffer_protocol_bytes(o))
+            .map(std::borrow::Cow::Owned)
             .ok_or_else(|| {
                 type_error(format!(
                     "a bytes-like object is required, not '{}'",
-                    o.type_name()
+                    o.type_name_owned()
                 ))
             }),
         None => Err(type_error("a bytes-like object is required")),
@@ -1910,7 +1570,10 @@ fn sock_sendto(args: &[Object]) -> Result<Object, RuntimeError> {
         if args.get(2).and_then(Object::as_i64).is_none() {
             return Err(type_error(format!(
                 "'{}' object cannot be interpreted as an integer",
-                args.get(2).map_or("NoneType", |o| o.type_name())
+                args.get(2).map_or_else(
+                    || "NoneType".to_owned(),
+                    crate::object::Object::type_name_owned
+                )
             )));
         }
         args.get(3)
@@ -1930,7 +1593,10 @@ fn sock_sendto(args: &[Object]) -> Result<Object, RuntimeError> {
         };
         return Err(type_error(format!(
             "sendto(): {fam_name} address must be tuple, not {}",
-            addr_arg.map_or("NoneType", |o| o.type_name())
+            addr_arg.map_or_else(
+                || "NoneType".to_owned(),
+                crate::object::Object::type_name_owned
+            )
         )));
     }
     // The destination for an `AF_UNIX` datagram socket is a bare path
@@ -1961,16 +1627,19 @@ fn sock_recv(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(Object::Int(_)) => return Err(value_error("negative buffersize in recv")),
         _ => return Err(type_error("recv: bufsize must be int")),
     };
-    let mut buf: Vec<std::mem::MaybeUninit<u8>> = vec![std::mem::MaybeUninit::uninit(); bufsize];
-    let n = blocking_socket_io(&state, POLL_IN, |sock| sock.recv(&mut buf))?;
-    let initialised: Vec<u8> = buf[..n]
-        .iter()
-        .map(|m| unsafe { m.assume_init() })
-        .collect();
-    Ok(Object::new_bytes(initialised))
+    Object::bytes_read_with(bufsize, |ptr| {
+        // SAFETY: there is room for `bufsize` bytes at `ptr`.
+        let buf = unsafe {
+            std::slice::from_raw_parts_mut(ptr.cast::<std::mem::MaybeUninit<u8>>(), bufsize)
+        };
+        blocking_socket_io(&state, POLL_IN, |sock| sock.recv(buf))
+    })
 }
 
 fn sock_recv_into(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let Some(done) = super::io::over_shared(args, sock_recv_into) {
+        return done;
+    }
     let state = state_of(args)?;
     // Any writable bytes-like destination works (bytearray, writable
     // memoryview, PEP 688 exporter) — asyncio's `BufferedProtocol` path
@@ -1994,8 +1663,10 @@ fn sock_recv_into(args: &[Object]) -> Result<Object, RuntimeError> {
     let n = blocking_socket_io(&state, POLL_IN, |sock| sock.recv(&mut buf))?;
     {
         let mut bytes = dst.borrow_mut();
-        for i in 0..n {
-            bytes[start + i] = unsafe { buf[i].assume_init() };
+        let into = &mut bytes[start..start + n];
+        // SAFETY: the call wrote the first `n` bytes of `buf`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(buf.as_ptr().cast::<u8>(), into.as_mut_ptr(), n);
         }
     }
     Ok(Object::Int(n as i64))
@@ -2008,15 +1679,15 @@ fn sock_recvfrom(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(Object::Int(_)) => return Err(value_error("negative buffersize in recvfrom")),
         _ => return Err(type_error("recvfrom: bufsize must be int")),
     };
-    let mut buf = vec![std::mem::MaybeUninit::<u8>::uninit(); bufsize];
-    let (n, addr) = blocking_socket_io(&state, POLL_IN, |sock| sock.recv_from(&mut buf))?;
-    let initialised: Vec<u8> = buf[..n]
-        .iter()
-        .map(|m| unsafe { m.assume_init() })
-        .collect();
+    let mut buf = Vec::<u8>::with_capacity(bufsize);
+    let (n, addr) = blocking_socket_io(&state, POLL_IN, |sock| {
+        sock.recv_from(&mut buf.spare_capacity_mut()[..bufsize])
+    })?;
+    // SAFETY: the call wrote the first `n` bytes.
+    unsafe { buf.set_len(n) };
     let family = state.borrow().family;
     Ok(Object::new_tuple_array([
-        Object::new_bytes(initialised),
+        Object::new_bytes(buf),
         sockaddr_to_tuple(&addr, family),
     ]))
 }
@@ -2025,6 +1696,9 @@ fn sock_recvfrom(args: &[Object]) -> Result<Object, RuntimeError> {
 /// also returns the sender's address (the datagram counterpart). Returns
 /// `(nbytes_received, address)`.
 fn sock_recvfrom_into(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let Some(done) = super::io::over_shared(args, sock_recvfrom_into) {
+        return done;
+    }
     let state = state_of(args)?;
     let (dst, start, buflen) = super::io::writable_buffer_dst(args.get(1), "recvfrom_into")?;
     let nbytes = match args.get(2) {
@@ -2045,8 +1719,10 @@ fn sock_recvfrom_into(args: &[Object]) -> Result<Object, RuntimeError> {
     let (n, addr) = blocking_socket_io(&state, POLL_IN, |sock| sock.recv_from(&mut buf))?;
     {
         let mut bytes = dst.borrow_mut();
-        for i in 0..n {
-            bytes[start + i] = unsafe { buf[i].assume_init() };
+        let into = &mut bytes[start..start + n];
+        // SAFETY: the call wrote the first `n` bytes of `buf`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(buf.as_ptr().cast::<u8>(), into.as_mut_ptr(), n);
         }
     }
     let family = state.borrow().family;
@@ -2519,8 +2195,7 @@ fn buffer_protocol_bytes(obj: &Object) -> Option<Vec<u8>> {
     // A PEP 688 exporter (`__buffer__`), which sendmsg's "y*" converter
     // accepts (test_socket.ReentrantMutationTests: the export may even
     // mutate the caller's sequence — the items were snapshotted above).
-    let view = crate::builtins::buffer_exported_view(obj, 0)?;
-    Some(view.to_bytes())
+    obj.as_bytes_view()
 }
 
 /// Extract `sendmsg` ancillary data: an iterable of `(cmsg_level, cmsg_type,
@@ -2617,13 +2292,74 @@ fn cmsg_data_bytes(obj: &Object) -> Result<Vec<u8>, RuntimeError> {
 /// `O_NONBLOCK` the kernel never consults `SO_*TIMEO`, so this is
 /// invisible to socket semantics. Failures (macOS EINVAL on a
 /// peer-closed AF_UNIX socket) are ignored.
-fn mirror_timeout_sockopts(sock: &Socket, timeout: Option<Duration>) {
+///
+/// `before` is the timeout that the socket had: on Unix the options are
+/// cleared only where some socket of the process may have set them (two
+/// system calls for each socket made otherwise, an event loop's every one).
+fn mirror_timeout_sockopts(sock: &Socket, before: Option<Duration>, timeout: Option<Duration>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    /// Whether any socket had a timeout for its options to mirror.
+    static MIRRORED: AtomicBool = AtomicBool::new(false);
     let d = match timeout {
         Some(d) if !d.is_zero() => Some(d),
         _ => None,
     };
+    if d.is_some() {
+        MIRRORED.store(true, Ordering::Relaxed);
+    } else if cfg!(unix) && before.is_none_or(|t| t.is_zero()) && !MIRRORED.load(Ordering::Relaxed)
+    {
+        return;
+    }
     let _ = sock.set_read_timeout(d);
+    // (Windows can't be asked whether a socket blocks: `_ssl` tells one that
+    // doesn't by a timeout for writes alone.)
+    #[cfg(windows)]
+    let d = d.or(timeout.map(|_| Duration::from_millis(1)));
     let _ = sock.set_write_timeout(d);
+}
+
+/// `socket(2)`, not inherited by new programs. (`socket2`'s also sets
+/// `SO_NOSIGPIPE` on Apple's systems, which CPython leaves alone: the
+/// process ignores `SIGPIPE`.)
+#[cfg(unix)]
+fn open_socket(family: i32, kind: i32, proto: i32) -> std::io::Result<Socket> {
+    use std::os::unix::io::FromRawFd;
+    #[cfg(target_os = "linux")]
+    let kind = kind | libc::SOCK_CLOEXEC;
+    // SAFETY: takes no pointers.
+    let fd = unsafe { libc::socket(family, kind, proto) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[cfg(not(target_os = "linux"))]
+    crate::stdlib::os_process::close_on_exec(fd);
+    // SAFETY: a fresh descriptor that nothing else owns.
+    Ok(unsafe { Socket::from_raw_fd(fd) })
+}
+
+#[cfg(not(unix))]
+fn open_socket(family: i32, kind: i32, proto: i32) -> std::io::Result<Socket> {
+    Socket::new(
+        Domain::from(family),
+        Type::from(kind),
+        Some(Protocol::from(proto)),
+    )
+}
+
+/// `O_NONBLOCK` on or off: one call, as CPython's, where `fcntl` takes two.
+fn set_nonblocking(sock: &Socket, on: bool) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut on = libc::c_int::from(on);
+        // SAFETY: `FIONBIO` reads one `int`.
+        if unsafe { libc::ioctl(sock.as_raw_fd(), libc::FIONBIO as _, &raw mut on) } == 0 {
+            return Ok(());
+        }
+        Err(std::io::Error::last_os_error())
+    }
+    #[cfg(not(unix))]
+    sock.set_nonblocking(on)
 }
 
 fn sock_setblocking(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -2636,9 +2372,8 @@ fn sock_setblocking(args: &[Object]) -> Result<Object, RuntimeError> {
     {
         let s_borrow = state.borrow();
         let sock = s_borrow.inner.as_ref().ok_or_else(closed_socket_error)?;
-        sock.set_nonblocking(!flag)
-            .map_err(|e| io_error_to_py(&e))?;
-        mirror_timeout_sockopts(sock, None);
+        set_nonblocking(sock, !flag).map_err(|e| io_error_to_py(&e))?;
+        mirror_timeout_sockopts(sock, s_borrow.timeout, (!flag).then_some(Duration::ZERO));
     }
     {
         let mut s = state.borrow_mut();
@@ -2694,9 +2429,8 @@ fn sock_settimeout(args: &[Object]) -> Result<Object, RuntimeError> {
     {
         let s_borrow = state.borrow();
         let sock = s_borrow.inner.as_ref().ok_or_else(closed_socket_error)?;
-        sock.set_nonblocking(timeout.is_some())
-            .map_err(|e| io_error_to_py(&e))?;
-        mirror_timeout_sockopts(sock, timeout);
+        set_nonblocking(sock, timeout.is_some()).map_err(|e| io_error_to_py(&e))?;
+        mirror_timeout_sockopts(sock, s_borrow.timeout, timeout);
     }
     {
         let mut s = state.borrow_mut();
@@ -2763,55 +2497,115 @@ fn sock_setsockopt(args: &[Object]) -> Result<Object, RuntimeError> {
         sock.set_recv_buffer_size(want as usize)
             .map_err(|e| io_error_to_py(&e))?;
     } else {
-        // Raw passthrough — every exported constant now carries the real
-        // platform numbering (including the SOL_SOCKET level), so unknown
-        // (level, optname) pairs reach libc verbatim. POSIX-only: the
-        // Windows libc crate exposes no setsockopt surface, so unknown
-        // options stay a no-op there (the pre-RFC-0054 behavior).
-        #[cfg(unix)]
-        {
-            let fd = raw_fd_of(sock).ok_or_else(closed_socket_error)? as i32;
-            let rc = match value {
-                Some(Object::Bytes(b)) => unsafe {
-                    libc::setsockopt(
-                        fd,
-                        level,
-                        optname,
-                        b.as_ptr().cast(),
-                        b.len() as libc::socklen_t,
-                    )
-                },
-                Some(Object::ByteArray(b)) => {
-                    let buf = b.borrow();
-                    unsafe {
-                        libc::setsockopt(
-                            fd,
-                            level,
-                            optname,
-                            buf.as_ptr().cast(),
-                            buf.len() as libc::socklen_t,
-                        )
-                    }
-                }
-                _ => {
-                    let v = want as libc::c_int;
-                    unsafe {
-                        libc::setsockopt(
-                            fd,
-                            level,
-                            optname,
-                            std::ptr::addr_of!(v).cast(),
-                            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                        )
-                    }
-                }
-            };
-            if rc != 0 {
-                return Err(io_error_to_py(&std::io::Error::last_os_error()));
-            }
-        }
+        // Every exported constant has the platform's own number, so any
+        // other option goes to the system as it is.
+        let fd = raw_fd_of(sock).ok_or_else(closed_socket_error)?;
+        let done = match value {
+            Some(Object::Bytes(b)) => raw_setsockopt(fd, level, optname, b),
+            Some(Object::ByteArray(b)) => raw_setsockopt(fd, level, optname, &b.borrow()),
+            _ => raw_setsockopt(fd, level, optname, &(want as i32).to_ne_bytes()),
+        };
+        done.map_err(|e| io_error_to_py(&e))?;
     }
     Ok(Object::None)
+}
+
+/// `setsockopt(2)`, or Winsock's.
+#[cfg(unix)]
+fn raw_setsockopt(fd: i64, level: i32, optname: i32, value: &[u8]) -> std::io::Result<()> {
+    // SAFETY: the system reads `value`, whose length goes along.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd as i32,
+            level,
+            optname,
+            value.as_ptr().cast(),
+            value.len() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn raw_setsockopt(fd: i64, level: i32, optname: i32, value: &[u8]) -> std::io::Result<()> {
+    use windows_sys::Win32::Networking::WinSock as ws;
+    // SAFETY: the system reads `value`, whose length goes along.
+    let rc = unsafe {
+        ws::setsockopt(
+            fd as ws::SOCKET,
+            level,
+            optname,
+            value.as_ptr(),
+            value.len() as i32,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        // SAFETY: only reads the thread's last error.
+        Err(std::io::Error::from_raw_os_error(unsafe {
+            ws::WSAGetLastError()
+        }))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn raw_setsockopt(_: i64, _: i32, _: i32, _: &[u8]) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// `getsockopt(2)`, or Winsock's: fills `value` and returns the length.
+#[cfg(unix)]
+fn raw_getsockopt(fd: i64, level: i32, optname: i32, value: &mut [u8]) -> std::io::Result<usize> {
+    let mut len = value.len() as libc::socklen_t;
+    // SAFETY: the system writes at most `len` bytes to `value`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd as i32,
+            level,
+            optname,
+            value.as_mut_ptr().cast(),
+            &raw mut len,
+        )
+    };
+    if rc == 0 {
+        Ok(len as usize)
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn raw_getsockopt(fd: i64, level: i32, optname: i32, value: &mut [u8]) -> std::io::Result<usize> {
+    use windows_sys::Win32::Networking::WinSock as ws;
+    let mut len = value.len() as i32;
+    // SAFETY: the system writes at most `len` bytes to `value`.
+    let rc = unsafe {
+        ws::getsockopt(
+            fd as ws::SOCKET,
+            level,
+            optname,
+            value.as_mut_ptr(),
+            &raw mut len,
+        )
+    };
+    if rc == 0 {
+        Ok(len as usize)
+    } else {
+        // SAFETY: only reads the thread's last error.
+        Err(std::io::Error::from_raw_os_error(unsafe {
+            ws::WSAGetLastError()
+        }))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn raw_getsockopt(_: i64, _: i32, _: i32, _: &mut [u8]) -> std::io::Result<usize> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 fn sock_getsockopt(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -2833,17 +2627,8 @@ fn sock_getsockopt(args: &[Object]) -> Result<Object, RuntimeError> {
     if level == 6 && optname == 1 {
         return Ok(as_int(sock.nodelay().map_err(|e| io_error_to_py(&e))?));
     }
-    #[cfg(unix)]
-    if level == sol_socket && optname == libc::SO_ERROR {
-        // SO_ERROR — return last error number, or 0.
-        let err = sock.take_error().ok().flatten();
-        return Ok(Object::Int(
-            err.map_or(0, |e| i64::from(e.raw_os_error().unwrap_or(0))),
-        ));
-    }
-    #[cfg(unix)]
-    if level == sol_socket && optname == libc::SO_TYPE {
-        // SO_TYPE — return our recorded kind.
+    if level == sol_socket && optname == libc_so_type() as i32 && args.len() < 4 {
+        // SO_TYPE: the kind on record.
         return Ok(Object::Int(i64::from(s_borrow.kind)));
     }
     // Read back the SO_* options we know how to set, so a
@@ -2874,48 +2659,22 @@ fn sock_getsockopt(args: &[Object]) -> Result<Object, RuntimeError> {
             sock.recv_buffer_size().map_err(|e| io_error_to_py(&e))? as i64,
         ));
     }
-    // Everything else reads back through a raw `getsockopt(2)` — the module
-    // now exports real platform numbering for every level including
-    // SOL_SOCKET, so the passthrough is safe (asyncio's dual-stack
+    // Everything else reads back as the system gives it (asyncio's dual-stack
     // `create_server` verifies `IPV6_V6ONLY` this way).
-    #[cfg(unix)]
-    {
-        let fd = raw_fd_of(sock).ok_or_else(closed_socket_error)? as i32;
-        // An explicit buflen argument requests the raw bytes form.
-        if let Some(buflen) = args.get(3).and_then(Object::as_i64) {
-            if !(0..=1024).contains(&buflen) {
-                return Err(value_error("getsockopt buflen out of range"));
-            }
-            let mut buf = vec![0u8; buflen as usize];
-            let mut len = buflen as libc::socklen_t;
-            let rc = unsafe {
-                libc::getsockopt(fd, level, optname, buf.as_mut_ptr().cast(), &raw mut len)
-            };
-            if rc != 0 {
-                return Err(io_error_to_py(&std::io::Error::last_os_error()));
-            }
-            buf.truncate(len as usize);
-            return Ok(Object::new_bytes(buf));
+    let fd = raw_fd_of(sock).ok_or_else(closed_socket_error)?;
+    // A length asks for the bytes.
+    if let Some(buflen) = args.get(3).and_then(Object::as_i64) {
+        if !(0..=1024).contains(&buflen) {
+            return Err(value_error("getsockopt buflen out of range"));
         }
-        let mut v: libc::c_int = 0;
-        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-        let rc = unsafe {
-            libc::getsockopt(
-                fd,
-                level,
-                optname,
-                std::ptr::addr_of_mut!(v).cast(),
-                &raw mut len,
-            )
-        };
-        if rc == 0 {
-            return Ok(Object::Int(i64::from(v)));
-        }
-        Err(io_error_to_py(&std::io::Error::last_os_error()))
+        let mut buf = vec![0u8; buflen as usize];
+        let len = raw_getsockopt(fd, level, optname, &mut buf).map_err(|e| io_error_to_py(&e))?;
+        buf.truncate(len);
+        return Ok(Object::new_bytes(buf));
     }
-    // For anything else, return 0 as a safe default.
-    #[cfg(not(unix))]
-    Ok(Object::Int(0))
+    let mut value = [0u8; 4];
+    raw_getsockopt(fd, level, optname, &mut value).map_err(|e| io_error_to_py(&e))?;
+    Ok(Object::Int(i64::from(i32::from_ne_bytes(value))))
 }
 
 fn sock_getsockname(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -3096,7 +2855,7 @@ fn sock_detach(args: &[Object]) -> Result<Object, RuntimeError> {
     remove_state(h);
     inst.dict_cell()
         .borrow_mut()
-        .insert(DictKey(Object::from_static("_handle")), Object::Int(-1));
+        .insert(sock_key(0), Object::Int(-1));
     Ok(Object::Int(fd))
 }
 
@@ -3177,19 +2936,10 @@ fn sock_dup(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = Rc::new(PyInstance::new(cls));
     {
         let mut d = inst.dict_cell().borrow_mut();
-        d.insert(DictKey(Object::from_static("_handle")), Object::Int(handle));
-        d.insert(
-            DictKey(Object::from_static("family")),
-            Object::Int(i64::from(family)),
-        );
-        d.insert(
-            DictKey(Object::from_static("type")),
-            Object::Int(i64::from(kind)),
-        );
-        d.insert(
-            DictKey(Object::from_static("proto")),
-            Object::Int(i64::from(proto)),
-        );
+        d.insert(sock_key(0), Object::Int(handle));
+        d.insert(sock_key(1), Object::Int(i64::from(family)));
+        d.insert(sock_key(2), Object::Int(i64::from(kind)));
+        d.insert(sock_key(3), Object::Int(i64::from(proto)));
     }
     Ok(Object::Instance(inst))
 }
@@ -3235,7 +2985,7 @@ fn sock_makefile(args: &[Object]) -> Result<Object, RuntimeError> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "read",
                 binds_instance: false,
-                call: Box::new(read),
+                call: crate::plain_args::call("read", read),
                 call_kw: None,
             })),
         );
@@ -3244,7 +2994,7 @@ fn sock_makefile(args: &[Object]) -> Result<Object, RuntimeError> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "write",
                 binds_instance: false,
-                call: Box::new(write),
+                call: crate::plain_args::call("write", write),
                 call_kw: None,
             })),
         );
@@ -3253,7 +3003,7 @@ fn sock_makefile(args: &[Object]) -> Result<Object, RuntimeError> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "close",
                 binds_instance: false,
-                call: Box::new(close),
+                call: crate::plain_args::call("close", close),
                 call_kw: None,
             })),
         );
@@ -3335,7 +3085,7 @@ fn install_socket_getset(cls: &Rc<TypeObject>) {
             Object::Builtin(Rc::new(BuiltinFn {
                 name,
                 binds_instance: true,
-                call: Box::new(getter),
+                call: crate::plain_args::call(name, getter),
                 call_kw: None,
             })),
             Object::None,
@@ -3776,7 +3526,10 @@ fn mod_if_indextoname(args: &[Object]) -> Result<Object, RuntimeError> {
         None => {
             return Err(type_error(format!(
                 "'{}' object cannot be interpreted as an integer",
-                arg.map_or("NoneType", |o| o.type_name())
+                arg.map_or_else(
+                    || "NoneType".to_owned(),
+                    crate::object::Object::type_name_owned
+                )
             )))
         }
     };
@@ -4101,6 +3854,12 @@ mod winsock {
             }
         });
     }
+}
+
+/// Start Winsock, for modules that call it without a socket of ours.
+#[cfg(windows)]
+pub(crate) fn start_winsock() {
+    winsock::ensure_started();
 }
 
 /// `gethostbyname_ex(name)` → `(hostname, aliaslist, ipaddrlist)`.
@@ -4810,26 +4569,39 @@ fn default_socketpair_family() -> i32 {
     }
 }
 
+/// A socket type without the flags Linux takes along with it.
+fn plain_sock_type(kind: i32) -> i32 {
+    #[cfg(target_os = "linux")]
+    let kind = kind & !(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC);
+    kind
+}
+
 /// A genuine `socketpair(2)` — the connected AF_UNIX pair that carries
 /// `SCM_RIGHTS` ancillary data for fd passing.
 #[cfg(unix)]
 fn unix_socketpair(family: i32, sock_type: i32, proto: i32) -> Result<Object, RuntimeError> {
     use std::os::unix::io::FromRawFd;
     let mut fds = [0 as libc::c_int; 2];
-    let rc = unsafe { libc::socketpair(family, sock_type, proto, fds.as_mut_ptr()) };
+    // PEP 446: like every descriptor Python creates, the pair is
+    // non-inheritable (InheritanceTest.test_socketpair); on Linux from the
+    // start.
+    #[cfg(target_os = "linux")]
+    let asked = sock_type | libc::SOCK_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let asked = sock_type;
+    let rc = unsafe { libc::socketpair(family, asked, proto, fds.as_mut_ptr()) };
     if rc != 0 {
         return Err(io_error_to_py(&std::io::Error::last_os_error()));
     }
     let make = |fd: libc::c_int| -> Object {
         // SAFETY: `fd` is a fresh, owned descriptor from `socketpair(2)`.
         let sock = unsafe { Socket::from_raw_fd(fd) };
-        // PEP 446: like every descriptor Python creates, the pair is
-        // non-inheritable (InheritanceTest.test_socketpair).
-        let _ = sock.set_cloexec(true);
+        #[cfg(not(target_os = "linux"))]
+        crate::stdlib::os_process::close_on_exec(fd);
         let state = Rc::new(RefCell::new(SocketState {
             inner: Some(sock),
             family,
-            kind: sock_type,
+            kind: plain_sock_type(sock_type),
             proto,
             timeout: None,
             blocking: true,
@@ -4839,7 +4611,7 @@ fn unix_socketpair(family: i32, sock_type: i32, proto: i32) -> Result<Object, Ru
         let inst = Rc::new(PyInstance::new(socket_class()));
         inst.dict_cell()
             .borrow_mut()
-            .insert(DictKey(Object::from_static("_handle")), Object::Int(h));
+            .insert(sock_key(0), Object::Int(h));
         Object::Instance(inst)
     };
     Ok(Object::new_tuple_array([make(fds[0]), make(fds[1])]))
@@ -4877,7 +4649,7 @@ fn inet_socketpair_emulation() -> Result<Object, RuntimeError> {
         let inst = Rc::new(PyInstance::new(cls));
         inst.dict_cell()
             .borrow_mut()
-            .insert(DictKey(Object::from_static("_handle")), Object::Int(h));
+            .insert(sock_key(0), Object::Int(h));
         Object::Instance(inst)
     };
     Ok(Object::new_tuple_array([
@@ -4894,7 +4666,7 @@ fn mod_inet_aton(args: &[Object]) -> Result<Object, RuntimeError> {
     let ip: Ipv4Addr = s
         .parse()
         .map_err(|_| os_error("illegal IP address string passed to inet_aton"))?;
-    Ok(Object::new_bytes(ip.octets().to_vec()))
+    Ok(Object::new_bytes(ip.octets()))
 }
 
 fn mod_inet_ntoa(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -4930,12 +4702,12 @@ fn mod_inet_pton(args: &[Object]) -> Result<Object, RuntimeError> {
         let ip: Ipv4Addr = s
             .parse()
             .map_err(|_| os_error("illegal IP address string passed to inet_pton"))?;
-        Ok(Object::new_bytes(ip.octets().to_vec()))
+        Ok(Object::new_bytes(ip.octets()))
     } else if family == libc_af_inet6() as i32 {
         let ip: Ipv6Addr = s
             .parse()
             .map_err(|_| os_error("illegal IP address string passed to inet_pton"))?;
-        Ok(Object::new_bytes(ip.octets().to_vec()))
+        Ok(Object::new_bytes(ip.octets()))
     } else {
         Err(os_error("inet_pton: unsupported family"))
     }
@@ -4950,7 +4722,13 @@ fn mod_inet_ntop(args: &[Object]) -> Result<Object, RuntimeError> {
     let bytes = match args.get(1) {
         Some(Object::Bytes(b)) => b.to_vec(),
         Some(Object::ByteArray(b)) => b.borrow().clone(),
-        _ => return Err(type_error("inet_ntop: addr must be bytes")),
+        Some(other) => other.as_bytes_view().ok_or_else(|| {
+            type_error(format!(
+                "a bytes-like object is required, not '{}'",
+                other.type_name_owned()
+            ))
+        })?,
+        None => return Err(type_error("inet_ntop: addr must be bytes")),
     };
     if family == libc_af_inet() as i32 && bytes.len() == 4 {
         Ok(Object::from_str(
@@ -5047,105 +4825,58 @@ fn mod_setdefaulttimeout(args: &[Object]) -> Result<Object, RuntimeError> {
 
 #[allow(clippy::unnecessary_wraps)]
 fn libc_af_inet() -> i64 {
-    2
+    const N: i64 = super::socket_constants::number("AF_INET");
+    N
 }
 
-#[cfg(unix)]
 fn libc_af_inet6() -> i64 {
-    30
-}
-
-#[cfg(not(unix))]
-fn libc_af_inet6() -> i64 {
-    23
+    const N: i64 = super::socket_constants::number("AF_INET6");
+    N
 }
 
 fn libc_sock_stream() -> i64 {
-    1
+    const N: i64 = super::socket_constants::number("SOCK_STREAM");
+    N
 }
 
-fn libc_sock_dgram() -> i64 {
-    2
-}
-
-#[cfg(target_os = "macos")]
 fn libc_sol_socket() -> i64 {
-    0xFFFF
+    const N: i64 = super::socket_constants::number("SOL_SOCKET");
+    N
 }
 
-#[cfg(not(target_os = "macos"))]
-fn libc_sol_socket() -> i64 {
-    1
+fn libc_so_type() -> i64 {
+    const N: i64 = super::socket_constants::number("SO_TYPE");
+    N
 }
 
-#[cfg(target_os = "macos")]
 fn libc_so_reuseaddr() -> i64 {
-    0x0004
+    const N: i64 = super::socket_constants::number("SO_REUSEADDR");
+    N
 }
 
-#[cfg(not(target_os = "macos"))]
-fn libc_so_reuseaddr() -> i64 {
-    2
-}
-
-#[cfg(target_os = "macos")]
 fn libc_so_reuseport() -> i64 {
-    0x0200
+    const N: i64 = super::socket_constants::number("SO_REUSEPORT");
+    N
 }
 
-#[cfg(not(target_os = "macos"))]
-fn libc_so_reuseport() -> i64 {
-    15
-}
-
-#[cfg(target_os = "macos")]
 fn libc_so_keepalive() -> i64 {
-    0x0008
+    const N: i64 = super::socket_constants::number("SO_KEEPALIVE");
+    N
 }
 
-#[cfg(not(target_os = "macos"))]
-fn libc_so_keepalive() -> i64 {
-    9
-}
-
-#[cfg(target_os = "macos")]
 fn libc_so_broadcast() -> i64 {
-    0x0020
+    const N: i64 = super::socket_constants::number("SO_BROADCAST");
+    N
 }
 
-#[cfg(not(target_os = "macos"))]
-fn libc_so_broadcast() -> i64 {
-    6
-}
-
-#[cfg(target_os = "macos")]
-fn libc_so_linger() -> i64 {
-    0x1080
-}
-
-#[cfg(not(target_os = "macos"))]
-fn libc_so_linger() -> i64 {
-    13
-}
-
-#[cfg(target_os = "macos")]
 fn libc_so_sndbuf() -> i64 {
-    0x1001
+    const N: i64 = super::socket_constants::number("SO_SNDBUF");
+    N
 }
 
-#[cfg(not(target_os = "macos"))]
-fn libc_so_sndbuf() -> i64 {
-    7
-}
-
-#[cfg(target_os = "macos")]
 fn libc_so_rcvbuf() -> i64 {
-    0x1002
-}
-
-#[cfg(not(target_os = "macos"))]
-fn libc_so_rcvbuf() -> i64 {
-    8
+    const N: i64 = super::socket_constants::number("SO_RCVBUF");
+    N
 }
 
 // Silence "unused import" warnings for items only referenced under

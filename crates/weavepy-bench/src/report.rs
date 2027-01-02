@@ -126,6 +126,23 @@ impl Row {
         }
     }
 
+    /// This A/B row and `other`, a second measurement of the same fixture:
+    /// the faster run of each binary, compared with each other.
+    pub fn best_of(self, other: Row) -> Self {
+        let mut row = self;
+        if other.weavepy.median_ns < row.weavepy.median_ns {
+            row.weavepy = other.weavepy;
+            row.ratio = other.ratio;
+            row.memory_ratio = other.memory_ratio;
+            row.cpython = other.cpython;
+        }
+        let base = match (row.base.take(), other.base) {
+            (Some(a), Some(b)) if b.median_ns < a.median_ns => Some(b),
+            (a, b) => a.or(b),
+        };
+        row.with_base(base)
+    }
+
     /// Attach a merge-base leg (A/B gate mode) and compute
     /// [`Self::base_ratio`].
     #[must_use]
@@ -658,6 +675,31 @@ mod tests {
 
     fn ab_row(name: &str, pr_ns: f64, base_ns: f64) -> Row {
         row(name, pr_ns, Some(100.0)).with_base(Some(runset(base_ns)))
+    }
+
+    #[test]
+    fn ab_retries_compare_each_binarys_best() {
+        let first = ab_row("fib", 140.0, 100.0);
+        assert_eq!(
+            first
+                .clone()
+                .best_of(ab_row("fib", 101.0, 100.0))
+                .base_ratio,
+            Some(1.01)
+        );
+        // A slow run of the base alone clears nothing.
+        assert_eq!(
+            first
+                .clone()
+                .best_of(ab_row("fib", 140.0, 150.0))
+                .base_ratio,
+            Some(1.4)
+        );
+        // Nor does a slowdown that every try shows.
+        assert_eq!(
+            first.best_of(ab_row("fib", 130.0, 100.0)).base_ratio,
+            Some(1.3)
+        );
     }
 
     #[test]

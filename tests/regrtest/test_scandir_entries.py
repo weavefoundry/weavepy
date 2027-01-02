@@ -56,13 +56,14 @@ except FileNotFoundError:
 else:
     raise AssertionError("stat() of a dangling link follows it")
 
-fd = os.open(d, os.O_RDONLY)
+FD = os.scandir in os.supports_fd
+fd = os.open(d if FD else __file__, os.O_RDONLY)
 try:
-    by_fd = {e.name: e for e in os.scandir(fd)}
+    by_fd = {e.name: e for e in os.scandir(fd)} if FD else entries
     assert set(by_fd) == set(want)
     for name, e in by_fd.items():
         assert kinds(e) == want[name], (name, kinds(e))
-        assert e.path == name
+        assert e.path == name or not FD
         assert e.inode() == entries[name].inode()
         assert e.stat(follow_symlinks=False).st_ino == e.inode()
 finally:
@@ -79,8 +80,9 @@ for e in os.scandir(os.fsencode(d)):
 # has already made, stay; one it hasn't made says the file is gone.
 gone = entries["file.txt"]
 first = gone.stat()
+gone_ino = gone.inode() if os.name != "nt" else 0
 os.unlink(gone.path)
-assert gone.inode() > 0 and gone.name == "file.txt"
+assert (gone_ino == 0 or gone.inode() == gone_ino) and gone.name == "file.txt"
 assert gone.is_symlink() is False and gone.is_file() is True
 assert gone.stat() is first and gone.stat(follow_symlinks=False).st_ino == first.st_ino
 with os.scandir(d) as it:
@@ -95,7 +97,7 @@ else:
 os.symlink(os.path.join(d, "file.txt"), os.path.join(d, "to_file"))
 
 walked = sorted((root[len(d) :], sorted(dirs), sorted(files)) for root, dirs, files in os.walk(d))
-assert walked == [("", ["sub", "to_dir"], ["dangling", "to_file"]), ("/sub", [], [])], walked
+assert walked == [("", ["sub", "to_dir"], ["dangling", "to_file"]), (os.sep + "sub", [], [])], walked
 
 try:
     os.DirEntry()

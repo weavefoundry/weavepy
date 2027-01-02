@@ -42,6 +42,8 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         );
         register(&mut d, "encode", b_encode);
         register(&mut d, "decode", b_decode);
+        register(&mut d, "_charmap_text", charmap_text);
+        register(&mut d, "_charmap_bytes", charmap_bytes);
         register(&mut d, "lookup", b_lookup);
         // The error-handler registry lives in the frozen `codecs.py`; these
         // forward to it so `from _codecs import register_error,
@@ -93,6 +95,8 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         );
         register(&mut d, "unicode_escape_encode", b_unicode_escape_encode);
         register(&mut d, "unicode_escape_decode", b_unicode_escape_decode);
+        register(&mut d, "escape_decode", b_escape_decode);
+        register(&mut d, "escape_encode", b_escape_encode);
 
         // RFC 0063 WS6 — Windows-only code-page codecs, exactly the surface
         // CPython's `_codecs` grows on win32 (`encodings/mbcs.py` and
@@ -109,7 +113,8 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
 
         d.insert(
             DictKey(Object::from_static("BOM")),
-            Object::new_bytes(vec![0xEF, 0xBB, 0xBF]),
+            // (UTF-16's, in this machine's byte order.)
+            Object::new_bytes(0xFEFF_u16.to_ne_bytes()),
         );
         d.insert(
             DictKey(Object::from_static("BOM_UTF8")),
@@ -155,7 +160,7 @@ fn register(
     let bf = BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     };
     d.insert(
@@ -199,15 +204,20 @@ fn arg_codec_name(args: &[Object], idx: usize, name: &str) -> Result<String, Run
     }
 }
 
-fn arg_bytes(args: &[Object], idx: usize, name: &str) -> Result<Vec<u8>, RuntimeError> {
+fn arg_bytes<'a>(
+    args: &'a [Object],
+    idx: usize,
+    name: &str,
+) -> Result<std::borrow::Cow<'a, [u8]>, RuntimeError> {
     let _ = name;
     match args.get(idx) {
         // Argument-clinic `Py_buffer` converter wording (`codecs.utf_8_decode("x")`
         // → "a bytes-like object is required, not 'str'").
-        Some(o) => o.as_bytes_view().ok_or_else(|| {
+        // (A `bytes` object's bytes are read where they are.)
+        Some(o) => o.bytes_cow().ok_or_else(|| {
             type_error(format!(
                 "a bytes-like object is required, not '{}'",
-                o.type_name()
+                o.type_name_owned()
             ))
         }),
         None => Err(type_error(format!("{name}() missing argument {}", idx + 1))),
@@ -219,8 +229,145 @@ fn arg_bytes(args: &[Object], idx: usize, name: &str) -> Result<Vec<u8>, Runtime
 fn arg_bytes_or_str_utf8(args: &[Object], idx: usize, name: &str) -> Result<Vec<u8>, RuntimeError> {
     match args.get(idx) {
         Some(Object::Str(s)) => Ok(s.as_bytes().to_vec()),
-        _ => arg_bytes(args, idx, name),
+        _ => arg_bytes(args, idx, name).map(std::borrow::Cow::into_owned),
     }
+}
+
+/// `escape_decode(data, errors=None, /)`: `data` with a bytes literal's
+/// escapes undone (`_PyBytes_DecodeEscape2`), and its length.
+fn b_escape_decode(args: &[Object]) -> Result<Object, RuntimeError> {
+    let data = arg_bytes_or_str_utf8(args, 0, "escape_decode")?;
+    let errors = arg_errors(args, 1);
+    let mut out = Vec::with_capacity(data.len());
+    // The first escape that isn't one, warned of at the end: the byte after
+    // its backslash, or an octal one's value past a byte.
+    let mut invalid: Option<u32> = None;
+    let mut i = 0;
+    while let Some(at) = memchr::memchr(b'\\', &data[i..]) {
+        out.extend_from_slice(&data[i..i + at]);
+        i += at + 1;
+        let Some(&c) = data.get(i) else {
+            return Err(value_error("Trailing \\ in string"));
+        };
+        i += 1;
+        match c {
+            b'\n' => {}
+            b'\\' | b'\'' | b'"' => out.push(c),
+            b'b' => out.push(8),
+            b'f' => out.push(12),
+            b't' => out.push(b'\t'),
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b'v' => out.push(11),
+            b'a' => out.push(7),
+            b'0'..=b'7' => {
+                let mut v = u32::from(c - b'0');
+                for _ in 0..2 {
+                    match data.get(i) {
+                        Some(&d @ b'0'..=b'7') => {
+                            v = (v << 3) + u32::from(d - b'0');
+                            i += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                if v > 0xFF && invalid.is_none() {
+                    invalid = Some(v);
+                }
+                out.push((v & 0xFF) as u8);
+            }
+            b'x' => {
+                let digit = |k: usize| data.get(k).and_then(|&d| char::from(d).to_digit(16));
+                if let (Some(high), Some(low)) = (digit(i), digit(i + 1)) {
+                    out.push(((high << 4) + low) as u8);
+                    i += 2;
+                    continue;
+                }
+                match errors.as_str() {
+                    "strict" => {
+                        return Err(value_error(format!(
+                            "invalid \\x escape at position {}",
+                            i - 2
+                        )))
+                    }
+                    "replace" => out.push(b'?'),
+                    "ignore" => {}
+                    other => {
+                        return Err(value_error(format!(
+                            "decoding error; unknown error handling code: {other}"
+                        )))
+                    }
+                }
+                if digit(i).is_some() {
+                    i += 1;
+                }
+            }
+            _ => {
+                if invalid.is_none() {
+                    invalid = Some(u32::from(c));
+                }
+                out.extend_from_slice(&[b'\\', c]);
+            }
+        }
+    }
+    out.extend_from_slice(&data[i..]);
+    if let Some(v) = invalid {
+        let (shown, kind) = if v > 0xFF {
+            (format!("{v:o}"), "octal escape")
+        } else {
+            (char::from(v as u8).to_string(), "escape")
+        };
+        emit_deprecation(&format!(
+            "b\"\\{shown}\" is an invalid {kind} sequence. \
+             Such sequences will not work in the future. "
+        ))?;
+    }
+    Ok(Object::new_tuple_array([
+        Object::new_bytes(out),
+        Object::Int(data.len() as i64),
+    ]))
+}
+
+/// `escape_encode(data, errors=None, /)`: `data` as a bytes literal's
+/// inside spells it, and its length.
+fn b_escape_encode(args: &[Object]) -> Result<Object, RuntimeError> {
+    let data = match args.first() {
+        Some(Object::Bytes(b)) => b,
+        Some(other) => {
+            return Err(type_error(format!(
+                "escape_encode() argument 1 must be bytes, not {}",
+                other.type_name_owned()
+            )))
+        }
+        None => {
+            return Err(type_error(
+                "escape_encode expected at least 1 argument, got 0",
+            ))
+        }
+    };
+    let mut out = Vec::with_capacity(data.len());
+    for &c in data.iter() {
+        match c {
+            b'\'' | b'\\' => out.extend_from_slice(&[b'\\', c]),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b' '..=b'~' => out.push(c),
+            _ => {
+                let hex = b"0123456789abcdef";
+                out.extend_from_slice(&[
+                    b'\\',
+                    b'x',
+                    hex[usize::from(c >> 4)],
+                    hex[usize::from(c & 15)],
+                ]);
+            }
+        }
+    }
+    Ok(Object::new_tuple_array([
+        Object::new_bytes(out),
+        Object::Int(data.len() as i64),
+    ]))
 }
 
 fn arg_errors(args: &[Object], idx: usize) -> String {
@@ -294,18 +441,55 @@ fn lookup_encoding(name: &str) -> Option<&'static Encoding> {
 
 // ---------- single-byte (charmap) codec tables ----------
 
-/// Decode table (byte → code point, `CHARMAP_UNDEFINED` = unmapped) for a
+/// Change the web's version of a code page, `table`, to Python's: the web's
+/// gives a control character to every byte that Windows leaves undefined,
+/// and takes two parts of ISO 8859 for Windows's extensions of them.
+fn as_cpython_has_it(table: &mut [u32; 256], web: &str, key: &str) {
+    use crate::stdlib::codecs_engine::CHARMAP_UNDEFINED;
+    let undefined: &[u8] = match web {
+        "windows-1250" => b"\x81\x83\x88\x90\x98",
+        "windows-1251" => b"\x98",
+        "windows-1253" => b"\x81\x88\x8a\x8c\x8d\x8e\x8f\x90\x98\x9a\x9c\x9d\x9e\x9f",
+        "windows-1254" if matches!(key, "cp1254" | "1254" | "windows1254") => {
+            b"\x81\x8d\x8e\x8f\x90\x9d\x9e"
+        }
+        "windows-1255" => b"\x81\x8a\x8c\x8d\x8e\x8f\x90\x9a\x9c\x9d\x9e\x9f\xca",
+        "windows-1257" => b"\x81\x83\x88\x8a\x8c\x90\x98\x9a\x9c\x9f",
+        "windows-1258" => b"\x81\x8a\x8d\x8e\x8f\x90\x9a\x9d\x9e",
+        "KOI8-U" => {
+            table[0xAE] = 0x255D;
+            table[0xBE] = 0x256C;
+            b""
+        }
+        _ => b"",
+    };
+    for &b in undefined {
+        table[usize::from(b)] = CHARMAP_UNDEFINED;
+    }
+    let iso = match web {
+        "windows-1254" => undefined.is_empty(),
+        "windows-874" => !matches!(key, "cp874" | "874" | "ms874" | "windows874" | "dos874"),
+        _ => false,
+    };
+    if iso {
+        for (b, slot) in (0x80..).zip(&mut table[0x80..0xA0]) {
+            *slot = b;
+        }
+    }
+}
+
+/// The map (see [`Charmap`](crate::stdlib::codecs_engine::Charmap)) of a
 /// single-byte codec, built lazily from `encoding_rs`'s index and cached
 /// forever. `cp437` (absent from WHATWG) and `cp1252` (whose WHATWG index
 /// wrongly fills CPython's five undefined slots) come from the local
 /// CPython-shaped tables instead.
-fn sbcs_decode_table(encoding: &str) -> Option<&'static [u32; 256]> {
-    use crate::stdlib::codecs_engine::CHARMAP_UNDEFINED;
+fn sbcs_decode_table(encoding: &str) -> Option<&'static crate::stdlib::codecs_engine::Charmap> {
+    use crate::stdlib::codecs_engine::{Charmap, CHARMAP_UNDEFINED};
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
 
     let key = encoding_key(encoding);
-    static CACHE: OnceLock<Mutex<HashMap<String, &'static [u32; 256]>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<String, &'static Charmap>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(t) = cache.lock().unwrap().get(&key) {
         return Some(*t);
@@ -346,9 +530,10 @@ fn sbcs_decode_table(encoding: &str) -> Option<&'static [u32; 256]> {
                     }
                 }
             }
+            as_cpython_has_it(&mut table, enc.name(), &key);
         }
     }
-    let leaked: &'static [u32; 256] = Box::leak(Box::new(table));
+    let leaked: &'static Charmap = Box::leak(Box::new(Charmap::new(table)));
     cache.lock().unwrap().insert(key, leaked);
     Some(leaked)
 }
@@ -972,7 +1157,7 @@ fn decode_via_registry(
     let res = with_interp(|interp| {
         interp.call_object(
             codec,
-            &[Object::new_bytes(bytes.to_vec()), Object::from_str(errors)],
+            &[Object::new_bytes(bytes), Object::from_str(errors)],
             &[],
         )
     });
@@ -1206,52 +1391,27 @@ fn encode_special(s: &str, encoding: &str, errors: &str) -> Result<Option<Vec<u8
             // UTF-8 with a leading BOM (CPython `utf_8_sig`). The stateless
             // codec always prepends the BOM; the BOM-once-per-stream nuance
             // lives in the incremental encoder (frozen `codecs.py`).
-            let mut out = vec![0xEF, 0xBB, 0xBF];
-            out.extend(crate::stdlib::codecs_engine::utf8_encode(&cps(), errors)?);
-            Some(out)
+            // (Without a lone surrogate there is nothing for a handler.)
+            Some([&[0xEF, 0xBB, 0xBF], s.as_bytes()].concat())
         }
         "ascii" => Some(crate::stdlib::codecs_engine::ascii_encode(&cps(), errors)?),
         "latin1" | "iso88591" => Some(crate::stdlib::codecs_engine::latin1_encode(&cps(), errors)?),
-        "utf16" => Some(crate::stdlib::codecs_engine::utf16_encode(
-            &cps(),
-            errors,
-            0,
-        )?),
-        "utf16le" => Some(crate::stdlib::codecs_engine::utf16_encode(
-            &cps(),
-            errors,
-            -1,
-        )?),
-        "utf16be" => Some(crate::stdlib::codecs_engine::utf16_encode(
-            &cps(),
-            errors,
-            1,
-        )?),
-        "utf32" => Some(crate::stdlib::codecs_engine::utf32_encode(
-            &cps(),
-            errors,
-            0,
-        )?),
-        "utf32le" => Some(crate::stdlib::codecs_engine::utf32_encode(
-            &cps(),
-            errors,
-            -1,
-        )?),
-        "utf32be" => Some(crate::stdlib::codecs_engine::utf32_encode(
-            &cps(),
-            errors,
-            1,
-        )?),
+        // (A `str` has no lone surrogate, so nothing for a handler: its
+        // units are written straight from the text.)
+        "utf16" => Some(crate::stdlib::codecs_engine::utf16_encode_str(s, 0)),
+        "utf16le" => Some(crate::stdlib::codecs_engine::utf16_encode_str(s, -1)),
+        "utf16be" => Some(crate::stdlib::codecs_engine::utf16_encode_str(s, 1)),
+        "utf32" => Some(crate::stdlib::codecs_engine::utf32_encode_str(s, 0)),
+        "utf32le" => Some(crate::stdlib::codecs_engine::utf32_encode_str(s, -1)),
+        "utf32be" => Some(crate::stdlib::codecs_engine::utf32_encode_str(s, 1)),
         "rawunicodeescape" => Some(encode_raw_unicode_escape(s)),
         "unicodeescape" => Some(encode_unicode_escape(s)),
         "utf7" => Some(crate::stdlib::codecs_engine::utf7_encode(&cps(), errors)?),
         // Any single-byte codec (iso-8859-*, cp*, koi8-*, mac-*): the
         // charmap engine, so custom error handlers work uniformly.
         _ => match sbcs_decode_table(encoding) {
-            Some(table) => Some(crate::stdlib::codecs_engine::charmap_encode_table(
-                &cps(),
-                errors,
-                table,
+            Some(table) => Some(crate::stdlib::codecs_engine::charmap_encode_str(
+                s, errors, table,
             )?),
             None => None,
         },
@@ -1710,6 +1870,14 @@ fn decode_utf32(bytes: &[u8], explicit_be: Option<bool>) -> Result<String, Runti
 }
 
 fn encoding_key(s: &str) -> String {
+    // The spellings nearly every text stream passes, without a pass per
+    // character.
+    match s {
+        "utf-8" | "utf8" | "UTF-8" | "utf_8" | "UTF8" => return "utf8".to_owned(),
+        "ascii" => return "ascii".to_owned(),
+        "latin-1" | "latin1" => return "latin1".to_owned(),
+        _ => {}
+    }
     let normalised: String = s
         .chars()
         .filter(|c| !c.is_ascii_whitespace() && *c != '-' && *c != '_')
@@ -1892,7 +2060,7 @@ fn decode_ascii(bytes: &[u8], errors: &str) -> Result<String, RuntimeError> {
 }
 
 fn decode_latin1(bytes: &[u8]) -> String {
-    bytes.iter().map(|&b| b as char).collect()
+    crate::object::latin1_string(bytes)
 }
 
 fn handle_decode_error(
@@ -1933,6 +2101,14 @@ fn handle_decode_error(
 
 // ---------- raw_unicode_escape / unicode_escape ----------
 
+/// A backslash, `kind`, and `digits` hexadecimal digits of `cp`.
+fn push_escape(out: &mut Vec<u8>, kind: u8, digits: u32, cp: u32) {
+    out.extend([b'\\', kind]);
+    for at in (0..digits).rev() {
+        out.push(b"0123456789abcdef"[(cp >> (4 * at) & 15) as usize]);
+    }
+}
+
 fn encode_raw_unicode_escape(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
     for c in s.chars() {
@@ -1942,9 +2118,9 @@ fn encode_raw_unicode_escape(s: &str) -> Vec<u8> {
         if cp < 0x100 {
             out.push(cp as u8);
         } else if cp <= 0xFFFF {
-            out.extend_from_slice(format!("\\u{:04x}", cp).as_bytes());
+            push_escape(&mut out, b'u', 4, cp);
         } else {
-            out.extend_from_slice(format!("\\U{:08x}", cp).as_bytes());
+            push_escape(&mut out, b'U', 8, cp);
         }
     }
     out
@@ -1952,7 +2128,17 @@ fn encode_raw_unicode_escape(s: &str) -> Vec<u8> {
 
 fn encode_unicode_escape(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
-    for c in s.chars() {
+    let mut rest = s;
+    loop {
+        // (Text that stands for itself is copied a run at a time.)
+        let plain = rest
+            .bytes()
+            .position(|b| !(0x20..0x7f).contains(&b) || b == b'\\')
+            .unwrap_or(rest.len());
+        out.extend_from_slice(&rest.as_bytes()[..plain]);
+        rest = &rest[plain..];
+        let Some(c) = rest.chars().next() else { break };
+        rest = &rest[c.len_utf8()..];
         match c {
             '\\' => out.extend_from_slice(b"\\\\"),
             '\n' => out.extend_from_slice(b"\\n"),
@@ -1960,24 +2146,83 @@ fn encode_unicode_escape(s: &str) -> Vec<u8> {
             '\t' => out.extend_from_slice(b"\\t"),
             // Quotes stay literal — escaping them is `repr`'s job, not the
             // codec's (CPython `PyUnicode_AsUnicodeEscapeString`).
-            ch if (ch as u32) < 0x20 || ch == '\x7f' => {
-                out.extend_from_slice(format!("\\x{:02x}", ch as u32).as_bytes());
-            }
-            ch if (ch as u32) < 0x80 => {
-                out.push(ch as u8);
-            }
             ch if (ch as u32) <= 0xFF => {
-                out.extend_from_slice(format!("\\x{:02x}", ch as u32).as_bytes());
+                push_escape(&mut out, b'x', 2, ch as u32);
             }
             ch if (ch as u32) <= 0xFFFF => {
-                out.extend_from_slice(format!("\\u{:04x}", ch as u32).as_bytes());
+                push_escape(&mut out, b'u', 4, ch as u32);
             }
             ch => {
-                out.extend_from_slice(format!("\\U{:08x}", ch as u32).as_bytes());
+                push_escape(&mut out, b'U', 8, ch as u32);
             }
         }
     }
     out
+}
+
+/// `_charmap_text(data, table)`: the text of `data` by the decode table
+/// `table` (a `str`, a character a byte), or `None` if a byte has no
+/// character there.
+fn charmap_text(args: &[Object]) -> Result<Object, RuntimeError> {
+    use crate::stdlib::codecs_engine::{Charmap, CHARMAP_UNDEFINED};
+    use std::sync::{Arc, Mutex, PoisonError};
+    // The tables met last, each kept alive so that its address stays its own.
+    static MAPS: Mutex<Vec<(Object, Arc<Charmap>)>> = Mutex::new(Vec::new());
+    let [Object::Bytes(data), key @ Object::Str(table)] = args else {
+        return Ok(Object::None);
+    };
+    let mut maps = MAPS.lock().unwrap_or_else(PoisonError::into_inner);
+    let known = maps
+        .iter()
+        .find(|(k, _)| matches!(k, Object::Str(k) if std::ptr::eq(k.as_ptr(), table.as_ptr())));
+    let map = match known {
+        Some((_, map)) => map.clone(),
+        None => {
+            let mut points = [CHARMAP_UNDEFINED; 256];
+            for (slot, c) in points.iter_mut().zip(table.chars()) {
+                *slot = u32::from(c);
+            }
+            let map = Arc::new(Charmap::new(points));
+            if maps.len() >= 32 {
+                maps.remove(0);
+            }
+            maps.push((key.clone(), map.clone()));
+            map
+        }
+    };
+    drop(maps);
+    Ok(map.text(data).map_or(Object::None, Object::from_str))
+}
+
+/// `_charmap_bytes(text, map)`: the bytes of `text` by the encoding map
+/// `map` (a `dict` from code points to bytes' values), or `None` if a
+/// character has none there, or something else than a byte.
+fn charmap_bytes(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [Object::Str(text), Object::Dict(map)] = args else {
+        return Ok(Object::None);
+    };
+    let map = map.borrow();
+    let mut out = Vec::with_capacity(text.len());
+    // One more than the byte of the first characters.
+    let mut near = [0u16; 256];
+    for c in text.chars() {
+        let cp = u32::from(c);
+        if let Some(b) = near.get(cp as usize).filter(|b| **b != 0) {
+            out.push((b - 1) as u8);
+            continue;
+        }
+        let Some(Object::Int(b)) = map.get(&DictKey(Object::Int(i64::from(cp)))) else {
+            return Ok(Object::None);
+        };
+        let Ok(b) = u8::try_from(*b) else {
+            return Ok(Object::None);
+        };
+        if let Some(slot) = near.get_mut(cp as usize) {
+            *slot = u16::from(b) + 1;
+        }
+        out.push(b);
+    }
+    Ok(Object::new_bytes(out))
 }
 
 // ---------- per-encoding wrapper functions used by the frozen layer ----------
@@ -2052,7 +2297,7 @@ fn arg_text_codepoints(args: &[Object], idx: usize, name: &str) -> Result<Vec<u3
         Some(o) => engine::str_codepoints(o).ok_or_else(|| {
             type_error(format!(
                 "{name}() argument 'str' must be str, not {}",
-                o.type_name()
+                o.type_name_owned()
             ))
         }),
         None => Err(type_error(format!("{name}() missing required argument"))),
@@ -2689,7 +2934,7 @@ mod nt_code_page {
             }
             Some(o) => Err(type_error(format!(
                 "{name}() argument 'code_page' must be int, not {}",
-                o.type_name()
+                o.type_name_owned()
             ))),
             None => Err(type_error(format!("{name}() missing required argument"))),
         }

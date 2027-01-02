@@ -60,8 +60,8 @@ fn extern_c_fn_name(line: &str) -> Option<String> {
 }
 
 /// Names of all `#[no_mangle] extern "C" fn` defined under `src/`,
-/// skipping `#[cfg(...)]`-gated definitions (which may legitimately be
-/// absent on this target).
+/// skipping `#[cfg(...)]`-gated definitions and modules (which may
+/// legitimately be absent on this target).
 fn defined_symbols() -> BTreeSet<String> {
     let mut files = Vec::new();
     collect_rs(&src_dir(), &mut files);
@@ -72,8 +72,23 @@ fn defined_symbols() -> BTreeSet<String> {
         let text = std::fs::read_to_string(&file).expect("read src file");
         let mut no_mangle_at: Option<usize> = None;
         let mut cfg_gated = false;
+        // The last line was a `#[cfg(...)]`; the closing line of the gated
+        // module we are in.
+        let mut cfg_above = false;
+        let mut module_end: Option<String> = None;
         for (i, raw) in text.lines().enumerate() {
+            if let Some(end) = &module_end {
+                if raw == end {
+                    module_end = None;
+                }
+                continue;
+            }
             let line = raw.trim_start();
+            if cfg_above && line.ends_with('{') && line.split(' ').any(|w| w == "mod") {
+                module_end = Some(format!("{}}}", &raw[..raw.len() - line.len()]));
+                continue;
+            }
+            cfg_above = line.starts_with("#[cfg(");
             // A blank line ends an attribute run: `#[no_mangle]` and the
             // signature it decorates are always contiguous.
             if line.is_empty() {
@@ -195,6 +210,35 @@ fn every_no_mangle_export_survives_dead_strip() {
          will segfault a dlopen'd extension that calls it. Root each in \
          `src/force_link_table.rs`:\n  {}\n",
         missing.len(),
+        missing.join("\n  ")
+    );
+}
+
+/// The table names every function itself. (What survives in a binary with a
+/// gap in the table depends on what else refers to the function there, so
+/// this test's own exports can be whole while the release binary's aren't:
+/// `PyNumber_MatrixMultiply` went missing that way, and scipy's `a @ b` in C
+/// jumped to address zero on macOS.)
+#[test]
+fn the_table_names_every_no_mangle_function() {
+    let table = std::fs::read_to_string(src_dir().join("force_link_table.rs"))
+        .expect("read force_link_table.rs");
+    let entries: BTreeSet<&str> = table
+        .lines()
+        .map(str::trim)
+        .filter_map(|line| line.strip_prefix("addr!("))
+        .filter_map(|rest| rest.split(')').next())
+        .filter_map(|path| path.rsplit("::").next())
+        .collect();
+    let defined = defined_symbols();
+    let missing: Vec<&str> = defined
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !entries.contains(name))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "\nnot in `src/force_link_table.rs`:\n  {}\n",
         missing.join("\n  ")
     );
 }

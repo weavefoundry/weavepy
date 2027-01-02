@@ -24,6 +24,7 @@ from codecs import (
     StreamWriter,
 )
 
+import _cjk_runs as _runs
 import _cjk_tables as _t
 from _cjk_common import (
     ErrorsProperty,
@@ -32,6 +33,7 @@ from _cjk_common import (
     MbStreamReaderMixin,
     dec_handle as _dec_handle,
     enc_handle as _enc_handle,
+    kept_after,
 )
 
 _REASON = "illegal multibyte sequence"
@@ -43,7 +45,8 @@ _U24_PAIR = 0xFFFFFE
 
 
 # ---------------------------------------------------------------------------
-# packed-grid access + encode-map reconstruction
+# packed-grid access, and each codec's memo (`_cjk_runs`): the machines below
+# take only the characters that it doesn't have
 # ---------------------------------------------------------------------------
 
 def _cell16(grid, lead, trail):
@@ -62,46 +65,55 @@ def _cell24(grid, lead, trail):
     return None if v == _U24_UNDEF else v
 
 
-_ENC_MAPS = {}
+_MEMOS = {}
+
+# Characters whose encoding depends on the one after them (big5hkscs).
+_ENC_LOOKAHEAD = (0x00CA, 0x00EA)
 
 
-def _enc_map(name):
-    """{codepoint: bytes} — the *lowest (lead, trail)* preimage of the
-    decode grid (the rule `tools/gen_cjk_dbcs_tables.py` diffed against),
-    patched by the probed exceptions dict."""
-    m = _ENC_MAPS.get(name)
-    if m is not None:
-        return m
+def _memo(name):
+    """The codec's memo, filled from its decode grid: a character encodes as
+    the first of its cells (the rule `tools/gen_cjk_dbcs_tables.py` diffed
+    against), patched by the probed exceptions, and a cell decodes unless a
+    rule of the codec's own comes before the grid (see `_codec_spec`)."""
+    h = _MEMOS.get(name)
+    if h is not None:
+        return h
     up = name.upper()
-    grid = getattr(_t, up + "_DEC")
-    cell = 3 if name == "big5hkscs" else 2
-    m = {}
-    idx = 0
-    for li in range(126):
-        for ti in range(191):
-            if cell == 2:
-                v = grid[idx] | (grid[idx + 1] << 8)
-                undef = _U16_UNDEF
-            else:
-                v = grid[idx] | (grid[idx + 1] << 8) | (grid[idx + 2] << 16)
-                undef = _U24_UNDEF
-            idx += cell
-            if v != undef and v != _U24_PAIR and v not in m:
-                m[v] = bytes((0x81 + li, 0x40 + ti))
+    h = _runs.new()
+    _runs.ascii(h, 0, b"")
+    if name == "shift_jis":
+        single, needs2 = _sjis_single, _sjis_needs2
+    elif name == "cp932":
+        single, needs2 = _cp932_single, _always2
+    else:
+        single, needs2 = None, _always2
+    leads = bytes(
+        c for c in range(0x81, 0xFF)
+        if (single is None or single(c) is None) and needs2(c)
+        and not (name == "euc_jp" and c == 0x8F)
+    )
+    _runs.fill_grid(
+        h, getattr(_t, up + "_DEC"), 3 if name == "big5hkscs" else 2, leads
+    )
     ss3 = getattr(_t, up + "_DEC_SS3", None)
     if ss3 is not None:
-        idx = 0
-        for c2 in range(0xA1, 0xFF):
-            for c3 in range(0xA1, 0xFF):
-                v = ss3[idx] | (ss3[idx + 1] << 8)
-                idx += 2
-                if v != _U16_UNDEF and v not in m:
-                    m[v] = bytes((0x8F, c2, c3))
-    m.update(getattr(_t, up + "_ENC_EXC"))
-    for cp in getattr(_t, up + "_ENC_REJECT"):
-        m.pop(cp, None)
-    _ENC_MAPS[name] = m
-    return m
+        _runs.fill_cells(h, ss3, 2, b"\x8f", False)
+    for c, b in getattr(_t, up + "_ENC_EXC").items():
+        _runs.learn_enc(h, 0, c, b, 0)
+    _runs.forget_enc(h, tuple(getattr(_t, up + "_ENC_REJECT")))
+    if single is not None:
+        for b in range(0x80, 0x100):
+            c = single(b)
+            if c is not None:
+                _runs.learn_enc(h, 0, ord(c), bytes((b,)), 0)
+                _runs.learn_dec(h, 0, bytes((b,)), c, 0)
+    if name == "euc_kr":
+        _runs.forget_dec(h, (b"\xa4\xd4",))  # a make-up sequence's start
+    elif name == "big5hkscs":
+        _runs.pairs(h, _ENC_LOOKAHEAD)
+    _MEMOS[name] = h
+    return h
 
 
 # ---------------------------------------------------------------------------
@@ -112,10 +124,19 @@ def _mb_decode(name, data, errors, final, single, needs2, cell2, special=None):
     """Port shape shared by every cjkcodecs DECODER: ASCII passthrough,
     optional single-byte layer, optional multi-byte special form, then the
     2-byte cell lookup. All error spans are 1 byte (the C `return 1`)."""
-    out = []
-    i = 0
+    memo = _memo(name)
+    text, i, _ = _runs.decode(memo, data, 0, 0)
     n = len(data)
-    while i < n:
+    if i >= n:
+        return (text, i)
+    out = [text]
+    while True:
+        if out[-1] == "":
+            out.pop()
+        text, i, _ = _runs.decode(memo, data, i, 0)
+        out.append(text)
+        if i >= n:
+            break
         c = data[i]
         if c < 0x80:
             out.append(chr(c))
@@ -138,6 +159,7 @@ def _mb_decode(name, data, errors, final, single, needs2, cell2, special=None):
                     out.append(rep)
                     continue
                 if kind == "out":
+                    _runs.learn_dec(memo, 0, data[i:i + r[2]], r[1], 0)
                     out.append(r[1])
                     i += r[2]
                     continue
@@ -166,11 +188,27 @@ def _mb_decode(name, data, errors, final, single, needs2, cell2, special=None):
 
 def _mb_encode(name, s, errors, final, enc_char):
     """enc_char(c, c2, final) -> (bytes, chars_consumed), "toofew" or None."""
-    out = bytearray()
+    memo = _memo(name)
     pending = ""
-    i = 0
     n = len(s)
+    i = off = 0
+    r = _runs.encode(memo, s, 0, 0, 0, 0)
+    if r is None:  # lone surrogates: a character at a time
+        memo = None
+        out = bytearray()
+    else:
+        piece, i, _, off = r
+        if i >= n:
+            return (piece, pending)
+        out = bytearray(piece)
+    at = i
     while i < n:
+        if memo is not None and i != at:
+            piece, i, _, off = _runs.encode(memo, s, i, 0, at, off)
+            at = i
+            out += piece
+            if i >= n:
+                break
         c = ord(s[i])
         if c < 0x80:
             out.append(c)
@@ -192,6 +230,8 @@ def _mb_encode(name, s, errors, final, enc_char):
                 out += sub
             i = newpos
             continue
+        if memo is not None and r[1] == 1:
+            _runs.learn_enc(memo, 0, c, r[0], 0)
         out += r[0]
         i += r[1]
     return (bytes(out), pending)
@@ -261,7 +301,7 @@ def _euckr_special(data, i, n):
 
 
 def _euckr_enc_char(c, c2, final):
-    b = _enc_map("euc_kr").get(c)
+    b = _runs.encoded(_memo("euc_kr"), c)
     if b is not None:
         return (b, 1)
     if 0xAC00 <= c <= 0xD7A3:
@@ -313,7 +353,7 @@ def _sjis_needs2(c):
 def _sjis_enc_char(c, c2, final):
     if 0xFF61 <= c <= 0xFF9F:
         return (bytes((c - 0xFEC0,)), 1)
-    b = _enc_map("shift_jis").get(c)
+    b = _runs.encoded(_memo("shift_jis"), c)
     return (b, 1) if b is not None else None
 
 
@@ -338,7 +378,7 @@ def _cp932_enc_char(c, c2, final):
         return (b"\xa0", 1)
     if 0xF8F1 <= c <= 0xF8F3:
         return (bytes((c - 0xF8F1 + 0xFD,)), 1)
-    b = _enc_map("cp932").get(c)
+    b = _runs.encoded(_memo("cp932"), c)
     if b is not None:
         return (b, 1)
     if 0xE000 <= c < 0xE758:
@@ -379,7 +419,7 @@ def _gb18030_special(data, i, n):
 
 
 def _gb18030_enc_char(c, c2, final):
-    b = _enc_map("gb18030").get(c)
+    b = _runs.encoded(_memo("gb18030"), c)
     if b is not None:
         return (b, 1)
     if c >= 0x10000:
@@ -435,7 +475,7 @@ def _hk_enc_char(c, c2, final):
         if c2 in (0x0304, 0x030C):
             return (_HK_PAIRENC[(c, c2)], 2)
         return (b"\x88\x66" if c == 0x00CA else b"\x88\xa7", 1)
-    b = _enc_map("big5hkscs").get(c)
+    b = _runs.encoded(_memo("big5hkscs"), c)
     return (b, 1) if b is not None else None
 
 
@@ -444,10 +484,8 @@ def _hk_enc_char(c, c2, final):
 # ---------------------------------------------------------------------------
 
 def _table_enc_char(name):
-    m = _enc_map(name)
-
-    def enc_char(c, c2, final, _m=m):
-        b = _m.get(c)
+    def enc_char(c, c2, final):
+        b = _runs.encoded(_memo(name), c)
         return (b, 1) if b is not None else None
 
     return enc_char
@@ -542,10 +580,15 @@ def getregentry(name):
             self._flags = 0
 
         def decode(self, input, final=False):
-            data = self._buffer + bytes(input)
-            result, consumed = _mb_decode(
-                name, data, self.errors, final, single, needs2, cell2, special
-            )
+            held = self._buffer
+            data = held + bytes(input)
+            try:
+                result, consumed = _mb_decode(
+                    name, data, self.errors, final, single, needs2, cell2, special
+                )
+            except Exception as e:
+                self._buffer = kept_after(e, held, final)
+                raise
             self._buffer = data[consumed:]
             return result
 

@@ -132,6 +132,30 @@ show(lambda: c(D("a"), D("b")))
 show(lambda: leaf(leaf(D("a"), D("b"), D("c")), D("d"), D("e")))
 '''
 
+# Constructors whose `__init__` only stores some of its parameters (or
+# none), which the compilers build without an `__init__` frame: what the
+# stores leave goes as the frame's locals would, last first.
+CASES["store_only_init"] = r'''
+class Pass:
+    def __init__(self, a, b):
+        pass
+class One:
+    def __init__(self, a, b):
+        self.a = a
+class Last:
+    def __init__(self, a, b, c=None):
+        self.c = c
+class Slots:
+    __slots__ = ("b",)
+    def __init__(self, a, b, c):
+        self.b = b
+show(lambda: Pass(D("a"), D("b")))
+show(lambda: One(D("a"), D("b")))
+show(lambda: Last(D("a"), D("b"), D("c")))
+show(lambda: Last(D("a"), D("b")))
+show(lambda: Slots(D("a"), D("b"), D("c")))
+'''
+
 # A native caller's call of a Python function: the callee's frame is the
 # same, but the path to it isn't.
 CASES["native_callers"] = r'''
@@ -639,6 +663,7 @@ ENVS = [
 EXPECTED = {
     'plain_return': "['d c b a']\n['d c b a']\n['d c a b got']\n['b del d c a']\n['b rebound c a']\n",
     'arguments': "['c b a']\n['c b a']\n['c b a']\n['d c b a']\n['a']\n['b a']\n['c b a']\n['c b a']\n['a']\n['d x c a']\n['b x a']\n['c b a']\n['c b a']\n['c b a']\n['b a']\n['b a']\n['b a']\n['b a']\n['b a']\n['c b a e d']\n",
+    'store_only_init': "['b a']\n['b a']\n['b a c']\n['b a']\n['c a b']\n",
     'native_callers': "['c b a']\n['c b a']\n['c b a']\n",
     'unwinding': "['raised d c b a']\n['raised d c b a y x']\n['caught d c b a y x after']\n['caught after d c b a']\n['finally d c b a']\n['exit b e a']\n['t s caught b a after']\n['t s caught b a after']\n['t s caught b a']\n['b i a']\n",
     'generators': "['d c b a after']\n['d c b a after']\n['d c b a after']\n['d c b a stop after']\n['d c b a after']\n['d c b a after']\n['c b a after']\n['c b a after']\n['caught d c b a after']\n['b a after']\n['b a after']\n['exit c b a after']\n['exit c b a after']\n['s b a after']\n['s b a after']\n['t s b a after']\n['t s b a after']\n['x a after']\n['d c b a y x after']\n['d c b a y x after']\n['d c b a after']\n['d c b a after']\n['d c b a after']\n",

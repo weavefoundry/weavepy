@@ -5,13 +5,16 @@ use crate::value::JitType;
 
 fn function(ops: &[TOp]) -> TFunc {
     TFunc {
+        leaves_in_line: false,
         n_locals: 2,
         local_types: vec![Some(JitType::Int), Some(JitType::Int)],
         livein_locals: vec![0, 1],
+        unset_locals: vec![],
         max_stack: 2,
         entry_block: 0,
         global_guards: vec![],
         range_loops: vec![],
+        tables: Vec::new(),
         list_loops: vec![],
         iter_loops: vec![],
         comp_saved: vec![],
@@ -27,12 +30,15 @@ fn function(ops: &[TOp]) -> TFunc {
         len_spans: vec![],
         method_spans: vec![],
         attr_sites: vec![],
+        buf_slots: vec![],
         method_sites: vec![],
         str_method_sites: vec![],
         str_method_spans: vec![],
         math_guards: vec![],
         math_spans: vec![],
         null_spans: vec![],
+        py_dyn_calls: vec![],
+        leaf_calls: vec![],
         osr_entries: vec![],
         max_call_args: 0,
         ret_lane: Some(JitType::Int),
@@ -388,6 +394,10 @@ fn attribute_chains_keep_the_first_read_deopt_snapshot() {
                 ctor: None,
                 self_ctor: None,
                 slot_member: false,
+                in_line: false,
+                buf: None,
+                var: None,
+                position: None,
             })
             .collect();
         tfunc
@@ -711,6 +721,10 @@ fn cached_attribute_chains_keep_native_fallback_and_exact_exits() {
                 ctor: None,
                 self_ctor: None,
                 slot_member: false,
+                in_line: false,
+                buf: None,
+                var: None,
+                position: None,
             })
             .collect();
         f
@@ -986,6 +1000,10 @@ fn adjacent_scalar_reads_share_only_a_guarded_value() {
                 ctor: None,
                 self_ctor: None,
                 slot_member: false,
+                in_line: false,
+                buf: None,
+                var: None,
+                position: None,
             };
             2
         ];

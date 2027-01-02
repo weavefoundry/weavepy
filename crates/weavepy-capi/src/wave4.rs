@@ -18,6 +18,7 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+pub use crate::units::{PyUnicode_AsUCS4, PyUnicode_AsUCS4Copy};
 use core::ffi::{c_char, c_double, c_int, c_long, c_uint, c_ulong, c_void};
 use std::ptr;
 
@@ -132,6 +133,8 @@ pub unsafe extern "C" fn PyIndex_Check(o: *mut PyObject) -> c_int {
     }
     match unsafe { crate::object::clone_object(o) } {
         Object::Int(_) | Object::Long(_) | Object::Bool(_) => 1,
+        // (`int` has an attribute of the name, and isn't an index.)
+        Object::Type(_) => 0,
         _ => unsafe {
             crate::abstract_::PyObject_HasAttrString(o, b"__index__\0".as_ptr() as *const c_char)
         },
@@ -142,6 +145,9 @@ pub unsafe extern "C" fn PyIndex_Check(o: *mut PyObject) -> c_int {
 pub unsafe extern "C" fn PyIter_Check(o: *mut PyObject) -> c_int {
     if o.is_null() {
         return 0;
+    }
+    if !unsafe { (*(*o).ob_type).tp_iternext }.is_null() {
+        return 1;
     }
     unsafe { crate::abstract_::PyObject_HasAttrString(o, b"__next__\0".as_ptr() as *const c_char) }
 }
@@ -181,12 +187,6 @@ pub unsafe extern "C" fn PySeqIter_New(seq: *mut PyObject) -> *mut PyObject {
 // Sound no-ops (subsystem disabled under WeavePy)
 // ---------------------------------------------------------------------------
 
-/// No pending signals to deliver here; numpy polls this in long loops.
-#[no_mangle]
-pub extern "C" fn PyErr_CheckSignals() -> c_int {
-    0
-}
-
 /// `PyTraceMalloc_Track(domain, ptr, size)` — record a C-allocated block
 /// in the given tracemalloc domain (RFC 0047, wave 5). pandas' khash
 /// allocator tracks every hashtable buffer this way (domain 472) and its
@@ -216,8 +216,7 @@ pub extern "C" fn PyTraceMalloc_Untrack(domain: c_uint, ptr: usize) -> c_int {
 /// per-type caches that such surgery can invalidate: the attribute
 /// resolution version (`TypeObject::attr_version`, guarding specialized
 /// LOAD_ATTR/STORE_ATTR sites), the `__getattribute__`/`__setattr__`
-/// classification, the `__del__` finalizer classification, and the
-/// `_PyType_Lookup` borrowed-pointer memo. Flush them all for the type and
+/// classification, and the `__del__` finalizer classification. Flush them all for the type and
 /// (transitively, where the walk is built in) its subclasses.
 #[no_mangle]
 pub extern "C" fn PyType_Modified(ty: *mut PyObject) {
@@ -229,15 +228,7 @@ pub extern "C" fn PyType_Modified(ty: *mut PyObject) {
         t.invalidate_getattribute_cache();
         t.invalidate_finalizer_cache();
     }
-    crate::wave5::flush_type_lookup_cache();
 }
-
-/// `PyMutex` is uncontended under WeavePy's GIL-serialised execution.
-#[no_mangle]
-pub extern "C" fn PyMutex_Lock(_m: *mut c_void) {}
-
-#[no_mangle]
-pub extern "C" fn PyMutex_Unlock(_m: *mut c_void) {}
 
 /// Weakrefs are cleared by the VM when the referent is collected; the
 /// explicit C hook is a no-op.
@@ -328,7 +319,25 @@ pub unsafe extern "C" fn PyDict_GetItemWithError(
     d: *mut PyObject,
     key: *mut PyObject,
 ) -> *mut PyObject {
-    unsafe { crate::containers::PyDict_GetItem(d, key) }
+    unsafe { crate::containers::dict_item(d, key) }.unwrap_or(ptr::null_mut())
+}
+
+/// `_PyDict_GetItemStringWithError(d, key)`: [`PyDict_GetItemWithError`] by the
+/// text of the key.
+#[no_mangle]
+pub unsafe extern "C" fn _PyDict_GetItemStringWithError(
+    d: *mut PyObject,
+    key: *const c_char,
+) -> *mut PyObject {
+    unsafe {
+        let key = crate::strings::PyUnicode_FromString(key);
+        if key.is_null() {
+            return ptr::null_mut();
+        }
+        let found = PyDict_GetItemWithError(d, key);
+        crate::object::Py_DecRef(key);
+        found
+    }
 }
 
 #[no_mangle]
@@ -337,17 +346,15 @@ pub unsafe extern "C" fn PyDict_GetItemRef(
     key: *mut PyObject,
     result: *mut *mut PyObject,
 ) -> c_int {
-    let v = unsafe { crate::containers::PyDict_GetItem(d, key) };
-    if v.is_null() {
-        if !result.is_null() {
-            unsafe { *result = ptr::null_mut() };
-        }
-        return 0;
-    }
+    let found = unsafe { crate::containers::dict_item_as::<true>(d, key) };
+    let v = found.unwrap_or(ptr::null_mut());
     if !result.is_null() {
-        unsafe { *result = new_ref(v) };
+        unsafe { *result = v };
     }
-    1
+    match found {
+        Some(v) => c_int::from(!v.is_null()),
+        None => -1,
+    }
 }
 
 #[no_mangle]
@@ -388,7 +395,12 @@ pub unsafe extern "C" fn PyDict_SetDefaultRef(
     // treats a `1` as "loop already registered", so the polarity is load-
     // bearing — returning it inverted made every fresh ufunc loop look like
     // a duplicate ("A loop/promoter has already been registered…").
-    let existing = unsafe { crate::containers::PyDict_GetItem(d, key) };
+    let Some(existing) = (unsafe { crate::containers::dict_item(d, key) }) else {
+        if !result.is_null() {
+            unsafe { *result = ptr::null_mut() };
+        }
+        return -1;
+    };
     if !existing.is_null() {
         if !result.is_null() {
             unsafe { *result = new_ref(existing) };
@@ -526,8 +538,18 @@ pub unsafe extern "C" fn _Py_HashDouble(inst: *mut PyObject, v: c_double) -> isi
 
 #[no_mangle]
 pub unsafe extern "C" fn PyLong_FromUnicodeObject(u: *mut PyObject, base: c_int) -> *mut PyObject {
-    let s = unsafe { crate::strings::PyUnicode_AsUTF8(u) };
+    let mut n: isize = 0;
+    let s = unsafe { crate::strings::PyUnicode_AsUTF8AndSize(u, &raw mut n) };
     if s.is_null() {
+        return ptr::null_mut();
+    }
+    // (C's string would end at the first NUL.)
+    let text = unsafe { std::slice::from_raw_parts(s.cast::<u8>(), n as usize) };
+    if text.contains(&0) {
+        crate::errors::set_value_error(format!(
+            "invalid literal for int() with base {base}: {}",
+            weavepy_vm::object::Object::from_str(String::from_utf8_lossy(text)).repr()
+        ));
         return ptr::null_mut();
     }
     unsafe { crate::numbers::PyLong_FromString(s, ptr::null_mut(), base) }
@@ -535,19 +557,24 @@ pub unsafe extern "C" fn PyLong_FromUnicodeObject(u: *mut PyObject, base: c_int)
 
 #[no_mangle]
 pub unsafe extern "C" fn PyFloat_FromString(s: *mut PyObject) -> *mut PyObject {
-    let text = match unsafe { crate::object::clone_object_value(s) } {
+    let value = unsafe { crate::object::clone_object_value(s) };
+    let text = match &value {
         Object::Str(t) => t.to_string(),
-        Object::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
+        Object::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+        Object::ByteArray(b) => String::from_utf8_lossy(&b.borrow()).into_owned(),
         _ => {
             crate::errors::set_type_error("PyFloat_FromString: argument must be string");
             return ptr::null_mut();
         }
     };
-    match text.trim().parse::<f64>() {
+    match weavepy_vm::builtins::parse_float_text(&text) {
         // `PyFloat_FromDouble` gives a NaN a fresh identity tag.
-        Ok(v) => unsafe { crate::numbers::PyFloat_FromDouble(v) },
-        Err(_) => {
-            crate::errors::set_value_error(format!("could not convert string to float: '{text}'"));
+        Some(v) => unsafe { crate::numbers::PyFloat_FromDouble(v) },
+        None => {
+            crate::errors::set_value_error(format!(
+                "could not convert string to float: {}",
+                value.repr()
+            ));
             ptr::null_mut()
         }
     }
@@ -556,67 +583,6 @@ pub unsafe extern "C" fn PyFloat_FromString(s: *mut PyObject) -> *mut PyObject {
 // ---------------------------------------------------------------------------
 // Unicode tail
 // ---------------------------------------------------------------------------
-
-#[no_mangle]
-pub unsafe extern "C" fn PyUnicode_AsUCS4(
-    u: *mut PyObject,
-    buffer: *mut u32,
-    buflen: isize,
-    copy_null: c_int,
-) -> *mut u32 {
-    let text = match unsafe { crate::object::clone_object_value(u) } {
-        Object::Str(t) => t.to_string(),
-        _ => {
-            crate::errors::set_type_error("PyUnicode_AsUCS4: argument must be str");
-            return ptr::null_mut();
-        }
-    };
-    let chars: Vec<u32> = text.chars().map(|c| c as u32).collect();
-    let need = chars.len() + if copy_null != 0 { 1 } else { 0 };
-    if std::env::var_os("WEAVEPY_TRACE_UCS4").is_some() {
-        eprintln!(
-            "[UCS4] AsUCS4({u:p}, buf={buffer:p}, buflen={buflen}, copy_null={copy_null}) value={text:?} nchars={}",
-            chars.len()
-        );
-    }
-    if buflen < need as isize {
-        crate::errors::set_value_error("PyUnicode_AsUCS4: buffer too small");
-        return ptr::null_mut();
-    }
-    unsafe {
-        for (i, &c) in chars.iter().enumerate() {
-            *buffer.add(i) = c;
-        }
-        if copy_null != 0 {
-            *buffer.add(chars.len()) = 0;
-        }
-    }
-    buffer
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn PyUnicode_AsUCS4Copy(u: *mut PyObject) -> *mut u32 {
-    let text = match unsafe { crate::object::clone_object_value(u) } {
-        Object::Str(t) => t.to_string(),
-        _ => {
-            crate::errors::set_type_error("PyUnicode_AsUCS4Copy: argument must be str");
-            return ptr::null_mut();
-        }
-    };
-    let chars: Vec<u32> = text.chars().map(|c| c as u32).collect();
-    let n = chars.len() + 1;
-    let buf = unsafe { crate::memory::PyMem_Malloc(n * 4) } as *mut u32;
-    if buf.is_null() {
-        return ptr::null_mut();
-    }
-    unsafe {
-        for (i, &c) in chars.iter().enumerate() {
-            *buf.add(i) = c;
-        }
-        *buf.add(chars.len()) = 0;
-    }
-    buf
-}
 
 #[no_mangle]
 pub unsafe extern "C" fn PyUnicode_Format(
@@ -878,7 +844,7 @@ pub unsafe extern "C" fn PyObject_AsFileDescriptor(o: *mut PyObject) -> c_int {
     if res.is_null() {
         return -1;
     }
-    let fd = unsafe { crate::numbers::PyLong_AsLong(res) };
+    let fd = unsafe { crate::numbers::as_i64(res) };
     unsafe { crate::object::Py_DecRef(res) };
     fd as c_int
 }
@@ -889,6 +855,20 @@ pub unsafe extern "C" fn PyObject_GetOptionalAttr(
     name: *mut PyObject,
     result: *mut *mut PyObject,
 ) -> c_int {
+    let (found, v) = match unsafe { crate::abstract_::probe_attr_named(obj, name) } {
+        crate::abstract_::Probe::Found(v) => (1, v),
+        crate::abstract_::Probe::Missing => (0, ptr::null_mut()),
+        crate::abstract_::Probe::Raised => (-1, ptr::null_mut()),
+        crate::abstract_::Probe::Unknown => (2, ptr::null_mut()),
+    };
+    if found != 2 {
+        if !result.is_null() {
+            unsafe { *result = v };
+        } else if !v.is_null() {
+            unsafe { crate::object::Py_DecRef(v) };
+        }
+        return found;
+    }
     let v = unsafe { crate::abstract_::PyObject_GetAttr(obj, name) };
     if !v.is_null() {
         if !result.is_null() {
@@ -936,13 +916,15 @@ pub unsafe extern "C" fn PyMethod_New(func: *mut PyObject, self_: *mut PyObject)
         crate::errors::PyErr_BadInternalCall();
         return ptr::null_mut();
     }
-    unsafe {
-        call_module_attr(
-            b"types\0".as_ptr() as *const c_char,
-            b"MethodType\0".as_ptr() as *const c_char,
-            &[func, self_],
+    let bound = unsafe {
+        crate::object::Py_IncRef(func);
+        crate::object::Py_IncRef(self_);
+        weavepy_vm::object::BoundMethod::py_method(
+            crate::object::clone_object(self_),
+            crate::object::clone_object(func),
         )
-    }
+    };
+    crate::methods::mint(weavepy_vm::sync::Rc::new(bound), func, self_)
 }
 
 // ---------------------------------------------------------------------------
@@ -1122,15 +1104,6 @@ pub unsafe extern "C" fn _PyErr_BadInternalCall(_filename: *const c_char, _linen
     unsafe { crate::errors::PyErr_BadInternalCall() };
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn PyErr_SetFromErrno(ty: *mut PyObject) -> *mut PyObject {
-    let err = std::io::Error::last_os_error();
-    let msg = std::ffi::CString::new(err.to_string())
-        .unwrap_or_else(|_| std::ffi::CString::new("OS error").unwrap());
-    unsafe { crate::errors::PyErr_SetString(ty, msg.as_ptr()) };
-    ptr::null_mut()
-}
-
 // ---------------------------------------------------------------------------
 // ContextVar (routed through the `contextvars` module)
 // ---------------------------------------------------------------------------
@@ -1180,12 +1153,154 @@ pub unsafe extern "C" fn PyContextVar_New(
     var
 }
 
+/// What `PyContextVar_Get` answers for a variable while the thread's current
+/// context stays as it is, as an array library's settings are asked for at
+/// every operation: that it has no value there, or that the value is `value`
+/// (a capsule, whose release a program doesn't see).
+#[derive(Clone, Copy)]
+struct UnsetVar {
+    /// The `contextvars_native::generation` it holds for.
+    generation: u64,
+    /// The variable, a reference: nothing else is made at its address. (The
+    /// few that a thread keeps last as long as the program, as a rule.)
+    var: *mut PyObject,
+    /// The variable's own default, a reference too, or null for none.
+    default: *mut PyObject,
+    /// Its value, a reference too, or null for none.
+    value: *mut PyObject,
+}
+
+const UNSET_VARS: usize = 8;
+
+thread_local! {
+    static UNSET: [std::cell::Cell<UnsetVar>; UNSET_VARS] = const {
+        [const {
+            std::cell::Cell::new(UnsetVar {
+                generation: 0,
+                var: ptr::null_mut(),
+                default: ptr::null_mut(),
+                value: ptr::null_mut(),
+            })
+        }; UNSET_VARS]
+    };
+}
+
+/// The two places of [`UNSET`] for the variable `var`.
+#[inline]
+fn unset_places(var: *mut PyObject) -> [usize; 2] {
+    let at = (var as usize >> 4).wrapping_mul(0x9E37_79B9) >> 16 & (UNSET_VARS - 1);
+    [at, at ^ 1]
+}
+
+/// The answer that [`keep_unset`] kept for `var`.
+#[inline]
+fn kept_unset(var: *mut PyObject) -> Option<UnsetVar> {
+    let now = weavepy_vm::stdlib::contextvars_native::generation();
+    UNSET
+        .try_with(|vars| {
+            unset_places(var)
+                .into_iter()
+                .map(|at| vars[at].get())
+                .find(|u| u.var == var && u.generation == now && now != 0)
+        })
+        .ok()
+        .flatten()
+}
+
+/// Remember that `var` has no value now, and `default`, its own or null; or,
+/// if it isn't null, that its value is `value`.
+unsafe fn keep_unset(var: *mut PyObject, default: *mut PyObject, value: *mut PyObject) {
+    let generation = weavepy_vm::stdlib::contextvars_native::generation();
+    let old = UNSET.try_with(|vars| {
+        let places = unset_places(var);
+        // (Its own place, an old answer's, or the first.)
+        let at = places
+            .into_iter()
+            .find(|&at| vars[at].get().var == var)
+            .or_else(|| {
+                places
+                    .into_iter()
+                    .find(|&at| vars[at].get().generation != generation)
+            })
+            .unwrap_or(places[0]);
+        unsafe {
+            crate::object::Py_IncRef(var);
+            crate::object::Py_IncRef(default);
+            crate::object::Py_IncRef(value);
+        }
+        vars[at].replace(UnsetVar {
+            generation,
+            var,
+            default,
+            value,
+        })
+    });
+    if let Ok(old) = old {
+        unsafe {
+            crate::object::Py_DecRef(old.default);
+            crate::object::Py_DecRef(old.value);
+            crate::object::Py_DecRef(old.var);
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn PyContextVar_Get(
     var: *mut PyObject,
     default_value: *mut PyObject,
     value: *mut *mut PyObject,
 ) -> c_int {
+    if var.is_null() {
+        crate::errors::set_type_error("an instance of ContextVar was expected");
+        return -1;
+    }
+    if let Some(unset) = kept_unset(var) {
+        let answer = if !unset.value.is_null() {
+            unset.value
+        } else if default_value.is_null() {
+            unset.default
+        } else {
+            default_value
+        };
+        if !value.is_null() {
+            unsafe {
+                crate::object::Py_IncRef(answer);
+                *value = answer;
+            }
+        }
+        return 0;
+    }
+    let default =
+        (!default_value.is_null()).then(|| unsafe { crate::object::clone_object(default_value) });
+    let asked = unsafe { crate::object::clone_object(var) };
+    let found = weavepy_vm::stdlib::contextvars_native::value_of(&asked, default.as_ref());
+    if let Some(found) = found {
+        let own = default.is_none();
+        let capsule = matches!(found, Some(weavepy_vm::object::Object::Capsule(_)));
+        let found = found.map_or(ptr::null_mut(), crate::object::into_owned);
+        if weavepy_vm::stdlib::contextvars_native::unset(&asked) {
+            // (Its own default is another question than the one asked, if
+            // that came with a default.)
+            let named = if own {
+                None
+            } else {
+                weavepy_vm::stdlib::contextvars_native::value_of(&asked, None).flatten()
+            };
+            let theirs = named.map_or(ptr::null_mut(), crate::object::into_owned);
+            unsafe {
+                keep_unset(var, if own { found } else { theirs }, ptr::null_mut());
+                crate::object::Py_DecRef(theirs);
+            }
+        } else if capsule {
+            unsafe { keep_unset(var, ptr::null_mut(), found) };
+        }
+        if value.is_null() {
+            unsafe { crate::object::Py_DecRef(found) };
+        } else {
+            unsafe { *value = found };
+        }
+        return 0;
+    }
     let getter = unsafe {
         crate::abstract_::PyObject_GetAttrString(var, b"get\0".as_ptr() as *const c_char)
     };
@@ -1223,19 +1338,24 @@ pub unsafe extern "C" fn PyContextVar_Set(
     var: *mut PyObject,
     value: *mut PyObject,
 ) -> *mut PyObject {
-    let setter = unsafe {
-        crate::abstract_::PyObject_GetAttrString(var, b"set\0".as_ptr() as *const c_char)
-    };
-    if setter.is_null() {
-        return ptr::null_mut();
+    let (var, value) = unsafe { (crate::peek::Arg::new(var), crate::peek::Arg::new(value)) };
+    crate::abstract_::hand_result(weavepy_vm::stdlib::contextvars_native::set_for_c(
+        &var, &value,
+    ))
+}
+
+/// `PyContextVar_Reset(var, token)`: the value that `var` had before the
+/// `PyContextVar_Set` that made the token. (NumPy 2.6 calls it.)
+#[no_mangle]
+pub unsafe extern "C" fn PyContextVar_Reset(var: *mut PyObject, token: *mut PyObject) -> c_int {
+    let (var, token) = unsafe { (crate::peek::Arg::new(var), crate::peek::Arg::new(token)) };
+    match weavepy_vm::stdlib::contextvars_native::reset_for_c(&var, &token) {
+        Ok(()) => 0,
+        Err(e) => {
+            crate::module::install_runtime_error(e);
+            -1
+        }
     }
-    let args = unsafe { pack_tuple(&[value]) };
-    let token = unsafe { crate::abstract_::PyObject_CallObject(setter, args) };
-    unsafe {
-        crate::object::Py_DecRef(setter);
-        crate::object::Py_DecRef(args);
-    }
-    token
 }
 
 // ---------------------------------------------------------------------------
@@ -1253,24 +1373,21 @@ pub unsafe extern "C" fn PyContextVar_Set(
 
 #[no_mangle]
 pub unsafe extern "C" fn PyContext_CopyCurrent() -> *mut PyObject {
+    use weavepy_vm::stdlib::contextvars_native::copy_current;
+    if let Some(p) = crate::parked::context() {
+        return p;
+    }
+    if let Ok(ctx) = copy_current() {
+        return crate::object::into_owned(ctx);
+    }
+    // (Nothing has imported the module yet.)
     let module =
         unsafe { crate::module::PyImport_ImportModule(b"contextvars\0".as_ptr() as *const c_char) };
     if module.is_null() {
         return ptr::null_mut();
     }
-    let f = unsafe {
-        crate::abstract_::PyObject_GetAttrString(
-            module,
-            b"copy_context\0".as_ptr() as *const c_char,
-        )
-    };
     unsafe { crate::object::Py_DecRef(module) };
-    if f.is_null() {
-        return ptr::null_mut();
-    }
-    let ctx = unsafe { crate::abstract_::PyObject_CallObject(f, ptr::null_mut()) };
-    unsafe { crate::object::Py_DecRef(f) };
-    ctx
+    crate::abstract_::hand_result(copy_current())
 }
 
 #[no_mangle]
@@ -1292,43 +1409,46 @@ pub unsafe extern "C" fn PyContext_New() -> *mut PyObject {
     ctx
 }
 
-/// Call `contextvars.<helper>(ctx)` — the Python-side halves of
-/// `Context.run` that `_enter_context` / `_exit_context` expose for
-/// this bridge. Returns 0, or -1 with the helper's exception set.
-unsafe fn call_context_helper(helper: &'static [u8], ctx: *mut PyObject) -> c_int {
-    let module =
-        unsafe { crate::module::PyImport_ImportModule(b"contextvars\0".as_ptr() as *const c_char) };
-    if module.is_null() {
-        return -1;
+/// `0`, or `-1` with the error set.
+fn context_switched(done: Option<Result<(), weavepy_vm::RuntimeError>>) -> c_int {
+    match done {
+        Some(Ok(())) => 0,
+        Some(Err(e)) => {
+            crate::module::install_runtime_error(e);
+            -1
+        }
+        None => {
+            crate::errors::set_runtime_error("no active interpreter");
+            -1
+        }
     }
-    let f = unsafe {
-        crate::abstract_::PyObject_GetAttrString(module, helper.as_ptr() as *const c_char)
-    };
-    unsafe { crate::object::Py_DecRef(module) };
-    if f.is_null() {
-        return -1;
-    }
-    let args = unsafe { pack_tuple(&[ctx]) };
-    let res = unsafe { crate::abstract_::PyObject_CallObject(f, args) };
-    unsafe {
-        crate::object::Py_DecRef(f);
-        crate::object::Py_DecRef(args);
-    }
-    if res.is_null() {
-        return -1;
-    }
-    unsafe { crate::object::Py_DecRef(res) };
-    0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn PyContext_Enter(ctx: *mut PyObject) -> c_int {
-    unsafe { call_context_helper(b"_enter_context\0", ctx) }
+    use weavepy_vm::stdlib::contextvars_native::enter_here;
+    if !ctx.is_null() {
+        crate::interp::release_held();
+        if unsafe { crate::peek::instance_of(ctx) }.is_some_and(enter_here) {
+            return 0;
+        }
+    }
+    let ctx = unsafe { crate::peek::Arg::new(ctx) };
+    context_switched(crate::interp::with_interp_mut(|_| {
+        weavepy_vm::stdlib::contextvars_native::enter_for_c(&ctx)
+    }))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn PyContext_Exit(ctx: *mut PyObject) -> c_int {
-    unsafe { call_context_helper(b"_exit_context\0", ctx) }
+    use weavepy_vm::stdlib::contextvars_native::exit_here;
+    if !ctx.is_null() && unsafe { crate::peek::instance_of(ctx) }.is_some_and(exit_here) {
+        return 0;
+    }
+    let ctx = unsafe { crate::peek::Arg::new(ctx) };
+    context_switched(crate::interp::with_interp_mut(|_| {
+        weavepy_vm::stdlib::contextvars_native::exit_for_c(&ctx)
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1466,7 +1586,7 @@ pub unsafe extern "C" fn PyOS_double_to_string(
         }
         match code.to_ascii_lowercase() {
             b'r' => weavepy_vm::object::float_repr(val),
-            c @ (b'e' | b'f' | b'g') => {
+            c @ b'e'..=b'g' => {
                 let fmt = format!("%.{}{}", precision.max(0), c as char);
                 let cfmt = std::ffi::CString::new(fmt).expect("no NUL in float format");
                 let mut buf = [0u8; 128];

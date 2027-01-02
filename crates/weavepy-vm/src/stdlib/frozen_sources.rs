@@ -958,7 +958,7 @@ pub(crate) fn frozen_sources() -> &'static [FrozenSource] {
         FrozenSource {
             name: "html",
             source: include_str!("python/html.py"),
-            is_package: false,
+            is_package: true,
         },
         // `html.parser` + `_markupbase` — verbatim CPython (RFC 0056 WS3):
         // the earlier 134-line regex shim mis-parsed CDATA/declaration/bogus

@@ -270,7 +270,9 @@ static PyType_Spec DType_spec = {
     .name      = "_numpylike.dtype",
     .basicsize = 0,
     .itemsize  = 0,
-    .flags     = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    /* (Its objects keep their C state in an attribute.) */
+    .flags     = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE |
+                 Py_TPFLAGS_MANAGED_DICT,
     .slots     = DType_slots,
 };
 
@@ -1079,7 +1081,9 @@ static PyType_Spec NDArray_spec = {
     .name      = "_numpylike.ndarray",
     .basicsize = 0,
     .itemsize  = 0,
-    .flags     = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    /* (Its objects keep their C state in an attribute.) */
+    .flags     = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE |
+                 Py_TPFLAGS_MANAGED_DICT,
     .slots     = NDArray_slots,
 };
 

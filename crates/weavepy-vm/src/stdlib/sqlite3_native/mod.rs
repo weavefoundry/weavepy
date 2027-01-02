@@ -31,14 +31,15 @@
 //! ## Storage model
 //!
 //! The raw `sqlite3*` / `sqlite3_stmt*` pointers live in process-global
-//! registries keyed by an integer handle stored on the instance dict
+//! registries keyed by an integer handle stored in the instance's slots
 //! (the `socket_mod` / `_asyncio` pattern). Pointers are stored as
 //! `usize` so the state cells stay `Send + Sync`; the GIL serialises
 //! access, and `check_same_thread` (default on) enforces CPython's
 //! thread-affinity error besides. All SQLite calls happen with the GIL
 //! held — user-defined functions and hooks re-enter the VM from inside
 //! `sqlite3_step`, which is only sound because the calling thread still
-//! owns it.
+//! owns it — but for the sleeps of a call that waits for a lock (see
+//! `install_sleep`).
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
@@ -48,7 +49,8 @@ pub mod hooks;
 pub mod row;
 pub mod stmt;
 
-use std::collections::HashMap;
+pub(crate) use cursor::cursor_released;
+pub(crate) use row::{is_row_class, row_entries, row_values};
 
 use rusqlite::ffi;
 
@@ -520,7 +522,7 @@ pub(crate) struct ConnState {
     pub row_factory: Object,
     pub text_factory: Object,
     /// LRU statement cache: SQL text -> raw `sqlite3_stmt*` (as usize).
-    pub stmt_cache: Vec<(String, usize)>,
+    pub stmt_cache: Vec<stmt::Cached>,
     pub cached_statements: usize,
     /// Strong refs to callback payloads (functions, aggregates,
     /// collations, hooks) so their boxes outlive registration.
@@ -533,10 +535,23 @@ impl ConnState {
     }
 }
 
-pub(crate) fn conn_registry() -> &'static parking_lot::Mutex<HashMap<i64, Rc<RefCell<ConnState>>>> {
-    static REG: std::sync::OnceLock<parking_lot::Mutex<HashMap<i64, Rc<RefCell<ConnState>>>>> =
-        std::sync::OnceLock::new();
-    REG.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+/// The native state behind the instances of one of this module's classes,
+/// by the handle each instance holds.
+pub(crate) type Registry<T> = parking_lot::Mutex<crate::fasthash::FxHashMap<i64, Rc<RefCell<T>>>>;
+
+pub(crate) fn conn_registry() -> &'static Registry<ConnState> {
+    static REG: std::sync::OnceLock<Registry<ConnState>> = std::sync::OnceLock::new();
+    REG.get_or_init(Registry::default)
+}
+
+/// The handle `inst` keeps under `key`. (In its slots, which `vars()`
+/// doesn't show and which take no dict.)
+#[inline]
+pub(crate) fn handle_of(inst: &PyInstance, key: &str) -> Option<i64> {
+    match inst.slots.borrow().get(key) {
+        Some(Object::Int(h)) => Some(*h),
+        _ => None,
+    }
 }
 
 pub(crate) fn next_handle() -> i64 {
@@ -552,13 +567,8 @@ pub(crate) fn conn_state_of(obj: &Object) -> Result<Rc<RefCell<ConnState>>, Runt
     let Object::Instance(inst) = obj else {
         return Err(type_error("argument must be a sqlite3.Connection instance"));
     };
-    let handle = inst
-        .dict_cell()
-        .borrow()
-        .get(&DictKey(Object::from_static(HANDLE_KEY)))
-        .cloned();
-    match handle {
-        Some(Object::Int(h)) => conn_registry().lock().get(&h).cloned().ok_or_else(|| {
+    match handle_of(inst, HANDLE_KEY) {
+        Some(h) => conn_registry().lock().get(&h).cloned().ok_or_else(|| {
             raise(
                 programming_error_class(),
                 "Cannot operate on a closed database.",
@@ -596,9 +606,91 @@ pub(crate) fn checked_conn(obj: &Object) -> Result<Rc<RefCell<ConnState>>, Runti
                     ),
                 ));
             }
+        } else if SLEEPING.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            wait_for_db(&s);
         }
     }
     Ok(st)
+}
+
+/// How many threads are asleep inside SQLite, waiting for another
+/// connection's lock with the GIL released (see [`install_sleep`]).
+pub(crate) static SLEEPING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Wait, the GIL released, while another thread is asleep inside a call
+/// on the connection `s`: it holds the connection's mutex and needs the
+/// GIL to go on, so a call made with the GIL held would wait for ever.
+#[cold]
+pub(crate) fn wait_for_db(s: &ConnState) {
+    // SAFETY: a live db handle; its mutex lives as long.
+    let mutex = unsafe { ffi::sqlite3_db_mutex(s.db_ptr()) };
+    loop {
+        if mutex.is_null() {
+            // (A connection of one thread's, met here by another's
+            // finalizer: any sleeper may be in it.)
+            if SLEEPING.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                return;
+            }
+            crate::gil::allow_threads_then(|| {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            });
+            continue;
+        }
+        // SAFETY: as above; the mutex is recursive, and left as taken.
+        let free = unsafe { ffi::sqlite3_mutex_try(mutex) } == ffi::SQLITE_OK;
+        if free {
+            // SAFETY: taken just above.
+            unsafe { ffi::sqlite3_mutex_leave(mutex) };
+            return;
+        }
+        crate::gil::allow_threads_then(|| {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        });
+    }
+}
+
+/// SQLite's own sleep between two tries for a lock another connection
+/// holds, as [`install_sleep`] found it.
+static OS_SLEEP: std::sync::OnceLock<
+    unsafe extern "C" fn(*mut ffi::sqlite3_vfs, std::os::raw::c_int) -> std::os::raw::c_int,
+> = std::sync::OnceLock::new();
+
+/// Have SQLite sleep with the GIL released, once per process. A call that
+/// waits for a lock (up to the connection's `timeout`) held the GIL for
+/// all of the wait, so that when the lock's holder was another thread of
+/// this process it could never let go, and the wait always ran out.
+/// (CPython releases the GIL around every step.)
+pub(crate) fn install_sleep() {
+    unsafe extern "C" fn sleep(
+        vfs: *mut ffi::sqlite3_vfs,
+        micros: std::os::raw::c_int,
+    ) -> std::os::raw::c_int {
+        let Some(os) = OS_SLEEP.get() else {
+            return 0;
+        };
+        SLEEPING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        // SAFETY: the system's own function, over its own VFS.
+        let slept = crate::gil::allow_threads_then(|| unsafe { os(vfs, micros) });
+        SLEEPING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        slept
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: the default VFS is a static of SQLite's that lives as
+        // long as the process, written here before any connection of this
+        // module uses it.
+        unsafe {
+            let vfs = ffi::sqlite3_vfs_find(std::ptr::null());
+            if vfs.is_null() {
+                return;
+            }
+            if let Some(os) = (*vfs).xSleep {
+                if OS_SLEEP.set(os).is_ok() {
+                    (*vfs).xSleep = Some(sleep);
+                }
+            }
+        }
+    });
 }
 
 // ---------------------------------------------------------------
@@ -730,6 +822,19 @@ pub(crate) fn method(
         call: Box::new(body),
         call_kw: None,
     }))
+}
+
+/// [`method`] with a leaf half (see `leaf_builtins::register_fast`).
+pub(crate) fn method_fast(
+    name: &'static str,
+    body: fn(&[Object]) -> Result<Object, RuntimeError>,
+    fast: crate::leaf_builtins::Fast,
+) -> Object {
+    let m = method(name, body);
+    if let Object::Builtin(b) = &m {
+        crate::leaf_builtins::register_fast(b, fast);
+    }
+    m
 }
 
 pub(crate) fn method_kw(

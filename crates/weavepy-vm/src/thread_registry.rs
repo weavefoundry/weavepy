@@ -52,8 +52,9 @@ pub struct ThreadEntry {
     /// uncaught exception).
     pub finished: Arc<RealEvent>,
     /// `JoinHandle<()>`. `None` after the entry has been
-    /// joined; left intact otherwise so a second `join()`
-    /// is a no-op.
+    /// joined, and for a thread run on a pooled OS thread (which
+    /// parks instead of exiting); left intact otherwise so a
+    /// second `join()` is a no-op.
     pub handle: parking_lot::Mutex<Option<JoinHandle<()>>>,
     /// Whether `Thread.start()` has actually called the
     /// target. `False` while the thread is queued but not
@@ -68,13 +69,13 @@ pub struct ThreadEntry {
 }
 
 impl ThreadEntry {
-    pub fn new(native_id: u64, name: String, daemon: bool, handle: JoinHandle<()>) -> Self {
+    pub fn new(native_id: u64, name: String, daemon: bool, handle: Option<JoinHandle<()>>) -> Self {
         Self {
             native_id,
             name,
             daemon: AtomicBool::new(daemon),
             finished: Arc::new(RealEvent::new()),
-            handle: parking_lot::Mutex::new(Some(handle)),
+            handle: parking_lot::Mutex::new(handle),
             started: AtomicBool::new(false),
             join_lock: parking_lot::Mutex::new(None),
         }
@@ -161,6 +162,30 @@ impl ThreadRegistry {
     pub fn unregister(&self, native_id: u64) {
         let mut g = self.entries.write();
         g.remove(&native_id);
+    }
+
+    /// The join handles of `ident`'s thread and of every finished one,
+    /// taken, with the finished entries dropped: nothing reads an entry
+    /// once its thread has finished and been joined (a late `join()` waits
+    /// on the thread handle's own state), and a program that starts
+    /// thousands of threads would otherwise scan them all at every reap.
+    /// Also the number of entries dropped (a thread run on a pooled OS
+    /// thread has no handle).
+    pub fn take_finished_handles(&self, ident: u64) -> (Vec<JoinHandle<()>>, usize) {
+        let mut handles = Vec::new();
+        let mut g = self.entries.write();
+        let before = g.len();
+        g.retain(|_, e| {
+            let finished = !e.is_alive();
+            if finished || e.native_id == ident {
+                if let Some(h) = e.take_handle() {
+                    handles.push(h);
+                }
+            }
+            !finished
+        });
+        let dropped = before - g.len();
+        (handles, dropped)
     }
 
     pub fn get(&self, native_id: u64) -> Option<Arc<ThreadEntry>> {
@@ -252,30 +277,30 @@ impl ThreadRegistry {
     /// thread spawned from another thread, gh test_thread_from_thread).
     /// A newly started worker is registered before its parent's body
     /// returns, so by the time the parent's join completes the child is
-    /// already visible. The loop terminates once a full pass joins
-    /// nothing new — i.e. every non-daemon handle has been taken and
-    /// joined.
+    /// already visible. The loop terminates once a full pass finds no
+    /// non-daemon entry it hasn't waited for (a thread run on a pooled
+    /// OS thread has no handle to join, only its finished event).
     pub fn join_non_daemon(&self) {
+        let mut waited = std::collections::HashSet::new();
         loop {
             let entries: Vec<_> = self
                 .entries
                 .read()
                 .values()
-                .filter(|e| !e.is_daemon())
+                .filter(|e| !e.is_daemon() && !waited.contains(&e.native_id))
                 .cloned()
                 .collect();
-            let mut joined_any = false;
+            if entries.is_empty() {
+                break;
+            }
             for entry in entries {
                 // Wait for the finished event first (cooperative);
                 // then take and join the handle to surface any panic.
                 entry.finished.wait();
                 if let Some(h) = entry.take_handle() {
                     let _ = h.join();
-                    joined_any = true;
                 }
-            }
-            if !joined_any {
-                break;
+                waited.insert(entry.native_id);
             }
         }
     }
@@ -296,7 +321,7 @@ mod tests {
     fn registry_register_unregister() {
         let r = ThreadRegistry::new();
         let h = thread::spawn(|| ());
-        let entry = Arc::new(ThreadEntry::new(123, "t".into(), false, h));
+        let entry = Arc::new(ThreadEntry::new(123, "t".into(), false, Some(h)));
         r.register(entry.clone());
         assert!(r.get(123).is_some());
         r.unregister(123);
@@ -306,7 +331,7 @@ mod tests {
     #[test]
     fn entry_join_completes() {
         let h = thread::spawn(|| ());
-        let entry = Arc::new(ThreadEntry::new(1, "t".into(), false, h));
+        let entry = Arc::new(ThreadEntry::new(1, "t".into(), false, Some(h)));
         let e2 = entry.clone();
         thread::spawn(move || {
             e2.mark_finished();

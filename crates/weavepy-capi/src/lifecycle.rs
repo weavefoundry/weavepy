@@ -132,10 +132,23 @@ pub unsafe extern "C" fn Py_GetBuildInfo() -> *const c_char {
 // The per-thread "do I currently hold the GIL?" flag and the
 // stashed `GilGuard` live in `THREAD_GIL` below.
 
-use weavepy_vm::gil::{current_thread_holds_gil, global_gil, pop_gil_guard, push_gil_guard};
+use weavepy_vm::gil::{current_thread_holds_gil, global_gil_ref, pop_gil_guard, push_gil_guard};
 
 fn currently_holding() -> bool {
     current_thread_holds_gil()
+}
+
+/// Runs `f`, which may wait for other threads, without the GIL if the caller
+/// has it.
+pub(crate) fn without_gil<R>(f: impl FnOnce() -> R) -> R {
+    if !currently_holding() {
+        return f();
+    }
+    // SAFETY: the pair that C calls around what blocks.
+    let state = unsafe { PyEval_SaveThread() };
+    let result = f();
+    unsafe { PyEval_RestoreThread(state) };
+    result
 }
 
 #[no_mangle]
@@ -144,7 +157,7 @@ pub unsafe extern "C" fn PyGILState_Ensure() -> c_int {
         // Already hold it (reentrant); release will be a no-op.
         return 0;
     }
-    push_gil_guard(global_gil().acquire());
+    push_gil_guard(global_gil_ref().acquire());
     1
 }
 
@@ -224,6 +237,7 @@ pub unsafe extern "C" fn PyEval_SaveThread() -> *mut PyThreadState {
     // represent the token as the count of guards we just
     // popped, encoded into the pointer. Anything non-null
     // restores; null means "we weren't holding the GIL".
+    weavepy_vm::gil::before_gil_release();
     let popped = pop_gil_guard();
     if popped.is_some() {
         // Encode "1 guard popped" as a dangling sentinel; the
@@ -239,7 +253,7 @@ pub unsafe extern "C" fn PyEval_RestoreThread(t: *mut PyThreadState) {
     if t.is_null() {
         return;
     }
-    push_gil_guard(global_gil().acquire());
+    push_gil_guard(global_gil_ref().acquire());
 }
 
 #[no_mangle]
@@ -249,12 +263,13 @@ pub unsafe extern "C" fn PyEval_AcquireThread(_state: *mut PyThreadState) {
     // these for sub-interpreter symmetry; we route both through
     // the same global GIL.
     if !currently_holding() {
-        push_gil_guard(global_gil().acquire());
+        push_gil_guard(global_gil_ref().acquire());
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn PyEval_ReleaseThread(_state: *mut PyThreadState) {
     // Paired with `PyEval_AcquireThread`.
+    weavepy_vm::gil::before_gil_release();
     let _ = pop_gil_guard();
 }

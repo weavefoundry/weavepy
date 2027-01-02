@@ -31,6 +31,15 @@ MAXDECPENDING = 8
 STATE_SIZE = 8
 
 
+def kept_after(e, held, final):
+    """The bytes that an incremental decoder still holds after the error `e`:
+    none, but what it held before (`held`) if the text was cut short."""
+    if (final and isinstance(e, UnicodeDecodeError)
+            and e.reason == _REASON_INCOMPLETE):
+        return held
+    return b""
+
+
 def _backslash(ch):
     c = ord(ch)
     if c >= 0x10000:
@@ -231,8 +240,16 @@ class MbStreamReaderMixin:
                 newdata = self.stream.read(size)
             data = self.bytebuffer + newdata
             if data:
+                dec = getattr(self, "_decoder", None)
                 try:
-                    newchars, decodedbytes = self.decode(data, self.errors)
+                    if size < 0 and dec is not None:
+                        # (All there is: a partial sequence at its end is an
+                        # error of this decoding, at its place in it.)
+                        dec.errors = self.errors
+                        newchars = dec.decode(data, True)
+                        decodedbytes = len(data)
+                    else:
+                        newchars, decodedbytes = self.decode(data, self.errors)
                 except UnicodeDecodeError as exc:
                     if not firstline:
                         raise

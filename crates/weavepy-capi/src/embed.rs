@@ -202,6 +202,12 @@ pub fn initialize(config: Option<EmbedConfig>) -> PyStatus {
         ..EmbedConfig::default()
     });
 
+    // The thread that starts the interpreter holds the GIL from here until
+    // it gives it up (`PyEval_SaveThread`, a blocking call) or ends the
+    // interpreter, as in CPython: the Python threads that it starts run
+    // beside it otherwise.
+    std::mem::forget(weavepy_vm::gil::hold_gil());
+
     point_stdlib_home(&config);
     // getpath seeds program_full_path (→ sys.executable) from the
     // configured program name, not the host process's argv[0].
@@ -325,6 +331,9 @@ pub fn finalize() -> c_int {
     *state = State::Finalising;
     drop(state); // atexit callbacks may re-enter capi entry points
 
+    // (Held already, unless another thread than the first ends it.)
+    let gil = weavepy_vm::gil::hold_gil();
+
     let ptr = OWNED.swap(std::ptr::null_mut(), Ordering::SeqCst);
     let mut ok = true;
     if !ptr.is_null() {
@@ -354,6 +363,9 @@ pub fn finalize() -> c_int {
     crate::interp::clear_interpreter();
     weavepy_vm::stdlib_tree::set_program_name_override(None);
     *RUN_CONFIG.lock().unwrap() = None;
+    // The GIL goes with the interpreter, `initialize`'s hold on it too.
+    drop(gil);
+    weavepy_vm::gil::leave_gil();
     *STATE.lock().unwrap() = State::Uninitialised;
     if ok {
         0

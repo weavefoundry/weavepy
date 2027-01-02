@@ -27,6 +27,7 @@ use std::ptr;
 use std::sync::Mutex;
 use weavepy_vm::sync::Rc;
 
+use weavepy_vm::descr_registry::DescrKind;
 use weavepy_vm::object::{BoundMethod, DictData, DictKey, Object};
 use weavepy_vm::types::TypeObject;
 
@@ -244,7 +245,123 @@ pub struct PyTypeObjectBox {
     pub head: PyTypeObject,
     pub owned_name: Vec<u8>,
     /// O(1)-lookup table of slot pointers populated at FromSpec time.
-    pub slot_table: SlotTable,
+    /// (Out of line: a class's block is `type`'s size to C, and a metaclass
+    /// of C's keeps fields of its own past that.)
+    pub slot_table: Box<SlotTable>,
+}
+
+const _: () = assert!(std::mem::size_of::<PyTypeObjectBox>() <= HEAP_TYPE_BYTES);
+
+/// `sizeof(PyHeapTypeObject)`: `type.__basicsize__`.
+pub(crate) const HEAP_TYPE_BYTES: usize = 936;
+
+/// Put `bx`, a class whose metaclass is `meta`, where it stays: in a block as
+/// large as the metaclass says, or one of those it derives from, zeroed past
+/// what `bx` takes.
+fn leak_type(bx: PyTypeObjectBox, meta: &Rc<TypeObject>) -> &'static mut PyTypeObjectBox {
+    let of_meta = meta
+        .mro
+        .borrow()
+        .iter()
+        .filter_map(find_type_ptr)
+        .map(|p| unsafe { (*p).tp_basicsize }.max(0) as usize)
+        .max()
+        .unwrap_or(0);
+    let layout = std::alloc::Layout::from_size_align(of_meta.max(HEAP_TYPE_BYTES), 16)
+        .expect("a class's size");
+    // SAFETY: at least as large as `bx`, and aligned for it.
+    unsafe {
+        let at = std::alloc::alloc_zeroed(layout).cast::<PyTypeObjectBox>();
+        if at.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        at.write(bx);
+        &mut *at
+    }
+}
+
+/// `type.__new__`, C's: the class of the metaclass `mcs` from the name, the
+/// bases, and the dictionary in `args`. (protobuf's metaclass calls it for
+/// each class of messages.)
+unsafe extern "C" fn type_tp_new(
+    mcs: *mut PyTypeObject,
+    args: *mut PyObject,
+    kwds: *mut PyObject,
+) -> *mut PyObject {
+    let (Object::Type(meta), Object::Tuple(items)) = (unsafe {
+        (
+            crate::object::clone_object(mcs.cast()),
+            crate::object::clone_object(args),
+        )
+    }) else {
+        crate::errors::set_type_error("type.__new__(X): X is not a type object");
+        return ptr::null_mut();
+    };
+    let kwargs = unsafe { keyword_pairs(kwds) };
+    let made = crate::interp::ensure_active(|| {
+        crate::interp::with_interp_mut(|interp| interp.type_new_public(meta, &items, &kwargs))
+    });
+    match made {
+        Some(Ok(cls)) => crate::object::into_owned(cls),
+        Some(Err(e)) => {
+            crate::errors::set_pending_from_runtime(e);
+            ptr::null_mut()
+        }
+        None => {
+            crate::errors::set_type_error("type.__new__: no active interpreter");
+            ptr::null_mut()
+        }
+    }
+}
+
+/// See [`weavepy_vm::types::register_ext_sizes`].
+pub(crate) fn sizes_of_ext(t: &Rc<TypeObject>) -> Option<weavepy_vm::types::StructSizes> {
+    let p = find_type_ptr(t)?;
+    // SAFETY: a class's struct isn't freed.
+    let p = unsafe { &*p };
+    Some(weavepy_vm::types::StructSizes {
+        basic: p.tp_basicsize as i64,
+        item: p.tp_itemsize as i64,
+        dict: p.tp_dictoffset as i64,
+        weak: p.tp_weaklistoffset as i64,
+    })
+}
+
+/// Whether `slot`, a `tp_new`, is [`type_tp_new`].
+pub(crate) fn is_type_new(slot: *mut c_void) -> bool {
+    slot == type_tp_new as *mut c_void
+}
+
+/// The `tp_new` that a class of the program's derived from `type` has: that of
+/// the first of its bases with one of C's own, or `type`'s.
+fn metaclass_new(t: &Rc<TypeObject>) -> *mut c_void {
+    let of_base = t
+        .mro
+        .borrow()
+        .iter()
+        .skip(1)
+        .filter_map(find_type_ptr)
+        .map(|p| unsafe { (*p).tp_new })
+        .find(|new| !new.is_null());
+    of_base.unwrap_or(type_tp_new as *mut c_void)
+}
+
+/// The keyword arguments in the dictionary `kwds`, which may be null.
+unsafe fn keyword_pairs(kwds: *mut PyObject) -> Vec<(String, Object)> {
+    if kwds.is_null() {
+        return Vec::new();
+    }
+    match unsafe { crate::object::clone_object(kwds) } {
+        Object::Dict(rc) => rc
+            .borrow()
+            .iter()
+            .filter_map(|(k, v)| match &k.0 {
+                Object::Str(s) => Some((s.to_string(), v.clone())),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Convenience cast.
@@ -465,10 +582,9 @@ pub fn init_static_types() {
     // when the MRO's `complex` entry *is* the builtin one.
     install(&PyComplex_Type, b"complex\0", bt.complex_.clone());
 
-    // The NotImplemented/Ellipsis/Capsule/CFunction/Slice/Method types
-    // don't correspond directly to BuiltinTypes entries; we synthesise
-    // minimal native types so `type(Py_None) is _PyNone_Type` (and
-    // friends) round-trips correctly.
+    // For the types without an entry in BuiltinTypes a minimal native type
+    // is made here. (Those that have one stand for it: `type(x)` in compiled
+    // code is the very class that Python code has under that name.)
     fn install_synth(slot: &StaticType, name: &'static [u8], display: &str) {
         let rc = TypeObject::new_builtin(
             display,
@@ -477,20 +593,20 @@ pub fn init_static_types() {
         .expect("synthetic builtin type must linearise");
         install(slot, name, rc);
     }
-    install_synth(
+    install(
         &_PyNotImplemented_Type,
         b"NotImplementedType\0",
-        "NotImplementedType",
+        bt.not_implemented_type_.clone(),
     );
-    install_synth(&PyEllipsis_Type, b"ellipsis\0", "ellipsis");
+    install(&PyEllipsis_Type, b"ellipsis\0", bt.ellipsis_.clone());
     install_synth(&PyCapsule_Type, b"PyCapsule\0", "PyCapsule");
-    install_synth(&PySlice_Type, b"slice\0", "slice");
-    install_synth(
+    install(&PySlice_Type, b"slice\0", bt.slice_.clone());
+    install(
         &PyCFunction_Type,
         b"builtin_function_or_method\0",
-        "builtin_function_or_method",
+        bt.builtin_function_.clone(),
     );
-    install_synth(&PyMethod_Type, b"method\0", "method");
+    install(&PyMethod_Type, b"method\0", bt.method_.clone());
     // `memoryview` bridges to the VM's *real* builtin class: Cython caches
     // `_memoryview = memoryview` as `&PyMemoryView_Type` and later *calls*
     // it (gevent's `get_memory`), so `type_tp_call` must instantiate a
@@ -500,7 +616,11 @@ pub fn init_static_types() {
     install(&PyMemoryView_Type, b"memoryview\0", bt.memoryview_.clone());
     // RFC 0046 (wave 4): numpy references these by address. Synthetic
     // minimal types are enough for symbol resolution + pointer identity.
-    install_synth(&PyDictProxy_Type, b"mappingproxy\0", "mappingproxy");
+    install(
+        &PyDictProxy_Type,
+        b"mappingproxy\0",
+        bt.mappingproxy_.clone(),
+    );
     install_synth(
         &PyGetSetDescr_Type,
         b"getset_descriptor\0",
@@ -602,7 +722,13 @@ pub fn init_static_types() {
         // metaclasses that chain `PyType_Type.tp_init(...)` off the
         // struct (torch's `THPVariableMetaType_init`).
         (*PyType_Type.as_ptr()).tp_init = type_tp_init as *mut c_void;
+        (*PyType_Type.as_ptr()).tp_new = type_tp_new as *mut c_void;
         (*PyBaseObject_Type.as_ptr()).tp_init = object_tp_init as *mut c_void;
+        // A type in C over a list or a dictionary goes on to the base's
+        // `tp_init` from its own; the rest have `object`'s.
+        for slot in WITH_AN_INIT {
+            (*slot.as_ptr()).tp_init = builtin_tp_init as *mut c_void;
+        }
     }
 
     // RFC 0047 (wave 5): advertise `tp_call` on the callable built-in types.
@@ -671,7 +797,7 @@ pub fn init_static_types() {
     // checks `builtins.type` == `sizeof(PyHeapTypeObject)` = 936, and a
     // zero tripped it). WeavePy stores these objects as managed
     // `PyObjectBox` mirrors, so the field is **reporting-only**: it never
-    // diverts allocation, which is gated by the separate `INLINE_TYPES`
+    // diverts allocation, which is gated by the separate `tyflag::INLINE`
     // registry these are never entered into. The values mirror stock
     // CPython 3.14 (`<type>.__basicsize__` / `.__itemsize__`) byte-for-byte.
     unsafe fn set_size(slot: &StaticType, basicsize: PySsizeT, itemsize: PySsizeT) {
@@ -809,6 +935,45 @@ pub fn init_static_types() {
             if ty.tp_hash.is_null() {
                 ty.tp_hash = synth_tp_hash as *mut c_void;
             }
+            if ty.tp_init.is_null() {
+                ty.tp_init = object_tp_init as *mut c_void;
+            }
+        }
+    }
+    // The containers' `tp_traverse` and `tp_clear`, which the slots of a
+    // class that mypyc compiles over one of them call unasked.
+    for slot in [
+        &PyType_Type,
+        &PyDict_Type,
+        &PyList_Type,
+        &PyTuple_Type,
+        &PySet_Type,
+        &PyFrozenSet_Type,
+        &PyFunction_Type,
+        &PyCFunction_Type,
+        &PyMethod_Type,
+        &PyModule_Type,
+        &PyProperty_Type,
+        &PyClassMethod_Type,
+        &PyStaticMethod_Type,
+        &PyMemoryView_Type,
+        &PyDictProxy_Type,
+        &PySlice_Type,
+        &PyGen_Type,
+        &PyCoro_Type,
+        &PyAsyncGen_Type,
+        &PySeqIter_Type,
+        &PySuper_Type,
+        &PyReversed_Type,
+    ] {
+        unsafe {
+            let ty = &mut *slot.as_ptr();
+            if ty.tp_traverse.is_null() {
+                ty.tp_traverse = crate::gc_bridge::container_traverse as *mut c_void;
+            }
+            if ty.tp_clear.is_null() {
+                ty.tp_clear = crate::gc_bridge::container_clear as *mut c_void;
+            }
         }
     }
     // The static bridges wired above are registry events for the
@@ -870,9 +1035,7 @@ pub fn type_for_object(o: &Object) -> *mut PyTypeObject {
             // `tzinfo` shell. `install_user_type` builds that chain (minting
             // intermediate bases), so use it as the final fallback rather than
             // collapsing every unregistered instance to `object`.
-            find_type_ptr(&cls)
-                .or_else(|| synth_type_for_class(&cls))
-                .unwrap_or_else(|| install_user_type(&cls))
+            struct_of_class(&cls)
         }
         // RFC 0045 (wave 3): capsules round-trip as their retained box in
         // `into_owned`, but report the faithful `PyCapsule_Type` for any
@@ -896,22 +1059,20 @@ pub fn type_for_object(o: &Object) -> *mut PyTypeObject {
         // RFC 0076 WS5: VM code objects wear the faithful `PyCode_Type`
         // (they cross as facades — see `code_obj::facade_for_vm_code`).
         O::Code(_) => crate::code_obj::code_type_ptr(),
-        _ => PyBaseObject_Type.as_ptr(),
+        O::Cell(_) | O::Unbound => PyBaseObject_Type.as_ptr(),
+        // The rest (a file, a namespace, a dictionary's view, ...) have the
+        // type that Python code sees too: `with f:` in compiled code looks
+        // for `__exit__` on `Py_TYPE(f)`.
+        _ => struct_of_class(&weavepy_vm::builtins::class_of(o)),
     }
 }
 
-/// Positive-result cache for [`find_type_ptr`]: `Rc<TypeObject>`
-/// address → resolved `PyTypeObject *`. The linear registry scans
-/// below made this — which runs on *every* instance crossing into C —
-/// O(registered types); under pandas (hundreds of readied/heap types,
-/// millions of crossings) it dominated whole test files. Safe to cache
-/// because a resolved mapping never changes: registered type structs
-/// are immortal, a `bridge` is written once (never re-pointed at a
-/// different class), and the scan order is deterministic. Negative
-/// results are *not* cached — a bridge can be wired lazily after the
-/// type registers (e.g. the datetime shells), so a miss must re-scan.
-static TYPE_PTR_CACHE: Mutex<Option<weavepy_vm::fasthash::FxHashMap<usize, usize>>> =
-    Mutex::new(None);
+/// The struct that stands for `cls`, made if there is none yet.
+fn struct_of_class(cls: &Rc<TypeObject>) -> *mut PyTypeObject {
+    find_type_ptr(cls)
+        .or_else(|| synth_type_for_class(cls))
+        .unwrap_or_else(|| install_user_type(cls))
+}
 
 /// Monotonic stamp of the C-type registry: bumped whenever an event
 /// occurs that could make a previously-unresolvable class resolvable
@@ -929,8 +1090,9 @@ static TYPE_REGISTRY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// `datetime`-named classes are excluded: their resolution runs through
 /// [`crate::datetime_api::faithful_type_for_class`], which mints shells
 /// and wires bridges outside the generation counter's view.
-static NEG_TYPE_PTR_CACHE: Mutex<Option<weavepy_vm::fasthash::FxHashMap<usize, u64>>> =
-    Mutex::new(None);
+static NEG_TYPE_PTR_CACHE: crate::lock::GilMutex<
+    Option<weavepy_vm::fasthash::FxHashMap<usize, u64>>,
+> = crate::lock::GilMutex::new(None);
 
 /// Note a registry event that could change [`find_type_ptr`] results:
 /// invalidate the negative cache and advance the generation.
@@ -947,17 +1109,21 @@ pub(crate) fn bump_type_registry_gen() {
 /// looking for a slot whose bridge matches `t`. Used by
 /// [`type_for_object`]. Linear in the number of registered types
 /// (small static set + however many `PyType_FromSpec` produced),
-/// memoised per class through [`TYPE_PTR_CACHE`] (hits) and
-/// [`NEG_TYPE_PTR_CACHE`] (generation-stamped misses).
+/// so a hit is remembered on the class (`TypeObject::c_type_ptr`) and a
+/// miss in [`NEG_TYPE_PTR_CACHE`]. A hit holds for good: registered type
+/// structs are immortal, and a `bridge` is written once.
+#[inline]
 fn find_type_ptr(t: &Rc<TypeObject>) -> Option<*mut PyTypeObject> {
-    let target = Rc::as_ptr(t);
-    if let Some(p) = TYPE_PTR_CACHE
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().and_then(|m| m.get(&(target as usize)).copied()))
-    {
-        return Some(p as *mut PyTypeObject);
+    let known = t.c_type_ptr.get();
+    if known != 0 {
+        return Some(known as *mut PyTypeObject);
     }
+    find_type_ptr_scan(t)
+}
+
+#[cold]
+fn find_type_ptr_scan(t: &Rc<TypeObject>) -> Option<*mut PyTypeObject> {
+    let target = Rc::as_ptr(t);
     // A miss recorded at the current generation is authoritative — the
     // registry hasn't changed since the last full scan for this class.
     // Safe against address reuse: a class allocated over a dead one's
@@ -976,10 +1142,7 @@ fn find_type_ptr(t: &Rc<TypeObject>) -> Option<*mut PyTypeObject> {
     }
     match find_type_ptr_uncached(t) {
         Some(found) => {
-            if let Ok(mut g) = TYPE_PTR_CACHE.lock() {
-                g.get_or_insert_with(weavepy_vm::fasthash::FxHashMap::default)
-                    .insert(target as usize, found as usize);
-            }
+            t.c_type_ptr.set(found as usize);
             Some(found)
         }
         None => {
@@ -1078,7 +1241,191 @@ static HEAP_TYPES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// O(1) membership companion to [`HEAP_TYPES`] (which stays a `Vec`
 /// for its deterministic scan order). [`is_weavepy_owned_type`] runs on
 /// hot free/crossing paths; a `Vec::contains` scan there was O(types).
-static HEAP_TYPE_SET: Mutex<Option<weavepy_vm::fasthash::FxHashSet<usize>>> = Mutex::new(None);
+static TYPE_FLAGS: crate::ptrset::TypeTable = crate::ptrset::TypeTable::new();
+
+/// What [`TYPE_FLAGS`] records of a type pointer.
+pub(crate) mod tyflag {
+    /// One of [`super::STATIC_TYPE_TABLE`].
+    pub const STATIC: usize = 1;
+    /// A heap type of ours ([`super::HEAP_TYPES`]).
+    pub const HEAP: usize = 2;
+    /// A stock type finalised by `PyType_Ready`; the entry's data is its
+    /// `&'static ReadiedType`.
+    pub const READIED: usize = 4;
+    /// Its instances have an inline `tp_basicsize` body.
+    pub const INLINE: usize = 8;
+    /// Its instances have a list's or a tuple's body.
+    pub const CONTAINER: usize = 16;
+    /// A built-in type whose values cross as faithful mirrors.
+    pub const FAITHFUL: usize = 32;
+    /// [`super::has_native_value_base`] has been asked, and
+    pub const VALUE_BASE_KNOWN: usize = 64;
+    /// said yes.
+    pub const VALUE_BASE: usize = 128;
+    /// [`super::has_container_base`] has been asked, and
+    pub const CONTAINER_BASE_KNOWN: usize = 256;
+    /// said yes.
+    pub const CONTAINER_BASE: usize = 512;
+    /// `PyType_GenericAlloc` has found that an instance is an inline body.
+    pub const ALLOC_INLINE: usize = 1024;
+    /// [`super::builds_itself`] has been asked, and
+    pub const BUILDS_KNOWN: usize = 2048;
+    /// said yes.
+    pub const BUILDS: usize = 4096;
+    /// [`crate::gc_bridge::tracked_when_made`] has been asked, and
+    pub const TRAVERSE_KNOWN: usize = 8192;
+    /// said yes.
+    pub const TRAVERSE: usize = 16384;
+}
+const _: () = assert!(tyflag::TRAVERSE < 1 << 16);
+
+/// Where a type keeps its [`tyflag`] bits for [`known_flags`]: the four
+/// bytes of padding after `tp_version_tag`, which no header names.
+const FLAG_WORD: usize = 388;
+const _: () = assert!(
+    std::mem::offset_of!(PyTypeObject, tp_version_tag) + 4 == FLAG_WORD
+        && std::mem::align_of::<PyTypeObject>() == 8
+);
+
+#[inline(always)]
+fn flag_word<'a>(ty: *mut PyTypeObject) -> &'a std::sync::atomic::AtomicU32 {
+    // SAFETY: `ty` is a type object, which is at least that large, and
+    // aligned for a pointer.
+    #[allow(clippy::cast_ptr_alignment)]
+    unsafe {
+        &*ty.cast::<u8>()
+            .add(FLAG_WORD)
+            .cast::<std::sync::atomic::AtomicU32>()
+    }
+}
+
+/// What the top half of `ty`'s flag word holds when the word is its own: a
+/// struct copied from another type's has the other's, and a new one zero.
+#[inline(always)]
+fn flag_tag(ty: *mut PyTypeObject) -> u32 {
+    (((ty as usize >> 4) as u32) << 16) | (1 << 16)
+}
+
+/// The [`tyflag`] bits of `ty`, the `ob_type` of an object (so a type
+/// object, or null): [`type_flags`]' first half, read from the type itself.
+#[inline]
+pub(crate) fn known_flags(ty: *mut PyTypeObject) -> usize {
+    if ty.is_null() {
+        return 0;
+    }
+    let w = flag_word(ty).load(std::sync::atomic::Ordering::Relaxed);
+    if w & 0xffff_0000 == flag_tag(ty) {
+        (w & 0xffff) as usize
+    } else {
+        type_flags(ty).0
+    }
+}
+
+/// Add `flags` to those of the type `ty`, with its data when one is given:
+/// whether any of them is new.
+fn add_type_flags(ty: *mut PyTypeObject, flags: usize, data: Option<usize>) -> bool {
+    let new = TYPE_FLAGS.add(ty as usize, flags, data);
+    if !ty.is_null() {
+        use std::sync::atomic::Ordering;
+        let word = flag_word(ty);
+        let tag = flag_tag(ty);
+        let all = TYPE_FLAGS.flags(ty as usize) as u32;
+        // (Flags are only ever added, here by several threads at once in a
+        // free-threaded run.)
+        let mut w = word.load(Ordering::Relaxed);
+        loop {
+            let had = if w & 0xffff_0000 == tag {
+                w & 0xffff
+            } else {
+                0
+            };
+            match word.compare_exchange(w, tag | had | all, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(now) => w = now,
+            }
+        }
+    }
+    new
+}
+
+/// Record `flag`, one of [`tyflag`]'s answers, for `ty`.
+pub(crate) fn note_type_flag(ty: *mut PyTypeObject, flag: usize) {
+    add_type_flags(ty, flag, None);
+}
+
+static STATIC_FLAGS_SEEDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cold]
+fn seed_static_flags() {
+    for slot in STATIC_TYPE_TABLE {
+        let p = slot.as_ptr();
+        let mut flags = tyflag::STATIC;
+        if crate::mirror::type_is_faithful(p) {
+            flags |= tyflag::FAITHFUL;
+        }
+        add_type_flags(p, flags, None);
+    }
+    STATIC_FLAGS_SEEDED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether instances of `ty`, an extension's type, are `str`, `bytes`,
+/// `tuple`, `float` or `complex` values: their contents are in the C body, and
+/// the VM takes them from there. Asked of a type that has instances, so its
+/// bases are set.
+#[inline]
+pub(crate) fn has_native_value_base(ty: *mut PyTypeObject) -> bool {
+    let flags = known_flags(ty);
+    if flags & tyflag::VALUE_BASE_KNOWN != 0 {
+        return flags & tyflag::VALUE_BASE != 0;
+    }
+    let yes = [
+        &PyUnicode_Type,
+        &PyBytes_Type,
+        &PyTuple_Type,
+        &PyFloat_Type,
+        &PyComplex_Type,
+    ]
+    .iter()
+    .any(|b| !std::ptr::eq(ty, b.as_ptr()) && unsafe { PyType_IsSubtype(ty, b.as_ptr()) } != 0);
+    let add = tyflag::VALUE_BASE_KNOWN | if yes { tyflag::VALUE_BASE } else { 0 };
+    add_type_flags(ty, add, None);
+    yes
+}
+
+/// Whether instances of `ty` are `float` or `complex` values, whose structs
+/// hold the numbers themselves.
+pub(crate) fn is_number(ty: *mut PyTypeObject) -> bool {
+    [&PyFloat_Type, &PyComplex_Type]
+        .iter()
+        .any(|b| unsafe { PyType_IsSubtype(ty, b.as_ptr()) } != 0)
+}
+
+/// Whether instances of `ty`, whose class is `cls`, are dictionaries, lists
+/// or sets, which hold their contents in a native value of the VM's.
+#[inline]
+pub(crate) fn has_container_base(ty: *mut PyTypeObject, cls: &TypeObject) -> bool {
+    let flags = known_flags(ty);
+    if flags & tyflag::CONTAINER_BASE_KNOWN != 0 {
+        return flags & tyflag::CONTAINER_BASE != 0;
+    }
+    let bt = weavepy_vm::builtin_types::builtin_types();
+    let yes = [&bt.dict_, &bt.list_, &bt.set_]
+        .iter()
+        .any(|b| cls.is_subclass_of(b));
+    let add = tyflag::CONTAINER_BASE_KNOWN | if yes { tyflag::CONTAINER_BASE } else { 0 };
+    add_type_flags(ty, add, None);
+    yes
+}
+
+/// The [`tyflag`] bits of `ty`, and the data of a readied type.
+#[inline]
+pub(crate) fn type_flags(ty: *mut PyTypeObject) -> (usize, usize) {
+    if !STATIC_FLAGS_SEEDED.load(std::sync::atomic::Ordering::Acquire) {
+        seed_static_flags();
+    }
+    TYPE_FLAGS.get(ty as usize)
+}
 
 /// Register a heap-allocated type pointer so subsequent
 /// `Object::Instance` boxes get the extension's declared
@@ -1087,14 +1434,7 @@ pub fn register_heap_type(p: *mut PyTypeObject) {
     if p.is_null() {
         return;
     }
-    let fresh = HEAP_TYPE_SET
-        .lock()
-        .map(|mut g| {
-            g.get_or_insert_with(weavepy_vm::fasthash::FxHashSet::default)
-                .insert(p as usize)
-        })
-        .unwrap_or(false);
-    if fresh {
+    if add_type_flags(p, tyflag::HEAP, None) {
         if let Ok(mut g) = HEAP_TYPES.lock() {
             g.push(p as usize);
         }
@@ -1123,7 +1463,7 @@ pub fn register_heap_type(p: *mut PyTypeObject) {
 unsafe extern "C" fn synth_tp_iter(o: *mut PyObject) -> *mut PyObject {
     unsafe { crate::abstract_::PyObject_GetIter(o) }
 }
-unsafe extern "C" fn synth_tp_iternext(o: *mut PyObject) -> *mut PyObject {
+pub(crate) unsafe extern "C" fn synth_tp_iternext(o: *mut PyObject) -> *mut PyObject {
     // Value-preserving: a `StopIteration(value)` stays pending so compiled
     // yield-from delegation can fetch the result (see `tp_iternext_bridge`).
     unsafe { crate::builtin_slots::tp_iternext_bridge(o) }
@@ -1150,6 +1490,9 @@ unsafe extern "C" fn type_tp_call(
     args: *mut PyObject,
     kwds: *mut PyObject,
 ) -> *mut PyObject {
+    if !args.is_null() && unsafe { builds_itself(ty.cast()) } {
+        return unsafe { build(ty, args, kwds) };
+    }
     crate::interp::ensure_active(|| {
         let cls = unsafe { crate::object::clone_object(ty) };
         let Object::Type(cls) = cls else {
@@ -1164,22 +1507,8 @@ unsafe extern "C" fn type_tp_call(
                 other => vec![other],
             }
         };
-        let kw_pairs: Vec<(String, Object)> = if kwds.is_null() {
-            Vec::new()
-        } else {
-            match unsafe { crate::object::clone_object(kwds) } {
-                Object::Dict(rc) => rc
-                    .borrow()
-                    .iter()
-                    .filter_map(|(k, v)| match &k.0 {
-                        Object::Str(s) => Some((s.to_string(), v.clone())),
-                        _ => None,
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            }
-        };
-        if std::env::var_os("WEAVEPY_TRACE_CALL").is_some() {
+        let kw_pairs = unsafe { keyword_pairs(kwds) };
+        if env_flag!("WEAVEPY_TRACE_CALL") {
             eprintln!(
                 "[TYPE_TP_CALL] cls={} nargs={} nkw={}",
                 cls.name,
@@ -1232,12 +1561,70 @@ unsafe extern "C" fn type_tp_init(
 /// chain-off-the-static pattern on `PyBaseObject_Type.tp_init`. The
 /// excess-argument diagnostics live in the VM's real `__init__`; a
 /// direct C caller chaining here gets the successful no-op.
+// (One function at one address, which slots are compared with: so small a one
+// is otherwise copied into each unit of the crate that names it.)
+#[inline(never)]
 unsafe extern "C" fn object_tp_init(
     _slf: *mut PyObject,
     _args: *mut PyObject,
     _kwds: *mut PyObject,
 ) -> c_int {
     0
+}
+
+/// The built-in types whose `__init__` does something.
+static WITH_AN_INIT: [&StaticType; 9] = [
+    &PyList_Type,
+    &PyDict_Type,
+    &PySet_Type,
+    &PyByteArray_Type,
+    &PyProperty_Type,
+    &PyClassMethod_Type,
+    &PyStaticMethod_Type,
+    &PySuper_Type,
+    &PyModule_Type,
+];
+
+/// `tp_init` of [`WITH_AN_INIT`]: `__init__` of the one that `o` is an
+/// instance of, whatever its own class makes of it.
+unsafe extern "C" fn builtin_tp_init(
+    o: *mut PyObject,
+    args: *mut PyObject,
+    kwds: *mut PyObject,
+) -> c_int {
+    let mut at = unsafe { (*o).ob_type };
+    while !at.is_null() && !WITH_AN_INIT.iter().any(|t| std::ptr::eq(t.as_ptr(), at)) {
+        at = unsafe { (*at).tp_base };
+    }
+    let init = if at.is_null() {
+        None
+    } else {
+        unsafe { bridge_ref(at) }.and_then(|cls| cls.lookup("__init__"))
+    };
+    let Some(init) = init else {
+        crate::errors::set_type_error("descriptor '__init__' requires another type");
+        return -1;
+    };
+    let recv = unsafe { crate::object::clone_object(o) };
+    let mut all = vec![recv];
+    if !args.is_null() {
+        if let Object::Tuple(rest) = unsafe { crate::object::clone_object(args) } {
+            all.extend(rest.iter().cloned());
+        }
+    }
+    let named = unsafe { keyword_pairs(kwds) };
+    let done = crate::interp::with_interp_mut(|interp| interp.call_object(init, &all, &named));
+    match done {
+        Some(Ok(_)) => 0,
+        Some(Err(e)) => {
+            crate::errors::set_pending_from_runtime(e);
+            -1
+        }
+        None => {
+            crate::errors::set_type_error("tp_init: no active interpreter");
+            -1
+        }
+    }
 }
 
 unsafe extern "C" fn synth_tp_repr(o: *mut PyObject) -> *mut PyObject {
@@ -1252,6 +1639,233 @@ unsafe extern "C" fn synth_tp_str(o: *mut PyObject) -> *mut PyObject {
 /// synth bridge → PyObject_Repr → foreign tp_repr` cycle.
 pub(crate) fn is_synth_repr_str_slot(slot: *mut c_void) -> bool {
     slot == synth_tp_repr as *mut c_void || slot == synth_tp_str as *mut c_void
+}
+
+/// Whether a `tp_init` slot does nothing.
+pub(crate) fn is_no_init(slot: *mut c_void) -> bool {
+    slot.is_null() || slot == object_tp_init as *mut c_void
+}
+
+/// Whether C can make an instance of `ty` with the type's own `tp_new` and
+/// `tp_init`, and no class of the VM's to ask (see
+/// [`crate::dunder_shim::builds_itself`]).
+#[inline]
+unsafe fn builds_itself(ty: *mut PyTypeObject) -> bool {
+    let flags = known_flags(ty);
+    if flags & tyflag::BUILDS_KNOWN != 0 {
+        return flags & tyflag::BUILDS != 0;
+    }
+    const NO_INSTANCES: u64 = 1 << 7 | 1 << 20;
+    if flags & (tyflag::HEAP | tyflag::INLINE) == (tyflag::HEAP | tyflag::INLINE) {
+        // A type made from a spec, whose class a program can still change.
+        return unsafe { bridge_ref(ty) }.is_some_and(|class| {
+            class.from_c_spec.get()
+                && unsafe { (*ty).tp_flags } as u64 & NO_INSTANCES == 0
+                && class.built_by_c(|| {
+                    !unsafe { (*ty).tp_new }.is_null()
+                        && unsafe { crate::dunder_shim::builds_itself(ty) }
+                })
+        });
+    }
+    if flags & tyflag::READIED == 0 {
+        return false;
+    }
+    const HEAPTYPE: u64 = 1 << 9;
+    let tp_flags = unsafe { (*ty).tp_flags } as u64;
+    let yes = tp_flags & (HEAPTYPE | NO_INSTANCES) == 0
+        && !unsafe { (*ty).tp_new }.is_null()
+        && unsafe { crate::dunder_shim::builds_itself(ty) };
+    let known = if yes {
+        tyflag::BUILDS_KNOWN | tyflag::BUILDS
+    } else {
+        tyflag::BUILDS_KNOWN
+    };
+    add_type_flags(ty, known, None);
+    yes
+}
+
+/// `ty(*args, **kwds)` for a type that [`builds_itself`], as CPython's
+/// `type_call` does it.
+unsafe fn build(ty: *mut PyObject, args: *mut PyObject, kwds: *mut PyObject) -> *mut PyObject {
+    type NewFunc =
+        unsafe extern "C" fn(*mut PyTypeObject, *mut PyObject, *mut PyObject) -> *mut PyObject;
+    type InitProc = unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut PyObject) -> c_int;
+    let cls = ty.cast::<PyTypeObject>();
+    let new: NewFunc = unsafe { std::mem::transmute((*cls).tp_new) };
+    let made = unsafe { new(cls, args, kwds) };
+    if made.is_null() {
+        return made;
+    }
+    let of = unsafe { (*made).ob_type };
+    let failed = if std::ptr::eq(of, cls) {
+        let init = unsafe { (*cls).tp_init };
+        !is_no_init(init) && {
+            let init: InitProc = unsafe { std::mem::transmute(init) };
+            unsafe { init(made, args, kwds) < 0 }
+        }
+    } else if unsafe { PyType_IsSubtype(of, cls) } != 0 {
+        // (Its `__init__` may be a Python function, unless it's a static type
+        // of the extension's, whose slot then tells.)
+        const HEAPTYPE: u64 = 1 << 9;
+        if known_flags(of) & tyflag::READIED != 0
+            && unsafe { (*of).tp_flags } as u64 & HEAPTYPE == 0
+            && is_no_init(unsafe { (*of).tp_init })
+        {
+            return made;
+        }
+        let init = unsafe { crate::abstract_::PyObject_GetAttrString(made, c"__init__".as_ptr()) };
+        let done = if init.is_null() {
+            init
+        } else {
+            unsafe { crate::abstract_::PyObject_Call(init, args, kwds) }
+        };
+        unsafe {
+            crate::object::Py_DecRef(init);
+            crate::object::Py_DecRef(done);
+        }
+        done.is_null()
+    } else {
+        false
+    };
+    if failed {
+        unsafe { crate::object::Py_DecRef(made) };
+        return ptr::null_mut();
+    }
+    made
+}
+
+/// `callable(args…)` for a class whose call is [`type_tp_call`], which needs
+/// a tuple of them only to take it apart: `None`, with nothing done, for
+/// anything else.
+///
+/// # Safety
+/// `callable` must be live, and `args` point at `n` live pointers.
+pub(crate) unsafe fn call_class(
+    callable: *mut PyObject,
+    args_at: *const *mut PyObject,
+    n: usize,
+) -> Option<*mut PyObject> {
+    let meta = unsafe { (*callable).ob_type };
+    if !std::ptr::eq(meta, PyType_Type.as_ptr())
+        || unsafe { (*meta).tp_call } != type_tp_call as *mut c_void
+    {
+        return None;
+    }
+    if unsafe { builds_itself(callable.cast()) } {
+        let tuple = unsafe {
+            crate::containers::_WeavePy_TuplePackFromArray(n as crate::object::PySsizeT, args_at)
+        };
+        let made = unsafe { build(callable, tuple, ptr::null_mut()) };
+        unsafe {
+            crate::object::Py_DecRef(tuple);
+            crate::vectorcall::sync_sizes(args_at, n);
+        }
+        return Some(made);
+    }
+    let Object::Type(cls) = (unsafe { crate::object::clone_object(callable) }) else {
+        return None;
+    };
+    let args = crate::vectorcall::Args::collect(n, |k| unsafe {
+        let p = *args_at.add(k);
+        if p.is_null() {
+            Object::None
+        } else {
+            crate::object::clone_object(p)
+        }
+    });
+    if cls.flags.is_builtin {
+        let made = crate::interp::with_interp_quietly(|interp| interp.construct_quiet(&cls, &args));
+        if let Some(v) = made.flatten() {
+            return Some(crate::object::into_owned(v));
+        }
+    }
+    let result = crate::interp::ensure_active(|| {
+        crate::interp::with_interp_mut(|interp| interp.instantiate(cls, &args, &[]))
+    })?;
+    // (What ran may have changed the arguments.)
+    unsafe { crate::vectorcall::sync_sizes(args_at, n) };
+    Some(match result {
+        Ok(v) => crate::object::into_owned(v),
+        Err(err) => {
+            crate::errors::set_pending_from_runtime(err);
+            ptr::null_mut()
+        }
+    })
+}
+
+/// Whether `slot` is a function of a built-in type's own struct, or of a class
+/// made in Python: one that asks the interpreter for the answer. An extension's
+/// type can have one (`tp_hash = PyFloat_Type.tp_hash`), where to call it in
+/// place of asking the interpreter would come back to where it was called.
+pub(crate) fn is_builtin_slot(slot: usize) -> bool {
+    static KNOWN: std::sync::OnceLock<Box<[usize]>> = std::sync::OnceLock::new();
+    KNOWN
+        .get_or_init(builtin_slots_of_all)
+        .binary_search(&slot)
+        .is_ok()
+}
+
+#[cold]
+fn builtin_slots_of_all() -> Box<[usize]> {
+    use crate::layout::{PyMappingMethods, PyNumberMethods, PySequenceMethods};
+    unsafe fn words(suite: *mut c_void, bytes: usize, out: &mut Vec<usize>) {
+        if !suite.is_null() {
+            // SAFETY: a suite is a struct of pointers alone.
+            out.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(suite.cast(), bytes / std::mem::size_of::<usize>())
+            });
+        }
+    }
+    let mut all = vec![
+        synth_tp_iter as *const () as usize,
+        synth_tp_iternext as *const () as usize,
+        synth_tp_call as *const () as usize,
+        synth_tp_repr as *const () as usize,
+        synth_tp_str as *const () as usize,
+        synth_tp_hash as *const () as usize,
+        synth_tp_richcompare as *const () as usize,
+        synth_length as *const () as usize,
+        synth_subscript as *const () as usize,
+        synth_ass_subscript as *const () as usize,
+        synth_nb_bool as *const () as usize,
+    ];
+    for ty in STATIC_TYPE_TABLE {
+        // SAFETY: a static, whose slots are set before an extension is loaded.
+        unsafe {
+            let ty = &*ty.as_ptr();
+            all.extend(
+                [
+                    ty.tp_repr,
+                    ty.tp_str,
+                    ty.tp_hash,
+                    ty.tp_call,
+                    ty.tp_iter,
+                    ty.tp_iternext,
+                    ty.tp_richcompare,
+                ]
+                .map(|slot| slot as usize),
+            );
+            words(
+                ty.tp_as_number,
+                std::mem::size_of::<PyNumberMethods>(),
+                &mut all,
+            );
+            words(
+                ty.tp_as_sequence,
+                std::mem::size_of::<PySequenceMethods>(),
+                &mut all,
+            );
+            words(
+                ty.tp_as_mapping,
+                std::mem::size_of::<PyMappingMethods>(),
+                &mut all,
+            );
+        }
+    }
+    all.retain(|&slot| slot != 0);
+    all.sort_unstable();
+    all.dedup();
+    all.into_boxed_slice()
 }
 
 /// True when `slot` is the VM-forwarding call bridge. `PyObject_Call`'s
@@ -1573,6 +2187,9 @@ pub(crate) unsafe extern "C" fn object_generic_hash(o: *mut PyObject) -> crate::
 /// native payload (a faithful C-built subtype body seeds it on first
 /// crossing), and the faithful unicode body itself.
 pub(crate) unsafe extern "C" fn unicode_value_hash(o: *mut PyObject) -> crate::object::PyHashT {
+    if unsafe { crate::direct::is(o) } {
+        return unsafe { crate::abstract_::PyObject_Hash(o) };
+    }
     let norm = |v: i64| {
         if v == -1 {
             -2isize as crate::object::PyHashT
@@ -1608,6 +2225,9 @@ pub(crate) unsafe extern "C" fn unicode_value_hash(o: *mut PyObject) -> crate::o
 /// [`unicode_value_hash`], with the same self-containment requirement
 /// (numpy's `bytes_` inherits it).
 pub(crate) unsafe extern "C" fn bytes_value_hash(o: *mut PyObject) -> crate::object::PyHashT {
+    if unsafe { crate::direct::is(o) } {
+        return unsafe { crate::abstract_::PyObject_Hash(o) };
+    }
     let norm = |v: i64| {
         if v == -1 {
             -2isize as crate::object::PyHashT
@@ -1672,6 +2292,9 @@ unsafe extern "C" fn synth_ass_subscript(
     k: *mut PyObject,
     v: *mut PyObject,
 ) -> c_int {
+    if v.is_null() {
+        return unsafe { crate::abstract_::PyObject_DelItem(o, k) };
+    }
     unsafe { crate::abstract_::PyObject_SetItem(o, k, v) }
 }
 
@@ -1695,65 +2318,29 @@ unsafe extern "C" fn callable_descr_get(
     obj: *mut PyObject,
     _type: *mut PyObject,
 ) -> *mut PyObject {
-    if std::env::var_os("WEAVEPY_TRACE_CTOR").is_some() {
-        let dty = if descr.is_null() {
-            ptr::null_mut()
-        } else {
-            unsafe { (*descr).ob_type }
-        };
-        eprintln!("[DESCRGET] descr={descr:p} descr.ob_type={dty:p} obj={obj:p} type={_type:p}");
-    }
-    let trace = std::env::var_os("WEAVEPY_TRACE_CTOR").is_some();
     if descr.is_null() {
         return ptr::null_mut();
     }
-    // Class access (`Type.method`) yields the descriptor unchanged.
-    if obj.is_null() {
-        unsafe { crate::object::Py_IncRef(descr) };
-        return descr;
-    }
-    if trace {
-        eprintln!("[DESCRGET] step=clone_obj");
-    }
-    let receiver = unsafe { crate::object::clone_object(obj) };
-    if trace {
-        eprintln!(
-            "[DESCRGET] step=clone_obj_done recv={}",
-            receiver.type_name()
-        );
-    }
-    if matches!(receiver, Object::None) {
-        unsafe { crate::object::Py_IncRef(descr) };
-        return descr;
-    }
-    if trace {
-        eprintln!("[DESCRGET] step=clone_descr");
-    }
-    let d = unsafe { crate::object::clone_object(descr) };
-    if trace {
-        eprintln!("[DESCRGET] step=clone_descr_done d={}", d.type_name());
-    }
-    let bind = match &d {
-        Object::Function(_) => true,
-        Object::Builtin(b) => b.binds_instance,
-        _ => false,
-    };
+    let bind = !obj.is_null()
+        && obj != crate::singletons::none_ptr()
+        && match &*unsafe { crate::peek::Arg::new(descr) } {
+            Object::Function(_) => true,
+            Object::Builtin(b) => b.binds_instance,
+            _ => false,
+        };
+    // (Class access, `Type.method`, has the descriptor as it is.)
+    unsafe { crate::object::Py_IncRef(descr) };
     if !bind {
-        unsafe { crate::object::Py_IncRef(descr) };
         return descr;
     }
-    if trace {
-        eprintln!("[DESCRGET] step=make_bound");
-    }
-    let bound = Object::BoundMethod(Rc::new(BoundMethod::new(receiver, d)));
-    if trace {
-        eprintln!("[DESCRGET] step=into_owned");
-    }
-    let r = crate::object::into_owned(bound);
-    if trace {
-        eprintln!("[DESCRGET] step=done r={r:p}");
-    }
-    r
+    let (receiver, d) = unsafe {
+        crate::object::Py_IncRef(obj);
+        (
+            crate::object::clone_object(obj),
+            crate::object::clone_object(descr),
+        )
+    };
+    crate::methods::mint(Rc::new(BoundMethod::new(receiver, d)), descr, obj)
 }
 
 /// `tp_descr_get` for the descriptor statics (`PyClassMethod_Type`,
@@ -2040,6 +2627,9 @@ fn class_has_dunder(cls: &Rc<TypeObject>, name: &str) -> bool {
 /// mirror-minting path built it. Each `synth_*` bridge forwards back into the
 /// VM's dispatch.
 fn synth_protocol_slots(ty: &mut PyTypeObject, cls: &Rc<TypeObject>) {
+    if matches!(cls.lookup("__init__"), Some(Object::Function(_))) {
+        ty.tp_init = synth_tp_init as *mut c_void;
+    }
     if class_has_dunder(cls, "__iter__") {
         ty.tp_iter = synth_tp_iter as *mut c_void;
     }
@@ -2113,6 +2703,12 @@ fn synth_protocol_slots(ty: &mut PyTypeObject, cls: &Rc<TypeObject>) {
             ty.tp_as_sequence = Box::into_raw(Box::new(sm)) as *mut c_void;
         }
     }
+    if class_has_dunder(cls, "__buffer__") {
+        // (`array.array` is written in Python here, without the method.)
+        let gives_back = class_has_dunder(cls, "__release_buffer__")
+            || cls.mro.borrow().iter().any(|t| t.name == "array");
+        ty.tp_as_buffer = crate::buffer::own_procs(gives_back);
+    }
     // Number suite — CPython's `fixup_slot_dispatchers` wires class-dict
     // numeric dunders into `tp_as_number` `slot_nb_*` trampolines; without
     // them a slot-protocol dispatch (`binary_op1` with a foreign partner,
@@ -2125,79 +2721,304 @@ fn synth_protocol_slots(ty: &mut PyTypeObject, cls: &Rc<TypeObject>) {
     {
         let mut nb: crate::layout::PyNumberMethods = unsafe { std::mem::zeroed() };
         let mut any = false;
-        macro_rules! wire {
-            ($field:ident, $tramp:ident, $($d:literal),+) => {
-                if $(class_has_dunder(cls, $d))||+ {
-                    nb.$field = $tramp as *mut c_void;
-                    any = true;
-                }
-            };
-        }
-        wire!(nb_add, synth_nb_add, "__add__", "__radd__");
-        wire!(nb_subtract, synth_nb_subtract, "__sub__", "__rsub__");
-        wire!(nb_multiply, synth_nb_multiply, "__mul__", "__rmul__");
-        wire!(nb_remainder, synth_nb_remainder, "__mod__", "__rmod__");
-        wire!(nb_divmod, synth_nb_divmod, "__divmod__", "__rdivmod__");
-        wire!(nb_power, synth_nb_power, "__pow__", "__rpow__");
-        wire!(nb_lshift, synth_nb_lshift, "__lshift__", "__rlshift__");
-        wire!(nb_rshift, synth_nb_rshift, "__rshift__", "__rrshift__");
-        wire!(nb_and, synth_nb_and, "__and__", "__rand__");
-        wire!(nb_xor, synth_nb_xor, "__xor__", "__rxor__");
-        wire!(nb_or, synth_nb_or, "__or__", "__ror__");
-        wire!(
-            nb_floor_divide,
-            synth_nb_floor_divide,
-            "__floordiv__",
-            "__rfloordiv__"
-        );
-        wire!(
-            nb_true_divide,
-            synth_nb_true_divide,
-            "__truediv__",
-            "__rtruediv__"
-        );
-        wire!(
-            nb_matrix_multiply,
-            synth_nb_matrix_multiply,
-            "__matmul__",
-            "__rmatmul__"
-        );
-        wire!(nb_inplace_add, synth_nb_inplace_add, "__iadd__");
-        wire!(nb_inplace_subtract, synth_nb_inplace_subtract, "__isub__");
-        wire!(nb_inplace_multiply, synth_nb_inplace_multiply, "__imul__");
-        wire!(nb_inplace_remainder, synth_nb_inplace_remainder, "__imod__");
-        wire!(nb_inplace_lshift, synth_nb_inplace_lshift, "__ilshift__");
-        wire!(nb_inplace_rshift, synth_nb_inplace_rshift, "__irshift__");
-        wire!(nb_inplace_and, synth_nb_inplace_and, "__iand__");
-        wire!(nb_inplace_xor, synth_nb_inplace_xor, "__ixor__");
-        wire!(nb_inplace_or, synth_nb_inplace_or, "__ior__");
-        wire!(
-            nb_inplace_floor_divide,
-            synth_nb_inplace_floor_divide,
-            "__ifloordiv__"
-        );
-        wire!(
-            nb_inplace_true_divide,
-            synth_nb_inplace_true_divide,
-            "__itruediv__"
-        );
-        wire!(
-            nb_inplace_matrix_multiply,
-            synth_nb_inplace_matrix_multiply,
-            "__imatmul__"
-        );
-        wire!(nb_negative, synth_nb_negative, "__neg__");
-        wire!(nb_positive, synth_nb_positive, "__pos__");
-        wire!(nb_absolute, synth_nb_absolute, "__abs__");
-        wire!(nb_invert, synth_nb_invert, "__invert__");
-        wire!(nb_int, synth_nb_int, "__int__");
-        wire!(nb_float, synth_nb_float, "__float__");
-        wire!(nb_index, synth_nb_index, "__index__");
-        wire!(nb_bool, synth_nb_bool, "__bool__");
+        each_number_slot(|at, bridge, names| {
+            if names.iter().any(|n| class_has_dunder(cls, n)) {
+                let word = std::ptr::from_mut(&mut nb).cast::<*mut c_void>();
+                // SAFETY: `at` is the place of one of the suite's words.
+                unsafe { *word.byte_add(at) = bridge };
+                any = true;
+            }
+        });
         if any {
             ty.tp_as_number = Box::into_raw(Box::new(nb)) as *mut c_void;
         }
     }
+}
+
+/// Every word of a number suite that a class made in Python can fill: its
+/// place, the function that asks the class, and the special methods that
+/// function calls.
+fn each_number_slot(mut f: impl FnMut(usize, *mut c_void, &'static [&'static str])) {
+    macro_rules! each {
+        ($($field:ident, $bridge:ident, $($name:literal)+;)+) => {
+            $(f(
+                std::mem::offset_of!(crate::layout::PyNumberMethods, $field),
+                $bridge as *mut c_void,
+                &[$($name),+],
+            );)+
+        };
+    }
+    each! {
+        nb_add, synth_nb_add, "__add__" "__radd__";
+        nb_subtract, synth_nb_subtract, "__sub__" "__rsub__";
+        nb_multiply, synth_nb_multiply, "__mul__" "__rmul__";
+        nb_remainder, synth_nb_remainder, "__mod__" "__rmod__";
+        nb_divmod, synth_nb_divmod, "__divmod__" "__rdivmod__";
+        nb_power, synth_nb_power, "__pow__" "__rpow__";
+        nb_lshift, synth_nb_lshift, "__lshift__" "__rlshift__";
+        nb_rshift, synth_nb_rshift, "__rshift__" "__rrshift__";
+        nb_and, synth_nb_and, "__and__" "__rand__";
+        nb_xor, synth_nb_xor, "__xor__" "__rxor__";
+        nb_or, synth_nb_or, "__or__" "__ror__";
+        nb_floor_divide, synth_nb_floor_divide, "__floordiv__" "__rfloordiv__";
+        nb_true_divide, synth_nb_true_divide, "__truediv__" "__rtruediv__";
+        nb_matrix_multiply, synth_nb_matrix_multiply, "__matmul__" "__rmatmul__";
+        nb_inplace_add, synth_nb_inplace_add, "__iadd__";
+        nb_inplace_subtract, synth_nb_inplace_subtract, "__isub__";
+        nb_inplace_multiply, synth_nb_inplace_multiply, "__imul__";
+        nb_inplace_remainder, synth_nb_inplace_remainder, "__imod__";
+        nb_inplace_lshift, synth_nb_inplace_lshift, "__ilshift__";
+        nb_inplace_rshift, synth_nb_inplace_rshift, "__irshift__";
+        nb_inplace_and, synth_nb_inplace_and, "__iand__";
+        nb_inplace_xor, synth_nb_inplace_xor, "__ixor__";
+        nb_inplace_or, synth_nb_inplace_or, "__ior__";
+        nb_inplace_floor_divide, synth_nb_inplace_floor_divide, "__ifloordiv__";
+        nb_inplace_true_divide, synth_nb_inplace_true_divide, "__itruediv__";
+        nb_inplace_matrix_multiply, synth_nb_inplace_matrix_multiply, "__imatmul__";
+        nb_negative, synth_nb_negative, "__neg__";
+        nb_positive, synth_nb_positive, "__pos__";
+        nb_absolute, synth_nb_absolute, "__abs__";
+        nb_invert, synth_nb_invert, "__invert__";
+        nb_int, synth_nb_int, "__int__";
+        nb_float, synth_nb_float, "__float__";
+        nb_index, synth_nb_index, "__index__";
+        nb_bool, synth_nb_bool, "__bool__";
+    }
+}
+
+/// `tp_init` of a class whose `__init__` is Python's: C that makes an
+/// instance itself calls it (mypyc does for a data class).
+unsafe extern "C" fn synth_tp_init(
+    o: *mut PyObject,
+    args: *mut PyObject,
+    kwds: *mut PyObject,
+) -> c_int {
+    let init = unsafe { bridge_ref((*o).ob_type) }.and_then(|cls| cls.lookup("__init__"));
+    let quick = match &init {
+        Some(f @ Object::Function(_)) => {
+            let recv = unsafe { crate::object::clone_object(o) };
+            unsafe { crate::vectorcall::call_spread(f, Some(&recv), args, kwds) }
+        }
+        _ => None,
+    };
+    let done = quick.unwrap_or_else(|| {
+        let init = unsafe { crate::abstract_::PyObject_GetAttrString(o, c"__init__".as_ptr()) };
+        if init.is_null() {
+            return init;
+        }
+        let done = unsafe { crate::abstract_::PyObject_Call(init, args, kwds) };
+        unsafe { crate::object::Py_DecRef(init) };
+        done
+    });
+    if done.is_null() {
+        return -1;
+    }
+    let none = std::ptr::eq(done, crate::singletons::none_ptr());
+    if !none {
+        let name = unsafe { crate::object::clone_object(done) }.type_name_owned();
+        crate::errors::set_type_error(format!("__init__() should return None, not '{name}'"));
+    }
+    unsafe { crate::object::Py_DecRef(done) };
+    if none {
+        0
+    } else {
+        -1
+    }
+}
+
+/// Where a slot is: in the type's struct, or in one of its suites, whose
+/// pointer is at the first number and which has the second's size.
+#[derive(Clone, Copy)]
+enum Place {
+    Type(usize),
+    Suite(usize, usize, usize),
+}
+
+/// A slot that a class made in Python can fill: its place, the function that
+/// asks the class, and the special methods that function calls.
+type ClassSlot = (Place, *mut c_void, &'static [&'static str]);
+
+/// The slots that the special method `name` fills.
+fn slots_named(name: &str) -> Vec<ClassSlot> {
+    use crate::layout::{PyMappingMethods, PyNumberMethods, PySequenceMethods};
+    macro_rules! direct {
+        ($field:ident, $bridge:ident, $names:expr) => {
+            vec![(
+                Place::Type(std::mem::offset_of!(PyTypeObject, $field)),
+                $bridge as *mut c_void,
+                $names,
+            )]
+        };
+    }
+    macro_rules! suite {
+        ($suite:ident, $of:ident, $field:ident, $bridge:ident, $names:expr) => {
+            (
+                Place::Suite(
+                    std::mem::offset_of!(PyTypeObject, $suite),
+                    std::mem::size_of::<$of>(),
+                    std::mem::offset_of!($of, $field),
+                ),
+                $bridge as *mut c_void,
+                $names,
+            )
+        };
+    }
+    match name {
+        "__init__" => direct!(tp_init, synth_tp_init, &["__init__"]),
+        "__repr__" => direct!(tp_repr, synth_tp_repr, &["__repr__"]),
+        "__str__" => direct!(tp_str, synth_tp_str, &["__str__"]),
+        "__hash__" => direct!(tp_hash, synth_tp_hash, &["__hash__"]),
+        "__call__" => direct!(tp_call, synth_tp_call, &["__call__"]),
+        "__iter__" => direct!(tp_iter, synth_tp_iter, &["__iter__"]),
+        "__next__" => direct!(tp_iternext, synth_tp_iternext, &["__next__"]),
+        "__eq__" | "__ne__" | "__lt__" | "__le__" | "__gt__" | "__ge__" => {
+            direct!(
+                tp_richcompare,
+                synth_tp_richcompare,
+                &["__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__"]
+            )
+        }
+        "__len__" => vec![
+            suite!(
+                tp_as_mapping,
+                PyMappingMethods,
+                mp_length,
+                synth_length,
+                &["__len__"]
+            ),
+            suite!(
+                tp_as_sequence,
+                PySequenceMethods,
+                sq_length,
+                synth_length,
+                &["__len__"]
+            ),
+        ],
+        "__getitem__" => vec![suite!(
+            tp_as_mapping,
+            PyMappingMethods,
+            mp_subscript,
+            synth_subscript,
+            &["__getitem__"]
+        )],
+        "__setitem__" | "__delitem__" => vec![suite!(
+            tp_as_mapping,
+            PyMappingMethods,
+            mp_ass_subscript,
+            synth_ass_subscript,
+            &["__setitem__", "__delitem__"]
+        )],
+        _ => {
+            let mut found = Vec::new();
+            each_number_slot(|at, bridge, names| {
+                if names.contains(&name) {
+                    found.push((
+                        Place::Suite(
+                            std::mem::offset_of!(PyTypeObject, tp_as_number),
+                            std::mem::size_of::<PyNumberMethods>(),
+                            at,
+                        ),
+                        bridge,
+                        names,
+                    ));
+                }
+            });
+            found
+        }
+    }
+}
+
+/// The special method `name` was stored on `cls` or deleted from it: C that
+/// reads the slots of the class's struct, or of its subclasses', finds it
+/// there (CPython's `update_slot`).
+pub(crate) fn class_slots_follow(cls: &Rc<TypeObject>, name: &str) {
+    fn follow(cls: &Rc<TypeObject>, name: &str, slots: &[ClassSlot]) {
+        if let Some(ty) = find_type_ptr(cls) {
+            for slot in slots {
+                // SAFETY: the pointer is of a readied type, which lives on.
+                unsafe { fill_slot(ty, cls, slot) };
+            }
+        }
+        for sub in cls.subclasses() {
+            let own = sub
+                .dict
+                .borrow()
+                .contains_key(&weavepy_vm::object::StrKey(name));
+            if !own {
+                follow(&sub, name, slots);
+            }
+        }
+    }
+    let slots = slots_named(name);
+    if !slots.is_empty() {
+        follow(cls, name, &slots);
+    }
+}
+
+/// Bring one slot of `ty`, the struct of `cls`, in line with the class.
+///
+/// # Safety
+/// `ty` must be a readied type, under the GIL.
+unsafe fn fill_slot(ty: *mut PyTypeObject, cls: &Rc<TypeObject>, slot: &ClassSlot) {
+    let (place, bridge, names) = *slot;
+    let object = &weavepy_vm::builtin_types::builtin_types().object_;
+    let found = names.iter().find_map(|n| {
+        let (value, owner) = cls.lookup_with_owner(n)?;
+        (!Rc::ptr_eq(&owner, object)).then_some((value, *n))
+    });
+    let mut base = unsafe { (*ty).tp_base };
+    if base.is_null() {
+        base = PyBaseObject_Type.as_ptr();
+    }
+    let word = |ty: *mut PyTypeObject, at: usize| unsafe { ty.byte_add(at).cast::<*mut c_void>() };
+    let hash = Place::Type(std::mem::offset_of!(PyTypeObject, tp_hash));
+    let value = match found {
+        // (`object`'s goes by the address, which C and the class don't share.)
+        None if matches!((hash, place), (Place::Type(a), Place::Type(b)) if a == b) => bridge,
+        // (The function of the extension's own that the method wraps.)
+        Some((Object::Builtin(f), name @ "__init__")) => {
+            crate::dunder_shim::slot_of(&f, name).map_or(bridge, |own| own.0)
+        }
+        Some(_) => bridge,
+        None => match place {
+            Place::Type(at) => unsafe { *word(base, at) },
+            Place::Suite(suite, _, at) => {
+                let suite = unsafe { *word(base, suite) };
+                if suite.is_null() {
+                    suite
+                } else {
+                    unsafe { *suite.byte_add(at).cast::<*mut c_void>() }
+                }
+            }
+        },
+    };
+    let at = match place {
+        Place::Type(at) => word(ty, at),
+        Place::Suite(suite, size, at) => {
+            let holder = word(ty, suite);
+            let had = unsafe { *holder };
+            let now = if had.is_null() {
+                ptr::null_mut()
+            } else {
+                unsafe { *had.byte_add(at).cast::<*mut c_void>() }
+            };
+            if std::ptr::eq(now, value) {
+                return;
+            }
+            if had.is_null() || std::ptr::eq(had, unsafe { *word(base, suite) }) {
+                // A suite of its own, which lives as long as the type.
+                let mut words = vec![0usize; size / std::mem::size_of::<usize>()];
+                if !had.is_null() {
+                    unsafe {
+                        ptr::copy_nonoverlapping(had.cast(), words.as_mut_ptr(), words.len());
+                    }
+                }
+                unsafe { *holder = Box::leak(words.into_boxed_slice()).as_mut_ptr().cast() };
+            }
+            unsafe { (*holder).byte_add(at).cast::<*mut c_void>() }
+        }
+    };
+    unsafe { *at = value };
 }
 
 /// Mint (or return the cached) faithful C type for a Python class whose
@@ -2301,12 +3122,12 @@ pub(crate) fn synth_type_for_class(cls: &Rc<TypeObject>) -> Option<*mut PyTypeOb
 
     synth_protocol_slots(&mut ty, cls);
 
-    let bx = Box::new(PyTypeObjectBox {
+    let bx = PyTypeObjectBox {
         head: ty,
         owned_name,
-        slot_table: SlotTable::empty(),
-    });
-    let leaked = Box::leak(bx);
+        slot_table: Box::new(SlotTable::empty()),
+    };
+    let leaked = leak_type(bx, &cls.metaclass_or_type());
     let p = &mut leaked.head as *mut PyTypeObject;
     register_heap_type(p);
     // RFC 0069 WS5: publish faithful `tp_bases` / `tp_mro` post-
@@ -2403,15 +3224,34 @@ static STATIC_TYPE_TABLE: &[&StaticType] = &[
 /// statically- or heap-allocated type whose `bridge` has been
 /// initialised.
 pub unsafe fn bridge_type(ty: *mut PyTypeObject) -> Option<Rc<TypeObject>> {
+    unsafe { bridge_ref(ty) }.cloned()
+}
+
+/// [`bridge_type`] with no reference taken. (A type the bridge knows lives as
+/// long as the process.)
+///
+/// # Safety
+/// As [`bridge_type`]'s.
+pub(crate) unsafe fn bridge_ref<'a>(ty: *mut PyTypeObject) -> Option<&'a Rc<TypeObject>> {
     if ty.is_null() {
         return None;
+    }
+    // (One of our own structs, by the flags that it has in it: read only
+    // from what is a type by its own type, as some callers ask about any
+    // object, which may end before them.)
+    let of = unsafe { (*ty).head.ob_type };
+    if !of.is_null() && unsafe { (*of).tp_flags } & crate::layout::tpflags::TYPE_SUBCLASS != 0 {
+        let flags = known_flags(ty);
+        if flags & (tyflag::STATIC | tyflag::HEAP) != 0 && flags & tyflag::READIED == 0 {
+            return unsafe { (*ty).bridge.as_ref() };
+        }
     }
     // Readied stock types (RFC 0044) keep their bridge in a side
     // registry — their struct is only 416 bytes and has no `bridge`
     // field to read. Check that first.
     if let Some(rt) = readied_for(ty) {
         adopt_ob_type_drift(rt);
-        return Some(rt.bridge.clone());
+        return Some(&rt.bridge);
     }
     // RFC 0046 (wave 4): the private `bridge` field sits at offset 424 —
     // *past* the 416-byte stock `PyTypeObject`. A foreign extension type
@@ -2426,7 +3266,7 @@ pub unsafe fn bridge_type(ty: *mut PyTypeObject) -> Option<Rc<TypeObject>> {
     if bridge.is_null() {
         return None;
     }
-    Some(unsafe { (*bridge).clone() })
+    Some(unsafe { &*bridge })
 }
 
 /// Adopt a raw `Py_SET_TYPE(&MyType, meta)` metaclass re-seat of a
@@ -2602,7 +3442,7 @@ fn inherit_inline_base_layout(
     let mut solid_size: PySsizeT = 0;
     for b in bases.iter() {
         if let Some(bp) = resolve(b) {
-            if std::env::var_os("WEAVEPY_TRACE_CTOR").is_some() {
+            if env_flag!("WEAVEPY_TRACE_CTOR") {
                 eprintln!(
                     "[CTOR] layout-probe class={} base={} bp={bp:p} inline={} basicsize={}",
                     t.name,
@@ -2701,7 +3541,7 @@ pub fn install_user_type(t: &Rc<TypeObject>) -> *mut PyTypeObject {
         | tpflags::READY
         | tpflags::HEAPTYPE
         | fast_subclass_flags(t);
-    if std::env::var_os("WEAVEPY_TRACE_TYPEPTR").is_some() {
+    if env_flag!("WEAVEPY_TRACE_TYPEPTR") {
         eprintln!(
             "[INSTALL_USER_TYPE] name={:?} flags={:#x} fast={:#x}",
             t.name,
@@ -2758,7 +3598,9 @@ pub fn install_user_type(t: &Rc<TypeObject>) -> *mut PyTypeObject {
     // carry a faithful C `tp_new` worth inheriting; a non-inline base keeps
     // the generic allocator (the shim still forwards to the base's captured
     // slot for those, unchanged).
-    let tp_new_slot: *mut c_void = if base_inline {
+    let tp_new_slot: *mut c_void = if t.is_type_subclass() {
+        metaclass_new(t)
+    } else if base_inline {
         let inherited = base_ptr
             .filter(|bp| !bp.is_null())
             .map(|bp| unsafe { (*bp).tp_new })
@@ -2771,7 +3613,7 @@ pub fn install_user_type(t: &Rc<TypeObject>) -> *mut PyTypeObject {
     } else {
         new_fp as *mut c_void
     };
-    let bx = Box::new(PyTypeObjectBox {
+    let bx = PyTypeObjectBox {
         head: PyTypeObject {
             head: PyObject {
                 ob_refcnt: IMMORTAL_REFCNT,
@@ -2789,9 +3631,9 @@ pub fn install_user_type(t: &Rc<TypeObject>) -> *mut PyTypeObject {
             ..PyTypeObject::new_zeroed()
         },
         owned_name,
-        slot_table: SlotTable::empty(),
-    });
-    let p = Box::leak(bx);
+        slot_table: Box::new(SlotTable::empty()),
+    };
+    let p = leak_type(bx, &t.metaclass_or_type());
     // Derive the C-level protocol slots (`tp_as_mapping`/`mp_subscript`,
     // `tp_call`, `tp_iter`, …) from the class's dunders so an extension that
     // reads them straight off `Py_TYPE(obj)` (Cython's inlined subscript /
@@ -2879,25 +3721,93 @@ pub const PY_TPFLAGS_BASETYPE: u32 = 1 << 10;
 pub const PY_TPFLAGS_HAVE_GC: u32 = 1 << 14;
 pub const PY_TPFLAGS_DEFAULT: u32 = 1 << 18;
 pub const PY_TPFLAGS_HAVE_VECTORCALL: u32 = 1 << 11;
+pub const PY_TPFLAGS_METHOD_DESCRIPTOR: u32 = 1 << 17;
 pub const PY_TPFLAGS_DISALLOW_INSTANTIATION: u32 = 1 << 7;
 /// `Py_TPFLAGS_READY` — set on `tp_flags` once a type is finalised.
 pub const PY_TPFLAGS_READY: u64 = 1 << 12;
 
+/// Record that the instance methods in `ty`'s dictionary are its method
+/// descriptors, which is what `type()`, `repr()`, `__qualname__` and
+/// `__objclass__` say of them; and that its `__new__`, if it has its own,
+/// is a function bound to it, as `inspect.signature` wants to know.
+fn register_methods(ty: &Rc<TypeObject>, methods: &[crate::module::MethodEntry]) {
+    use weavepy_vm::descr_registry::{register, DescrKind};
+    let new = ty
+        .dict
+        .borrow()
+        .get(&weavepy_vm::object::StrKey("__new__"))
+        .cloned();
+    if let Some(new @ Object::Builtin(_)) = new {
+        let own = matches!(&new, Object::Builtin(b) if b.name == "__new__");
+        if own {
+            register(&new, DescrKind::StaticBuiltin, ty.clone(), "__new__", None);
+            weavepy_vm::descr_registry::set_builtin_module(&new, Object::None);
+        }
+    }
+    for entry in methods {
+        let method = ty
+            .dict
+            .borrow()
+            .get(&weavepy_vm::object::StrKey(&entry.name))
+            .cloned();
+        let method = match method {
+            // (A `METH_CLASS` entry: what its `classmethod_descriptor` binds,
+            // to a `builtin_function_or_method`.)
+            Some(Object::ClassMethod(w)) => Some(w.func()),
+            m => m,
+        };
+        if let Some(method @ Object::Builtin(_)) = method {
+            register(&method, DescrKind::Method, ty.clone(), &entry.name, None);
+        }
+    }
+}
+
+/// The slots of `table` that are an extension's own, and those that it took
+/// from built-in types' structs ([`is_builtin_slot`]), if there are any.
+fn split_copied(table: &SlotTable) -> (SlotTable, Option<SlotTable>) {
+    let (mut own, mut copied) = (*table, None);
+    for (i, slot) in table.slots.iter().enumerate() {
+        if !slot.is_null() && is_builtin_slot(slot.0 as usize) {
+            own.slots[i] = crate::slottable::SlotPtr::NULL;
+            copied.get_or_insert_with(SlotTable::empty).slots[i] = *slot;
+        }
+    }
+    (own, copied)
+}
+
+/// The special method `name` of the first built-in type that a class with
+/// these bases inherits from and that has one of its own.
+fn method_of_builtin(bases: &[Rc<TypeObject>], name: &str) -> Option<Object> {
+    let object = &weavepy_vm::builtin_types::builtin_types().object_;
+    let of = |ty: &Rc<TypeObject>| {
+        let dict = ty.dict.borrow();
+        dict.get(&weavepy_vm::object::StrKey(name)).cloned()
+    };
+    bases
+        .iter()
+        .flat_map(|base| base.mro.borrow().clone())
+        .filter(|ty| ty.flags.is_builtin && !Rc::ptr_eq(ty, object))
+        .find_map(|ty| of(&ty))
+        .or_else(|| of(object))
+}
+
 /// Assemble a heap/readied type's `__dict__`: `__doc__` / `__module__`
 /// / `__qualname__`, the method/getset/member descriptors, and the
-/// synthesised dunder shims that forward to the C slots. Shared by
+/// synthesised dunder shims that forward to the C slots (`methods` keeps
+/// those that have a place in it). Shared by
 /// [`PyType_FromMetaclass`] and [`PyType_Ready`] (RFC 0044, WS2) so the
 /// two type-definition styles converge on identical dispatch.
 fn assemble_type_dict(
     qualified: &str,
     bare: &str,
     slot_table: &SlotTable,
-    methods: &[crate::module::MethodEntry],
+    methods: &mut Vec<crate::module::MethodEntry>,
     getset_pairs: Vec<(String, Object)>,
     member_pairs: Vec<(String, Object)>,
     doc: Option<&str>,
     defining_class: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
     new_null_raises: bool,
+    bases: &[Rc<TypeObject>],
 ) -> DictData {
     let mut dict = DictData::default();
     if let Some(d) = doc {
@@ -2915,37 +3825,50 @@ fn assemble_type_dict(
         DictKey(Object::from_static("__qualname__")),
         Object::from_str(bare),
     );
-    for entry in methods {
-        dict.insert(
-            DictKey(Object::from_str(entry.name.clone())),
-            entry.bind_unbound(defining_class.clone()),
-        );
+    // As CPython's `type_ready_fill_dict`: the slots' wrappers first, then
+    // the methods, members and getsets, each of which leaves a name that's
+    // taken alone, except a method with `METH_COEXIST`. (mypyc lists
+    // `__init__` among a class's methods for the sake of its signature,
+    // with flags that its function doesn't go by. A later wrapper may still
+    // replace an earlier one: the `mp_subscript` `__getitem__` supersedes
+    // the `sq_item` one, matching the order of CPython's `slotdefs`.)
+    let mut taken = std::collections::HashSet::new();
+    let shims = |table: &SlotTable| {
+        crate::dunder_shim::install_dunder_shims(
+            table,
+            qualified.to_owned(),
+            defining_class.clone(),
+            new_null_raises,
+        )
+    };
+    let (own, copied) = split_copied(slot_table);
+    // (The functions of a built-in type come back to the interpreter, which
+    // asks the class: its method is the built-in type's.)
+    let copied = copied.map_or(Vec::new(), |copied| shims(&copied));
+    let copied = copied
+        .into_iter()
+        .map(|(name, shim)| match method_of_builtin(bases, &name) {
+            Some(method) => (name, method),
+            None => (name, shim),
+        });
+    for (name, obj) in copied.chain(shims(&own)) {
+        dict.insert(DictKey(Object::from_str(&*name)), obj);
+        taken.insert(name.clone());
     }
-    for (name, obj) in getset_pairs {
-        dict.insert(DictKey(Object::from_str(name)), obj);
-    }
-    for (name, obj) in member_pairs {
-        dict.insert(DictKey(Object::from_str(name)), obj);
-    }
-    // CPython's `add_operators` (typeobject.c) skips a slot wrapper
-    // whose name is already in `tp_dict` — a `tp_methods` entry wins
-    // over the synthesized slot shim. numpy's ndarray defines
-    // `__matmul__` in its method table (FASTCALL|KEYWORDS, with the
-    // `out=` third argument) *and* fills `nb_matrix_multiply`;
-    // overwriting the method with the 2-arg shim broke every
-    // 3-arg `a.__matmul__(b, out)` call (scipy.linalg.interpolative's
-    // pythran backend — RFC 0076 WS2). Only names present *before*
-    // shim installation are protected: a later shim may still replace
-    // an earlier one (the `mp_subscript` `__getitem__` supersedes the
-    // `sq_item` one, matching CPython's slotdefs priority).
-    #[allow(clippy::mutable_key_type)]
-    let preexisting: std::collections::HashSet<DictKey> = dict.keys().cloned().collect();
-    let dunder_pairs =
-        crate::dunder_shim::install_dunder_shims(slot_table, qualified.to_owned(), new_null_raises);
-    for (name, obj) in dunder_pairs {
-        let key = DictKey(Object::from_str(name));
-        if !preexisting.contains(&key) {
-            dict.insert(key, obj);
+    methods.retain(|entry| {
+        let placed =
+            taken.insert(entry.name.clone()) || entry.flags & crate::module::METH_COEXIST != 0;
+        if placed {
+            dict.insert(
+                DictKey(Object::from_str(entry.name.clone())),
+                entry.bind_unbound(defining_class.clone()),
+            );
+        }
+        placed
+    });
+    for (name, obj) in member_pairs.into_iter().chain(getset_pairs) {
+        if taken.insert(name.clone()) {
+            dict.insert(DictKey(Object::from_str(name)), obj);
         }
     }
     dict
@@ -2995,22 +3918,17 @@ unsafe impl Send for ReadiedType {}
 unsafe impl Sync for ReadiedType {}
 
 /// Map from an extension type pointer to its readied data.
-static READIED_BY_PTR: Mutex<Option<std::collections::HashMap<usize, &'static ReadiedType>>> =
-    Mutex::new(None);
+///
+/// The lookup by pointer is [`TYPE_FLAGS`]'s.
 /// Insertion-ordered list for the `Rc<TypeObject>` → pointer scan.
 static READIED_TYPES: Mutex<Vec<&'static ReadiedType>> = Mutex::new(Vec::new());
 
-/// Types whose instances get a faithful **inline `tp_basicsize`
-/// body** (RFC 0045, wave 3): C-extension types finalised by
-/// `PyType_FromSpec` / `PyType_Ready` that declare storage beyond the
-/// object head. Membership is the opt-in gate that
-/// [`crate::object::into_owned`] and
-/// [`crate::genericalloc::PyType_GenericAlloc`] consult; a type absent
-/// from this set keeps the wave-1/2 `PyObjectBox` instance shape, so
-/// the change is purely additive (pure-Python classes and every
-/// dict-backed fixture are unaffected). Process-global for the same
-/// reason as [`READIED_BY_PTR`]: instances cross threads.
-static INLINE_TYPES: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+// Types whose instances get a faithful **inline `tp_basicsize` body**
+// (RFC 0045, wave 3) are the C-extension types finalised by
+// `PyType_FromSpec` / `PyType_Ready` that declare storage beyond the object
+// head. `tyflag::INLINE` marks them: `object::into_owned` and
+// `genericalloc::PyType_GenericAlloc` consult it, and a type without it
+// keeps the `PyObjectBox` instance shape.
 
 /// Register `ty` as an inline-instance type iff it declares storage
 /// beyond `PyObject_HEAD` (`tp_basicsize > sizeof(PyObject)`) — i.e. it
@@ -3026,12 +3944,9 @@ pub fn maybe_register_inline_type(ty: *mut PyTypeObject) {
     let basicsize = unsafe { (*ty).tp_basicsize } as usize;
     let registered = basicsize > std::mem::size_of::<PyObject>();
     if registered {
-        if let Ok(mut g) = INLINE_TYPES.lock() {
-            g.get_or_insert_with(std::collections::HashSet::new)
-                .insert(ty as usize);
-        }
+        add_type_flags(ty, tyflag::INLINE, None);
     }
-    if std::env::var_os("WEAVEPY_TRACE_CTOR").is_some() {
+    if env_flag!("WEAVEPY_TRACE_CTOR") {
         eprintln!(
             "[CTOR] register_inline name={} ty={:p} basicsize={} sizeof_pyobj={} registered={}",
             ctor_trace_name(ty),
@@ -3059,14 +3974,7 @@ pub fn ctor_trace_name(ty: *mut PyTypeObject) -> String {
 /// (RFC 0045, wave 3). O(1) hash lookup; false for every non-extension
 /// type, so the wave-1/2 paths are unchanged for them.
 pub fn is_inline_instance_type(ty: *mut PyTypeObject) -> bool {
-    if ty.is_null() {
-        return false;
-    }
-    INLINE_TYPES
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|s| s.contains(&(ty as usize))))
-        .unwrap_or(false)
+    type_flags(ty).0 & tyflag::INLINE != 0
 }
 
 /// Bridged VM types whose instances cross into C as faithful **container
@@ -3080,10 +3988,7 @@ pub fn is_inline_instance_type(ty: *mut PyTypeObject) -> bool {
 /// `ob_item`) read that way is garbage: pandas' ujson serializer walked
 /// `FrozenList`'s payload bytes as a pointer array and crashed on
 /// `to_json(orient="table")`.
-static CONTAINER_BODY_TYPES: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
-static CONTAINER_BODY_COUNT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
+///
 /// Register a bridged VM type whose instances need a faithful container
 /// body iff it is a list/tuple subclass (decided by the fast-subclass
 /// `tp_flags` bits already stamped on `ty`). Called at bridge time
@@ -3098,47 +4003,24 @@ pub(crate) fn maybe_register_container_body_type(ty: *mut PyTypeObject) {
     if flags & (tpflags::LIST_SUBCLASS | tpflags::TUPLE_SUBCLASS) == 0 {
         return;
     }
-    if let Ok(mut g) = CONTAINER_BODY_TYPES.lock() {
-        if g.get_or_insert_with(std::collections::HashSet::new)
-            .insert(ty as usize)
-        {
-            CONTAINER_BODY_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
+    add_type_flags(ty, tyflag::CONTAINER, None);
 }
 
 /// True if instances of `ty` cross as faithful container bodies (list /
-/// tuple subclass of a VM class). Gated on an atomic count so programs
-/// that never bridge such a class pay one relaxed load.
+/// tuple subclass of a VM class).
 pub fn is_container_body_type(ty: *mut PyTypeObject) -> bool {
-    if ty.is_null() || CONTAINER_BODY_COUNT.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-        return false;
-    }
-    CONTAINER_BODY_TYPES
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|s| s.contains(&(ty as usize))))
-        .unwrap_or(false)
-}
-
-/// True iff the inline-instance type registry is still reachable (see
-/// [`crate::containers::caches_alive`]). The registry is a process
-/// `static` now (RFC 0047: cross-thread instances), so it never dies;
-/// this only reports a poisoned mutex, which would mean a panic already
-/// aborted a registry mutation mid-flight.
-pub(crate) fn inline_types_alive() -> bool {
-    INLINE_TYPES.lock().is_ok()
+    type_flags(ty).0 & tyflag::CONTAINER != 0
 }
 
 /// Look up the readied-type data for an extension type pointer.
 fn readied_for(ty: *mut PyTypeObject) -> Option<&'static ReadiedType> {
-    if ty.is_null() {
+    let (flags, data) = type_flags(ty);
+    if flags & tyflag::READIED == 0 {
         return None;
     }
-    READIED_BY_PTR
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().and_then(|m| m.get(&(ty as usize)).copied()))
+    // The data is written before the flag, and always one of the leaked
+    // entries `PyType_Ready` makes.
+    Some(unsafe { &*(data as *const ReadiedType) })
 }
 
 /// The decoded slot table for a readied stock type, or `None` if `ty`
@@ -3203,6 +4085,22 @@ pub(crate) fn live_tp_doc(cls: &Rc<TypeObject>) -> Option<String> {
     )
 }
 
+/// Note that the attributes `names` of `ty` are descriptors of C's, of the kind
+/// `kind`, which `type()`, `repr()`, and C itself then see (and not the
+/// `property` that each is to the VM).
+fn note_descriptors(ty: &Rc<TypeObject>, names: &[String], kind: DescrKind) {
+    for name in names {
+        let entry = ty
+            .dict
+            .borrow()
+            .get(&weavepy_vm::object::StrKey(name))
+            .cloned();
+        if let Some(prop @ Object::Property(_)) = entry {
+            weavepy_vm::descr_registry::register(&prop, kind, ty.clone(), name, None);
+        }
+    }
+}
+
 /// Build a faithful C-level tuple of the canonical `PyTypeObject*` for
 /// each class in `types`. Used to publish `tp_bases` / `tp_mro` on a
 /// readied / spec-built type so Cython-generated code can walk them via
@@ -3226,7 +4124,8 @@ unsafe fn build_type_ptr_tuple(types: &[Rc<TypeObject>]) -> *mut PyObject {
 }
 
 /// Gate for [`publish_static_type_hierarchy`] (run-once).
-static STATIC_HIERARCHY_PUBLISHED: Mutex<bool> = Mutex::new(false);
+static STATIC_HIERARCHY_PUBLISHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Publish faithful C-level `tp_bases` / `tp_mro` tuples on every static
 /// builtin type (`object`, `int`, `str`, …).
@@ -3246,19 +4145,26 @@ static STATIC_HIERARCHY_PUBLISHED: Mutex<bool> = Mutex::new(false);
 /// `PyArray_DescrFromScalar` on the `object` type) and dereferences the
 /// NULL `tp_mro` (fault at `0x10`, the `PyTupleObject::ob_size` offset).
 /// CPython walks a valid 1-element MRO and returns `dtype('O')`.
+#[inline]
+pub(crate) fn static_hierarchy_published() -> bool {
+    STATIC_HIERARCHY_PUBLISHED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Publish the static builtins' `tp_bases` and `tp_mro`, once.
 pub fn publish_static_type_hierarchy() {
-    {
-        let mut done = match STATIC_HIERARCHY_PUBLISHED.lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-        if *done {
-            return;
-        }
-        // Claim before building and release the lock, so a re-entrant
-        // `ensure_active` triggered while constructing the tuples sees the
-        // flag set and returns immediately instead of deadlocking.
-        *done = true;
+    if !STATIC_HIERARCHY_PUBLISHED.load(std::sync::atomic::Ordering::Acquire) {
+        publish_static_types();
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn publish_static_types() {
+    use std::sync::atomic::Ordering;
+    // Claim before building, so a re-entrant `ensure_active` triggered
+    // while constructing the tuples sees the flag set and returns.
+    if STATIC_HIERARCHY_PUBLISHED.swap(true, Ordering::AcqRel) {
+        return;
     }
     unsafe {
         for slot in STATIC_TYPE_TABLE {
@@ -3273,6 +4179,13 @@ pub fn publish_static_type_hierarchy() {
                 let tup = build_type_ptr_tuple(&mro);
                 if !tup.is_null() {
                     ty.tp_mro = tup;
+                }
+            }
+            if ty.tp_base.is_null() && !std::ptr::eq(ty, PyBaseObject_Type.as_ptr()) {
+                // (Of several, the first is the one that lays them out.)
+                let base = rc.bases.borrow().first().cloned();
+                if let Some(p) = base.and_then(|b| type_ptr_for_class(&b)) {
+                    ty.tp_base = p;
                 }
             }
             if ty.tp_bases.is_null() {
@@ -3301,7 +4214,7 @@ pub unsafe extern "C" fn PyType_FromSpecWithBases(
 
 #[no_mangle]
 pub unsafe extern "C" fn PyType_FromMetaclass(
-    _metaclass: *mut PyTypeObject,
+    metaclass: *mut PyTypeObject,
     _module: *mut PyObject,
     spec: *mut PyType_Spec,
     bases: *mut PyObject,
@@ -3414,6 +4327,9 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
     let mut methods: Vec<crate::module::MethodEntry> = Vec::new();
     let mut getset_pairs: Vec<(String, Object)> = Vec::new();
     let mut member_pairs: Vec<(String, Object)> = Vec::new();
+    let mut vectorcall_offset = 0;
+    // Whether an instance has a `__dict__` (see `PyType_Ready`, below).
+    let mut dict_room = spec_ref.flags & (1 << 4) != 0;
     let mut doc: Option<String> = None;
     if !slot_ptr.is_null() {
         loop {
@@ -3448,6 +4364,11 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
                 }
                 x if x == crate::slottable::Py_tp_members => {
                     if !slot.pfunc.is_null() {
+                        let at = |name| unsafe {
+                            crate::getset::special_offset(slot.pfunc.cast(), name)
+                        };
+                        vectorcall_offset = at(c"__vectorcalloffset__");
+                        dict_room |= at(c"__dictoffset__") != 0;
                         member_pairs.extend(unsafe {
                             crate::getset::collect_members(
                                 slot.pfunc as *mut crate::getset::PyMemberDef,
@@ -3477,6 +4398,7 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
             slot_ptr = unsafe { slot_ptr.add(1) };
         }
     }
+    crate::genericalloc::adopt_named_slots_of(&mut slot_table);
 
     // ----------------------------------------------------------------
     // Build the type's dict: doc + module + methods + getset/member
@@ -3491,16 +4413,21 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
     // `Py_tp_new` slot stays instantiable. Only an explicit
     // `Py_TPFLAGS_DISALLOW_INSTANTIATION` in the spec forbids creation.
     let new_null_raises = (spec_ref.flags & PY_TPFLAGS_DISALLOW_INSTANTIATION) != 0;
+    let names = |pairs: &[(String, Object)]| -> Vec<String> {
+        pairs.iter().map(|(name, _)| name.clone()).collect()
+    };
+    let (getset_names, member_names) = (names(&getset_pairs), names(&member_pairs));
     let dict = assemble_type_dict(
         &qualified,
         &bare,
         &slot_table,
-        &methods,
+        &mut methods,
         getset_pairs,
         member_pairs,
         doc.as_deref(),
         &defining_class,
         new_null_raises,
+        &bases_resolved,
     );
 
     let ty = match TypeObject::new_user(&bare, bases_resolved, dict) {
@@ -3510,6 +4437,18 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
             return ptr::null_mut();
         }
     };
+    ty.from_c_spec.set(true);
+    if !dict_room {
+        weavepy_vm::types::forbid_dict(&ty);
+    }
+    if let Some(meta) = unsafe { bridge_or_ready(metaclass) } {
+        ty.set_metaclass(meta);
+    }
+    let meta = ty.metaclass_or_type();
+    let meta_ptr = metaclass_ptr(&ty);
+    if spec_ref.flags & PY_TPFLAGS_METHOD_DESCRIPTOR != 0 {
+        weavepy_vm::types::note_ext_methods(&ty);
+    }
     // CPython's `tp_name`-based error text prints the spec's full dotted
     // name; remember it on the bridge for `type_name_owned`.
     if qualified != bare {
@@ -3537,15 +4476,22 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
     // `fast_subclass_flags`) so a spec-built metaclass / builtin subclass is
     // classified correctly by an extension's inlined `tp_flags` reads.
     let subclass_flags = fast_subclass_flags(&ty);
-    let bx = Box::new(PyTypeObjectBox {
+    register_methods(&ty, &methods);
+    note_descriptors(&ty, &getset_names, DescrKind::GetSet);
+    note_descriptors(&ty, &member_names, DescrKind::Member);
+    if u64::from(spec_ref.flags) & crate::layout::tpflags::IMMUTABLETYPE != 0 {
+        ty.immutable.set(true);
+    }
+    let bx = PyTypeObjectBox {
         head: PyTypeObject {
             head: PyObject {
                 ob_refcnt: IMMORTAL_REFCNT,
-                ob_type: PyType_Type.as_ptr(),
+                ob_type: meta_ptr,
             },
             tp_name: owned_name.as_ptr() as *const c_char,
             tp_basicsize: spec_ref.basicsize as PySsizeT,
             tp_itemsize: spec_ref.itemsize as PySsizeT,
+            tp_vectorcall_offset: vectorcall_offset,
             tp_flags: (spec_ref.flags | PY_TPFLAGS_HEAPTYPE) as u64 | subclass_flags,
             tp_dealloc: Some(crate::object::_PyWeavePy_Dealloc),
             tp_slots: spec_ref.slots,
@@ -3554,9 +4500,9 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
             ..PyTypeObject::new_zeroed()
         },
         owned_name,
-        slot_table,
-    });
-    let leaked = Box::leak(bx);
+        slot_table: Box::new(slot_table),
+    };
+    let leaked = leak_type(bx, &meta);
     let ty_ptr = &mut leaked.head as *mut PyTypeObject;
     defining_class.store(ty_ptr as usize, std::sync::atomic::Ordering::Relaxed);
     register_heap_type(ty_ptr);
@@ -3591,6 +4537,9 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
         let spec_alloc = leaked.slot_table.get(crate::slottable::Py_tp_alloc);
         let spec_free = leaked.slot_table.get(crate::slottable::Py_tp_free);
         let base_ptr = (*ty_ptr).tp_base;
+        if (*ty_ptr).tp_vectorcall_offset == 0 && !base_ptr.is_null() {
+            (*ty_ptr).tp_vectorcall_offset = (*base_ptr).tp_vectorcall_offset;
+        }
         if !spec_new.is_null() {
             (*ty_ptr).tp_new = spec_new.as_void();
         } else if !base_ptr.is_null() && !(*base_ptr).tp_new.is_null() {
@@ -3616,9 +4565,23 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
             let free_fp: unsafe extern "C" fn(*mut c_void) = crate::memory::PyObject_Free;
             (*ty_ptr).tp_free = free_fp as *mut c_void;
         }
+        // (One without its own is released as its base says: see
+        // `instance::run_dealloc`.)
+        let spec_dealloc = leaked.slot_table.get(crate::slottable::Py_tp_dealloc);
+        if !spec_dealloc.is_null() {
+            (*ty_ptr).tp_dealloc = Some(std::mem::transmute::<
+                *mut c_void,
+                crate::layout::destructor,
+            >(spec_dealloc.as_void()));
+        }
         // RFC 0066 WS3: publish every remaining protocol slot onto the
         // faithful struct — stock extensions read them directly.
         publish_spec_struct_slots(ty_ptr, &leaked.slot_table);
+        // (What calls an instance comes from the base: a metaclass's is
+        // `type`'s.)
+        if (*ty_ptr).tp_call.is_null() && !base_ptr.is_null() {
+            (*ty_ptr).tp_call = (*base_ptr).tp_call;
+        }
     }
     ty_ptr as *mut PyObject
 }
@@ -3666,6 +4629,10 @@ unsafe fn publish_spec_struct_slots(ty: *mut PyTypeObject, t: &SlotTable) {
         set(&mut tr.tp_str, t, ids::Py_tp_str);
         set(&mut tr.tp_traverse, t, ids::Py_tp_traverse);
         set(&mut tr.tp_clear, t, ids::Py_tp_clear);
+        set(&mut tr.tp_finalize, t, ids::Py_tp_finalize);
+        set(&mut tr.tp_del, t, ids::Py_tp_del);
+        set(&mut tr.tp_is_gc, t, ids::Py_tp_is_gc);
+        set(&mut tr.tp_vectorcall, t, ids::Py_tp_vectorcall);
         set(&mut tr.tp_getattr, t, ids::Py_tp_getattr);
         set(&mut tr.tp_setattr, t, ids::Py_tp_setattr);
 
@@ -3812,12 +4779,59 @@ unsafe fn publish_spec_struct_slots(ty: *mut PyTypeObject, t: &SlotTable) {
     }
 }
 
+/// The slots that the class `type` has here for a metaclass of C's to call,
+/// and for nothing else: the VM's own collector finds what a class refers to.
+fn slot_of_type_alone(slot: c_int) -> *mut c_void {
+    unsafe extern "C" fn traverse(
+        _class: *mut PyObject,
+        _visit: *mut c_void,
+        _arg: *mut c_void,
+    ) -> c_int {
+        0
+    }
+    unsafe extern "C" fn clear(_class: *mut PyObject) -> c_int {
+        0
+    }
+    match slot {
+        crate::slottable::Py_tp_traverse => traverse as *mut c_void,
+        crate::slottable::Py_tp_clear => clear as *mut c_void,
+        _ => ptr::null_mut(),
+    }
+}
+
 /// `PyType_GetSlot(ty, slot)` — fetch a slot pointer from `ty`'s
 /// SlotTable.
 #[no_mangle]
 pub unsafe extern "C" fn PyType_GetSlot(ty: *mut PyTypeObject, slot: c_int) -> *mut c_void {
     if ty.is_null() {
         return ptr::null_mut();
+    }
+    // What isn't a function is the struct's own, and isn't inherited. (PyO3
+    // walks up `Py_tp_base` for the `Py_tp_traverse` that comes after its
+    // own, and takes its own again where the first of them ends too soon.)
+    let own = unsafe { &*ty };
+    match slot {
+        crate::slottable::Py_tp_base => {
+            let object = PyBaseObject_Type.as_ptr();
+            if !own.tp_base.is_null() || std::ptr::eq(ty, object) {
+                return own.tp_base.cast();
+            }
+            // (A built-in type's struct doesn't have it.)
+            let base = unsafe { bridge_ref(ty) }
+                .and_then(|cls| cls.bases.borrow().first().cloned())
+                .and_then(|base| type_ptr_for_class(&base));
+            return base.unwrap_or(object).cast();
+        }
+        crate::slottable::Py_tp_bases => return own.tp_bases.cast(),
+        crate::slottable::Py_tp_doc => return own.tp_doc.cast_mut().cast(),
+        crate::slottable::Py_tp_methods => return own.tp_methods.cast(),
+        crate::slottable::Py_tp_members => return own.tp_members.cast(),
+        crate::slottable::Py_tp_getset => return own.tp_getset.cast(),
+        crate::slottable::Py_bf_getbuffer..=crate::slottable::Py_tp_token => {}
+        _ => {
+            unsafe { crate::errors::PyErr_BadInternalCall() };
+            return ptr::null_mut();
+        }
     }
     if let Some(table) = unsafe { crate::slottable::slot_table_for(ty) } {
         let p = table.get(slot).as_void();
@@ -3839,7 +4853,22 @@ pub unsafe extern "C" fn PyType_GetSlot(ty: *mut PyTypeObject, slot: c_int) -> *
                 Some(f) => f as *mut c_void,
                 None => ptr::null_mut(),
             },
-            _ => ptr::null_mut(),
+            // What the type has from its bases (`type` say) is theirs still,
+            // when a spec made it.
+            _ => {
+                let mut at = ty;
+                while !at.is_null() {
+                    let p = slots_of_struct(at).get(slot).as_void();
+                    if !p.is_null() {
+                        return p;
+                    }
+                    if std::ptr::eq(at, PyType_Type.as_ptr()) {
+                        return slot_of_type_alone(slot);
+                    }
+                    at = (*at).tp_base;
+                }
+                ptr::null_mut()
+            }
         }
     }
 }
@@ -3882,7 +4911,7 @@ pub unsafe extern "C" fn PyType_GetQualName(ty: *mut PyTypeObject) -> *mut PyObj
     }
     let s = unsafe { CStr::from_ptr(n) }.to_string_lossy().into_owned();
     let bare = s.rsplit('.').next().unwrap_or(&s).to_owned();
-    crate::object::into_owned(Object::from_str(bare))
+    crate::texts::make(&bare)
 }
 
 #[no_mangle]
@@ -3904,15 +4933,7 @@ pub unsafe extern "C" fn PyType_FromModuleAndSpec(
 /// purely by pointer identity so we never read past a 416-byte stock
 /// struct.
 pub(crate) fn is_weavepy_owned_type(ty: *mut PyTypeObject) -> bool {
-    for slot in STATIC_TYPE_TABLE {
-        if slot.as_ptr() == ty {
-            return true;
-        }
-    }
-    HEAP_TYPE_SET
-        .lock()
-        .map(|g| g.as_ref().is_some_and(|set| set.contains(&(ty as usize))))
-        .unwrap_or(false)
+    type_flags(ty).0 & (tyflag::STATIC | tyflag::HEAP) != 0
 }
 
 /// Decode a faithfully-laid-out `PyTypeObject` (a stock extension's
@@ -3937,6 +4958,59 @@ struct Harvested {
 /// `ty` must point at a readable, faithfully-laid-out `PyTypeObject`
 /// (at least the 416-byte CPython prefix).
 unsafe fn harvest_faithful(ty: *mut PyTypeObject) -> Harvested {
+    let t = unsafe { slots_of_struct(ty) };
+    let tref = unsafe { &*ty };
+
+    // Descriptor tables + doc + base for the dict / linearisation.
+    let methods = if tref.tp_methods.is_null() {
+        Vec::new()
+    } else {
+        unsafe {
+            crate::module::collect_methods(tref.tp_methods as *mut crate::module::PyMethodDef)
+        }
+    };
+    let getset_pairs = if tref.tp_getset.is_null() {
+        Vec::new()
+    } else {
+        unsafe { crate::getset::collect_getsets(tref.tp_getset as *mut crate::getset::PyGetSetDef) }
+    };
+    let member_pairs = if tref.tp_members.is_null() {
+        Vec::new()
+    } else {
+        unsafe {
+            crate::getset::collect_members(tref.tp_members as *mut crate::getset::PyMemberDef)
+        }
+    };
+    let doc = if tref.tp_doc.is_null() {
+        None
+    } else {
+        Some(
+            unsafe { CStr::from_ptr(tref.tp_doc) }
+                .to_string_lossy()
+                .into_owned(),
+        )
+    };
+    let base = if tref.tp_base.is_null() {
+        None
+    } else {
+        unsafe { bridge_or_ready(tref.tp_base) }
+    };
+
+    Harvested {
+        slot_table: t,
+        methods,
+        getset_pairs,
+        member_pairs,
+        doc,
+        base,
+    }
+}
+
+/// The slots of [`harvest_faithful`].
+///
+/// # Safety
+/// As there.
+unsafe fn slots_of_struct(ty: *mut PyTypeObject) -> SlotTable {
     use crate::slottable as ids;
     let mut t = SlotTable::empty();
 
@@ -3969,6 +5043,10 @@ unsafe fn harvest_faithful(ty: *mut PyTypeObject) -> Harvested {
         put(&mut t, ids::Py_tp_free, tref.tp_free);
         put(&mut t, ids::Py_tp_getattr, tref.tp_getattr);
         put(&mut t, ids::Py_tp_setattr, tref.tp_setattr);
+        put(&mut t, ids::Py_tp_finalize, tref.tp_finalize);
+        put(&mut t, ids::Py_tp_del, tref.tp_del);
+        put(&mut t, ids::Py_tp_is_gc, tref.tp_is_gc);
+        put(&mut t, ids::Py_tp_vectorcall, tref.tp_vectorcall);
     }
 
     // Number suite.
@@ -4064,55 +5142,15 @@ unsafe fn harvest_faithful(ty: *mut PyTypeObject) -> Harvested {
     // Buffer suite.
     if !tref.tp_as_buffer.is_null() {
         let b = unsafe { &*(tref.tp_as_buffer as *const crate::layout::PyBufferProcs) };
-        unsafe {
-            put(&mut t, ids::Py_bf_getbuffer, b.bf_getbuffer);
-            put(&mut t, ids::Py_bf_releasebuffer, b.bf_releasebuffer);
+        // (What a built-in base lends would ask the type that is asked.)
+        if !crate::buffer::are_own(b) {
+            unsafe {
+                put(&mut t, ids::Py_bf_getbuffer, b.bf_getbuffer);
+                put(&mut t, ids::Py_bf_releasebuffer, b.bf_releasebuffer);
+            }
         }
     }
-
-    // Descriptor tables + doc + base for the dict / linearisation.
-    let methods = if tref.tp_methods.is_null() {
-        Vec::new()
-    } else {
-        unsafe {
-            crate::module::collect_methods(tref.tp_methods as *mut crate::module::PyMethodDef)
-        }
-    };
-    let getset_pairs = if tref.tp_getset.is_null() {
-        Vec::new()
-    } else {
-        unsafe { crate::getset::collect_getsets(tref.tp_getset as *mut crate::getset::PyGetSetDef) }
-    };
-    let member_pairs = if tref.tp_members.is_null() {
-        Vec::new()
-    } else {
-        unsafe {
-            crate::getset::collect_members(tref.tp_members as *mut crate::getset::PyMemberDef)
-        }
-    };
-    let doc = if tref.tp_doc.is_null() {
-        None
-    } else {
-        Some(
-            unsafe { CStr::from_ptr(tref.tp_doc) }
-                .to_string_lossy()
-                .into_owned(),
-        )
-    };
-    let base = if tref.tp_base.is_null() {
-        None
-    } else {
-        unsafe { bridge_or_ready(tref.tp_base) }
-    };
-
-    Harvested {
-        slot_table: t,
-        methods,
-        getset_pairs,
-        member_pairs,
-        doc,
-        base,
-    }
+    t
 }
 
 /// Resolve a stock type's full `tp_bases` tuple into bridged VM types.
@@ -4174,6 +5212,7 @@ pub unsafe extern "C" fn PyType_Ready(t: *mut PyTypeObject) -> c_int {
         return 0;
     }
 
+    unsafe { crate::genericalloc::adopt_named_slots(t) };
     let mut h = unsafe { harvest_faithful(t) };
 
     // Resolve name (qualified + bare) from tp_name.
@@ -4185,11 +5224,16 @@ pub unsafe extern "C" fn PyType_Ready(t: *mut PyTypeObject) -> c_int {
             .to_string_lossy()
             .into_owned()
     };
-    let bare = qualified
+    let mut bare = qualified
         .rsplit('.')
         .next()
         .unwrap_or(&qualified)
         .to_owned();
+    // (A class of `tp_alloc`'s has names of its own.)
+    let [name, qualname] = crate::genericalloc::names_given(t).unwrap_or_default();
+    if let Some(name) = name {
+        bare = name;
+    }
 
     // MRO bases: prefer the full `tp_bases` when the type declares more
     // than one (numpy's dual-inherited scalars — `float64`, `complex128`,
@@ -4221,12 +5265,17 @@ pub unsafe extern "C" fn PyType_Ready(t: *mut PyTypeObject) -> c_int {
         &qualified,
         &bare,
         &h.slot_table,
-        &h.methods,
+        &mut h.methods,
         h.getset_pairs,
         h.member_pairs,
         h.doc.as_deref(),
         &defining_class,
         new_null_raises,
+        if multi_bases.is_empty() {
+            std::slice::from_ref(&single_base)
+        } else {
+            &multi_bases
+        },
     );
     // A *static* type's tp_dict carries no `__module__` in CPython —
     // the class-level value comes from the `type.__module__` getset
@@ -4240,6 +5289,12 @@ pub unsafe extern "C" fn PyType_Ready(t: *mut PyTypeObject) -> c_int {
     // dotted prefix from `c_tp_name` below. Heap/FromSpec types keep
     // their dict entry (CPython plants one there too).
     dict.shift_remove(&DictKey(Object::from_static("__module__")));
+    if let Some(qualname) = qualname {
+        dict.insert(
+            DictKey(Object::from_static("__qualname__")),
+            Object::from_str(&qualname),
+        );
+    }
 
     let ty = if multi_bases.len() >= 2 {
         // Retry with only the primary `tp_base` if the full dual-inheritance
@@ -4272,28 +5327,14 @@ pub unsafe extern "C" fn PyType_Ready(t: *mut PyTypeObject) -> c_int {
             .set(Some(Box::leak(qualified.clone().into_boxed_str())));
     }
 
+    register_methods(&ty, &h.methods);
     // RFC 0076 WS5: tag every harvested `tp_getset` property in the
     // descriptor registry with its owning class, so the crossing back
     // into C mints the byte-faithful `getset_descriptor` box (see
     // `object::GetSetDescrBox`) instead of a generic `property` box —
     // torch's `add_docstr(torch.Generator.device, …)` classifies by
     // `tp_name` and writes `d_getset->doc` into the struct.
-    for name in &getset_names {
-        let entry = ty
-            .dict
-            .borrow()
-            .get(&weavepy_vm::object::StrKey(name))
-            .cloned();
-        if let Some(prop @ Object::Property(_)) = entry {
-            weavepy_vm::descr_registry::register(
-                &prop,
-                weavepy_vm::descr_registry::DescrKind::GetSet,
-                ty.clone(),
-                name,
-                None,
-            );
-        }
-    }
+    note_descriptors(&ty, &getset_names, DescrKind::GetSet);
     // Same for harvested `tp_members`: CPython types them
     // `member_descriptor`, and numpy's `_needs_add_docstring` keys off
     // `isinstance(obj, property)` — an unregistered member surfaced as a
@@ -4301,22 +5342,7 @@ pub unsafe extern "C" fn PyType_Ready(t: *mut PyTypeObject) -> c_int {
     // …))` warned "used on a pure-python object" (the warning text also
     // pollutes subprocess stdout asserted by test_nditer's
     // test_buffered_cast_error_paths_unraisable — RFC 0076 WS1).
-    for name in &member_names {
-        let entry = ty
-            .dict
-            .borrow()
-            .get(&weavepy_vm::object::StrKey(name))
-            .cloned();
-        if let Some(prop @ Object::Property(_)) = entry {
-            weavepy_vm::descr_registry::register(
-                &prop,
-                weavepy_vm::descr_registry::DescrKind::Member,
-                ty.clone(),
-                name,
-                None,
-            );
-        }
-    }
+    note_descriptors(&ty, &member_names, DescrKind::Member);
 
     // RFC 0047 (wave 5): publish the C-level `tp_dict`. Cython-generated
     // module init writes into `type->tp_dict` *directly*
@@ -4340,6 +5366,20 @@ pub unsafe extern "C" fn PyType_Ready(t: *mut PyTypeObject) -> c_int {
     // carries the whole ancestor chain.
     let base_ptr = unsafe { (*t).tp_base };
     unsafe { crate::inherit::inherit_slots(t, &mut h.slot_table, base_ptr) };
+    // (A type that names no base is `object`'s, and C calls its `tp_init`
+    // without a look.)
+    unsafe {
+        if (*t).tp_init.is_null() {
+            (*t).tp_init = object_tp_init as *mut c_void;
+        }
+    }
+
+    // An instance has a `__dict__` where the type gives it room for one, or
+    // leaves that to the interpreter (`Py_TPFLAGS_MANAGED_DICT`).
+    let room = unsafe { (*t).tp_dictoffset != 0 || (*t).tp_flags & (1 << 4) != 0 };
+    if !room {
+        weavepy_vm::types::forbid_dict(&ty);
+    }
 
     // RFC 0047 (wave 5): record a real C `sq_item` on the bridge (after
     // `inherit_slots`, so an inherited sequence protocol counts too) so the
@@ -4350,6 +5390,19 @@ pub unsafe extern "C" fn PyType_Ready(t: *mut PyTypeObject) -> c_int {
         ty.c_sq_item.set(true);
     }
 
+    // A static type is immutable from here on, as CPython's `PyType_Ready`
+    // leaves it: `Row.__getitem__ = f` raises. (What C puts in `tp_dict`
+    // itself still counts.)
+    unsafe {
+        if (*t).tp_flags & crate::layout::tpflags::HEAPTYPE == 0 {
+            (*t).tp_flags |= crate::layout::tpflags::IMMUTABLETYPE;
+            ty.immutable.set(true);
+        }
+    }
+
+    if unsafe { (*t).tp_flags } & u64::from(PY_TPFLAGS_METHOD_DESCRIPTOR) != 0 {
+        weavepy_vm::types::note_ext_methods(&ty);
+    }
     ty.c_ext_ptr.set(t as usize);
     let readied: &'static ReadiedType = Box::leak(Box::new(ReadiedType {
         ext_ptr: t,
@@ -4357,7 +5410,7 @@ pub unsafe extern "C" fn PyType_Ready(t: *mut PyTypeObject) -> c_int {
         slot_table: h.slot_table,
         ob_type_seen: std::sync::atomic::AtomicUsize::new(unsafe { (*t).head.ob_type } as usize),
     }));
-    if std::env::var_os("WEAVEPY_TRACE_TYPEPTR").is_some() {
+    if env_flag!("WEAVEPY_TRACE_TYPEPTR") {
         eprintln!(
             "[READY] name={:?} ext_ptr={:p} bridge={:p}",
             bare,
@@ -4365,10 +5418,11 @@ pub unsafe extern "C" fn PyType_Ready(t: *mut PyTypeObject) -> c_int {
             Rc::as_ptr(&readied.bridge)
         );
     }
-    if let Ok(mut g) = READIED_BY_PTR.lock() {
-        g.get_or_insert_with(std::collections::HashMap::new)
-            .insert(t as usize, readied);
-    }
+    add_type_flags(
+        t,
+        tyflag::READIED,
+        Some(std::ptr::from_ref(readied) as usize),
+    );
     if let Ok(mut g) = READIED_TYPES.lock() {
         g.push(readied);
     }
@@ -4561,10 +5615,129 @@ pub unsafe extern "C" fn PyType_Ready(t: *mut PyTypeObject) -> c_int {
     0
 }
 
+/// Whether `ty` is `list` or `tuple` itself, which its items don't have to be
+/// looked at for.
+#[inline]
+pub(crate) fn is_list_or_tuple(ty: *mut PyTypeObject) -> bool {
+    std::ptr::eq(ty, PyList_Type.as_ptr()) || std::ptr::eq(ty, PyTuple_Type.as_ptr())
+}
+
+/// Whether `ty` is `float` or `int` itself: neither a sequence nor a buffer,
+/// and a subtype of itself and `object` alone.
+#[inline]
+pub(crate) fn is_flat_scalar(ty: *mut PyTypeObject) -> bool {
+    std::ptr::eq(ty, PyFloat_Type.as_ptr()) || std::ptr::eq(ty, PyLong_Type.as_ptr())
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn PyType_IsSubtype(a: *mut PyTypeObject, b: *mut PyTypeObject) -> c_int {
     if a.is_null() || b.is_null() {
         return 0;
+    }
+    if std::ptr::eq(a, b) {
+        return 1;
+    }
+    match subtype_answer(a, b) {
+        Some(answer) => c_int::from(answer),
+        None => unsafe { find_subtype_answer(a, b) },
+    }
+}
+
+/// [`PyType_IsSubtype`] of two types that aren't one, with no answer kept.
+///
+/// # Safety
+/// As `PyType_IsSubtype`'s.
+#[inline(never)]
+unsafe fn find_subtype_answer(a: *mut PyTypeObject, b: *mut PyTypeObject) -> c_int {
+    // (A scalar's class, a list's, and a tuple's, have `object` alone above
+    // them.)
+    if is_flat_scalar(a)
+        || std::ptr::eq(a, PyList_Type.as_ptr())
+        || std::ptr::eq(a, PyTuple_Type.as_ptr())
+    {
+        return c_int::from(std::ptr::eq(b, PyBaseObject_Type.as_ptr()));
+    }
+    if SUBTYPES_FOR.load(std::sync::atomic::Ordering::Relaxed)
+        != weavepy_vm::rare_events::lineage_changes()
+    {
+        forget_subtype_answers();
+    }
+    let answer = unsafe { is_subtype(a, b) };
+    keep_subtype_answer(a, b, answer != 0);
+    answer
+}
+
+/// The last answers of [`PyType_IsSubtype`]: the two types, by address (a
+/// type that C has seen is never freed), and the answer in the second's lowest
+/// bit.
+static SUBTYPES: [[std::sync::atomic::AtomicUsize; 2]; 256] =
+    [const { [const { std::sync::atomic::AtomicUsize::new(0) }; 2] }; 256];
+
+/// The count of changed lineages (see
+/// [`weavepy_vm::rare_events::lineage_changes`]) that the answers hold for.
+static SUBTYPES_FOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn subtype_place(
+    a: *mut PyTypeObject,
+    b: *mut PyTypeObject,
+) -> &'static [std::sync::atomic::AtomicUsize; 2] {
+    let h = (a as u64 ^ (b as u64).rotate_left(21)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    &SUBTYPES[(h >> 56) as usize]
+}
+
+/// The answer kept for `a` and `b`. The first word is of both, so that no two
+/// halves of different answers are taken for one.
+#[inline]
+fn subtype_answer(a: *mut PyTypeObject, b: *mut PyTypeObject) -> Option<bool> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if SUBTYPES_FOR.load(Relaxed) != weavepy_vm::rare_events::lineage_changes() {
+        return None;
+    }
+    let [both, second] = subtype_place(a, b);
+    let (w, v) = (both.load(Relaxed), second.load(Relaxed));
+    (v & !1 == b as usize && w == a as usize ^ v.rotate_left(17)).then_some(v & 1 != 0)
+}
+
+#[cold]
+fn forget_subtype_answers() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = weavepy_vm::rare_events::lineage_changes();
+    for [both, second] in &SUBTYPES {
+        both.store(0, Relaxed);
+        second.store(0, Relaxed);
+    }
+    SUBTYPES_FOR.store(now, Relaxed);
+}
+
+/// Keep `answer`, if nothing but a change of a class's lineage changes it:
+/// `a` is a built-in type, one that `PyType_Ready` is done with, or a class
+/// made in Python.
+fn keep_subtype_answer(a: *mut PyTypeObject, b: *mut PyTypeObject, answer: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (of_a, of_b) = (known_flags(a), known_flags(b));
+    let done = if of_a & tyflag::READIED != 0 {
+        (unsafe { (*a).tp_flags }) as u64 & PY_TPFLAGS_READY != 0
+    } else {
+        of_a & (tyflag::STATIC | tyflag::HEAP) != 0
+    };
+    if done && of_b & (tyflag::READIED | tyflag::STATIC | tyflag::HEAP) != 0 {
+        let v = b as usize | usize::from(answer);
+        let [both, second] = subtype_place(a, b);
+        both.store(a as usize ^ v.rotate_left(17), Relaxed);
+        second.store(v, Relaxed);
+    }
+}
+
+unsafe fn is_subtype(a: *mut PyTypeObject, b: *mut PyTypeObject) -> c_int {
+    // (A class of Python's whose `__bases__` was assigned to: its struct has
+    // the lineage that it was made with.)
+    if weavepy_vm::rare_events::lineage_changes() != 0
+        && known_flags(a) & (tyflag::HEAP | tyflag::READIED) == tyflag::HEAP
+    {
+        if let (Some(a), Some(b)) = unsafe { (bridge_ref(a), bridge_ref(b)) } {
+            return c_int::from(a.is_subclass_of(b));
+        }
     }
     // CPython walks `a->tp_mro` FIRST — the only walk that sees *multiple*
     // inheritance. numpy's `complex128` reaches `complex` solely through its
@@ -4576,8 +5749,14 @@ pub unsafe extern "C" fn PyType_IsSubtype(a: *mut PyTypeObject, b: *mut PyTypeOb
     let mro = unsafe { (*(a as *mut crate::layout::PyTypeObjectFull)).tp_mro };
     if !mro.is_null() {
         let n = unsafe { crate::containers::PyTuple_Size(mro) };
+        let plain = std::ptr::eq(unsafe { (*mro).ob_type }, PyTuple_Type.as_ptr());
         for i in 0..n {
-            let item = unsafe { crate::containers::PyTuple_GetItem(mro, i) };
+            // (A tuple's own slots, read where they are.)
+            let item = if plain {
+                unsafe { crate::mirror::tuple_slot(mro, i) }.unwrap_or(ptr::null_mut())
+            } else {
+                unsafe { crate::containers::PyTuple_GetItem(mro, i) }
+            };
             if std::ptr::eq(item as *mut PyTypeObject, b) {
                 return 1;
             }
@@ -4657,7 +5836,7 @@ pub unsafe extern "C" fn PyType_GetName(ty: *mut PyTypeObject) -> *mut PyObject 
         return ptr::null_mut();
     }
     if let Some(cls) = unsafe { bridge_type(ty) } {
-        return crate::object::into_owned(Object::from_str(cls.name.clone()));
+        return crate::texts::make(&cls.name);
     }
     let np = unsafe { (*ty).tp_name };
     if np.is_null() {
@@ -4665,5 +5844,5 @@ pub unsafe extern "C" fn PyType_GetName(ty: *mut PyTypeObject) -> *mut PyObject 
     }
     let full = unsafe { std::ffi::CStr::from_ptr(np) }.to_string_lossy();
     let bare = full.rsplit('.').next().unwrap_or(&full);
-    crate::object::into_owned(Object::from_str(bare))
+    crate::texts::make(bare)
 }

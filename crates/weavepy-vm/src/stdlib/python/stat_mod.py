@@ -161,26 +161,22 @@ _filemode_table = (
      (S_IXOTH,         "x"))
 )
 
+# The file type's character by S_IFMT(mode), and a permission triplet's
+# characters by its three bits, for filemode(). (_filemode_table stays
+# for code that reads it.)
+_filetype_chars = {bit: char for bit, char in _filemode_table[0]}
+_rwx_chars = ("---", "--x", "-w-", "-wx", "r--", "r-x", "rw-", "rwx")
+_suid_chars = ("--S", "--s", "-wS", "-ws", "r-S", "r-s", "rwS", "rws")
+_sticky_chars = ("--T", "--t", "-wT", "-wt", "r-T", "r-t", "rwT", "rwt")
+
+
 def filemode(mode):
     """Convert a file's mode to a string of the form '-rwxrwxrwx'."""
-    perm = []
-    for index, table in enumerate(_filemode_table):
-        for bit, char in table:
-            if index == 0:
-                if S_IFMT(mode) == bit:
-                    perm.append(char)
-                    break
-            else:
-                if mode & bit == bit:
-                    perm.append(char)
-                    break
-        else:
-            if index == 0:
-                # Unknown filetype
-                perm.append("?")
-            else:
-                perm.append("-")
-    return "".join(perm)
+    # (A set-ID or sticky bit shows in its triplet's execute place.)
+    return (_filetype_chars.get(mode & 0o170000, "?")
+            + (_suid_chars if mode & 0o4000 else _rwx_chars)[(mode >> 6) & 7]
+            + (_suid_chars if mode & 0o2000 else _rwx_chars)[(mode >> 3) & 7]
+            + (_sticky_chars if mode & 0o1000 else _rwx_chars)[mode & 7])
 
 
 # Windows FILE_ATTRIBUTE constants for interpreting os.stat()'s

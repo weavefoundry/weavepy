@@ -6,8 +6,11 @@
 //! most once a millisecond, the process looks at its resident set and:
 //!
 //! - releases the code pages it no longer runs (see [`crate::text_trim`]);
-//! - keeps freed heap resident longer once it's large (see
-//!   [`crate::alloc::note_resident`]).
+//! - keeps freed heap resident longer once it's large, and on Linux gives a
+//!   heap that is large or growing fast huge pages (see
+//!   [`crate::alloc::note_resident`]);
+//! - frees the large blocks kept for reuse that have sat idle (see
+//!   [`crate::alloc::trim_large_blocks`]).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -37,8 +40,13 @@ pub(crate) extern "C" fn tick() {
         return;
     }
     NEXT_LOOK.store(now + LOOK_EVERY_MICROS, Ordering::Relaxed);
+    crate::alloc::trim_large_blocks();
     if let Some(resident) = crate::text_trim::resident() {
-        crate::alloc::note_resident(resident.all);
-        crate::text_trim::grown(resident, now, weavepy_vm::import_activity());
+        let imports = weavepy_vm::import_activity();
+        // (A JIT compile's working memory comes and goes like an
+        // import's: neither is the program's heap growing.)
+        let events = imports.events + weavepy_vm::compile_events();
+        crate::alloc::note_resident(resident.all, resident.files, now, events);
+        crate::text_trim::grown(resident, now, imports);
     }
 }

@@ -13,7 +13,7 @@ use crate::sync::RefCell;
 
 use crate::error::{type_error, RuntimeError};
 use crate::import::ModuleCache;
-use crate::object::{BuiltinFn, DictData, DictKey, Object, PyModule};
+use crate::object::{BuiltinFn, DictData, DictKey, Object, PyFunction, PyModule};
 
 pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
     let dict = Rc::new(RefCell::new(DictData::default()));
@@ -31,9 +31,20 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             DictKey(Object::from_static("_partial_call")),
             Object::Builtin(Rc::new(BuiltinFn {
                 name: PARTIAL_CALL_NAME,
-                binds_instance: false,
+                // (A method: `p.__call__` and a subclass's
+                // `super().__call__` read it bound to the instance.)
+                binds_instance: true,
                 call: Box::new(|args| partial_call(args, &[])),
                 call_kw: Some(Box::new(partial_call)),
+            })),
+        );
+        d.insert(
+            DictKey(Object::from_static("_partial_repr_for")),
+            Object::Builtin(Rc::new(BuiltinFn {
+                name: "_partial_repr_for",
+                binds_instance: false,
+                call: Box::new(partial_repr_for),
+                call_kw: None,
             })),
         );
         d.insert(
@@ -42,6 +53,24 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
                 name: "_partial_new_for",
                 binds_instance: false,
                 call: Box::new(partial_new_for),
+                call_kw: None,
+            })),
+        );
+        d.insert(
+            DictKey(Object::from_static("_update_wrapper_plain")),
+            Object::Builtin(Rc::new(BuiltinFn {
+                name: "_update_wrapper_plain",
+                binds_instance: false,
+                call: Box::new(update_wrapper_plain),
+                call_kw: None,
+            })),
+        );
+        d.insert(
+            DictKey(Object::from_static("_throw_into")),
+            Object::Builtin(Rc::new(BuiltinFn {
+                name: "_throw_into",
+                binds_instance: false,
+                call: Box::new(throw_into),
                 call_kw: None,
             })),
         );
@@ -96,6 +125,95 @@ struct PartialReg {
     cls: crate::sync::Weak<crate::types::TypeObject>,
     placeholder: Object,
     py_new: Object,
+    /// Whether the class lays out exactly [`PARTIAL_SLOTS`], in order (its
+    /// instances' slots are then built in one piece).
+    laid_out: std::sync::OnceLock<bool>,
+}
+
+thread_local! {
+    /// The partials whose repr this thread is writing, by address
+    /// (`reprlib.recursive_repr`'s guard, CPython's `Py_ReprEnter`).
+    static PARTIAL_REPR_RUNNING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// `_partial_repr_for(fallback)`: `partial.__repr__`, natively for an
+/// instance laid out as [`partial_new`] lays one out:
+/// `module.qualname(func, *args, k=v, ...)` over a snapshot of the three
+/// fields taken first (GH-144475), `...` for a partial whose repr is
+/// already being written on this thread. Anything else runs `fallback`
+/// (the Python method).
+fn partial_repr_for(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [fallback] = args else {
+        return Err(type_error("_partial_repr_for() takes a fallback"));
+    };
+    let fallback = fallback.clone();
+    Ok(Object::Builtin(Rc::new(BuiltinFn {
+        name: "__repr__",
+        binds_instance: true,
+        call: Box::new(move |a: &[Object]| {
+            if let [Object::Instance(inst)] = a {
+                if let Some(r) = partial_repr_native(inst) {
+                    return r;
+                }
+            }
+            let interp = crate::builtins::reentrant_interp()?;
+            let globals = interp.builtins_dict();
+            interp.call(&fallback, a, &[], &globals)
+        }),
+        call_kw: None,
+    })))
+}
+
+/// [`partial_repr_for`]'s native half; `None` for an instance laid out
+/// otherwise.
+fn partial_repr_native(
+    inst: &crate::sync::Rc<crate::types::PyInstance>,
+) -> Option<Result<Object, RuntimeError>> {
+    let (func, pargs, kw) =
+        with_partial_fields(inst, |[f, a, k, _]| (f.clone(), a.clone(), k.clone()))?;
+    let (Object::Tuple(pargs), Object::Dict(kw)) = (&pargs, &kw) else {
+        return None;
+    };
+    let key = Rc::as_ptr(inst) as usize;
+    if PARTIAL_REPR_RUNNING.with(|r| r.borrow().contains(&key)) {
+        return Some(Ok(Object::from_static("...")));
+    }
+    let items: Vec<(Object, Object)> = kw
+        .try_borrow()
+        .ok()?
+        .iter()
+        .map(|(k, v)| (k.0.clone(), v.clone()))
+        .collect();
+    PARTIAL_REPR_RUNNING.with(|r| r.borrow_mut().push(key));
+    let r = (|| {
+        let interp = crate::builtins::reentrant_interp()?;
+        let cls = Object::Type(inst.cls());
+        let module = interp.load_attr_public(&cls, "__module__")?;
+        let module = interp.str_object(&module)?;
+        let qualname = interp.load_attr_public(&cls, "__qualname__")?;
+        let qualname = interp.str_object(&qualname)?;
+        let mut out = format!("{module}.{qualname}(");
+        out.push_str(&interp.repr_object(&func)?);
+        for a in pargs.iter() {
+            out.push_str(", ");
+            out.push_str(&interp.repr_object(a)?);
+        }
+        for (k, v) in &items {
+            out.push_str(", ");
+            out.push_str(&interp.str_object(k)?);
+            out.push('=');
+            out.push_str(&interp.repr_object(v)?);
+        }
+        out.push(')');
+        Ok(Object::from_str(out))
+    })();
+    PARTIAL_REPR_RUNNING.with(|r| {
+        let mut r = r.borrow_mut();
+        if let Some(at) = r.iter().rposition(|&k| k == key) {
+            r.remove(at);
+        }
+    });
+    Some(r)
 }
 
 /// `_partial_new_for(partial, Placeholder, _partial_new)`: the native
@@ -107,11 +225,27 @@ fn partial_new_for(args: &[Object]) -> Result<Object, RuntimeError> {
             "_partial_new_for expected (partial, Placeholder, __new__)",
         ));
     };
+    // (The latest `functools` module's class: see `is_partial_exact`.)
+    PARTIAL_TYPE_ADDR.store(
+        Rc::as_ptr(cls) as usize,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let reg = Rc::new(PartialReg {
         cls: Rc::downgrade(cls),
         placeholder: placeholder.clone(),
         py_new: py_new.clone(),
+        laid_out: std::sync::OnceLock::new(),
     });
+    // (`partial(f, *args)` of the exact class builds in place through the
+    // class's constructor hook, which finds this registration on it.)
+    if cls
+        .native_ext
+        .set(crate::rc_unsize!(reg.clone() => dyn std::any::Any + Send + Sync))
+        .is_ok()
+    {
+        cls.pure_new.set(Some(partial_pure_new));
+        cls.pure_new_kw.set(Some(&VAR_KEYWORDS));
+    }
     let reg_kw = reg.clone();
     Ok(Object::Builtin(Rc::new(BuiltinFn {
         name: "__new__",
@@ -156,6 +290,38 @@ pub(crate) fn partial_inline(inst: &crate::types::PyInstance) -> Option<(Object,
     .flatten()
 }
 
+/// The call a placeholder-free `partial` instance that stores keywords
+/// alone stands for (`partial(obj.method, scale=2)`): its function and
+/// its keywords' dict, counted copies. `None` for one with stored
+/// positional arguments or fields laid out any other way.
+pub(crate) fn partial_keyword_call(inst: &crate::types::PyInstance) -> Option<(Object, Object)> {
+    with_partial_fields(inst, |[func, args, kw, phcount]| {
+        let (Object::Int(0), Object::Tuple(args), Object::Dict(_)) = (phcount, args, kw) else {
+            return None;
+        };
+        if !args.is_empty() {
+            return None;
+        }
+        Some((func.clone(), kw.clone()))
+    })
+    .flatten()
+}
+
+/// The address of the `partial` class the latest `functools` module
+/// registered (0 before any has).
+static PARTIAL_TYPE_ADDR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether `obj` may be an instance of the `partial` class itself, by its
+/// class's address alone: a cheap filter for a call site, which confirms
+/// it by the class's native `__call__` (an address can come to name
+/// another class once a re-imported module's first class has died).
+#[inline(always)]
+pub(crate) fn is_partial_exact(obj: &Object) -> bool {
+    matches!(obj, Object::Instance(inst)
+        if std::ptr::from_ref(inst.cls_raw()) as usize
+            == PARTIAL_TYPE_ADDR.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Whether `b` is a `partial` class's native `__call__`.
 #[inline]
 pub(crate) fn is_partial_call(b: &BuiltinFn) -> bool {
@@ -182,7 +348,7 @@ pub(crate) fn with_partial_call<R>(
 
 thread_local! {
     /// The interned names of a partial's first four slots.
-    static PARTIAL_KEYS: [crate::shared_value::SharedStr; 4] = PARTIAL_SLOTS[..4]
+    static PARTIAL_KEYS: crate::gil::ReleaseUnderGil<[crate::shared_value::SharedStr; 4]> = crate::gil::ReleaseUnderGil::new(PARTIAL_SLOTS[..4]
         .iter()
         .map(|name| match crate::stdlib::sys::intern_name(name) {
             Object::Str(s) => s,
@@ -190,7 +356,7 @@ thread_local! {
         })
         .collect::<Vec<_>>()
         .try_into()
-        .unwrap_or_else(|_| unreachable!("four names"));
+        .unwrap_or_else(|_| unreachable!("four names")));
 }
 
 /// `f` over a partial instance's `_func`, `_args`, `_keywords`, and
@@ -200,10 +366,20 @@ fn with_partial_fields<R>(
     inst: &crate::types::PyInstance,
     f: impl FnOnce([&Object; 4]) -> R,
 ) -> Option<R> {
+    /// The `__slots__` layout found led by the four names (see
+    /// `SlotStorage::leading_memo`): a store with it skips their
+    /// comparison at every call.
+    static PARTIAL_LAYOUT: crate::types::LayoutMemo = crate::types::LayoutMemo::new();
+    // (The remembered layout first: it needs no names, so no thread-local.)
+    // SAFETY: a read; `f` runs no code that could borrow the slots.
+    if let Some(fields) = unsafe { inst.slots.peek() }?.leading_memo_hit(&PARTIAL_LAYOUT) {
+        return Some(f(fields));
+    }
     PARTIAL_KEYS.with(|keys| {
         // SAFETY: a read; `f` runs no code that could borrow the slots.
         let slots = unsafe { inst.slots.peek() }?;
-        let fields = slots.leading_interned([&keys[0], &keys[1], &keys[2], &keys[3]])?;
+        let fields =
+            slots.leading_memo(&PARTIAL_LAYOUT, [&keys[0], &keys[1], &keys[2], &keys[3]])?;
         Some(f(fields))
     })
 }
@@ -212,10 +388,47 @@ fn with_partial_fields<R>(
 /// stores them.
 const PARTIAL_SLOTS: [&str; 5] = ["_func", "_args", "_keywords", "_phcount", "_merger"];
 
+/// What `partial(func, *rest, **kw)` stores when `func` is a `partial` of
+/// its own (of `cls` or a subclass): that one's function, its positionals
+/// before `rest`, and its keywords under `kw`'s. The three come back as
+/// they were for any other callable; `None` for a partial that stores a
+/// `Placeholder`, which the Python `__new__` merges.
+fn flattened<'a>(
+    cls: &Rc<crate::types::TypeObject>,
+    func: &'a Object,
+    rest: &'a [Object],
+    kw: DictData,
+) -> Option<(
+    std::borrow::Cow<'a, Object>,
+    std::borrow::Cow<'a, [Object]>,
+    DictData,
+)> {
+    use std::borrow::Cow;
+    let inst = match func {
+        Object::Instance(i) if i.cls_raw().is_subclass_of(cls) => i,
+        _ => return Some((Cow::Borrowed(func), Cow::Borrowed(rest), kw)),
+    };
+    with_partial_call(inst, |f, args, keywords| {
+        let mut all = Vec::with_capacity(args.len() + rest.len());
+        all.extend_from_slice(args);
+        all.extend_from_slice(rest);
+        let kw = if keywords.is_empty() {
+            kw
+        } else {
+            let mut both = keywords.clone();
+            for (k, v) in kw.iter() {
+                both.insert(k.clone(), v.clone());
+            }
+            both
+        };
+        Some((Cow::Owned(f.clone()), Cow::Owned(all), kw))
+    })
+}
+
 /// `partial.__new__(cls, func, /, *args, **keywords)` for the common
-/// shape: a callable that isn't itself a partial, and no `Placeholder`.
-/// Everything else (merging a partial's arguments, placeholders, and
-/// every error) runs the pure-Python `__new__`.
+/// shape: a callable (a partial's own call is taken over: see
+/// [`flattened`]), and no `Placeholder`. Everything else (placeholders,
+/// and every error) runs the pure-Python `__new__`.
 fn partial_new(
     reg: &PartialReg,
     args: &[Object],
@@ -237,7 +450,6 @@ fn partial_new(
         [Object::Type(sub), func, rest @ ..] => {
             sub.is_subclass_of(&cls)
                 && crate::builtins::object_is_callable(func)
-                && !matches!(func, Object::Instance(i) if i.cls().is_subclass_of(&cls))
                 && !rest.iter().any(|a| a.is_same(placeholder))
                 && !kwargs.iter().any(|(_, v)| v.is_same(placeholder))
         }
@@ -254,22 +466,144 @@ fn partial_new(
     for (k, v) in kwargs {
         kw.insert(DictKey(Object::from_str(k.clone())), v.clone());
     }
+    let Some((func, rest, kw)) = flattened(&cls, &args[1], &args[2..], kw) else {
+        let globals = interp.builtins_dict();
+        return interp.call(py_new, args, kwargs, &globals);
+    };
+    Ok(build_partial(reg, &cls, sub, &func, &rest, kw))
+}
+
+/// `partial(func, *args)` of the exact class, from its constructor hook:
+/// as [`partial_new`] builds the common shape (a callable, no
+/// `Placeholder`), anything else left to the call.
+fn partial_pure_new(cls: &Rc<crate::types::TypeObject>, args: &[Object]) -> Option<Object> {
+    let reg = cls.native_ext.get()?.downcast_ref::<PartialReg>()?;
+    let own = reg.cls.upgrade()?;
+    if !Rc::ptr_eq(&own, cls) {
+        return None;
+    }
+    let [func, rest @ ..] = args else {
+        return None;
+    };
+    if !crate::builtins::object_is_callable(func)
+        || rest.iter().any(|a| a.is_same(&reg.placeholder))
+    {
+        return None;
+    }
+    let (func, rest, kw) = flattened(&own, func, rest, DictData::default())?;
+    Some(build_partial(reg, &own, cls, &func, &rest, kw))
+}
+
+/// `partial(func, *args, **keywords)` of the exact class with keywords
+/// named at the call (`partial(int, base=2)`, a `CALL_KW` whose operands
+/// are `all`, `argc` positionals then the values of `names`): as
+/// [`partial_pure_new`] builds it, the keywords stored under the call's
+/// own name strings. The constructor ran `__new__` through the general
+/// keyword call, which made `String` pairs and the class's whole
+/// instantiation (5,300 instructions against CPython's 1,600). `None`
+/// for anything [`partial_new`] leaves to the Python `__new__`.
+pub(crate) fn partial_pure_new_kw(
+    cls: &Rc<crate::types::TypeObject>,
+    all: &[Object],
+    argc: usize,
+    names: &[Object],
+) -> Option<Object> {
+    let reg = cls.native_ext.get()?.downcast_ref::<PartialReg>()?;
+    let own = reg.cls.upgrade()?;
+    if !Rc::ptr_eq(&own, cls) || argc == 0 || all.len() != argc + names.len() {
+        return None;
+    }
+    let (func, rest, vals) = (&all[0], &all[1..argc], &all[argc..]);
+    if !crate::builtins::object_is_callable(func)
+        || rest.iter().chain(vals).any(|a| a.is_same(&reg.placeholder))
+    {
+        return None;
+    }
+    let mut kw = DictData::default();
+    for (k, v) in names.iter().zip(vals) {
+        if !matches!(k, Object::Str(_)) {
+            return None;
+        }
+        kw.insert(DictKey(k.clone()), v.clone());
+    }
+    let (func, rest, kw) = flattened(&own, func, rest, kw)?;
+    Some(build_partial(reg, &own, cls, &func, &rest, kw))
+}
+
+/// The sentinel parameter list that marks a class whose pure constructor
+/// takes any keywords (see `Interpreter::core_pure_new_kw`).
+pub(crate) static VAR_KEYWORDS: &[&str] = &["**"];
+
+/// `_throw_into(gen, value, traceback)`, for `contextlib` (see
+/// `Interpreter::throw_into`).
+fn throw_into(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [gen, value, traceback] = args else {
+        return Err(type_error(format!(
+            "_throw_into expected 3 arguments, got {}",
+            args.len()
+        )));
+    };
+    let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() else {
+        return Err(crate::error::runtime_error(
+            "_throw_into: no running interpreter",
+        ));
+    };
+    // SAFETY: published by an enclosing VM frame still live on this thread;
+    // the GIL keeps the access exclusive.
+    let interp = unsafe { &mut *ptr };
+    interp.throw_into(gen, value, traceback)
+}
+
+/// A new `partial` instance of `sub` (a subclass of `cls`, the registered
+/// class) over `func`, the stored positionals and keywords, its slots laid
+/// out as both constructors lay them out.
+fn build_partial(
+    reg: &PartialReg,
+    cls: &Rc<crate::types::TypeObject>,
+    sub: &Rc<crate::types::TypeObject>,
+    func: &Object,
+    rest: &[Object],
+    kw: DictData,
+) -> Object {
     let keywords = Object::Dict(Rc::new(RefCell::new(kw)));
     crate::gc_trace::track(&keywords);
     let values = [
-        args[1].clone(),
-        Object::new_tuple(args[2..].to_vec()),
+        func.clone(),
+        Object::tuple_from_slice(rest),
         keywords,
         Object::Int(0),
         Object::None,
     ];
-    let inst = crate::types::PyInstance::new(sub.clone());
-    for (name, v) in PARTIAL_SLOTS.iter().zip(values) {
-        inst.slot_set(name, v);
-    }
+    // (The exact class's slots in one piece; a subclass's own layout has
+    // its own slots after these.)
+    let layout = Rc::ptr_eq(sub, cls)
+        .then(|| cls.own_slot_layout())
+        .flatten()
+        .filter(|layout| {
+            *reg.laid_out.get_or_init(|| {
+                layout.len() == PARTIAL_SLOTS.len()
+                    && layout
+                        .iter()
+                        .zip(PARTIAL_SLOTS)
+                        .all(|(k, n)| matches!(&k.0, Object::Str(s) if s.as_ref() == n))
+            })
+        });
+    let inst = match layout {
+        Some(layout) => crate::types::PyInstance::with_slots(
+            sub.clone(),
+            crate::types::SlotStorage::from_layout_array(layout.clone(), values),
+        ),
+        None => {
+            let inst = crate::types::PyInstance::new(sub.clone());
+            for (name, v) in PARTIAL_SLOTS.iter().zip(values) {
+                inst.slot_set(name, v);
+            }
+            inst
+        }
+    };
     let obj = Object::Instance(Rc::new(inst));
     crate::gc_trace::track(&obj);
-    Ok(obj)
+    obj
 }
 
 /// `partial.__call__(self, /, *args, **keywords)` without a Python
@@ -326,6 +660,13 @@ fn partial_call(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
     let Object::Tuple(stored) = &stored_args else {
         return Err(type_error("partial 'args' must be a tuple"));
     };
+    // A Python function with stored keywords and none from the call
+    // (`partial(scale, by=3)(x)`): bound by name straight onto its locals.
+    if let (Object::Function(f), Object::Dict(kw), true) = (&func, &stored_kw, kwargs.is_empty()) {
+        if let Some(r) = interp.call_python_partial(f, stored, &args[1..], kw) {
+            return r;
+        }
+    }
     let mut call_args: Vec<Object> = Vec::with_capacity(stored.len() + args.len() - 1);
     call_args.extend(stored.iter().cloned());
     call_args.extend_from_slice(&args[1..]);
@@ -363,8 +704,9 @@ fn partial_call(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
 
 /// `cmp_to_key(mycmp)` — CPython implements this in C so the module
 /// attribute is a non-binding builtin (a test class stores it as a
-/// class attribute and calls it through `self.`). The K-class factory
-/// itself stays in the frozen `functools.py` (`_cmp_to_key_py`).
+/// class attribute and calls it through `self.`). The key factory it
+/// returns is the frozen `functools.py`'s `_CmpToKey`, one class for every
+/// call (`_cmp_to_key_py`, the pure-Python version, makes a class a call).
 fn cmp_to_key(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
     let mycmp = match (args, kwargs) {
         ([m], []) => m.clone(),
@@ -389,9 +731,36 @@ fn cmp_to_key(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
     let Some(functools) = interp.module_cache().get("functools") else {
         return Err(type_error("cmp_to_key() requires functools to be imported"));
     };
-    let factory = interp.load_attr_public(&functools, "_cmp_to_key_py")?;
+    let factory = interp.load_attr_public(&functools, "_CmpToKey")?;
+    if let Object::Type(t) = &factory {
+        if t.immutable.get() {
+            CMP_TO_KEY_CLASS.with(|c| c.set(Rc::as_ptr(t) as usize));
+        }
+    }
     let globals = interp.builtins_dict();
     interp.call(&factory, &[mycmp], &[], &globals)
+}
+
+thread_local! {
+    /// The address of the frozen `functools._CmpToKey` class (an immutable
+    /// type, as CPython's `functools.KeyWrapper`), recorded by
+    /// [`cmp_to_key`]; zero until the first call.
+    static CMP_TO_KEY_CLASS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The comparison function a `cmp_to_key(mycmp)` key factory wraps, when
+/// `key` is one: a sort by it can compare items with `mycmp(a, b) < 0`
+/// directly, which is what the wrappers' `<` does (CPython's
+/// `KeyWrapper.__lt__`), without making a wrapper per item.
+pub(crate) fn cmp_key_func(key: &Object) -> Option<Object> {
+    let Object::Instance(inst) = key else {
+        return None;
+    };
+    let cls = inst.class.try_borrow().ok()?;
+    if Rc::as_ptr(&cls) as usize != CMP_TO_KEY_CLASS.with(|c| c.get()) || !cls.immutable.get() {
+        return None;
+    }
+    inst.slots.try_borrow().ok()?.get("_mycmp").cloned()
 }
 
 // ---------------------------------------------------------------------------
@@ -440,8 +809,7 @@ static LRU_TYPE_ADDR: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 
 fn lru_type() -> Rc<crate::types::TypeObject> {
     thread_local! {
-        static LRU_TYPE: RefCell<Option<Rc<crate::types::TypeObject>>> =
-            const { RefCell::new(None) };
+        static LRU_TYPE: crate::gil::ReleaseUnderGil<RefCell<Option<Rc<crate::types::TypeObject>>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
     }
     LRU_TYPE.with(|slot| {
         if let Some(t) = slot.borrow().as_ref() {
@@ -604,7 +972,7 @@ fn lru_cache_wrapper_new(args: &[Object]) -> Result<Object, RuntimeError> {
     };
     let inst = Rc::new(crate::types::PyInstance::new(lru_type()));
     let values = [
-        Object::Dict(Rc::new(RefCell::new(DictData::default()))),
+        crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(DictData::default())))),
         Object::ByteArray(Rc::new(RefCell::new(lru_state::new(limit, flags)))),
         user_function.clone(),
         cache_info_cls.clone(),
@@ -774,10 +1142,150 @@ fn native_lru_tuple_key(key: &Object, depth: usize, remaining: &mut usize) -> bo
                 || Rc::ptr_eq(cls, &builtins.str_)
                 || Rc::ptr_eq(cls, &builtins.bytes_)
                 || Rc::ptr_eq(cls, &builtins.tuple_)
+                // (Or a user class that hashes and compares by identity,
+                // `typing`'s generics; see the instance arm below. The
+                // other builtin classes stay off this path: a typed key's
+                // `float` or `bool` would meet `1 == 1.0 == True`.)
+                || (!cls.flags.is_builtin && crate::object::type_hash_is_identity(cls))
         }
         Object::Tuple(items) if depth > 0 && items.len() <= *remaining => items
             .iter()
             .all(|item| native_lru_tuple_key(item, depth - 1, remaining)),
+        // An argument that hashes and compares by identity (`typing`'s
+        // `_tp_cache` keys an alias and a class): nothing runs for either,
+        // and an evicted key is released with the cache consistent.
+        // (Or a plain weak reference hashed before, which equals only
+        // itself natively: see `weakref_real::plain_ref_key_hash`.)
+        Object::Instance(i) => {
+            crate::object::identity_instance(i)
+                || crate::stdlib::weakref_real::plain_ref_key_hash(i).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// `Interpreter::leaf_instance_hash` of `v` by the running thread's
+/// interpreter.
+fn leaf_instance_hash(v: &Object) -> Option<i64> {
+    // SAFETY: the running thread's interpreter, under the GIL; the
+    // evaluation runs no Python and takes no frame.
+    let interp = unsafe { &*crate::vm_singletons::current_interpreter_ptr()? };
+    interp.leaf_instance_hash(v)
+}
+
+/// `Interpreter::leaf_instance_eq` of a stored key's item and a probe's,
+/// by the running thread's interpreter.
+fn leaf_instance_eq(stored: &Object, key: &Object) -> Option<bool> {
+    // SAFETY: as in `leaf_instance_hash`.
+    let interp = unsafe { &*crate::vm_singletons::current_interpreter_ptr()? };
+    interp.leaf_instance_eq(stored, key)
+}
+
+/// The Python hash of a key item a probe takes (native scalars, objects
+/// that hash by identity, and, `depth` deep, tuples of these), or `None`.
+fn item_hash(item: &Object, depth: u32) -> Option<i64> {
+    Some(match item {
+        Object::Int(i) => crate::object::py_hash_long_i64(*i),
+        Object::Str(s) => crate::shared_value::SharedStr::hash_cached(s),
+        Object::None | Object::Bool(_) | Object::Float(_) | Object::Bytes(_) => {
+            crate::object::py_hash_value(item)?
+        }
+        // An object that hashes and compares by identity (`typing`'s
+        // `_tp_cache` keys an alias and a class), as the native key admits
+        // it (see `native_lru_tuple_key`).
+        Object::Instance(_) | Object::Type(_) if identity_item(item) => {
+            crate::object::identity_hash(item)
+        }
+        // A plain weak reference's remembered hash, or the hash of an
+        // instance whose class's `__hash__` evaluates as a pure leaf
+        // (`ipaddress`'s cached properties key on the address).
+        Object::Instance(i) => match crate::stdlib::weakref_real::plain_ref_key_hash(i) {
+            Some(h) => h,
+            None => leaf_instance_hash(item)?,
+        },
+        // (`Dict[str, Any]`'s parameters.)
+        Object::Tuple(items) if depth > 0 => {
+            let mut hash = crate::object::TupleHasher::new();
+            for it in items.iter() {
+                hash.push(item_hash(it, depth - 1)?);
+            }
+            hash.finish(items.len())
+        }
+        _ => return None,
+    })
+}
+
+/// Whether a probe's key item `arg` equals a stored key's `item`, as the
+/// tuples' comparison would find, when that runs no Python code: `None`
+/// when it might (a pairing only Python's `==` settles).
+fn item_eq(arg: &Object, item: &Object, depth: u32) -> Option<bool> {
+    Some(match (arg, item) {
+        (Object::Int(a), Object::Int(b)) => a == b,
+        (Object::Str(a), Object::Str(b)) => {
+            crate::shared_value::SharedStr::ptr_eq(a, b)
+                || crate::dictmap::key_bytes_eq(a.as_bytes(), b.as_bytes())
+        }
+        (Object::Bytes(a), Object::Bytes(b)) => a[..] == b[..],
+        // The same object: equal, as the tuples' comparison finds it by
+        // identity before any `__eq__`.
+        (a @ (Object::Instance(_) | Object::Type(_)), b) if a.is_same(b) => true,
+        // Two identity-comparing objects: the same one or unequal (no
+        // `__eq__` of either runs).
+        (a @ (Object::Instance(_) | Object::Type(_)), b)
+            if identity_item(a) && identity_item(b) =>
+        {
+            a.is_same(b)
+        }
+        // Two instances of a class whose `__eq__` evaluates as a pure leaf:
+        // the stored item's, as the tuples' comparison calls it.
+        (Object::Instance(_), Object::Instance(_)) => leaf_instance_eq(item, arg)?,
+        (Object::Instance(_) | Object::Type(_), _) => return None,
+        (Object::Tuple(a), Object::Tuple(b)) if depth > 0 => {
+            if a.len() != b.len() {
+                return Some(false);
+            }
+            for (x, y) in a.iter().zip(b.iter()) {
+                if !item_eq(x, y, depth - 1)? {
+                    return Some(false);
+                }
+            }
+            true
+        }
+        // A tuple against anything else (or past the depth): Python's.
+        (Object::Tuple(_), _) => return None,
+        // A scalar never equals a tuple.
+        (_, Object::Tuple(_)) => false,
+        // (`bytes` against a `str` may warn under `-b`.)
+        (Object::Bytes(_), _) | (_, Object::Bytes(_)) => return None,
+        // Builtin scalars compare natively (`1 == 1.0 == True`), identity
+        // first as a tuple's items do.
+        (
+            arg,
+            item @ (Object::None
+            | Object::Bool(_)
+            | Object::Int(_)
+            | Object::Long(_)
+            | Object::Float(_)
+            | Object::Str(_)
+            | Object::WStr(_)),
+        ) => arg.is_same(item) || arg.eq_value(item),
+        _ => return None,
+    })
+}
+
+/// Whether `item` hashes and compares by identity with nothing run, as
+/// [`native_lru_tuple_key`] admits an instance or a class.
+fn identity_item(item: &Object) -> bool {
+    match item {
+        Object::Instance(i) => crate::object::identity_instance(i),
+        Object::Type(cls) => {
+            let builtins = crate::builtin_types::builtin_types();
+            Rc::ptr_eq(cls, &builtins.int_)
+                || Rc::ptr_eq(cls, &builtins.str_)
+                || Rc::ptr_eq(cls, &builtins.bytes_)
+                || Rc::ptr_eq(cls, &builtins.tuple_)
+                || (!cls.flags.is_builtin && crate::object::type_hash_is_identity(cls))
+        }
         _ => false,
     }
 }
@@ -870,7 +1378,11 @@ fn scalar_lru_operation(
                     crate::object::key_cmp_deferred(|| data.get_index_of(&DictKey(key.clone())));
                 let found = found?;
                 if deferred {
-                    return Err(invalid_lru_order());
+                    // Two distinct keys that only Python's `==` can settle
+                    // (two references to one referent): the fallback's
+                    // lookup, outside these borrows, compares them.
+                    lru_demote(state, &mut data, &mut bytes)?;
+                    return Ok(ScalarLru::Slow);
                 }
                 found
             }
@@ -956,6 +1468,10 @@ fn lru_native_lookup(
             let value = data.get_index(index)?.1.clone();
             if bounded {
                 lru_state::Links::new(&mut bytes, data.len())?.touch(index)?;
+                // (Counted with the scalar path's: the bounded native hits
+                // keep the same recency links.)
+                #[cfg(test)]
+                note_scalar_lru_event(0);
             }
             lru_state::hit(&mut bytes)?;
             Some(NativeLookup::Hit(value))
@@ -1034,6 +1550,8 @@ fn native_store_in<P: ExactProbe>(
             return Ok(None);
         };
         links.touch(head).ok_or_else(invalid_lru_order)?;
+        #[cfg(test)]
+        note_scalar_lru_event(1);
         let evicted = data.replace_index_unique(head, hash, DictKey(key.clone()), result.clone());
         return Ok(Some(evicted));
     }
@@ -1140,8 +1658,8 @@ fn lru_flush_deferred() -> Result<(), RuntimeError> {
 /// `args`, settled natively without running Python code: the hit, or the
 /// exact miss the caller may run the wrapped function for in place (see
 /// [`LruProbe`]), or `None`, nothing touched, for the full call. The core
-/// loop and the frame JIT try it at a `CALL` of an instance: a sole exact
-/// `int` or `str` argument of an untyped wrapper, while nothing else holds
+/// loop and the frame JIT try it at a `CALL` of an instance: native
+/// positional arguments (of a typed wrapper too), while nothing else holds
 /// its state.
 #[inline]
 pub(crate) fn lru_probe(inst: &crate::types::PyInstance, args: &[Object]) -> Option<LruProbe> {
@@ -1152,19 +1670,97 @@ pub(crate) fn lru_probe(inst: &crate::types::PyInstance, args: &[Object]) -> Opt
         return None;
     }
     match args {
-        // A sole exact `int` or `str` is its own key.
-        [key @ (Object::Int(_) | Object::Str(_))] => {
-            lru_probe_with::<_, true>(inst, &crate::object::LeafProbe::new(key)?, || key.clone())
-        }
-        // Other native positional arguments key on their tuple, probed
-        // without building it unless the call misses.
-        [_, ..] if args.len() <= LRU_ARGS_MAX => {
-            lru_probe_with::<_, true>(inst, &ArgsProbe::new(args, &[], &[])?, || {
-                Object::new_tuple(args.to_vec())
-            })
-        }
+        // A sole exact `int` or `str` is its own key (an untyped wrapper's).
+        [key @ (Object::Int(_) | Object::Str(_))] => lru_probe_with::<_, true>(
+            inst,
+            |typed| CallProbe::sole(key, typed),
+            |typed| sole_key(key, typed),
+        ),
+        // Other native positional arguments, and a call with none, key on
+        // their tuple, probed without building it unless the call misses.
+        _ if args.len() <= LRU_ARGS_MAX => lru_probe_with::<_, true>(
+            inst,
+            |typed| CallProbe::args(args, typed),
+            |typed| lru_make_key(args, &[], typed),
+        ),
         _ => None,
     }
+}
+
+/// The key of a sole exact `int` or `str` argument: itself, or with its
+/// class for a typed wrapper.
+fn sole_key(key: &Object, typed: bool) -> Object {
+    if typed {
+        lru_make_key(std::slice::from_ref(key), &[], true)
+    } else {
+        key.clone()
+    }
+}
+
+/// [`lru_hit`] of `inst` if it's a wrapper (`f(*args)` forwarded to one,
+/// as `typing`'s `_tp_cache` does).
+pub(crate) fn lru_hit_if_wrapper(
+    inst: &crate::types::PyInstance,
+    args: &[Object],
+) -> Option<Object> {
+    if std::ptr::from_ref(inst.cls_raw()) as usize
+        != LRU_TYPE_ADDR.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return None;
+    }
+    lru_hit(inst, args)
+}
+
+/// The wrapper that a call of `callee` calls, and the receiver it takes
+/// first: `callee` itself, or a method bound to a wrapper (`C.make(x)`
+/// under `@classmethod` and `@lru_cache`, through an imported name).
+pub(crate) fn lru_callee(callee: &Object) -> Option<(&crate::types::PyInstance, Option<&Object>)> {
+    let (f, receiver) = match callee {
+        Object::BoundMethod(bm) if !bm.redispatch_descriptor => (&bm.function, Some(&bm.receiver)),
+        f => (f, None),
+    };
+    match f {
+        Object::Instance(inst) if is_lru_wrapper(f) => Some((inst, receiver)),
+        _ => None,
+    }
+}
+
+/// [`lru_hit`] of the wrapper `inst` over `receiver`, if any, and `args`.
+pub(crate) fn lru_hit_spread(
+    inst: &crate::types::PyInstance,
+    receiver: Option<&Object>,
+    args: &[Object],
+) -> Option<Object> {
+    let Some(receiver) = receiver else {
+        return lru_hit(inst, args);
+    };
+    if args.len() >= LRU_ARGS_MAX {
+        return None;
+    }
+    let mut all: [std::mem::MaybeUninit<Object>; LRU_ARGS_MAX] =
+        [const { std::mem::MaybeUninit::uninit() }; LRU_ARGS_MAX];
+    let n = args.len() + 1;
+    for (slot, v) in all
+        .iter_mut()
+        .zip(std::iter::once(receiver).chain(args.iter()))
+    {
+        // SAFETY: a bitwise copy that is only read, and never dropped; the
+        // caller holds the value throughout.
+        slot.write(unsafe { std::ptr::read(v) });
+    }
+    // SAFETY: the first `n` were written just above.
+    lru_hit(inst, unsafe {
+        std::slice::from_raw_parts(all.as_ptr().cast::<Object>(), n)
+    })
+}
+
+/// Whether `inst`, whose class has a native `__get__`, reads through a
+/// class as itself: a `functools.lru_cache` wrapper, or a `partial`.
+pub(crate) fn reads_as_itself(inst: &crate::types::PyInstance) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cls = std::ptr::from_ref(inst.cls_raw()) as usize;
+    (cls == LRU_TYPE_ADDR.load(Relaxed) || cls == PARTIAL_TYPE_ADDR.load(Relaxed))
+        && matches!(inst.cls_raw().lookup("__get__"), Some(Object::Builtin(_)))
 }
 
 /// [`lru_probe`]'s hit for a native caller (`Interpreter::call`), which
@@ -1174,16 +1770,16 @@ fn lru_hit(inst: &crate::types::PyInstance, args: &[Object]) -> Option<Object> {
         return None;
     }
     let probe = match args {
-        [key @ (Object::Int(_) | Object::Str(_))] => {
-            lru_probe_with::<_, false>(inst, &crate::object::LeafProbe::new(key)?, || {
-                unreachable!("no miss is run")
-            })
-        }
-        [_, ..] if args.len() <= LRU_ARGS_MAX => {
-            lru_probe_with::<_, false>(inst, &ArgsProbe::new(args, &[], &[])?, || {
-                unreachable!("no miss is run")
-            })
-        }
+        [key @ (Object::Int(_) | Object::Str(_))] => lru_probe_with::<_, false>(
+            inst,
+            |typed| CallProbe::sole(key, typed),
+            |_| unreachable!("no miss is run"),
+        ),
+        _ if args.len() <= LRU_ARGS_MAX => lru_probe_with::<_, false>(
+            inst,
+            |typed| CallProbe::args(args, typed),
+            |_| unreachable!("no miss is run"),
+        ),
         _ => None,
     };
     match probe? {
@@ -1232,8 +1828,15 @@ pub(crate) fn lru_hit_kw(
     {
         return None;
     }
-    let probe = ArgsProbe::new(args, names, values)?;
-    match lru_probe_with::<_, false>(inst, &probe, || unreachable!("no miss is run"))? {
+    match lru_probe_with::<_, false>(
+        inst,
+        |typed| {
+            (!typed)
+                .then(|| ArgsProbe::new(args, names, values))
+                .flatten()
+        },
+        |_| unreachable!("no miss is run"),
+    )? {
         LruProbe::Hit(value) => Some(value),
         LruProbe::Miss(..) => None,
     }
@@ -1297,14 +1900,7 @@ impl<'a> ArgsProbe<'a> {
         };
         let mut hash = crate::object::TupleHasher::new();
         for i in 0..len {
-            hash.push(match probe.item(i) {
-                Object::Int(i) => crate::object::py_hash_long_i64(*i),
-                Object::Str(s) => crate::shared_value::SharedStr::hash_cached(s),
-                item @ (Object::None | Object::Bool(_) | Object::Float(_) | Object::Bytes(_)) => {
-                    crate::object::py_hash_value(item)?
-                }
-                _ => return None,
-            });
+            hash.push(item_hash(probe.item(i), 1)?);
         }
         probe.hash = hash.finish(len);
         Some(probe)
@@ -1350,39 +1946,13 @@ impl crate::dictmap::Probe for ArgsProbe<'_> {
             // unequal pair settles it.
             Object::Tuple(items) if items.len() == self.len => {
                 for (i, item) in items.iter().enumerate() {
-                    let equal = match (self.item(i), item) {
-                        (Object::Int(a), Object::Int(b)) => a == b,
-                        (Object::Str(a), Object::Str(b)) => {
-                            crate::shared_value::SharedStr::ptr_eq(a, b)
-                                || crate::dictmap::key_bytes_eq(a.as_bytes(), b.as_bytes())
-                        }
-                        (Object::Bytes(a), Object::Bytes(b)) => a[..] == b[..],
-                        // A scalar never equals a tuple.
-                        (_, Object::Tuple(_)) => false,
-                        // (`bytes` against a `str` may warn under `-b`.)
-                        (Object::Bytes(_), _) | (_, Object::Bytes(_)) => {
+                    match item_eq(self.item(i), item, 1) {
+                        Some(true) => {}
+                        Some(false) => return false,
+                        None => {
                             self.foreign.set(true);
                             return false;
                         }
-                        // Builtin scalars compare natively (`1 == 1.0 ==
-                        // True`), identity first as a tuple's items do.
-                        (
-                            arg,
-                            item @ (Object::None
-                            | Object::Bool(_)
-                            | Object::Int(_)
-                            | Object::Long(_)
-                            | Object::Float(_)
-                            | Object::Str(_)
-                            | Object::WStr(_)),
-                        ) => arg.is_same(item) || arg.eq_value(item),
-                        _ => {
-                            self.foreign.set(true);
-                            return false;
-                        }
-                    };
-                    if !equal {
-                        return false;
                     }
                 }
                 true
@@ -1409,13 +1979,174 @@ impl ExactProbe for ArgsProbe<'_> {
     }
 }
 
-/// [`lru_probe`] of the key `probe` stands for (`key` makes it), with a
-/// miss to run in place when `MISS` (else `None`, nothing touched).
+/// The most positional arguments a typed wrapper's call is probed with
+/// natively.
+const LRU_TYPED_MAX: usize = 4;
+
+/// A builtin class the typed key admits natively: it hashes and compares by
+/// identity (see [`identity_item`]).
+#[inline]
+fn identity_class(cls: &Rc<crate::types::TypeObject>) -> bool {
+    let builtins = crate::builtin_types::builtin_types();
+    Rc::ptr_eq(cls, &builtins.str_)
+        || Rc::ptr_eq(cls, &builtins.int_)
+        || Rc::ptr_eq(cls, &builtins.bytes_)
+        || Rc::ptr_eq(cls, &builtins.tuple_)
+        || (!cls.flags.is_builtin && crate::object::type_hash_is_identity(cls))
+}
+
+/// A typed wrapper's key for positional `args` (the arguments, then each
+/// one's class), probed in place as [`ArgsProbe`] probes an untyped one.
+struct TypedArgsProbe<'a> {
+    args: &'a [Object],
+    classes: [Option<Rc<crate::types::TypeObject>>; LRU_TYPED_MAX],
+    hash: i64,
+    foreign: std::cell::Cell<bool>,
+}
+
+impl<'a> TypedArgsProbe<'a> {
+    #[inline]
+    fn new(args: &'a [Object]) -> Option<Self> {
+        if args.len() > LRU_TYPED_MAX {
+            return None;
+        }
+        let mut classes: [Option<Rc<crate::types::TypeObject>>; LRU_TYPED_MAX] = Default::default();
+        let mut hash = crate::object::TupleHasher::new();
+        for a in args {
+            hash.push(item_hash(a, 1)?);
+        }
+        for (slot, a) in classes.iter_mut().zip(args) {
+            let cls = crate::builtins::class_of(a);
+            if !identity_class(&cls) {
+                return None;
+            }
+            // (As `identity_hash` hashes a class.)
+            hash.push(crate::object::pointer_hash(Rc::as_ptr(&cls).cast()));
+            *slot = Some(cls);
+        }
+        Some(Self {
+            args,
+            classes,
+            hash: hash.finish(2 * args.len()),
+            foreign: std::cell::Cell::new(false),
+        })
+    }
+}
+
+impl crate::dictmap::Probe for TypedArgsProbe<'_> {
+    #[inline(always)]
+    fn probe_hash(&self) -> i64 {
+        self.hash
+    }
+
+    fn probe_eq(&self, stored: &DictKey) -> bool {
+        let n = self.args.len();
+        match &stored.0 {
+            // Item by item, as the tuple's own comparison goes.
+            Object::Tuple(items) if items.len() == 2 * n => {
+                for (arg, item) in self.args.iter().zip(items.iter()) {
+                    match item_eq(arg, item, 1) {
+                        Some(true) => {}
+                        Some(false) => return false,
+                        None => {
+                            self.foreign.set(true);
+                            return false;
+                        }
+                    }
+                }
+                for (cls, item) in self.classes.iter().zip(items[n..].iter()) {
+                    match (cls, item) {
+                        (Some(c), Object::Type(t)) if Rc::ptr_eq(c, t) => {}
+                        (_, Object::Type(t)) if identity_class(t) => return false,
+                        _ => {
+                            self.foreign.set(true);
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            Object::Int(_)
+            | Object::Long(_)
+            | Object::Str(_)
+            | Object::WStr(_)
+            | Object::Bytes(_)
+            | Object::Tuple(_) => false,
+            _ => {
+                self.foreign.set(true);
+                false
+            }
+        }
+    }
+}
+
+/// The probe of a positional call's key: an untyped wrapper's sole scalar
+/// or argument tuple, or a typed wrapper's tuple with the classes.
+enum CallProbe<'a> {
+    Leaf(crate::object::LeafProbe<'a>),
+    Args(ArgsProbe<'a>),
+    Typed(TypedArgsProbe<'a>),
+}
+
+impl<'a> CallProbe<'a> {
+    #[inline(always)]
+    fn sole(key: &'a Object, typed: bool) -> Option<Self> {
+        if typed {
+            TypedArgsProbe::new(std::slice::from_ref(key)).map(CallProbe::Typed)
+        } else {
+            crate::object::LeafProbe::new(key).map(CallProbe::Leaf)
+        }
+    }
+
+    #[inline(always)]
+    fn args(args: &'a [Object], typed: bool) -> Option<Self> {
+        if typed {
+            TypedArgsProbe::new(args).map(CallProbe::Typed)
+        } else {
+            ArgsProbe::new(args, &[], &[]).map(CallProbe::Args)
+        }
+    }
+}
+
+impl crate::dictmap::Probe for CallProbe<'_> {
+    #[inline(always)]
+    fn probe_hash(&self) -> i64 {
+        match self {
+            CallProbe::Leaf(p) => p.probe_hash(),
+            CallProbe::Args(p) => p.probe_hash(),
+            CallProbe::Typed(p) => p.probe_hash(),
+        }
+    }
+
+    #[inline(always)]
+    fn probe_eq(&self, stored: &DictKey) -> bool {
+        match self {
+            CallProbe::Leaf(p) => p.probe_eq(stored),
+            CallProbe::Args(p) => p.probe_eq(stored),
+            CallProbe::Typed(p) => p.probe_eq(stored),
+        }
+    }
+}
+
+impl ExactProbe for CallProbe<'_> {
+    #[inline(always)]
+    fn exact(&self) -> bool {
+        match self {
+            CallProbe::Leaf(p) => p.miss_is_exact(),
+            CallProbe::Args(p) => !p.foreign.get(),
+            CallProbe::Typed(p) => !p.foreign.get(),
+        }
+    }
+}
+
+/// [`lru_probe`] of the key the probe `make` makes stands for (`key` makes
+/// it; both are told whether the wrapper is typed), with a miss to run in
+/// place when `MISS` (else `None`, nothing touched).
 #[inline(always)]
 fn lru_probe_with<P: ExactProbe, const MISS: bool>(
     inst: &crate::types::PyInstance,
-    probe: &P,
-    key: impl FnOnce() -> Object,
+    make: impl FnOnce(bool) -> Option<P>,
+    key: impl FnOnce(bool) -> Object,
 ) -> Option<LruProbe> {
     let keys = lru_keys();
     // SAFETY: reads that run no code. The slots of a wrapper are set once
@@ -1431,12 +2162,29 @@ fn lru_probe_with<P: ExactProbe, const MISS: bool>(
     // thread's included: it declines once cells are shared).
     let (data, bytes) = unsafe { (cache.peek()?, state.peek_mut()?) };
     let (limit, flags) = lru_state::mode(bytes)?;
-    if limit == 0 || flags & (lru_state::TYPED | lru_state::FALLBACK) != 0 {
+    if limit == 0 {
         return None;
     }
+    let typed = flags & lru_state::TYPED != 0;
+    let probe = &make(typed)?;
     let found = data.get_index_of(probe);
     if !probe.exact() {
         return None;
+    }
+    // A bounded cache that left native mode (a key of another kind, an
+    // instance's): the dictionary's order is the recency, so a hit moves
+    // its entry to the end under the hash the probe found it by, as the
+    // fallback's own `shift_remove` and `insert` do. A miss is the
+    // fallback's to store.
+    if flags & lru_state::FALLBACK != 0 {
+        let index = found?;
+        // SAFETY: as above; the shared view above is no longer used.
+        let data = unsafe { cache.peek_mut() }?;
+        let (k, v) = data.shift_remove_index(index)?;
+        let value = v.clone();
+        data.insert_unique_hashed(probe.probe_hash(), k, v);
+        lru_state::hit(bytes)?;
+        return Some(LruProbe::Hit(value));
     }
     let Some(index) = found else {
         // A miss the caller can run in place: a plain function, and words
@@ -1455,7 +2203,7 @@ fn lru_probe_with<P: ExactProbe, const MISS: bool>(
             func.clone(),
             LruPending {
                 wrapper: Object::Unbound,
-                key: key(),
+                key: key(typed),
                 hash: probe.probe_hash(),
                 _depth: depth,
             },
@@ -1857,8 +2605,35 @@ fn reduce(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runtim
         let pair = [acc, x];
         match fast.and_then(|f| f(&pair)) {
             Some(r) => r,
-            None => interp.call(function, &pair, &[], &globals),
+            None => interp.callback_call(function, Vec::from(pair), &globals),
         }
+    };
+    // A step, and those after it for as long as `next` gives items where a
+    // Python function can be called in a row (see `kept_batch`).
+    let run = |interp: &mut crate::Interpreter,
+               acc: Object,
+               x: Object,
+               next: &mut dyn FnMut() -> Option<Object>| {
+        #[cfg(feature = "jit")]
+        if let Object::Function(f) = function {
+            let mut last = None;
+            let mut took = |acc: Object| match next() {
+                Some(x) => crate::kept_batch::Took::Next([acc, x]),
+                None => {
+                    last = Some(acc);
+                    crate::kept_batch::Took::Last
+                }
+            };
+            return match interp.kept_batch(f, [acc, x], &mut took) {
+                Ok(Ok(None)) => Ok(last.take().expect("the last result")),
+                Ok(Ok(Some(acc))) => Ok(acc),
+                Ok(Err(e)) => Err(e),
+                Err([acc, x]) => step(interp, acc, x),
+            };
+        }
+        #[cfg(not(feature = "jit"))]
+        let _ = next;
+        step(interp, acc, x)
     };
     // A tuple's items, or a list's read by index as its iterator reads
     // them (the function may change the list).
@@ -1871,8 +2646,8 @@ fn reduce(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runtim
                     type_error("reduce() of empty iterable with no initial value")
                 })?,
             };
-            for x in items {
-                acc = step(interp, acc, x)?;
+            while let Some(x) = items.next() {
+                acc = run(interp, acc, x, &mut || items.next())?;
             }
             return Ok(acc);
         }
@@ -1889,8 +2664,12 @@ fn reduce(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runtim
                 }
             };
             while let Some(x) = item(i) {
-                acc = step(interp, acc, x)?;
                 i += 1;
+                acc = run(interp, acc, x, &mut || {
+                    let x = item(i)?;
+                    i += 1;
+                    Some(x)
+                })?;
             }
             return Ok(acc);
         }
@@ -1905,7 +2684,7 @@ fn reduce(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runtim
     };
     let mut acc = match args.get(2) {
         Some(initial) => initial.clone(),
-        None => match interp.iter_next(&it, &globals)? {
+        None => match interp.iter_next_in_place(&it, &globals)? {
             Some(first) => first,
             None => {
                 return Err(type_error(
@@ -1914,10 +2693,227 @@ fn reduce(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runtim
             }
         },
     };
-    while let Some(x) = interp.iter_next(&it, &globals)? {
-        acc = step(interp, acc, x)?;
+    while let Some(x) = interp.iter_next_in_place(&it, &globals)? {
+        acc = run(interp, acc, x, &mut || match &it {
+            // SAFETY: a step that runs no code.
+            Object::Iter(c) => unsafe { c.peek_mut()?.pure_next() },
+            _ => None,
+        })?;
     }
     Ok(acc)
+}
+
+/// `functools.WRAPPER_ASSIGNMENTS`.
+const WRAPPER_ASSIGNMENTS: [&str; 6] = [
+    "__module__",
+    "__name__",
+    "__qualname__",
+    "__doc__",
+    "__annotate__",
+    "__type_params__",
+];
+
+/// Whether [`update_wrapper_plain`] may update an instance of `cls`: the
+/// class runs no code for it (see `Verdict::PlainWrapper`).
+fn updates_plainly(cls: &crate::types::TypeObject) -> bool {
+    cls.memo_verdict(crate::types::Verdict::PlainWrapper, "", || {
+        cls.setattr_is_default()
+            && cls.native_kind.get() == 0
+            && !cls.forbids_dict
+            && cls
+                .lookup_with_owner("__getattribute__")
+                .is_none_or(|(_, owner)| {
+                    Rc::ptr_eq(&owner, &crate::builtin_types::builtin_types().object_)
+                })
+            && cls
+                .lookup("__dict__")
+                .is_none_or(|d| matches!(d, Object::SlotDescriptor(d) if d.is_getset()))
+            && WRAPPER_ASSIGNMENTS
+                .iter()
+                .chain(&["__wrapped__"])
+                .all(|name| {
+                    matches!(
+                        cls.lookup(name),
+                        None | Some(
+                            Object::Str(_) | Object::None | Object::Tuple(_) | Object::Function(_)
+                        )
+                    )
+                })
+    })
+}
+
+/// [`update_wrapper_plain`] of two Python functions, the slots copied from
+/// table to table with no attribute looked up: what each read and store
+/// gives (an unset `__doc__` the code's docstring, laid down in `f` as its
+/// read would; an unset `__annotate__` `None`; an unset `__type_params__`
+/// the empty tuple). `false`, with nothing written to `w`, for two that are
+/// one, for a slot holding what only the full store checks, and for a
+/// `__dict__` with a key that is no exact `str`.
+fn update_function(w: &Rc<PyFunction>, f: &Rc<PyFunction>) -> bool {
+    use crate::object::StrKey;
+    if Rc::ptr_eq(w, f)
+        || crate::object::exotic_str_keys_possible()
+        || crate::capi_watchers::dicts_active()
+    {
+        return false;
+    }
+    if f.slot("__doc__").is_none() {
+        let doc = crate::builtins::code_docstring(&f.code()).unwrap_or(Object::None);
+        f.set_slot("__doc__", doc);
+    }
+    let attrs = f.attrs.try_borrow().ok().and_then(|a| a.clone());
+    let pairs: Vec<(Object, Object)> = match &attrs {
+        None => Vec::new(),
+        Some(d) => {
+            let Ok(d) = d.try_borrow() else {
+                return false;
+            };
+            if !d.keys().all(|k| matches!(k.0, Object::Str(_))) {
+                return false;
+            }
+            d.iter().map(|(k, v)| (k.0.clone(), v.clone())).collect()
+        }
+    };
+    let values = {
+        let Ok(slots) = f.slots().try_borrow() else {
+            return false;
+        };
+        let mut values: [Object; 6] = std::array::from_fn(|_| Object::Unbound);
+        for (value, name) in values.iter_mut().zip(WRAPPER_ASSIGNMENTS) {
+            *value = match (name, slots.get(&StrKey(name))) {
+                ("__annotate__", None) => Object::None,
+                ("__type_params__", None) => Object::new_tuple_array([]),
+                ("__name__" | "__qualname__", Some(v @ Object::Str(_)))
+                | ("__annotate__", Some(v @ (Object::None | Object::Function(_))))
+                | ("__type_params__", Some(v @ Object::Tuple(_)))
+                | ("__module__" | "__doc__", Some(v)) => v.clone(),
+                _ => return false,
+            };
+        }
+        values
+    };
+    // (What the stores replace is let go once the tables are free.)
+    let mut old: Vec<Object> = Vec::new();
+    {
+        let Ok(mut slots) = w.slots().try_borrow_mut() else {
+            return false;
+        };
+        for (value, name) in values.into_iter().zip(WRAPPER_ASSIGNMENTS) {
+            if name == "__annotate__" && !matches!(value, Object::None) {
+                old.extend(slots.shift_remove(&StrKey("__annotations__")));
+            }
+            let key = crate::fn_slot_key(name).expect("a function slot");
+            old.extend(slots.insert(DictKey(key.clone()), value));
+        }
+    }
+    let target = w.attrs();
+    let mut target = target.borrow_mut();
+    for (k, v) in pairs {
+        old.extend(target.insert(DictKey(k), v));
+    }
+    static WRAPPED: std::sync::OnceLock<Object> = std::sync::OnceLock::new();
+    let key = WRAPPED.get_or_init(|| crate::stdlib::sys::intern_name("__wrapped__"));
+    old.extend(target.insert(DictKey(key.clone()), Object::Function(f.clone())));
+    drop(target);
+    true
+}
+
+/// `functools.wraps(f)(w)`, the call of a partial of `update_wrapper` (the
+/// function `func`) that stores the keywords `kw` `wraps` gives it, over
+/// one argument: done here where it runs no code (see
+/// [`update_function`]), `w`. `None`, nothing done, for any other partial.
+/// (Each decorated function pays this once, with the partial and the
+/// keyword call of `update_wrapper` for nothing else.)
+pub(crate) fn wraps_call(
+    func: &Object,
+    stored: &[Object],
+    kw: &DictData,
+    extra: &[Object],
+) -> Option<Object> {
+    use crate::object::StrKey;
+    let (Object::Function(f), [], [Object::Function(w)]) = (func, stored, extra) else {
+        return None;
+    };
+    let [assigned, updated] = &f.defaults[..] else {
+        return None;
+    };
+    if kw.len() != 3 || f.defaults_maybe_overridden() || crate::trace::any_observers_active() {
+        return None;
+    }
+    let Object::Function(wrapped) = kw.get(&StrKey("wrapped"))? else {
+        return None;
+    };
+    (kw.get(&StrKey("assigned"))?.is_same(assigned)
+        && kw.get(&StrKey("updated"))?.is_same(updated)
+        && crate::Interpreter::stdlib_fn_is(f, "functools", "update_wrapper")
+        && update_function(w, wrapped))
+    .then(|| extra[0].clone())
+}
+
+/// `_update_wrapper_plain(wrapper, wrapped)`: `functools.update_wrapper`
+/// with the default attribute lists, for a wrapper that is a plain Python
+/// function or an object whose class has no say in its attributes (an
+/// `lru_cache`'s, see [`updates_plainly`]), wrapping anything, done natively in the same steps (each of
+/// `WRAPPER_ASSIGNMENTS` read from `wrapped` and stored on `wrapper`, an
+/// `AttributeError` skipping it; `wrapper.__dict__` updated from
+/// `wrapped.__dict__`; `__wrapped__` set last), through the same reads
+/// and stores the Python body's `getattr` and `setattr` make: `wrapper`.
+/// (`tempfile`'s file wrapper wraps each bound builtin method it hands
+/// out.) `None` for any other wrapper, which the Python body handles.
+fn update_wrapper_plain(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [wrapper, wrapped] = args else {
+        return Ok(Object::None);
+    };
+    if let (Object::Function(w), Object::Function(f)) = (wrapper, wrapped) {
+        if update_function(w, f) {
+            return Ok(wrapper.clone());
+        }
+    }
+    let plain = match wrapper {
+        Object::Function(_) => true,
+        Object::Instance(i) => updates_plainly(&i.cls()),
+        _ => false,
+    };
+    if !plain {
+        return Ok(Object::None);
+    }
+    let interp = crate::builtins::reentrant_interp()?;
+    let attribute_error = &crate::builtin_types::builtin_types().attribute_error;
+    for attr in WRAPPER_ASSIGNMENTS {
+        match interp.load_attr_public(wrapped, attr) {
+            Ok(v) => interp.store_attr(wrapper, attr, v)?,
+            Err(RuntimeError::PyException(pe)) if matches!(&pe.instance, Object::Instance(i) if i.cls().is_subclass_of(attribute_error)) =>
+                {}
+            Err(e) => return Err(e),
+        }
+    }
+    let target = interp.load_attr_public(wrapper, "__dict__")?;
+    let source = match interp.load_attr_public(wrapped, "__dict__") {
+        Ok(v) => v,
+        Err(RuntimeError::PyException(pe)) if matches!(&pe.instance, Object::Instance(i) if i.cls().is_subclass_of(attribute_error)) => {
+            Object::new_dict()
+        }
+        Err(e) => return Err(e),
+    };
+    match (&target, &source) {
+        (Object::Dict(t), Object::Dict(s)) => {
+            let pairs: Vec<(Object, Object)> = s
+                .borrow()
+                .iter()
+                .map(|(k, v)| (k.0.clone(), v.clone()))
+                .collect();
+            for (k, v) in pairs {
+                crate::builtins::dict_insert(t, k, v)?;
+            }
+        }
+        _ => {
+            let update = interp.load_attr_public(&target, "update")?;
+            let globals = interp.builtins_dict();
+            interp.call(&update, std::slice::from_ref(&source), &[], &globals)?;
+        }
+    }
+    interp.store_attr(wrapper, "__wrapped__", wrapped.clone())?;
+    Ok(wrapper.clone())
 }
 
 #[cfg(test)]

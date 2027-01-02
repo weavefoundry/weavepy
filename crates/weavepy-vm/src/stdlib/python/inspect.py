@@ -164,6 +164,7 @@ from keyword import iskeyword
 from operator import attrgetter
 from collections import namedtuple, OrderedDict
 from weakref import ref as make_weakref
+from _weave_collections import _static_attr
 
 # Create constants for the compiler flags in Include/code.h
 # We try to get them from dis to avoid duplication
@@ -681,12 +682,22 @@ def unwrap(func, *, stop=None):
    :exc:`ValueError` is raised if a cycle is encountered.
 
     """
+    # WeavePy: an unwrapped function returns at once, and the chain's loop
+    # is in a helper: a loop that never runs in a body (`signature()` of a
+    # plain function) leaves the body interpreted for thousands of calls
+    # while the loop optimizer waits for it.
+    if isinstance(func, type) or not hasattr(func, '__wrapped__'):
+        return func
+    return _unwrap_chain(func, stop)
+
+def _unwrap_chain(func, stop):
+    # `unwrap`'s loop, entered with its first test passed.
     f = func  # remember the original func for error reporting
     # Memoise by id to tolerate non-hashable objects, but store objects to
     # ensure they aren't destroyed, which would allow their IDs to be reused.
     memo = {id(f): f}
     recursion_limit = sys.getrecursionlimit()
-    while not isinstance(func, type) and hasattr(func, '__wrapped__'):
+    while True:
         if stop is not None and stop(func):
             break
         func = func.__wrapped__
@@ -694,6 +705,8 @@ def unwrap(func, *, stop=None):
         if (id_func in memo) or (len(memo) >= recursion_limit):
             raise ValueError('wrapper loop when unwrapping {!r}'.format(f))
         memo[id_func] = func
+        if isinstance(func, type) or not hasattr(func, '__wrapped__'):
+            break
     return func
 
 # -------------------------------------------------- source code extraction
@@ -1675,6 +1688,7 @@ def trace(context=1):
 # ------------------------------------------------ static version of getattr
 
 _sentinel = object()
+_undecided = object()
 _static_getmro = type.__dict__['__mro__'].__get__
 _get_dunder_dict_of_class = type.__dict__["__dict__"].__get__
 
@@ -1738,6 +1752,14 @@ def getattr_static(obj, attr, default=_sentinel):
        instead of instance members in some cases. See the
        documentation for details.
     """
+    found = _static_attr(obj, attr, _sentinel, _undecided)
+    if found is _sentinel:
+        if default is not _sentinel:
+            return default
+        raise AttributeError(attr)
+    if found is not _undecided:
+        return found
+
     instance_result = _sentinel
 
     objtype = type(obj)

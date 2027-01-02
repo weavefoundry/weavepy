@@ -39,6 +39,9 @@ use crate::object::{BuiltinFn, DictData, DictKey, Object, PyModule};
 use std::time::{Duration, Instant};
 
 pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
+    // (`select()` can be a program's first call of Winsock.)
+    #[cfg(windows)]
+    crate::stdlib::socket_mod::start_winsock();
     let dict = Rc::new(RefCell::new(DictData::default()));
     {
         let mut d = dict.borrow_mut();
@@ -53,6 +56,13 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
 
         // `poll` event flags — the host's real `poll(2)` values, so the
         // masks we hand `selectors` round-trip through `libc::poll`.
+        // What a pipe takes in one piece (`subprocess` writes a child's
+        // input in pieces of this size).
+        #[cfg(unix)]
+        d.insert(
+            DictKey(Object::from_static("PIPE_BUF")),
+            Object::Int(libc::PIPE_BUF as i64),
+        );
         for (name, val) in poll_constants() {
             d.insert(DictKey(Object::from_str(name)), Object::Int(val));
         }
@@ -76,6 +86,9 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         // kqueue / kevent + KQ_* on macOS/BSD (no-op elsewhere).
         kqueue_impl::install(&mut d);
 
+        #[cfg(target_os = "linux")]
+        epoll_impl::install(&mut d);
+
         // CPython 3.3+ aliases the module's `error` to OSError.
         d.insert(
             DictKey(Object::from_static("error")),
@@ -93,7 +106,7 @@ fn b(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeError>) ->
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }))
 }
@@ -103,7 +116,7 @@ fn method(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeError
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: true,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }))
 }
@@ -199,6 +212,29 @@ fn blocking_retry(
     mut poll_once: impl FnMut(Option<Duration>) -> std::io::Result<usize>,
 ) -> Result<usize, RuntimeError> {
     let on_main = crate::gil::is_main_thread();
+    // A zero timeout's one non-blocking pass (an event loop's every turn
+    // with callbacks ready), while no thread waits for the GIL: the call
+    // can't block, and releasing the GIL would hand it to nobody. Its
+    // outcome is the loop's below for a zero timeout: an error raised
+    // (never a second pass, which would find a kqueue's changes already
+    // applied), and `EINTR` no events once the signals have run.
+    if timeout.is_some_and(|t| t.is_zero()) && crate::gil::handoff_idle() {
+        return match poll_once(Some(Duration::ZERO)) {
+            Ok(n) => {
+                if n == 0 && on_main {
+                    service_pending_signals()?;
+                }
+                Ok(n)
+            }
+            Err(e) if is_eintr(&e) => {
+                if on_main {
+                    service_pending_signals()?;
+                }
+                Ok(0)
+            }
+            Err(e) => Err(poll_error(&e)),
+        };
+    }
     // `None` = wait forever (also the graceful degradation for an absurd
     // timeout that overflows `Instant`).
     let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
@@ -232,20 +268,25 @@ fn blocking_retry(
                     return Ok(0);
                 }
             }
-            // On Windows the raw code is a `WSAGetLastError()` value: route
-            // it through the WS1 error bridge so `.winerror`/`.errno`/
-            // `.strerror` carry the CPython shape (the Winsock 10000-range
-            // passes through `winerror_to_errno` untranslated).
-            #[cfg(windows)]
-            Err(e) => {
-                return Err(crate::stdlib::nt_support::win32_error_to_py(
-                    e.raw_os_error().unwrap_or(0),
-                    None,
-                ))
-            }
-            #[cfg(not(windows))]
-            Err(e) => return Err(crate::error::io_error_to_py(&e)),
+            Err(e) => return Err(poll_error(&e)),
         }
+    }
+}
+
+/// The Python error of a failed selector call.
+#[cfg(any(unix, windows))]
+fn poll_error(e: &std::io::Error) -> RuntimeError {
+    // On Windows the raw code is a `WSAGetLastError()` value: route it
+    // through the WS1 error bridge so `.winerror`/`.errno`/`.strerror`
+    // carry the CPython shape (the Winsock 10000-range passes through
+    // `winerror_to_errno` untranslated).
+    #[cfg(windows)]
+    {
+        crate::stdlib::nt_support::win32_error_to_py(e.raw_os_error().unwrap_or(0), None)
+    }
+    #[cfg(not(windows))]
+    {
+        crate::error::io_error_to_py(e)
     }
 }
 
@@ -277,24 +318,31 @@ fn timeout_to_poll_ms(remaining: Option<Duration>) -> libc::c_int {
 /// and kernel handle values fit in 32 bits).
 #[cfg(any(unix, windows))]
 fn fd_of(obj: &Object) -> Result<i32, RuntimeError> {
-    match obj {
-        Object::Int(n) => Ok(*n as i32),
-        Object::Bool(b) => Ok(i32::from(*b)),
+    const NO_FILENO: &str = "argument must be an int, or have a fileno() method.";
+    let fd = match obj {
+        Object::Int(n) => *n,
+        Object::Bool(b) => i64::from(*b),
         _ => {
             let ptr = crate::vm_singletons::current_interpreter_ptr()
-                .ok_or_else(|| type_error("argument must be an int, or have a fileno() method"))?;
+                .ok_or_else(|| type_error(NO_FILENO))?;
             // SAFETY: published by the active builtin call on this thread.
             let interp = unsafe { &mut *ptr };
             let fileno = interp
                 .load_attr_public(obj, "fileno")
-                .map_err(|_| type_error("argument must be an int, or have a fileno() method"))?;
+                .map_err(|_| type_error(NO_FILENO))?;
             match interp.call_object(fileno, &[], &[])? {
-                Object::Int(n) => Ok(n as i32),
-                Object::Bool(b) => Ok(i32::from(b)),
-                _ => Err(type_error("fileno() returned a non-integer")),
+                Object::Int(n) => n,
+                Object::Bool(b) => i64::from(b),
+                _ => return Err(type_error("fileno() returned a non-integer")),
             }
         }
+    };
+    if fd < 0 {
+        return Err(crate::error::value_error(format!(
+            "file descriptor cannot be a negative integer ({fd})"
+        )));
     }
+    Ok(fd as i32)
 }
 
 /// Collect `(fd, original_object)` pairs from a `select` argument. Lists
@@ -618,10 +666,13 @@ struct PollReg {
 /// `test_poll.test_threaded_poll`), keyed by an opaque handle stored on
 /// the instance.
 #[cfg(unix)]
-fn poll_registry() -> &'static std::sync::Mutex<std::collections::HashMap<i64, PollReg>> {
-    static R: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<i64, PollReg>>> =
+/// The poll objects' registrations by handle. (Hashed with the fast
+/// hasher: an event loop's every turn looks its handle up twice, and
+/// SipHash cost more than the rest of the lookup.)
+fn poll_registry() -> &'static std::sync::Mutex<crate::fasthash::FxHashMap<i64, PollReg>> {
+    static R: std::sync::OnceLock<std::sync::Mutex<crate::fasthash::FxHashMap<i64, PollReg>>> =
         std::sync::OnceLock::new();
-    R.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    R.get_or_init(|| std::sync::Mutex::new(crate::fasthash::FxHashMap::default()))
 }
 
 #[cfg(unix)]
@@ -629,7 +680,7 @@ static NEXT_POLL_HANDLE: std::sync::atomic::AtomicI64 = std::sync::atomic::Atomi
 
 #[cfg(unix)]
 thread_local! {
-    static POLL_CLASS: RefCell<Option<Rc<crate::types::TypeObject>>> = const { RefCell::new(None) };
+    static POLL_CLASS: crate::gil::ReleaseUnderGil<RefCell<Option<Rc<crate::types::TypeObject>>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
 }
 
 #[cfg(unix)]
@@ -685,26 +736,71 @@ fn poll_factory(_args: &[Object]) -> Result<Object, RuntimeError> {
             polling: false,
         },
     );
-    inst.dict_cell()
-        .borrow_mut()
-        .insert(DictKey(Object::from_static("_handle")), Object::Int(handle));
+    // (The handle sits in a hidden slot laid out alone, as an asyncio
+    // future's does: the instance dict stays empty and split, so a
+    // `p.poll` load hits its site's cache, and `handle_of` reads the slot
+    // without comparing names.)
+    *inst.slots.borrow_mut() =
+        crate::types::SlotStorage::from_layout_array(poll_layout().clone(), [Object::Int(handle)]);
     Ok(Object::Instance(inst))
+}
+
+/// The hidden slot holding a poll object's registry handle.
+#[cfg(unix)]
+const POLL_HANDLE_KEY: &str = "__wp_poll__";
+
+/// The slot layout of a poll object: its handle alone.
+#[cfg(unix)]
+fn poll_layout() -> &'static crate::shared_value::SharedSlice<DictKey> {
+    static LAYOUT: std::sync::OnceLock<crate::shared_value::SharedSlice<DictKey>> =
+        std::sync::OnceLock::new();
+    LAYOUT.get_or_init(|| vec![DictKey(crate::stdlib::sys::intern_name(POLL_HANDLE_KEY))].into())
+}
+
+/// The registry handle in a poll object's hidden slot (`None` for any
+/// other instance of a class named `poll`).
+#[cfg(unix)]
+fn handle_in(i: &crate::types::PyInstance) -> Option<i64> {
+    let read = |slots: &crate::types::SlotStorage| match slots
+        .values_for_layout(poll_layout())
+        .and_then(|values| values.first())
+    {
+        Some(Object::Int(h)) => Some(*h),
+        _ => None,
+    };
+    // SAFETY: a read of one slot that runs no code.
+    match unsafe { i.slots.peek() } {
+        Some(slots) => read(slots),
+        None => i.slots.try_borrow().ok().and_then(|slots| read(&slots)),
+    }
 }
 
 #[cfg(unix)]
 fn poll_handle(args: &[Object]) -> Result<i64, RuntimeError> {
     match args.first() {
-        Some(Object::Instance(i)) if i.cls().name == "poll" => {
-            match i
-                .dict_cell()
-                .borrow()
-                .get(&DictKey(Object::from_static("_handle")))
-            {
-                Some(Object::Int(h)) => Ok(*h),
-                _ => Err(os_error("poll object is closed")),
-            }
+        Some(Object::Instance(i)) if i.cls_raw().name == "poll" => {
+            handle_in(i).ok_or_else(|| os_error("poll object is closed"))
         }
         _ => Err(type_error("descriptor requires a 'select.poll' object")),
+    }
+}
+
+/// Whether the dying `inst` is a poll object, its registration then
+/// dropped: the VM's release skips its `__del__`, which does only that,
+/// where queuing it cost every `select.poll()` a finalizer's run (and an
+/// event loop's every creation).
+#[cfg(unix)]
+pub(crate) fn poll_released(inst: &crate::types::PyInstance) -> bool {
+    // (Borrowed, not read raw: a release may run free-threaded.)
+    if !inst.class.try_borrow().is_ok_and(|cls| cls.name == "poll") {
+        return false;
+    }
+    match handle_in(inst) {
+        Some(h) => {
+            poll_registry().lock().unwrap().remove(&h);
+            true
+        }
+        None => false,
     }
 }
 
@@ -833,7 +929,59 @@ fn poll_timeout(arg: Option<&Object>) -> Result<Option<Duration>, RuntimeError> 
 fn poll_poll(args: &[Object]) -> Result<Object, RuntimeError> {
     let handle = poll_handle(args)?;
     let timeout = poll_timeout(args.get(1))?;
+    let out: Vec<Object> = poll_ready(handle, timeout)?
+        .into_iter()
+        .map(|(fd, revents)| {
+            Object::new_tuple_array([Object::Int(i64::from(fd)), Object::Int(i64::from(revents))])
+        })
+        .collect();
+    Ok(Object::new_list(out))
+}
 
+/// What an event loop's poll of `poller` reports, as `(fd, read, write)`,
+/// each flag whether the selector counts the event as one: a poll object
+/// (`select.poll()`) waited on for `timeout` (`None` forever), whole
+/// milliseconds rounded up. `None` for anything else.
+#[cfg(unix)]
+#[allow(clippy::type_complexity)]
+pub(crate) fn poll_events(
+    poller: &Object,
+    timeout: Option<f64>,
+    masks: (i64, i64),
+) -> Option<Result<Vec<(i64, bool, bool)>, RuntimeError>> {
+    let Object::Instance(i) = poller else {
+        return None;
+    };
+    if i.cls_raw().name != "poll" {
+        return None;
+    }
+    let handle = handle_in(i)?;
+    let timeout = timeout.map(|t| {
+        if t <= 0.0 {
+            Duration::ZERO
+        } else {
+            // (The caller bounds it.)
+            Duration::from_millis((t * 1e3).ceil() as u64)
+        }
+    });
+    Some(poll_ready(handle, timeout).map(|found| {
+        found
+            .into_iter()
+            .map(|(fd, revents)| {
+                let ev = i64::from(revents);
+                (i64::from(fd), ev & !masks.1 != 0, ev & !masks.0 != 0)
+            })
+            .collect()
+    }))
+}
+
+/// `poll(2)` over the registrations of the poll object with `handle`: the
+/// descriptors with events, and those.
+#[cfg(unix)]
+fn poll_ready(
+    handle: i64,
+    timeout: Option<Duration>,
+) -> Result<Vec<(i32, libc::c_short)>, RuntimeError> {
     // Snapshot the registrations and claim the poll under the lock; an
     // in-flight poll keeps its own snapshot, so a concurrent
     // register/unregister from another thread doesn't disturb it.
@@ -874,17 +1022,11 @@ fn poll_poll(args: &[Object]) -> Result<Object, RuntimeError> {
     }
     result?;
 
-    let out: Vec<Object> = pollfds
+    Ok(pollfds
         .iter()
         .filter(|p| p.revents != 0)
-        .map(|p| {
-            Object::new_tuple_array([
-                Object::Int(i64::from(p.fd)),
-                Object::Int(i64::from(p.revents)),
-            ])
-        })
-        .collect();
-    Ok(Object::new_list(out))
+        .map(|p| (p.fd, p.revents))
+        .collect())
 }
 
 #[cfg(unix)]
@@ -925,10 +1067,8 @@ mod kqueue_impl {
     }
 
     thread_local! {
-        static KQUEUE_CLASS: crate::sync::RefCell<Option<Rc<TypeObject>>> =
-            const { crate::sync::RefCell::new(None) };
-        static KEVENT_CLASS: crate::sync::RefCell<Option<Rc<TypeObject>>> =
-            const { crate::sync::RefCell::new(None) };
+        static KQUEUE_CLASS: crate::gil::ReleaseUnderGil<crate::sync::RefCell<Option<Rc<TypeObject>>>> = const { crate::gil::ReleaseUnderGil::new(crate::sync::RefCell::new(None)) };
+        static KEVENT_CLASS: crate::gil::ReleaseUnderGil<crate::sync::RefCell<Option<Rc<TypeObject>>>> = const { crate::gil::ReleaseUnderGil::new(crate::sync::RefCell::new(None)) };
     }
 
     pub(super) fn install(d: &mut DictData) {
@@ -1019,10 +1159,12 @@ mod kqueue_impl {
             Some(Object::Instance(i)) => i.clone(),
             _ => return Err(type_error("kevent.__init__ requires self")),
         };
-        let ident = i64::from(fd_of(
-            args.get(1)
-                .ok_or_else(|| type_error("kevent: ident required"))?,
-        )?);
+        // (An int is any filter's: a process id, a timer's number.)
+        let ident = match args.get(1) {
+            None => return Err(type_error("kevent: ident required")),
+            Some(Object::Int(n)) => *n,
+            Some(obj) => i64::from(fd_of(obj)?),
+        };
         let int_arg = |idx: usize, default: i64| -> Result<i64, RuntimeError> {
             match args.get(idx) {
                 None | Some(Object::None) => Ok(default),
@@ -1164,15 +1306,6 @@ mod kqueue_impl {
         })
     }
 
-    fn set_cloexec(fd: libc::c_int) {
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-            }
-        }
-    }
-
     /// Live `select.kqueue` objects, tracked weakly so the after-fork
     /// child hook can close them (gh-110395: a kqueue descriptor is *not*
     /// inherited across `fork(2)` — the child's copy is stale and must be
@@ -1263,7 +1396,7 @@ mod kqueue_impl {
                 &std::io::Error::last_os_error(),
             ));
         }
-        set_cloexec(fd);
+        crate::stdlib::os_process::close_on_exec(fd);
         store_kqueue(&inst, fd);
         Ok(Object::None)
     }
@@ -1315,6 +1448,66 @@ mod kqueue_impl {
                 .insert(DictKey(Object::from_static("closed")), Object::Bool(true));
         }
         Ok(Object::None)
+    }
+
+    /// What an event loop's poll of the kqueue `queue` reports, as
+    /// `(ident, read, write)`: up to `max` events, waited for `timeout`
+    /// seconds (`None` forever). `None` for anything else, or a closed one.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn kqueue_events(
+        queue: &Object,
+        max: usize,
+        timeout: Option<f64>,
+    ) -> Option<Result<Vec<(i64, bool, bool)>, RuntimeError>> {
+        let Object::Instance(i) = queue else {
+            return None;
+        };
+        if i.cls_raw().name != "kqueue" {
+            return None;
+        }
+        let (_, kq, closed) = kqueue_state(std::slice::from_ref(queue)).ok()?;
+        if closed || max == 0 {
+            return None;
+        }
+        // (The caller bounds it.)
+        let timeout = timeout.map(|t| Duration::from_secs_f64(t.max(0.0)));
+        // SAFETY: (each) plain data, all zeros a valid value.
+        let mut events: Vec<libc::kevent> =
+            (0..max).map(|_| unsafe { std::mem::zeroed() }).collect();
+        let n = blocking_retry(timeout, |slice| {
+            let ts = slice.map(dur_to_timespec);
+            let tsp = ts.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+            // SAFETY: the list has room for `max` events.
+            let r = unsafe {
+                libc::kevent(
+                    kq,
+                    std::ptr::null(),
+                    0,
+                    events.as_mut_ptr(),
+                    max as libc::c_int,
+                    tsp,
+                )
+            };
+            if r < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(r as usize)
+            }
+        });
+        Some(n.map(|n| {
+            events
+                .iter()
+                .take(n)
+                .map(|e| {
+                    let filter = e.filter;
+                    (
+                        e.ident as i64,
+                        filter == libc::EVFILT_READ,
+                        filter == libc::EVFILT_WRITE,
+                    )
+                })
+                .collect()
+        }))
     }
 
     /// `kqueue.control(changelist, max_events, timeout=None)`.
@@ -1418,7 +1611,19 @@ mod kqueue_impl {
     use crate::object::DictData;
     pub(super) fn install(_d: &mut DictData) {}
     pub(super) fn close_all_in_child() {}
+    #[cfg(unix)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn kqueue_events(
+        _queue: &crate::object::Object,
+        _max: usize,
+        _timeout: Option<f64>,
+    ) -> Option<Result<Vec<(i64, bool, bool)>, crate::error::RuntimeError>> {
+        None
+    }
 }
+
+#[cfg(unix)]
+pub(crate) use kqueue_impl::kqueue_events;
 
 /// Close every live `select.kqueue` in the current process — the
 /// after-`fork(2)`-in-child hook. A kqueue control descriptor is not
@@ -1427,4 +1632,486 @@ mod kqueue_impl {
 /// observes `kq.closed`. A no-op on platforms without kqueue.
 pub fn close_kqueues_after_fork_in_child() {
     kqueue_impl::close_all_in_child();
+}
+
+// ---------------------------------------------------------------------------
+// epoll (Linux)
+// ---------------------------------------------------------------------------
+
+/// `select.epoll`: a set of descriptors that the kernel keeps, so that a
+/// wait costs what the ready ones do, where `poll(2)` looks at every one
+/// that is registered on every call.
+#[cfg(target_os = "linux")]
+mod epoll_impl {
+    use super::{blocking_retry, fd_of, method};
+    use crate::error::RuntimeError;
+    use crate::error::{io_error_to_py, os_error, overflow_error, type_error, value_error};
+    use crate::object::{DictData, DictKey, MethodWrapper, Object, PyProperty};
+    use crate::stdlib::os::builtin_kw;
+    use crate::stdlib::thread_real::{held, keeper, lock_layout, lock_method_kw};
+    use crate::sync::{Rc, RefCell};
+    use crate::types::{PyInstance, TypeObject};
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// The most events that one `poll` reports unless asked (CPython's
+    /// `FD_SETSIZE - 1`).
+    const DEFAULT_EVENTS: usize = 1023;
+
+    /// An epoll object's descriptor, -1 once closed. The object owns it: it
+    /// closes when the object goes.
+    struct Epoll(AtomicI32);
+
+    impl Epoll {
+        fn close(&self) -> std::io::Result<()> {
+            let fd = self.0.swap(-1, Ordering::AcqRel);
+            // SAFETY: this object's own descriptor, given up just now.
+            if fd >= 0 && unsafe { libc::close(fd) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for Epoll {
+        fn drop(&mut self) {
+            let _ = self.close();
+        }
+    }
+
+    const OUT_OF_RANGE: &str = "timestamp out of range for C PyTime_t";
+
+    static EPOLL_KEEPER: &str = "select.epoll state";
+
+    thread_local! {
+        static EPOLL_CLASS: crate::gil::ReleaseUnderGil<RefCell<Option<Rc<TypeObject>>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
+    }
+
+    pub(super) fn install(d: &mut DictData) {
+        d.insert(
+            DictKey(Object::from_static("epoll")),
+            Object::Type(epoll_class()),
+        );
+        for (name, value) in [
+            ("EPOLLIN", libc::EPOLLIN),
+            ("EPOLLOUT", libc::EPOLLOUT),
+            ("EPOLLPRI", libc::EPOLLPRI),
+            ("EPOLLERR", libc::EPOLLERR),
+            ("EPOLLHUP", libc::EPOLLHUP),
+            ("EPOLLRDHUP", libc::EPOLLRDHUP),
+            ("EPOLLET", libc::EPOLLET),
+            ("EPOLLONESHOT", libc::EPOLLONESHOT),
+            ("EPOLLEXCLUSIVE", libc::EPOLLEXCLUSIVE),
+            ("EPOLLRDNORM", libc::EPOLLRDNORM),
+            ("EPOLLRDBAND", libc::EPOLLRDBAND),
+            ("EPOLLWRNORM", libc::EPOLLWRNORM),
+            ("EPOLLWRBAND", libc::EPOLLWRBAND),
+            ("EPOLLMSG", libc::EPOLLMSG),
+            ("EPOLLWAKEUP", libc::EPOLLWAKEUP),
+            ("EPOLL_CLOEXEC", libc::EPOLL_CLOEXEC),
+        ] {
+            // (`EPOLLET` is the top bit of an unsigned mask.)
+            d.insert(
+                DictKey(Object::from_static(name)),
+                Object::Int(i64::from(value as u32)),
+            );
+        }
+    }
+
+    /// Whether `cls` is `select.epoll`, which Python classes can't extend.
+    pub(crate) fn is_epoll_class(cls: &Rc<TypeObject>) -> bool {
+        cls.name == "epoll" && Rc::ptr_eq(cls, &epoll_class())
+    }
+
+    fn epoll_class() -> Rc<TypeObject> {
+        EPOLL_CLASS.with(|slot| {
+            if let Some(c) = slot.borrow().as_ref() {
+                return c.clone();
+            }
+            let bt = crate::builtin_types::builtin_types();
+            let mut dict = DictData::default();
+            for (name, m) in [
+                ("__new__", builtin_kw("__new__", epoll_new)),
+                ("__module__", Object::from_static("select")),
+                (
+                    "__doc__",
+                    Object::from_static(
+                        "select.epoll(sizehint=-1, flags=0)\n\nAn object that waits \
+                         for events on many file descriptors.",
+                    ),
+                ),
+                ("__enter__", method("__enter__", epoll_enter)),
+                ("__exit__", method("__exit__", epoll_exit)),
+                ("close", method("close", epoll_close)),
+                ("fileno", method("fileno", epoll_fileno)),
+                ("register", lock_method_kw("register", epoll_register)),
+                ("modify", lock_method_kw("modify", epoll_modify)),
+                ("unregister", lock_method_kw("unregister", epoll_unregister)),
+                ("poll", lock_method_kw("poll", epoll_poll)),
+                (
+                    "closed",
+                    Object::Property(Rc::new(PyProperty::new(
+                        method("closed", epoll_closed),
+                        Object::None,
+                        Object::None,
+                        Object::from_static("True if the epoll handler is closed"),
+                    ))),
+                ),
+                (
+                    "fromfd",
+                    Object::ClassMethod(MethodWrapper::new(super::b("fromfd", epoll_fromfd))),
+                ),
+            ] {
+                dict.insert(DictKey(Object::from_static(name)), m);
+            }
+            let cls = TypeObject::new_user("epoll", vec![bt.object_.clone()], dict)
+                .expect("epoll class must linearise");
+            *slot.borrow_mut() = Some(cls.clone());
+            cls
+        })
+    }
+
+    /// The arguments of a call of `func` by its parameters' names.
+    fn named<const N: usize>(
+        func: &str,
+        names: [&str; N],
+        args: &[Object],
+        kwargs: &[(String, Object)],
+    ) -> Result<[Option<Object>; N], RuntimeError> {
+        if args.len() + kwargs.len() > N {
+            return Err(type_error(format!(
+                "{func}() takes at most {N} argument{} ({} given)",
+                if N == 1 { "" } else { "s" },
+                args.len() + kwargs.len()
+            )));
+        }
+        let mut out = [const { None }; N];
+        for (slot, arg) in out.iter_mut().zip(args) {
+            *slot = Some(arg.clone());
+        }
+        for (name, value) in kwargs {
+            let Some(i) = names.iter().position(|n| n == name) else {
+                return Err(type_error(format!(
+                    "{func}() got an unexpected keyword argument '{name}'"
+                )));
+            };
+            if out[i].is_some() {
+                return Err(type_error(format!(
+                    "argument for {func}() given by name ('{name}') and position ({})",
+                    i + 1
+                )));
+            }
+            out[i] = Some(value.clone());
+        }
+        Ok(out)
+    }
+
+    fn missing(func: &str, name: &str, at: usize) -> RuntimeError {
+        type_error(format!(
+            "{func}() missing required argument '{name}' (pos {at})"
+        ))
+    }
+
+    /// `obj`'s value by `__index__`; `None` past 64 bits.
+    fn index_i64(obj: &Object) -> Result<Option<i64>, RuntimeError> {
+        Ok(i64::try_from(crate::stdlib::math::index_bigint(obj)?).ok())
+    }
+
+    /// `obj` as a C `int`.
+    fn int_of(obj: &Object) -> Result<i32, RuntimeError> {
+        match index_i64(obj)? {
+            Some(n) => i32::try_from(n)
+                .map_err(|_| overflow_error("Python int too large to convert to C int")),
+            None => Err(overflow_error("Python int too large to convert to C int")),
+        }
+    }
+
+    /// The event mask in `arg`: its low 32 bits.
+    fn mask_of(arg: Option<&Object>) -> Result<u32, RuntimeError> {
+        match arg {
+            None => Ok((libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLPRI) as u32),
+            Some(Object::Int(n)) => Ok(*n as u32),
+            Some(obj) => match index_i64(obj)? {
+                Some(n) => Ok(n as u32),
+                None => Err(overflow_error("event mask value out of range")),
+            },
+        }
+    }
+
+    fn make(cls: Rc<TypeObject>, fd: i32) -> Object {
+        let kept = keeper(EPOLL_KEEPER, Arc::new(Epoll(AtomicI32::new(fd))));
+        let inst = PyInstance::new(cls);
+        *inst.slots.borrow_mut() =
+            crate::types::SlotStorage::from_layout(lock_layout().clone(), vec![kept]);
+        Object::Instance(Rc::new(inst))
+    }
+
+    fn class_arg(args: &[Object]) -> Result<Rc<TypeObject>, RuntimeError> {
+        match args.first() {
+            Some(Object::Type(cls)) => Ok(cls.clone()),
+            _ => Err(type_error("epoll.__new__(X): X is not a type object")),
+        }
+    }
+
+    /// `select.epoll(sizehint=-1, flags=0)`.
+    fn epoll_new(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+        let cls = class_arg(args)?;
+        let [sizehint, flags] = named("epoll", ["sizehint", "flags"], &args[1..], kwargs)?;
+        let sizehint = sizehint.as_ref().map_or(Ok(-1), int_of)?;
+        let flags = flags.as_ref().map_or(Ok(0), int_of)?;
+        if sizehint != -1 && sizehint <= 0 {
+            return Err(value_error("negative sizehint"));
+        }
+        if flags & !libc::EPOLL_CLOEXEC != 0 {
+            return Err(os_error("invalid flags"));
+        }
+        // SAFETY: takes no pointers.
+        let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        if fd < 0 {
+            return Err(io_error_to_py(&std::io::Error::last_os_error()));
+        }
+        Ok(make(cls, fd))
+    }
+
+    /// `epoll.fromfd(fd)`: an object for a descriptor made elsewhere.
+    fn epoll_fromfd(args: &[Object]) -> Result<Object, RuntimeError> {
+        let cls = class_arg(args)?;
+        match args {
+            [_, fd] => Ok(make(cls, int_of(fd)?)),
+            _ => Err(type_error(format!(
+                "epoll.fromfd() takes exactly one argument ({} given)",
+                args.len() - 1
+            ))),
+        }
+    }
+
+    fn epoll_of<'a>(args: &'a [Object], method: &str) -> Result<&'a Epoll, RuntimeError> {
+        args.first()
+            .and_then(|o| held(o, EPOLL_KEEPER))
+            .ok_or_else(|| match args.first() {
+                Some(obj) => type_error(format!(
+                    "descriptor '{method}' for 'select.epoll' objects doesn't apply to a '{}' object",
+                    crate::builtins::class_of(obj).name
+                )),
+                None => type_error(format!("unbound method epoll.{method}() needs an argument")),
+            })
+    }
+
+    /// The open descriptor of the epoll object that `method` was called on.
+    fn open_fd(args: &[Object], method: &str) -> Result<i32, RuntimeError> {
+        match epoll_of(args, method)?.0.load(Ordering::Acquire) {
+            fd if fd < 0 => Err(value_error("I/O operation on closed epoll object")),
+            fd => Ok(fd),
+        }
+    }
+
+    fn epoll_enter(args: &[Object]) -> Result<Object, RuntimeError> {
+        open_fd(args, "__enter__")?;
+        Ok(args[0].clone())
+    }
+
+    fn epoll_exit(args: &[Object]) -> Result<Object, RuntimeError> {
+        epoll_of(args, "__exit__")?;
+        // (Through `close`, which a subclass may define.)
+        let interp = crate::vm_singletons::current_interpreter_ptr()
+            .ok_or_else(|| os_error("no running interpreter"))?;
+        // SAFETY: published by the active builtin call on this thread.
+        let interp = unsafe { &mut *interp };
+        let close = interp.load_attr_public(&args[0], "close")?;
+        interp.call_object(close, &[], &[])
+    }
+
+    fn epoll_close(args: &[Object]) -> Result<Object, RuntimeError> {
+        epoll_of(args, "close")?
+            .close()
+            .map_err(|e| io_error_to_py(&e))?;
+        Ok(Object::None)
+    }
+
+    fn epoll_closed(args: &[Object]) -> Result<Object, RuntimeError> {
+        let fd = epoll_of(args, "closed")?.0.load(Ordering::Acquire);
+        Ok(Object::Bool(fd < 0))
+    }
+
+    fn epoll_fileno(args: &[Object]) -> Result<Object, RuntimeError> {
+        Ok(Object::Int(i64::from(open_fd(args, "fileno")?)))
+    }
+
+    fn control(epfd: i32, op: i32, fd: i32, events: u32) -> Result<Object, RuntimeError> {
+        let mut event = libc::epoll_event {
+            events,
+            u64: fd as u64,
+        };
+        // SAFETY: `event` lives across the call.
+        if unsafe { libc::epoll_ctl(epfd, op, fd, &raw mut event) } < 0 {
+            return Err(io_error_to_py(&std::io::Error::last_os_error()));
+        }
+        Ok(Object::None)
+    }
+
+    /// `register(fd, eventmask=EPOLLIN | EPOLLPRI | EPOLLOUT)`.
+    fn epoll_register(
+        args: &[Object],
+        kwargs: &[(String, Object)],
+    ) -> Result<Object, RuntimeError> {
+        epoll_of(args, "register")?;
+        let [fd, mask] = named("register", ["fd", "eventmask"], &args[1..], kwargs)?;
+        let fd = fd_of(fd.as_ref().ok_or_else(|| missing("register", "fd", 1))?)?;
+        let mask = mask_of(mask.as_ref())?;
+        control(open_fd(args, "register")?, libc::EPOLL_CTL_ADD, fd, mask)
+    }
+
+    /// `modify(fd, eventmask)`.
+    fn epoll_modify(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+        epoll_of(args, "modify")?;
+        let [fd, mask] = named("modify", ["fd", "eventmask"], &args[1..], kwargs)?;
+        let fd = fd_of(fd.as_ref().ok_or_else(|| missing("modify", "fd", 1))?)?;
+        let mask = mask_of(Some(
+            mask.as_ref()
+                .ok_or_else(|| missing("modify", "eventmask", 2))?,
+        ))?;
+        control(open_fd(args, "modify")?, libc::EPOLL_CTL_MOD, fd, mask)
+    }
+
+    /// `unregister(fd)`.
+    fn epoll_unregister(
+        args: &[Object],
+        kwargs: &[(String, Object)],
+    ) -> Result<Object, RuntimeError> {
+        epoll_of(args, "unregister")?;
+        let [fd] = named("unregister", ["fd"], &args[1..], kwargs)?;
+        let fd = fd_of(fd.as_ref().ok_or_else(|| missing("unregister", "fd", 1))?)?;
+        control(open_fd(args, "unregister")?, libc::EPOLL_CTL_DEL, fd, 0)
+    }
+
+    /// A wait for `seconds`, in whole milliseconds rounded up; forever for a
+    /// negative one.
+    fn wait_for(seconds: f64) -> Result<Option<Duration>, RuntimeError> {
+        if seconds.is_nan() {
+            return Err(value_error("Invalid value NaN (not a number)"));
+        }
+        if seconds < 0.0 {
+            return Ok(None);
+        }
+        if seconds > i64::MAX as f64 / 1e9 {
+            return Err(overflow_error(OUT_OF_RANGE));
+        }
+        let ms = (seconds * 1e3).ceil();
+        if ms > f64::from(i32::MAX) {
+            return Err(overflow_error("timeout is too large"));
+        }
+        Ok(Some(Duration::from_millis(ms as u64)))
+    }
+
+    /// `epoll_wait(2)`: up to `max` events.
+    fn wait(
+        epfd: i32,
+        max: usize,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<libc::epoll_event>, RuntimeError> {
+        let mut events: Vec<libc::epoll_event> = Vec::with_capacity(max);
+        let n = blocking_retry(timeout, |slice| {
+            // SAFETY: the list has room for `max` events.
+            let n = unsafe {
+                libc::epoll_wait(
+                    epfd,
+                    events.as_mut_ptr(),
+                    max as libc::c_int,
+                    super::timeout_to_poll_ms(slice),
+                )
+            };
+            if n < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        })?;
+        // SAFETY: the kernel filled the first `n`.
+        unsafe { events.set_len(n.min(max)) };
+        Ok(events)
+    }
+
+    /// `poll(timeout=None, maxevents=-1)`: the timeout in seconds.
+    fn epoll_poll(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+        let epfd = open_fd(args, "poll")?;
+        let [timeout, max] = named("poll", ["timeout", "maxevents"], &args[1..], kwargs)?;
+        let timeout = match &timeout {
+            None | Some(Object::None) => None,
+            Some(Object::Float(t)) => wait_for(*t)?,
+            Some(other) => match index_i64(other) {
+                Ok(Some(t)) => wait_for(t as f64)?,
+                Ok(None) => return Err(overflow_error(OUT_OF_RANGE)),
+                Err(_) => return Err(type_error("timeout must be an integer or None")),
+            },
+        };
+        let max = match max.as_ref().map_or(Ok(-1), int_of)? {
+            -1 => DEFAULT_EVENTS,
+            n if n < 1 => {
+                return Err(value_error(format!(
+                    "maxevents must be greater than 0, got {n}"
+                )))
+            }
+            n => n as usize,
+        };
+        let found = wait(epfd, max, timeout)?;
+        Ok(Object::new_list(
+            found
+                .iter()
+                .map(|e| {
+                    let (fd, events) = (e.u64 as i32, e.events);
+                    Object::new_tuple_array([
+                        Object::Int(i64::from(fd)),
+                        Object::Int(i64::from(events)),
+                    ])
+                })
+                .collect(),
+        ))
+    }
+
+    /// What an event loop's poll of the epoll object `poller` reports, as
+    /// `(fd, read, write)` (see `poll_events`): up to `max` events. `None`
+    /// for anything else, or a closed one.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn epoll_events(
+        poller: &Object,
+        max: usize,
+        timeout: Option<f64>,
+    ) -> Option<Result<Vec<(i64, bool, bool)>, RuntimeError>> {
+        let epfd = held::<Epoll>(poller, EPOLL_KEEPER)?
+            .0
+            .load(Ordering::Acquire);
+        if epfd < 0 || max == 0 {
+            return None;
+        }
+        // (The caller bounds it.)
+        let timeout = timeout.map(|t| Duration::from_millis((t.max(0.0) * 1e3).ceil() as u64));
+        Some(wait(epfd, max, timeout).map(|found| {
+            found
+                .iter()
+                .map(|e| {
+                    let (fd, events) = (e.u64 as i32, e.events);
+                    (
+                        i64::from(fd),
+                        events & !(libc::EPOLLOUT as u32) != 0,
+                        events & !(libc::EPOLLIN as u32) != 0,
+                    )
+                })
+                .collect()
+        }))
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use epoll_impl::{epoll_events, is_epoll_class};
+
+/// (No epoll here.)
+#[cfg(all(unix, not(target_os = "linux")))]
+#[allow(clippy::type_complexity)]
+pub(crate) fn epoll_events(
+    _poller: &Object,
+    _max: usize,
+    _timeout: Option<f64>,
+) -> Option<Result<Vec<(i64, bool, bool)>, RuntimeError>> {
+    None
 }

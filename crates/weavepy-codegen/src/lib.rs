@@ -18,6 +18,7 @@
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
+mod addr;
 mod asm;
 mod builder;
 mod codegen;
@@ -25,9 +26,13 @@ mod fold;
 pub mod fxhash;
 pub mod ir;
 mod liveness;
+mod loops;
 mod mem;
+mod replay;
 mod simplify;
+mod split;
 mod ssa;
+mod table;
 #[cfg(target_arch = "x86_64")]
 mod x64;
 
@@ -118,6 +123,7 @@ impl Code {
 /// addresses of its code and data take 32-bit displacements, which
 /// [`install`] writes.
 pub fn compile(func: &mut Function) -> Result<Code, Error> {
+    func.resolve_variables();
     #[cfg(target_arch = "x86_64")]
     {
         codegen::compile::<x64::X64>(func)

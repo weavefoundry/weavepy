@@ -42,6 +42,8 @@
 #   deselect_linux, deselect_macos, deselect_windows:
 #                      the same, applied only when the harness runs on
 #                      that OS (an escape one OS's runner needs)
+#   env              — environment variables of the suite's process,
+#                      `NAME=VALUE` pairs separated by spaces
 #   timeout_seconds  — optional budget for the selftest stage alone
 #                      (default 600 s)
 #
@@ -56,7 +58,9 @@ requirements = "six"
 probe = "probes/six_probe.py"
 
 [packages.attrs]
-requirements = "attrs"
+# Pinned to the version whose tests the row runs (`source` below): a newer
+# attrs drops names that these tests import (26.2.0 did).
+requirements = "attrs==26.1.0"
 probe = "probes/attrs_probe.py"
 
 [packages.attrs.selftest]
@@ -128,7 +132,8 @@ deselect = [
 timeout_seconds = 1200
 
 [packages.jinja2]
-requirements = "jinja2 markupsafe"
+# Pinned to the version whose tests the row runs.
+requirements = "jinja2==3.1.6 markupsafe"
 probe = "probes/jinja2_probe.py"
 
 [packages.jinja2.selftest]
@@ -173,8 +178,11 @@ command = "tests -W ignore::pytest.PytestUnknownMarkWarning"
 # `dt.astimezone()` and `tz.gettz("")`/tzlocal disagree on tzname() —
 # WeavePy's local-zone name resolution diverges from CPython before
 # time_t 0.
+# The other is the calendar's: dateutil takes a two-digit year as the nearest
+# to now, which for "76" is 2076 from 2027 on (on CPython too).
 deselect = [
     "tests/property/test_tz_prop.py::test_gettz_returns_local",
+    "tests/test_parser.py::test_parser[7-4-76-expected_datetime42-random format]",
 ]
 timeout_seconds = 2400
 
@@ -189,7 +197,10 @@ probe = "probes/packaging_probe.py"
 
 [packages.packaging.selftest]
 source = "packaging==26.3"
-requirements = "pytest==8.4.2 pretend==1.0.9 hypothesis==6.155.7 tomli_w==1.2.0"
+# packaging==26.3 repeats the row's pin: the in-tree pip resolves
+# pytest's `packaging>=20` to the newest release instead of keeping the
+# installed one (26.4 broke the 26.3 suite on 2026-11-23).
+requirements = "packaging==26.3 pytest==8.4.2 pretend==1.0.9 hypothesis==6.155.7 tomli_w==1.2.0"
 # Two enumerated trims, both interpreter-speed-bound (measured
 # 2026-08), neither a correctness signal:
 # --ignore=tests/property — upstream's hypothesis property-fuzz lanes
@@ -264,6 +275,11 @@ timeout_seconds = 900
 mode = "installed"
 requirements = "pytest==8.4.2 hypothesis==6.155.7"
 command = "--pyargs numpy._core"
+# What NumPy's `requires_memory` takes for the memory that's free, where it
+# would ask `/proc/meminfo`. `test_huge_list_error` wants 4 GB for a tuple
+# of 2**31 items, whose items take 16 bytes each here (8 in CPython): 32 GB
+# that a 16 GB runner doesn't have, so that it was shut down.
+env = "NPY_AVAILABLE_MEM=2GB"
 timeout_seconds = 2400
 
 [packages.markupsafe]

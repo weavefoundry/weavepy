@@ -11,20 +11,18 @@
 //! signature), and `blake2b`/`blake2s` (with `digest_size`/`key`/`salt`/
 //! `person` and the tree parameters). `usedforsecurity=` is accepted and
 //! ignored on every constructor (we don't link OpenSSL, so FIPS mode is
-//! moot). `pbkdf2_hmac` is implemented for HMAC-SHA{1,256,512}.
-//!
-//! Deferred: `scrypt` (needs the memory-hard KDF).
+//! moot). `pbkdf2_hmac` takes any of them, and `scrypt` is the `scrypt`
+//! crate's.
 
 use crate::sync::Rc;
 use crate::sync::RefCell;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use digest::Digest;
 use md5::Md5;
 use sha1::Sha1;
-use sha2::{Sha224, Sha256, Sha384, Sha512};
+use sha2::Sha224;
 use sha3::digest::{ExtendableOutput, XofReader};
 use sha3::{Sha3_224, Sha3_256, Sha3_384, Sha3_512, Shake128, Shake256};
 
@@ -39,13 +37,24 @@ use crate::types::{PyInstance, TypeObject};
 /// unlike RustCrypto's `blake2`, exposes the `salt`/`person`/tree
 /// parameters CPython's `_blake2` surfaces). The trailing `usize` on the
 /// BLAKE2 variants is the configured digest length.
+/// A running `ring` digest (see [`AnyHasher::Sha256`]).
+type RingHash = ring::digest::Context;
+
+fn ring_hash(algorithm: &'static ring::digest::Algorithm) -> RingHash {
+    ring::digest::Context::new(algorithm)
+}
+
 enum AnyHasher {
     Md5(Md5),
     Sha1(Sha1),
+    // (SHA-256, SHA-384 and SHA-512 through `ring`, whose compression
+    // functions are assembly that takes the CPU's SHA or vector
+    // extensions: up to twice the portable code's speed. Its SHA-1 is
+    // slower than the portable one, and it has no SHA-224.)
     Sha224(Sha224),
-    Sha256(Sha256),
-    Sha384(Sha384),
-    Sha512(Sha512),
+    Sha256(RingHash),
+    Sha384(RingHash),
+    Sha512(RingHash),
     Sha3_224(Sha3_224),
     Sha3_256(Sha3_256),
     Sha3_384(Sha3_384),
@@ -62,10 +71,8 @@ impl AnyHasher {
         match self {
             Self::Md5(h) => Update::update(h, data),
             Self::Sha1(h) => Update::update(h, data),
+            Self::Sha256(h) | Self::Sha384(h) | Self::Sha512(h) => h.update(data),
             Self::Sha224(h) => Update::update(h, data),
-            Self::Sha256(h) => Update::update(h, data),
-            Self::Sha384(h) => Update::update(h, data),
-            Self::Sha512(h) => Update::update(h, data),
             Self::Sha3_224(h) => Update::update(h, data),
             Self::Sha3_256(h) => Update::update(h, data),
             Self::Sha3_384(h) => Update::update(h, data),
@@ -91,10 +98,10 @@ impl AnyHasher {
         match self {
             Self::Md5(h) => h.clone().finalize().to_vec(),
             Self::Sha1(h) => h.clone().finalize().to_vec(),
+            Self::Sha256(h) | Self::Sha384(h) | Self::Sha512(h) => {
+                h.clone().finish().as_ref().to_vec()
+            }
             Self::Sha224(h) => h.clone().finalize().to_vec(),
-            Self::Sha256(h) => h.clone().finalize().to_vec(),
-            Self::Sha384(h) => h.clone().finalize().to_vec(),
-            Self::Sha512(h) => h.clone().finalize().to_vec(),
             Self::Sha3_224(h) => h.clone().finalize().to_vec(),
             Self::Sha3_256(h) => h.clone().finalize().to_vec(),
             Self::Sha3_384(h) => h.clone().finalize().to_vec(),
@@ -201,12 +208,13 @@ impl AnyHasher {
 // Process-global state (mirrors the `bz2`/`lzma` streaming objects):
 // hashers live in a registry keyed by an integer handle stored on the
 // instance, so a hasher created on one thread can be updated from
-// another under the GIL (test_hashlib.test_threaded_hashing).
-type HasherReg = Mutex<HashMap<i64, Rc<RefCell<AnyHasher>>>>;
+// another under the GIL (test_hashlib.test_threaded_hashing). The table
+// lets the states of dead hashers go (see `handle_table`).
+type HasherReg = Mutex<super::handle_table::HandleTable<AnyHasher>>;
 
 fn hasher_reg() -> &'static HasherReg {
     static REG: OnceLock<HasherReg> = OnceLock::new();
-    REG.get_or_init(|| Mutex::new(HashMap::new()))
+    REG.get_or_init(Mutex::default)
 }
 
 static HASHER_NEXT_ID: AtomicI64 = AtomicI64::new(1);
@@ -219,21 +227,26 @@ static HASHER_CLASS: Mutex<Option<Rc<TypeObject>>> = Mutex::new(None);
 /// We share one `dict` object between the module attribute and `new`.
 static CTOR_CACHE: Mutex<Option<Rc<RefCell<DictData>>>> = Mutex::new(None);
 
-fn register_hasher(state: AnyHasher) -> i64 {
+fn register_hasher(owner: &Rc<PyInstance>, state: AnyHasher) -> i64 {
     let id = HASHER_NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    hasher_reg()
-        .lock()
-        .unwrap()
-        .insert(id, Rc::new(RefCell::new(state)));
+    hasher_reg().lock().unwrap().insert(id, owner, state);
     id
+}
+
+/// A hasher instance's state goes with it (see `handle_table`).
+fn hasher_died(inst: &PyInstance) {
+    if let Some(id) = super::handle_table::handle_of(inst) {
+        if let Ok(mut reg) = hasher_reg().try_lock() {
+            reg.remove(id);
+        }
+    }
 }
 
 fn lookup_hasher(id: i64) -> Result<Rc<RefCell<AnyHasher>>, RuntimeError> {
     hasher_reg()
         .lock()
         .unwrap()
-        .get(&id)
-        .cloned()
+        .get(id)
         .ok_or_else(|| value_error("hashlib: stale hasher handle"))
 }
 
@@ -242,11 +255,7 @@ fn instance_handle(args: &[Object]) -> Result<i64, RuntimeError> {
         Some(Object::Instance(i)) => i.clone(),
         _ => return Err(type_error("expected hasher instance")),
     };
-    let handle_obj = inst
-        .dict_cell()
-        .borrow()
-        .get(&DictKey(Object::from_static("_handle")))
-        .cloned()
+    let handle_obj = super::handle_table::handle_attr(&inst)
         .ok_or_else(|| value_error("hasher missing _handle"))?;
     match handle_obj {
         Object::Int(v) => Ok(v),
@@ -255,50 +264,85 @@ fn instance_handle(args: &[Object]) -> Result<i64, RuntimeError> {
 }
 
 fn make_hasher_instance(state: AnyHasher) -> Object {
-    let inst = Rc::new(PyInstance::new(hasher_class()));
-    fill_hasher_instance(&inst, state);
+    let cls = hasher_class();
+    let inst = Rc::new(PyInstance::new(cls.clone()));
+    fill_hasher_instance(&inst, state, Some(&cls));
     Object::Instance(inst)
 }
 
+/// The attributes a hasher instance carries, in the order it gets them
+/// (the SHA-3 family's last three only for those).
+static HASHER_KEYS: [&str; 7] = [
+    "_handle",
+    "name",
+    "digest_size",
+    "block_size",
+    "_capacity_bits",
+    "_rate_bits",
+    "_suffix",
+];
+
 /// Bind a hasher state to an instance: register the state and store the
-/// handle plus the read-only metadata attributes on the instance dict.
-fn fill_hasher_instance(inst: &Rc<PyInstance>, state: AnyHasher) {
+/// handle plus the read-only metadata attributes in the instance's
+/// `__dict__`, through the split layout a plain instance's stores take
+/// (so method loads on it hit their caches), else the real dictionary.
+/// `fresh` is the class of an instance no one else holds yet, whose
+/// attributes go down at once.
+fn fill_hasher_instance(inst: &Rc<PyInstance>, state: AnyHasher, fresh: Option<&Rc<TypeObject>>) {
     let (name, digest_size, block_size) = (state.name(), state.digest_size(), state.block_size());
     let sha3 = state.sha3_params();
-    let id = register_hasher(state);
-    {
-        let mut d = inst.dict_cell().borrow_mut();
-        d.insert(DictKey(Object::from_static("_handle")), Object::Int(id));
-        d.insert(
-            DictKey(Object::from_static("name")),
-            Object::from_static(name),
-        );
-        d.insert(
-            DictKey(Object::from_static("digest_size")),
-            Object::Int(digest_size),
-        );
-        d.insert(
-            DictKey(Object::from_static("block_size")),
-            Object::Int(block_size),
-        );
-        if let Some((capacity, rate, suffix)) = sha3 {
-            d.insert(
-                DictKey(Object::from_static("_capacity_bits")),
+    let id = register_hasher(inst, state);
+    let keys = super::os::static_name_keys(&HASHER_KEYS);
+    let (extra, n) = match sha3 {
+        Some((capacity, rate, suffix)) => (
+            [
                 Object::Int(capacity),
-            );
-            d.insert(
-                DictKey(Object::from_static("_rate_bits")),
                 Object::Int(rate),
-            );
-            d.insert(
-                DictKey(Object::from_static("_suffix")),
                 Object::new_bytes(vec![suffix]),
-            );
+            ],
+            7,
+        ),
+        None => ([Object::None, Object::None, Object::None], 4),
+    };
+    let [e0, e1, e2] = extra;
+    let values = [
+        Object::Int(id),
+        Object::from_static(name),
+        Object::Int(digest_size),
+        Object::Int(block_size),
+        e0,
+        e1,
+        e2,
+    ];
+    let [v0, v1, v2, v3, v4, v5, v6] = values;
+    let mut items = [
+        (&keys[0], Some(v0)),
+        (&keys[1], Some(v1)),
+        (&keys[2], Some(v2)),
+        (&keys[3], Some(v3)),
+        (&keys[4], Some(v4)),
+        (&keys[5], Some(v5)),
+        (&keys[6], Some(v6)),
+    ];
+    match fresh {
+        Some(cls) => super::os::fill_fresh_attrs(inst, cls, &mut items[..n]),
+        None => {
+            for (key, value) in &mut items[..n] {
+                if let Some(value) = value.take() {
+                    super::os::entry_set(inst, key, value);
+                }
+            }
         }
     }
 }
 
+/// The hasher class once built, read without the lock.
+static HASHER_CLASS_BUILT: OnceLock<Rc<TypeObject>> = OnceLock::new();
+
 fn hasher_class() -> Rc<TypeObject> {
+    if let Some(c) = HASHER_CLASS_BUILT.get() {
+        return c.clone();
+    }
     {
         let mut slot = HASHER_CLASS.lock().unwrap();
         if let Some(c) = slot.as_ref() {
@@ -313,7 +357,7 @@ fn hasher_class() -> Rc<TypeObject> {
                     Object::Builtin(Rc::new(BuiltinFn {
                         name: $name,
                         binds_instance: true,
-                        call: Box::new($body),
+                        call: crate::plain_args::call($name, $body),
                         call_kw: None,
                     })),
                 );
@@ -324,6 +368,17 @@ fn hasher_class() -> Rc<TypeObject> {
         method!("digest", hasher_digest);
         method!("hexdigest", hasher_hexdigest);
         method!("copy", hasher_copy);
+        let halves: [(&str, crate::leaf_builtins::Fast); 4] = [
+            ("update", hasher_update_fast),
+            ("digest", hasher_digest_fast),
+            ("hexdigest", hasher_hexdigest_fast),
+            ("copy", hasher_copy_fast),
+        ];
+        for (name, fast) in halves {
+            if let Some(Object::Builtin(b)) = dict.get(&DictKey(Object::from_static(name))) {
+                crate::leaf_builtins::register_fast(b, fast);
+            }
+        }
         // Built-in (immutable) like CPython's HASH types: setting a class
         // attribute raises "cannot set … attribute of immutable type"
         // (test_hashlib.test_readonly_types).
@@ -336,8 +391,10 @@ fn hasher_class() -> Rc<TypeObject> {
                 is_builtin: true,
             },
         )
+        .inspect(|cls| super::handle_table::watch_owner_class(cls, hasher_died))
         .expect("hasher class must linearise");
         *slot = Some(cls.clone());
+        let _ = HASHER_CLASS_BUILT.set(cls.clone());
         cls
     }
 }
@@ -359,8 +416,20 @@ fn hasher_update(args: &[Object]) -> Result<Object, RuntimeError> {
     let data = args
         .get(1)
         .ok_or_else(|| type_error("update: missing data"))?;
-    let bytes = bytes_of(data)?;
     let state = lookup_hasher(id)?;
+    data.check_simple_buffer()?;
+    // (A `bytearray`'s or a live `memoryview`'s bytes hashed where they
+    // are: hashing runs no code while it reads.)
+    if matches!(
+        data,
+        Object::Bytes(_) | Object::ByteArray(_) | Object::MemoryView(_)
+    ) {
+        let mut hasher = state.borrow_mut();
+        if data.with_bytes_view(|d| hasher.update(d)).is_some() {
+            return Ok(Object::None);
+        }
+    }
+    let bytes = bytes_of(data)?;
     state.borrow_mut().update(&bytes);
     Ok(Object::None)
 }
@@ -401,12 +470,65 @@ fn hasher_hexdigest(args: &[Object]) -> Result<Object, RuntimeError> {
     let st = state.borrow();
     let length = digest_length(&st, args)?;
     let bytes = st.digest(length);
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write;
-        write!(out, "{b:02x}").unwrap();
-    }
-    Ok(Object::from_str(out))
+    Ok(Object::from_str(crate::object::hex_lower(&bytes)))
+}
+
+/// The state of a hasher instance, for a leaf half: `None` for anything
+/// the full method must see (another object, a missing or stale handle).
+fn hasher_state_fast(recv: &Object) -> Option<Rc<RefCell<AnyHasher>>> {
+    let Object::Instance(inst) = recv else {
+        return None;
+    };
+    let id = match super::handle_table::handle_attr(inst)? {
+        Object::Int(v) => v,
+        _ => return None,
+    };
+    lookup_hasher(id).ok()
+}
+
+/// `h.update(data)` of a `bytes`, `bytearray` or simple `memoryview`, hashed
+/// where the bytes are. A leaf half: hashing runs no code.
+fn hasher_update_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv, data @ (Object::Bytes(_) | Object::ByteArray(_) | Object::MemoryView(_))] = args
+    else {
+        return None;
+    };
+    data.check_simple_buffer().ok()?;
+    let state = hasher_state_fast(recv)?;
+    let mut hasher = state.try_borrow_mut().ok()?;
+    data.with_bytes_view(|d| hasher.update(d))?;
+    Some(Ok(Object::None))
+}
+
+/// `h.digest()` of a fixed-size digest. A leaf half.
+fn hasher_digest_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv] = args else {
+        return None;
+    };
+    let state = hasher_state_fast(recv)?;
+    let st = state.try_borrow().ok()?;
+    (!st.is_xof()).then(|| Ok(Object::new_bytes(st.digest(None))))
+}
+
+/// `h.hexdigest()` of a fixed-size digest. A leaf half.
+fn hasher_hexdigest_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv] = args else {
+        return None;
+    };
+    let state = hasher_state_fast(recv)?;
+    let st = state.try_borrow().ok()?;
+    (!st.is_xof()).then(|| Ok(Object::from_str(crate::object::hex_lower(&st.digest(None)))))
+}
+
+/// `h.copy()`: a new hasher instance over a copy of the state. A leaf
+/// half: building the instance runs no code.
+fn hasher_copy_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv] = args else {
+        return None;
+    };
+    let state = hasher_state_fast(recv)?;
+    let cloned = state.try_borrow().ok()?.clone_state();
+    Some(Ok(make_hasher_instance(cloned)))
 }
 
 fn hasher_copy(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -500,7 +622,11 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         );
         d.insert(
             DictKey(Object::from_static("pbkdf2_hmac")),
-            b("pbkdf2_hmac", hash_pbkdf2),
+            b_kw("pbkdf2_hmac", hash_pbkdf2),
+        );
+        d.insert(
+            DictKey(Object::from_static("scrypt")),
+            b_kw("scrypt", hash_scrypt),
         );
         d.insert(
             DictKey(Object::from_static("file_digest")),
@@ -595,7 +721,7 @@ fn b(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeError>) ->
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }))
 }
@@ -611,8 +737,8 @@ fn b_kw(
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(move |args| body(args, &[])),
-        call_kw: Some(Box::new(body)),
+        call: crate::plain_args::call(name, move |args| body(args, &[])),
+        call_kw: Some(crate::plain_args::call_kw(name, body)),
     }))
 }
 
@@ -635,8 +761,9 @@ fn seed_arg_checked(
 ) -> Result<Option<Object>, RuntimeError> {
     if args.len() > data_pos + 1 {
         return Err(type_error(format!(
-            "{fname}() takes at most {} positional arguments ({} given)",
+            "{fname}() takes at most {} positional argument{} ({} given)",
             data_pos + 1,
+            if data_pos == 0 { "" } else { "s" },
             args.len()
         )));
     }
@@ -663,26 +790,9 @@ fn seed_arg_checked(
     if (pos_data.is_some() || kw_data.is_some()) && kw_string.is_some() {
         return Err(type_error(CONFLICTING_DATA_STRING));
     }
-    Ok(pos_data
-        .or(kw_data)
-        .or(kw_string)
-        .filter(|o| !matches!(o, Object::None))
-        .cloned())
-}
-
-/// The digest seed passed to a constructor: positional index 0, or the
-/// `data=`/`string=` keyword, validated with clinic precedence.
-/// `usedforsecurity=` is accepted and ignored (we never link OpenSSL, so
-/// FIPS mode is moot).
-fn seed_arg(
-    fname: &str,
-    args: &[Object],
-    kwargs: &[(String, Object)],
-) -> Result<Option<Vec<u8>>, RuntimeError> {
-    match seed_arg_checked(fname, 0, args, kwargs, &[])? {
-        None => Ok(None),
-        Some(o) => Ok(Some(bytes_of(&o)?)),
-    }
+    // (`None` is data like any other non-buffer, refused by the hasher's
+    // buffer check, as CPython refuses it.)
+    Ok(pos_data.or(kw_data).or(kw_string).cloned())
 }
 
 fn algos_set() -> Object {
@@ -810,7 +920,7 @@ fn get_builtin_constructor_fn(args: &[Object]) -> Result<Object, RuntimeError> {
         // name isn't a str — a TypeError either way.
         return Err(type_error(format!(
             "can only concatenate str (not \"{}\") to str",
-            name_obj.type_name()
+            name_obj.type_name_owned()
         )));
     }
     let name = name_obj.to_str();
@@ -870,9 +980,9 @@ fn make_by_name(name: &str) -> Result<AnyHasher, RuntimeError> {
         "md5" => AnyHasher::Md5(Md5::new()),
         "sha1" => AnyHasher::Sha1(Sha1::new()),
         "sha224" => AnyHasher::Sha224(Sha224::new()),
-        "sha256" => AnyHasher::Sha256(Sha256::new()),
-        "sha384" => AnyHasher::Sha384(Sha384::new()),
-        "sha512" => AnyHasher::Sha512(Sha512::new()),
+        "sha256" => AnyHasher::Sha256(ring_hash(&ring::digest::SHA256)),
+        "sha384" => AnyHasher::Sha384(ring_hash(&ring::digest::SHA384)),
+        "sha512" => AnyHasher::Sha512(ring_hash(&ring::digest::SHA512)),
         "sha3_224" => AnyHasher::Sha3_224(Sha3_224::default()),
         "sha3_256" => AnyHasher::Sha3_256(Sha3_256::default()),
         "sha3_384" => AnyHasher::Sha3_384(Sha3_384::default()),
@@ -939,7 +1049,7 @@ fn parse_blake2_params(
             "last_node",
         ],
     )?
-    .map(|o| bytes_of(&o))
+    .map(|o| bytes_of(&o).map(std::borrow::Cow::into_owned))
     .transpose()?;
     // Integer parameter with clinic-style range enforcement. `hard_max`
     // distinguishes a *representation* overflow (leaf_size ≥ 2**32,
@@ -971,7 +1081,7 @@ fn parse_blake2_params(
     let bytes_kw = |name: &str| -> Result<Vec<u8>, RuntimeError> {
         match kw(kwargs, name) {
             None => Ok(Vec::new()),
-            Some(o) => bytes_of(o),
+            Some(o) => bytes_of(o).map(std::borrow::Cow::into_owned),
         }
     };
 
@@ -1035,6 +1145,18 @@ fn parse_blake2_params(
 
 /// Build a configured BLAKE2b state from constructor arguments.
 fn blake2b_state(args: &[Object], kwargs: &[(String, Object)]) -> Result<AnyHasher, RuntimeError> {
+    // (No parameters, the usual call: a copy of the default state, the
+    // data hashed where it is.)
+    if kwargs.is_empty() && args.len() <= 1 {
+        static DEFAULT: std::sync::OnceLock<blake2b_simd::State> = std::sync::OnceLock::new();
+        let mut state = DEFAULT
+            .get_or_init(|| blake2b_simd::Params::new().to_state())
+            .clone();
+        if let Some(o) = args.first() {
+            state.update(&bytes_of(o)?);
+        }
+        return Ok(AnyHasher::Blake2b(Box::new(state), 64));
+    }
     let p = parse_blake2_params(args, kwargs, 64, (64, 16, 16))?;
     let mut params = blake2b_simd::Params::new();
     params
@@ -1064,6 +1186,18 @@ fn blake2b_state(args: &[Object], kwargs: &[(String, Object)]) -> Result<AnyHash
 
 /// Build a configured BLAKE2s state from constructor arguments.
 fn blake2s_state(args: &[Object], kwargs: &[(String, Object)]) -> Result<AnyHasher, RuntimeError> {
+    // (No parameters, the usual call: a copy of the default state, the
+    // data hashed where it is.)
+    if kwargs.is_empty() && args.len() <= 1 {
+        static DEFAULT: std::sync::OnceLock<blake2s_simd::State> = std::sync::OnceLock::new();
+        let mut state = DEFAULT
+            .get_or_init(|| blake2s_simd::Params::new().to_state())
+            .clone();
+        if let Some(o) = args.first() {
+            state.update(&bytes_of(o)?);
+        }
+        return Ok(AnyHasher::Blake2s(Box::new(state), 32));
+    }
     let p = parse_blake2_params(args, kwargs, 32, (32, 8, 8))?;
     let mut params = blake2s_simd::Params::new();
     params
@@ -1109,7 +1243,7 @@ fn blake2_class(
                 Object::Builtin(Rc::new(BuiltinFn {
                     name: $name,
                     binds_instance: true,
-                    call: Box::new($body),
+                    call: crate::plain_args::call($name, $body),
                     call_kw: None,
                 })),
             );
@@ -1120,8 +1254,8 @@ fn blake2_class(
         Object::Builtin(Rc::new(BuiltinFn {
             name: "__init__",
             binds_instance: true,
-            call: Box::new(move |args| init(args, &[])),
-            call_kw: Some(Box::new(init)),
+            call: crate::plain_args::call("__init__", move |args| init(args, &[])),
+            call_kw: Some(crate::plain_args::call_kw("__init__", init)),
         })),
     );
     dict.insert(DictKey(Object::from_static("SALT_SIZE")), Object::Int(salt));
@@ -1151,6 +1285,7 @@ fn blake2_class(
             is_builtin: true,
         },
     )
+    .inspect(|cls| super::handle_table::watch_owner_class(cls, hasher_died))
     .expect("blake2 class must linearise")
 }
 
@@ -1183,7 +1318,7 @@ fn blake2_init_common(
         return Err(type_error("expected blake2 instance"));
     };
     let state = build(&args[1..], kwargs)?;
-    fill_hasher_instance(inst, state);
+    fill_hasher_instance(inst, state, None);
     Ok(Object::None)
 }
 
@@ -1232,37 +1367,70 @@ fn make_sha224(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, R
 }
 
 fn make_sha256(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
-    seeded(AnyHasher::Sha256(Sha256::new()), args, kwargs)
+    seeded(
+        AnyHasher::Sha256(ring_hash(&ring::digest::SHA256)),
+        args,
+        kwargs,
+    )
 }
 
 fn make_sha384(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
-    seeded(AnyHasher::Sha384(Sha384::new()), args, kwargs)
+    seeded(
+        AnyHasher::Sha384(ring_hash(&ring::digest::SHA384)),
+        args,
+        kwargs,
+    )
 }
 
 fn make_sha512(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
-    seeded(AnyHasher::Sha512(Sha512::new()), args, kwargs)
+    seeded(
+        AnyHasher::Sha512(ring_hash(&ring::digest::SHA512)),
+        args,
+        kwargs,
+    )
 }
 
+/// A constructor's hasher, fed its seed: positional index 0, or the
+/// `data=`/`string=` keyword, validated with clinic precedence.
+/// `usedforsecurity=` is accepted and ignored (we never link OpenSSL, so
+/// FIPS mode is moot).
 fn seeded(
     mut hasher: AnyHasher,
     args: &[Object],
     kwargs: &[(String, Object)],
 ) -> Result<Object, RuntimeError> {
-    if let Some(bytes) = seed_arg(hasher.name(), args, kwargs)? {
-        hasher.update(&bytes);
+    match seed_arg_checked(hasher.name(), 0, args, kwargs, &[])? {
+        None => {}
+        // (A `bytes`, `bytearray` or contiguous `memoryview` hashed where
+        // it is.)
+        Some(o)
+            if matches!(
+                o,
+                Object::Bytes(_) | Object::ByteArray(_) | Object::MemoryView(_)
+            ) =>
+        {
+            o.check_simple_buffer()?;
+            if o.with_bytes_view(|d| hasher.update(d)).is_none() {
+                hasher.update(&bytes_of(&o)?);
+            }
+        }
+        Some(o) => hasher.update(&bytes_of(&o)?),
     }
     Ok(make_hasher_instance(hasher))
 }
 
-fn bytes_of(obj: &Object) -> Result<Vec<u8>, RuntimeError> {
+fn bytes_of(obj: &Object) -> Result<std::borrow::Cow<'_, [u8]>, RuntimeError> {
+    use std::borrow::Cow;
+    obj.check_simple_buffer()?;
     // Hashers consume the buffer protocol only: `bytes`, `bytearray`,
     // `memoryview` (and their subclasses). A `str` is rejected with
     // CPython's exact message — `test_hmac` asserts `update("…")` raises.
-    if let Some(v) = obj.as_bytes_view() {
+    // (A `bytes` object's bytes are hashed where they are.)
+    if let Some(v) = obj.bytes_cow() {
         return Ok(v);
     }
     if let Some(v) = obj.native_value().as_ref().and_then(Object::as_bytes_view) {
-        return Ok(v);
+        return Ok(Cow::Owned(v));
     }
     // Buffer-protocol fallback for objects that expose memory but aren't
     // bytes/bytearray/memoryview themselves (`array.array`, `mmap`, …):
@@ -1283,13 +1451,17 @@ fn bytes_of(obj: &Object) -> Result<Vec<u8>, RuntimeError> {
             if let Some(mv_ctor) = mv_ctor {
                 if let Ok(mv) = interp.call_object(mv_ctor, &[obj.clone()], &[]) {
                     if let Some(v) = mv.as_bytes_view() {
-                        return Ok(v);
+                        return Ok(Cow::Owned(v));
                     }
                 }
             }
         }
     }
-    Err(type_error("Strings must be encoded before hashing"))
+    Err(type_error(if is_str {
+        "Strings must be encoded before hashing"
+    } else {
+        "object supporting the buffer API required"
+    }))
 }
 
 /// `hashlib.file_digest(fileobj, digest, /, *, _bufsize=2**18)` — port of
@@ -1362,72 +1534,247 @@ fn file_digest(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, R
         };
         let chunk = {
             let all = buf.as_bytes_view().unwrap_or_default();
-            Object::new_bytes(all[..n.min(all.len())].to_vec())
+            Object::new_bytes(&all[..n.min(all.len())])
         };
         interp.call_object(update.clone(), &[chunk], &[])?;
     }
     Ok(digestobj)
 }
 
-fn hash_pbkdf2(args: &[Object]) -> Result<Object, RuntimeError> {
-    use ::hmac::{Hmac, Mac};
-    let name = match args.first() {
-        Some(Object::Str(s)) => s.to_string(),
-        _ => return Err(type_error("pbkdf2_hmac: hash name must be str")),
-    };
-    let password = bytes_of(args.get(1).ok_or_else(|| type_error("missing password"))?)?;
-    let salt = bytes_of(args.get(2).ok_or_else(|| type_error("missing salt"))?)?;
-    let iterations = match args.get(3) {
-        Some(Object::Int(n)) => *n as u32,
-        _ => return Err(type_error("pbkdf2_hmac: iterations must be int")),
-    };
-    let dklen = match args.get(4) {
-        Some(Object::Int(n)) => *n as usize,
-        _ => 32,
-    };
+/// The arguments `names` of a key derivation function called `func`, the
+/// first `positional` of which may come by position and `required` of which
+/// must come, matched as CPython's clinic code matches them.
+fn kdf_args<const N: usize>(
+    func: &str,
+    names: [&str; N],
+    positional: usize,
+    required: usize,
+    args: &[Object],
+    kwargs: &[(String, Object)],
+) -> Result<[Option<Object>; N], RuntimeError> {
+    if args.len() > positional {
+        return Err(type_error(if positional == 1 {
+            format!(
+                "{func}() takes exactly 1 positional argument ({} given)",
+                args.len()
+            )
+        } else {
+            format!(
+                "{func}() takes at most {N} arguments ({} given)",
+                args.len() + kwargs.len()
+            )
+        }));
+    }
+    let mut out: [Option<Object>; N] = std::array::from_fn(|i| args.get(i).cloned());
+    for (k, v) in kwargs {
+        let Some(i) = names.iter().position(|n| n == k) else {
+            return Err(type_error(format!(
+                "{func}() got an unexpected keyword argument '{k}'"
+            )));
+        };
+        if i < args.len() {
+            return Err(type_error(format!(
+                "argument for {func}() given by name ('{k}') and position ({})",
+                i + 1
+            )));
+        }
+        out[i] = Some(v.clone());
+    }
+    match out[..required].iter().position(Option::is_none) {
+        Some(i) => Err(type_error(format!(
+            "{func}() missing required argument '{}' (pos {})",
+            names[i],
+            i + 1
+        ))),
+        None => Ok(out),
+    }
+}
 
-    // Per-algorithm specialisation keeps the trait bounds on `Hmac<D>`
-    // satisfied locally — a generic helper trips the same `CoreWrapper`
-    // bounds the upstream `hmac` crate uses internally.
-    macro_rules! pbkdf2_for {
+/// The bytes of a bytes-like argument, or the clinic's error for another.
+fn kdf_bytes(value: &Object) -> Result<Vec<u8>, RuntimeError> {
+    match value {
+        Object::Str(_) | Object::WStr(_) | Object::None | Object::Int(_) => {
+            Err(type_error(format!(
+                "a bytes-like object is required, not '{}'",
+                value.type_name_owned()
+            )))
+        }
+        _ => bytes_of(value).map(std::borrow::Cow::into_owned),
+    }
+}
+
+/// An integer argument as a C `long`.
+fn kdf_long(value: &Object) -> Result<i64, RuntimeError> {
+    let n = crate::stdlib::math::index_bigint(value)?;
+    i64::try_from(n).map_err(|_| overflow_error("Python int too large to convert to C long"))
+}
+
+/// `pbkdf2_hmac(hash_name, password, salt, iterations, dklen=None)`.
+fn hash_pbkdf2(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+    use ::hmac::{Hmac, Mac};
+    let names = ["hash_name", "password", "salt", "iterations", "dklen"];
+    let [name, password, salt, iterations, dklen] =
+        kdf_args("pbkdf2_hmac", names, 5, 4, args, kwargs)?.map(|a| a.unwrap_or(Object::None));
+    let Object::Str(name) = &name else {
+        return Err(type_error(format!(
+            "pbkdf2_hmac() argument 'hash_name' must be str, not {}",
+            name.type_name_owned()
+        )));
+    };
+    let (password, salt) = (kdf_bytes(&password)?, kdf_bytes(&salt)?);
+    let iterations = kdf_long(&iterations)?;
+    let hasher = make_by_name(name)?;
+    if iterations < 1 {
+        return Err(value_error("iteration value must be greater than 0."));
+    }
+    if iterations > i64::from(i32::MAX) {
+        return Err(overflow_error("iteration value is too great."));
+    }
+    let dklen = match &dklen {
+        Object::None => hasher.digest_size(),
+        given => kdf_long(given)?,
+    };
+    if dklen < 1 {
+        return Err(value_error("key length must be greater than 0."));
+    }
+    if dklen > i64::from(i32::MAX) {
+        return Err(overflow_error("key length is too great."));
+    }
+    let mut out = vec![0u8; dklen as usize];
+
+    // The key is hashed once, and each round starts from copies of its two
+    // states: a round is two compressions.
+    macro_rules! rounds {
         ($digest:ty) => {{
-            let hash_len = <$digest as Digest>::output_size();
-            let blocks = dklen.div_ceil(hash_len);
-            let mut out = vec![0u8; dklen];
-            let mut t = vec![0u8; hash_len];
-            let mut u = vec![0u8; hash_len];
-            for i in 0..blocks {
-                let block_index = (i as u32) + 1;
-                let mut mac = <Hmac<$digest> as Mac>::new_from_slice(&password)
-                    .expect("HMAC accepts any key length");
-                mac.update(&salt);
-                mac.update(&block_index.to_be_bytes());
-                let first = mac.finalize().into_bytes();
-                u.copy_from_slice(&first);
-                t.copy_from_slice(&first);
-                for _ in 1..iterations {
-                    let mut mac = <Hmac<$digest> as Mac>::new_from_slice(&password)
-                        .expect("HMAC accepts any key length");
-                    mac.update(&u);
-                    let next = mac.finalize().into_bytes();
-                    u.copy_from_slice(&next);
-                    for (acc, byte) in t.iter_mut().zip(u.iter()) {
-                        *acc ^= *byte;
-                    }
+            let keyed = <Hmac<$digest> as Mac>::new_from_slice(&password)
+                .expect("HMAC accepts any key length");
+            derive_blocks(&mut out, &salt, iterations, |parts| {
+                let mut mac = keyed.clone();
+                for part in parts {
+                    mac.update(part);
                 }
-                let start = i * hash_len;
-                let end = (start + hash_len).min(out.len());
-                out[start..end].copy_from_slice(&t[..end - start]);
-            }
-            out
+                mac.finalize().into_bytes()
+            });
         }};
     }
+    crate::gil::allow_threads_then(|| {
+        use ring::pbkdf2 as kdf;
+        let algorithm = match &hasher {
+            AnyHasher::Sha256(_) => kdf::PBKDF2_HMAC_SHA256,
+            AnyHasher::Sha384(_) => kdf::PBKDF2_HMAC_SHA384,
+            AnyHasher::Sha512(_) => kdf::PBKDF2_HMAC_SHA512,
+            AnyHasher::Sha1(_) => return rounds!(Sha1),
+            AnyHasher::Md5(_) => return rounds!(Md5),
+            AnyHasher::Sha224(_) => return rounds!(Sha224),
+            _ => {
+                let block = hasher.block_size() as usize;
+                let mut key = password.clone();
+                if key.len() > block {
+                    let mut h = hasher.clone_state();
+                    h.update(&key);
+                    key = h.digest(None);
+                }
+                key.resize(block, 0);
+                let padded = |pad: u8| {
+                    let mut h = hasher.clone_state();
+                    h.update(&key.iter().map(|b| b ^ pad).collect::<Vec<u8>>());
+                    h
+                };
+                let (inner, outer) = (padded(0x36), padded(0x5c));
+                return derive_blocks(&mut out, &salt, iterations, |parts| {
+                    let (mut i, mut o) = (inner.clone_state(), outer.clone_state());
+                    for part in parts {
+                        i.update(part);
+                    }
+                    o.update(&i.digest(None));
+                    o.digest(None)
+                });
+            }
+        };
+        let rounds = std::num::NonZeroU32::new(iterations as u32).expect("at least one");
+        kdf::derive(algorithm, rounds, &salt, &password, &mut out);
+    });
+    Ok(Object::new_bytes(out))
+}
 
-    let out = match name.to_ascii_lowercase().as_str() {
-        "sha1" => pbkdf2_for!(Sha1),
-        "sha256" => pbkdf2_for!(Sha256),
-        "sha512" => pbkdf2_for!(Sha512),
-        other => return Err(value_error(format!("unsupported hash: {other}"))),
+/// PBKDF2 (RFC 8018, section 5.2) into `out`, with `prf` the keyed function
+/// of the parts one after another.
+fn derive_blocks<T: AsRef<[u8]> + AsMut<[u8]> + Clone>(
+    out: &mut [u8],
+    salt: &[u8],
+    iterations: i64,
+    prf: impl Fn(&[&[u8]]) -> T,
+) {
+    let size = prf(&[]).as_ref().len();
+    if size == 0 {
+        return;
+    }
+    for (i, chunk) in out.chunks_mut(size).enumerate() {
+        let mut u = prf(&[salt, &(i as u32 + 1).to_be_bytes()]);
+        let mut t = u.clone();
+        for _ in 1..iterations {
+            u = prf(&[u.as_ref()]);
+            for (acc, byte) in t.as_mut().iter_mut().zip(u.as_ref()) {
+                *acc ^= *byte;
+            }
+        }
+        chunk.copy_from_slice(&t.as_ref()[..chunk.len()]);
+    }
+}
+
+/// `scrypt(password, *, salt, n, r, p, maxmem=0, dklen=64)`.
+fn hash_scrypt(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+    let names = ["password", "salt", "n", "r", "p", "maxmem", "dklen"];
+    let [password, salt, n, r, p, maxmem, dklen] = kdf_args("scrypt", names, 1, 5, args, kwargs)?;
+    let word = |o: Option<Object>| -> Result<u64, RuntimeError> {
+        let value = crate::stdlib::math::index_bigint(&o.expect("required"))?;
+        if value.sign() == num_bigint::Sign::Minus {
+            return Err(value_error("Cannot convert negative int"));
+        }
+        u64::try_from(value).map_err(|_| overflow_error("Python int too large for C unsigned long"))
     };
+    let bytes = |o: Option<Object>| kdf_bytes(&o.expect("required"));
+    let (password, salt) = (bytes(password)?, bytes(salt)?);
+    let (n, r, p) = (word(n)?, word(r)?, word(p)?);
+    let maxmem = maxmem.map_or(Ok(0), |v| kdf_long(&v))?;
+    let dklen = dklen.map_or(Ok(64), |v| kdf_long(&v))?;
+    if n < 2 || !n.is_power_of_two() {
+        return Err(value_error("n must be a power of 2."));
+    }
+    if !(0..=i64::from(i32::MAX)).contains(&maxmem) {
+        return Err(value_error(format!(
+            "maxmem must be positive and smaller than {}",
+            i32::MAX
+        )));
+    }
+    if !(1..=i64::from(i32::MAX)).contains(&dklen) {
+        return Err(value_error(format!(
+            "dklen must be greater than 0 and smaller than {}",
+            i32::MAX
+        )));
+    }
+    if r == 0 || p == 0 {
+        return Err(value_error(
+            "Invalid parameter combination for n, r, p, maxmem.",
+        ));
+    }
+    let params = u32::try_from(r)
+        .ok()
+        .zip(u32::try_from(p).ok())
+        .and_then(|(r, p)| scrypt::Params::new(n.trailing_zeros() as u8, r, p, 32).ok());
+    // (OpenSSL's count of the memory used, and its limit of 32 MiB unless
+    // the caller has one.)
+    let limit = if maxmem == 0 { 32 << 20 } else { maxmem } as f64;
+    // (So that no product of two of them overflows.)
+    let (n, r, p) = (n as f64, r as f64, p as f64);
+    let fits = 128.0 * r * p + 128.0 * r * (n + 2.0) <= limit;
+    let Some(params) = params.filter(|_| fits) else {
+        return Err(value_error(
+            "[digital envelope routines] memory limit exceeded",
+        ));
+    };
+    let mut out = vec![0u8; dklen as usize];
+    crate::gil::allow_threads_then(|| scrypt::scrypt(&password, &salt, &params, &mut out))
+        .map_err(|e| value_error(e.to_string()))?;
     Ok(Object::new_bytes(out))
 }

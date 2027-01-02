@@ -120,7 +120,7 @@ fn config_vars_dict() -> Object {
         DictKey(Object::from_static("Py_GIL_DISABLED")),
         Object::Int(0),
     );
-    Object::Dict(Rc::new(RefCell::new(d)))
+    crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(d))))
 }
 
 pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {

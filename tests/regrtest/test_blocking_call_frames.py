@@ -41,35 +41,48 @@ def names_of(frame):
     return out
 
 
-# Another thread looks while the main thread sleeps.
+# Another thread looks while the main thread sleeps. (On a busy machine
+# either may sleep far longer than it asked to, so both go on until the
+# other has been seen, or for a minute.)
 seen = []
 main_id = threading.get_ident()
+found = threading.Event()
+give_up = time.monotonic() + 60
 
 
 def watcher():
-    time.sleep(0.05)
-    frame = sys._current_frames().get(main_id)
-    seen.append(names_of(frame))
+    while time.monotonic() < give_up:
+        time.sleep(0.02)
+        stack = names_of(sys._current_frames().get(main_id))
+        seen.append(stack)
+        if stack[:3] == ["innermost", "middle", "outer"]:
+            break
+    found.set()
 
 
 t = threading.Thread(target=watcher)
 t.start()
-outer(0.1)
+while not found.is_set():
+    outer(0.1)
 t.join()
 assert seen, "watcher saw nothing"
-stack = seen[0]
-assert stack[:3] == ["innermost", "middle", "outer"], stack
+assert seen[-1][:3] == ["innermost", "middle", "outer"], seen[-3:]
 
 
 # faulthandler's watchdog dumps the sleeping stack.
-with tempfile.TemporaryFile("w+") as f:
-    faulthandler.dump_traceback_later(0.05, file=f)
-    try:
-        outer(0.1)
-    finally:
-        faulthandler.cancel_dump_traceback_later()
-    f.seek(0)
-    dump = f.read()
+dump = ""
+give_up = time.monotonic() + 60
+while time.monotonic() < give_up:
+    with tempfile.TemporaryFile("w+") as f:
+        faulthandler.dump_traceback_later(0.05, file=f)
+        try:
+            outer(0.1)
+        finally:
+            faulthandler.cancel_dump_traceback_later()
+        f.seek(0)
+        dump = f.read()
+    if "innermost" in dump:
+        break
 assert "innermost" in dump and "middle" in dump and "outer" in dump, dump
 
 

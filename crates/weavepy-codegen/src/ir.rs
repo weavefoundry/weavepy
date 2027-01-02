@@ -2,11 +2,13 @@
 //! parameters, the subset of Cranelift's IR that the frame JIT lowers to,
 //! under Cranelift's names.
 
+use crate::table::Table;
+use smallvec::SmallVec;
 use std::fmt;
 
 /// A value's type.
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
-pub struct Type(u8);
+pub struct Type(pub(crate) u8);
 
 /// The value types.
 pub mod types {
@@ -427,6 +429,9 @@ pub(crate) enum Op {
     Fabs,
     Sqrt,
     FcvtFromSint,
+    /// An `f64` toward zero to an `i64`; the operand must be in range (the
+    /// targets answer differently for one that isn't).
+    FcvtToSint,
     /// `args[0]` is the callee.
     CallIndirect(SigRef),
     Call(FuncRef),
@@ -472,10 +477,13 @@ pub(crate) struct ValueData {
     pub def: ValueDef,
 }
 
+/// (The lists are in the block itself up to the lengths nearly all have:
+/// a function has thousands of blocks, and a heap block for each list of
+/// each was a quarter of a compile.)
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BlockData {
-    pub params: Vec<Value>,
-    pub insts: Vec<Inst>,
+    pub params: SmallVec<[Value; 4]>,
+    pub insts: SmallVec<[Inst; 8]>,
     pub cold: bool,
     /// Whether the block is in the layout (switched to at least once).
     pub inserted: bool,
@@ -484,13 +492,13 @@ pub(crate) struct BlockData {
 /// A function's values, instructions and blocks.
 #[derive(Clone, Debug, Default)]
 pub struct DataFlowGraph {
-    pub(crate) values: Vec<ValueData>,
-    pub(crate) insts: Vec<InstData>,
-    pub(crate) blocks: Vec<BlockData>,
+    pub(crate) values: Table<ValueData>,
+    pub(crate) insts: Table<InstData>,
+    pub(crate) blocks: Table<BlockData>,
     pub(crate) sigs: Vec<Signature>,
     pub(crate) tables: Vec<JumpTableData>,
     /// Instruction operands, results and branch arguments.
-    pub(crate) pool: Vec<Value>,
+    pub(crate) pool: Table<Value>,
     pub(crate) stack_slots: Vec<StackSlotData>,
     pub(crate) funcs: Vec<ExtFuncData>,
 }
@@ -547,6 +555,17 @@ pub struct Function {
     pub dfg: DataFlowGraph,
     /// The blocks in layout order (as first switched to).
     pub(crate) layout: Vec<Block>,
+    /// The variables whose reads aren't resolved to values yet (see
+    /// [`Function::resolve_variables`]).
+    pub(crate) vars: Option<Box<Variables>>,
+}
+
+/// A builder's variables, for a function whose blocks are all there.
+#[derive(Clone, Debug)]
+pub(crate) struct Variables {
+    pub(crate) types: Vec<Type>,
+    pub(crate) defs: Vec<crate::ssa::Defs>,
+    pub(crate) reads: Vec<(Value, Block, Variable)>,
 }
 
 impl Default for Function {
@@ -561,6 +580,17 @@ impl Function {
             signature: Signature::new(CallConv::host()),
             dfg: DataFlowGraph::default(),
             layout: Vec::new(),
+            vars: None,
+        }
+    }
+
+    /// Give the reads of variables that [`crate::FunctionBuilder`] left to
+    /// this (see `FunctionBuilder::finish_later`) their values. The
+    /// function's code can't be generated or shown before; the code
+    /// generator does it first, on whatever thread it runs.
+    pub fn resolve_variables(&mut self) {
+        if let Some(v) = self.vars.take() {
+            crate::ssa::resolve(self, &v.types, &v.defs, &v.reads);
         }
     }
 
@@ -578,6 +608,19 @@ impl Function {
         self.dfg.stack_slots.clear();
         self.dfg.funcs.clear();
         self.layout.clear();
+        self.vars = None;
+    }
+
+    /// About how much memory the function's tables take.
+    pub fn capacity_bytes(&self) -> usize {
+        fn of<T>(v: &Vec<T>) -> usize {
+            v.capacity() * std::mem::size_of::<T>()
+        }
+        of(&self.dfg.insts)
+            + of(&self.dfg.values)
+            + of(&self.dfg.pool)
+            + of(&self.dfg.blocks)
+            + of(&self.layout)
     }
 
     /// Make room for about `insts` instructions in `blocks` blocks, so a

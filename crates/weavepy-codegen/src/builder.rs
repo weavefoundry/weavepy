@@ -1,6 +1,6 @@
 //! Building a [`Function`], with Cranelift's `FunctionBuilder` names.
 
-use crate::fxhash::FxHashMap as HashMap;
+use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::ir::{
     condcodes::{FloatCC, IntCC},
@@ -9,21 +9,37 @@ use crate::ir::{
     StackSlotData, Type, Value, ValueDef, Variable,
 };
 
+/// The entries of [`FunctionBuilder`]'s `recent`.
+const RECENT: usize = 64;
+
 /// Builds a function's blocks and instructions.
 #[derive(Debug)]
 pub struct FunctionBuilder<'a> {
     pub func: &'a mut Function,
     cur: Option<Block>,
-    /// Variables: their types, each block's last definition of each, and
+    /// Variables: their types, the definitions of each by block, and
     /// the reads made before a definition in their block (resolved when
     /// the blocks are sealed).
     var_types: Vec<Type>,
-    defs: HashMap<(u32, u32), Value>,
+    defs: Vec<crate::ssa::Defs>,
     reads: Vec<(Value, Block, Variable)>,
+    /// Whether definitions in the current block may stand anywhere in a
+    /// variable's list: the block was left and taken up again, or got one
+    /// while another was current. Only the last can be the block's
+    /// otherwise.
+    scattered: bool,
+    /// The blocks that got a definition while another was current.
+    defined_early: HashSet<Block>,
     /// The integer constants made so far, by type and value: one
     /// definition serves every use (code generation rematerializes a
     /// constant where it's used, whatever block defines it).
     consts: HashMap<(Type, i64), Value>,
+    /// The last constant that each value's low bits led to, looked at
+    /// before `consts`: most are the same few tags and offsets.
+    recent: [(Type, i64, Value); RECENT],
+    /// How many call instructions have been built (see
+    /// [`Self::calls_emitted`]).
+    calls: u32,
 }
 
 impl<'a> FunctionBuilder<'a> {
@@ -32,30 +48,51 @@ impl<'a> FunctionBuilder<'a> {
             func,
             cur: None,
             var_types: Vec::new(),
-            defs: HashMap::default(),
+            defs: Vec::new(),
             reads: Vec::new(),
+            scattered: false,
+            defined_early: HashSet::default(),
             consts: HashMap::default(),
+            // (A type that no integer constant has.)
+            recent: [(types::F64, 0, Value(0)); RECENT],
+            calls: 0,
         }
     }
 
     pub fn declare_var(&mut self, ty: Type) -> Variable {
         self.var_types.push(ty);
+        self.defs.push(Vec::new());
         Variable(self.var_types.len() as u32 - 1)
     }
 
     pub fn def_var(&mut self, var: Variable, v: Value) {
         let b = self.cur.expect("a definition outside a block");
-        self.defs.insert((b.0, var.0), v);
+        self.def_var_in(b, var, v);
+    }
+
+    /// [`Self::def_var`] at the end of `b`, which `var` was declared after.
+    pub fn def_var_in(&mut self, b: Block, var: Variable, v: Value) {
+        if self.cur != Some(b) {
+            self.scattered = true;
+            self.defined_early.insert(b);
+        }
+        let defs = &mut self.defs[var.index()];
+        match defs.last_mut() {
+            Some(last) if last.0 == b => last.1 = v,
+            _ => defs.push((b, v)),
+        }
     }
 
     pub fn use_var(&mut self, var: Variable) -> Value {
         let b = self.cur.expect("a read outside a block");
-        if let Some(&v) = self.defs.get(&(b.0, var.0)) {
+        let defs = &self.defs[var.index()];
+        let near = if self.scattered { defs.len() } else { 1 };
+        if let Some(&(_, v)) = defs.iter().rev().take(near).find(|d| d.0 == b) {
             return v;
         }
         let ty = self.var_types[var.index()];
         let v = self.func.dfg.make_value(ty, ValueDef::Var);
-        self.defs.insert((b.0, var.0), v);
+        self.defs[var.index()].push((b, v));
         self.reads.push((v, b, var));
         v
     }
@@ -70,6 +107,12 @@ impl<'a> FunctionBuilder<'a> {
         FuncRef(self.func.dfg.funcs.len() as u32 - 1)
     }
 
+    /// The number of call instructions built so far: a front end that
+    /// keeps facts only until the next call compares two readings.
+    pub fn calls_emitted(&self) -> u32 {
+        self.calls
+    }
+
     pub fn create_block(&mut self) -> Block {
         let b = Block(self.func.dfg.blocks.len() as u32);
         self.func.dfg.blocks.push(BlockData::default());
@@ -78,6 +121,8 @@ impl<'a> FunctionBuilder<'a> {
 
     pub fn switch_to_block(&mut self, block: Block) {
         let data = &mut self.func.dfg.blocks[block.index()];
+        self.scattered = data.inserted
+            || (!self.defined_early.is_empty() && self.defined_early.contains(&block));
         if !data.inserted {
             data.inserted = true;
             self.func.layout.push(block);
@@ -132,6 +177,20 @@ impl<'a> FunctionBuilder<'a> {
         self.seal_all_blocks();
     }
 
+    /// [`Self::finalize`], but the reads of variables are resolved only as
+    /// the function's code is generated (see
+    /// [`Function::resolve_variables`]), which may be on another thread: a
+    /// third of what building a function costs.
+    pub fn finish_later(self) {
+        if !self.reads.is_empty() {
+            self.func.vars = Some(Box::new(crate::ir::Variables {
+                types: self.var_types,
+                defs: self.defs,
+                reads: self.reads,
+            }));
+        }
+    }
+
     pub fn import_signature(&mut self, sig: Signature) -> SigRef {
         if let Some(i) = self.func.dfg.sigs.iter().position(|s| *s == sig) {
             return SigRef(i as u32);
@@ -169,13 +228,58 @@ impl<'a> FunctionBuilder<'a> {
             results: (start, dfg.pool.len() as u32),
             ty: results.first().copied().unwrap_or(types::I64),
         });
-        dfg.blocks[block.index()].insts.push(inst);
+        let insts = &mut dfg.blocks[block.index()].insts;
+        insts.push(inst);
         inst
     }
 
+    /// [`Self::push`] for an instruction with at most one result, the
+    /// form nearly every one takes: in line at each of the methods below,
+    /// so a fixed argument count copies without a loop or a call, and
+    /// the result comes back without a lookup. (The tables come out as
+    /// [`Self::push`] leaves them.)
+    #[inline(always)]
+    fn push_one(&mut self, op: Op, args: &[Value], ty: Option<Type>) -> (Inst, Value) {
+        let block = self.cur.expect("an instruction outside a block");
+        let dfg = &mut self.func.dfg;
+        let inst = Inst(dfg.insts.len() as u32);
+        let start = dfg.pool.len() as u32;
+        dfg.pool.reserve(args.len() + 1);
+        for &a in args {
+            dfg.pool.push(a);
+        }
+        let end = start + args.len() as u32;
+        let (v, results) = match ty {
+            Some(ty) => {
+                let v = Value(dfg.values.len() as u32);
+                dfg.values.push(crate::ir::ValueData {
+                    ty,
+                    def: ValueDef::Result(inst, 0),
+                });
+                dfg.pool.push(v);
+                (v, (end, end + 1))
+            }
+            None => (Value(u32::MAX), (end, end)),
+        };
+        dfg.insts.push(InstData {
+            op,
+            args: (start, end),
+            results,
+            ty: ty.unwrap_or(types::I64),
+        });
+        let insts = &mut dfg.blocks[block.index()].insts;
+        insts.push(inst);
+        (inst, v)
+    }
+
+    #[inline(always)]
     fn push1(&mut self, op: Op, args: &[Value], ty: Type) -> Value {
-        let inst = self.push(op, args, &[ty]);
-        self.func.dfg.results(inst)[0]
+        self.push_one(op, args, Some(ty)).1
+    }
+
+    #[inline(always)]
+    fn push0(&mut self, op: Op, args: &[Value]) -> Inst {
+        self.push_one(op, args, None).0
     }
 
     fn edge(&mut self, block: Block, args: &[BlockArg]) -> Edge {
@@ -239,7 +343,7 @@ macro_rules! load_ext {
 macro_rules! store_narrow {
     ($($name:ident => $bytes:expr),* $(,)?) => {
         $(pub fn $name(self, _flags: MemFlags, x: Value, p: Value, off: impl Into<i32>) -> Inst {
-            self.b.push(Op::Store { bytes: $bytes, off: off.into() }, &[x, p], &[])
+            self.b.push0(Op::Store { bytes: $bytes, off: off.into() }, &[x, p])
         })*
     };
 }
@@ -247,11 +351,21 @@ macro_rules! store_narrow {
 impl FuncInstBuilder<'_, '_> {
     pub fn iconst(self, ty: Type, imm: i64) -> Value {
         let imm = canon_imm(ty, imm);
-        if let Some(&v) = self.b.consts.get(&(ty, imm)) {
+        // (Offsets are multiples of eight, addresses of sixteen.)
+        let at = (imm ^ (imm >> 4)) as usize % RECENT;
+        let (t, i, v) = self.b.recent[at];
+        if t == ty && i == imm {
             return v;
         }
-        let v = self.b.push1(Op::Iconst(imm), &[], ty);
-        self.b.consts.insert((ty, imm), v);
+        let v = match self.b.consts.get(&(ty, imm)) {
+            Some(&v) => v,
+            None => {
+                let v = self.b.push1(Op::Iconst(imm), &[], ty);
+                self.b.consts.insert((ty, imm), v);
+                v
+            }
+        };
+        self.b.recent[at] = (ty, imm, v);
         v
     }
 
@@ -304,13 +418,12 @@ impl FuncInstBuilder<'_, '_> {
 
     pub fn store(self, _flags: MemFlags, x: Value, p: Value, off: impl Into<i32>) -> Inst {
         let bytes = self.b.ty(x).bytes() as u8;
-        self.b.push(
+        self.b.push0(
             Op::Store {
                 bytes,
                 off: off.into(),
             },
             &[x, p],
-            &[],
         )
     }
 
@@ -438,6 +551,11 @@ impl FuncInstBuilder<'_, '_> {
         self.b.push1(Op::FcvtFromSint, &[x], ty)
     }
 
+    /// The `f64` `x`, in range, toward zero to an `i64`.
+    pub fn fcvt_to_sint(self, x: Value) -> Value {
+        self.b.push1(Op::FcvtToSint, &[x], types::I64)
+    }
+
     pub fn call(self, f: FuncRef, args: &[Value]) -> Inst {
         let sig = self.b.func.dfg.funcs[f.index()].sig;
         let rets: Vec<Type> = self.b.func.dfg.sigs[sig.index()]
@@ -445,6 +563,7 @@ impl FuncInstBuilder<'_, '_> {
             .iter()
             .map(|r| r.value_type)
             .collect();
+        self.b.calls += 1;
         self.b.push(Op::Call(f), args, &rets)
     }
 
@@ -455,7 +574,7 @@ impl FuncInstBuilder<'_, '_> {
     pub fn stack_store(self, x: Value, slot: StackSlot, off: i32) -> Inst {
         let at = self.b.push1(Op::StackAddr(slot, 0), &[], types::I64);
         let bytes = self.b.ty(x).bytes() as u8;
-        self.b.push(Op::Store { bytes, off }, &[x, at], &[])
+        self.b.push0(Op::Store { bytes, off }, &[x, at])
     }
 
     pub fn stack_load(self, ty: Type, slot: StackSlot, off: i32) -> Value {
@@ -472,6 +591,20 @@ impl FuncInstBuilder<'_, '_> {
     }
 
     pub fn call_indirect(self, sig: SigRef, callee: Value, args: &[Value]) -> Inst {
+        // (The common shape, at most one result and a few arguments,
+        // without the two vectors the general one builds.)
+        let returns = &self.b.func.dfg.sigs[sig.index()].returns;
+        if returns.len() <= 1 && args.len() < 12 {
+            let ty = returns.first().map(|r| r.value_type);
+            let mut all = [Value(0); 12];
+            all[0] = callee;
+            all[1..=args.len()].copy_from_slice(args);
+            self.b.calls += 1;
+            return self
+                .b
+                .push_one(Op::CallIndirect(sig), &all[..=args.len()], ty)
+                .0;
+        }
         let rets: Vec<Type> = self.b.func.dfg.sigs[sig.index()]
             .returns
             .iter()
@@ -480,12 +613,13 @@ impl FuncInstBuilder<'_, '_> {
         let mut all = Vec::with_capacity(args.len() + 1);
         all.push(callee);
         all.extend_from_slice(args);
+        self.b.calls += 1;
         self.b.push(Op::CallIndirect(sig), &all, &rets)
     }
 
     pub fn jump(self, block: Block, args: &[BlockArg]) -> Inst {
         let e = self.b.edge(block, args);
-        self.b.push(Op::Jump(e), &[], &[])
+        self.b.push0(Op::Jump(e), &[])
     }
 
     pub fn brif(
@@ -498,11 +632,11 @@ impl FuncInstBuilder<'_, '_> {
     ) -> Inst {
         let t = self.b.edge(then_block, then_args);
         let e = self.b.edge(else_block, else_args);
-        self.b.push(Op::Brif(t, e), &[c], &[])
+        self.b.push0(Op::Brif(t, e), &[c])
     }
 
     pub fn br_table(self, x: Value, jt: JumpTable) -> Inst {
-        self.b.push(Op::BrTable(jt), &[x], &[])
+        self.b.push0(Op::BrTable(jt), &[x])
     }
 
     pub fn return_(self, rets: &[Value]) -> Inst {

@@ -41,6 +41,7 @@ use crate::types::TypeObject;
 pub fn install(bt: &BuiltinTypes) {
     install_callables(bt);
     install_hash_markers(bt);
+    install_container_iops(bt);
     install_container_protocols(bt);
     install_set_operators(bt);
     install_dict_operators(bt);
@@ -158,13 +159,17 @@ pub(crate) fn install_docs_table_surface(bt: &BuiltinTypes) {
                 None => continue,
             }
         };
-        crate::descr_registry::mark_surface_only(&entry);
+        // (`object.__getstate__` is the method itself: a plain call of it on
+        // an instance finds it as any other method.)
+        if member != "__getstate__" {
+            crate::descr_registry::mark_surface_only(&entry);
+        }
         // Register right away (not just in the final sweep): later table
         // rows resolve *through this dict entry* (`UnicodeError.__init__`
         // finds `ValueError`'s mirror), and only a recorded `objclass`
         // tells them it isn't their own — otherwise they'd alias it.
         if crate::descr_registry::lookup(&entry).is_none() {
-            let kind = if crate::descr_registry::is_slot_wrapper_name(member) {
+            let kind = if crate::descr_registry::is_slot_wrapper_of(&ty.name, member) {
                 crate::descr_registry::DescrKind::Wrapper
             } else {
                 crate::descr_registry::DescrKind::Method
@@ -251,9 +256,9 @@ fn install_type_dict_extras(bt: &BuiltinTypes) {
         crate::make_pep604_union(b, a)
     }
     fn type_prepare(_args: &[Object]) -> Result<Object, RuntimeError> {
-        Ok(Object::Dict(Rc::new(RefCell::new(
+        Ok(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
             crate::object::DictData::default(),
-        ))))
+        )))))
     }
     fn type_mro(args: &[Object]) -> Result<Object, RuntimeError> {
         let Some(Object::Type(ty)) = args.first() else {
@@ -321,7 +326,11 @@ fn install_type_dict_extras(bt: &BuiltinTypes) {
         crate::descr_registry::mark_surface_only(&entry);
         crate::descr_registry::register(
             &entry,
-            crate::descr_registry::DescrKind::Method,
+            if crate::descr_registry::is_slot_wrapper_of("type", key) {
+                crate::descr_registry::DescrKind::Wrapper
+            } else {
+                crate::descr_registry::DescrKind::Method
+            },
             bt.type_.clone(),
             key,
             None,
@@ -428,7 +437,7 @@ fn install_type_checks(bt: &BuiltinTypes) {
 /// populated the dicts. Properties are tagged at creation in
 /// `install_numeric_getsets`.
 fn register_descriptor_kinds(bt: &BuiltinTypes) {
-    use crate::descr_registry::{is_slot_wrapper_name, register, DescrKind};
+    use crate::descr_registry::{is_slot_wrapper_of, register, DescrKind};
     for (_, value) in bt.as_globals() {
         let Object::Type(ty) = value else { continue };
         if !ty.flags.is_builtin {
@@ -483,7 +492,7 @@ fn register_descriptor_kinds(bt: &BuiltinTypes) {
             }
             let (name, kind) = if let Some(bare) = name.strip_prefix("\u{0}static:") {
                 (bare.to_owned(), DescrKind::StaticBuiltin)
-            } else if is_slot_wrapper_name(&name) {
+            } else if is_slot_wrapper_of(&ty.name, &name) {
                 (name, DescrKind::Wrapper)
             } else {
                 (name, DescrKind::Method)
@@ -632,6 +641,10 @@ fn install_numeric_getsets(bt: &BuiltinTypes) {
                 Some(n) => float_value(&n),
                 None => Err(type_error("descriptor requires a 'float' object")),
             },
+            Object::Foreign(_) => match as_native(o) {
+                n @ Object::Float(_) => Ok(n),
+                _ => Err(type_error("descriptor requires a 'float' object")),
+            },
             _ => Err(type_error("descriptor requires a 'float' object")),
         }
     }
@@ -692,6 +705,10 @@ fn install_numeric_getsets(bt: &BuiltinTypes) {
             Object::Instance(_) => match o.native_value() {
                 Some(n) => complex_value(&n),
                 None => Err(type_error("descriptor requires a 'complex' object")),
+            },
+            Object::Foreign(_) => match as_native(o) {
+                Object::Complex(c) => Ok((c.real, c.imag)),
+                _ => Err(type_error("descriptor requires a 'complex' object")),
             },
             _ => Err(type_error("descriptor requires a 'complex' object")),
         }
@@ -885,6 +902,10 @@ fn install_introspection_getsets(bt: &BuiltinTypes) {
 /// the underlying getset has no setter.
 fn descr_set_readonly(args: &[Object]) -> Result<Object, RuntimeError> {
     let descr = args.first().cloned().unwrap_or(Object::None);
+    // (A class's `__dict__` can be set and deleted through its getset.)
+    if let Object::SlotDescriptor(slot) = &descr {
+        return crate::builtin_types::instance_getset_store(slot, &args[1..]);
+    }
     let (name, cls) = match crate::descr_registry::lookup(&descr) {
         Some(m) => (m.name.clone(), m.objclass.name.clone()),
         None => ("?".to_owned(), "?".to_owned()),
@@ -927,7 +948,11 @@ fn install_value_richcmp(bt: &BuiltinTypes) {
         )
     }
     fn fam_str(o: &Object) -> bool {
-        matches!(o, Object::Str(_))
+        matches!(o, Object::Str(_) | Object::WStr(_))
+    }
+    // (`bytes` leaves a comparison with a `bytearray` to that.)
+    fn fam_just_bytes(o: &Object) -> bool {
+        matches!(o, Object::Bytes(_))
     }
     fn fam_bytes(o: &Object) -> bool {
         matches!(o, Object::Bytes(_) | Object::ByteArray(_))
@@ -937,6 +962,9 @@ fn install_value_richcmp(bt: &BuiltinTypes) {
     }
     fn fam_list(o: &Object) -> bool {
         matches!(o, Object::List(_))
+    }
+    fn fam_slice(o: &Object) -> bool {
+        matches!(o, Object::Slice(_))
     }
     fn fam_none(_: &Object) -> bool {
         false
@@ -1032,10 +1060,11 @@ fn install_value_richcmp(bt: &BuiltinTypes) {
         (&bt.int_, fam_int),
         (&bt.float_, fam_float),
         (&bt.str_, fam_str),
-        (&bt.bytes_, fam_bytes),
+        (&bt.bytes_, fam_just_bytes),
         (&bt.bytearray_, fam_bytes),
         (&bt.tuple_, fam_tuple),
         (&bt.list_, fam_list),
+        (&bt.slice_, fam_slice),
     ];
     for (ty, fam) in totally_ordered {
         for (name, op) in ORDERED {
@@ -1176,6 +1205,11 @@ fn as_native(o: &Object) -> Object {
             return native.clone();
         }
     }
+    if let Object::Foreign(s) = o {
+        if let Some(number) = crate::foreign::number(s) {
+            return number;
+        }
+    }
     o.clone()
 }
 
@@ -1234,6 +1268,9 @@ fn unwrap_shim(inner: Rc<BuiltinFn>, owner: &Rc<TypeObject>) -> Object {
                 return Ok(());
             }
         }
+        if exact_receiver(owner, first) {
+            return Ok(());
+        }
         if let Some(owner) = owner.upgrade() {
             let cls = crate::builtins::class_of(first);
             if !cls.is_subclass_of(&owner) {
@@ -1245,12 +1282,65 @@ fn unwrap_shim(inner: Rc<BuiltinFn>, owner: &Rc<TypeObject>) -> Object {
         }
         Ok(())
     }
+    // An exact builtin value of the owner's own type (`str.upper(w)`), by
+    // address: no class to fetch.
+    fn exact_receiver(owner: &crate::sync::Weak<TypeObject>, first: &Object) -> bool {
+        let bt = crate::builtin_types::builtin_types();
+        let exact = match first {
+            Object::Str(_) => &bt.str_,
+            Object::List(_) => &bt.list_,
+            Object::Dict(_) => &bt.dict_,
+            Object::Tuple(_) => &bt.tuple_,
+            Object::Set(_) => &bt.set_,
+            Object::Int(_) => &bt.int_,
+            Object::Float(_) => &bt.float_,
+            Object::Bytes(_) => &bt.bytes_,
+            _ => return false,
+        };
+        std::ptr::eq(Rc::as_ptr(exact), owner.as_ptr())
+    }
     // The dict view methods must see the *instance* receiver: their impl
     // (`dict_self`) unwraps it itself, and the returned view pins the
     // subclass instance so its `__del__` can't fire while a view or view
     // iterator is live (test_dict test_free_after_iterating). Only dict
     // carries these names in the `install_named_methods` tables.
-    let keep_instance = matches!(inner.name, "keys" | "values" | "items");
+    // `dict.__getitem__` likewise: a miss asks the instance's class for
+    // `__missing__` (`dict.__getitem__(d, key)`, `super().__getitem__(key)`
+    // of a `defaultdict` subclass).
+    let keep_instance = matches!(inner.name, "keys" | "values" | "items")
+        || (inner.name == "__getitem__" && &*owner.name == "dict");
+    // The owner's exact value kind, found once: the per-call test is then
+    // one compare of the receiver's variant.
+    // (By name: the shims are built while the builtin-type registry is
+    // still being filled, and only for builtin owners.)
+    let exact_tag = if no_receiver {
+        0
+    } else {
+        match &*owner.name {
+            "str" => 1u8,
+            "list" => 2,
+            "dict" => 3,
+            "tuple" => 4,
+            "set" => 5,
+            "int" => 6,
+            "float" => 7,
+            "bytes" => 8,
+            _ => 0,
+        }
+    };
+    fn value_tag(v: &Object) -> u8 {
+        match v {
+            Object::Str(_) => 1,
+            Object::List(_) => 2,
+            Object::Dict(_) => 3,
+            Object::Tuple(_) => 4,
+            Object::Set(_) => 5,
+            Object::Int(_) => 6,
+            Object::Float(_) => 7,
+            Object::Bytes(_) => 8,
+            _ => 0,
+        }
+    }
     let mut shim = BuiltinFn {
         name: inner.name,
         // `maketrans`/`fromkeys`/`fromhex` are CPython class/static methods:
@@ -1264,13 +1354,25 @@ fn unwrap_shim(inner: Rc<BuiltinFn>, owner: &Rc<TypeObject>) -> Object {
         binds_instance: inner.binds_instance && !no_receiver,
         call: Box::new(move |args| {
             if let Some(first) = args.first() {
+                // (The commonest receiver, an exact value of the owner's
+                // type, needs neither the check nor the unwrap below.)
+                if exact_tag != 0 && exact_tag == value_tag(first) {
+                    return (inner_pos.call)(args);
+                }
                 if !no_receiver {
                     check_receiver(inner_pos.name, &owner_pos, first)?;
                 }
                 if !keep_instance {
                     let unwrapped = as_native(first);
                     if !unwrapped.is_same(first) {
-                        return with_receiver(args, unwrapped, |v| (inner_pos.call)(v));
+                        let r = with_receiver(args, unwrapped.clone(), |v| (inner_pos.call)(v))?;
+                        // An iterator type's `__iter__` returns its receiver:
+                        // for a subclass's instance, that's the instance
+                        // (`iter(e) is e`), whose class may step it its own way.
+                        if inner_pos.name == "__iter__" && r.is_same(&unwrapped) {
+                            return Ok(first.clone());
+                        }
+                        return Ok(r);
                     }
                 }
             }
@@ -1305,6 +1407,34 @@ fn builtin(name: &'static str, f: fn(&[Object]) -> Result<Object, RuntimeError>)
         name,
         binds_instance: true,
         call: Box::new(f),
+        call_kw: None,
+    }))
+}
+
+/// [`builtin`] for a slot method of the class `owner` shared between
+/// classes: called unbound (`list.__len__(x)`), it refuses a receiver that
+/// isn't an instance of `owner`, as CPython's slot wrappers do.
+fn owned_builtin(
+    name: &'static str,
+    owner: &Rc<TypeObject>,
+    f: fn(&[Object]) -> Result<Object, RuntimeError>,
+) -> Object {
+    let owner = crate::sync::Rc::downgrade(owner);
+    Object::Builtin(Rc::new(BuiltinFn {
+        name,
+        binds_instance: true,
+        call: Box::new(move |args: &[Object]| {
+            if let (Some(owner), Some(first)) = (owner.upgrade(), args.first()) {
+                let cls = crate::builtins::class_of(first);
+                if !Rc::ptr_eq(&cls, &owner) && !cls.is_subclass_of(&owner) {
+                    return Err(type_error(format!(
+                        "descriptor '{}' requires a '{}' object but received a '{}'",
+                        name, owner.name, cls.name
+                    )));
+                }
+            }
+            f(args)
+        }),
         call_kw: None,
     }))
 }
@@ -1348,7 +1478,13 @@ fn install_hash_markers(bt: &BuiltinTypes) {
     // unhashable built-in; `_check_methods` (Hashable's hook) and
     // user-visible `bytearray.__hash__ is None` both rely on it. It also
     // makes subclass instances correctly unhashable through the MRO.
-    for ty in [&bt.list_, &bt.dict_, &bt.set_, &bt.bytearray_] {
+    for ty in [
+        &bt.list_,
+        &bt.dict_,
+        &bt.set_,
+        &bt.bytearray_,
+        &bt.simple_namespace_,
+    ] {
         insert_if_absent(ty, "__hash__", Object::None);
     }
     // Hashable value types expose a real `__hash__` slot.
@@ -1464,11 +1600,7 @@ fn list_reversed_builtin(args: &[Object]) -> Result<Object, RuntimeError> {
             owner: Some(Box::new(self_obj.clone())),
         }))));
     }
-    let reversed: Vec<Object> = items.borrow().iter().rev().cloned().collect();
-    Ok(Object::Iter(Rc::new(RefCell::new(PyIterator::Tuple {
-        items: crate::object::TupleStorage::from_vec(reversed),
-        index: 0,
-    }))))
+    crate::builtins::b_reversed(std::slice::from_ref(&recv))
 }
 
 fn dict_reversed_builtin(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -1481,11 +1613,15 @@ fn dict_reversed_builtin(args: &[Object]) -> Result<Object, RuntimeError> {
             "descriptor '__reversed__' requires a 'dict' object",
         ));
     };
-    let keys: Vec<Object> = d.borrow().keys().rev().map(|k| k.0.clone()).collect();
-    Ok(Object::Iter(Rc::new(RefCell::new(PyIterator::Tuple {
-        items: crate::object::TupleStorage::from_vec(keys),
-        index: 0,
-    }))))
+    let owner = args
+        .first()
+        .filter(|o| matches!(o, Object::Instance(_)))
+        .cloned();
+    Ok(crate::builtins::reversed_dict(
+        crate::object::DictViewKind::Keys,
+        d,
+        owner,
+    ))
 }
 
 /// `dict_keys.__reversed__` / `dict_values` / `dict_items` — CPython's
@@ -1500,20 +1636,11 @@ fn dict_view_reversed_builtin(args: &[Object]) -> Result<Object, RuntimeError> {
             "descriptor '__reversed__' requires a dict view object",
         ));
     };
-    let d = v.dict.borrow();
-    let items: Vec<Object> = match v.kind {
-        crate::object::DictViewKind::Keys => d.keys().rev().map(|k| k.0.clone()).collect(),
-        crate::object::DictViewKind::Values => d.values().rev().cloned().collect(),
-        crate::object::DictViewKind::Items => d
-            .iter()
-            .rev()
-            .map(|(k, val)| Object::new_tuple_array([k.0.clone(), val.clone()]))
-            .collect(),
-    };
-    Ok(Object::Iter(Rc::new(RefCell::new(PyIterator::Tuple {
-        items: crate::object::TupleStorage::from_vec(items),
-        index: 0,
-    }))))
+    Ok(crate::builtins::reversed_dict(
+        v.kind,
+        &v.dict,
+        v.owner.clone(),
+    ))
 }
 
 fn iter_next_builtin(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -1550,21 +1677,29 @@ fn install_container_protocols(bt: &BuiltinTypes) {
         &bt.range_,
     ];
     for ty in iterable {
-        insert_if_absent(ty, "__iter__", builtin("__iter__", obj_iter_builtin));
-        insert_if_absent(ty, "__len__", builtin("__len__", obj_len_builtin));
+        insert_if_absent(
+            ty,
+            "__iter__",
+            owned_builtin("__iter__", ty, obj_iter_builtin),
+        );
+        insert_if_absent(ty, "__len__", owned_builtin("__len__", ty, obj_len_builtin));
         insert_if_absent(
             ty,
             "__contains__",
-            builtin("__contains__", obj_contains_builtin),
+            owned_builtin("__contains__", ty, obj_contains_builtin),
         );
     }
     for ty in [&bt.dict_keys_, &bt.dict_values_, &bt.dict_items_] {
-        insert_if_absent(ty, "__iter__", builtin("__iter__", obj_iter_builtin));
-        insert_if_absent(ty, "__len__", builtin("__len__", obj_len_builtin));
+        insert_if_absent(
+            ty,
+            "__iter__",
+            owned_builtin("__iter__", ty, obj_iter_builtin),
+        );
+        insert_if_absent(ty, "__len__", owned_builtin("__len__", ty, obj_len_builtin));
         insert_if_absent(
             ty,
             "__contains__",
-            builtin("__contains__", obj_contains_builtin),
+            owned_builtin("__contains__", ty, obj_contains_builtin),
         );
         insert_if_absent(
             ty,
@@ -1610,188 +1745,71 @@ fn two_sets(args: &[Object]) -> Option<(Object, Object)> {
     }
 }
 
-fn set_items(o: &Object) -> Vec<DictKey> {
+/// The set in `o`: `o` itself, or the one a subclass's instance holds.
+pub(crate) fn native_set(o: &Object) -> Option<Object> {
     match o {
-        Object::Set(s) => s.borrow().iter().cloned().collect(),
-        Object::FrozenSet(s) => s.iter().cloned().collect(),
-        _ => Vec::new(),
+        Object::Set(_) | Object::FrozenSet(_) => Some(o.clone()),
+        Object::Instance(inst) => inst
+            .native
+            .get()
+            .filter(|n| matches!(n, Object::Set(_) | Object::FrozenSet(_)))
+            .cloned(),
+        _ => None,
     }
 }
 
-/// Build the result with the *left* operand's storage kind (CPython:
-/// `set | frozenset` → `set`, `frozenset | set` → `frozenset`).
-fn set_like(model: &Object, items: Vec<DictKey>) -> Object {
-    match model {
-        Object::FrozenSet(_) => Object::new_frozenset_from(items.into_iter().map(|k| k.0)),
-        _ => {
-            let mut out = crate::object::SetData::default();
-            for k in items {
-                out.insert(k);
-            }
-            Object::Set(Rc::new(RefCell::new(out)))
-        }
-    }
+/// `a op= b` for a set and another.
+pub(crate) fn set_in_place(
+    a: &Object,
+    b: &Object,
+    op: weavepy_compiler::BinOpKind,
+) -> Result<(), RuntimeError> {
+    use weavepy_compiler::BinOpKind;
+    let args = [a.clone(), b.clone()];
+    match op {
+        BinOpKind::BitOr => crate::builtins::set_update(&args),
+        BinOpKind::BitAnd => crate::builtins::set_intersection_update(&args),
+        BinOpKind::Sub => crate::builtins::set_difference_update(&args),
+        _ => crate::builtins::set_symmetric_difference_update(&args),
+    }?;
+    Ok(())
 }
 
-/// Owned membership snapshot of a set operand.
-///
-/// Set operators must run element `__hash__`/`__eq__` (which, per the
-/// bpo-46615 regression tests, can re-enter and `clear()` the operands)
-/// *without* holding a borrow on any live `Object::Set` cell. We snapshot
-/// the elements out under a short-lived borrow (`set_items`) and rebuild a
-/// detached set table, so a re-entrant mutation touches a cell we are no
-/// longer borrowing instead of panicking with `BorrowMutError`.
-fn snapshot_set(o: &Object) -> crate::object::SetData {
-    let mut out = crate::object::SetData::default();
-    for k in set_items(o) {
-        out.insert(k);
+/// A set operator over both operands' tables, by the method that does its
+/// work; a decline for any operand that isn't a set.
+fn set_by(
+    args: &[Object],
+    flip: bool,
+    method: fn(&[Object]) -> Result<Object, RuntimeError>,
+) -> Result<Object, RuntimeError> {
+    match two_sets(args) {
+        Some((a, b)) if flip => method(&[b, a]),
+        Some((a, b)) => method(&[a, b]),
+        None => Ok(crate::vm_singletons::not_implemented()),
     }
-    out
 }
 
 macro_rules! set_binop {
-    ($fname:ident, $f:expr) => {
+    ($($fname:ident, $flip:expr, $method:ident;)*) => {$(
         fn $fname(args: &[Object]) -> Result<Object, RuntimeError> {
-            match two_sets(args) {
-                Some((a, b)) => {
-                    let op: fn(&Object, &Object) -> Vec<DictKey> = $f;
-                    Ok(set_like(&a, op(&a, &b)))
-                }
-                None => Ok(crate::vm_singletons::not_implemented()),
-            }
+            set_by(args, $flip, crate::builtins::$method)
         }
-    };
+    )*};
 }
 
-set_binop!(set_sub_builtin, |a, b| {
-    let bs = snapshot_set(b);
-    set_items(a)
-        .into_iter()
-        .filter(|k| !bs.contains(k))
-        .collect()
-});
-set_binop!(set_and_builtin, |a, b| {
-    let bs = snapshot_set(b);
-    set_items(a)
-        .into_iter()
-        .filter(|k| bs.contains(k))
-        .collect()
-});
-set_binop!(set_or_builtin, |a, b| {
-    let as_ = snapshot_set(a);
-    let mut items: Vec<DictKey> = as_.iter().cloned().collect();
-    for k in set_items(b) {
-        if !as_.contains(&k) {
-            items.push(k);
-        }
-    }
-    items
-});
-set_binop!(set_xor_builtin, |a, b| {
-    let as_ = snapshot_set(a);
-    let bs = snapshot_set(b);
-    let mut items: Vec<DictKey> = as_.iter().filter(|k| !bs.contains(*k)).cloned().collect();
-    for k in bs.iter() {
-        if !as_.contains(k) {
-            items.push(k.clone());
-        }
-    }
-    items
-});
-
-// Reflected forms: `__rsub__(self, other)` computes `other - self` with
-// the result kind following `other` (the left operand of the original
-// expression).
-set_binop!(set_rsub_builtin, |a, b| {
-    let as_ = snapshot_set(a);
-    set_items(b)
-        .into_iter()
-        .filter(|k| !as_.contains(k))
-        .collect()
-});
-
-fn set_rsub_outer(args: &[Object]) -> Result<Object, RuntimeError> {
-    match two_sets(args) {
-        Some((_, b)) => {
-            let r = set_rsub_builtin(args)?;
-            // Re-key the result on the *other* operand's storage kind.
-            match r {
-                Object::Set(_) | Object::FrozenSet(_) => {
-                    let items = set_items(&r);
-                    Ok(set_like(&b, items))
-                }
-                other => Ok(other),
-            }
-        }
-        None => Ok(crate::vm_singletons::not_implemented()),
-    }
-}
-
-fn set_rand_outer(args: &[Object]) -> Result<Object, RuntimeError> {
-    match two_sets(args) {
-        Some((a, b)) => {
-            let as_ = snapshot_set(&a);
-            let items = set_items(&b)
-                .into_iter()
-                .filter(|k| as_.contains(k))
-                .collect();
-            Ok(set_like(&b, items))
-        }
-        None => Ok(crate::vm_singletons::not_implemented()),
-    }
-}
-
-fn set_ror_outer(args: &[Object]) -> Result<Object, RuntimeError> {
-    match two_sets(args) {
-        Some((a, b)) => {
-            let bs = snapshot_set(&b);
-            let mut items: Vec<DictKey> = bs.iter().cloned().collect();
-            for k in set_items(&a) {
-                if !bs.contains(&k) {
-                    items.push(k);
-                }
-            }
-            Ok(set_like(&b, items))
-        }
-        None => Ok(crate::vm_singletons::not_implemented()),
-    }
-}
-
-fn set_rxor_outer(args: &[Object]) -> Result<Object, RuntimeError> {
-    match two_sets(args) {
-        Some((a, b)) => {
-            let as_ = snapshot_set(&a);
-            let bs = snapshot_set(&b);
-            let mut items: Vec<DictKey> =
-                bs.iter().filter(|k| !as_.contains(*k)).cloned().collect();
-            for k in as_.iter() {
-                if !bs.contains(k) {
-                    items.push(k.clone());
-                }
-            }
-            Ok(set_like(&b, items))
-        }
-        None => Ok(crate::vm_singletons::not_implemented()),
-    }
-}
-
-fn set_subset(a: &Object, b: &Object) -> bool {
-    let bs = snapshot_set(b);
-    set_items(a).iter().all(|k| bs.contains(k))
-}
-
-macro_rules! set_cmp {
-    ($fname:ident, $f:expr) => {
-        fn $fname(args: &[Object]) -> Result<Object, RuntimeError> {
-            match two_sets(args) {
-                Some((a, b)) => {
-                    let op: fn(&Object, &Object) -> bool = $f;
-                    Ok(Object::Bool(op(&a, &b)))
-                }
-                None => Ok(crate::vm_singletons::not_implemented()),
-            }
-        }
-    };
+// (The reflected forms: `__rsub__(self, other)` computes `other - self`, the
+// result's kind following `other`, the left operand of the expression.)
+set_binop! {
+    set_sub_builtin, false, set_difference;
+    set_rsub_outer, true, set_difference;
+    set_and_builtin, false, set_intersection;
+    set_rand_outer, true, set_intersection;
+    set_or_builtin, false, set_union;
+    set_ror_outer, true, set_union;
+    set_xor_builtin, false, set_symmetric_difference;
+    set_rxor_outer, true, set_symmetric_difference;
+    set_le_builtin, false, set_issubset;
+    set_ge_builtin, true, set_issubset;
 }
 
 fn set_len_of(o: &Object) -> usize {
@@ -1802,89 +1820,123 @@ fn set_len_of(o: &Object) -> usize {
     }
 }
 
-set_cmp!(set_le_builtin, |a, b| set_subset(a, b));
-set_cmp!(set_lt_builtin, |a, b| {
-    set_len_of(a) < set_len_of(b) && set_subset(a, b)
-});
-set_cmp!(set_ge_builtin, |a, b| set_subset(b, a));
-set_cmp!(set_gt_builtin, |a, b| {
-    set_len_of(a) > set_len_of(b) && set_subset(b, a)
-});
-set_cmp!(set_eq_builtin, |a, b| {
-    set_len_of(a) == set_len_of(b) && set_subset(a, b)
-});
-set_cmp!(set_ne_builtin, |a, b| {
-    !(set_len_of(a) == set_len_of(b) && set_subset(a, b))
-});
-
-/// In-place ops (`__isub__`, …) — mutate a real `set` receiver in place
-/// and return it; decline for frozenset/non-set operands so the VM
-/// falls back to the binary form (CPython only defines these on `set`).
-macro_rules! set_iop {
-    ($fname:ident, $compute:expr) => {
-        fn $fname(args: &[Object]) -> Result<Object, RuntimeError> {
-            let recv = as_native(
-                args.first()
-                    .ok_or_else(|| type_error("set operation missing self"))?,
-            );
-            let other = as_native(
-                args.get(1)
-                    .ok_or_else(|| type_error("set operation missing operand"))?,
-            );
-            let Object::Set(target) = &recv else {
-                return Ok(crate::vm_singletons::not_implemented());
-            };
-            if !matches!(other, Object::Set(_) | Object::FrozenSet(_)) {
-                return Ok(crate::vm_singletons::not_implemented());
-            }
-            // Compute the new contents from a *detached* snapshot of the
-            // receiver, then publish in a borrow that runs no Python. The
-            // element `__hash__`/`__eq__` invoked while computing may
-            // re-enter and `clear()` the receiver (bpo-46615); because we
-            // hold no borrow on `target` during that window, the re-entrant
-            // mutation hits an un-borrowed cell instead of panicking.
-            let compute: fn(crate::object::SetData, &Object) -> crate::object::SetData = $compute;
-            let snapshot = target.borrow().clone();
-            let result = compute(snapshot, &other);
-            *target.borrow_mut() = result;
-            // Return the original receiver (subclass instance included)
-            // so `s -= t` preserves identity.
-            Ok(args[0].clone())
-        }
-    };
+/// Whether `a` is a subset of `b`, of fewer items or (`same`) as many.
+fn set_within(a: &Object, b: &Object, same: bool) -> Result<bool, RuntimeError> {
+    let (m, n) = (set_len_of(a), set_len_of(b));
+    if if same { m != n } else { m >= n } {
+        return Ok(false);
+    }
+    let within = crate::builtins::set_issubset(&[a.clone(), b.clone()])?;
+    Ok(matches!(within, Object::Bool(true)))
 }
 
-set_iop!(set_isub_builtin, |mut t, o| {
-    let os = snapshot_set(o);
-    t.retain(|k| !os.contains(k));
-    t
-});
-set_iop!(set_iand_builtin, |t, o| {
-    let os = snapshot_set(o);
-    let mut out = crate::object::SetData::default();
-    for k in t {
-        if os.contains(&k) {
-            out.insert(k);
+/// `a op b` for two sets.
+pub(crate) fn compare_sets(
+    a: &Object,
+    b: &Object,
+    op: weavepy_compiler::CompareKind,
+) -> Result<bool, RuntimeError> {
+    use weavepy_compiler::CompareKind;
+    let subset = |a: &Object, b: &Object| {
+        let within = crate::builtins::set_issubset(&[a.clone(), b.clone()])?;
+        Ok(matches!(within, Object::Bool(true)))
+    };
+    match op {
+        CompareKind::Eq => set_within(a, b, true),
+        CompareKind::NotEq => set_within(a, b, true).map(|eq| !eq),
+        CompareKind::Lt => set_within(a, b, false),
+        CompareKind::Gt => set_within(b, a, false),
+        CompareKind::LtE => subset(a, b),
+        CompareKind::GtE => subset(b, a),
+    }
+}
+
+fn set_lt_builtin(args: &[Object]) -> Result<Object, RuntimeError> {
+    set_by(args, false, |p| {
+        set_within(&p[0], &p[1], false).map(Object::Bool)
+    })
+}
+
+fn set_gt_builtin(args: &[Object]) -> Result<Object, RuntimeError> {
+    set_by(args, true, |p| {
+        set_within(&p[0], &p[1], false).map(Object::Bool)
+    })
+}
+
+fn set_eq_builtin(args: &[Object]) -> Result<Object, RuntimeError> {
+    set_by(args, false, |p| {
+        set_within(&p[0], &p[1], true).map(Object::Bool)
+    })
+}
+
+fn set_ne_builtin(args: &[Object]) -> Result<Object, RuntimeError> {
+    set_by(args, false, |p| {
+        set_within(&p[0], &p[1], true).map(|eq| Object::Bool(!eq))
+    })
+}
+
+/// In-place ops (`__isub__`, ...): the receiver changed by the method that
+/// does its work, and returned (a subclass's instance as itself). A decline
+/// for a frozenset or an operand that isn't a set, so the VM falls back to
+/// the binary form (CPython only defines these on `set`).
+macro_rules! set_iop {
+    ($($fname:ident, $method:ident;)*) => {$(
+        fn $fname(args: &[Object]) -> Result<Object, RuntimeError> {
+            match two_sets(args) {
+                Some((a @ Object::Set(_), b)) => crate::builtins::$method(&[a, b])?,
+                _ => return Ok(crate::vm_singletons::not_implemented()),
+            };
+            Ok(args[0].clone())
         }
-    }
-    out
-});
-set_iop!(set_ior_builtin, |mut t, o| {
-    for k in set_items(o) {
-        t.insert(k);
-    }
-    t
-});
-set_iop!(set_ixor_builtin, |mut t, o| {
-    for k in set_items(o) {
-        if t.contains(&k) {
-            t.shift_remove(&k);
-        } else {
-            t.insert(k);
+    )*};
+}
+
+set_iop! {
+    set_isub_builtin, set_difference_update;
+    set_iand_builtin, set_intersection_update;
+    set_ior_builtin, set_update;
+    set_ixor_builtin, set_symmetric_difference_update;
+}
+
+/// In-place ops of the other containers that change: as `builtins` has them
+/// for the container itself, and a subclass's instance is what comes of one
+/// on it (the container behind it used to be, so that `x = x.__iadd__(y)`
+/// changed `x`'s class).
+macro_rules! container_iop {
+    ($($fname:ident, $method:ident;)*) => {$(
+        fn $fname(args: &[Object]) -> Result<Object, RuntimeError> {
+            let Some(own @ Object::Instance(_)) = args.first() else {
+                return crate::builtins::$method(args);
+            };
+            let mut inner = args.to_vec();
+            inner[0] = as_native(own);
+            let r = crate::builtins::$method(&inner)?;
+            Ok(if r.is_same(&inner[0]) { own.clone() } else { r })
         }
+    )*};
+}
+
+container_iop! {
+    list_iadd_builtin, list_iadd;
+    list_imul_builtin, list_imul;
+    dict_ior_builtin, dict_ior;
+    bytearray_iadd_builtin, bytearray_iadd;
+    bytearray_imul_builtin, bytearray_imul;
+}
+
+fn install_container_iops(bt: &BuiltinTypes) {
+    type Op = fn(&[Object]) -> Result<Object, RuntimeError>;
+    let ops: [(&Rc<TypeObject>, &'static str, Op); 5] = [
+        (&bt.list_, "__iadd__", list_iadd_builtin),
+        (&bt.list_, "__imul__", list_imul_builtin),
+        (&bt.dict_, "__ior__", dict_ior_builtin),
+        (&bt.bytearray_, "__iadd__", bytearray_iadd_builtin),
+        (&bt.bytearray_, "__imul__", bytearray_imul_builtin),
+    ];
+    for (ty, name, op) in ops {
+        insert_if_absent(ty, name, owned_builtin(name, ty, op));
     }
-    t
-});
+}
 
 fn install_set_operators(bt: &BuiltinTypes) {
     for ty in [&bt.set_, &bt.frozenset_] {
@@ -1931,7 +1983,9 @@ fn dict_or_builtin(args: &[Object]) -> Result<Object, RuntimeError> {
             for (k, v) in db.borrow().iter() {
                 merged.insert(k.clone(), v.clone());
             }
-            Ok(Object::Dict(Rc::new(RefCell::new(merged))))
+            Ok(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+                merged,
+            )))))
         }
         _ => Ok(crate::vm_singletons::not_implemented()),
     }
@@ -1948,7 +2002,9 @@ fn dict_ror_builtin(args: &[Object]) -> Result<Object, RuntimeError> {
             for (k, v) in da.borrow().iter() {
                 merged.insert(k.clone(), v.clone());
             }
-            Ok(Object::Dict(Rc::new(RefCell::new(merged))))
+            Ok(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+                merged,
+            )))))
         }
         _ => Ok(crate::vm_singletons::not_implemented()),
     }
@@ -2056,7 +2112,7 @@ fn buffer_flags_arg(arg: Option<&Object>) -> Result<i64, RuntimeError> {
         )),
         Some(other) => Err(type_error(format!(
             "'{}' object cannot be interpreted as an integer",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -2117,7 +2173,7 @@ fn buffer_builtin(args: &[Object]) -> Result<Object, RuntimeError> {
         }
         other => Err(value_error(format!(
             "__buffer__ not supported for '{}'",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -2136,7 +2192,7 @@ pub(crate) fn release_buffer_builtin(args: &[Object]) -> Result<Object, RuntimeE
         Some(other) => {
             return Err(type_error(format!(
                 "expected a memoryview object, got '{}'",
-                other.type_name()
+                other.type_name_owned()
             )));
         }
         None => {
@@ -2203,11 +2259,14 @@ fn memoryview_from_flags_builtin(args: &[Object]) -> Result<Object, RuntimeError
 fn install_buffer_protocol(bt: &BuiltinTypes) {
     for ty in [&bt.bytes_, &bt.bytearray_, &bt.memoryview_] {
         insert_if_absent(ty, "__buffer__", builtin("__buffer__", buffer_builtin));
-        insert_if_absent(
-            ty,
-            "__release_buffer__",
-            builtin("__release_buffer__", release_buffer_builtin),
-        );
+        // (A `bytes` object's memory is never given back.)
+        if !Rc::ptr_eq(ty, &bt.bytes_) {
+            insert_if_absent(
+                ty,
+                "__release_buffer__",
+                builtin("__release_buffer__", release_buffer_builtin),
+            );
+        }
     }
     insert_if_absent(
         &bt.memoryview_,

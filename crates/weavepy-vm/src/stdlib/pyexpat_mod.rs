@@ -184,8 +184,7 @@ fn state_from_ud(ud: *mut c_void) -> Option<StateRef> {
     // The last parser this thread looked up, held weakly: a parse makes
     // every callback ask for the same one.
     thread_local! {
-        static LAST: std::cell::RefCell<(i64, crate::sync::Weak<RefCell<ExpatState>>)> =
-            const { std::cell::RefCell::new((0, crate::sync::Weak::new())) };
+        static LAST: crate::gil::ReleaseUnderGil<std::cell::RefCell<(i64, crate::sync::Weak<RefCell<ExpatState>>)>> = const { crate::gil::ReleaseUnderGil::new(std::cell::RefCell::new((0, crate::sync::Weak::new()))) };
     }
     let id = ud as i64;
     let hit = LAST.with(|last| {
@@ -468,7 +467,7 @@ unsafe extern "C" fn tr_start_element(
             items.push(conv_opt(*atts.add(i + 1)));
             i += 2;
         }
-        Object::List(Rc::new(RefCell::new(items)))
+        crate::gc_trace::built(Object::List(Rc::new(RefCell::new(items))))
     } else {
         let dict = Rc::new(RefCell::new(DictData::default()));
         {
@@ -1221,7 +1220,7 @@ fn method(
         Object::Builtin(Rc::new(BuiltinFn {
             name,
             binds_instance: true,
-            call: Box::new(body),
+            call: crate::plain_args::call(name, body),
             call_kw: None,
         })),
     );
@@ -1291,7 +1290,8 @@ fn parser_type() -> Rc<TypeObject> {
                 set_bl_maximum_amplification_method,
             );
         }
-        method(&mut d, "__setattr__", setattr_method);
+        let hook = std::str::from_utf8(&SETATTR).expect("ascii");
+        method(&mut d, hook, setattr_method);
         method(&mut d, "__del__", del_method);
         let cls = TypeObject::new_with_flags(
             "xmlparser",
@@ -1458,6 +1458,45 @@ fn parser_type() -> Rc<TypeObject> {
 // ---------------------------------------------------------------------------
 // __setattr__ / __del__
 // ---------------------------------------------------------------------------
+
+/// The parser's `__setattr__`'s name, in storage of its own: a builtin
+/// whose name is this very string is that method.
+static SETATTR: [u8; 11] = *b"__setattr__";
+
+/// Whether `b` is the parser's `__setattr__`, which compiled code calls in
+/// place (see [`setattr_fast`]).
+pub(crate) fn is_setattr_hook(b: &BuiltinFn) -> bool {
+    std::ptr::eq(b.name.as_ptr(), SETATTR.as_ptr())
+}
+
+/// `parser.name = value` for a handler, when the store runs no Python code
+/// (no character data is waiting for the handler it replaces): `true` once
+/// stored, `false` touching nothing.
+pub(crate) fn setattr_fast(recv: &Object, name: &Object, value: &Object) -> bool {
+    let Object::Str(name) = name else {
+        return false;
+    };
+    let Some(slot) = slot_for(name) else {
+        return false;
+    };
+    let Ok(st) = state_of_args(std::slice::from_ref(recv)) else {
+        return false;
+    };
+    let (old, parser) = {
+        let Ok(mut s) = st.try_borrow_mut() else {
+            return false;
+        };
+        if slot == H_CHARACTER_DATA && (!s.buffer.is_empty() || s.pending_exc.is_some()) {
+            return false;
+        }
+        let old = std::mem::replace(&mut s.handlers[slot], value.clone());
+        (old, s.parser())
+    };
+    // SAFETY: live parser handle.
+    unsafe { apply_native_handler(parser, slot, !matches!(value, Object::None)) };
+    drop(old);
+    true
+}
 
 fn setattr_method(args: &[Object]) -> Result<Object, RuntimeError> {
     let st = state_of_args(args)?;
@@ -1675,7 +1714,9 @@ fn parser_create(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object,
         }
     }
     let intern = match intern_arg {
-        None | Some(Object::None) => Object::Dict(Rc::new(RefCell::new(DictData::default()))),
+        None | Some(Object::None) => {
+            crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(DictData::default()))))
+        }
         Some(d @ Object::Dict(_)) => d,
         Some(_) => return Err(type_error("intern must be a dictionary")),
     };
@@ -2023,7 +2064,7 @@ fn get_input_context_method(args: &[Object]) -> Result<Object, RuntimeError> {
             (size - offset) as usize,
         )
     };
-    Ok(Object::new_bytes(bytes.to_vec()))
+    Ok(Object::new_bytes(bytes))
 }
 
 fn set_param_entity_parsing_method(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -2107,7 +2148,7 @@ fn float_arg(v: Option<&Object>) -> Result<f32, RuntimeError> {
         Object::Long(_) => Ok(v.as_f64().unwrap_or(f32::INFINITY.into()) as f32),
         other => Err(type_error(format!(
             "must be real number, not {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -2208,7 +2249,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         }
         d.insert(
             DictKey(Object::from_static("features")),
-            Object::List(Rc::new(RefCell::new(features))),
+            crate::gc_trace::built(Object::List(Rc::new(RefCell::new(features)))),
         );
         d.insert(
             DictKey(Object::from_static("XML_PARAM_ENTITY_PARSING_NEVER")),
@@ -2229,8 +2270,8 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "ParserCreate",
                 binds_instance: false,
-                call: Box::new(move |args| parser_create(args, &[])),
-                call_kw: Some(Box::new(parser_create)),
+                call: crate::plain_args::call("ParserCreate", move |args| parser_create(args, &[])),
+                call_kw: Some(crate::plain_args::call_kw("ParserCreate", parser_create)),
             })),
         );
         d.insert(
@@ -2238,7 +2279,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "ErrorString",
                 binds_instance: false,
-                call: Box::new(error_string_fn),
+                call: crate::plain_args::call("ErrorString", error_string_fn),
                 call_kw: None,
             })),
         );

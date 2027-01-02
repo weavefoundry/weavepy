@@ -92,18 +92,18 @@ def _readable(buffer):
     """Return a bytes-like view of `buffer` the Rust core understands.
 
     The `_struct` core reads `bytes`/`bytearray`/`memoryview` directly. Any
-    other object implementing the buffer protocol (notably `array.array`)
-    is surfaced through its `tobytes()` export — CPython accepts any
-    buffer-protocol object here, and this is the slice of that protocol we
-    can reach from the frozen wrapper (test_struct.test_unpack_with_buffer).
+    other object with a buffer (an `array`, a mapped file) is read where it
+    is, through a view.
     """
-    if isinstance(buffer, (bytes, bytearray, memoryview)):
+    if type(buffer) in (bytes, bytearray, memoryview):
         return buffer
-    tobytes = getattr(buffer, "tobytes", None)
-    if callable(tobytes):
-        return tobytes()
-    # Let the core raise the canonical "a bytes-like object is required".
-    return buffer
+    try:
+        view = memoryview(buffer)
+        # (As bytes, of which its length is the count.)
+        return view if view.itemsize == 1 else view.cast('B')
+    except TypeError:
+        # Let the core raise the canonical "a bytes-like object is required".
+        return buffer
 
 
 # The public signatures below mirror CPython's `_struct` text signatures
@@ -120,18 +120,40 @@ def calcsize(format, /):
         raise error(str(e)) from None
 
 
+# The public `calcsize` answers a `str` format natively and calls the
+# function above for anything else (and every error).
+if hasattr(_impl, "_native_calcsize"):
+    calcsize = _impl._native_calcsize(calcsize)
+
+
+def _format_error(e, buffer):
+    """The `struct.error` for the core's `ValueError` `e`, unless `buffer`
+    is a released view: that refusal is the view's own `ValueError`."""
+    if isinstance(buffer, memoryview):
+        try:
+            buffer.nbytes
+        except ValueError:
+            return e
+    return error(str(e))
+
+
 def unpack(format, buffer, /):
     try:
+        # (`bytes`, the common buffer, goes straight to the core.)
+        if type(buffer) is bytes:
+            return _impl.unpack(format, buffer)
         return _impl.unpack(format, _readable(buffer))
     except ValueError as e:
-        raise error(str(e)) from None
+        raise _format_error(e, buffer) from None
 
 
 def unpack_from(format, /, buffer, offset=0):
     try:
+        if type(buffer) is bytes:
+            return _impl.unpack_from(format, buffer, offset)
         return _impl.unpack_from(format, _readable(buffer), offset)
     except ValueError as e:
-        raise error(str(e)) from None
+        raise _format_error(e, buffer) from None
 
 
 def pack(format, /, *v):
@@ -147,6 +169,19 @@ def pack(format, /, *v):
         raise error(str(e)) from None
 
 
+# The public `pack` packs plain values natively, or raises `error` for those
+# that don't fit, and calls the function above for anything else.
+pack = _impl._native_pack(pack, error)
+
+# Likewise `unpack`: a `bytes` buffer is read natively; any other buffer goes
+# through the function above.
+unpack = _impl._native_unpack(unpack, error)
+
+# And `unpack_from`: a `bytes`, `bytearray` or `memoryview` buffer with a
+# plain offset is read where its bytes are.
+unpack_from = _impl._native_unpack_from(unpack_from)
+
+
 def _writable(buffer):
     """Resolve `buffer` to a read-write target the Rust core can pack into.
 
@@ -156,7 +191,7 @@ def _writable(buffer):
     reject read-only / non-buffer arguments with `TypeError`
     (test_struct.test_pack_into).
     """
-    if isinstance(buffer, bytearray):
+    if type(buffer) is bytearray:
         return buffer
     if isinstance(buffer, memoryview):
         if buffer.readonly:
@@ -191,6 +226,11 @@ def pack_into(format, buffer, offset, /, *v):
         raise error(str(e)) from None
 
 
+# `pack_into` writes plain numbers into a `bytearray` or a writable
+# `memoryview` natively; anything else goes through the function above.
+pack_into = _impl._native_pack_into(pack_into)
+
+
 class unpack_iterator:
     """Iterator returned by `iter_unpack` / `Struct.iter_unpack`.
 
@@ -211,6 +251,8 @@ class unpack_iterator:
 
     def __next__(self):
         if self._offset >= self._len:
+            # (The buffer's export ends with the iteration.)
+            self._buffer = b""
             raise StopIteration
         result = unpack_from(self._fmt, self._buffer, self._offset)
         self._offset += self._size
@@ -220,6 +262,14 @@ class unpack_iterator:
         return (self._len - self._offset) // self._size
 
 
+# The iterator's step, and its end, are native (CPython's is a C type);
+# anything unusual is the method above.
+if hasattr(_impl, "_unpack_iterator_methods"):
+    for _owner, _name, _method in _impl._unpack_iterator_methods(unpack_iterator):
+        setattr(_owner, _name, _method)
+    del _owner, _name, _method
+
+
 def _make_unpack_iterator(fmt, buffer, size):
     # CPython validates the buffer length up front (a `struct.error` is
     # raised by `iter_unpack` itself, not lazily on the first `next()`),
@@ -227,11 +277,22 @@ def _make_unpack_iterator(fmt, buffer, size):
     if size == 0:
         raise error("cannot iteratively unpack with a struct of length 0")
     buffer = _readable(buffer)
+    # (A non-buffer, `str` above all, is refused here, as CPython's
+    # `iter_unpack` refuses it, not at the first step.)
+    if not isinstance(buffer, (bytes, bytearray, memoryview)):
+        raise TypeError(
+            f"a bytes-like object is required, not '{type(buffer).__name__}'"
+        )
     if len(buffer) % size != 0:
         raise error(
             "iterative unpacking requires a buffer of a multiple of "
             f"{size} bytes"
         )
+    # A `bytearray` is held through a view, an export that keeps it from
+    # being resized until the iteration ends, as CPython's iterator holds
+    # its buffer.
+    if type(buffer) is bytearray:
+        buffer = memoryview(buffer)
     # Bypass the guard `__new__` to build the (otherwise unconstructable)
     # iterator, exactly as the C type does internally.
     it = object.__new__(unpack_iterator)
@@ -248,6 +309,12 @@ def iter_unpack(format, buffer, /):
     return _make_unpack_iterator(format, buffer, calcsize(format))
 
 
+# A `bytes` or `bytearray` buffer's iterator is built natively; anything
+# else is the function above.
+if hasattr(_impl, "_native_iter_unpack"):
+    iter_unpack = _impl._native_iter_unpack(iter_unpack, unpack_iterator)
+
+
 def _clearcache():
     """Clear the internal format cache.
 
@@ -262,15 +329,13 @@ def _clearcache():
 class Struct:
     """Pre-compiled binary format. Mirrors `struct.Struct`."""
 
-    def __new__(cls, *args, **kwargs):
-        self = super().__new__(cls)
-        # A `Struct` created via `__new__` alone (no `__init__`) is
-        # "half-initialized": CPython's C type leaves `s_format == NULL`
-        # and `s_size == -1`, and every operation raises `RuntimeError`
-        # until `__init__` runs.
-        self._fmt = None
-        self.size = -1
-        return self
+    # A `Struct` created via `__new__` alone (no `__init__`) is
+    # "half-initialized": CPython's C type leaves `s_format == NULL` and
+    # `s_size == -1`, and every operation raises `RuntimeError` until
+    # `__init__` runs. (Class-level defaults, which `__init__` shadows,
+    # rather than a `__new__` storing them in each instance.)
+    _fmt = None
+    size = -1
 
     def __init__(self, fmt):
         # CPython encodes the format to a C string, so a non-ASCII format
@@ -278,7 +343,9 @@ class Struct:
         # but ASCII format raises struct.error. Both must be detected
         # *before* we mutate `self`, so a failed re-`__init__` leaves the
         # previously-compiled format intact (test_Struct_reinitialization).
-        if isinstance(fmt, str):
+        if type(fmt) is str and fmt.isascii():
+            pass
+        elif isinstance(fmt, str):
             fmt.encode("ascii")  # validates encodability; may raise UnicodeEncodeError
         elif isinstance(fmt, (bytes, bytearray)):
             fmt = bytes(fmt).decode("ascii")
@@ -288,7 +355,7 @@ class Struct:
 
     def _ensure_initialized(self):
         if self._fmt is None:
-            raise RuntimeError("Struct.__init__() was not called")
+            raise RuntimeError("Struct object is not initialized")
 
     @property
     def format(self):
@@ -298,7 +365,7 @@ class Struct:
     def pack(self, *values):
         fmt = self._fmt
         if fmt is None:
-            raise RuntimeError("Struct.__init__() was not called")
+            raise RuntimeError("Struct object is not initialized")
         try:
             packed = _impl._pack_plain(fmt, *values)
         except ValueError as e:
@@ -310,7 +377,7 @@ class Struct:
     def unpack(self, buffer):
         fmt = self._fmt
         if fmt is None:
-            raise RuntimeError("Struct.__init__() was not called")
+            raise RuntimeError("Struct object is not initialized")
         if type(buffer) is bytes:
             try:
                 return _impl.unpack(fmt, buffer)

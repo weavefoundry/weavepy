@@ -430,6 +430,16 @@ class _Sentinel:
 _sentinel = _Sentinel()
 
 
+def _globals_with_type_params(globalns, type_params):
+    # WeavePy: `_eval_type`'s loop, on its own: a loop that never runs in a
+    # body leaves the body interpreted for thousands of calls while the
+    # loop optimizer waits for it.
+    globalns = dict(globalns)
+    for type_param in type_params:
+        globalns[type_param.__name__] = type_param
+    return globalns
+
+
 def _eval_type(t, globalns, localns, type_params=_sentinel, *, recursive_guard=frozenset(),
                format=None, owner=None, parent_fwdref=None, prefer_fwd_module=False):
     """Evaluate all forward references in the given type t.
@@ -455,9 +465,9 @@ def _eval_type(t, globalns, localns, type_params=_sentinel, *, recursive_guard=f
                     sys.modules.get(t.__forward_module__, None), "__dict__", None
                 )
                 if globalns is not None:
-                    globalns = dict(globalns)
-                    for type_param in owner_type_params:
-                        globalns[type_param.__name__] = type_param
+                    # WeavePy: the loop in a helper (see
+                    # `_globals_with_type_params`).
+                    globalns = _globals_with_type_params(globalns, owner_type_params)
         return evaluate_forward_ref(t, globals=globalns, locals=localns,
                                     type_params=type_params, owner=owner,
                                     _recursive_guard=recursive_guard, format=format)

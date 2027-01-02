@@ -382,6 +382,7 @@ typedef struct PyType_Spec {
 #define Py_TPFLAGS_DISALLOW_INSTANTIATION (1UL << 7)
 #define Py_TPFLAGS_MAPPING          (1UL << 6)
 #define Py_TPFLAGS_SEQUENCE         (1UL << 5)
+#define Py_TPFLAGS_MANAGED_DICT     (1UL << 4)
 
 PyAPI_FUNC(PyObject *) PyType_FromSpec(PyType_Spec *spec);
 PyAPI_FUNC(PyObject *) PyType_FromSpecWithBases(PyType_Spec *spec, PyObject *bases);

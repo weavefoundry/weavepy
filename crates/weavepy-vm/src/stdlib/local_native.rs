@@ -88,6 +88,33 @@ fn remembered(inst: &Rc<PyInstance>) -> Option<Rc<RefCell<DictData>>> {
         .flatten()
 }
 
+/// Remember `d` as `inst`'s namespace on the calling thread.
+fn remember(inst: &Rc<PyInstance>, d: &Rc<RefCell<DictData>>) {
+    let _ = SPACES.try_with(|s| {
+        if let Ok(mut s) = s.try_borrow_mut() {
+            // (Objects that are gone leave with the next one remembered.)
+            s.retain(|sp| sp.owner.strong_count() != 0 && sp.dict.strong_count() != 0);
+            s.insert(
+                0,
+                Space {
+                    owner: Rc::downgrade(inst),
+                    dict: Rc::downgrade(d),
+                },
+            );
+        }
+    });
+}
+
+/// `_weave_local.remember(obj, namespace)`: the namespace the shim made
+/// with the object, for the thread that makes it.
+fn b_remember(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [Object::Instance(inst), Object::Dict(d)] = args else {
+        return Err(type_error("remember() takes a local object and its dict"));
+    };
+    remember(inst, d);
+    Ok(Object::None)
+}
+
 /// The calling thread's namespace for the `local` object `recv`: the one
 /// this thread remembers, or the shim's (`_local__namespace`, which makes
 /// it on a first touch and runs the subclass's `__init__`).
@@ -109,19 +136,7 @@ fn namespace(
     let Object::Dict(d) = interp.call(&make, &[], &[], &g)? else {
         return Err(type_error("a thread-local namespace must be a dict"));
     };
-    let _ = SPACES.try_with(|s| {
-        if let Ok(mut s) = s.try_borrow_mut() {
-            // (Objects that are gone leave with the next one remembered.)
-            s.retain(|sp| sp.owner.strong_count() != 0 && sp.dict.strong_count() != 0);
-            s.insert(
-                0,
-                Space {
-                    owner: Rc::downgrade(inst),
-                    dict: Rc::downgrade(&d),
-                },
-            );
-        }
-    });
+    remember(inst, &d);
     Ok(d)
 }
 
@@ -137,7 +152,13 @@ pub(crate) fn getattribute_fast(recv: &Object, name: &Object) -> Option<Object> 
     if &**name == "__dict__" {
         return Some(Object::Dict(space));
     }
-    let own = space.try_borrow().ok()?.get(&StrKey(name)).cloned();
+    // (The name's memoized hash: a site's name is the same object on
+    // every read.)
+    let key = crate::object::StrKeyHashed {
+        s: name,
+        hash: crate::shared_value::SharedStr::hash_cached(name),
+    };
+    let own = space.try_borrow().ok()?.get(&key).cloned();
     own
 }
 
@@ -272,6 +293,15 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
                 })),
             );
         }
+        d.insert(
+            DictKey(Object::from_static("remember")),
+            Object::Builtin(Rc::new(BuiltinFn {
+                name: "remember",
+                binds_instance: false,
+                call: Box::new(b_remember),
+                call_kw: None,
+            })),
+        );
     }
     Rc::new(PyModule {
         name: "_weave_local".to_owned(),

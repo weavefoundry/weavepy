@@ -19,11 +19,12 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+use crate::lock::GilMutex;
+pub use crate::units::{_PyUnicode_Equal, PyUnicode_Count, PyUnicode_RSplit};
 use core::ffi::{c_char, c_int};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ptr;
-use std::sync::Mutex;
 use weavepy_vm::shared_value::SharedSlice;
 
 use weavepy_vm::builtin_types::{builtin_types, make_exception_with_class};
@@ -121,7 +122,7 @@ pub static _Py_ctype_toupper: [u8; 256] = build_toupper();
 /// *after* allocation — so they can be neither a WeavePy box (fixed payload)
 /// nor an opaque foreign proxy (the digits must be *decoded* when the value
 /// crosses into the VM). `clone_object` and `free_box` consult this set.
-static RAW_LONGS: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+static RAW_LONGS: GilMutex<Option<HashSet<usize>>> = GilMutex::new(None);
 
 fn register_raw_long(p: usize) {
     let mut g = RAW_LONGS.lock().unwrap();
@@ -453,11 +454,11 @@ pub unsafe extern "C" fn _PyErr_ChainExceptions1(exc: *mut PyObject) {
 
 /// `_PyGen_FetchStopIterationValue(&pvalue)` — a pending `StopIteration`
 /// is consumed and its `.value` handed out (0); any other pending error is
-/// left in place (-1); no error means `*pvalue = NULL` (0).
+/// left in place (-1); no error means `None` (0).
 #[no_mangle]
 pub unsafe extern "C" fn _PyGen_FetchStopIterationValue(pvalue: *mut *mut PyObject) -> c_int {
     let Some(p) = crate::errors::pending() else {
-        unsafe { *pvalue = ptr::null_mut() };
+        unsafe { *pvalue = into_owned(Object::None) };
         return 0;
     };
     let is_stop = match &p.ty {
@@ -468,15 +469,7 @@ pub unsafe extern "C" fn _PyGen_FetchStopIterationValue(pvalue: *mut *mut PyObje
         return -1;
     }
     let taken = crate::errors::take_pending().map(|p| p.value);
-    let value = match taken {
-        Some(Object::Instance(inst)) => inst
-            .dict_cell()
-            .borrow()
-            .get(&DictKey(Object::from_static("value")))
-            .cloned()
-            .unwrap_or(Object::None),
-        _ => Object::None,
-    };
+    let value = taken.map_or(Object::None, |exc| crate::abstract_::stop_value(&exc));
     unsafe { *pvalue = into_owned(value) };
     0
 }
@@ -583,15 +576,9 @@ pub unsafe extern "C" fn PyDict_MergeFromSeq2(
 /// `PyList_Clear(list)` (3.13) — remove all items.
 #[no_mangle]
 pub unsafe extern "C" fn PyList_Clear(list: *mut PyObject) -> c_int {
-    match unsafe { clone_object(list) } {
-        Object::List(l) => {
-            l.borrow_mut().clear();
-            0
-        }
-        _ => {
-            crate::errors::set_type_error("PyList_Clear: expected list");
-            -1
-        }
+    // (With both sides of it told.)
+    unsafe {
+        crate::wave5_pandas::PyList_SetSlice(list, 0, crate::object::PySsizeT::MAX, ptr::null_mut())
     }
 }
 
@@ -602,22 +589,24 @@ pub unsafe extern "C" fn PyList_GetSlice(
     low: isize,
     high: isize,
 ) -> *mut PyObject {
-    match unsafe { clone_object(list) } {
+    if list.is_null() {
+        unsafe { crate::errors::PyErr_BadInternalCall() };
+        return ptr::null_mut();
+    }
+    if let Some(of) = unsafe { crate::seqs::Seq::of_list(list) } {
+        let (lo, hi) = crate::seqs::cut(low, high, unsafe { of.len() });
+        return unsafe { crate::seqs::list_of(of, lo, hi) };
+    }
+    match unsafe { crate::object::clone_object_value(list) } {
         Object::List(l) => {
             let items = l.borrow();
-            let n = items.len() as isize;
-            let lo = low.clamp(0, n) as usize;
-            let hi = high.clamp(0, n) as usize;
-            let slice: Vec<Object> = if lo < hi {
-                items[lo..hi].to_vec()
-            } else {
-                Vec::new()
-            };
+            let (lo, hi) = crate::seqs::cut(low, high, items.len());
+            let slice = items[lo..hi].to_vec();
             drop(items);
             into_owned(Object::new_list(slice))
         }
         _ => {
-            crate::errors::set_type_error("PyList_GetSlice: expected list");
+            unsafe { crate::errors::PyErr_BadInternalCall() };
             ptr::null_mut()
         }
     }
@@ -631,7 +620,7 @@ pub unsafe extern "C" fn PyList_GetSlice(
 /// *borrowed*-reference contract: one pinned box per function, live for the
 /// process (functions queried through this API are module-level and
 /// effectively immortal).
-static ANNOTATIONS_CACHE: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+static ANNOTATIONS_CACHE: GilMutex<Option<HashMap<usize, usize>>> = GilMutex::new(None);
 
 /// `PyFunction_GetAnnotations(func)` — the function's `__annotations__`
 /// dict, or NULL without error when there are none. Borrowed reference.
@@ -691,16 +680,6 @@ pub unsafe extern "C" fn PyModule_GetFilenameObject(m: *mut PyObject) -> *mut Py
 // str / bytes operations
 // ---------------------------------------------------------------------------
 
-fn str_arg(p: *mut PyObject, who: &str) -> Option<String> {
-    match unsafe { clone_object_value(p) } {
-        Object::Str(s) => Some(s.to_string()),
-        _ => {
-            crate::errors::set_type_error(format!("{who}: expected str"));
-            None
-        }
-    }
-}
-
 /// `PyUnicode_Append(&left, right)` — in-place concat: `*pleft` is replaced
 /// with the concatenation (old reference released); NULL on error.
 #[no_mangle]
@@ -712,153 +691,27 @@ pub unsafe extern "C" fn PyUnicode_Append(pleft: *mut *mut PyObject, right: *mut
     if left.is_null() || right.is_null() {
         return;
     }
-    let (Some(a), Some(b)) = (
-        str_arg(left, "PyUnicode_Append"),
-        str_arg(right, "PyUnicode_Append"),
-    ) else {
-        unsafe {
-            Py_DecRef(left);
-            *pleft = ptr::null_mut();
-        }
+    if let Some(joined) = unsafe { crate::mirror::append_unicode(left, right) } {
+        unsafe { *pleft = joined };
         return;
-    };
-    let joined = into_owned(Object::from_str(format!("{a}{b}")));
+    }
+    // (Null, with an error set, if either isn't a string.)
+    let joined = unsafe { crate::units::PyUnicode_Concat(left, right) };
     unsafe {
         Py_DecRef(left);
         *pleft = joined;
     }
 }
 
-/// Clamp CPython slice-style `start`/`end` (in code points) onto `len`.
-fn adjust_indices(len: isize, mut start: isize, mut end: isize) -> (usize, usize) {
-    if end > len {
-        end = len;
-    } else if end < 0 {
-        end += len;
-        if end < 0 {
-            end = 0;
-        }
-    }
-    if start < 0 {
-        start += len;
-        if start < 0 {
-            start = 0;
-        }
-    }
-    (start as usize, end.max(0) as usize)
-}
-
-/// `PyUnicode_Count(s, sub, start, end)` — non-overlapping occurrences of
-/// `sub` in `s[start:end]` (code-point indices).
+/// `PyUnicode_AppendAndDel(&left, right)`: [`PyUnicode_Append`], which takes
+/// the reference to `right` too.
 #[no_mangle]
-pub unsafe extern "C" fn PyUnicode_Count(
-    s: *mut PyObject,
-    sub: *mut PyObject,
-    start: isize,
-    end: isize,
-) -> isize {
-    let (Some(hay), Some(needle)) = (
-        str_arg(s, "PyUnicode_Count"),
-        str_arg(sub, "PyUnicode_Count"),
-    ) else {
-        return -1;
-    };
-    let chars: Vec<char> = hay.chars().collect();
-    let (lo, hi) = adjust_indices(chars.len() as isize, start, end);
-    if lo >= hi && !(needle.is_empty() && lo == hi) {
-        return if needle.is_empty() && lo <= chars.len() {
-            1
-        } else {
-            0
-        };
-    }
-    let window: String = chars[lo.min(chars.len())..hi.min(chars.len())]
-        .iter()
-        .collect();
-    if needle.is_empty() {
-        return window.chars().count() as isize + 1;
-    }
-    let mut count = 0isize;
-    let mut at = 0usize;
-    while let Some(pos) = window[at..].find(&needle) {
-        count += 1;
-        at += pos + needle.len();
-    }
-    count
-}
-
-/// `PyUnicode_RSplit(s, sep, maxsplit)` — `str.rsplit`; a NULL `sep` splits
-/// on runs of whitespace.
-#[no_mangle]
-pub unsafe extern "C" fn PyUnicode_RSplit(
-    s: *mut PyObject,
-    sep: *mut PyObject,
-    maxsplit: isize,
-) -> *mut PyObject {
-    let Some(hay) = str_arg(s, "PyUnicode_RSplit") else {
-        return ptr::null_mut();
-    };
-    let limit = if maxsplit < 0 {
-        usize::MAX
-    } else {
-        maxsplit as usize
-    };
-    let mut parts: Vec<String> = Vec::new();
-    if sep.is_null() {
-        let mut rest = hay.trim_end();
-        while !rest.is_empty() && parts.len() < limit {
-            match rest.rfind(char::is_whitespace) {
-                Some(i) => {
-                    parts.push(rest[i + char_len_at(rest, i)..].to_owned());
-                    rest = rest[..i].trim_end();
-                }
-                None => break,
-            }
+pub unsafe extern "C" fn PyUnicode_AppendAndDel(pleft: *mut *mut PyObject, right: *mut PyObject) {
+    unsafe {
+        PyUnicode_Append(pleft, right);
+        if !right.is_null() {
+            Py_DecRef(right);
         }
-        if !rest.is_empty() {
-            parts.push(rest.to_owned());
-        }
-    } else {
-        let Some(sep_s) = str_arg(sep, "PyUnicode_RSplit") else {
-            return ptr::null_mut();
-        };
-        if sep_s.is_empty() {
-            crate::errors::set_value_error("empty separator");
-            return ptr::null_mut();
-        }
-        let mut rest: &str = &hay;
-        while parts.len() < limit {
-            match rest.rfind(&sep_s) {
-                Some(i) => {
-                    parts.push(rest[i + sep_s.len()..].to_owned());
-                    rest = &rest[..i];
-                }
-                None => break,
-            }
-        }
-        parts.push(rest.to_owned());
-    }
-    parts.reverse();
-    let items: Vec<Object> = parts.into_iter().map(Object::from_str).collect();
-    into_owned(Object::new_list(items))
-}
-
-/// Byte length of the UTF-8 char starting at byte `i` of `s`.
-fn char_len_at(s: &str, i: usize) -> usize {
-    s[i..].chars().next().map_or(1, char::len_utf8)
-}
-
-/// `_PyUnicode_Equal(a, b)` — exact string equality (both must be str).
-#[no_mangle]
-pub unsafe extern "C" fn _PyUnicode_Equal(a: *mut PyObject, b: *mut PyObject) -> c_int {
-    if a == b {
-        return 1;
-    }
-    match (unsafe { clone_object_value(a) }, unsafe {
-        clone_object_value(b)
-    }) {
-        (Object::Str(x), Object::Str(y)) => c_int::from(x == y),
-        _ => 0,
     }
 }
 

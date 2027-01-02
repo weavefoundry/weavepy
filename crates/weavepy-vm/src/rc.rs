@@ -2,21 +2,28 @@
 //!
 //! [`Rc`] and [`Weak`] wrap [`std::sync::Arc`] and [`std::sync::Weak`]
 //! with the same API, but a strong-count increment or decrement is a plain
-//! load and store instead of a locked read-modify-write while one thread
-//! owns every object. That's the common case: a program that never starts a
-//! second thread, running under the GIL. A `lock xadd` pair costs about four
-//! times a plain pair on x86, and the interpreter performs roughly one pair
-//! per bytecode, so atomics were a leading cost of every workload.
+//! load and store instead of a locked read-modify-write while nothing
+//! updates a count concurrently. That's the common case: a program that
+//! never starts a second thread, and one whose threads all run under the
+//! GIL. A `lock xadd` pair costs about four times a plain pair on x86, and
+//! the interpreter performs roughly one pair per bytecode, so atomics were
+//! a leading cost of every workload, and of everything a program did once
+//! it had started a thread.
 //!
-//! The bias is the one [`crate::sync`] already maintains for cell borrows:
-//! it holds until a second thread registers to run VM code or free-threading
-//! starts, and it's never restored. The registering thread revokes the bias
-//! while holding the GIL; the previous owner released the GIL before that,
-//! and reacquires it before touching another object, so every plain update
-//! happens before the revocation and every later update is atomic. Threads
-//! that touch objects without the GIL announce themselves with
-//! [`crate::sync::mark_cells_shared`] before they begin, and code that
-//! spawns a thread which will run VM code revokes the bias first (see
+//! With one thread, that thread owns every count. With several, the GIL
+//! orders their updates: a thread the VM starts takes the GIL before its
+//! first touch of an object and keeps it through its thread-local
+//! destructors, a blocking call's GIL-released bracket touches no object,
+//! and a hand-off of the GIL is a synchronizing operation. Counts turn
+//! atomic, under the GIL, as soon as something will touch one outside it
+//! (see `gil_orders_counts` in [`crate::sync`]): free-threading, a thread
+//! the VM didn't start, a watcher that reads state without the GIL (it
+//! announces itself with [`crate::sync::mark_cells_shared`]), or a thread
+//! whose outermost GIL scope ends while others run. The thread that flips
+//! the flag holds the GIL, and every other thread acquires it before its
+//! next update, so every plain update happens before the flip and every
+//! later one is atomic. Code that spawns a thread which touches objects
+//! before it takes the GIL makes counts atomic first (see
 //! [`revoke_refcount_bias`]).
 //!
 //! Deallocation always goes through `Arc`'s own drop, so the payload,
@@ -239,6 +246,71 @@ pub(crate) unsafe fn try_release_shared<T: ?Sized>(value: *const T) -> bool {
     unsafe { try_release_word(strong_word(value)) }
 }
 
+/// What [`pin`] adds to a strong count: no program makes that many owners,
+/// nor gives up as many as would bring the count back down.
+const PINNED: usize = 1 << 60;
+
+/// Whether `count`, a strong one, is a [`pin`]ned allocation's.
+#[inline(always)]
+pub(crate) fn is_pinned(count: usize) -> bool {
+    count >= PINNED
+}
+
+/// Let the allocation whose strong count `word` is live for as long as the
+/// process, so that threads that run without the GIL needn't count their
+/// owners of it: each such count is a write to one word that all of them
+/// wait for. (CPython's free-threaded build defers the counts of the same
+/// objects to its collector, and makes some immortal.) `false` once the
+/// process has pinned as many as it may: a program that makes functions and
+/// classes forever mustn't keep them all.
+///
+/// # Safety
+///
+/// `word` is the strong count of a live `Arc` allocation.
+pub(crate) unsafe fn pin(word: *const AtomicUsize) -> bool {
+    const MOST: usize = 1 << 14;
+    static PINS: AtomicUsize = AtomicUsize::new(0);
+    // SAFETY: per the caller.
+    let count = unsafe { &*word };
+    if is_pinned(count.load(Ordering::Relaxed)) {
+        return true;
+    }
+    if PINS.fetch_add(1, Ordering::Relaxed) >= MOST {
+        PINS.fetch_sub(1, Ordering::Relaxed);
+        return false;
+    }
+    if is_pinned(count.fetch_add(PINNED, Ordering::Relaxed)) {
+        // (Another thread's pin came first.)
+        count.fetch_sub(PINNED, Ordering::Relaxed);
+    }
+    true
+}
+
+/// Release an owner through the strong count `word` with a locked update,
+/// unless it's the last one: `false`, with the count unchanged. The
+/// release ordering is `Arc`'s for an owner that isn't the last.
+///
+/// # Safety
+///
+/// `word` is the strong count of a live `Arc` allocation the caller owns
+/// a reference to; on `true` that reference is released.
+#[inline]
+pub(crate) unsafe fn release_unless_last(word: *const AtomicUsize) -> bool {
+    // SAFETY: per the caller.
+    let count = unsafe { &*word };
+    let mut n = count.load(Ordering::Relaxed);
+    if is_pinned(n) {
+        return true;
+    }
+    while n > 1 {
+        match count.compare_exchange_weak(n, n - 1, Ordering::Release, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(now) => n = now,
+        }
+    }
+    false
+}
+
 /// Free the `Arc` allocation holding `value` when this is its last owner
 /// and no weak reference exists, with plain loads instead of `Arc`'s two
 /// locked decrements (strong, then the implicit weak). Only for payloads
@@ -268,7 +340,7 @@ pub(crate) unsafe fn try_free_last<T: ?Sized>(value: *const T) -> bool {
         (&*strong, &*strong.add(1))
     };
     if strong.load(Ordering::Relaxed) != 1 || weak.load(Ordering::Relaxed) != 1 {
-        return false;
+        return false; // (Or an object of C's: see `ThinArc`'s drop.)
     }
     // SAFETY: the sole owner frees the allocation it owns; the payload
     // needs no drop.
@@ -313,6 +385,69 @@ unsafe fn drop_arc_in<T: ?Sized>(slot: &mut ManuallyDrop<Arc<T>>) {
     unsafe { ManuallyDrop::drop(slot) }
 }
 
+/// [`drop_arc_in`] of an [`Rc`]'s: the collector's newborn lists may hold
+/// what it refers to.
+///
+/// # Safety
+///
+/// As [`drop_arc_in`].
+#[inline(always)]
+unsafe fn drop_owner_in<T: ?Sized + 'static>(slot: &mut ManuallyDrop<Arc<T>>) {
+    // SAFETY: per the caller; the reference is released here, once.
+    unsafe {
+        if marked_kind::<T>() && !refcounts_biased() {
+            release_shared(Arc::as_ptr(slot));
+        } else {
+            drop_arc_in(slot);
+        }
+    }
+}
+
+/// Whether `T` is a container payload whose weak count can say where the
+/// collector holds it (see [`crate::gc_trace::let_go`]). Constant per
+/// instantiation.
+#[inline(always)]
+fn marked_kind<T: ?Sized + 'static>() -> bool {
+    use crate::object::{DictData, SetData};
+    use crate::sync::RefCell;
+    use std::any::TypeId;
+    let t = TypeId::of::<T>();
+    t == TypeId::of::<RefCell<Vec<crate::object::Object>>>()
+        || t == TypeId::of::<RefCell<DictData>>()
+        || t == TypeId::of::<RefCell<SetData>>()
+}
+
+/// Release a strong reference to the container payload at `value` with counts
+/// shared, as `Arc`'s drop would, and with the last one the newborn lists'
+/// hold on it.
+///
+/// # Safety
+///
+/// The caller owns the reference, and nothing uses it afterwards.
+#[inline(never)]
+unsafe fn release_shared<T: ?Sized>(value: *const T) {
+    // SAFETY: the caller's; the weak count is the word after the strong one
+    // (`ArcInner` is `repr(C)`), and the strong owners' implicit weak
+    // reference, released last, keeps the allocation.
+    unsafe {
+        let layout = arc_layout(value);
+        let strong = &*strong_word(value);
+        if strong.fetch_sub(1, Ordering::Release) != 1 {
+            return;
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
+        ptr::drop_in_place(value.cast_mut());
+        let weak = &*ptr::from_ref(strong).add(1);
+        if weak.load(Ordering::Relaxed) > u32::MAX as usize {
+            crate::gc_trace::let_go_shared(weak);
+        }
+        if weak.fetch_sub(1, Ordering::Release) == 1 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            std::alloc::dealloc(ptr::from_ref(strong).cast::<u8>().cast_mut(), layout);
+        }
+    }
+}
+
 /// The last strong owner's release of the `Arc` payload at `value` (whose
 /// strong count `strong` reads one), under the bias.
 ///
@@ -332,7 +467,12 @@ unsafe fn release_last<T: ?Sized>(value: *const T, strong: &AtomicUsize) {
     // SAFETY: the last strong owner drops the payload exactly once.
     unsafe { ptr::drop_in_place(value.cast_mut()) };
     let free = if refcounts_biased() {
-        let w = weak.load(Ordering::Relaxed);
+        let mut w = weak.load(Ordering::Relaxed);
+        if w > u32::MAX as usize {
+            // The collector holds the object, and its count says where.
+            // SAFETY: the bias holds, and the payload is gone.
+            w = unsafe { crate::gc_trace::let_go(weak) };
+        }
         weak.store(w - 1, Ordering::Relaxed);
         w == 1
     } else {
@@ -350,6 +490,82 @@ unsafe fn release_last<T: ?Sized>(value: *const T, strong: &AtomicUsize) {
     }
 }
 
+/// The payload of a list's allocation.
+type ListCell = crate::sync::RefCell<Vec<crate::object::Object>>;
+
+/// [`release_last`] of a list with no items left.
+///
+/// # Safety
+///
+/// As [`release_last`]'s, and the list's length is zero.
+#[inline(always)]
+unsafe fn free_empty_list(cell: *const ListCell) {
+    // SAFETY: per the caller; the weak count is the word after the strong
+    // one (`ArcInner` is `repr(C)`). The payload is a vector with no items:
+    // dropping it frees its buffer and runs nothing.
+    unsafe {
+        let strong = &*strong_word(cell);
+        let weak = &*ptr::from_ref(strong).add(1);
+        strong.store(0, Ordering::Relaxed);
+        ptr::drop_in_place(cell.cast_mut());
+        let mut w = weak.load(Ordering::Relaxed);
+        if w > u32::MAX as usize {
+            w = crate::gc_trace::let_go(weak);
+        }
+        if w != 1 {
+            weak.store(w - 1, Ordering::Relaxed);
+            return;
+        }
+        std::alloc::dealloc(
+            ptr::from_ref(strong).cast::<u8>().cast_mut(),
+            arc_layout(cell),
+        );
+    }
+}
+
+/// Free the list `list` owns the last reference to, if that runs nothing:
+/// its items are scalars, or shared, or strings and bytes that die with it.
+/// `false` when an item's death might run something: the list, with that
+/// item and those before it, is left to the full release (the items released
+/// here are gone, last first, as the full release takes them).
+///
+/// # Safety
+///
+/// The bias holds, and on `true` the reference `list` owns is gone.
+#[inline(always)]
+pub(crate) unsafe fn free_plain_list(list: &Rc<ListCell>) -> bool {
+    use crate::object::Object;
+    let cell = Arc::as_ptr(&list.0);
+    // SAFETY: the last strong owner's, with no weak owner that could reach
+    // the items while this runs, which is no code of anyone's.
+    unsafe {
+        if (*strong_word(cell)).load(Ordering::Relaxed) != 1 {
+            return false;
+        }
+        let Some(items) = (*cell).peek_mut() else {
+            return false;
+        };
+        let base = items.as_mut_ptr();
+        let mut n = items.len();
+        while n != 0 {
+            let o = base.add(n - 1);
+            if let Some(word) = (*o).strong_word() {
+                if !plain_release(word) {
+                    if !matches!(&*o, Object::Str(_) | Object::Bytes(_)) {
+                        items.set_len(n);
+                        return false;
+                    }
+                    ptr::drop_in_place(o);
+                }
+            }
+            n -= 1;
+        }
+        items.set_len(0);
+        free_empty_list(cell);
+    }
+    true
+}
+
 /// [`release_nested`] of an `Arc`'s last owner, freed through [`drop_arc`].
 pub(crate) fn release_nested_arc<T: ?Sized + 'static>(arc: Arc<T>) {
     release_nested(LastOwner(ManuallyDrop::new(arc)));
@@ -363,7 +579,7 @@ impl<T: ?Sized + 'static> Drop for LastOwner<T> {
     #[inline(always)]
     fn drop(&mut self) {
         // SAFETY: the owner's reference, released once.
-        unsafe { drop_arc_in(&mut self.0) }
+        unsafe { drop_owner_in(&mut self.0) }
     }
 }
 
@@ -407,7 +623,20 @@ impl<T: 'static> Rc<T> {
         // never dropped.
         unsafe {
             if !sole_owner(p) {
-                return Err(this);
+                // (The collector's own hold on a container that dies here
+                // goes with it.)
+                let strong = &*strong_word(p);
+                let weak = &*ptr::from_ref(strong).add(1);
+                let w = weak.load(Ordering::Relaxed);
+                if strong.load(Ordering::Relaxed) != 1 || u32::try_from(w).is_ok() || w as u32 != 2
+                {
+                    return Err(this);
+                }
+                let left = crate::gc_trace::let_go(weak);
+                weak.store(left, Ordering::Relaxed);
+                if left != 1 {
+                    return Err(this);
+                }
             }
             let value = ptr::read(p);
             let _ = ManuallyDrop::new(this);
@@ -592,6 +821,22 @@ impl<T: ?Sized + 'static> Drop for Rc<T> {
 }
 
 impl<T: ?Sized + 'static> Rc<T> {
+    /// A clone of what threads without the GIL may all clone, which counts
+    /// no owner of a [`pin`]ned allocation.
+    #[inline(always)]
+    pub(crate) fn clone_shared(this: &Self) -> Self {
+        // SAFETY: a live allocation; a pinned one's owners are as good
+        // uncounted.
+        unsafe {
+            if !refcounts_biased()
+                && is_pinned((*strong_word(Arc::as_ptr(&this.0))).load(Ordering::Relaxed))
+            {
+                return Self(ManuallyDrop::new(ptr::read(&raw const *this.0)));
+            }
+        }
+        this.clone()
+    }
+
     /// [`Drop::drop`]'s release of what may be the last strong reference,
     /// out of line: every drop of an `Rc` (each of `Object`'s variants
     /// among them) takes only the shared release in line, so the code
@@ -604,19 +849,33 @@ impl<T: ?Sized + 'static> Rc<T> {
     unsafe fn drop_last(&mut self) {
         // SAFETY: the caller's contract.
         unsafe {
+            // Without the bias, an owner that isn't the last gives its
+            // reference up with one locked update, as `Arc`'s drop would,
+            // without the last owner's checks below.
+            if !refcounts_biased() && release_unless_last(strong_word(Arc::as_ptr(&self.0))) {
+                return;
+            }
             // The last reference to an object that owes a finalizer moves
             // to the finalizer queue instead: the object stays alive, at
             // its address, until its `__del__` (or generator close) has
             // run, as CPython's `tp_finalize` before `tp_dealloc`.
             if finalizable_kind::<T>() && Arc::strong_count(&self.0) == 1 {
-                let arc = ManuallyDrop::take(&mut self.0);
-                crate::vm_singletons::finalize_on_last_release(arc);
+                // (Too deep a one waits as it is, a whole reference: what
+                // it owes is asked when its turn comes.)
+                if let Some(arc) = nest(ManuallyDrop::take(&mut self.0)) {
+                    crate::vm_singletons::finalize_on_last_release(arc);
+                    unnest();
+                }
                 return;
             }
             if nesting_kind::<T>() {
-                // A list of scalars releases nothing through its items:
-                // they're forgotten, not dropped one call at a time, and
-                // the list frees without the trashcan.
+                // A list whose items all outlive it (scalars, and values
+                // other owners hold: a list of shared strings) releases them
+                // with plain decrements, not one drop call at a time, and
+                // frees without the trashcan. An item this release would
+                // free leaves it and the rest to the full release, the items
+                // released here already gone (none of them died, so the
+                // order of deaths is the full release's).
                 if std::any::TypeId::of::<T>()
                     == std::any::TypeId::of::<crate::sync::RefCell<Vec<crate::object::Object>>>()
                     && Arc::strong_count(&self.0) == 1
@@ -626,18 +885,40 @@ impl<T: ?Sized + 'static> Rc<T> {
                     // The last strong reference: nothing else reads the
                     // items while this release, which runs no code, does.
                     let items = &mut *(*cell).as_ptr();
-                    if items.iter().all(|o| o.strong_word().is_none()) {
-                        items.set_len(0);
-                        drop_arc_in(&mut self.0);
+                    // (Last item first, as CPython's `list_dealloc`, up to
+                    // the first that would die: the usual list has none.)
+                    let biased = refcounts_biased();
+                    let mut released = 0;
+                    for o in items.iter().rev() {
+                        match o.strong_word() {
+                            None => {}
+                            Some(word) if biased && plain_release(word) => {}
+                            Some(word) if !biased && release_unless_last(word) => {}
+                            Some(_) => break,
+                        }
+                        released += 1;
+                    }
+                    let kept = items.len() - released;
+                    // (Released: those slots leave the list.)
+                    items.set_len(kept);
+                    if kept == 0 {
+                        if biased {
+                            free_empty_list(cell);
+                        } else {
+                            drop_owner_in(&mut self.0);
+                        }
                         return;
                     }
+                    // The rest go last first too: the vector's own drop
+                    // releases front to back.
+                    items.reverse();
                 }
                 release_nested(LastOwner(ManuallyDrop::new(ManuallyDrop::take(
                     &mut self.0,
                 ))));
                 return;
             }
-            drop_arc_in(&mut self.0);
+            drop_owner_in(&mut self.0);
         }
     }
 }
@@ -676,44 +957,135 @@ const TRASHCAN_DEPTH: u32 = 50;
 /// a time.
 struct Trashcan {
     depth: std::cell::Cell<u32>,
-    parked: std::cell::RefCell<Vec<Box<dyn std::any::Any>>>,
+    /// Whether [`PARKED`] may hold something.
+    parked: std::cell::Cell<bool>,
 }
 
 thread_local! {
+    // (Without a destructor, and apart from what is parked: every release
+    // of an instance reads it.)
     static TRASHCAN: Trashcan = const {
         Trashcan {
             depth: std::cell::Cell::new(0),
-            parked: std::cell::RefCell::new(Vec::new()),
+            parked: std::cell::Cell::new(false),
         }
     };
+    static PARKED: std::cell::RefCell<Vec<Box<dyn std::any::Any>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Release the last reference to a container (see [`Trashcan`]).
 pub(crate) fn release_nested<R: 'static>(last: R) {
-    let mut last = Some(last);
-    let _ = TRASHCAN.try_with(|t| {
+    if let Some(last) = enter_release(last) {
+        drop(last);
+        unnest();
+    }
+}
+
+/// Count a release in, handing `last` back for it (the caller then calls
+/// [`unnest`]), or park `last` where releases are nested too deep.
+#[inline(always)]
+fn enter_release<R: 'static>(last: R) -> Option<R> {
+    let deep = TRASHCAN.with(|t| {
         let depth = t.depth.get();
         if depth >= TRASHCAN_DEPTH {
-            if let Ok(mut parked) = t.parked.try_borrow_mut() {
-                parked.push(Box::new(last.take()));
-            }
-            return;
+            return true;
         }
         t.depth.set(depth + 1);
-        drop(last.take());
-        if depth == 0 {
-            loop {
-                let next = t.parked.try_borrow_mut().ok().and_then(|mut p| p.pop());
-                match next {
-                    Some(next) => drop(next),
-                    None => break,
-                }
-            }
+        false
+    });
+    if deep {
+        return park_release(last);
+    }
+    Some(last)
+}
+
+/// [`enter_release`] of an instance's or a generator's last reference,
+/// parked as a whole [`Rc`].
+#[inline(always)]
+fn nest<T: ?Sized + 'static>(arc: Arc<T>) -> Option<Arc<T>> {
+    enter_release(Rc(ManuallyDrop::new(arc))).map(Rc::into_arc)
+}
+
+/// Leave `last` for the outermost release to drop. At a thread's end, with
+/// nowhere to leave it, it's handed back, counted in.
+#[cold]
+#[inline(never)]
+fn park_release<R: 'static>(last: R) -> Option<R> {
+    let mut last = Some(last);
+    let _ = PARKED.try_with(|p| {
+        if let Ok(mut parked) = p.try_borrow_mut() {
+            parked.push(Box::new(last.take()));
+        }
+    });
+    TRASHCAN.with(|t| {
+        if last.is_none() {
+            t.parked.set(true);
+        } else {
+            t.depth.set(t.depth.get() + 1);
+        }
+    });
+    last
+}
+
+/// End a release that [`enter_release`] counted in.
+#[inline(always)]
+fn unnest() {
+    let drain = TRASHCAN.with(|t| {
+        let depth = t.depth.get() - 1;
+        if depth == 0 && t.parked.get() {
+            return true;
         }
         t.depth.set(depth);
+        false
     });
-    // Thread teardown, with the trashcan gone: release in place.
-    drop(last);
+    if drain {
+        release_parked();
+    }
+}
+
+/// Count in a release that the C-API layer makes itself, which
+/// [`leave_release`] ends: false, with nothing to end, where releases are
+/// nested too deep, and the value is to go as any other does.
+#[inline]
+#[must_use]
+pub fn enter_shallow_release() -> bool {
+    TRASHCAN
+        .try_with(|t| {
+            let depth = t.depth.get();
+            let shallow = depth < TRASHCAN_DEPTH;
+            if shallow {
+                t.depth.set(depth + 1);
+            }
+            shallow
+        })
+        .unwrap_or(false)
+}
+
+/// End a release that [`enter_shallow_release`] counted in.
+#[inline]
+pub fn leave_release() {
+    unnest();
+}
+
+/// Drop what nested releases parked, as the outermost one.
+#[cold]
+#[inline(never)]
+fn release_parked() {
+    loop {
+        let next = PARKED
+            .try_with(|p| p.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+            .ok()
+            .flatten();
+        match next {
+            Some(next) => drop(next),
+            None => break,
+        }
+    }
+    TRASHCAN.with(|t| {
+        t.parked.set(false);
+        t.depth.set(0);
+    });
 }
 
 /// Whether `T` is a payload whose last release may owe a finalizer (see
@@ -905,6 +1277,21 @@ impl<T: ?Sized> Weak<T> {
         // weak count is the word after the strong one. A dropped payload
         // still has its alignment, which is all `strong_word` reads.
         Some(unsafe { &*strong_word(p).add(1) })
+    }
+}
+
+impl<T: 'static> Weak<T> {
+    /// The handle that owns the weak reference the caller has on the payload
+    /// at `p`.
+    ///
+    /// # Safety
+    ///
+    /// `p` is the payload of an allocation an [`Rc`] of `T` made, and one of
+    /// its weak references is the caller's to give.
+    #[inline(always)]
+    pub(crate) unsafe fn from_raw(p: *const T) -> Self {
+        // SAFETY: per the caller.
+        Self(ManuallyDrop::new(unsafe { std::sync::Weak::from_raw(p) }))
     }
 }
 

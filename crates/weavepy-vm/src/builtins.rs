@@ -58,12 +58,32 @@ pub fn build_class_builtin() -> BuiltinFn {
 /// `builtins.set is set` (a type) while `set(...)` still constructs through
 /// the native helper.
 pub(crate) fn builtin_type_constructor(name: &str) -> Option<Rc<BuiltinFn>> {
+    thread_local! {
+        /// The constructors built so far, by type name: a type call that
+        /// reaches here (`reversed(s)`, `int(x, 16)`) reuses one instead
+        /// of allocating it and releasing it again.
+        static CTORS: crate::gil::ReleaseUnderGil<std::cell::RefCell<Vec<(&'static str, Rc<BuiltinFn>)>>> = const { crate::gil::ReleaseUnderGil::new(std::cell::RefCell::new(Vec::new())) };
+    }
+    if let Some(hit) = CTORS.with(|c| {
+        c.borrow()
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, f)| f.clone())
+    }) {
+        return Some(hit);
+    }
+    let f = make_builtin_type_constructor(name)?;
+    CTORS.with(|c| c.borrow_mut().push((f.name, f.clone())));
+    Some(f)
+}
+
+fn make_builtin_type_constructor(name: &str) -> Option<Rc<BuiltinFn>> {
     macro_rules! ctor {
         ($n:literal, $body:expr) => {
             Some(Rc::new(BuiltinFn {
                 name: $n,
                 binds_instance: false,
-                call: Box::new($body),
+                call: crate::plain_args::call($n, $body),
                 call_kw: None,
             }))
         };
@@ -71,8 +91,8 @@ pub(crate) fn builtin_type_constructor(name: &str) -> Option<Rc<BuiltinFn>> {
             Some(Rc::new(BuiltinFn {
                 name: $n,
                 binds_instance: false,
-                call: Box::new($body),
-                call_kw: Some(Box::new($kw)),
+                call: crate::plain_args::call($n, $body),
+                call_kw: Some(crate::plain_args::call_kw($n, $kw)),
             }))
         };
     }
@@ -152,7 +172,7 @@ pub fn default_builtins() -> DictData {
             let f = BuiltinFn {
                 name: $name,
                 binds_instance: false,
-                call: Box::new($body),
+                call: crate::plain_args::call($name, $body),
                 call_kw: None,
             };
             d.insert(
@@ -168,8 +188,8 @@ pub fn default_builtins() -> DictData {
             let f = BuiltinFn {
                 name: $name,
                 binds_instance: false,
-                call: Box::new(|args| $body(args, &[])),
-                call_kw: Some(Box::new($body)),
+                call: crate::plain_args::call($name, |args| $body(args, &[])),
+                call_kw: Some(crate::plain_args::call_kw($name, $body)),
             };
             d.insert(
                 DictKey(Object::from_static($name)),
@@ -210,8 +230,8 @@ pub fn default_builtins() -> DictData {
         let f = BuiltinFn {
             name: "open",
             binds_instance: false,
-            call: Box::new(b_open),
-            call_kw: Some(Box::new(b_open_kw)),
+            call: crate::plain_args::call("open", b_open),
+            call_kw: Some(crate::plain_args::call_kw("open", b_open_kw)),
         };
         d.insert(
             DictKey(Object::from_static("open")),
@@ -276,7 +296,7 @@ pub fn default_builtins() -> DictData {
         let f = BuiltinFn {
             name: "__vm:input",
             binds_instance: false,
-            call: Box::new(b_input_unsupported),
+            call: crate::plain_args::call("__vm:input", b_input_unsupported),
             call_kw: None,
         };
         d.insert(
@@ -333,7 +353,7 @@ pub fn default_builtins() -> DictData {
         let f = BuiltinFn {
             name: "__vm:__import__",
             binds_instance: false,
-            call: Box::new(b_import_placeholder),
+            call: crate::plain_args::call("__vm:__import__", b_import_placeholder),
             call_kw: None,
         };
         d.insert(
@@ -345,7 +365,7 @@ pub fn default_builtins() -> DictData {
         let f = BuiltinFn {
             name: "__vm:compile",
             binds_instance: false,
-            call: Box::new(b_vm_intrinsic),
+            call: crate::plain_args::call("__vm:compile", b_vm_intrinsic),
             call_kw: None,
         };
         d.insert(
@@ -357,7 +377,7 @@ pub fn default_builtins() -> DictData {
         let f = BuiltinFn {
             name: "__vm:exec",
             binds_instance: false,
-            call: Box::new(b_vm_intrinsic),
+            call: crate::plain_args::call("__vm:exec", b_vm_intrinsic),
             call_kw: None,
         };
         d.insert(
@@ -369,7 +389,7 @@ pub fn default_builtins() -> DictData {
         let f = BuiltinFn {
             name: "__vm:eval",
             binds_instance: false,
-            call: Box::new(b_vm_intrinsic),
+            call: crate::plain_args::call("__vm:eval", b_vm_intrinsic),
             call_kw: None,
         };
         d.insert(
@@ -460,13 +480,116 @@ pub fn lookup_method(obj: &Object, name: &str) -> Option<Object> {
     let Some(tag) = method_memo_tag(obj) else {
         return lookup_method_uncached(obj, name);
     };
+    // A call site's name sits at one address: its last answer, checked by
+    // the name's text (another string may come to sit there). A second
+    // place holds what another name pushed out of the first, or two names
+    // whose addresses meet there, read by turns, would each time go the
+    // long way.
+    let slot = ((name.as_ptr() as usize >> 3) ^ usize::from(tag)) % RECENT_METHODS;
+    let second = slot ^ 1;
+    if let Ok(Some(hit)) = RECENT_METHOD.try_with(|r| {
+        // SAFETY: a thread-local array no code reaches while this reads.
+        let recent = unsafe { &*r.get() };
+        [slot, second].into_iter().find_map(|at| {
+            let e = &recent[at];
+            (e.0 == tag && *e.1 == *name).then(|| e.2.clone())
+        })
+    }) {
+        return hit;
+    }
+    let found = lookup_method_memo(obj, name, tag);
+    let _ = RECENT_METHOD.try_with(|r| {
+        let new = (tag, name.into(), found.clone());
+        // SAFETY: as above; the replaced entry drops after the writes.
+        let old = {
+            let recent = unsafe { &mut *r.get() };
+            let first = std::mem::replace(&mut recent[slot], new);
+            std::mem::replace(&mut recent[second], first)
+        };
+        drop(old);
+    });
+    found
+}
+
+/// Entries of [`RECENT_METHOD`].
+const RECENT_METHODS: usize = 64;
+
+std::thread_local! {
+    /// The last few `(receiver kind, name)` answers of [`lookup_method`],
+    /// each in one of two places that the name's address gives.
+    static RECENT_METHOD: crate::gil::ReleaseUnderGil<std::cell::UnsafeCell<[(u8, Box<str>, Option<Object>); RECENT_METHODS]>> = crate::gil::ReleaseUnderGil::new(std::cell::UnsafeCell::new(std::array::from_fn(|_| (u8::MAX, Box::from(""), None))));
+}
+
+/// [`lookup_method`] through the per-kind memo.
+/// The fast half of a native iterator's `__next__`: the next item when the
+/// step runs no code; an exhausted iterator (whose `StopIteration` is the
+/// full call's) and any other step decline.
+fn iter_next_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Iter(it)] = args else {
+        return None;
+    };
+    // SAFETY: nothing below runs code; the view ends with this call.
+    let c = unsafe { it.peek_mut() }?;
+    if !c.pure_ready() {
+        return None;
+    }
+    c.next_value().map(Ok)
+}
+
+/// `xs.__getitem__(i)`'s leaf half for a list or tuple and a machine int
+/// in range (`max(range(len(xs)), key=xs.__getitem__)`, `map(xs.
+/// __getitem__, idx)`): the item. `None`, for the method itself, for a
+/// slice, another index or one out of range (it raises).
+fn seq_getitem_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [seq, i] = args else {
+        return None;
+    };
+    seq_item(seq, i)
+}
+
+/// [`seq_getitem_fast`]'s item of the list or tuple `seq` at the machine
+/// int `i` in range, also a subclass instance's payload's.
+pub(crate) fn seq_item(seq: &Object, i: &Object) -> Option<Result<Object, RuntimeError>> {
+    let Object::Int(i) = i else {
+        return None;
+    };
+    let at = |len: usize| -> Option<usize> {
+        let i = if *i < 0 { *i + len as i64 } else { *i };
+        usize::try_from(i).ok().filter(|i| *i < len)
+    };
+    match seq {
+        Object::List(l) => {
+            // SAFETY: a read that runs no code, the view ending with it.
+            let xs = unsafe { l.peek() }?;
+            Some(Ok(xs[at(xs.len())?].clone()))
+        }
+        Object::Tuple(t) => Some(Ok(t[at(t.len())?].clone())),
+        // (`s.__getitem__(i)` and `b.__getitem__(i)`, whose method is this
+        // step's too; `seq[i]` doesn't come here.)
+        Object::Str(s) => {
+            let i = if *i < 0 {
+                *i + crate::object::str_char_len(s) as i64
+            } else {
+                *i
+            };
+            crate::object::str_item_at(s, usize::try_from(i).ok()?).map(Ok)
+        }
+        Object::Bytes(b) => Some(Ok(Object::Int(i64::from(b[at(b.len())?])))),
+        _ => None,
+    }
+}
+
+fn lookup_method_memo(obj: &Object, name: &str, tag: u8) -> Option<Object> {
     let memo = METHOD_MEMO.get_or_init(|| RefCell::new(Vec::new()));
-    if let Some(hit) = memo
-        .borrow()
-        .get(usize::from(tag))
-        .and_then(|names| names.get(name))
-    {
-        return hit.clone();
+    // (The memo is one cache for the process: a lookup that finds it in
+    // use, by another thread's lookup between GIL switches, goes without
+    // it rather than panicking.)
+    if let Some(hit) = memo.try_borrow().ok().and_then(|memo| {
+        memo.get(usize::from(tag))
+            .and_then(|names| names.get(name))
+            .cloned()
+    }) {
+        return hit;
     }
     // (Built without the memo borrowed: nothing here reaches it, but a
     // builder is free to.)
@@ -477,16 +600,89 @@ pub fn lookup_method(obj: &Object, name: &str) -> Option<Object> {
         match name {
             "write" => crate::leaf_builtins::register_fast(b, file_write_fast),
             "readline" => crate::leaf_builtins::register_fast(b, file_readline_fast),
+            "getvalue" => crate::leaf_builtins::register_fast(b, file_getvalue_fast),
+            "read" => crate::leaf_builtins::register_fast(b, file_read_fast),
+            "readinto" => crate::leaf_builtins::register_fast(b, file_readinto_fast),
+            "tell" => crate::leaf_builtins::register_fast(b, file_tell_fast),
+            "seek" => crate::leaf_builtins::register_fast(b, file_seek_fast),
             _ => {}
         }
     }
-    let mut memo = memo.borrow_mut();
+    // A native iterator's step that runs no code (`it.__next__()`, `nx()`
+    // of a bound `__next__`).
+    if let (Object::Iter(_), Some(Object::Builtin(b))) = (obj, &found) {
+        if name == "__next__" {
+            crate::leaf_builtins::register_fast(b, iter_next_fast);
+        }
+    }
+    // A list's, tuple's, string's or bytes object's item by a machine int.
+    if let (
+        Object::List(_) | Object::Tuple(_) | Object::Str(_) | Object::Bytes(_),
+        Some(Object::Builtin(b)),
+    ) = (obj, &found)
+    {
+        if name == "__getitem__" {
+            crate::leaf_builtins::register_fast(b, seq_getitem_fast);
+        }
+    }
+    // A set's `add` and `update` of values that hash and compare natively.
+    if let (Object::Set(_), Some(Object::Builtin(b))) = (obj, &found) {
+        match name {
+            "add" => crate::leaf_builtins::register_fast(b, set_add_fast),
+            "update" => crate::leaf_builtins::register_fast(b, set_update_fast),
+            _ => {}
+        }
+    }
+    // A set's or frozenset's tests and algebra with other sets.
+    if let (Object::Set(_) | Object::FrozenSet(_), Some(Object::Builtin(b))) = (obj, &found) {
+        let fast: Option<crate::leaf_builtins::Fast> = match name {
+            "issubset" => Some(set_issubset_fast),
+            "issuperset" => Some(set_issuperset_fast),
+            "isdisjoint" => Some(set_isdisjoint_fast),
+            "union" => Some(set_union_fast),
+            "intersection" => Some(set_intersection_fast),
+            "difference" => Some(set_difference_fast),
+            "symmetric_difference" => Some(set_symmetric_difference_fast),
+            _ => None,
+        };
+        if let Some(fast) = fast {
+            crate::leaf_builtins::register_fast(b, fast);
+        }
+    }
+    // `d.keys().isdisjoint(names)`.
+    if let (Object::DictView(_), Some(Object::Builtin(b)), "isdisjoint") = (obj, &found, name) {
+        crate::leaf_builtins::register_fast(b, view_isdisjoint_fast);
+    }
+    // `startswith`/`endswith` of one `bytes` or `bytearray` affix.
+    if let (Object::Bytes(_) | Object::ByteArray(_), Some(Object::Builtin(b))) = (obj, &found) {
+        match name {
+            "startswith" => crate::leaf_builtins::register_fast(b, bytes_startswith_fast),
+            "endswith" => crate::leaf_builtins::register_fast(b, bytes_endswith_fast),
+            "join" if matches!(obj, Object::Bytes(_)) => {
+                crate::leaf_builtins::register_fast(b, bytes_join_fast)
+            }
+            _ => {}
+        }
+    }
+    // A dict's `update` from another plain dict whose keys run no code.
+    if let (Object::Dict(_), Some(Object::Builtin(b))) = (obj, &found) {
+        match name {
+            "update" => crate::leaf_builtins::register_fast(b, dict_update_fast),
+            "copy" => crate::leaf_builtins::register_fast(b, dict_copy_fast),
+            _ => {}
+        }
+    }
+    let Ok(mut memo) = memo.try_borrow_mut() else {
+        return found;
+    };
     if memo.len() <= usize::from(tag) {
         memo.resize_with(usize::from(tag) + 1, Default::default);
     }
     let names = &mut memo[usize::from(tag)];
     // Arbitrary names (`getattr(s, text)`) mustn't grow it without bound.
-    if names.len() < METHOD_MEMO_CAP {
+    // (An entry another lookup stored meanwhile stays: nothing is dropped
+    // while the memo is borrowed.)
+    if names.len() < METHOD_MEMO_CAP && !names.contains_key(name) {
         names.insert(name.into(), found.clone());
     }
     found
@@ -523,21 +719,55 @@ pub(crate) fn method_memo_tag(obj: &Object) -> Option<u8> {
         // A native stream's methods follow from its layer and backing (see
         // `lookup_method_uncached`), unless the stream carries attributes
         // of its own, which shadow them.
-        Object::File(f) if f.extra_attrs.borrow().is_empty() => {
+        // SAFETY: the length is read and the view dropped at once.
+        Object::File(f)
+            if unsafe { f.extra_attrs.peek() }
+                .map_or_else(|| f.extra_attrs.borrow().is_empty(), Vec::is_empty) =>
+        {
             16 + (f.io_kind.get() as u8) * 4 + u8::from(f.binary) * 2 + u8::from(f.is_memory())
         }
         // A class's `__dict__` view (`cls.__dict__.get(name)`, as enum and
         // `inspect` read it). A view over another mapping
-        // (`MappingProxyObj`) calls that mapping's own methods instead.
+        // (`MappingProxyObj`, `Signature.parameters`) has the same methods,
+        // which call that mapping's own (see `mappingproxy_delegate`), so
+        // one method object serves every call site's cache.
         Object::MappingProxy(_) => 120,
+        Object::MemoryView(_) => 121,
+        Object::MappingProxyObj(_) => 122,
+        // (`isdisjoint`, whatever the view is of.)
+        Object::DictView(_) => 123,
+        // (`clear`, its one method.)
+        Object::Frame(_) => 124,
         _ => return None,
     };
     Some(tag)
 }
 
+/// The name of a frame's `clear`.
+const FRAME_CLEAR: &str = ".clear";
+
+/// `frame.clear()`.
+fn frame_clear(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [Object::Frame(frame), rest @ ..] = args else {
+        return Err(type_error("unbound method frame.clear() needs an argument"));
+    };
+    if !rest.is_empty() {
+        return Err(type_error(format!(
+            "frame.clear() takes no arguments ({} given)",
+            rest.len()
+        )));
+    }
+    let ptr = crate::vm_singletons::current_interpreter_ptr()
+        .ok_or_else(|| RuntimeError::Internal("no running interpreter".to_owned()))?;
+    // SAFETY: published by the enclosing VM frame.
+    let interp = unsafe { &mut *ptr };
+    interp.frame_clear(frame)
+}
+
 /// [`lookup_method`] without the memo: a fresh method object.
 fn lookup_method_uncached(obj: &Object, name: &str) -> Option<Object> {
     let f: Option<BuiltinFn> = match obj {
+        Object::Frame(_) => (name == "clear").then(|| method(FRAME_CLEAR, frame_clear)),
         Object::Str(_) => match name {
             "upper" => Some(method("upper", str_upper)),
             "lower" => Some(method("lower", str_lower)),
@@ -938,6 +1168,7 @@ fn lookup_method_uncached(obj: &Object, name: &str) -> Option<Object> {
                     crate::object::IoKind::BufferedReader
                         | crate::object::IoKind::BufferedWriter
                         | crate::object::IoKind::BufferedRandom
+                        | crate::object::IoKind::BytesIO
                 ) =>
             {
                 Some(method("read1", file_read1))
@@ -1094,7 +1325,7 @@ fn lookup_method_uncached(obj: &Object, name: &str) -> Option<Object> {
                     ));
                 }
                 let out = mv.shallow_clone();
-                *out.format.borrow_mut() = fmt.to_string();
+                *out.format.borrow_mut() = fmt.clone();
                 out.itemsize.set(itemsize);
                 let dims = vec![nbytes / itemsize];
                 *out.strides.borrow_mut() = crate::object::c_contiguous_strides(&dims, itemsize);
@@ -1173,8 +1404,8 @@ fn lookup_method_uncached(obj: &Object, name: &str) -> Option<Object> {
             "__replace__" => Some(BuiltinFn {
                 name: "__replace__",
                 binds_instance: true,
-                call: Box::new(|args| namespace_replace(args, &[])),
-                call_kw: Some(Box::new(namespace_replace)),
+                call: crate::plain_args::call("__replace__", |args| namespace_replace(args, &[])),
+                call_kw: Some(crate::plain_args::call_kw("__replace__", namespace_replace)),
             }),
             _ => None,
         },
@@ -1391,8 +1622,21 @@ fn iter_setstate(args: &[Object]) -> Result<Object, RuntimeError> {
         PyIterator::DictKeys { dict, index, .. } => {
             *index = clamp(dict.as_ref().map_or(0, |d| d.borrow().len()));
         }
-        PyIterator::Reversed { index, .. } => {
-            *index = state.clamp(-1, i128::from(i64::MAX)) as i64;
+        PyIterator::Reversed { items, index, .. } => {
+            *index = state.clamp(-1, items.borrow().len() as i128 - 1) as i64;
+        }
+        PyIterator::Early { src, at, .. } => {
+            // (`state` is the index of the next item, `at` what it leaves
+            // before the cursor.)
+            let left = |n: usize| (state + 1).clamp(0, n as i128) as usize;
+            *at = match &*src {
+                Object::FrozenSet(s) => clamp(s.len()),
+                Object::Str(s) => {
+                    let n = left(SharedStr::char_count(s));
+                    crate::object::str_byte_offset(s, n).unwrap_or(s.len())
+                }
+                src => left(src.len().unwrap_or(0)),
+            };
         }
         // Range iterators keep a moving `current` instead of an index, so
         // repositioning advances `current` by `state` elements (clamped to
@@ -1505,8 +1749,8 @@ fn seq_getitem(args: &[Object]) -> Result<Object, RuntimeError> {
         .ok_or_else(|| type_error("__getitem__() takes exactly one argument (0 given)"))?;
     let as_seq = |v: &Object| -> Vec<Object> {
         match v {
-            Object::List(items) => items.borrow().clone(),
-            Object::Tuple(items) => items.to_vec(),
+            Object::List(items) => crate::object::cloned_vec(&items.borrow()),
+            Object::Tuple(items) => crate::object::cloned_vec(items),
             Object::Str(s) => s.chars().map(|c| Object::from_str(c.to_string())).collect(),
             Object::Bytes(b) => b.iter().map(|x| Object::Int(i64::from(*x))).collect(),
             Object::ByteArray(b) => b
@@ -1518,31 +1762,19 @@ fn seq_getitem(args: &[Object]) -> Result<Object, RuntimeError> {
         }
     };
     match index {
-        Object::Slice(s) => {
-            let seq = as_seq(recv);
-            let sliced = crate::slice_seq(&seq, s)?;
+        // (From the receiver's own items, its bounds made ints first: an
+        // `__index__` may run code.)
+        Object::Slice(sl) => {
+            let sl = &*crate::slice_of_ints(sl)?;
             Ok(match recv {
-                Object::Str(_) => {
-                    Object::from_str(sliced.iter().map(Object::to_str).collect::<String>())
+                Object::Str(text) => crate::str_subscript_slice(text, sl)?,
+                Object::Tuple(items) => Object::new_tuple(crate::slice_seq(items, sl)?),
+                Object::Bytes(b) => Object::new_bytes(crate::slice_seq(&b[..], sl)?),
+                Object::ByteArray(b) => {
+                    Object::new_bytearray(crate::slice_seq(&b.borrow()[..], sl)?)
                 }
-                Object::Tuple(_) => Object::new_tuple(sliced),
-                Object::Bytes(_) => {
-                    let bytes: Vec<u8> = sliced
-                        .iter()
-                        .filter_map(|o| o.as_i64())
-                        .map(|i| i as u8)
-                        .collect();
-                    Object::new_bytes(bytes)
-                }
-                Object::ByteArray(_) => {
-                    let bytes: Vec<u8> = sliced
-                        .iter()
-                        .filter_map(|o| o.as_i64())
-                        .map(|i| i as u8)
-                        .collect();
-                    Object::new_bytearray(bytes)
-                }
-                _ => Object::new_list(sliced),
+                Object::List(items) => Object::new_list(crate::slice_seq(&items.borrow(), sl)?),
+                _ => Object::new_list(Vec::new()),
             })
         }
         _ => {
@@ -1550,10 +1782,18 @@ fn seq_getitem(args: &[Object]) -> Result<Object, RuntimeError> {
             // wording ('abc'.__getitem__('def') — "string indices must be
             // integers, not 'str'", CPython unicode_subscript); a real
             // `__index__` that raises propagates its own error.
+            // (An int past a machine word indexes nothing: CPython's
+            // `IndexError`, where the coercion's overflow would say
+            // `OverflowError`.)
+            if matches!(index, Object::Long(_)) {
+                return Err(crate::error::index_error(
+                    "cannot fit 'int' into an index-sized integer",
+                ));
+            }
             let i = match try_coerce_index_i64(index) {
                 Some(res) => res?,
                 None => {
-                    let t = index.type_name();
+                    let t = index.type_name_owned();
                     return Err(type_error(match recv {
                         Object::Str(_) | Object::WStr(_) => {
                             format!("string indices must be integers, not '{t}'")
@@ -1574,6 +1814,45 @@ fn seq_getitem(args: &[Object]) -> Result<Object, RuntimeError> {
                     }));
                 }
             };
+            // The item itself, where the copy below made the whole
+            // sequence an item list first (a string's every character a
+            // string of its own: 4,749 instructions a call for a short
+            // string against CPython's 890, and linear in its length).
+            match recv {
+                Object::Str(text) => {
+                    let ch = if i >= 0 {
+                        crate::object::str_item_at(text, i as usize)
+                    } else {
+                        let n = crate::object::str_char_len(text);
+                        let idx = crate::normalize_index_msg(i, n, "string index out of range")?;
+                        crate::object::str_item_at(text, idx)
+                    };
+                    return ch
+                        .ok_or_else(|| crate::error::index_error("string index out of range"));
+                }
+                Object::List(items) => {
+                    let items = items.borrow();
+                    let idx =
+                        crate::normalize_index_msg(i, items.len(), "list index out of range")?;
+                    return Ok(items[idx].clone());
+                }
+                Object::Tuple(items) => {
+                    let idx =
+                        crate::normalize_index_msg(i, items.len(), "tuple index out of range")?;
+                    return Ok(items[idx].clone());
+                }
+                Object::Bytes(b) => {
+                    let idx = crate::normalize_index_msg(i, b.len(), "index out of range")?;
+                    return Ok(Object::Int(i64::from(b[idx])));
+                }
+                Object::ByteArray(b) => {
+                    let b = b.borrow();
+                    let idx =
+                        crate::normalize_index_msg(i, b.len(), "bytearray index out of range")?;
+                    return Ok(Object::Int(i64::from(b[idx])));
+                }
+                _ => {}
+            }
             let seq = as_seq(recv);
             // Match CPython's per-type `IndexError` text (`sq_item` wrappers);
             // `bytes` (and any fallback) stays bare `"index out of range"`.
@@ -1603,10 +1882,35 @@ fn obj_contains(args: &[Object]) -> Result<Object, RuntimeError> {
     let recv = args
         .first()
         .ok_or_else(|| type_error("__contains__() missing self"))?;
-    let item = args
-        .get(1)
-        .ok_or_else(|| type_error("__contains__() takes exactly one argument (0 given)"))?;
+    if args.len() != 2 {
+        // (CPython's two wordings: a `METH_O` method's and a slot wrapper's.)
+        let given = args.len() - 1;
+        return Err(type_error(match recv {
+            Object::Set(_) | Object::FrozenSet(_) | Object::Dict(_) => format!(
+                "{}.__contains__() takes exactly one argument ({given} given)",
+                recv.type_name_owned()
+            ),
+            _ => format!("expected 1 argument, got {given}"),
+        }));
+    }
+    let item = &args[1];
+    // (A bound method's call, `frozenset(words).__contains__(w)`: the probe
+    // `x in s` takes when it runs no code, first.)
+    if let Some(found) = crate::Interpreter::leaf_contains_table(recv, item) {
+        return Ok(Object::Bool(found));
+    }
     Ok(Object::Bool(recv.contains(item)?))
+}
+
+/// `c.__contains__(x)`'s leaf half, for a bound method kept and called
+/// (`iskeyword = frozenset(kwlist).__contains__`, a `seen.__contains__`
+/// handed to `filter`): the probe `x in c` takes when it runs no code.
+/// Anything else declines to the full call.
+pub(crate) fn contains_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv, item] = args else {
+        return None;
+    };
+    crate::Interpreter::leaf_contains_table(recv, item).map(|found| Ok(Object::Bool(found)))
 }
 
 /// `slice.indices(length)` → the `(start, stop, step)` triple a sequence
@@ -1619,6 +1923,24 @@ fn slice_indices_method(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(Object::Slice(s)) => s.clone(),
         _ => return Err(type_error("descriptor 'indices' requires a 'slice' object")),
     };
+    // Machine ints well inside the machine range (the usual slice): the
+    // same clamping at machine width.
+    const SMALL: std::ops::Range<i64> = -(1 << 62)..(1 << 62);
+    if let [_, Object::Int(length @ 0..)] = args {
+        let small = |o: &Object| match o {
+            Object::None => true,
+            Object::Int(v) => SMALL.contains(v),
+            _ => false,
+        };
+        if SMALL.contains(length) && small(&s.start) && small(&s.stop) && small(&s.step) {
+            let (start, stop, step, _) = crate::adjust_slice(*length, &s)?;
+            return Ok(Object::new_tuple(vec![
+                Object::Int(start),
+                Object::Int(stop),
+                Object::Int(step),
+            ]));
+        }
+    }
     // CPython's `_PySlice_GetLongIndices`: everything is arbitrary-
     // precision integer arithmetic — start/stop/step/length beyond
     // `sys.maxsize` clamp exactly, never overflow (issue #14794;
@@ -1702,7 +2024,7 @@ fn method(
     BuiltinFn {
         name,
         binds_instance: true,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }
 }
@@ -1718,7 +2040,7 @@ fn static_method(
     BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }
 }
@@ -1782,6 +2104,23 @@ enum NumSelf {
     Complex,
 }
 
+/// The value of an instance of a subclass of a built-in type, C's own
+/// objects over `float` and `complex` among them (`numpy.float64`).
+fn value_behind(o: &Object) -> Option<Object> {
+    match o {
+        Object::Foreign(s) => crate::foreign::number(s),
+        _ => o.native_value(),
+    }
+}
+
+/// `o`, or the number that it is when it is an object of C's own.
+fn number_of_c(o: Object) -> Object {
+    match &o {
+        Object::Foreign(s) => crate::foreign::number(s).unwrap_or(o),
+        _ => o,
+    }
+}
+
 /// Classify a numeric receiver (unwrapping a built-in subclass to its
 /// native payload). Non-numerics return `None`.
 fn num_self_of(o: &Object) -> Option<NumSelf> {
@@ -1834,7 +2173,7 @@ fn num_binop_method(
             .ok_or_else(|| type_error(format!("unbound method {nm}() needs an argument")))?;
         // CPython's `wrap_binaryfunc` -> `check_num_args(args, 1)`.
         let o = match (args.get(1), args.len()) {
-            (Some(o), 2) => o.clone(),
+            (Some(o), 2) => number_of_c(o.clone()),
             _ => {
                 return Err(type_error(format!(
                     "expected 1 argument, got {}",
@@ -1845,6 +2184,7 @@ fn num_binop_method(
         if !num_accepts(kind, &o) {
             return Ok(crate::vm_singletons::not_implemented());
         }
+        let s = number_of_c(s);
         let (l, r) = if reflected { (&o, &s) } else { (&s, &o) };
         crate::binary_op(l, r, op)
     })
@@ -1859,7 +2199,7 @@ fn num_cmp_method(nm: &'static str, kind: NumSelf, which: CmpDun) -> BuiltinFn {
             .ok_or_else(|| type_error(format!("unbound method {nm}() needs an argument")))?;
         // CPython's `richcmp_*` wrappers -> `check_num_args(args, 1)`.
         let o = match (args.get(1), args.len()) {
-            (Some(o), 2) => o.clone(),
+            (Some(o), 2) => number_of_c(o.clone()),
             _ => {
                 return Err(type_error(format!(
                     "expected 1 argument, got {}",
@@ -1875,6 +2215,7 @@ fn num_cmp_method(nm: &'static str, kind: NumSelf, which: CmpDun) -> BuiltinFn {
         if !num_accepts(kind, &o) {
             return Ok(crate::vm_singletons::not_implemented());
         }
+        let s = number_of_c(s);
         let result = match which {
             CmpDun::Eq => s.eq_value(&o),
             CmpDun::Ne => !s.eq_value(&o),
@@ -1903,7 +2244,7 @@ fn num_unary_method(nm: &'static str, op: weavepy_compiler::UnaryKind) -> Builti
             .ok_or_else(|| type_error(format!("unbound method {nm}() needs an argument")))?;
         // Subclass instances apply the base type's op to their native
         // payload (CPython's inherited slot ignores the subclass).
-        let s = s.native_value().unwrap_or(s);
+        let s = value_behind(&s).unwrap_or(s);
         crate::unary_op(&s, op)
     })
 }
@@ -1911,12 +2252,13 @@ fn num_unary_method(nm: &'static str, op: weavepy_compiler::UnaryKind) -> Builti
 /// `(value).__getnewargs__()` for the built-in numerics: `complex`
 /// reconstructs from `(real, imag)`, the rest from `(value,)`.
 fn num_getnewargs(self_o: &Object) -> Object {
-    let native = self_o.native_value();
+    let native = value_behind(self_o);
     let v = native.as_ref().unwrap_or(self_o);
     match v {
         Object::Complex(c) => {
             Object::new_tuple_array([Object::Float(c.real), Object::Float(c.imag)])
         }
+        Object::Bool(b) => Object::new_tuple_array([Object::Int(i64::from(*b))]),
         other => Object::new_tuple_array([other.clone()]),
     }
 }
@@ -1950,7 +2292,7 @@ pub(crate) fn numeric_dunder(self_repr: &Object, name: &str) -> Option<BuiltinFn
             // `wrap_ternaryfunc`: one or two arguments
             // (test_descr.test_pow_wrapper_error_messages).
             let o = match (args.get(1), args.len()) {
-                (Some(o), 2 | 3) => o.clone(),
+                (Some(o), 2 | 3) => number_of_c(o.clone()),
                 _ => {
                     return Err(type_error(format!(
                         "expected 1 or 2 arguments, got {}",
@@ -1961,6 +2303,7 @@ pub(crate) fn numeric_dunder(self_repr: &Object, name: &str) -> Option<BuiltinFn
             if !num_accepts(kind, &o) {
                 return Ok(crate::vm_singletons::not_implemented());
             }
+            let s = number_of_c(s);
             match args.get(2) {
                 Some(m) if !matches!(m, Object::None) => b_pow(&[s, o, m.clone()]),
                 _ => crate::binary_op(&s, &o, B::Pow),
@@ -1972,7 +2315,7 @@ pub(crate) fn numeric_dunder(self_repr: &Object, name: &str) -> Option<BuiltinFn
                 .cloned()
                 .ok_or_else(|| type_error("unbound method __rpow__() needs an argument"))?;
             let o = match (args.get(1), args.len()) {
-                (Some(o), 2 | 3) => o.clone(),
+                (Some(o), 2 | 3) => number_of_c(o.clone()),
                 _ => {
                     return Err(type_error(format!(
                         "expected 1 or 2 arguments, got {}",
@@ -1983,6 +2326,7 @@ pub(crate) fn numeric_dunder(self_repr: &Object, name: &str) -> Option<BuiltinFn
             if !num_accepts(kind, &o) {
                 return Ok(crate::vm_singletons::not_implemented());
             }
+            let s = number_of_c(s);
             match args.get(2) {
                 Some(m) if !matches!(m, Object::None) => b_pow(&[o, s, m.clone()]),
                 _ => crate::binary_op(&o, &s, B::Pow),
@@ -2028,7 +2372,7 @@ pub(crate) fn numeric_dunder(self_repr: &Object, name: &str) -> Option<BuiltinFn
         }
         "__divmod__" if not_complex => method("__divmod__", move |args| {
             let (a, b) = match args {
-                [a, b] => (a.clone(), b.clone()),
+                [a, b] => (number_of_c(a.clone()), number_of_c(b.clone())),
                 _ => return Err(type_error("__divmod__ expected 2 arguments")),
             };
             if !num_accepts(kind, &b) {
@@ -2038,7 +2382,7 @@ pub(crate) fn numeric_dunder(self_repr: &Object, name: &str) -> Option<BuiltinFn
         }),
         "__rdivmod__" if not_complex => method("__rdivmod__", move |args| {
             let (a, b) = match args {
-                [a, b] => (a.clone(), b.clone()),
+                [a, b] => (number_of_c(a.clone()), number_of_c(b.clone())),
                 _ => return Err(type_error("__rdivmod__ expected 2 arguments")),
             };
             if !num_accepts(kind, &b) {
@@ -2049,14 +2393,14 @@ pub(crate) fn numeric_dunder(self_repr: &Object, name: &str) -> Option<BuiltinFn
         "__invert__" if matches!(kind, NumSelf::Int) => num_unary_method("__invert__", U::Invert),
         "__bool__" => method("__bool__", |args| {
             let v = args.first().cloned().unwrap_or(Object::None);
-            let v = v.native_value().unwrap_or(v);
+            let v = value_behind(&v).unwrap_or(v);
             Ok(Object::Bool(v.is_truthy()))
         }),
         "__abs__" => method("__abs__", |args| {
             let v = args.first().cloned().unwrap_or(Object::None);
             // Unwrap a builtin-subclass receiver to its native payload
             // (`abs(IntSubclass(0))` routes here via the type-dict slot).
-            let v = v.native_value().unwrap_or(v);
+            let v = value_behind(&v).unwrap_or(v);
             b_abs(std::slice::from_ref(&v))
         }),
         "__eq__" => num_cmp_method("__eq__", kind, CmpDun::Eq),
@@ -2077,7 +2421,7 @@ pub(crate) fn numeric_dunder(self_repr: &Object, name: &str) -> Option<BuiltinFn
                 Some(other) => {
                     return Err(type_error(format!(
                         "__format__() argument 1 must be str, not {}",
-                        other.type_name()
+                        other.type_name_owned()
                     )))
                 }
                 None => String::new(),
@@ -2090,7 +2434,7 @@ pub(crate) fn numeric_dunder(self_repr: &Object, name: &str) -> Option<BuiltinFn
             }
             // A non-empty spec formats the native payload — e.g.
             // `int.__format__(member, 'd')` is `'3'`, never the repr.
-            let value = value.native_value().unwrap_or(value);
+            let value = value_behind(&value).unwrap_or(value);
             crate::format_via_spec(&value, &spec).map(Object::from_str)
         }),
         // Exposing the numeric `__hash__` puts it in the type's MRO so a
@@ -2175,8 +2519,10 @@ fn method_kw(
     BuiltinFn {
         name,
         binds_instance: true,
-        call: Box::new(move |args| positional(args, &[])),
-        call_kw: Some(Box::new(move |args, kwargs| body(args, kwargs))),
+        call: crate::plain_args::call(name, move |args| positional(args, &[])),
+        call_kw: Some(crate::plain_args::call_kw(name, move |args, kwargs| {
+            body(args, kwargs)
+        })),
     }
 }
 
@@ -2201,6 +2547,83 @@ fn arg_or_kw<'a>(
 /// `float.fromhex`, `bytes.maketrans`). Returns an unbound builtin
 /// so the call site supplies the arguments unchanged.
 pub fn builtin_classmethod(type_name: &str, attr: &str) -> Option<Object> {
+    // `int.from_bytes` is read on every `int.from_bytes(data)` call: one
+    // builtin per thread, registered with a leaf half (see
+    // `int_from_bytes_fast`), rather than a fresh one each read.
+    if (type_name, attr) == ("int", "from_bytes") {
+        thread_local! {
+            static FROM_BYTES: crate::gil::ReleaseUnderGil<Object> = crate::gil::ReleaseUnderGil::new({
+                let mut f = method_kw("from_bytes", int_from_bytes_method);
+                f.binds_instance = false;
+                let b = Rc::new(f);
+                crate::leaf_builtins::register_fast(&b, int_from_bytes_fast);
+                crate::leaf_builtins::register_fast_kw(
+                    &b,
+                    &["bytes", "?byteorder", "*signed"],
+                    int_from_bytes_kw_fast,
+                );
+                Object::Builtin(b)
+            });
+        }
+        if let Ok(f) = FROM_BYTES.try_with(|f| Object::clone(f)) {
+            return Some(f);
+        }
+    }
+    builtin_classmethod_fresh(type_name, attr)
+}
+
+/// `int.from_bytes(data[, byteorder])` of a `bytes` or `bytearray` with a
+/// `str` byte order: the full body, which then runs no code. `None`
+/// for any other shape (an iterable's or buffer's items, keywords).
+fn int_from_bytes_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let rest = match args {
+        [Object::Type(_), rest @ ..] => rest,
+        _ => args,
+    };
+    match rest {
+        [Object::Bytes(_) | Object::ByteArray(_)]
+        | [Object::Bytes(_) | Object::ByteArray(_), Object::Str(_)] => {
+            Some(int_from_bytes_method(args, &[]))
+        }
+        _ => None,
+    }
+}
+
+/// `int.from_bytes(bytes, byteorder='big', *, signed=False)`'s keyword
+/// half: `bytes` or `bytearray` data, a `str` order and a `bool` or `int`
+/// flag, each taking its default where the call left it out.
+pub(crate) fn int_from_bytes_kw_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    // (A subclass's result goes through `cls(result)`: the full body's.)
+    let (cls, rest) = match args {
+        [c @ Object::Type(t), rest @ ..] if Rc::ptr_eq(t, &builtin_types().int_) => (Some(c), rest),
+        [Object::Type(_), ..] => return None,
+        _ => (None, args),
+    };
+    let [data @ (Object::Bytes(_) | Object::ByteArray(_)), order, signed] = rest else {
+        return None;
+    };
+    let order = match order {
+        Object::Unbound => Object::from_static("big"),
+        Object::Str(_) => order.clone(),
+        _ => return None,
+    };
+    let signed = match signed {
+        Object::Unbound => Object::Bool(false),
+        Object::Bool(_) | Object::Int(_) => signed.clone(),
+        _ => return None,
+    };
+    let mut full = [const { Object::None }; 4];
+    let offset = usize::from(cls.is_some());
+    if let Some(c) = cls {
+        full[0] = c.clone();
+    }
+    full[offset] = data.clone();
+    full[offset + 1] = order;
+    full[offset + 2] = signed;
+    Some(int_from_bytes_body(&full[..offset + 3], &[], offset))
+}
+
+fn builtin_classmethod_fresh(type_name: &str, attr: &str) -> Option<Object> {
     let f = match (type_name, attr) {
         ("str", "maketrans") => Some(method("maketrans", str_maketrans)),
         ("bytes", "fromhex") | ("bytearray", "fromhex") => Some(method("fromhex", bytes_fromhex)),
@@ -2348,7 +2771,7 @@ fn slot_repr(args: &[Object]) -> Result<Object, RuntimeError> {
             ))
         }
     };
-    let native = o.native_value();
+    let native = value_behind(o);
     // CPython's `bytearray_repr` spells the *receiver's* type name
     // (`_PyType_Name(Py_TYPE(self))`), so a bytearray subclass renders
     // as `ByteArraySubclass(b'…')` even without a custom `__repr__`.
@@ -2376,7 +2799,24 @@ fn slot_repr(args: &[Object]) -> Result<Object, RuntimeError> {
             return Ok(Object::from_str(rendered));
         }
     }
-    Ok(Object::from_str(native.as_ref().unwrap_or(o).repr()))
+    let target = native.as_ref().unwrap_or(o);
+    // A container's items render through the interpreter, so an item's
+    // `__repr__` that raises propagates (`dict.__repr__(d)` of a dict
+    // subclass's instance holding one, as `defaultdict.__repr__` calls
+    // it), where the plain rendering wrote `<X object>` in its place.
+    if matches!(
+        target,
+        Object::Dict(_)
+            | Object::List(_)
+            | Object::Tuple(_)
+            | Object::Set(_)
+            | Object::FrozenSet(_)
+    ) {
+        if let Ok(interp) = reentrant_interp() {
+            return interp.repr_object(target).map(Object::from_str);
+        }
+    }
+    Ok(Object::from_str(target.repr()))
 }
 
 /// `object.__repr__(self)` (CPython `object_repr`): `<module.qualname
@@ -2471,7 +2911,7 @@ fn slot_format(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "__format__() argument 1 must be str, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -2541,9 +2981,9 @@ pub fn builtin_type_dunder(base_name: &str, name: &str) -> Option<Object> {
     // `Enum.__format__`, which only works when `int.__format__` is one
     // stable object rather than a fresh wrapper per access.
     thread_local! {
-        static DUNDER_CACHE: std::cell::RefCell<
+        static DUNDER_CACHE: crate::gil::ReleaseUnderGil<std::cell::RefCell<
             std::collections::HashMap<String, Option<Object>>,
-        > = std::cell::RefCell::new(std::collections::HashMap::new());
+        >> = crate::gil::ReleaseUnderGil::new(std::cell::RefCell::new(std::collections::HashMap::new()));
     }
     let key = format!("{base_name}.{name}");
     if let Some(hit) = DUNDER_CACHE.with(|c| c.borrow().get(&key).cloned()) {
@@ -2693,7 +3133,7 @@ fn str_slot_str(args: &[Object]) -> Result<Object, RuntimeError> {
             Some(n @ (Object::Str(_) | Object::WStr(_))) => Ok(n),
             _ => Err(type_error(format!(
                 "descriptor '__str__' requires a 'str' object but received a '{}'",
-                o.type_name()
+                o.type_name_owned()
             ))),
         },
     }
@@ -2747,14 +3187,14 @@ fn slot_sizeof(args: &[Object]) -> Result<Object, RuntimeError> {
         Object::Int(_) | Object::Long(_) | Object::Bool(_) => {
             let bits = o.as_bigint().expect("int-like").bits();
             let ndigits = (bits.max(1)).div_ceil(30) as i64;
-            28 + 4 * ndigits
+            24 + 4 * ndigits
         }
         Object::Instance(inst) => {
             if let Some(native) = inst.native.get() {
                 if native.is_int_like() {
                     let bits = native.as_bigint().expect("int-like").bits();
                     let ndigits = (bits.max(1)).div_ceil(30) as i64;
-                    return Ok(Object::Int(28 + 4 * ndigits));
+                    return Ok(Object::Int(24 + 4 * ndigits));
                 }
             }
             16 + 8 * inst.attr_count() as i64
@@ -2817,7 +3257,7 @@ fn slot_getstate(args: &[Object]) -> Result<Object, RuntimeError> {
             }
             return Ok(Object::new_tuple_array([
                 dict_state,
-                Object::Dict(Rc::new(RefCell::new(slot_dict))),
+                crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(slot_dict)))),
             ]));
         }
         return Ok(dict_state);
@@ -2827,13 +3267,41 @@ fn slot_getstate(args: &[Object]) -> Result<Object, RuntimeError> {
 
 // ---------- free builtins ----------
 
+/// The receiver of a method that takes no arguments (`float.hex()`),
+/// rejecting any extra argument as CPython does.
+fn self_only<'a>(args: &'a [Object], qual: &str) -> Result<&'a Object, RuntimeError> {
+    match args {
+        [v] => Ok(v),
+        [] => Err(type_error(format!(
+            "unbound method {qual}() needs an argument"
+        ))),
+        _ => Err(type_error(format!(
+            "{qual}() takes no arguments ({} given)",
+            args.len() - 1
+        ))),
+    }
+}
+
 fn one<'a>(args: &'a [Object], name: &str) -> Result<&'a Object, RuntimeError> {
     args.first()
         .ok_or_else(|| type_error(format!("{name}() takes 1 argument (0 given)")))
 }
 
+/// The one argument of a builtin that takes exactly one (`abs`, `repr`,
+/// `ord`): any other count raises, as CPython's does ([`one`] took the
+/// first and ignored the rest, so `ord("a", 1)` answered 97).
+fn only<'a>(args: &'a [Object], name: &str) -> Result<&'a Object, RuntimeError> {
+    match args {
+        [v] => Ok(v),
+        _ => Err(type_error(format!(
+            "{name}() takes exactly one argument ({} given)",
+            args.len()
+        ))),
+    }
+}
+
 fn b_len(args: &[Object]) -> Result<Object, RuntimeError> {
-    let v = one(args, "len")?;
+    let v = only(args, "len")?;
     Ok(Object::Int(v.len()? as i64))
 }
 
@@ -2857,7 +3325,7 @@ pub(crate) fn coerce_index_i64(o: &Object) -> Result<i64, RuntimeError> {
     }
     Err(type_error(format!(
         "'{}' object cannot be interpreted as an integer",
-        o.type_name()
+        o.type_name_owned()
     )))
 }
 
@@ -2874,31 +3342,51 @@ pub(crate) fn coerce_index_object(o: &Object) -> Result<Object, RuntimeError> {
     if !matches!(o, Object::Instance(_) | Object::Foreign(_)) {
         return Err(type_error(format!(
             "'{}' object cannot be interpreted as an integer",
-            o.type_name()
+            o.type_name_owned()
         )));
     }
     let ptr = crate::vm_singletons::current_interpreter_ptr().ok_or_else(|| {
         type_error(format!(
             "'{}' object cannot be interpreted as an integer",
-            o.type_name()
+            o.type_name_owned()
         ))
     })?;
     // SAFETY: published by an enclosing VM frame still live on this thread.
     let interp = unsafe { &mut *ptr };
-    let Ok(method) = interp.load_attr_public(o, "__index__") else {
-        return Err(type_error(format!(
-            "'{}' object cannot be interpreted as an integer",
-            o.type_name()
-        )));
+    // (A plain instance's class's Python `__index__` through the class's
+    // cache, in place when a pure leaf, as `try_coerce_index_i64` calls it.)
+    let direct = match o {
+        Object::Instance(inst) if inst.native.get().is_none() => {
+            crate::Interpreter::instance_dunder_function(
+                inst,
+                crate::types::AttrKey::vm(crate::types::vm_key::INDEX_FN),
+                "__index__",
+            )
+        }
+        _ => None,
     };
-    let globals = interp.builtins_dict();
-    let r = interp.call_object_with_globals(&method, &[], &[], &globals)?;
+    let r = match direct {
+        Some(f) => match interp.call_pure_leaf_with(&f, Some(o), &[]) {
+            Some(r) => r,
+            None => interp.call_dunder_function(f, std::slice::from_ref(o))?,
+        },
+        None => {
+            let Ok(method) = interp.load_attr_public(o, "__index__") else {
+                return Err(type_error(format!(
+                    "'{}' object cannot be interpreted as an integer",
+                    o.type_name_owned()
+                )));
+            };
+            let globals = interp.builtins_dict();
+            interp.call_object_with_globals(&method, &[], &[], &globals)?
+        }
+    };
     match r {
         Object::Int(_) | Object::Long(_) => Ok(r),
         Object::Bool(b) => Ok(Object::Int(i64::from(b))),
         other => Err(type_error(format!(
             "__index__ returned non-int (type {})",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -2932,12 +3420,35 @@ pub(crate) fn try_coerce_index_i64(o: &Object) -> Option<Result<i64, RuntimeErro
     // SAFETY: the pointer was published by an enclosing VM frame still live on
     // this thread; the GIL keeps the access exclusive.
     let interp = unsafe { &mut *ptr };
-    let Ok(method) = interp.load_attr_public(o, "__index__") else {
-        return None;
+    // A plain instance's class's Python `__index__`, found through the
+    // class's cache (CPython looks the special method up on the type), and
+    // evaluated in place when a pure leaf.
+    let direct = match o {
+        Object::Instance(inst) if inst.native.get().is_none() => {
+            crate::Interpreter::instance_dunder_function(
+                inst,
+                crate::types::AttrKey::vm(crate::types::vm_key::INDEX_FN),
+                "__index__",
+            )
+        }
+        _ => None,
+    };
+    let method = match direct {
+        Some(_) => Object::None,
+        None => match interp.load_attr_public(o, "__index__") {
+            Ok(m) => m,
+            Err(_) => return None,
+        },
     };
     let globals = interp.builtins_dict();
     Some((|| {
-        let r = interp.call_object_with_globals(&method, &[], &[], &globals)?;
+        let r = match direct {
+            Some(f) => match interp.call_pure_leaf_with(&f, Some(o), &[]) {
+                Some(r) => r,
+                None => interp.call_dunder_function(f, std::slice::from_ref(o))?,
+            },
+            None => interp.call_object_with_globals(&method, &[], &[], &globals)?,
+        };
         if let Some(v) = r.as_i64() {
             return Ok(v);
         }
@@ -2950,7 +3461,7 @@ pub(crate) fn try_coerce_index_i64(o: &Object) -> Option<Result<i64, RuntimeErro
         }
         Err(type_error(format!(
             "__index__ returned non-int (type {})",
-            r.type_name()
+            r.type_name_owned()
         )))
     })())
 }
@@ -2986,7 +3497,18 @@ pub(crate) fn coerce_f64_opt(o: &Object) -> Result<Option<f64>, RuntimeError> {
                 let native = native.clone();
                 return coerce_f64_opt(&native);
             }
-            for dunder in ["__float__", "__index__"] {
+            for (key, dunder) in [
+                (crate::types::vm_key::FLOAT_FN, "__float__"),
+                (crate::types::vm_key::INDEX_FN, "__index__"),
+            ] {
+                // (A Python method, called directly: `math.sqrt(v)`.)
+                if let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() {
+                    // SAFETY: as below.
+                    let interp = unsafe { &mut *ptr };
+                    if let Some(r) = interp.py_unary_dunder(o, key, dunder) {
+                        return coerce_f64_opt(&r?);
+                    }
+                }
                 if let Some(method) = crate::instance_method(o, dunder) {
                     if let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() {
                         // SAFETY: published by an enclosing VM frame still live
@@ -3040,6 +3562,44 @@ fn coerce_index_bigint(o: &Object) -> Result<BigInt, RuntimeError> {
 }
 
 fn b_range(args: &[Object]) -> Result<Object, RuntimeError> {
+    // Machine-int bounds (`range(5)`, `range(i, n)`): no big ints.
+    let small = |o: &Object| match o {
+        Object::Int(i) => Some(i128::from(*i)),
+        _ => None,
+    };
+    let plain = match args {
+        [b] => small(b).map(|b| (0, b, 1)),
+        [a, b] => small(a).zip(small(b)).map(|(a, b)| (a, b, 1)),
+        [a, b, c] => match (small(a), small(b), small(c)) {
+            (Some(a), Some(b), Some(c)) if c != 0 => Some((a, b, c)),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some((a, b, c)) = plain {
+        return Ok(Object::Range(Rc::new(Range::new(a, b, c))));
+    }
+    // Bounds with `__index__` (each called once, in order), which most
+    // often answer machine ints: no big ints for those either.
+    if (1..=3).contains(&args.len())
+        && args
+            .iter()
+            .any(|a| matches!(a, Object::Instance(_) | Object::Foreign(_)))
+    {
+        let mut ints = Vec::with_capacity(args.len());
+        for a in args {
+            ints.push(match a {
+                Object::Instance(_) | Object::Foreign(_) => match a.as_i64() {
+                    Some(v) => Object::Int(v),
+                    None => coerce_index_object(a)?,
+                },
+                Object::Int(_) | Object::Long(_) | Object::Bool(_) => a.clone(),
+                // (Raises here, before a later bound's `__index__` runs.)
+                other => Object::Int(coerce_index_i64(other)?),
+            });
+        }
+        return b_range(&ints);
+    }
     let to_int = coerce_index_bigint;
     let (start, stop, step) = match args.len() {
         1 => (BigInt::from(0), to_int(&args[0])?, BigInt::from(1)),
@@ -3113,6 +3673,12 @@ fn b_str(args: &[Object]) -> Result<Object, RuntimeError> {
     }
     if let Object::Long(b) = &args[0] {
         long_str_limit_check(b)?;
+        // (Its digits are ASCII: no bridging scan.)
+        if args.len() == 1 {
+            return Ok(Object::Str(SharedStr::from_ascii(
+                &crate::object::bigint_decimal(b),
+            )));
+        }
     }
     // `str(object, encoding[, errors])` decodes a bytes-like object,
     // equivalent to `object.decode(encoding, errors)`. CPython's
@@ -3130,7 +3696,7 @@ fn b_str(args: &[Object]) -> Result<Object, RuntimeError> {
             other => {
                 return Err(type_error(format!(
                     "str() argument 'encoding' must be str, not {}",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         };
@@ -3140,18 +3706,22 @@ fn b_str(args: &[Object]) -> Result<Object, RuntimeError> {
             Some(other) => {
                 return Err(type_error(format!(
                     "str() argument 'errors' must be str, not {}",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         };
         // Any buffer decodes (`str(memoryview(b'…'), 'utf-8')`,
         // test_str.test_constructor).
-        let data = match args[0].as_bytes_view() {
+        // (One contiguous run, as `PyObject_GetBuffer` with `PyBUF_SIMPLE`
+        // hands out, and a released view doesn't.)
+        let strided = matches!(&args[0], Object::MemoryView(mv)
+            if mv.released.get() || !mv.is_c_contiguous());
+        let data = match args[0].bytes_cow().filter(|_| !strided) {
             Some(v) => v,
             None => {
                 return Err(type_error(format!(
                     "decoding to str: need a bytes-like object, {} found",
-                    args[0].type_name()
+                    args[0].type_name_owned()
                 )));
             }
         };
@@ -3239,12 +3809,15 @@ fn b_str_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runt
 }
 
 fn b_repr(args: &[Object]) -> Result<Object, RuntimeError> {
-    let v = one(args, "repr")?;
+    let v = only(args, "repr")?;
     if let Some(text) = crate::object::native_scalar_repr(v) {
         return Ok(text);
     }
     if let Object::Long(b) = v {
         long_str_limit_check(b)?;
+        return Ok(Object::Str(SharedStr::from_ascii(
+            &crate::object::bigint_decimal(b),
+        )));
     }
     Ok(Object::from_str(v.repr()))
 }
@@ -3263,14 +3836,24 @@ fn b_format(args: &[Object]) -> Result<Object, RuntimeError> {
         .unwrap_or_else(|| Object::from_static(""));
     let spec_str = match &spec {
         Object::Str(s) => s.to_string(),
-        _ => return Err(type_error("format() spec must be a string")),
+        other => {
+            // (`_PyArg_BadArgument` names `None` itself.)
+            let name = if matches!(other, Object::None) {
+                "None".to_owned()
+            } else {
+                other.type_name_owned()
+            };
+            return Err(type_error(format!(
+                "format() argument 2 must be str, not {name}"
+            )));
+        }
     };
     let s = crate::format_via_spec(value, &spec_str)?;
     Ok(Object::from_str(s))
 }
 
 fn b_ascii(args: &[Object]) -> Result<Object, RuntimeError> {
-    let v = one(args, "ascii")?;
+    let v = only(args, "ascii")?;
     Ok(Object::from_str(crate::ascii_value(v)))
 }
 
@@ -3292,6 +3875,50 @@ pub fn construct_property(args: &[Object]) -> Result<Object, RuntimeError> {
     ));
     property_init_members(&prop, None, fget, fset, fdel, doc)?;
     Ok(Object::Property(prop))
+}
+
+/// `property(fget, fset, fdel, doc)` where building it runs no code: the
+/// getter a plain function (or `None`), whose docstring is read as
+/// [`property_init_members`] reads it. `None` for anything else.
+pub(crate) fn property_pure(_cls: &Rc<crate::TypeObject>, args: &[Object]) -> Option<Object> {
+    let (fget, rest) = args.split_first()?;
+    if rest.len() > 3 {
+        return None;
+    }
+    let harvested = match (rest.get(2), fget) {
+        (Some(d), _) if !matches!(d, Object::None) => None,
+        (_, Object::None) => None,
+        (_, Object::Function(f)) => match f.slot("__doc__") {
+            Some(d) => Some(d),
+            None => code_docstring(&f.code()),
+        },
+        _ => return None,
+    };
+    let harvested = harvested.filter(|d| !matches!(d, Object::None));
+    let given = |i: usize| rest.get(i).cloned().unwrap_or(Object::None);
+    let getter_doc = harvested.is_some();
+    let prop = crate::object::PyProperty::new(
+        fget.clone(),
+        given(0),
+        given(1),
+        harvested.unwrap_or_else(|| given(2)),
+    );
+    prop.getter_doc.set(getter_doc);
+    Some(Object::Property(Rc::new(prop)))
+}
+
+/// `staticmethod(f)` or `classmethod(f)` of a plain function.
+pub(crate) fn method_wrapper_pure(cls: &Rc<crate::TypeObject>, args: &[Object]) -> Option<Object> {
+    let [f @ Object::Function(_)] = args else {
+        return None;
+    };
+    let mw = MethodWrapper::new(f.clone());
+    let bt = crate::builtin_types::builtin_types();
+    Some(if Rc::ptr_eq(cls, &bt.staticmethod_) {
+        Object::StaticMethod(mw)
+    } else {
+        Object::ClassMethod(mw)
+    })
 }
 
 /// The `PyProperty` payload behind a receiver: the value itself for an
@@ -3642,15 +4269,15 @@ fn property_deleter(args: &[Object]) -> Result<Object, RuntimeError> {
 /// (`property.__get__` / `__set__` / `__delete__`), whose accessors are
 /// ordinary Python functions.
 /// `str(obj)` through the running interpreter (so user `__str__` /
-/// nested-exception rendering dispatches). `None` when no interpreter
-/// is live on this thread.
-pub(crate) fn str_reentrant(obj: &Object) -> Option<String> {
+/// nested-exception rendering dispatches), its error kept. `None` when no
+/// interpreter is live on this thread.
+pub(crate) fn str_reentrant_result(obj: &Object) -> Option<Result<String, RuntimeError>> {
     let ptr = crate::vm_singletons::current_interpreter_ptr()?;
     // SAFETY: the pointer was published by an enclosing VM frame still
     // live on this thread; the GIL keeps the access exclusive.
     let interp = unsafe { &mut *ptr };
     let globals = interp.builtins_dict();
-    interp.stringify_public(obj, &globals).ok()
+    Some(interp.stringify_public(obj, &globals))
 }
 
 pub(crate) fn reentrant_call(callable: &Object, args: &[Object]) -> Result<Object, RuntimeError> {
@@ -3675,7 +4302,7 @@ pub(crate) fn call_annotate_value(annotate: Option<&Object>) -> Result<Object, R
             if !matches!(result, Object::Dict(_)) {
                 return Err(type_error(format!(
                     "__annotate__ returned non-dict of type '{}'",
-                    result.type_name()
+                    result.type_name_owned()
                 )));
             }
             Ok(result)
@@ -3842,7 +4469,7 @@ fn property_init_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Obje
 /// `property.__get__(self, obj, objtype=None)` — CPython's
 /// `property_descr_get`: class access (obj is None) returns the property
 /// itself; instance access invokes `fget`.
-fn property_dunder_get(args: &[Object]) -> Result<Object, RuntimeError> {
+pub(crate) fn property_dunder_get(args: &[Object]) -> Result<Object, RuntimeError> {
     match args.get(1) {
         Some(obj) if !matches!(obj, Object::None) => {
             let fget = match property_self(args, "__get__") {
@@ -3923,6 +4550,18 @@ pub(crate) fn wstr_attr_dict(obj: &Object) -> Option<Rc<RefCell<crate::object::D
     }
 }
 
+/// [`wstr_attr_dict`] when `name` is such a name, and `None` (with the
+/// object's dictionary left as it is laid out) for any other.
+pub(crate) fn wstr_name_dict(
+    name: &Object,
+    obj: &Object,
+) -> Option<Rc<RefCell<crate::object::DictData>>> {
+    match name {
+        Object::WStr(_) => wstr_attr_dict(obj),
+        _ => None,
+    }
+}
+
 pub(crate) fn wstr_attr_get(obj: &Object, name: &Object) -> Option<Object> {
     let d = wstr_attr_dict(obj)?;
     let hit = d.borrow().get(&DictKey(name.clone())).cloned();
@@ -3940,7 +4579,7 @@ fn b_getattr(args: &[Object]) -> Result<Object, RuntimeError> {
         None => {
             return Err(type_error(format!(
                 "attribute name must be string, not '{}'",
-                args[1].type_name()
+                args[1].type_name_owned()
             )))
         }
     };
@@ -3955,7 +4594,7 @@ fn b_getattr(args: &[Object]) -> Result<Object, RuntimeError> {
             Some(d) => Ok(d),
             None => Err(crate::error::attribute_error(format!(
                 "'{}' object has no attribute '{}'",
-                args[0].type_name(),
+                args[0].type_name_owned(),
                 name
             ))),
         },
@@ -3973,11 +4612,11 @@ fn b_setattr(args: &[Object]) -> Result<Object, RuntimeError> {
         None => {
             return Err(type_error(format!(
                 "attribute name must be string, not '{}'",
-                args[1].type_name()
+                args[1].type_name_owned()
             )))
         }
     };
-    if let (Object::WStr(_), Some(d)) = (&args[1], wstr_attr_dict(&args[0])) {
+    if let Some(d) = wstr_name_dict(&args[1], &args[0]) {
         d.borrow_mut()
             .insert(DictKey(args[1].clone()), args[2].clone());
         return Ok(Object::None);
@@ -3997,11 +4636,11 @@ fn b_delattr(args: &[Object]) -> Result<Object, RuntimeError> {
         None => {
             return Err(type_error(format!(
                 "attribute name must be string, not '{}'",
-                args[1].type_name()
+                args[1].type_name_owned()
             )))
         }
     };
-    if let (Object::WStr(_), Some(d)) = (&args[1], wstr_attr_dict(&args[0])) {
+    if let Some(d) = wstr_name_dict(&args[1], &args[0]) {
         if d.borrow_mut()
             .shift_remove(&DictKey(args[1].clone()))
             .is_some()
@@ -4024,7 +4663,7 @@ fn b_hasattr(args: &[Object]) -> Result<Object, RuntimeError> {
         None => {
             return Err(type_error(format!(
                 "attribute name must be string, not '{}'",
-                args[1].type_name()
+                args[1].type_name_owned()
             )))
         }
     };
@@ -4049,7 +4688,7 @@ fn b_vars(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(Object::Type(t)) => Ok(Object::Dict(t.dict.clone())),
         Some(other) => Err(type_error(format!(
             "vars() argument must have __dict__, not '{}'",
-            other.type_name()
+            other.type_name_owned()
         ))),
         None => Err(type_error("vars() with no argument requires a frame")),
     }
@@ -4090,19 +4729,29 @@ pub(crate) fn object_is_callable(v: &Object) -> bool {
     if intrinsic {
         return true;
     }
-    // Instances are callable when their class exposes `__call__`.
+    // Instances are callable when their class exposes `__call__` (the
+    // class's memoized answer, kept under its attribute version).
     if let Object::Instance(inst) = v {
-        return inst.cls().lookup("__call__").is_some();
+        return inst.cls_raw().dunder(crate::types::Dunder::Call).present();
+    }
+    if let Object::Foreign(soul) = v {
+        return match crate::foreign::class(soul) {
+            Some(cls) => cls.dunder(crate::types::Dunder::Call).present(),
+            None => class_of(v).lookup("__call__").is_some(),
+        };
     }
     false
 }
 
 fn b_callable(args: &[Object]) -> Result<Object, RuntimeError> {
-    let v = one(args, "callable")?;
+    let v = only(args, "callable")?;
     Ok(Object::Bool(object_is_callable(v)))
 }
 
-fn b_object(_args: &[Object]) -> Result<Object, RuntimeError> {
+fn b_object(args: &[Object]) -> Result<Object, RuntimeError> {
+    if !args.is_empty() {
+        return Err(type_error("object() takes no arguments"));
+    }
     let cls = crate::builtin_types::builtin_types().object_.clone();
     let inst = crate::types::PyInstance::new(cls);
     Ok(Object::Instance(Rc::new(inst)))
@@ -4223,6 +4872,8 @@ fn attr_get(obj: &Object, name: &str) -> Option<Object> {
                 if let Some(v) = f.slot(name) {
                     return Some(v);
                 }
+            } else if crate::object::is_function_field(name) {
+                // (The function's own field, never `__dict__`'s.)
             } else if let Some(v) = f.attr_get(name) {
                 return Some(v);
             }
@@ -4240,7 +4891,7 @@ fn attr_get(obj: &Object, name: &str) -> Option<Object> {
                     if f.defaults.is_empty() {
                         Some(Object::None)
                     } else {
-                        Some(Object::new_tuple(f.defaults.to_vec()))
+                        Some(Object::tuple_from_slice(&f.defaults))
                     }
                 }
                 "__kwdefaults__" => {
@@ -4251,22 +4902,20 @@ fn attr_get(obj: &Object, name: &str) -> Option<Object> {
                         for (k, v) in &f.kw_defaults {
                             d.insert(crate::object::DictKey(Object::from_str(k)), v.clone());
                         }
-                        Some(Object::Dict(Rc::new(RefCell::new(d))))
+                        Some(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+                            d,
+                        )))))
                     }
                 }
-                "__closure__" => {
-                    if f.closure.is_empty() {
-                        Some(Object::None)
-                    } else {
-                        Some(Object::new_tuple(f.closure.to_vec()))
-                    }
-                }
+                "__closure__" => Some(f.closure.object().clone()),
                 _ => None,
             }
         }
         Object::Code(c) => code_synthetic_attr(c, name),
         Object::Builtin(b) => match name {
-            "__name__" | "__qualname__" => Some(Object::from_static(b.name)),
+            "__name__" | "__qualname__" => {
+                Some(Object::from_static(crate::builtin_display_name(b.name)))
+            }
             // Mirror the LOAD_ATTR fast path (`Vm::load_attr`): a native
             // module's functions report their module (`os.getpid.__module__
             // == "os"`), falling back to `"builtins"` for un-attributed
@@ -4290,7 +4939,7 @@ fn attr_get(obj: &Object, name: &str) -> Option<Object> {
                     let cls = class_of(&bm.receiver);
                     let mro: Vec<Rc<crate::types::TypeObject>> = cls.mro.borrow().clone();
                     let method_name = match &bm.function {
-                        Object::Builtin(b) => b.name,
+                        Object::Builtin(b) => crate::builtin_display_name(b.name),
                         _ => return None,
                     };
                     let key = DictKey(Object::from_static(method_name));
@@ -4305,7 +4954,9 @@ fn attr_get(obj: &Object, name: &str) -> Option<Object> {
             }
             "__name__" => match &bm.function {
                 Object::Function(f) => Some(Object::from_str(f.name.clone())),
-                Object::Builtin(b) => Some(Object::from_static(b.name)),
+                Object::Builtin(b) => {
+                    Some(Object::from_static(crate::builtin_display_name(b.name)))
+                }
                 _ => None,
             },
             "__code__" => match &bm.function {
@@ -4470,8 +5121,8 @@ fn code_method_kw(
         Object::Builtin(Rc::new(BuiltinFn {
             name,
             binds_instance: false,
-            call: Box::new(move |args| body(args, &[])),
-            call_kw: Some(Box::new(body)),
+            call: crate::plain_args::call(name, move |args| body(args, &[])),
+            call_kw: Some(crate::plain_args::call_kw(name, body)),
         })),
     )))
 }
@@ -4559,8 +5210,8 @@ pub(crate) fn code_dunder_replace_object() -> Object {
     Object::Builtin(Rc::new(BuiltinFn {
         name: "__replace__",
         binds_instance: false,
-        call: Box::new(|args| code_replace(args, &[])),
-        call_kw: Some(Box::new(code_replace)),
+        call: crate::plain_args::call("__replace__", |args| code_replace(args, &[])),
+        call_kw: Some(crate::plain_args::call_kw("__replace__", code_replace)),
     }))
 }
 
@@ -4810,7 +5461,7 @@ fn install_wire_code(nc: &mut weavepy_compiler::CodeObject, bytes: Vec<u8>) {
             nc.linetable = vec![first; instructions.len()].into();
             nc.coltable = Vec::new().into();
             nc.caches = weavepy_compiler::CacheTable::with_len(instructions.len());
-            nc.instructions = instructions;
+            nc.instructions = instructions.into();
             nc.exception_table = Vec::new();
             let w = nc.wire.get_or_insert_with(Default::default);
             w.co_code = Some(bytes);
@@ -4855,7 +5506,7 @@ pub(crate) fn code_type_call(
             Object::Int(_) => Err(value_error(format!("code: {field} must be non-negative"))),
             _ => Err(type_error(format!(
                 "code: {field} must be int, not {}",
-                o.type_name()
+                o.type_name_owned()
             ))),
         }
     }
@@ -4864,7 +5515,7 @@ pub(crate) fn code_type_call(
             Object::Bytes(b) => Ok(b.to_vec()),
             _ => Err(type_error(format!(
                 "code: {field} must be bytes, not {}",
-                o.type_name()
+                o.type_name_owned()
             ))),
         }
     }
@@ -4873,7 +5524,7 @@ pub(crate) fn code_type_call(
             Object::Str(s) => Ok(s.to_string()),
             _ => Err(type_error(format!(
                 "code: {field} must be str, not {}",
-                o.type_name()
+                o.type_name_owned()
             ))),
         }
     }
@@ -4882,7 +5533,7 @@ pub(crate) fn code_type_call(
             Object::Tuple(t) => t.iter().map(|it| want_str(it, field)).collect(),
             _ => Err(type_error(format!(
                 "code: {field} must be tuple, not {}",
-                o.type_name()
+                o.type_name_owned()
             ))),
         }
     }
@@ -4901,7 +5552,7 @@ pub(crate) fn code_type_call(
         other => {
             return Err(type_error(format!(
                 "code: constants must be tuple, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -4998,7 +5649,7 @@ pub(crate) fn code_type_call(
     ) {
         Some(decoded) => {
             nc.caches = weavepy_compiler::CacheTable::with_len(decoded.instructions.len());
-            nc.instructions = decoded.instructions;
+            nc.instructions = decoded.instructions.into();
             nc.linetable = decoded.linetable.into();
             nc.coltable = decoded.coltable.into();
             nc.exception_table = decoded.exception_table;
@@ -5189,7 +5840,7 @@ fn code_co_lines(args: &[Object]) -> Result<Object, RuntimeError> {
             });
     let lines: Vec<i32> = match pinned {
         Some(v) => v,
-        None => c.to_cpython().positions.iter().map(|p| p.lineno).collect(),
+        None => c.cpython_lines(),
     };
     let n = lines.len();
     let mut out = Vec::new();
@@ -5309,8 +5960,10 @@ thread_local! {
     /// repeated `f.__doc__` reads return the *same* `str` object (CPython
     /// stores the docstring once on the function; `update_wrapper` tests
     /// `assertIs(wrapper.__doc__, wrapped.__doc__)`).
-    static DOCSTRING_CACHE: std::cell::RefCell<std::collections::HashMap<usize, Object>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    /// (Released under the GIL at its thread's exit: it holds objects.)
+    static DOCSTRING_CACHE: crate::gil::ReleaseUnderGil<
+        std::cell::RefCell<std::collections::HashMap<usize, Object>>,
+    > = crate::gil::ReleaseUnderGil::new(std::cell::RefCell::new(std::collections::HashMap::new()));
 }
 
 /// Return a function code object's docstring: CPython 3.14's
@@ -5392,6 +6045,7 @@ fn attr_set(obj: &Object, name: &str, value: Object) -> Result<(), RuntimeError>
                 }
                 f.kwonly_memo.set(0);
                 crate::frame_jit::retire_code(f.code.replace(c));
+                crate::rare_events::note_func_edit();
                 f.names_kept.set(0);
             } else if crate::object::is_function_slot(name) {
                 f.set_slot(name, value);
@@ -5407,7 +6061,7 @@ fn attr_set(obj: &Object, name: &str, value: Object) -> Result<(), RuntimeError>
         Object::BoundMethod(_) => Err(crate::bound_method_readonly_error(name, false)),
         _ => Err(type_error(format!(
             "'{}' object has no attribute '{}'",
-            obj.type_name(),
+            obj.type_name_owned(),
             name
         ))),
     }
@@ -5512,9 +6166,33 @@ pub(crate) fn b_int_compat(args: &[Object]) -> Result<Object, RuntimeError> {
         }
         _ => Err(type_error(format!(
             "int() argument must be a string, a bytes-like object or a real number, not '{}'",
-            args[0].type_name()
+            args[0].type_name_owned()
         ))),
     }
+}
+
+/// `int(text)` of a `str`, base 10 (no code runs).
+pub(crate) fn int_from_text(text: &Object) -> Result<Object, RuntimeError> {
+    match text {
+        Object::Str(s) => parse_int_string(text, s, &[]),
+        _ => Err(type_error("int() argument must be a string".to_owned())),
+    }
+}
+
+/// Whether `int(text)` (or `float(text)` with `float`) raises `ValueError`
+/// whatever else it holds: ASCII text that is empty or has a character no
+/// spelling of a number takes. (Not every malformed one: `1-2` is left to
+/// the parser.)
+pub(crate) fn text_is_no_number(text: &str, float: bool) -> bool {
+    text.is_empty()
+        || (text.is_ascii()
+            && text.bytes().any(|b| match b {
+                b'0'..=b'9' | b'+' | b'-' | b'_' => false,
+                b'.' | b'e' | b'E' if float => false,
+                // (`inf`, `infinity` and `nan`, in either case.)
+                _ if float && b"infatyINFATY".contains(&b) => false,
+                _ => b.is_ascii_graphic(),
+            }))
 }
 
 /// Parse the text of an `int(x, base)` call. `original` is the *original*
@@ -5579,6 +6257,28 @@ fn parse_int_string(
             original.repr()
         ))
     };
+
+    // Plain hexadecimal digits and nothing else (a UUID's or a digest's
+    // text, base 16 given): the value straight from the digits, with no
+    // normalising pass, staging string or general radix parse.
+    if base == 16 {
+        if let Some(v) = int_from_plain_hex(raw.as_bytes()) {
+            return Ok(v);
+        }
+    }
+
+    // As plain: decimal digits past a machine int, a sign before them at
+    // most.
+    if base == 10 && raw.len() > 18 {
+        let (negative, digits) = match raw.as_bytes() {
+            [b'-', rest @ ..] => (true, rest),
+            [b'+', rest @ ..] => (false, rest),
+            all => (false, all),
+        };
+        if let Some(v) = int_from_plain_decimal(negative, digits) {
+            return Ok(v);
+        }
+    }
 
     // Normalise Unicode decimal digits / whitespace to ASCII, then strip the
     // surrounding whitespace CPython ignores.
@@ -5680,10 +6380,102 @@ fn parse_int_string(
     Ok(Object::int_from_bigint(big))
 }
 
+/// The int that one to 308 ASCII decimal digits and nothing else spell, its
+/// sign given. `None` for anything else.
+pub(crate) fn int_from_plain_decimal(negative: bool, digits: &[u8]) -> Option<Object> {
+    // (Nineteen digits fit in a word, and more of them in 64 bits each.)
+    const MOST: usize = 308;
+    const WORDS: usize = MOST.div_ceil(19);
+    if digits.is_empty() || digits.len() > MOST {
+        return None;
+    }
+    let mut words = [0u64; WORDS];
+    let mut len = 0;
+    // The first chunk is the short one, and the rest are of nineteen.
+    let (head, rest) = digits.split_at(digits.len() % 19);
+    for chunk in std::iter::once(head).chain(rest.chunks(19)) {
+        let mut carry = 0u64;
+        for &c in chunk {
+            let d = c.wrapping_sub(b'0');
+            if d > 9 {
+                return None;
+            }
+            carry = carry * 10 + u64::from(d);
+        }
+        for w in &mut words[..len] {
+            let wide = u128::from(*w) * 10_000_000_000_000_000_000 + u128::from(carry);
+            *w = wide as u64;
+            carry = (wide >> 64) as u64;
+        }
+        if carry != 0 {
+            words[len] = carry;
+            len += 1;
+        }
+    }
+    Some(crate::limbs::int_of(negative, &words[..len]))
+}
+
+/// The integer `digits` spell in base 16 when they are ASCII hex digits
+/// and nothing else (no sign, prefix, underscore or space; at least one
+/// digit, at most 128): `None` leaves anything else to the general
+/// parser.
+pub(crate) fn int_from_plain_hex(digits: &[u8]) -> Option<Object> {
+    const MAX: usize = 128;
+    if digits.is_empty() || digits.len() > MAX {
+        return None;
+    }
+    /// Each byte's hex digit value, `0xff` for a byte that isn't one.
+    const NIBBLE: [u8; 256] = {
+        let mut t = [0xffu8; 256];
+        let mut c = 0;
+        while c < 256 {
+            t[c] = match c as u8 {
+                b'0'..=b'9' => c as u8 - b'0',
+                b'a'..=b'f' => c as u8 - b'a' + 10,
+                b'A'..=b'F' => c as u8 - b'A' + 10,
+                _ => 0xff,
+            };
+            c += 1;
+        }
+        t
+    };
+    let nibble = |c: u8| -> Option<u8> {
+        let v = NIBBLE[usize::from(c)];
+        (v != 0xff).then_some(v)
+    };
+    if digits.len() <= 15 {
+        let mut v = 0i64;
+        for &c in digits {
+            v = (v << 4) | i64::from(nibble(c)?);
+        }
+        return Some(Object::Int(v));
+    }
+    // Sixteen digits a 64-bit limb, the least significant last.
+    let mut limbs = [0u64; MAX / 16];
+    let n = digits.len().div_ceil(16);
+    for (k, chunk) in digits.rchunks(16).enumerate() {
+        let mut v = 0u64;
+        for &c in chunk {
+            v = (v << 4) | u64::from(nibble(c)?);
+        }
+        limbs[k] = v;
+    }
+    if n == 1 || limbs[1..n].iter().all(|&l| l == 0) {
+        if let Ok(v) = i64::try_from(limbs[0]) {
+            return Some(Object::Int(v));
+        }
+    }
+    let n = limbs[..n]
+        .iter()
+        .rposition(|&l| l != 0)
+        .map_or(0, |k| k + 1);
+    Some(crate::limbs::int_of(false, &limbs[..n]))
+}
+
 // ---------- int methods (RFC 0019) ----------
 
 fn int_bit_length(args: &[Object]) -> Result<Object, RuntimeError> {
-    let v = one(args, "bit_length")?;
+    let v = self_only(args, "int.bit_length")?;
     match v {
         Object::Int(i) => {
             return Ok(Object::Int(i64::from(
@@ -5691,12 +6483,14 @@ fn int_bit_length(args: &[Object]) -> Result<Object, RuntimeError> {
             )))
         }
         Object::Bool(b) => return Ok(Object::Int(i64::from(*b))),
+        // (Read in place: no copy of the value to count its bits.)
+        Object::Long(n) => return Ok(Object::Int(n.bits() as i64)),
         _ => {}
     }
     let n = v.as_bigint().ok_or_else(|| {
         type_error(format!(
             "bit_length: '{}' object is not an integer",
-            v.type_name()
+            v.type_name_owned()
         ))
     })?;
     let bits = n.bits();
@@ -5704,44 +6498,58 @@ fn int_bit_length(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn int_bit_count(args: &[Object]) -> Result<Object, RuntimeError> {
-    let v = one(args, "bit_count")?;
+    let v = self_only(args, "int.bit_count")?;
     match v {
         Object::Int(i) => return Ok(Object::Int(i64::from(i.unsigned_abs().count_ones()))),
         Object::Bool(b) => return Ok(Object::Int(i64::from(*b))),
         _ => {}
     }
+    let count = |n: &BigInt| -> u64 {
+        // Python: the number of 1-bits in the absolute value, which is
+        // the magnitude's (read in place, a word at a time).
+        n.magnitude()
+            .iter_u64_digits()
+            .map(|d| u64::from(d.count_ones()))
+            .sum()
+    };
+    if let Object::Long(n) = v {
+        return Ok(Object::Int(count(n) as i64));
+    }
     let n = v.as_bigint().ok_or_else(|| {
         type_error(format!(
             "bit_count: '{}' object is not an integer",
-            v.type_name()
+            v.type_name_owned()
         ))
     })?;
-    // Python: number of 1-bits in the absolute value.
-    let abs = n.abs();
-    let (_, bytes) = abs.to_bytes_be();
-    let count: u32 = bytes.iter().map(|b| b.count_ones()).sum();
-    Ok(Object::Int(i64::from(count)))
+    Ok(Object::Int(count(&n) as i64))
 }
 
 fn int_conjugate(args: &[Object]) -> Result<Object, RuntimeError> {
-    let v = one(args, "conjugate")?;
-    Ok(v.clone())
+    // (`True.__index__()` is the `int`.)
+    Ok(match self_only(args, "int.conjugate")? {
+        Object::Bool(b) => Object::Int(i64::from(*b)),
+        v => v.clone(),
+    })
 }
 
 fn int_is_integer(args: &[Object]) -> Result<Object, RuntimeError> {
-    let _ = one(args, "is_integer")?;
+    let _ = self_only(args, "int.is_integer")?;
     Ok(Object::Bool(true))
 }
 
 fn int_as_integer_ratio(args: &[Object]) -> Result<Object, RuntimeError> {
-    let v = one(args, "as_integer_ratio")?;
+    let v = self_only(args, "int.as_integer_ratio")?;
+    // (A small int is its own numerator, with no big-integer round trip.)
+    if let Object::Int(i) = v {
+        return Ok(Object::new_tuple_array([Object::Int(*i), Object::Int(1)]));
+    }
     // The numerator is a *plain* int even when self is a bool or an int
     // subclass (CPython's long_as_integer_ratio calls _PyLong_Copy;
     // test_long asserts `type(True.as_integer_ratio()[0]) is int`).
     let n = v.as_bigint().ok_or_else(|| {
         type_error(format!(
             "as_integer_ratio: '{}' object is not an integer",
-            v.type_name()
+            v.type_name_owned()
         ))
     })?;
     Ok(Object::new_tuple_array([
@@ -5755,19 +6563,39 @@ fn int_as_integer_ratio(args: &[Object]) -> Result<Object, RuntimeError> {
 // keyword-only, so this must accept keywords (pandas' offsets / hypothesis
 // call `n.to_bytes(length, byteorder, signed=...)` by keyword).
 fn int_to_bytes(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+    // (`signed` is keyword-only.)
+    if args.len() > 3 {
+        return Err(type_error(format!(
+            "to_bytes() takes at most 2 positional arguments ({} given)",
+            args.len() - 1
+        )));
+    }
+    int_to_bytes_body(args, kwargs)
+}
+
+/// [`int_to_bytes`] past its arity check: a keyword half passes `signed`
+/// fourth.
+fn int_to_bytes_body(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
     let n_obj = args
         .first()
         .ok_or_else(|| type_error("to_bytes() requires self"))?;
-    // (A machine int converts only if its fast path below declines.)
-    let big = match n_obj {
-        Object::Int(_) => None,
-        other => Some(
-            other
-                .as_bigint()
-                .ok_or_else(|| type_error("to_bytes(): self is not an integer"))?,
-        ),
-    };
-    let length = match arg_or_kw(args, 1, kwargs, "length") {
+    // (Converted to a big integer only if the direct paths below
+    // decline.)
+    if !matches!(n_obj, Object::Int(_) | Object::Long(_) | Object::Bool(_))
+        && n_obj.as_bigint().is_none()
+    {
+        return Err(type_error("to_bytes(): self is not an integer"));
+    }
+    if !kwargs.is_empty() {
+        check_kw_names(
+            "to_bytes",
+            &["length", "byteorder", "signed"],
+            args.len() - 1,
+            kwargs,
+        )?;
+    }
+    let length = arg_or_kw(args, 1, kwargs, "length").map(crate::plain_args::plain);
+    let length = match &length {
         Some(Object::Int(i)) if *i >= 0 => *i as usize,
         Some(Object::Bool(b)) => usize::from(*b),
         Some(Object::Long(b)) if !b.is_negative() => b
@@ -5780,13 +6608,35 @@ fn int_to_bytes(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
             ))
         }
     };
-    let byteorder = match arg_or_kw(args, 2, kwargs, "byteorder") {
-        Some(o) => byteorder_str(o)?,
-        None => "big".to_owned(),
-    };
+    let order_arg = arg_or_kw(args, 2, kwargs, "byteorder");
     let signed = match arg_or_kw(args, 3, kwargs, "signed") {
         Some(o) => o.is_truthy(),
         None => false,
+    };
+    // A non-negative value in an unsigned buffer of any length, in either
+    // plain byte order (a UUID's sixteen bytes, a digest's thirty-two):
+    // its magnitude's bytes written once into the result, with no byte
+    // order string, big-integer copy or staging vector. An overflow, a
+    // negative value and any other order take the general path below.
+    if !signed {
+        let little = match order_arg {
+            None => Some(false),
+            Some(Object::Str(o)) => match o.as_bytes() {
+                b"big" => Some(false),
+                b"little" => Some(true),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(little) = little {
+            if let Some(out) = unsigned_to_bytes(n_obj, length, little) {
+                return Ok(Object::new_bytes(out));
+            }
+        }
+    }
+    let byteorder = match order_arg {
+        Some(o) => byteorder_str(o)?,
+        None => "big".to_owned(),
     };
     // A machine int that fits the length: its two's-complement bytes,
     // without the big-integer conversion (anything else, an overflow
@@ -5808,16 +6658,43 @@ fn int_to_bytes(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
             return Ok(Object::new_bytes(out));
         }
     }
-    let n = match big {
-        Some(n) => n,
-        None => n_obj.as_bigint().expect("a machine int"),
-    };
+    let n = n_obj
+        .as_bigint()
+        .ok_or_else(|| type_error("to_bytes(): self is not an integer"))?;
     let bytes = bigint_to_bytes(&n, length, &byteorder, signed)?;
     Ok(Object::new_bytes(bytes))
 }
 
 // CPython signature: `int.from_bytes(bytes, byteorder='big', *, signed=False)`.
 // `byteorder` is positional-or-keyword, `signed` keyword-only.
+/// A keyword call's names against a method's parameters `names`, the
+/// first `npos` of which the positionals filled: CPython's errors for an
+/// unknown name and for one the positionals already gave.
+fn check_kw_names(
+    fname: &str,
+    names: &[&str],
+    npos: usize,
+    kwargs: &[(String, Object)],
+) -> Result<(), RuntimeError> {
+    for (k, _) in kwargs {
+        match names.iter().position(|n| n == k) {
+            Some(i) if i < npos => {
+                return Err(type_error(format!(
+                    "argument for {fname}() given by name ('{k}') and position ({})",
+                    i + 1
+                )))
+            }
+            Some(_) => {}
+            None => {
+                return Err(type_error(format!(
+                    "{fname}() got an unexpected keyword argument '{k}'"
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
 fn int_from_bytes_method(
     args: &[Object],
     kwargs: &[(String, Object)],
@@ -5830,10 +6707,40 @@ fn int_from_bytes_method(
             .map(|o| o.is_int_like() || matches!(o, Object::Type(_)))
             .unwrap_or(false),
     );
+    // (`signed` is keyword-only.)
+    if args.len() - offset > 2 {
+        return Err(type_error(format!(
+            "from_bytes() takes at most 2 positional arguments ({} given)",
+            args.len() - offset
+        )));
+    }
+    if !kwargs.is_empty() {
+        check_kw_names(
+            "from_bytes",
+            &["bytes", "byteorder", "signed"],
+            args.len() - offset,
+            kwargs,
+        )?;
+    }
+    int_from_bytes_body(args, kwargs, offset)
+}
+
+/// [`int_from_bytes_method`] past its argument checks, the data at
+/// `offset`: a keyword half passes `signed` third.
+fn int_from_bytes_body(
+    args: &[Object],
+    kwargs: &[(String, Object)],
+    offset: usize,
+) -> Result<Object, RuntimeError> {
     let data_obj = args
         .get(offset)
         .ok_or_else(|| type_error("from_bytes() missing data"))?;
-    let data = match data_obj.as_bytes_view() {
+    if matches!(data_obj, Object::MemoryView(mv) if mv.released.get()) {
+        return Err(value_error(
+            "operation forbidden on released memoryview object",
+        ));
+    }
+    let data = match data_obj.bytes_cow() {
         Some(v) => v,
         // A str is iterable but is *not* an acceptable byte source
         // (int.from_bytes("", 'big') is a TypeError, test_long).
@@ -5863,7 +6770,7 @@ fn int_from_bytes_method(
                     }
                 }
             }
-            out
+            std::borrow::Cow::Owned(out)
         }
     };
     let byteorder = match arg_or_kw(args, offset + 1, kwargs, "byteorder") {
@@ -5913,6 +6820,40 @@ fn byteorder_str(o: &Object) -> Result<String, RuntimeError> {
         },
         _ => Err(type_error("byteorder must be a string")),
     }
+}
+
+/// A non-negative `int`'s magnitude as `length` bytes in the given order,
+/// zero-padded; `None` for a negative value, one that doesn't fit, or a
+/// value that isn't a plain `int`.
+fn unsigned_to_bytes(n: &Object, length: usize, little: bool) -> Option<Vec<u8>> {
+    // The magnitude's bytes, least significant first, into a zeroed
+    // result, a word at a time; then turned for big-endian.
+    let mut out;
+    match n {
+        Object::Int(v) if *v >= 0 => {
+            let v = *v as u64;
+            if (64 - v.leading_zeros() as usize).div_ceil(8) > length {
+                return None;
+            }
+            out = vec![0u8; length];
+            let n = length.min(8);
+            out[..n].copy_from_slice(&v.to_le_bytes()[..n]);
+        }
+        Object::Long(b) if !b.is_negative() => {
+            if (b.bits() as usize).div_ceil(8) > length {
+                return None;
+            }
+            out = vec![0u8; length];
+            for (chunk, digit) in out.chunks_mut(8).zip(b.iter_u64_digits()) {
+                chunk.copy_from_slice(&digit.to_le_bytes()[..chunk.len()]);
+            }
+        }
+        _ => return None,
+    }
+    if !little {
+        out.reverse();
+    }
+    Some(out)
 }
 
 fn bigint_to_bytes(
@@ -6032,7 +6973,7 @@ fn float_receiver(v: &Object) -> Option<f64> {
 }
 
 fn float_is_integer(args: &[Object]) -> Result<Object, RuntimeError> {
-    let v = one(args, "is_integer")?;
+    let v = self_only(args, "float.is_integer")?;
     match float_receiver(v) {
         Some(f) => Ok(Object::Bool(f.is_finite() && f.fract() == 0.0)),
         None => Err(type_error("is_integer: float expected")),
@@ -6040,7 +6981,7 @@ fn float_is_integer(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn float_hex(args: &[Object]) -> Result<Object, RuntimeError> {
-    let v = one(args, "hex")?;
+    let v = self_only(args, "float.hex")?;
     match float_receiver(v) {
         Some(f) => Ok(Object::from_str(format_float_hex(f))),
         None => Err(type_error("hex: float expected")),
@@ -6085,7 +7026,7 @@ fn float_fromhex_wrap(cls: Option<&Object>, x: f64) -> Result<Object, RuntimeErr
 }
 
 fn float_as_integer_ratio(args: &[Object]) -> Result<Object, RuntimeError> {
-    let v = one(args, "as_integer_ratio")?;
+    let v = self_only(args, "float.as_integer_ratio")?;
     let Some(f) = float_receiver(v) else {
         return Err(type_error("as_integer_ratio: float expected"));
     };
@@ -6159,7 +7100,7 @@ fn float_as_integer_ratio(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn float_conjugate(args: &[Object]) -> Result<Object, RuntimeError> {
-    Ok(one(args, "conjugate")?.clone())
+    Ok(self_only(args, "float.conjugate")?.clone())
 }
 
 fn float_trunc(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -6583,12 +7524,12 @@ fn fromhex_string_arg(arg: Option<&Object>) -> Result<String, RuntimeError> {
             Ok(b) => Ok(b.into_iter().map(char::from).collect()),
             Err(_) => Err(type_error(format!(
                 "fromhex() argument must be str or bytes-like, not {}",
-                other.type_name()
+                other.type_name_owned()
             ))),
         },
         Some(other) => Err(type_error(format!(
             "fromhex() argument must be str or bytes-like, not {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
         None => Err(type_error(
             "descriptor 'fromhex' of 'bytes' object needs an argument",
@@ -6641,7 +7582,7 @@ pub(crate) fn b_float_getformat_cls(args: &[Object]) -> Result<Object, RuntimeEr
         Some(other) => {
             return Err(type_error(format!(
                 "__getformat__() argument must be string, not {}",
-                other.type_name()
+                other.type_name_owned()
             )));
         }
         None => return Err(type_error("__getformat__() missing required argument")),
@@ -6743,6 +7684,51 @@ pub(crate) fn b_float_from_number_cls(args: &[Object]) -> Result<Object, Runtime
     float_fromhex_wrap(cls, x)
 }
 
+/// The bytes of ASCII hex text (pairs of digits, ASCII whitespace between
+/// pairs), or `None` at the first thing that isn't (whose error the
+/// character-by-character parse reports).
+fn hex_pairs_ascii(text: &[u8]) -> Option<Vec<u8>> {
+    const BAD: u8 = 0xFF;
+    const DIGIT: [u8; 256] = {
+        let mut t = [BAD; 256];
+        let mut c = 0;
+        while c < 256 {
+            t[c] = match c as u8 {
+                b'0'..=b'9' => c as u8 - b'0',
+                b'a'..=b'f' => c as u8 - b'a' + 10,
+                b'A'..=b'F' => c as u8 - b'A' + 10,
+                _ => BAD,
+            };
+            c += 1;
+        }
+        t
+    };
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let mut rest = text;
+    loop {
+        // A run of whole pairs, up to the first pair that isn't two
+        // digits (a bad digit's high bits are set).
+        let pairs = rest.as_chunks::<2>().0;
+        let mut taken = 0;
+        for pair in pairs {
+            let (hi, lo) = (DIGIT[usize::from(pair[0])], DIGIT[usize::from(pair[1])]);
+            if (hi | lo) & 0xF0 != 0 {
+                break;
+            }
+            out.push(hi << 4 | lo);
+            taken += 2;
+        }
+        rest = &rest[taken..];
+        // Then whitespace between pairs, or the end; anything else (a
+        // non-digit, a lone digit) is the slow parse's to report.
+        match rest.first() {
+            None => return Some(out),
+            Some(b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') => rest = &rest[1..],
+            Some(_) => return None,
+        }
+    }
+}
+
 fn parse_hex_bytes(s: &str) -> Result<Vec<u8>, RuntimeError> {
     // CPython's `_PyBytes_FromHex`: pairs of hex digits, with *ASCII*
     // whitespace permitted only between pairs. Error positions are
@@ -6752,6 +7738,13 @@ fn parse_hex_bytes(s: &str) -> Result<Vec<u8>, RuntimeError> {
             "non-hexadecimal number found in fromhex() arg at position {pos}"
         ))
     };
+    // (ASCII text, the usual input, is read by its bytes, a table lookup
+    // per digit; anything else, and every error, by characters below.)
+    if s.is_ascii() {
+        if let Some(bytes) = hex_pairs_ascii(s.as_bytes()) {
+            return Ok(bytes);
+        }
+    }
     let chars: Vec<char> = s.chars().collect();
     let mut bytes = Vec::with_capacity(chars.len() / 2);
     let mut i = 0usize;
@@ -6798,6 +7791,12 @@ fn b_float(args: &[Object]) -> Result<Object, RuntimeError> {
 
     if args.is_empty() {
         return Ok(Object::Float(0.0));
+    }
+    if args.len() > 1 {
+        return Err(type_error(format!(
+            "float expected at most 1 argument, got {}",
+            args.len()
+        )));
     }
     match &args[0] {
         Object::Int(i) => Ok(Object::Float(*i as f64)),
@@ -6848,7 +7847,7 @@ fn b_float(args: &[Object]) -> Result<Object, RuntimeError> {
         }
         _ => Err(type_error(format!(
             "float() argument must be a string or a number, not '{}'",
-            args[0].type_name()
+            args[0].type_name_owned()
         ))),
     }
 }
@@ -6857,7 +7856,7 @@ fn b_float(args: &[Object]) -> Result<Object, RuntimeError> {
 /// whitespace is stripped, `inf`/`nan` spellings are accepted, and PEP 515
 /// underscores are honoured only *between* digits. Returns `None` on any
 /// malformed input (the caller renders the `could not convert` ValueError).
-pub(crate) fn parse_float_text(raw: &str) -> Option<f64> {
+pub fn parse_float_text(raw: &str) -> Option<f64> {
     let transformed = transform_decimal_and_space(raw);
     let s = transformed.trim();
     if s.is_empty() || !valid_float_underscores(s) {
@@ -7294,6 +8293,12 @@ fn b_tuple(args: &[Object]) -> Result<Object, RuntimeError> {
     if args.is_empty() {
         return Ok(Object::new_tuple(Vec::new()));
     }
+    if args.len() > 1 {
+        return Err(type_error(format!(
+            "tuple expected at most 1 argument, got {}",
+            args.len()
+        )));
+    }
     // `tuple(t)` on an exact tuple returns `t` itself (CPython reuses the
     // immutable object; `copy.copy(partial).args is partial.args` relies
     // on the identity).
@@ -7311,7 +8316,80 @@ fn b_tuple(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::new_tuple(out))
 }
 
-fn b_dict(args: &[Object]) -> Result<Object, RuntimeError> {
+/// The key and value of an exact two-item tuple or list, read in place (as
+/// CPython's `PySequence_Fast` reads a pair of `dict.update`'s).
+pub(crate) fn exact_pair(pair: &Object) -> Option<(Object, Object)> {
+    match pair {
+        Object::Tuple(t) if t.len() == 2 => Some((t[0].clone(), t[1].clone())),
+        Object::List(l) => match l.try_borrow().ok()?.as_slice() {
+            [k, v] => Some((k.clone(), v.clone())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `m[key] = value` for a key that settles by native equality (see
+/// [`dict_insert_exact`]), with no notification: whether a stored value
+/// was replaced by a different object, or the key and value handed back.
+fn table_store_exact(
+    m: &mut DictData,
+    key: Object,
+    value: Object,
+) -> Result<bool, (Object, Object)> {
+    let Some(probe) = crate::object::LeafProbe::new(&key) else {
+        return Err((key, value));
+    };
+    let vacancy = match m.probe_entry(&probe) {
+        crate::dictmap::ProbeEntry::Occupied(e) => {
+            let slot = e.into_mut();
+            let changed = !slot.is_same(&value);
+            *slot = value;
+            return Ok(changed);
+        }
+        crate::dictmap::ProbeEntry::Vacant(e) => e,
+    };
+    if !probe.miss_is_exact() {
+        return Err((key, value));
+    }
+    vacancy.insert(DictKey(key), value);
+    Ok(false)
+}
+
+/// The pairs at the front of `pairs` stored into `m` (with no
+/// notification), while each is an exact two-item tuple or list whose key
+/// settles natively: how many were stored, and whether a stored value was
+/// replaced by a different object.
+pub(crate) fn table_store_pairs(m: &mut DictData, pairs: &[Object]) -> (usize, bool) {
+    // An empty table is sized once for the pairs (up to a bound), and
+    // trimmed afterwards if the pairs mostly repeated their keys.
+    const ROOM_MAX: usize = 4096;
+    let room = if m.is_empty() {
+        pairs.len().min(ROOM_MAX)
+    } else {
+        0
+    };
+    if room > 8 {
+        m.reserve(room);
+    }
+    let (mut stored, mut changed) = (0, false);
+    for pair in pairs {
+        let Some((k, v)) = exact_pair(pair) else {
+            break;
+        };
+        match table_store_exact(m, k, v) {
+            Ok(replaced) => changed |= replaced,
+            Err(_) => break,
+        }
+        stored += 1;
+    }
+    if room > 64 && m.len() * 4 < room {
+        m.shrink_to_fit();
+    }
+    (stored, changed)
+}
+
+pub(crate) fn b_dict(args: &[Object]) -> Result<Object, RuntimeError> {
     if args.is_empty() {
         let obj = Object::new_dict();
         crate::gc_trace::track(&obj);
@@ -7336,10 +8414,50 @@ fn b_dict(args: &[Object]) -> Result<Object, RuntimeError> {
     // Mapping path for user-defined classes (`__keys__` style) is
     // handled by the VM before dispatching here — see
     // `Vm::do_dict_call`. Anything left over is an iterable of pairs.
-    let mut it = args[0].make_iter()?;
+    // (An items view of a dict holds that dict's entries: its table, hashes
+    // and all.)
+    if let Object::DictView(view) = &args[0] {
+        if matches!(view.kind, crate::object::DictViewKind::Items) {
+            let d = view.dict.borrow().clone();
+            let obj = Object::Dict(Rc::new(RefCell::new(d)));
+            crate::gc_trace::track(&obj);
+            return Ok(obj);
+        }
+    }
     let mut d = DictData::default();
+    // A list's or tuple's leading pairs are walked in place (see
+    // `table_store_pairs`); the iterator below passes over them.
+    let (walked, all) = match &args[0] {
+        Object::Tuple(t) => (table_store_pairs(&mut d, t).0, t.len()),
+        Object::List(l) => l.try_borrow().map_or((0, usize::MAX), |l| {
+            (table_store_pairs(&mut d, &l).0, l.len())
+        }),
+        _ => (0, usize::MAX),
+    };
+    if walked == all {
+        let obj = Object::Dict(Rc::new(RefCell::new(d)));
+        crate::gc_trace::track(&obj);
+        return Ok(obj);
+    }
+    let mut it = args[0].make_iter()?;
     let mut i = 0usize;
+    while i < walked {
+        if it.next_value().is_none() {
+            break;
+        }
+        i += 1;
+    }
     while let Some(pair) = it.next_value() {
+        // An exact two-item tuple or list is read in place, and a key that
+        // settles natively stored with one probe.
+        if let Some((key, value)) = exact_pair(&pair) {
+            if let Err((key, value)) = table_store_exact(&mut d, key, value) {
+                ensure_dict_key(&key)?;
+                crate::object::key_cmp_scope(|| d.insert(DictKey(key), value))?;
+            }
+            i += 1;
+            continue;
+        }
         // CPython `PyDict_MergeFromSeq2`: each element must itself be a
         // sequence of exactly two items (a 2-char string works too).
         // User instances iterate through the live interpreter (their
@@ -7355,7 +8473,7 @@ fn b_dict(args: &[Object]) -> Result<Object, RuntimeError> {
             let interp = unsafe { &mut *ptr };
             let globals = interp.builtins_dict();
             interp
-                .collect_iterable(&pair, &globals)
+                .collect_fast(&pair, &globals)
                 .map_err(|e| dict_update_element_error(e, i))?
         } else {
             let mut inner = pair
@@ -7395,6 +8513,40 @@ fn b_type(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::Type(class_of(arg)))
 }
 
+/// The table of a list or tuple of plain pairs with keys that settle
+/// natively, for `Interpreter::plain_payload`; `None` for any other.
+pub(crate) fn dict_of_plain_pairs(pairs: &Object) -> Option<DictData> {
+    let mut d = DictData::default();
+    let (walked, all) = match pairs {
+        Object::Tuple(t) => (table_store_pairs(&mut d, t).0, t.len()),
+        Object::List(l) => {
+            let l = l.try_borrow().ok()?;
+            (table_store_pairs(&mut d, &l).0, l.len())
+        }
+        _ => return None,
+    };
+    (walked == all).then_some(d)
+}
+
+/// The set, or frozen set, of `items`, whose values are atomic, for
+/// `Interpreter::plain_payload`: `b_set`'s and `b_frozenset`'s, which the
+/// collector isn't told of (it finds the payload through its instance).
+pub(crate) fn plain_set(items: &Object, mutable: bool) -> Result<Object, RuntimeError> {
+    if let Some(out) = simple_key_set(items) {
+        return Ok(if mutable {
+            crate::gc_trace::built(Object::Set(Rc::new(RefCell::new(out))))
+        } else {
+            Object::FrozenSet(Rc::new(crate::object::FrozenSetObj::new(out)))
+        });
+    }
+    let args = std::slice::from_ref(items);
+    if mutable {
+        b_set(args)
+    } else {
+        b_frozenset(args)
+    }
+}
+
 pub(crate) fn b_set(args: &[Object]) -> Result<Object, RuntimeError> {
     // `set()` takes at most one positional argument (the iterable);
     // `set([], 2)` is a `TypeError` (CPython `set_init`, test_new_or_init).
@@ -7406,7 +8558,7 @@ pub(crate) fn b_set(args: &[Object]) -> Result<Object, RuntimeError> {
     }
     let out = if args.is_empty() {
         crate::object::SetData::default()
-    } else if let Some(out) = simple_key_set(&args[0]) {
+    } else if let Some(out) = plain_key_set(&args[0]) {
         out
     } else {
         // `set([[]])` raises `TypeError: unhashable type: 'list'` — check
@@ -7415,7 +8567,27 @@ pub(crate) fn b_set(args: &[Object]) -> Result<Object, RuntimeError> {
         // construction (test_badcmp `set([BadCmp(), BadCmp()])`).
         let mut it = args[0].make_iter()?;
         let mut out = crate::object::SetData::default();
-        while let Some(v) = it.next_value() {
+        // (A list's, tuple's or range's cursor steps in place; its end, and
+        // every other iterator, take the full step.)
+        // SAFETY: the running thread's interpreter, under the GIL; its
+        // leaf evaluations run no Python and take no frame.
+        let interp = crate::vm_singletons::current_interpreter_ptr().map(|p| unsafe { &*p });
+        while let Some(v) = it.pure_next().or_else(|| it.next_value()) {
+            // An instance whose `__hash__`, and `__eq__` against any stored
+            // key of its hash, evaluate as pure leaves: placed by that hash
+            // with no error scope (neither can raise or run Python).
+            if let (Object::Instance(_), Some(interp)) = (&v, interp) {
+                if let Some(h) = interp.leaf_instance_hash(&v) {
+                    let declined = std::cell::Cell::new(false);
+                    let found = out.find_by_hash(h, interp.leaf_eq_match(&v, &declined));
+                    if !declined.get() {
+                        if found.is_none() {
+                            out.insert_unique_hashed(h, DictKey(v));
+                        }
+                        continue;
+                    }
+                }
+            }
             let key = set_insert_key(&v)?;
             crate::object::key_cmp_scope(|| out.insert(key))?;
         }
@@ -7430,16 +8602,24 @@ pub(crate) fn b_set(args: &[Object]) -> Result<Object, RuntimeError> {
 /// The set of a list's or tuple's items when every item is an `int`,
 /// `str`, `float`, `bool` or `None` (whose hashing and comparison run no
 /// Python and can't fail): sized once and filled without the per-insert
-/// error scope. `None` leaves the general path to it.
-fn simple_key_set(src: &Object) -> Option<crate::object::SetData> {
+/// error scope. Likewise the set of another set's or a frozenset's
+/// elements, or of a dict's keys, taken with their stored hashes. `None`
+/// leaves the general path to it.
+pub(crate) fn simple_key_set(src: &Object) -> Option<crate::object::SetData> {
+    /// A key whose hash and equality with any other such key settle
+    /// natively, with no error: a plain scalar, or a (shallowly nested)
+    /// tuple of them (`set(pairs)`).
+    fn simple(v: &Object, depth: u32) -> bool {
+        match v {
+            Object::Int(_) | Object::Str(_) | Object::Float(_) | Object::Bool(_) | Object::None => {
+                true
+            }
+            Object::Tuple(t) => depth < 3 && t.iter().all(|x| simple(x, depth + 1)),
+            _ => false,
+        }
+    }
     fn build(items: &[Object]) -> Option<crate::object::SetData> {
-        let simple = |v: &Object| {
-            matches!(
-                v,
-                Object::Int(_) | Object::Str(_) | Object::Float(_) | Object::Bool(_) | Object::None
-            )
-        };
-        if !items.iter().all(simple) {
+        if !items.iter().all(|v| simple(v, 0)) {
             return None;
         }
         let mut out = crate::object::SetData::with_capacity_and_hasher(
@@ -7454,8 +8634,84 @@ fn simple_key_set(src: &Object) -> Option<crate::object::SetData> {
     match src {
         Object::List(l) => build(&l.try_borrow().ok()?),
         Object::Tuple(t) => build(t),
+        // The distinct bytes of a `bytes`, `bytearray` or byte-format
+        // memoryview, as ints, in the order they first come.
+        Object::Bytes(_) | Object::ByteArray(_) | Object::MemoryView(_) => {
+            if let Object::MemoryView(mv) = src {
+                if mv.released.get() || crate::mv_plain_bytes(mv).is_none() {
+                    return None;
+                }
+            }
+            if let Object::ByteArray(b) = src {
+                b.try_borrow().ok()?;
+            }
+            src.with_bytes_view(|bytes| {
+                let mut seen = [false; 256];
+                let mut out = crate::object::SetData::default();
+                for &x in bytes {
+                    if !std::mem::replace(&mut seen[usize::from(x)], true) {
+                        out.insert(DictKey(Object::Int(i64::from(x))));
+                    }
+                }
+                out
+            })
+        }
+        // A short `str`'s characters (`set(word)`).
+        Object::Str(s) if s.len() <= 256 => build(&Object::str_chars(s)),
+        // A longer one's, in the order they first come.
+        Object::Str(s) => {
+            let mut seen = [false; 256];
+            let mut others = std::collections::HashSet::new();
+            let mut firsts = String::new();
+            for c in s.chars() {
+                let new = match usize::try_from(u32::from(c)) {
+                    Ok(i) if i < 256 => !std::mem::replace(&mut seen[i], true),
+                    _ => others.insert(c),
+                };
+                if new {
+                    firsts.push(c);
+                }
+            }
+            build(&Object::str_chars(&firsts))
+        }
+        // A set's or frozenset's own table, hashes and all; a dict's keys
+        // with their stored hashes (each differs from the rest, so none is
+        // hashed or compared).
+        Object::Set(s) => Some(crate::object::SetData::clone(&*s.try_borrow().ok()?)),
+        Object::FrozenSet(s) => Some(crate::object::SetData::clone(s)),
+        Object::Dict(d) => dict_key_set(d),
+        Object::DictView(v) if v.kind == crate::object::DictViewKind::Keys => dict_key_set(&v.dict),
+        // A dict's values or items (the pairs hash their fields).
+        Object::DictView(_) => build(&crate::seqiter::plain_contents(src)?),
         _ => None,
     }
+}
+
+/// [`simple_key_set`], and the set of any other items that
+/// [`add_plain_items`] takes (objects that compare by identity, a deque's).
+fn plain_key_set(src: &Object) -> Option<crate::object::SetData> {
+    simple_key_set(src).or_else(|| {
+        let n = match src {
+            Object::List(_) | Object::Tuple(_) => plain_source_len(src)?,
+            _ => 0,
+        };
+        let mut out =
+            crate::object::SetData::with_capacity_and_hasher(n, crate::fasthash::FxBuildHasher);
+        add_plain_items(&mut out, src)?;
+        Some(out)
+    })
+}
+
+/// A dict's keys as a set, with their stored hashes (each differs from the
+/// rest, so none is hashed or compared).
+fn dict_key_set(d: &Rc<RefCell<DictData>>) -> Option<crate::object::SetData> {
+    let d = d.try_borrow().ok()?;
+    let mut out =
+        crate::object::SetData::with_capacity_and_hasher(d.len(), crate::fasthash::FxBuildHasher);
+    for (hash, key) in d.hashed_keys() {
+        out.insert_unique_hashed(hash, key.clone());
+    }
+    Some(out)
 }
 
 pub(crate) fn b_frozenset(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -7477,6 +8733,11 @@ pub(crate) fn b_frozenset(args: &[Object]) -> Result<Object, RuntimeError> {
     // frozenset.
     if let Object::FrozenSet(_) = &args[0] {
         return Ok(args[0].clone());
+    }
+    if let Some(out) = plain_key_set(&args[0]) {
+        return Ok(Object::FrozenSet(Rc::new(
+            crate::object::FrozenSetObj::new(out),
+        )));
     }
     let mut it = args[0].make_iter()?;
     let mut out = crate::object::SetData::default();
@@ -7507,16 +8768,67 @@ fn byte_item_value(o: &Object) -> Result<u8, RuntimeError> {
         }
         other => Err(type_error(format!(
             "'{}' object cannot be interpreted as an integer",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
+}
+
+/// `items`, each a plain `int` that a byte holds, as bytes.
+pub(crate) fn bytes_of_items(items: &[Object]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            Object::Int(v @ 0..=255) => out.push(*v as u8),
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 /// The non-string source conversion shared by `bytes(x)` and
 /// `bytearray(x)` — CPython's `PyBytes_FromObject` /
 /// `bytearray_init` tail: index-sized count, buffer copy, or
 /// iterable of byte values.
+/// The bytes of a list or tuple whose items are all plain ints in
+/// `range(256)`, read in place; `None` for anything else (the general path
+/// converts or refuses each item, and reports the first it can't take).
+pub(crate) fn bytes_of_plain_ints(src: &Object) -> Option<Vec<u8>> {
+    match src {
+        Object::List(l) => bytes_of_items(&l.try_borrow().ok()?),
+        Object::Tuple(t) => bytes_of_items(t),
+        // A range of byte values (`bytes(range(256))`), computed in place:
+        // at most 256 steps before a value leaves the byte range.
+        Object::Range(r) if r.big.is_none() => {
+            let (start, stop, step) = (
+                i64::try_from(r.start).ok()?,
+                i64::try_from(r.stop).ok()?,
+                i64::try_from(r.step).ok()?,
+            );
+            let span = if step > 0 {
+                i128::from(stop) - i128::from(start)
+            } else {
+                i128::from(start) - i128::from(stop)
+            };
+            let len = (span.max(0) + i128::from(step).abs() - 1) / i128::from(step).abs().max(1);
+            let mut out = Vec::with_capacity(len.clamp(0, 256) as usize);
+            let mut v = start;
+            while (step > 0 && v < stop) || (step < 0 && v > stop) {
+                if !(0..=255).contains(&v) {
+                    return None;
+                }
+                out.push(v as u8);
+                v = v.checked_add(step)?;
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
 fn bytes_from_source_obj(src: &Object, type_name: &str) -> Result<Vec<u8>, RuntimeError> {
+    if let Some(bytes) = bytes_of_plain_ints(src) {
+        return Ok(bytes);
+    }
     let zero_fill = |n: i64| -> Result<Vec<u8>, RuntimeError> {
         if n < 0 {
             return Err(value_error("negative count"));
@@ -7575,6 +8887,14 @@ fn bytes_from_source_obj(src: &Object, type_name: &str) -> Result<Vec<u8>, Runti
             }
             Ok(out)
         }
+        Object::Instance(inst)
+            if inst.cls().name == "mmap"
+                && crate::stdlib::mmap_mod::shared_buffer(inst).is_some() =>
+        {
+            let region = crate::stdlib::mmap_mod::shared_buffer(inst)
+                .expect("shared_buffer present per guard");
+            Ok(crate::object::PyMemoryView::from_shared(region).to_bytes())
+        }
         Object::Instance(inst) => {
             // `__bytes__` is consulted by `bytes()` only — CPython's
             // bytearray skips straight to the count/buffer/iterable
@@ -7590,7 +8910,7 @@ fn bytes_from_source_obj(src: &Object, type_name: &str) -> Result<Vec<u8>, Runti
                         return bytes_argview(&r).map_err(|_| {
                             type_error(format!(
                                 "__bytes__ returned non-bytes (type {})",
-                                r.type_name()
+                                r.type_name_owned()
                             ))
                         });
                     }
@@ -7628,20 +8948,12 @@ fn bytes_from_source_obj(src: &Object, type_name: &str) -> Result<Vec<u8>, Runti
             // buffer protocol over iteration, so `bytes(array('I', ...))` yields
             // the raw machine bytes rather than the (out-of-range) int items.
             if let Some(method) = crate::instance_method(src, "__buffer__") {
-                if let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() {
-                    // SAFETY: published by an enclosing VM frame still live on
-                    // this thread; the GIL keeps the access exclusive.
-                    let interp = unsafe { &mut *ptr };
-                    let globals = interp.builtins_dict();
-                    let view = interp.call_object_with_globals(
-                        &method,
-                        &[Object::Int(0)],
-                        &[],
-                        &globals,
-                    )?;
-                    if let Some(bytes) = view.as_bytes_view() {
-                        return Ok(bytes);
-                    }
+                // (A structure's or an array's of `ctypes`: a plain copy.)
+                if let Some(b) = crate::stdlib::ctypes_native::fast::raw_bytes(src, &method) {
+                    return Ok(b);
+                }
+                if let Some(view) = lent_view(src, 0) {
+                    return Ok(view?.to_bytes());
                 }
             }
             // C-level buffer protocol: a faithful C instance whose type fills
@@ -7662,7 +8974,7 @@ fn bytes_from_source_obj(src: &Object, type_name: &str) -> Result<Vec<u8>, Runti
             if !iterable {
                 return Err(type_error(format!(
                     "cannot convert '{}' object to {}",
-                    src.type_name(),
+                    src.type_name_owned(),
                     type_name
                 )));
             }
@@ -7694,7 +9006,7 @@ fn bytes_from_source_obj(src: &Object, type_name: &str) -> Result<Vec<u8>, Runti
             {
                 return Err(type_error(format!(
                     "cannot convert '{}' object to {}",
-                    other.type_name(),
+                    other.type_name_owned(),
                     type_name
                 )));
             }
@@ -7711,7 +9023,7 @@ fn bytes_from_iterable_reentrant(src: &Object, type_name: &str) -> Result<Vec<u8
         // thread; the GIL keeps the access exclusive.
         let interp = unsafe { &mut *ptr };
         let globals = interp.builtins_dict();
-        let items = interp.collect_iterable(src, &globals)?;
+        let items = interp.collect_with(src, &globals, type_name != "bytearray")?;
         let mut out = Vec::with_capacity(items.len());
         for item in &items {
             out.push(byte_item_value(item)?);
@@ -7721,7 +9033,7 @@ fn bytes_from_iterable_reentrant(src: &Object, type_name: &str) -> Result<Vec<u8
         let mut it = src.make_iter().map_err(|_| {
             type_error(format!(
                 "cannot convert '{}' object to {}",
-                src.type_name(),
+                src.type_name_owned(),
                 type_name
             ))
         })?;
@@ -7768,7 +9080,7 @@ fn bytes_construct(
         Some(o) => {
             return Err(type_error(format!(
                 "{type_name}() argument 'encoding' must be str, not {}",
-                o.type_name()
+                o.type_name_owned()
             )))
         }
     };
@@ -7778,7 +9090,7 @@ fn bytes_construct(
         Some(o) => {
             return Err(type_error(format!(
                 "{type_name}() argument 'errors' must be str, not {}",
-                o.type_name()
+                o.type_name_owned()
             )))
         }
     };
@@ -7846,7 +9158,7 @@ fn b_bytes_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
         }
     }
     if !has_encoding && !has_errors {
-        if let Some(src @ Object::Instance(_)) = &source_obj {
+        if let Some(src @ (Object::Instance(_) | Object::Foreign(_))) = &source_obj {
             if let Some(method) = crate::instance_method(src, "__bytes__") {
                 if let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() {
                     // SAFETY: published by an enclosing VM frame still live
@@ -7860,7 +9172,7 @@ fn b_bytes_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
                     if !is_bytes {
                         return Err(type_error(format!(
                             "__bytes__ returned non-bytes (type {})",
-                            r.type_name()
+                            r.type_name_owned()
                         )));
                     }
                     return Ok(r);
@@ -7986,7 +9298,7 @@ fn open_path_arg(obj: &Object) -> Result<(String, bool, std::ffi::OsString), Run
             let fspath = interp.load_attr_public(obj, "__fspath__").map_err(|_| {
                 type_error(format!(
                     "expected str, bytes or os.PathLike object, not {}",
-                    obj.type_name()
+                    obj.type_name_owned()
                 ))
             })?;
             let resolved = interp.call_object(fspath, &[], &[])?;
@@ -7996,13 +9308,13 @@ fn open_path_arg(obj: &Object) -> Result<(String, bool, std::ffi::OsString), Run
                 Object::Bytes(b) => Ok(from_bytes(&b)),
                 other => Err(type_error(format!(
                     "expected __fspath__() to return str or bytes, not {}",
-                    other.type_name()
+                    other.type_name_owned()
                 ))),
             }
         }
         _ => Err(type_error(format!(
             "expected str, bytes or os.PathLike object, not {}",
-            obj.type_name()
+            obj.type_name_owned()
         ))),
     }
 }
@@ -8167,6 +9479,31 @@ pub(crate) fn b_open(args: &[Object]) -> Result<Object, RuntimeError> {
             binary,
         );
     }
+    #[cfg(windows)]
+    if is_fd {
+        let fd = match &args[0] {
+            Object::Bool(b) => {
+                crate::stdlib::os::warn_bool_as_fd()?;
+                Object::Int(i64::from(*b))
+            }
+            Object::Int(n) if *n < 0 => return Err(value_error("negative file descriptor")),
+            fd => fd.clone(),
+        };
+        let file = crate::stdlib::io_full::file_from_fd(&fd, &mode, String::new())?;
+        let mut binary = false;
+        if let Object::File(f) = &file {
+            f.closefd.set(closefd);
+            binary = f.binary;
+        }
+        return crate::stdlib::io_full::finish_open(
+            file,
+            args.get(2),
+            args.get(3),
+            args.get(4),
+            args.get(5),
+            binary,
+        );
+    }
     let (path, name_is_bytes, os_path) = open_path_arg(&args[0])?;
     // A NUL can't cross the C `open(2)` boundary; CPython rejects it up front
     // with `ValueError` (str paths say "character", bytes say "byte") —
@@ -8266,7 +9603,7 @@ pub(crate) fn b_open(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 pub(crate) fn b_abs(args: &[Object]) -> Result<Object, RuntimeError> {
-    match one(args, "abs")? {
+    match only(args, "abs")? {
         Object::Int(i) => match i.checked_abs() {
             Some(v) => Ok(Object::Int(v)),
             // i64::MIN.abs() overflows; promote.
@@ -8290,7 +9627,7 @@ pub(crate) fn b_abs(args: &[Object]) -> Result<Object, RuntimeError> {
         Object::Bool(b) => Ok(Object::Int(i64::from(*b))),
         other => Err(type_error(format!(
             "bad operand type for abs(): '{}'",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -8350,12 +9687,216 @@ pub(crate) fn sum_small_int_sequence(iterable: &Object, start: &Object) -> Optio
     match iterable {
         Object::List(items) => accumulate(&items.borrow()),
         Object::Tuple(items) => accumulate(items),
+        // A dict's values or keys, read in place.
+        Object::DictView(v) => {
+            let d = v.dict.try_borrow().ok()?;
+            let mut total = i128::from(*start);
+            for (k, val) in d.iter() {
+                let item = match v.kind {
+                    crate::object::DictViewKind::Values => val,
+                    crate::object::DictViewKind::Keys => &k.0,
+                    crate::object::DictViewKind::Items => return None,
+                };
+                total = total.checked_add(match item {
+                    Object::Int(value) => i128::from(*value),
+                    Object::Bool(value) => i128::from(*value),
+                    _ => return None,
+                })?;
+            }
+            Some(crate::object::int_from_i128(total))
+        }
+        // `sum(reversed(xs))` of ints (whose order doesn't matter): the rest
+        // of the reversed snapshot at once, the iterator then exhausted and
+        // detached as its last step leaves it.
+        Object::Iter(it) => {
+            let mut cursor = it.try_borrow_mut().ok()?;
+            cursor.settle();
+            let PyIterator::Reversed {
+                items,
+                index,
+                owner,
+            } = &mut *cursor
+            else {
+                return None;
+            };
+            let total = {
+                let v = items.try_borrow().ok()?;
+                let i = usize::try_from(*index).ok()?;
+                accumulate(v.get(..=i)?)?
+            };
+            let detached = (std::mem::take(items), owner.take());
+            *index = -1;
+            drop(cursor);
+            drop(detached);
+            Some(total)
+        }
         _ => None,
     }
 }
 
 /// Reduce other exact numeric sequences without iterator locks or VM calls.
 /// Keep the common all-inline-integer loop above separate from float state.
+/// CPython `sum`'s float loop over `values` from the running total
+/// `high`: Neumaier's compensation, in its operation order, the
+/// compensation added at the end only when it's non-zero and finite (so a
+/// negative zero or an infinite sum stays as it is).
+pub(crate) fn neumaier_sum(mut high: f64, values: impl IntoIterator<Item = f64>) -> f64 {
+    let mut low = 0.0;
+    for value in values {
+        let next = high + value;
+        low += if high.abs() >= value.abs() {
+            (high - next) + value
+        } else {
+            (value - next) + high
+        };
+        high = next;
+    }
+    if low != 0.0 && low.is_finite() {
+        high += low;
+    }
+    high
+}
+
+/// [`sum_numeric_slice`] of `items` whose first complex number is at `at`:
+/// the total of those before it, plus it, then real and imaginary parts
+/// each compensated, as CPython 3.14's loop goes. `None` when one of the
+/// rest isn't a plain number (or is an int past a machine word).
+#[inline(never)]
+fn sum_complex_slice(
+    items: &[Object],
+    at: usize,
+    start: &Object,
+) -> Option<Result<Object, RuntimeError>> {
+    let (first, rest) = items[at..].split_first()?;
+    if !rest.iter().all(|x| {
+        matches!(
+            x,
+            Object::Complex(_) | Object::Float(_) | Object::Int(_) | Object::Bool(_)
+        )
+    }) {
+        return None;
+    }
+    let before = match sum_numeric_slice(&items[..at], start)? {
+        Ok(total) => total,
+        Err(e) => return Some(Err(e)),
+    };
+    let total = match crate::binary_op(&before, first, weavepy_compiler::BinOpKind::Add) {
+        Ok(Object::Complex(c)) => c,
+        other => return Some(other),
+    };
+    let mut real = crate::CompensatedSum::new(total.real);
+    let mut imag = crate::CompensatedSum::new(total.imag);
+    for x in rest {
+        match x {
+            Object::Complex(c) => {
+                real.add(c.real);
+                imag.add(c.imag);
+            }
+            Object::Float(v) => real.add(*v),
+            Object::Int(v) => real.add(*v as f64),
+            Object::Bool(v) => real.add(f64::from(*v)),
+            _ => unreachable!("validated above"),
+        }
+    }
+    Some(Ok(Object::new_complex(real.value(), imag.value())))
+}
+
+/// [`sum_numeric_sequence`]'s sum of `items` (read in place) from
+/// `start`: `None` when it or an item isn't a plain number.
+pub(crate) fn sum_numeric_slice(
+    items: &[Object],
+    start: &Object,
+) -> Option<Result<Object, RuntimeError>> {
+    fn numeric(value: &Object) -> bool {
+        matches!(
+            value,
+            Object::Int(_) | Object::Long(_) | Object::Bool(_) | Object::Float(_)
+        )
+    }
+    // Reject callback-bearing values before arithmetic. Fallback must see
+    // the original start and the live input, with no borrowed Python calls.
+    if !numeric(start) {
+        return None;
+    }
+    if let Some(at) = items.iter().position(|x| !numeric(x)) {
+        return match items[at] {
+            Object::Complex(_) => sum_complex_slice(items, at, start),
+            _ => None,
+        };
+    }
+    Some((|| {
+        let mut total = start.clone();
+        let mut remaining = items.iter();
+        if let Object::Int(mut integer) = total {
+            loop {
+                let Some(item) = remaining.next() else {
+                    return Ok(Object::Int(integer));
+                };
+                let small = match item {
+                    Object::Int(value) => Some(*value),
+                    Object::Bool(value) => Some(i64::from(*value)),
+                    _ => None,
+                };
+                if let Some(next) = small.and_then(|value| integer.checked_add(value)) {
+                    integer = next;
+                    continue;
+                }
+                // CPython leaves its integer loop permanently on overflow.
+                // If this addition yields a float, its float loop follows;
+                // later floats reached through generic arithmetic don't.
+                // (A float's is `float(integer) + item`, the machine
+                // int rounded to the nearest double.)
+                total = match item {
+                    Object::Float(value) => Object::Float(integer as f64 + *value),
+                    _ => crate::binary_op(
+                        &Object::Int(integer),
+                        item,
+                        weavepy_compiler::BinOpKind::Add,
+                    )?,
+                };
+                break;
+            }
+        }
+        if let Object::Float(mut high) = total {
+            let mut low = 0.0;
+            for item in remaining {
+                let value = match item {
+                    Object::Float(value) => *value,
+                    Object::Int(value) => *value as f64,
+                    Object::Bool(value) => f64::from(*value),
+                    Object::Long(value) => match value.to_f64() {
+                        Some(value) if value.is_finite() => value,
+                        _ => {
+                            return Err(crate::error::overflow_error(
+                                "int too large to convert to float",
+                            ));
+                        }
+                    },
+                    _ => unreachable!("validated numeric sequence"),
+                };
+                // Neumaier compensation, with the same operation order as
+                // CPython's sum. Don't fold nonfinite compensation into the
+                // result or turn a negative zero into positive zero.
+                let next = high + value;
+                low += if high.abs() >= value.abs() {
+                    (high - next) + value
+                } else {
+                    (value - next) + high
+                };
+                high = next;
+            }
+            if low != 0.0 && low.is_finite() {
+                high += low;
+            }
+            return Ok(crate::object::fresh_float(high));
+        }
+        for item in remaining {
+            total = crate::binary_op(&total, item, weavepy_compiler::BinOpKind::Add)?;
+        }
+        Ok(total)
+    })())
+}
+
 pub(crate) fn sum_numeric_sequence(
     iterable: &Object,
     start: &Object,
@@ -8369,82 +9910,24 @@ pub(crate) fn sum_numeric_sequence(
     if !numeric(start) {
         return None;
     }
-    let accumulate = |items: &[Object]| {
-        // Reject callback-bearing values before arithmetic. Fallback must see
-        // the original start and the live input, with no borrowed Python calls.
-        if !items.iter().all(numeric) {
-            return None;
-        }
-        Some((|| {
-            let mut total = start.clone();
-            let mut remaining = items.iter();
-            if let Object::Int(mut integer) = total {
-                loop {
-                    let Some(item) = remaining.next() else {
-                        return Ok(Object::Int(integer));
-                    };
-                    let small = match item {
-                        Object::Int(value) => Some(*value),
-                        Object::Bool(value) => Some(i64::from(*value)),
-                        _ => None,
-                    };
-                    if let Some(next) = small.and_then(|value| integer.checked_add(value)) {
-                        integer = next;
-                        continue;
-                    }
-                    // CPython leaves its integer loop permanently on overflow.
-                    // If this addition yields a float, its float loop follows;
-                    // later floats reached through generic arithmetic don't.
-                    total = crate::binary_op(
-                        &Object::Int(integer),
-                        item,
-                        weavepy_compiler::BinOpKind::Add,
-                    )?;
-                    break;
-                }
-            }
-            if let Object::Float(mut high) = total {
-                let mut low = 0.0;
-                for item in remaining {
-                    let value = match item {
-                        Object::Float(value) => *value,
-                        Object::Int(value) => *value as f64,
-                        Object::Bool(value) => f64::from(*value),
-                        Object::Long(value) => match value.to_f64() {
-                            Some(value) if value.is_finite() => value,
-                            _ => {
-                                return Err(crate::error::overflow_error(
-                                    "int too large to convert to float",
-                                ));
-                            }
-                        },
-                        _ => unreachable!("validated numeric sequence"),
-                    };
-                    // Neumaier compensation, with the same operation order as
-                    // CPython's sum. Don't fold nonfinite compensation into the
-                    // result or turn a negative zero into positive zero.
-                    let next = high + value;
-                    low += if high.abs() >= value.abs() {
-                        (high - next) + value
-                    } else {
-                        (value - next) + high
-                    };
-                    high = next;
-                }
-                if low != 0.0 && low.is_finite() {
-                    high += low;
-                }
-                return Ok(crate::object::fresh_float(high));
-            }
-            for item in remaining {
-                total = crate::binary_op(&total, item, weavepy_compiler::BinOpKind::Add)?;
-            }
-            Ok(total)
-        })())
-    };
+    let accumulate = |items: &[Object]| sum_numeric_slice(items, start);
     match iterable {
         Object::List(items) => accumulate(&items.borrow()),
         Object::Tuple(items) => accumulate(items),
+        // A dict's values or keys, copied out first (the sum may run a
+        // float's arithmetic, never Python code, but the dict stays free).
+        Object::DictView(v) if !matches!(v.kind, crate::object::DictViewKind::Items) => {
+            let items: Vec<Object> = {
+                let d = v.dict.try_borrow().ok()?;
+                d.iter()
+                    .map(|(k, val)| match v.kind {
+                        crate::object::DictViewKind::Keys => k.0.clone(),
+                        _ => val.clone(),
+                    })
+                    .collect()
+            };
+            accumulate(&items)
+        }
         _ => None,
     }
 }
@@ -8549,6 +10032,26 @@ fn b_sorted(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(obj)
 }
 
+/// A live cursor over the dict `d` from its last entry back (see
+/// [`b_reversed`]), which keeps `owner`, the subclass's instance, if any.
+pub(crate) fn reversed_dict(
+    kind: crate::object::DictViewKind,
+    d: &Rc<RefCell<DictData>>,
+    owner: Option<Object>,
+) -> Object {
+    let len = d.borrow().len();
+    Object::Iter(Rc::new(RefCell::new(PyIterator::DictKeys {
+        kind,
+        index: len,
+        dict: Some(d.clone()),
+        len,
+        watch: Some(crate::object::DictWatch::new(d)),
+        owner,
+        reverse: true,
+        odict: None,
+    })))
+}
+
 pub(crate) fn b_reversed(args: &[Object]) -> Result<Object, RuntimeError> {
     if args.len() > 1 {
         return Err(type_error(format!(
@@ -8603,26 +10106,15 @@ pub(crate) fn b_reversed(args: &[Object]) -> Result<Object, RuntimeError> {
     // `dict.__reversed__` / `dict_keys.__reversed__` …: a *live* cursor
     // over the dict (CPython `dictiter_new(..., PyDictRevIter*_Type)`)
     // sharing the forward iterator's size/churn trip-wires.
-    let dict_rev =
-        |kind: crate::object::DictViewKind, d: &Rc<RefCell<DictData>>, owner: Option<Object>| {
-            let len = d.borrow().len();
-            Object::Iter(Rc::new(RefCell::new(PyIterator::DictKeys {
-                kind,
-                index: len,
-                dict: Some(d.clone()),
-                len,
-                watch: Some(crate::object::DictWatch::new(d)),
-                owner,
-                reverse: true,
-                odict: None,
-            })))
-        };
     match iterable {
-        Object::Dict(d) => return Ok(dict_rev(crate::object::DictViewKind::Keys, d, None)),
-        Object::DictView(v) => return Ok(dict_rev(v.kind, &v.dict, v.owner.clone())),
+        // (`mappingproxy.__reversed__` is its mapping's.)
+        Object::Dict(d) | Object::MappingProxy(d) => {
+            return Ok(reversed_dict(crate::object::DictViewKind::Keys, d, None));
+        }
+        Object::DictView(v) => return Ok(reversed_dict(v.kind, &v.dict, v.owner.clone())),
         Object::Instance(inst) if crate::instance_method(iterable, "__reversed__").is_none() => {
             if let Some(Object::Dict(d)) = inst.native.get() {
-                return Ok(dict_rev(
+                return Ok(reversed_dict(
                     crate::object::DictViewKind::Keys,
                     d,
                     Some(iterable.clone()),
@@ -8658,6 +10150,20 @@ pub(crate) fn b_reversed(args: &[Object]) -> Result<Object, RuntimeError> {
             }))));
         }
     }
+    // (A `bytearray`, which may change, and anything long are read where
+    // they are to begin with.)
+    let in_place = match iterable {
+        Object::ByteArray(_) | Object::WStr(_) => true,
+        Object::Tuple(t) => t.len() > crate::object::EARLY_LEN,
+        Object::Bytes(b) => b.len() > crate::object::EARLY_LEN,
+        Object::Str(s) => s.len() > crate::object::EARLY_LEN,
+        _ => false,
+    };
+    if in_place {
+        return Ok(Object::Iter(Rc::new(RefCell::new(
+            PyIterator::early_reversed(iterable.clone()),
+        ))));
+    }
     if let Object::Tuple(items) = iterable {
         let buf = items.to_vec();
         let index = buf.len() as i64 - 1;
@@ -8667,15 +10173,50 @@ pub(crate) fn b_reversed(args: &[Object]) -> Result<Object, RuntimeError> {
             owner: None,
         }))));
     }
+    // An iterator, a native adapter (an endless `itertools.count()`
+    // among them), a generator or a set isn't a sequence: CPython's
+    // `reversed` wants `__reversed__` or `__len__` and `__getitem__`.
+    let sequence = match iterable {
+        Object::Str(_) | Object::Bytes(_) | Object::ByteArray(_) => true,
+        Object::Instance(_) => crate::instance_method(iterable, "__getitem__").is_some(),
+        Object::Iter(_)
+        | Object::LazyIter(_)
+        | Object::Generator(_)
+        | Object::Coroutine(_)
+        | Object::AsyncGenerator(_)
+        | Object::Set(_)
+        | Object::FrozenSet(_) => false,
+        _ => lookup_method(iterable, "__getitem__").is_some(),
+    };
+    if !sequence {
+        return Err(type_error(format!(
+            "'{}' object is not reversible",
+            iterable.type_name_owned()
+        )));
+    }
     // Otherwise materialize the source in *forward* order; the Reversed
     // iterator walks it back-to-front. (CPython's `reversed` uses
     // `__reversed__` or `__len__`+`__getitem__`; a forward snapshot
     // reproduces the same sequence for the finite iterables handled here.)
-    let mut it = iterable.make_iter()?;
-    let mut buf = Vec::new();
-    while let Some(v) = it.next_value() {
-        buf.push(v);
-    }
+    let buf: Vec<Object> = if let Object::Str(text) = iterable {
+        // (A `str`'s characters, read directly: an ASCII one's are the
+        // shared one-character strings, sized exactly.)
+        if text.is_ascii() {
+            text.as_bytes()
+                .iter()
+                .map(|&c| Object::Str(crate::shared_value::SharedStr::ascii_char(c)))
+                .collect()
+        } else {
+            Object::str_chars(text)
+        }
+    } else {
+        let mut it = iterable.make_iter()?;
+        let mut buf = Vec::new();
+        while let Some(v) = it.next_value() {
+            buf.push(v);
+        }
+        buf
+    };
     let index = buf.len() as i64 - 1;
     Ok(Object::Iter(Rc::new(RefCell::new(PyIterator::Reversed {
         items: Rc::new(RefCell::new(buf)),
@@ -8796,7 +10337,10 @@ fn b_any(args: &[Object]) -> Result<Object, RuntimeError> {
 
 fn b_isinstance(args: &[Object]) -> Result<Object, RuntimeError> {
     if args.len() != 2 {
-        return Err(type_error("isinstance expected 2 arguments"));
+        return Err(type_error(format!(
+            "isinstance expected 2 arguments, got {}",
+            args.len()
+        )));
     }
     let obj = &args[0];
     let class = &args[1];
@@ -8900,28 +10444,31 @@ pub(crate) fn build_super_proxy(
     receiver: Object,
     receiver_class: Rc<crate::types::TypeObject>,
 ) -> Object {
+    thread_local! {
+        /// The proxy's keys, in the order its dict holds them, with their
+        /// hashes.
+        static KEYS: crate::gil::ReleaseUnderGil<[(i64, DictKey); 3]> = crate::gil::ReleaseUnderGil::new(["__self__", "__thisclass__", "__self_class__"]
+            .map(|name| {
+                let key = DictKey(Object::from_static(name));
+                (crate::object::dict_key_hash(&key.0), key)
+            }));
+    }
+    // `__self_class__` is CPython's `su->obj_type` — the class whose MRO is
+    // walked, passed as `owner` to descriptor `__get__`s. Also used to
+    // detect the class-bound form (`su->obj == starttype`), where
+    // descriptors get a NULL instance (so plain functions come back
+    // *unbound*: `super().__new__(cls, v)` must not prepend a second
+    // `cls`).
+    let mut values = [receiver, Object::Type(class), Object::Type(receiver_class)].into_iter();
+    let map = KEYS.with(|keys| {
+        crate::dictmap::DictMap::from_unique_hashed(3, |i| {
+            let (hash, key) = &keys[i];
+            (*hash, key.clone(), values.next().expect("three values"))
+        })
+    });
     let inst = crate::types::PyInstance {
         class: RefCell::new(proxy_type),
-        dict: Rc::new(RefCell::new({
-            let mut d = DictData::default();
-            d.insert(DictKey(Object::from_static("__self__")), receiver);
-            d.insert(
-                DictKey(Object::from_static("__thisclass__")),
-                Object::Type(class),
-            );
-            // CPython's `su->obj_type` — the class whose MRO is walked,
-            // passed as `owner` to descriptor `__get__`s. Also used to
-            // detect the class-bound form (`su->obj == starttype`),
-            // where descriptors get a NULL instance (so plain functions
-            // come back *unbound*: `super().__new__(cls, v)` must not
-            // prepend a second `cls`).
-            d.insert(
-                DictKey(Object::from_static("__self_class__")),
-                Object::Type(receiver_class),
-            );
-            d
-        }))
-        .into(),
+        dict: Rc::new(RefCell::new(DictData::from(map))).into(),
         native: crate::sync::OnceBox::new(),
         inline_values: crate::sync::Cell::new(true),
         slots: crate::sync::RefCell::new(crate::types::SlotStorage::default()),
@@ -9019,7 +10566,10 @@ pub fn super_descr_get_impl(args: &[Object]) -> Result<Object, RuntimeError> {
 
 fn b_issubclass(args: &[Object]) -> Result<Object, RuntimeError> {
     if args.len() != 2 {
-        return Err(type_error("issubclass expected 2 arguments"));
+        return Err(type_error(format!(
+            "issubclass expected 2 arguments, got {}",
+            args.len()
+        )));
     }
     let cls = match &args[0] {
         Object::Type(t) => t.clone(),
@@ -9061,12 +10611,26 @@ pub fn class_matches_classinfo_named(
             }
         }
         for arg in &args {
-            if class_matches_classinfo_named(cls, arg, func)? {
+            // (A union's `None` member stands for `type(None)`.)
+            let hit = match arg {
+                Object::None => cls.name == "NoneType",
+                _ => class_matches_classinfo_named(cls, arg, func)?,
+            };
+            if hit {
                 return Ok(true);
             }
         }
         return Ok(false);
     }
+    // A bare `None` is no class, alone or in a tuple (only a union's member
+    // stands for `type(None)`).
+    let not_a_class = || {
+        type_error(if func == "isinstance" {
+            "isinstance() arg 2 must be a type, a tuple of types, or a union"
+        } else {
+            "issubclass() arg 2 must be a class, a tuple of classes, or a union"
+        })
+    };
     // Unwrap PEP 585 generic aliases (`list[int]` → `list`) — CPython
     // treats `isinstance(x, list[int])` as `isinstance(x, list)`.
     if let Some(origin) = generic_alias_origin(info) {
@@ -9074,17 +10638,12 @@ pub fn class_matches_classinfo_named(
     }
     match info {
         Object::Type(t) => Ok(type_subclass_match(cls, t)),
-        // `None` inside a union means `type(None)` — match by class
-        // name. The `NoneType` class is the unique class with that
-        // name (we don't allow user code to redefine it).
-        Object::None => Ok(cls.name == "NoneType"),
+        Object::None => Err(not_a_class()),
         Object::Tuple(items) => {
             for it in items.iter() {
-                if let Some(args) = crate::is_pep604_union(it) {
-                    for arg in &args {
-                        if class_matches_classinfo(cls, arg)? {
-                            return Ok(true);
-                        }
+                if crate::is_pep604_union(it).is_some() {
+                    if class_matches_classinfo_named(cls, it, func)? {
+                        return Ok(true);
                     }
                 } else if let Some(origin) = generic_alias_origin(it) {
                     if class_matches_classinfo(cls, &origin)? {
@@ -9094,15 +10653,13 @@ pub fn class_matches_classinfo_named(
                     if type_subclass_match(cls, t) {
                         return Ok(true);
                     }
-                } else if matches!(it, Object::None) && cls.name == "NoneType" {
-                    return Ok(true);
+                } else if matches!(it, Object::None) {
+                    return Err(not_a_class());
                 }
             }
             Ok(false)
         }
-        _ => Err(type_error(
-            "issubclass() arg 2 must be a class, a tuple of classes, or a union",
-        )),
+        _ => Err(not_a_class()),
     }
 }
 
@@ -9139,29 +10696,63 @@ fn generic_alias_origin(info: &Object) -> Option<Object> {
     }
 }
 
-/// Map any runtime value to the [`crate::types::TypeObject`] that
-/// Dunder-named C methods that are *plain methods*, not slot wrappers,
-/// in CPython — bound they type as `builtin_function_or_method`, not
-/// `method-wrapper`. Two flavors: `__class_getitem__` (a classmethod on
-/// every type carrying it) and the `METH_COEXIST` table entries
-/// (`set.__contains__` &co. — test_pydoc
-/// test_bound_builtin_method_coexist_o).
-fn coexist_builtin_dunder(bm: &crate::object::BoundMethod, name: &str) -> bool {
-    if name == "__class_getitem__" {
-        return true;
+/// Whether the built-in method `name`, a name with two underscores at each
+/// end, is the wrapper of a type's slot on `recv` in CPython (typed
+/// `method-wrapper` once bound), and not a method like any other: one that
+/// no slot has a name for (`__format__`, `__enter__`), or an entry of the
+/// type's method table beside the slot's (`METH_COEXIST`:
+/// `set.__contains__` &co. — test_pydoc test_bound_builtin_method_coexist_o).
+pub(crate) fn is_slot_method(recv: &Object, name: &str) -> bool {
+    let Some(bare) = name.strip_prefix("__").and_then(|n| n.strip_suffix("__")) else {
+        return false;
+    };
+    if matches!(
+        bare,
+        "class_getitem"
+            | "format"
+            | "enter"
+            | "exit"
+            | "reduce"
+            | "reduce_ex"
+            | "getnewargs"
+            | "getnewargs_ex"
+            | "getstate"
+            | "setstate"
+            | "dir"
+            | "reversed"
+            | "round"
+            | "trunc"
+            | "floor"
+            | "ceil"
+            | "length_hint"
+            | "copy"
+            | "deepcopy"
+            | "missing"
+            | "complex"
+            | "bytes"
+            | "sizeof"
+            | "init_subclass"
+            | "subclasshook"
+            | "instancecheck"
+            | "subclasscheck"
+            | "subclasses"
+            | "prepare"
+            | "alloc"
+            | "getformat"
+    ) {
+        return false;
     }
-    let recv_class = match &bm.receiver {
+    let of = match recv {
         Object::Type(t) => t.name.clone(),
         other => class_of(other).name.clone(),
     };
-    matches!(
-        (recv_class.as_str(), name),
-        ("set" | "frozenset", "__contains__")
-            | ("dict", "__contains__" | "__getitem__" | "__sizeof__")
-            | ("list", "__getitem__")
+    !matches!(
+        (of.as_str(), bare),
+        ("set" | "frozenset", "contains") | ("dict", "contains" | "getitem") | ("list", "getitem")
     )
 }
 
+/// Map any runtime value to the [`crate::types::TypeObject`] that
 /// `type(x)` would return. Used by `isinstance`/`type()` and a few
 /// other reflective code paths. The mapping is the canonical
 /// equivalent of CPython's `Py_TYPE(o)`.
@@ -9197,6 +10788,37 @@ pub fn class_of(obj: &Object) -> crate::sync::Rc<crate::types::TypeObject> {
         // `types.UnionType` (CPython: `type(list[int])`, `type(int|str)`).
         Object::SimpleNamespace(d) => {
             let dict = d.borrow();
+            // (An alias as `make_generic_alias` left it.)
+            if dict.len() == 4 && crate::object::alias_parts(&dict).is_some() {
+                return bt.generic_alias_.clone();
+            }
+            // A small namespace (a generic alias's) answers from one walk
+            // of its keys, with no hashing.
+            if dict.len() <= 8 {
+                let (mut union, mut origin, mut args) = (false, false, false);
+                let mut stamped = None;
+                for (k, v) in dict.iter() {
+                    if let Object::Str(s) = &k.0 {
+                        match &**s {
+                            "__is_pep604_union__" => union = true,
+                            "__origin__" => origin = true,
+                            "__args__" => args = true,
+                            "__class__" => stamped = Some(v),
+                            _ => {}
+                        }
+                    }
+                }
+                return if union {
+                    bt.union_type_.clone()
+                } else if origin && args {
+                    match stamped {
+                        Some(Object::Type(cls)) => cls.clone(),
+                        _ => bt.generic_alias_.clone(),
+                    }
+                } else {
+                    bt.simple_namespace_.clone()
+                };
+            }
             if dict
                 .get(&DictKey(Object::from_static("__is_pep604_union__")))
                 .is_some()
@@ -9248,7 +10870,7 @@ pub fn class_of(obj: &Object) -> crate::sync::Rc<crate::types::TypeObject> {
             Object::Builtin(_) if bm.is_pymethod_type() => bt.method_.clone(),
             Object::Builtin(b) => {
                 let n = b.name.trim_start_matches('.');
-                if n.starts_with("__") && n.ends_with("__") && !coexist_builtin_dunder(bm, n) {
+                if is_slot_method(&bm.receiver, n) {
                     bt.method_wrapper_.clone()
                 } else {
                     bt.builtin_function_.clone()
@@ -9288,7 +10910,7 @@ pub fn class_of(obj: &Object) -> crate::sync::Rc<crate::types::TypeObject> {
         // `try_borrow` keeps this safe if the iterator is mid-advance.
         Object::Iter(it) => match it.try_borrow().as_deref() {
             Ok(crate::object::PyIterator::Enumerate { .. }) => bt.enumerate_.clone(),
-            Ok(crate::object::PyIterator::Reversed { .. }) => bt.reversed_.clone(),
+            Ok(c) if c.is_reversed() => bt.reversed_.clone(),
             _ => bt.iterator_.clone(),
         },
         // A native adapter reports its type: the builtin kinds their
@@ -9304,6 +10926,7 @@ pub fn class_of(obj: &Object) -> crate::sync::Rc<crate::types::TypeObject> {
                 Ok(K::Filter { .. }) => bt.filter_.clone(),
                 Ok(K::Zip { .. }) => bt.zip_.clone(),
                 Ok(K::Enumerate { .. }) => bt.enumerate_.clone(),
+                Ok(K::CallIter { .. }) => bt.callable_iterator_.clone(),
                 _ => bt.iterator_.clone(),
             }
         }
@@ -9325,6 +10948,7 @@ pub fn class_of(obj: &Object) -> crate::sync::Rc<crate::types::TypeObject> {
         // A module re-classed via `m.__class__ = ModuleSubclass` (RFC 0076
         // WS5) reports the assigned class; see `object::module_class`.
         Object::Module(m) => crate::object::module_class(m).unwrap_or_else(|| bt.module_.clone()),
+        Object::SlotDescriptor(sd) if sd.is_getset() => bt.getset_descriptor_.clone(),
         Object::SlotDescriptor(_) => bt.member_descriptor_.clone(),
         Object::Code(_) => bt.code_.clone(),
         Object::Cell(_) => bt.cell_.clone(),
@@ -9357,9 +10981,12 @@ pub fn class_of(obj: &Object) -> crate::sync::Rc<crate::types::TypeObject> {
         // C `PyTypeObject`. When the extension's type is bridged the
         // foreign `get_type` hook yields an `Object::Type`; otherwise we
         // report the base `object` (RFC 0046, wave 4).
-        Object::Foreign(s) => match crate::foreign::get_type(s) {
-            Object::Type(t) => t,
-            _ => bt.object_.clone(),
+        Object::Foreign(s) => match crate::foreign::class(s) {
+            Some(t) => t.clone(),
+            None => match crate::foreign::get_type(s) {
+                Object::Type(t) => t,
+                _ => bt.object_.clone(),
+            },
         },
     }
 }
@@ -9405,7 +11032,7 @@ pub fn matches_classinfo(obj: &Object, info: &Object) -> Result<bool, RuntimeErr
 }
 
 fn b_id(args: &[Object]) -> Result<Object, RuntimeError> {
-    let obj = one(args, "id")?;
+    let obj = only(args, "id")?;
     Ok(Object::Int(object_identity(obj)))
 }
 
@@ -9523,10 +11150,11 @@ pub fn ensure_hashable(obj: &Object) -> Result<(), RuntimeError> {
         // A class whose *metaclass* stores the `__hash__ = None`
         // anti-registration marker is unhashable (`class M(type):
         // __hash__ = None`; `hash(A)` for `A(metaclass=M)` raises).
+        Object::Type(t) if crate::object::type_hash_is_identity(t) => return Ok(()),
         Object::Type(t) => {
             let meta = t.metaclass_or_type();
             if !Rc::ptr_eq(&meta, &crate::builtin_types::builtin_types().type_)
-                && matches!(meta.lookup("__hash__"), Some(Object::None))
+                && meta.dunder(crate::types::Dunder::Hash).is_none()
             {
                 return Err(type_error(format!("unhashable type: '{}'", meta.name)));
             }
@@ -9559,13 +11187,30 @@ pub fn ensure_hashable(obj: &Object) -> Result<(), RuntimeError> {
         }
         // A PEP 604 union hashes as a frozenset of its args (CPython
         // `union_hash`), so an unhashable member propagates.
-        Object::SimpleNamespace(_) => {
+        Object::SimpleNamespace(d) => {
+            // (An alias as `make_generic_alias` left it, with no lookup.)
+            if let Some(p) = crate::object::alias_parts(&d.borrow()) {
+                ensure_hashable(p.origin)?;
+                return ensure_hashable(p.args);
+            }
             if let Some(args) = crate::is_pep604_union(obj) {
                 for a in &args {
                     ensure_hashable(a)?;
                 }
+                return Ok(());
             }
-            return Ok(());
+            let d = d.borrow();
+            let get = |name| d.get(&crate::object::StrKey(name));
+            match (get("__origin__"), get("__args__")) {
+                // A generic alias hashes as its origin and arguments.
+                (Some(origin), Some(args)) => {
+                    ensure_hashable(origin)?;
+                    return ensure_hashable(args);
+                }
+                _ if get("__weavepy_typevar__").is_some() => return Ok(()),
+                // (A `SimpleNamespace` compares by value and can change.)
+                _ => "types.SimpleNamespace",
+            }
         }
         // An instance whose class carries the `__hash__ = None`
         // anti-registration marker (explicit, or implicit from defining
@@ -9596,7 +11241,7 @@ fn reword_unhashable(err: RuntimeError, obj: &Object, role: &str) -> RuntimeErro
             let inner = exc.message();
             return type_error(format!(
                 "cannot use '{}' as a {role} ({inner})",
-                obj.type_name()
+                obj.type_name_owned()
             ));
         }
     }
@@ -9721,7 +11366,7 @@ pub fn hash_object(obj: &Object) -> Result<Object, RuntimeError> {
 }
 
 fn b_hash(args: &[Object]) -> Result<Object, RuntimeError> {
-    hash_object(one(args, "hash")?)
+    hash_object(only(args, "hash")?)
 }
 
 /// The `co_*` surface of a code object (`code_synthetic_attr`), for
@@ -9761,8 +11406,14 @@ const CODE_ATTR_NAMES: &[&str] = &[
 /// this loose because runtime helpers (typing, dataclasses, abc)
 /// only need it to enumerate user attributes.
 pub fn b_dir(args: &[Object]) -> Result<Object, RuntimeError> {
-    use std::collections::BTreeSet;
-    let mut names: BTreeSet<String> = BTreeSet::new();
+    // (The list is the caller's to fill and keep: a tracked one.)
+    let out = b_dir_names(args)?;
+    crate::gc_trace::track_built(&out);
+    Ok(out)
+}
+
+fn b_dir_names(args: &[Object]) -> Result<Object, RuntimeError> {
+    let mut names = DirNames(Vec::new());
     let obj = one(args, "dir")?;
     // Set when `getattr(obj, '__class__')` would fail — an *unset*
     // `__class__` slot (`__slots__ = ['__class__', …]`) hides the type
@@ -9781,11 +11432,11 @@ pub fn b_dir(args: &[Object]) -> Result<Object, RuntimeError> {
     }
     match obj {
         Object::Instance(inst) => {
-            for k in inst.dict_cell().borrow().keys() {
-                if let Object::Str(s) = &k.0 {
-                    names.insert(s.to_string());
-                }
-            }
+            // (The names alone: a split instance keeps its layout, whose
+            // attribute reads compiled code takes in line.)
+            inst.for_each_attr(|k, _| {
+                names.key(&k.0);
+            });
             class_hidden = matches!(
                 inst.cls().lookup("__class__"),
                 Some(Object::SlotDescriptor(_))
@@ -9793,9 +11444,7 @@ pub fn b_dir(args: &[Object]) -> Result<Object, RuntimeError> {
             if !class_hidden {
                 for t in inst.cls().mro.borrow().iter() {
                     for k in t.dict.borrow().keys() {
-                        if let Object::Str(s) = &k.0 {
-                            names.insert(s.to_string());
-                        }
+                        names.key(&k.0);
                     }
                 }
             }
@@ -9803,9 +11452,7 @@ pub fn b_dir(args: &[Object]) -> Result<Object, RuntimeError> {
         Object::Type(t) => {
             for cls in t.mro.borrow().iter() {
                 for k in cls.dict.borrow().keys() {
-                    if let Object::Str(s) = &k.0 {
-                        names.insert(s.to_string());
-                    }
+                    names.key(&k.0);
                 }
             }
             // `types.CodeType`'s getsets are synthesized in `load_attr`
@@ -9816,7 +11463,7 @@ pub fn b_dir(args: &[Object]) -> Result<Object, RuntimeError> {
             // `co_flags`/`co_argcount` on it.
             if t.name == "code" && t.flags.is_builtin {
                 for n in CODE_ATTR_NAMES {
-                    names.insert((*n).to_string());
+                    names.name(n);
                 }
             }
         }
@@ -9836,13 +11483,11 @@ pub fn b_dir(args: &[Object]) -> Result<Object, RuntimeError> {
                 .borrow()
                 .contains_key(&crate::object::DictKey(Object::from_static("__spec__")));
             if missing_spec {
-                names.insert("__spec__".to_owned());
-                names.insert("__loader__".to_owned());
+                names.name("__spec__");
+                names.name("__loader__");
             }
             for k in m.dict.borrow().keys() {
-                if let Object::Str(s) = &k.0 {
-                    names.insert(s.to_string());
-                }
+                names.key(&k.0);
             }
         }
         Object::Function(f) => {
@@ -9854,9 +11499,7 @@ pub fn b_dir(args: &[Object]) -> Result<Object, RuntimeError> {
             // `@pytest.mark.parametrize` stacked under `@given`.
             if let Some(attrs) = f.attrs.borrow().as_ref() {
                 for k in attrs.borrow().keys() {
-                    if let Object::Str(s) = &k.0 {
-                        names.insert(s.to_string());
-                    }
+                    names.key(&k.0);
                 }
             }
             for n in [
@@ -9876,13 +11519,11 @@ pub fn b_dir(args: &[Object]) -> Result<Object, RuntimeError> {
                 "__qualname__",
                 "__type_params__",
             ] {
-                names.insert(n.to_string());
+                names.name(n);
             }
             for t in class_of(obj).mro.borrow().iter() {
                 for k in t.dict.borrow().keys() {
-                    if let Object::Str(s) = &k.0 {
-                        names.insert(s.to_string());
-                    }
+                    names.key(&k.0);
                 }
             }
         }
@@ -9894,18 +11535,14 @@ pub fn b_dir(args: &[Object]) -> Result<Object, RuntimeError> {
             // `dir(obj.f)` too (test_funcattrs).
             if let Object::List(items) = b_dir(&[bm.function.clone()])? {
                 for it in items.borrow().iter() {
-                    if let Object::Str(s) = it {
-                        names.insert(s.to_string());
-                    }
+                    names.key(it);
                 }
             }
-            names.insert("__func__".to_string());
-            names.insert("__self__".to_string());
+            names.name("__func__");
+            names.name("__self__");
             for t in class_of(obj).mro.borrow().iter() {
                 for k in t.dict.borrow().keys() {
-                    if let Object::Str(s) = &k.0 {
-                        names.insert(s.to_string());
-                    }
+                    names.key(&k.0);
                 }
             }
         }
@@ -9913,9 +11550,7 @@ pub fn b_dir(args: &[Object]) -> Result<Object, RuntimeError> {
             // Generic objects: `object.__dir__` ≈ the type's attributes.
             for t in class_of(other).mro.borrow().iter() {
                 for k in t.dict.borrow().keys() {
-                    if let Object::Str(s) = &k.0 {
-                        names.insert(s.to_string());
-                    }
+                    names.key(&k.0);
                 }
             }
             // A namespace-shaped object (PEP 585 GenericAlias,
@@ -9924,9 +11559,7 @@ pub fn b_dir(args: &[Object]) -> Result<Object, RuntimeError> {
             // (`'__origin__' in dir(list[int])`).
             if let Object::SimpleNamespace(d) = other {
                 for k in d.borrow().keys() {
-                    if let Object::Str(s) = &k.0 {
-                        names.insert(s.to_string());
-                    }
+                    names.key(&k.0);
                 }
                 // A PEP 604 union (3.14 `types.UnionType`) exposes its
                 // getsets -- `__args__`, `__parameters__`, `__origin__`,
@@ -9937,7 +11570,7 @@ pub fn b_dir(args: &[Object]) -> Result<Object, RuntimeError> {
                     names.remove("__is_pep604_union__");
                     names.remove("__weave_unhashable_args__");
                     for n in ["__origin__", "__name__", "__qualname__"] {
-                        names.insert(n.to_string());
+                        names.name(n);
                     }
                 }
                 // CPython `ga_dir`: a generic alias reports `dir(origin)`
@@ -9950,9 +11583,7 @@ pub fn b_dir(args: &[Object]) -> Result<Object, RuntimeError> {
                 if let Some(Object::Type(t)) = origin {
                     for cls in t.mro.borrow().iter() {
                         for k in cls.dict.borrow().keys() {
-                            if let Object::Str(s) = &k.0 {
-                                names.insert(s.to_string());
-                            }
+                            names.key(&k.0);
                         }
                     }
                 }
@@ -9962,7 +11593,7 @@ pub fn b_dir(args: &[Object]) -> Result<Object, RuntimeError> {
             // dicts; surface the same names CPython's type dicts hold.
             if matches!(other, Object::Code(_)) {
                 for n in CODE_ATTR_NAMES {
-                    names.insert((*n).to_string());
+                    names.name(n);
                 }
             }
             let extra: &[&str] = match other {
@@ -10049,7 +11680,7 @@ pub fn b_dir(args: &[Object]) -> Result<Object, RuntimeError> {
                 _ => &[],
             };
             for n in extra {
-                names.insert((*n).to_string());
+                names.name(n);
             }
         }
     }
@@ -10068,31 +11699,171 @@ pub fn b_dir(args: &[Object]) -> Result<Object, RuntimeError> {
             "__sizeof__",
             "__str__",
         ] {
-            names.insert(n.to_string());
+            names.name(n);
         }
     }
-    Ok(Object::new_list(
-        names.into_iter().map(Object::from_str).collect(),
-    ))
+    Ok(Object::new_list(names.sorted()))
+}
+
+/// `dir()`'s names as it collects them: the dict keys' own `str` objects
+/// (a reference each, nothing copied), sorted and deduplicated once at
+/// the end.
+struct DirNames(Vec<Object>);
+
+impl DirNames {
+    /// A dict key, if it's a `str`.
+    fn key(&mut self, k: &Object) {
+        if matches!(k, Object::Str(_)) {
+            self.0.push(k.clone());
+        }
+    }
+
+    fn name(&mut self, n: &'static str) {
+        self.0.push(Object::from_static(n));
+    }
+
+    /// Drop `n` from the names collected so far.
+    fn remove(&mut self, n: &str) {
+        self.0
+            .retain(|k| !matches!(k, Object::Str(s) if s.as_ref() == n));
+    }
+
+    fn sorted(mut self) -> Vec<Object> {
+        fn as_str(o: &Object) -> &str {
+            match o {
+                Object::Str(s) => s.as_ref(),
+                _ => "",
+            }
+        }
+        self.0.sort_unstable_by(|a, b| as_str(a).cmp(as_str(b)));
+        self.0.dedup_by(|a, b| as_str(a) == as_str(b));
+        self.0
+    }
+}
+
+/// `hex`/`oct`/`bin` of a machine int: the prefix (`0x`, `0o`, `0b`, after a
+/// sign) and the digits of the magnitude in base `1 << shift`, built in a
+/// stack buffer as an ASCII string.
+fn radix_str(i: i64, letter: u8, shift: u32) -> Object {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 67];
+    let mut at = buf.len();
+    let mut m = i.unsigned_abs();
+    let mask = (1u64 << shift) - 1;
+    loop {
+        at -= 1;
+        buf[at] = DIGITS[(m & mask) as usize];
+        m >>= shift;
+        if m == 0 {
+            break;
+        }
+    }
+    at -= 2;
+    buf[at] = b'0';
+    buf[at + 1] = letter;
+    if i < 0 {
+        at -= 1;
+        buf[at] = b'-';
+    }
+    // SAFETY: only ASCII digits, letters and signs were written.
+    let text = unsafe { std::str::from_utf8_unchecked(&buf[at..]) };
+    Object::Str(SharedStr::from_ascii(text))
+}
+
+/// `hex()`, `oct()` or `bin()` of a big int (`shift` bits a digit): the
+/// magnitude's 64-bit limbs streamed from the top through a bit
+/// accumulator, each digit written straight into a buffer sized for them
+/// all, where the formatter made a byte for every digit and mapped them
+/// into a string after.
+fn big_radix_str(b: &num_bigint::BigInt, letter: u8, shift: u32) -> Object {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mag = b.magnitude();
+    let bits = mag.bits();
+    let shift64 = u64::from(shift);
+    let ndig = bits.div_ceil(shift64).max(1);
+    let mut out: Vec<u8> = Vec::with_capacity(ndig as usize + 3);
+    if b.is_negative() {
+        out.push(b'-');
+    }
+    out.push(b'0');
+    out.push(letter);
+    if bits == 0 {
+        out.push(b'0');
+    } else if 64 % shift == 0 {
+        // (Hex and binary: each limb holds whole digits, so each is
+        // written from its own limb into its place.)
+        let per = (64 / shift) as usize;
+        let mask = (1u64 << shift) - 1;
+        let nlimbs = mag.iter_u64_digits().len();
+        let top_digits = ndig as usize - per * (nlimbs - 1);
+        let start = out.len();
+        out.resize(start + ndig as usize, b'0');
+        let mut limbs = mag.iter_u64_digits().rev();
+        let top = limbs.next().unwrap_or(0);
+        let (head, rest) = out[start..].split_at_mut(top_digits);
+        for (k, c) in head.iter_mut().rev().enumerate() {
+            *c = DIGITS[((top >> (k as u32 * shift)) & mask) as usize];
+        }
+        for (chunk, limb) in rest.chunks_exact_mut(per).zip(limbs) {
+            for (k, c) in chunk.iter_mut().rev().enumerate() {
+                *c = DIGITS[((limb >> (k as u32 * shift)) & mask) as usize];
+            }
+        }
+    } else {
+        let mask = (1u128 << shift) - 1;
+        let mut limbs = mag.iter_u64_digits().rev();
+        let top = limbs.next().unwrap_or(0);
+        // The top limb's significant bits, with the leading zeros that
+        // round the whole up to a multiple of `shift` counted above them.
+        let top_bits = bits - 64 * (mag.iter_u64_digits().len() as u64 - 1);
+        let mut acc = u128::from(top);
+        let mut nacc = (top_bits + (ndig * shift64 - bits)) as u32;
+        loop {
+            while nacc >= shift {
+                nacc -= shift;
+                out.push(DIGITS[((acc >> nacc) & mask) as usize]);
+            }
+            let Some(limb) = limbs.next() else {
+                break;
+            };
+            acc = ((acc & ((1u128 << nacc) - 1)) << 64) | u128::from(limb);
+            nacc += 64;
+        }
+    }
+    // SAFETY: only ASCII digits, letters and signs were written.
+    let text = unsafe { std::str::from_utf8_unchecked(&out) };
+    Object::Str(SharedStr::from_ascii(text))
+}
+
+/// `hex(i)`, `oct(i)` and `bin(i)`'s leaf halves: an exact int, big int
+/// or bool, formatted in place. Anything else (`__index__` may run code)
+/// takes the full path.
+fn radix_fast(
+    args: &[Object],
+    f: fn(&[Object]) -> Result<Object, RuntimeError>,
+) -> Option<Result<Object, RuntimeError>> {
+    match args {
+        [Object::Int(_) | Object::Bool(_) | Object::Long(_)] => Some(f(args)),
+        _ => None,
+    }
+}
+
+pub(crate) fn hex_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    radix_fast(args, b_hex)
+}
+
+pub(crate) fn oct_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    radix_fast(args, b_oct)
+}
+
+pub(crate) fn bin_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    radix_fast(args, b_bin)
 }
 
 fn b_hex(args: &[Object]) -> Result<Object, RuntimeError> {
-    match one(args, "hex")? {
-        Object::Int(i) => {
-            if *i < 0 {
-                Ok(Object::from_str(format!("-0x{:x}", (i.unsigned_abs()))))
-            } else {
-                Ok(Object::from_str(format!("0x{i:x}")))
-            }
-        }
-        Object::Long(b) => {
-            let inner = (**b).clone();
-            if inner.is_negative() {
-                Ok(Object::from_str(format!("-0x{:x}", -inner)))
-            } else {
-                Ok(Object::from_str(format!("0x{inner:x}")))
-            }
-        }
+    match only(args, "hex")? {
+        Object::Int(i) => Ok(radix_str(*i, b'x', 4)),
+        Object::Long(b) => Ok(big_radix_str(b, b'x', 4)),
         Object::Bool(b) => Ok(Object::from_str(format!("0x{}", i64::from(*b)))),
         // The `__index__` protocol (CPython `PyNumber_Index`), full-width:
         // a `np.uint64` above `i64::MAX` still formats.
@@ -10101,22 +11872,9 @@ fn b_hex(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn b_oct(args: &[Object]) -> Result<Object, RuntimeError> {
-    match one(args, "oct")? {
-        Object::Int(i) => {
-            if *i < 0 {
-                Ok(Object::from_str(format!("-0o{:o}", i.unsigned_abs())))
-            } else {
-                Ok(Object::from_str(format!("0o{i:o}")))
-            }
-        }
-        Object::Long(b) => {
-            let inner = (**b).clone();
-            if inner.is_negative() {
-                Ok(Object::from_str(format!("-0o{:o}", -inner)))
-            } else {
-                Ok(Object::from_str(format!("0o{inner:o}")))
-            }
-        }
+    match only(args, "oct")? {
+        Object::Int(i) => Ok(radix_str(*i, b'o', 3)),
+        Object::Long(b) => Ok(big_radix_str(b, b'o', 3)),
         Object::Bool(b) => Ok(Object::from_str(format!("0o{}", i64::from(*b)))),
         // The `__index__` protocol (CPython `PyNumber_Index`).
         other => b_oct(&[coerce_index_object(other)?]),
@@ -10124,22 +11882,9 @@ fn b_oct(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn b_bin(args: &[Object]) -> Result<Object, RuntimeError> {
-    match one(args, "bin")? {
-        Object::Int(i) => {
-            if *i < 0 {
-                Ok(Object::from_str(format!("-0b{:b}", i.unsigned_abs())))
-            } else {
-                Ok(Object::from_str(format!("0b{i:b}")))
-            }
-        }
-        Object::Long(b) => {
-            let inner = (**b).clone();
-            if inner.is_negative() {
-                Ok(Object::from_str(format!("-0b{:b}", -inner)))
-            } else {
-                Ok(Object::from_str(format!("0b{inner:b}")))
-            }
-        }
+    match only(args, "bin")? {
+        Object::Int(i) => Ok(radix_str(*i, b'b', 1)),
+        Object::Long(b) => Ok(big_radix_str(b, b'b', 1)),
         Object::Bool(b) => Ok(Object::from_str(format!("0b{}", i64::from(*b)))),
         // The `__index__` protocol (CPython `PyNumber_Index`), full-width.
         other => b_bin(&[coerce_index_object(other)?]),
@@ -10147,7 +11892,7 @@ fn b_bin(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn b_chr(args: &[Object]) -> Result<Object, RuntimeError> {
-    match one(args, "chr")? {
+    match only(args, "chr")? {
         Object::Int(i) => {
             let n = *i;
             if !(0..=0x10_FFFF).contains(&n) {
@@ -10179,7 +11924,7 @@ fn b_chr(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn b_ord(args: &[Object]) -> Result<Object, RuntimeError> {
-    let arg = one(args, "ord")?;
+    let arg = only(args, "ord")?;
     let native = arg.native_value();
     match native.as_ref().unwrap_or(arg) {
         Object::Str(s) => {
@@ -10223,7 +11968,7 @@ fn b_ord(args: &[Object]) -> Result<Object, RuntimeError> {
         }
         other => Err(type_error(format!(
             "ord() expected string of length 1, but {} found",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -10267,7 +12012,7 @@ pub fn vm_intrinsic(name: &str) -> Option<Object> {
                 Object::Builtin(Rc::new(BuiltinFn {
                     name: vm_name,
                     binds_instance: false,
-                    call: Box::new(call),
+                    call: crate::plain_args::call(vm_name, call),
                     call_kw: None,
                 })),
             );
@@ -10285,7 +12030,7 @@ pub fn vm_intrinsic(name: &str) -> Option<Object> {
         t
     }
     thread_local! {
-        static TABLE: Table = build();
+        static TABLE: crate::gil::ReleaseUnderGil<Table> = crate::gil::ReleaseUnderGil::new(build());
     }
     TABLE.with(|t| t.get(name).cloned())
 }
@@ -10475,58 +12220,122 @@ fn pow_simple(base: &Object, exp: &Object) -> Result<Object, RuntimeError> {
             }
         }
         _ => Err(type_error(format!(
-            "unsupported operand type(s) for pow(): '{}' and '{}'",
-            base.type_name(),
-            exp.type_name()
+            "unsupported operand type(s) for ** or pow(): '{}' and '{}'",
+            base.type_name_owned(),
+            exp.type_name_owned()
         ))),
     }
 }
 
 fn pow_modular(base: &Object, exp: &Object, m: &Object) -> Result<Object, RuntimeError> {
+    // (Borrowed where they're already big: no copy of a long operand.)
     let (b, e, mm) = (
-        bigint_from(base, "pow")?,
-        bigint_from(exp, "pow")?,
-        bigint_from(m, "pow")?,
+        bigint_ref(base, "pow")?,
+        bigint_ref(exp, "pow")?,
+        bigint_ref(m, "pow")?,
     );
+    let (b, e, mm): (&BigInt, &BigInt, &BigInt) = (&b, &e, &mm);
     if mm.is_zero() {
         return Err(value_error("pow() 3rd argument cannot be 0"));
     }
-    use num_bigint::BigInt;
-    use num_traits::One;
-    // Work modulo |m|; CPython gives the result the *sign* of `m` at the end.
-    let m_abs: BigInt = mm.abs();
-    // Reduce the base into [0, |m|).
-    let mut base_mod: BigInt = ((&b % &m_abs) + &m_abs) % &m_abs;
-    let mut exp_val: BigInt = e.clone();
-    // A negative exponent means `pow(base, -e, m) == pow(base**-1, e, m)`,
-    // where `base**-1` is the modular inverse (CPython 3.8+). The inverse only
-    // exists when `gcd(base, m) == 1`; otherwise CPython raises ValueError.
-    if e.is_negative() {
-        match mod_inverse(&base_mod, &m_abs) {
-            Some(inv) => {
-                base_mod = inv;
-                exp_val = -e;
-            }
-            None => return Err(value_error("base is not invertible for the given modulus")),
+    // A word-size modulus works in machine integers, any other through
+    // num-bigint's `modpow` (Montgomery reduction for an odd modulus), the
+    // result taking `m`'s sign below. A negative exponent is a positive one
+    // of the base's inverse.
+    let not_invertible = || value_error("base is not invertible for the given modulus");
+    let m_abs = mm.magnitude();
+    let result = if let Ok(m) = u64::try_from(m_abs) {
+        let mut base = reduce_word(b, m);
+        if e.is_negative() {
+            base = inverse_word(base, m).ok_or_else(not_invertible)?;
         }
-    }
-    // Start from `1 % |m|`, not `1`: with modulus 1 every result is 0,
-    // including `pow(x, 0, 1)` (CPython `long_pow` reduces the accumulator).
-    let mut result: BigInt = BigInt::one() % &m_abs;
-    let zero: BigInt = BigInt::from(0i64);
-    while exp_val > zero {
-        if &exp_val % 2i64 == BigInt::one() {
-            result = (&result * &base_mod) % &m_abs;
+        BigInt::from(pow_mod_word(base, e.magnitude(), m))
+    } else {
+        let mut base = b.magnitude() % m_abs;
+        if b.is_negative() && !base.is_zero() {
+            base = m_abs - base;
         }
-        exp_val >>= 1;
-        base_mod = (&base_mod * &base_mod) % &m_abs;
-    }
-    // `result` is in [0, |m|); shift into (m, 0] when the modulus is negative
-    // so the sign matches CPython's `int.__mod__` convention.
+        if e.is_negative() {
+            let m_abs = BigInt::from(m_abs.clone());
+            let inverse = mod_inverse(&BigInt::from(base), &m_abs).ok_or_else(not_invertible)?;
+            base = inverse.into_parts().1;
+        }
+        BigInt::from(if num_traits::One::is_one(e.magnitude()) {
+            base
+        } else {
+            base.modpow(e.magnitude(), m_abs)
+        })
+    };
     if mm.is_negative() && !result.is_zero() {
-        result += &mm;
+        return Ok(Object::int_from_bigint(result + mm));
     }
     Ok(Object::int_from_bigint(result))
+}
+
+/// `b % m` in `[0, m)`, limb by limb (`2**64` folded in as a shift).
+fn reduce_word(b: &BigInt, m: u64) -> u64 {
+    let m128 = u128::from(m);
+    let mut base: u64 = 0;
+    for d in b.magnitude().iter_u64_digits().rev() {
+        base = (((u128::from(base)) << 64 | u128::from(d)) % m128) as u64;
+    }
+    if b.is_negative() && base != 0 {
+        base = m - base;
+    }
+    base
+}
+
+/// The inverse of `a` (in `[0, m)`) modulo `m`, by the extended Euclidean
+/// algorithm: `None` when the two have a common factor.
+fn inverse_word(a: u64, m: u64) -> Option<u64> {
+    let (mut r0, mut r1) = (m, a);
+    // (The factors of `a`: their signs alternate, so `positive` is that of
+    // `s1` and the sums are of magnitudes, which `m` bounds.)
+    let (mut s0, mut s1) = (0u64, 1u64);
+    let mut positive = true;
+    while r1 != 0 {
+        let q = r0 / r1;
+        (r0, r1) = (r1, r0 % r1);
+        // (The last step's factor, `m` over the common one, isn't used.)
+        (s0, s1) = (s1, q.wrapping_mul(s1).wrapping_add(s0));
+        positive = !positive;
+    }
+    if r0 != 1 {
+        return None;
+    }
+    let s = s0 % m;
+    // (`positive` is now `s1`'s, the opposite of `s0`'s.)
+    Some(if positive && s != 0 { m - s } else { s })
+}
+
+/// `b ** e % m` in `[0, m)` for a non-negative `e` and a word-size
+/// modulus `m > 0`, by square and multiply in 128-bit integers, the
+/// exponent's bits from the lowest (`b` in `[0, m)`).
+fn pow_mod_word(base: u64, e: &num_bigint::BigUint, m: u64) -> u64 {
+    if num_traits::One::is_one(e) {
+        return base;
+    }
+    let m128 = u128::from(m);
+    let mut result: u64 = (1 % m128) as u64;
+    let mut sq = base;
+    let digits: Vec<u64> = e.iter_u64_digits().collect();
+    for (i, &d) in digits.iter().enumerate() {
+        let mut d = d;
+        // (The top digit stops at its highest set bit.)
+        let bits = if i + 1 == digits.len() {
+            64 - d.leading_zeros()
+        } else {
+            64
+        };
+        for _ in 0..bits {
+            if d & 1 == 1 {
+                result = (u128::from(result) * u128::from(sq) % m128) as u64;
+            }
+            d >>= 1;
+            sq = (u128::from(sq) * u128::from(sq) % m128) as u64;
+        }
+    }
+    result
 }
 
 /// Modular inverse of `a` (already reduced into `[0, m)`) modulo `m > 0`, via
@@ -10550,6 +12359,17 @@ fn mod_inverse(a: &num_bigint::BigInt, m: &num_bigint::BigInt) -> Option<num_big
     Some(((old_s % m) + m) % m)
 }
 
+/// [`bigint_from`] borrowing a long operand instead of copying it.
+fn bigint_ref<'a>(
+    o: &'a Object,
+    fn_name: &str,
+) -> Result<std::borrow::Cow<'a, BigInt>, RuntimeError> {
+    match o {
+        Object::Long(b) => Ok(std::borrow::Cow::Borrowed(&**b)),
+        other => bigint_from(other, fn_name).map(std::borrow::Cow::Owned),
+    }
+}
+
 fn bigint_from(o: &Object, fn_name: &str) -> Result<BigInt, RuntimeError> {
     match o {
         Object::Int(i) => Ok(BigInt::from(*i)),
@@ -10557,7 +12377,7 @@ fn bigint_from(o: &Object, fn_name: &str) -> Result<BigInt, RuntimeError> {
         Object::Bool(b) => Ok(BigInt::from(i64::from(*b))),
         _ => Err(type_error(format!(
             "{fn_name}() requires integer arguments, got '{}'",
-            o.type_name()
+            o.type_name_owned()
         ))),
     }
 }
@@ -10683,7 +12503,7 @@ fn b_next(args: &[Object]) -> Result<Object, RuntimeError> {
     } else {
         Err(type_error(format!(
             "'{}' object is not an iterator",
-            it.type_name()
+            it.type_name_owned()
         )))
     }
 }
@@ -10736,7 +12556,6 @@ fn b_mark_iterable_coroutine(args: &[Object]) -> Result<Object, RuntimeError> {
         attrs: RefCell::new(Some(f.attrs())),
         slots_raw: RefCell::new(f.slots().borrow().clone()).into(),
         slot_seed: RefCell::new(None),
-        closure_cells: std::sync::OnceLock::new(),
         // The copied slot store carries any override along.
         defaults_override: crate::object::OverrideFlag::new(f.defaults_maybe_overridden()),
         names_kept: crate::sync::Cell::new(0),
@@ -10754,7 +12573,10 @@ fn b_anext(_args: &[Object]) -> Result<Object, RuntimeError> {
 
 pub(crate) fn b_divmod(args: &[Object]) -> Result<Object, RuntimeError> {
     if args.len() != 2 {
-        return Err(type_error("divmod expected 2 arguments"));
+        return Err(type_error(format!(
+            "divmod expected 2 arguments, got {}",
+            args.len()
+        )));
     }
     // Float divmod is a single fused operation in CPython with its own
     // ZeroDivisionError message ("division by zero"), and computing `//`
@@ -10786,7 +12608,34 @@ pub(crate) fn b_divmod(args: &[Object]) -> Result<Object, RuntimeError> {
             ]));
         }
     }
-    let q = crate::binary_op(&args[0], &args[1], weavepy_compiler::BinOpKind::FloorDiv)?;
+    // (Ints of which one is big: `//` and `%` would divide twice.)
+    if matches!(&args[0], Object::Long(_)) || matches!(&args[1], Object::Long(_)) {
+        if let (Some(x), Some(y)) = (crate::int_ref(&args[0]), crate::int_ref(&args[1])) {
+            if !y.is_zero() {
+                let (q, r) = crate::floor_divmod(&x, &y, true);
+                return Ok(Object::new_tuple_array([q.expect("asked for"), r]));
+            }
+        }
+    }
+    let q = match crate::binary_op(&args[0], &args[1], weavepy_compiler::BinOpKind::FloorDiv) {
+        Ok(q) => q,
+        // (Operands `//` doesn't take: the error names `divmod()`.)
+        Err(_)
+            if !args.iter().all(|a| {
+                matches!(
+                    a,
+                    Object::Int(_) | Object::Long(_) | Object::Float(_) | Object::Bool(_)
+                )
+            }) =>
+        {
+            return Err(type_error(format!(
+                "unsupported operand type(s) for divmod(): '{}' and '{}'",
+                args[0].type_name_owned(),
+                args[1].type_name_owned()
+            )));
+        }
+        Err(e) => return Err(e),
+    };
     let r = crate::binary_op(&args[0], &args[1], weavepy_compiler::BinOpKind::Mod)?;
     Ok(Object::new_tuple_array([q, r]))
 }
@@ -10844,7 +12693,7 @@ pub(crate) fn b_round(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "'{}' object cannot be interpreted as an integer",
-                other.type_name()
+                other.type_name_owned()
             )));
         }
     };
@@ -10868,7 +12717,10 @@ pub(crate) fn b_round(args: &[Object]) -> Result<Object, RuntimeError> {
             // to `n` decimal places. Fresh object in CPython (NaN identity).
             Some(n) => double_round(*f, n).map(crate::object::fresh_float),
         },
-        _ => Err(type_error("round() argument must be int or float")),
+        other => Err(type_error(format!(
+            "type {} doesn't define __round__ method",
+            other.type_name_owned()
+        ))),
     }
 }
 
@@ -10897,8 +12749,13 @@ fn float_to_int_obj(r: f64) -> Object {
 /// unchanged; negative `ndigits` round to a power of ten (ties-to-even).
 fn round_int(value: &Object, ndigits: Option<i64>) -> Result<Object, RuntimeError> {
     let n = match ndigits {
-        None => return Ok(value.clone()),
-        Some(n) if n >= 0 => return Ok(value.clone()),
+        // `bool.__round__` is `int.__round__`: the result is a plain `int`.
+        None | Some(0..) => {
+            return Ok(match value {
+                Object::Bool(b) => Object::Int(i64::from(*b)),
+                _ => value.clone(),
+            });
+        }
         Some(n) => n,
     };
     // Negative ndigits: round to 10^(-n) via BigInt to stay exact.
@@ -10945,6 +12802,26 @@ fn double_round(x: f64, ndigits: i64) -> Result<f64, RuntimeError> {
     }
     if ndigits < -308 {
         return Ok(0.0 * x);
+    }
+    // A value whose scaled `x * 10**ndigits` (below 2**52) lies clear of a
+    // halfway point by more than twice that product's rounding error: the
+    // exact value rounds to the same integer `k`, and `k / 10**ndigits`
+    // (both exact, so one correctly rounded division) is the double
+    // nearest the decimal the exact path parses. (A tie or near-tie goes
+    // on to the exact path.)
+    if (1..=22).contains(&ndigits) {
+        let p = 10f64.powi(ndigits as i32);
+        let y = x * p;
+        if y.abs() < 4_503_599_627_370_496.0 {
+            let floor = y.floor();
+            let frac = y - floor;
+            if (frac - 0.5).abs() > 2.0 * f64::EPSILON * y.abs().max(1.0) {
+                let k = if frac > 0.5 { floor + 1.0 } else { floor };
+                let r = k / p;
+                // (A zero keeps `x`'s sign, as the decimal "-0.0" parses.)
+                return Ok(if r == 0.0 { 0.0f64.copysign(x) } else { r });
+            }
+        }
     }
     if ndigits >= 0 {
         let s = format!("{:.*}", ndigits as usize, x);
@@ -11042,6 +12919,18 @@ fn str_self(args: &[Object]) -> Result<std::borrow::Cow<'_, str>, RuntimeError> 
     }
 }
 
+/// The text of a string, or of an instance of a subclass of `str`.
+pub(crate) fn text_of(obj: &Object) -> Option<&Object> {
+    match obj {
+        Object::Str(_) | Object::WStr(_) => Some(obj),
+        Object::Instance(inst) => match inst.native.get() {
+            text @ Some(Object::Str(_) | Object::WStr(_)) => text,
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// A `str`/`WStr` *argument* (not the receiver) as a bridged Rust string;
 /// `None` for any non-string object so callers can raise their own
 /// method-specific `TypeError`.
@@ -11074,21 +12963,75 @@ fn str_result(args: &[Object], result: String) -> Object {
 /// CPython parity: enforce positional arity on native `str` methods the
 /// way the C argument clinic / `METH_NOARGS` do. `args[0]` is the
 /// receiver; `min`/`max` bound the *user-visible* argument count.
+#[inline]
 fn str_arity(name: &str, args: &[Object], min: usize, max: usize) -> Result<(), RuntimeError> {
     let given = args.len().saturating_sub(1);
+    if given > max || given < min {
+        return Err(str_arity_error(name, given, min, max));
+    }
+    Ok(())
+}
+
+/// [`str_arity`]'s `TypeError`, out of line.
+#[cold]
+#[inline(never)]
+fn str_arity_error(name: &str, given: usize, min: usize, max: usize) -> RuntimeError {
     if given > max {
-        return Err(type_error(if max == 0 {
+        return type_error(if max == 0 {
             format!("str.{name}() takes no arguments ({given} given)")
         } else {
             format!("{name} expected at most {max} arguments, got {given}")
-        }));
+        });
     }
-    if given < min {
-        return Err(type_error(format!(
-            "{name} expected at least {min} arguments, got {given}"
-        )));
+    type_error(format!(
+        "{name} expected at least {min} arguments, got {given}"
+    ))
+}
+
+/// `lower()` or `upper()` of an ASCII `str` of 2 to 16 bytes (a word, a
+/// name, a header key: `sorted(words, key=str.lower)`), mapped eight bytes
+/// at a time: each byte in the range to change (`A`-`Z` for `lower()`)
+/// found by two adds whose top bits bracket it, its case bit flipped. The
+/// receiver itself when nothing changes, as the longer path answers; `None`
+/// for another length or mapping. (The text is ASCII, so no add carries
+/// out of its byte; the zero padding is never in range.)
+#[inline]
+fn short_ascii_case(
+    recv: &Object,
+    s: &SharedStr,
+    case: crate::unicode_case::AsciiCase,
+) -> Option<Object> {
+    use crate::unicode_case::AsciiCase as C;
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let b = s.as_bytes();
+    if !(2..=16).contains(&b.len()) {
+        return None;
     }
-    Ok(())
+    // (`0x80 - first` sets a byte's top bit from `first` on; `0x80 - last
+    // - 1` from past `last`.)
+    let (from, past) = match case {
+        C::Lower => (0x80 - u64::from(b'A'), 0x80 - u64::from(b'Z') - 1),
+        C::Upper => (0x80 - u64::from(b'a'), 0x80 - u64::from(b'z') - 1),
+        _ => return None,
+    };
+    let mut w = [0u8; 16];
+    w[..b.len()].copy_from_slice(b);
+    let words = [
+        u64::from_le_bytes(w[..8].try_into().ok()?),
+        u64::from_le_bytes(w[8..].try_into().ok()?),
+    ];
+    let flips = words.map(|x| ((x + ONES * from) & !(x + ONES * past) & (ONES << 7)) >> 2);
+    if flips == [0, 0] {
+        return Some(recv.clone());
+    }
+    w[..8].copy_from_slice(&(words[0] ^ flips[0]).to_le_bytes());
+    w[8..].copy_from_slice(&(words[1] ^ flips[1]).to_le_bytes());
+    let n = b.len();
+    // SAFETY: ASCII mapped to ASCII: `n` bytes of valid text, `n` code
+    // points.
+    Some(Object::Str(unsafe {
+        SharedStr::build_unchecked(n, Some(n), |out| out.push(&w[..n]))
+    }))
 }
 
 /// An ASCII `str` receiver's case mapping, written straight into the
@@ -11100,6 +13043,32 @@ fn ascii_case_result(args: &[Object], case: crate::unicode_case::AsciiCase) -> O
     };
     if !SharedStr::is_ascii(s) {
         return None;
+    }
+    if let Some(out) = short_ascii_case(&args[0], s, case) {
+        return Some(out);
+    }
+    // (An exact `str` already in the case `lower()` or `upper()` maps to:
+    // itself, as CPython may return it, with nothing built.)
+    let unchanged = match case {
+        crate::unicode_case::AsciiCase::Lower => !s.as_bytes().iter().any(u8::is_ascii_uppercase),
+        crate::unicode_case::AsciiCase::Upper => !s.as_bytes().iter().any(u8::is_ascii_lowercase),
+        _ => false,
+    };
+    if unchanged {
+        return Some(args[0].clone());
+    }
+    // (A one-character result is the shared string, as CPython's is.)
+    if let [c] = s.as_bytes() {
+        use crate::unicode_case::AsciiCase as C;
+        let mapped = match case {
+            C::Lower => c.to_ascii_lowercase(),
+            C::Upper | C::Title | C::Capitalize => c.to_ascii_uppercase(),
+            C::Swap if c.is_ascii_lowercase() => c.to_ascii_uppercase(),
+            C::Swap => c.to_ascii_lowercase(),
+        };
+        if let Some(one) = SharedStr::ascii_char_built(mapped) {
+            return Some(Object::Str(one));
+        }
     }
     // SAFETY: an ASCII case mapping of ASCII text is ASCII of the same
     // length, all of it written (see `ascii_case_into`).
@@ -11151,32 +13120,53 @@ fn strip_fast(args: &[Object], left: bool, right: bool) -> Option<Object> {
         return None;
     };
     let spaces = matches!(args.get(1), None | Some(Object::None));
-    let mut set = [false; 128];
-    match args.get(1) {
-        None | Some(Object::None) => set = *ascii_space_table(),
+    // (The ASCII characters stripped, one bit each in two words: a table
+    // of 128 flags cost each call its zeroing and copying, and one
+    // 128-bit mask its two-word shifts.)
+    let set: [u64; 2] = match args.get(1) {
+        None | Some(Object::None) => [ascii_space_mask(), 0],
         Some(Object::Str(chars)) if chars.is_ascii() => {
-            for &c in chars.as_bytes() {
-                set[usize::from(c)] = true;
-            }
+            chars.as_bytes().iter().fold([0, 0], |mut m, &c| {
+                m[usize::from(c >> 6)] |= 1 << (c & 63);
+                m
+            })
         }
         _ => return None,
-    }
+    };
     let b = s.as_bytes();
-    let strips = |c: u8| c < 0x80 && set[usize::from(c)];
+    let strips = |c: u8| c < 0x80 && (set[usize::from(c >> 6) & 1] >> (c & 63)) & 1 != 0;
     let (mut lo, mut hi) = (0, b.len());
+    // (After sixteen, a run of one character goes eight at a time.)
     if left {
         while lo < hi && strips(b[lo]) {
             lo += 1;
+            if lo == 16 {
+                let run = [b[lo - 1]; 8];
+                while b[lo..hi].starts_with(&run) {
+                    lo += 8;
+                }
+            }
         }
     }
     if right {
         while hi > lo && strips(b[hi - 1]) {
             hi -= 1;
+            if b.len() - hi == 16 {
+                let run = [b[hi]; 8];
+                while b[lo..hi].ends_with(&run) {
+                    hi -= 8;
+                }
+            }
         }
     }
     // (A non-ASCII character may be Unicode whitespace.)
-    if spaces && ((left && lo < hi && b[lo] >= 0x80) || (right && hi > lo && b[hi - 1] >= 0x80)) {
-        return None;
+    if spaces {
+        let space = |c: Option<char>| c.is_some_and(crate::unicode_case::is_space);
+        if (left && lo < hi && b[lo] >= 0x80 && space(s[lo..hi].chars().next()))
+            || (right && hi > lo && b[hi - 1] >= 0x80 && space(s[lo..hi].chars().next_back()))
+        {
+            return None;
+        }
     }
     if lo == 0 && hi == b.len() {
         return Some(args[0].clone());
@@ -11201,7 +13191,7 @@ fn str_strip(args: &[Object]) -> Result<Object, RuntimeError> {
         None | Some(Object::None) => s.trim_matches(crate::unicode_case::is_space).to_owned(),
         Some(arg) => {
             let chars =
-                str_arg_bridged(arg).ok_or_else(|| type_error("strip() argument must be str"))?;
+                str_arg_bridged(arg).ok_or_else(|| type_error("strip arg must be None or str"))?;
             let set: Vec<char> = chars.chars().collect();
             s.trim_matches(|c| set.contains(&c)).to_owned()
         }
@@ -11241,9 +13231,75 @@ fn split_maxsplit(o: Option<&Object>) -> Result<i64, RuntimeError> {
 /// from it so the two can never disagree. The byte scan below is what
 /// makes whitespace splitting cheap on the ASCII text it almost always
 /// gets: `str::split(char_predicate)` decodes every character.
+/// [`ascii_space_table`] as one bit per character: every ASCII space
+/// (`\t` through `\r`, the four separators `\x1c` through `\x1f`, and
+/// `' '`) is below 64.
+#[inline]
+fn ascii_space_mask() -> u64 {
+    const MASK: u64 = (0x1f_u64 << 9) | (0xf_u64 << 0x1c) | (1 << b' ');
+    debug_assert!((0u8..128)
+        .all(|c| crate::unicode_case::is_space(c as char) == (c < 64 && (MASK >> c) & 1 != 0)));
+    MASK
+}
+
 fn ascii_space_table() -> &'static [bool; 128] {
     static TABLE: std::sync::OnceLock<[bool; 128]> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| std::array::from_fn(|i| crate::unicode_case::is_space(i as u8 as char)))
+}
+
+/// The bytes of a text that may begin a space (see `space_at` in
+/// [`str_split_whitespace`]), found eight at a time.
+struct SpaceLeads<'a> {
+    b: &'a [u8],
+    base: usize,
+    /// The top bit of each of the eight bytes from `base` that may.
+    found: u64,
+}
+
+impl SpaceLeads<'_> {
+    /// The first such byte from `i` on, or the length. `i` never goes back.
+    #[inline]
+    fn at(&mut self, mut i: usize) -> usize {
+        loop {
+            if i >= self.base + 8 {
+                if i >= self.b.len() {
+                    return self.b.len();
+                }
+                self.base = i;
+                self.found = space_leads(self.b, i);
+            }
+            let left = self.found >> (8 * (i - self.base));
+            if left != 0 {
+                return i + left.trailing_zeros() as usize / 8;
+            }
+            i = self.base + 8;
+        }
+    }
+}
+
+/// The top bit of each byte in the eight from `at` that is at most `' '`,
+/// 0xC2 or 0xE0 through 0xE3 (0xE0 begins no space, and is one mask less
+/// this way).
+#[inline]
+fn space_leads(b: &[u8], at: usize) -> u64 {
+    const LOW: u64 = u64::MAX / 0xff * 0x7f;
+    const fn all(c: u8) -> u64 {
+        u64::MAX / 0xff * c as u64
+    }
+    let rest = &b[at..];
+    let x = match rest.first_chunk::<8>() {
+        Some(w) => u64::from_le_bytes(*w),
+        None => {
+            // (Past the end: a byte that begins nothing.)
+            let mut w = [0xff; 8];
+            w[..rest.len()].copy_from_slice(rest);
+            u64::from_le_bytes(w)
+        }
+    };
+    // The top bit of each zero byte of `y`.
+    let zero = |y: u64| !(((y & LOW) + LOW) | y | LOW);
+    let low = !(((x & LOW) + all(0x5f)) | x) & !LOW;
+    low | zero(x ^ all(0xc2)) | zero((x & all(0xfc)) ^ all(0xe0))
 }
 
 fn str_split_whitespace(s: &str, ascii: bool, maxsplit: i64) -> Vec<Object> {
@@ -11251,7 +13307,14 @@ fn str_split_whitespace(s: &str, ascii: bool, maxsplit: i64) -> Vec<Object> {
     // Presized: `collect()` over a filtered split carries no size hint.
     // English prose averages under five letters a word, so a quarter of
     // the length covers a sentence without growing (each growth copies).
-    let mut out = Vec::with_capacity((s.len() / 4).min(256) + 1);
+    // (A short string's fields can't outnumber half its length, rounded
+    // up: `"a b c d"` takes four slots, not two and then a regrowth.)
+    let cap = if s.len() <= 16 {
+        s.len().div_ceil(2)
+    } else {
+        (s.len() / 4).min(256) + 1
+    };
+    let mut out = Vec::with_capacity(cap);
     let limit = if maxsplit < 0 { i64::MAX } else { maxsplit };
     let mut splits = 0i64;
     if ascii {
@@ -11277,24 +13340,58 @@ fn str_split_whitespace(s: &str, ascii: bool, maxsplit: i64) -> Vec<Object> {
             while i < b.len() && !is_space(b[i]) {
                 i += 1;
             }
-            out.push(Object::Str(SharedStr::from_ascii(&s[start..i])));
+            // (A one-character field is the shared string, as CPython's.)
+            out.push(Object::Str(if i - start == 1 {
+                SharedStr::ascii_char(b[start])
+            } else {
+                SharedStr::from_ascii(&s[start..i])
+            }));
             splits += 1;
         }
         return out;
     }
-    let mut rest = s;
+    let table = ascii_space_table();
+    let b = s.as_bytes();
+    // The width of the space at byte `i`, or 0. Every space past ASCII
+    // starts with one of four lead bytes (U+0085 and U+00A0, U+1680, those
+    // from U+2000 on, U+3000); any other byte, one inside a character
+    // included, is no space's first.
+    let space_at = |i: usize| -> usize {
+        match b[i] {
+            c if c < 0x80 => usize::from(c <= b' ' && table[usize::from(c)]),
+            0xC2 | 0xE1..=0xE3 => match s[i..].chars().next() {
+                Some(c) if is_space(c) => c.len_utf8(),
+                _ => 0,
+            },
+            _ => 0,
+        }
+    };
+    let mut stops = SpaceLeads {
+        b,
+        base: 0,
+        found: space_leads(b, 0),
+    };
+    let mut i = 0;
     loop {
-        rest = rest.trim_start_matches(is_space);
-        if rest.is_empty() {
+        while i < b.len() {
+            match space_at(i) {
+                0 => break,
+                n => i += n,
+            }
+        }
+        if i == b.len() {
             break;
         }
         if splits >= limit {
-            out.push(Object::Str(SharedStr::from(rest)));
+            out.push(Object::Str(SharedStr::from(&s[i..])));
             break;
         }
-        let end = rest.find(is_space).unwrap_or(rest.len());
-        out.push(Object::Str(SharedStr::from(&rest[..end])));
-        rest = &rest[end..];
+        let start = i;
+        i = stops.at(i + 1);
+        while i < b.len() && space_at(i) == 0 {
+            i = stops.at(i + 1);
+        }
+        out.push(Object::Str(SharedStr::from(&s[start..i])));
         splits += 1;
     }
     out
@@ -11316,18 +13413,155 @@ fn new_str_split_list(items: Vec<Object>) -> Object {
 }
 
 /// `str.split`'s and `str.rsplit`'s keywords: `sep` and `maxsplit` only.
-fn split_keywords(name: &str, kwargs: &[(String, Object)]) -> Result<(), RuntimeError> {
-    match kwargs.iter().find(|(k, _)| k != "sep" && k != "maxsplit") {
-        Some((k, _)) => Err(type_error(format!(
-            "{name}() got an unexpected keyword argument '{k}'"
-        ))),
-        None => Ok(()),
+fn split_keywords(
+    name: &str,
+    args: &[Object],
+    kwargs: &[(String, Object)],
+) -> Result<(), RuntimeError> {
+    if kwargs.is_empty() {
+        return Ok(());
     }
+    // (CPython's argument parser counts first, then names.)
+    let positional = args.len().saturating_sub(1);
+    let total = positional + kwargs.len();
+    if total > 2 {
+        let what = if positional == 0 {
+            "keyword arguments"
+        } else {
+            "arguments"
+        };
+        return Err(type_error(format!(
+            "{name}() takes at most 2 {what} ({total} given)"
+        )));
+    }
+    for (k, _) in kwargs {
+        // (`args` holds the receiver first: `sep` is argument 1.)
+        let pos = match k.as_str() {
+            "sep" => 1,
+            "maxsplit" => 2,
+            _ => {
+                return Err(type_error(format!(
+                    "{name}() got an unexpected keyword argument '{k}'"
+                )))
+            }
+        };
+        if args.len() > pos {
+            return Err(type_error(format!(
+                "argument for {name}() given by name ('{k}') and position ({pos})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `s.split(sep=None, maxsplit=-1)`'s keyword half (see
+/// `leaf_builtins::register_fast_kw`): the receiver, then `sep` and
+/// `maxsplit`, each `Unbound` when the call left it out. A `str` or `None`
+/// separator and an `int` count split as the full method does, running no
+/// code.
+pub(crate) fn str_split_kw_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv @ Object::Str(_), sep, maxsplit] = args else {
+        return None;
+    };
+    let sep = match sep {
+        Object::Unbound => Object::None,
+        Object::None | Object::Str(_) => sep.clone(),
+        _ => return None,
+    };
+    let maxsplit = match maxsplit {
+        Object::Unbound => Object::Int(-1),
+        Object::Int(_) => maxsplit.clone(),
+        _ => return None,
+    };
+    Some(str_split(&[recv.clone(), sep, maxsplit], &[]))
+}
+
+/// `s.rsplit(sep=None, maxsplit=-1)`'s keyword half, as
+/// [`str_split_kw_fast`] is `split`'s.
+pub(crate) fn str_rsplit_kw_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv @ Object::Str(_), sep, maxsplit] = args else {
+        return None;
+    };
+    let sep = match sep {
+        Object::Unbound => Object::None,
+        Object::None | Object::Str(_) => sep.clone(),
+        _ => return None,
+    };
+    let maxsplit = match maxsplit {
+        Object::Unbound => Object::Int(-1),
+        Object::Int(_) => maxsplit.clone(),
+        _ => return None,
+    };
+    Some(str_rsplit(&[recv.clone(), sep, maxsplit], &[]))
+}
+
+/// `s.splitlines(keepends=False)`'s keyword half: a `bool` or `int` flag
+/// (whose truth runs no code).
+pub(crate) fn str_splitlines_kw_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv @ Object::Str(_), keepends] = args else {
+        return None;
+    };
+    let keepends = match keepends {
+        Object::Unbound => Object::Bool(false),
+        Object::Bool(_) | Object::Int(_) => keepends.clone(),
+        _ => return None,
+    };
+    Some(str_splitlines(&[recv.clone(), keepends], &[]))
+}
+
+/// `n.to_bytes(length=1, byteorder='big', *, signed=False)`'s keyword
+/// half: an `int` length, a `str` order and a `bool` or `int` flag, each
+/// taking its default where the call left it out.
+pub(crate) fn int_to_bytes_kw_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv @ (Object::Int(_) | Object::Bool(_) | Object::Long(_)), length, order, signed] = args
+    else {
+        return None;
+    };
+    let length = match length {
+        Object::Unbound => Object::Int(1),
+        Object::Int(_) => length.clone(),
+        _ => return None,
+    };
+    let order = match order {
+        Object::Unbound => Object::from_static("big"),
+        Object::Str(_) => order.clone(),
+        _ => return None,
+    };
+    let signed = match signed {
+        Object::Unbound => Object::Bool(false),
+        Object::Bool(_) | Object::Int(_) => signed.clone(),
+        _ => return None,
+    };
+    Some(int_to_bytes_body(
+        &[recv.clone(), length, order, signed],
+        &[],
+    ))
 }
 
 fn str_split(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+    // `s.split(sep)` and `s.split(sep, n)` of exact strings: nothing to
+    // bridge, no keywords to place.
+    if let ([recv @ Object::Str(s), Object::Str(sep), rest @ ..], true) = (args, kwargs.is_empty())
+    {
+        let maxsplit = match rest {
+            [] => Some(-1),
+            [Object::Int(n)] => Some(*n),
+            _ => None,
+        };
+        if let (Some(maxsplit), false) = (maxsplit, sep.is_empty()) {
+            let ascii = SharedStr::char_count(s) == s.len();
+            let mut out = str_split_sep(s, ascii, sep, maxsplit);
+            // (A string that needed no splitting is the one item itself.)
+            if let [Object::Str(only)] = &out[..] {
+                if only.len() == s.len() {
+                    out[0] = recv.clone();
+                }
+            }
+            return Ok(new_str_split_list(out));
+        }
+    }
     str_arity("split", args, 0, 2)?;
-    split_keywords("split", kwargs)?;
+    split_keywords("split", args, kwargs)?;
     let s = str_self(args)?;
     let sep = arg_or_kw(args, 1, kwargs, "sep");
     let maxsplit = split_maxsplit(arg_or_kw(args, 2, kwargs, "maxsplit"))?;
@@ -11372,8 +13606,53 @@ fn str_split(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Run
 /// separator scans with `memchr` rather than `str::split`'s searcher,
 /// whose setup costs more than splitting a short line; fields of ASCII
 /// text are born knowing their counts.
+/// Where `byte` occurs in `h` (at most 64 bytes long): bit `i` set when
+/// `h[i] == byte`, found eight bytes at a time (the last word overlapping
+/// the one before it where the length isn't a multiple of eight).
+#[inline]
+fn short_byte_mask(h: &[u8], byte: u8) -> u64 {
+    debug_assert!(h.len() <= 64);
+    const LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    let pat = u64::from(byte) * 0x0101_0101_0101_0101;
+    // Bit `j` set for each byte `j` of the word equal to `byte`: a byte's
+    // high bit survives the masked add only where the byte is zero, with
+    // no borrow from its neighbours; the multiply gathers the eight high
+    // bits into the top byte.
+    let word = |at: usize| -> u64 {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&h[at..at + 8]);
+        let w = u64::from_le_bytes(b) ^ pat;
+        let zero = !(((w & LO7) + LO7) | w | LO7);
+        ((zero >> 7).wrapping_mul(0x0102_0408_1020_4080)) >> 56
+    };
+    let n = h.len();
+    if n < 8 {
+        return h
+            .iter()
+            .enumerate()
+            .filter(|&(_, &b)| b == byte)
+            .fold(0, |m, (i, _)| m | (1 << i));
+    }
+    let mut mask = 0u64;
+    let mut at = 0;
+    while at + 8 <= n {
+        mask |= word(at) << at;
+        at += 8;
+    }
+    if at < n {
+        mask |= word(n - 8) << (n - 8);
+    }
+    mask
+}
+
 fn str_split_sep(s: &str, ascii: bool, sep: &str, maxsplit: i64) -> Vec<Object> {
     let piece = |text: &str| {
+        // (A one-character field is the shared string.)
+        if let [c] = text.as_bytes() {
+            if c.is_ascii() {
+                return str_piece(text);
+            }
+        }
         Object::Str(if ascii {
             SharedStr::from_ascii(text)
         } else {
@@ -11384,12 +13663,89 @@ fn str_split_sep(s: &str, ascii: bool, sep: &str, maxsplit: i64) -> Vec<Object> 
     if let [byte] = *sep.as_bytes() {
         let mut out = Vec::new();
         let mut start = 0;
-        for at in memchr::memchr_iter(byte, s.as_bytes()) {
+        // (A short line by its separators' mask, read a word at a time:
+        // `memchr`'s vector setup costs more there, and a pass by byte
+        // to count the fields, then another to split, cost 450
+        // instructions for a line of 30. The count sizes the vector once:
+        // room for four regrew for `"a,b,c,d,e,f,g,h".split(",")`.)
+        if s.len() <= 64 {
+            let mut seps = short_byte_mask(s.as_bytes(), byte);
+            out.reserve_exact((seps.count_ones() as usize).min(limit) + 1);
+            while seps != 0 {
+                if out.len() == limit {
+                    break;
+                }
+                let at = seps.trailing_zeros() as usize;
+                seps &= seps - 1;
+                out.push(piece(&s[start..at]));
+                start = at + 1;
+            }
+            out.push(piece(&s[start..]));
+            return out;
+        }
+        // (A longer one a window of 64 at a time by the same masks while
+        // the separators come close together: `memchr` restarted its
+        // vector scan at each of them. Once a window holds two or fewer,
+        // the rest goes to `memchr`, which skips long fields faster.)
+        let h = s.as_bytes();
+        let mut base = 0;
+        if limit <= 64 {
+            out.reserve_exact(limit + 1);
+        }
+        while base + 64 <= h.len() {
+            let mut seps = short_byte_mask(&h[base..base + 64], byte);
+            let dense = seps.count_ones() > 2;
+            while seps != 0 {
+                if out.len() == limit {
+                    out.push(piece(&s[start..]));
+                    return out;
+                }
+                let at = base + seps.trailing_zeros() as usize;
+                seps &= seps - 1;
+                out.push(piece(&s[start..at]));
+                start = at + 1;
+            }
+            base += 64;
+            if !dense {
+                break;
+            }
+        }
+        for at in memchr::memchr_iter(byte, &h[base..]) {
             if out.len() == limit {
                 break;
             }
+            let at = base + at;
             out.push(piece(&s[start..at]));
             start = at + 1;
+        }
+        out.push(piece(&s[start..]));
+        return out;
+    }
+    // A short separator (`", "`, `"\r\n"`) by a `memchr` scan for its
+    // first byte, as `str.replace` finds a short needle: the two-way
+    // searcher's setup cost more than a short line's whole split. (The
+    // first byte starts a character, so every hit is a boundary.)
+    if (2..=16).contains(&sep.len()) {
+        let (h, n) = (s.as_bytes(), sep.as_bytes());
+        let mut out = Vec::with_capacity(4);
+        let (mut start, mut i) = (0, 0);
+        if let Some(last_start) = h.len().checked_sub(n.len()) {
+            while i <= last_start {
+                let Some(off) = memchr::memchr(n[0], &h[i..=last_start]) else {
+                    break;
+                };
+                let at = i + off;
+                if short_bytes_eq(&h[at + 1..at + n.len()], &n[1..]) {
+                    if out.len() == limit {
+                        break;
+                    }
+                    out.push(piece(&s[start..at]));
+                    start = at + n.len();
+                    i = start;
+                } else {
+                    i = at + 1;
+                }
+            }
         }
         out.push(piece(&s[start..]));
         return out;
@@ -11411,10 +13767,63 @@ fn str_join(args: &[Object]) -> Result<Object, RuntimeError> {
         let joined = match &args[1] {
             Object::List(items) => join_exact_strings(&items.borrow(), sep),
             Object::Tuple(items) => join_exact_strings(items, sep),
+            // (`", ".join(d)`, `"".join(d.values())`, `",".join(names)` of
+            // a set: an exact dict's, view's or set's contents, read where
+            // they lie.)
+            src @ (Object::Dict(_)
+            | Object::DictView(_)
+            | Object::Set(_)
+            | Object::FrozenSet(_)) => crate::seqiter::plain_contents(src).and_then(|parts| {
+                if parts.is_empty() {
+                    Some(Object::from_static(""))
+                } else {
+                    join_exact_strings(&parts, sep)
+                }
+            }),
             _ => None,
         };
         if let Some(joined) = joined {
             return Ok(joined);
+        }
+        // `"".join(reversed(xs))`: the rest of the reversed snapshot read
+        // back to front at once, the iterator left exhausted and detached
+        // as its last step leaves it (as `list(reversed(xs))` drains it).
+        if let Object::Iter(it) = &args[1] {
+            if let Ok(mut cursor) = it.try_borrow_mut() {
+                cursor.settle();
+                if let PyIterator::Reversed {
+                    items,
+                    index,
+                    owner,
+                } = &mut *cursor
+                {
+                    let rest: Option<Vec<Object>> =
+                        items
+                            .try_borrow()
+                            .ok()
+                            .map(|v| match usize::try_from(*index) {
+                                Ok(i) if i < v.len() => v[..=i].iter().rev().cloned().collect(),
+                                _ => Vec::new(),
+                            });
+                    if let Some(joined) = rest.as_deref().and_then(|r| {
+                        if r.is_empty() {
+                            Some(Object::from_static(""))
+                        } else {
+                            join_exact_strings(r, sep)
+                        }
+                    }) {
+                        let detached = (
+                            std::mem::replace(items, crate::object::detached_store()),
+                            owner.take(),
+                        );
+                        *index = -1;
+                        drop(cursor);
+                        drop(detached);
+                        drop(rest);
+                        return Ok(joined);
+                    }
+                }
+            }
         }
     }
     let mut it = args[1].make_iter()?;
@@ -11430,7 +13839,7 @@ fn str_join(args: &[Object]) -> Result<Object, RuntimeError> {
     }
     let mut parts: Vec<Cow<'_, str>> = Vec::with_capacity(items.len());
     let mut saw_surrogate = matches!(args.first(), Some(Object::WStr(_)));
-    for v in &items {
+    for (index, v) in items.iter().enumerate() {
         match v {
             Object::Str(s) => parts.push(Cow::Borrowed(s)),
             Object::WStr(cps) => {
@@ -11448,8 +13857,8 @@ fn str_join(args: &[Object]) -> Result<Object, RuntimeError> {
                 }
                 _ => {
                     return Err(type_error(format!(
-                        "sequence item: expected str instance, {} found",
-                        other.type_name()
+                        "sequence item {index}: expected str instance, {} found",
+                        other.type_name_owned()
                     )))
                 }
             },
@@ -11466,33 +13875,51 @@ fn str_join(args: &[Object]) -> Result<Object, RuntimeError> {
 /// Return `None` for shapes that need the general Unicode/iterator path.
 /// The result is written straight into its final allocation, and knows its
 /// code-point count when every part (and the separator) already does.
-fn join_exact_strings(items: &[Object], sep: &SharedStr) -> Option<Object> {
+/// The text `str.join` reads from `item`: an exact `str`, or a `str`
+/// subclass's payload (CPython's `PyUnicode_Join` reads any `str`'s data
+/// directly, calling no `__str__`). `None` for anything else.
+#[inline]
+pub(crate) fn join_item_str(item: &Object) -> Option<&SharedStr> {
+    match item {
+        Object::Str(s) => Some(s),
+        Object::Instance(i) => match i.native.get() {
+            Some(Object::Str(s)) => Some(s),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub(crate) fn join_exact_strings(items: &[Object], sep: &SharedStr) -> Option<Object> {
     let gaps = items.len().saturating_sub(1);
     let mut size = sep.len().checked_mul(gaps)?;
     // The separator is usually a constant: counting it once memoises it.
     let mut chars = SharedStr::char_count(sep).checked_mul(gaps);
     for item in items {
-        let Object::Str(s) = item else {
-            return None;
-        };
+        let s = join_item_str(item)?;
         size = size.checked_add(s.len())?;
         chars = chars.and_then(|n| Some(n + SharedStr::known_char_count(s)?));
     }
     if items.len() == 1 {
-        return Some(items[0].clone());
+        // (An exact `str` is the result itself; a subclass's, its text.)
+        return join_item_str(&items[0]).map(|s| Object::Str(s.clone()));
     }
     let fill = |out: &mut crate::shared_value::TextWriter<'_>| {
-        let mut items = items.iter().filter_map(|item| match item {
-            Object::Str(s) => Some(s.as_bytes()),
-            _ => None,
-        });
+        let mut items = items
+            .iter()
+            .filter_map(|item| join_item_str(item).map(|s| s.as_bytes()));
         if let Some(first) = items.next() {
             out.push(first);
         }
-        // The usual one-byte separator (`" "`, `","`) is stored directly.
+        // The usual one-byte separator (`" "`, `","`) is stored directly,
+        // and an empty one (`"".join(parts)`) not at all.
         if let [byte] = *sep.as_bytes() {
             for item in items {
                 out.push_byte(byte);
+                out.push(item);
+            }
+        } else if sep.is_empty() {
+            for item in items {
                 out.push(item);
             }
         } else {
@@ -11518,10 +13945,14 @@ fn str_startswith(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(obj) => obj,
         None => return Err(type_error("startswith() takes at least 1 argument")),
     };
-    let slice = str_apply_start_end(s.as_ref(), args.get(2), args.get(3), ascii_receiver(args))?;
+    let slice = str_tail_window(args, s.as_ref())?;
     match slice {
         Some(slice) => Ok(Object::Bool(str_match_prefix_suffix(slice, target, true)?)),
-        None => Ok(Object::Bool(false)),
+        None => {
+            // (What isn't text is refused all the same.)
+            str_match_prefix_suffix("", target, true)?;
+            Ok(Object::Bool(false))
+        }
     }
 }
 
@@ -11532,10 +13963,14 @@ fn str_endswith(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(obj) => obj,
         None => return Err(type_error("endswith() takes at least 1 argument")),
     };
-    let slice = str_apply_start_end(s.as_ref(), args.get(2), args.get(3), ascii_receiver(args))?;
+    let slice = str_tail_window(args, s.as_ref())?;
     match slice {
         Some(slice) => Ok(Object::Bool(str_match_prefix_suffix(slice, target, false)?)),
-        None => Ok(Object::Bool(false)),
+        None => {
+            // (What isn't text is refused all the same.)
+            str_match_prefix_suffix("", target, false)?;
+            Ok(Object::Bool(false))
+        }
     }
 }
 
@@ -11552,6 +13987,31 @@ fn ascii_receiver(args: &[Object]) -> bool {
         }
         _ => false,
     }
+}
+
+/// The part of the receiver, the text `s`, that `startswith` and `endswith`
+/// match in, from their bounds: for plain ones over a long text past ASCII,
+/// by the places known in it (see [`crate::object::str_byte_offset`]).
+fn str_tail_window<'a>(args: &[Object], s: &'a str) -> Result<Option<&'a str>, RuntimeError> {
+    let ascii = ascii_receiver(args);
+    if let ([Object::Str(recv), _, Object::Int(start), end @ ..], false) = (args, ascii) {
+        let end = match end {
+            [] | [Object::None] => Some(None),
+            [Object::Int(n)] => Some(Some(*n)),
+            _ => None,
+        };
+        if let (Some(end), true) = (end, recv.len() > 64) {
+            let n = SharedStr::char_count(recv) as i64;
+            let from_end = |i: i64| if i < 0 { (i + n).max(0) } else { i };
+            let (start, end) = (from_end(*start), from_end(end.unwrap_or(n)).min(n));
+            if start > end {
+                return Ok(None);
+            }
+            let at = |i: i64| crate::object::str_byte_offset(recv, i as usize);
+            return Ok(at(start).zip(at(end)).and_then(|(a, b)| s.get(a..b)));
+        }
+    }
+    str_apply_start_end(s, args.get(2), args.get(3), ascii)
 }
 
 /// Resolve start/end for `startswith`/`endswith` like CPython's
@@ -11640,11 +14100,14 @@ fn str_match_prefix_suffix(
             slice.ends_with(needle)
         }
     };
-    match target {
-        Object::Str(_) | Object::WStr(_) => {
-            let needle = str_arg_bridged(target).expect("str/WStr");
-            Ok(test(&needle))
-        }
+    if let Some(needle) = str_arg_bridged(target) {
+        return Ok(test(&needle));
+    }
+    let tuple = match target {
+        Object::Instance(inst) => inst.native.get().unwrap_or(target),
+        _ => target,
+    };
+    match tuple {
         Object::Tuple(parts) => {
             for item in parts.iter() {
                 match str_arg_bridged(item) {
@@ -11654,17 +14117,21 @@ fn str_match_prefix_suffix(
                         }
                     }
                     None => {
-                        return Err(type_error(
-                            "startswith/endswith first arg must be str or tuple of str",
-                        ));
+                        return Err(type_error(format!(
+                            "tuple for {} must only contain str, not {}",
+                            if prefix { "startswith" } else { "endswith" },
+                            item.type_name_owned()
+                        )));
                     }
                 }
             }
             Ok(false)
         }
-        _ => Err(type_error(
-            "startswith/endswith first arg must be str or tuple of str",
-        )),
+        _ => Err(type_error(format!(
+            "{} first arg must be str or a tuple of str, not {}",
+            if prefix { "startswith" } else { "endswith" },
+            target.type_name_owned()
+        ))),
     }
 }
 
@@ -11702,6 +14169,52 @@ fn str_replace_exact(recv: &SharedStr, from: &str, to: &str, limit: usize) -> Op
         }
     }
     let (h, n) = (recv.as_bytes(), from.as_bytes());
+    // One ASCII byte for another (`s.replace("o", "0")`): the text copied
+    // once and each match changed in place, as CPython's
+    // `replace_1char_inplace` does (an ASCII byte is never inside a
+    // multibyte character, so the result is the same characters).
+    if let ([f], [t]) = (n, to.as_bytes()) {
+        if f.is_ascii() && t.is_ascii() {
+            let (f, t) = (*f, *t);
+            let first = match memchr::memchr(f, h) {
+                Some(at) if limit > 0 => at,
+                _ => return Some(Object::Str(recv.clone())),
+            };
+            let size = h.len();
+            let chars = SharedStr::is_ascii(recv).then_some(size);
+            let fill = |out: &mut crate::shared_value::TextWriter<'_>| {
+                // SAFETY: all `size` bytes are written: the copy first.
+                unsafe {
+                    out.push_with(size, |buf| {
+                        std::ptr::copy_nonoverlapping(
+                            h.as_ptr(),
+                            buf.as_mut_ptr().cast::<u8>(),
+                            size,
+                        );
+                        let out =
+                            std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), size);
+                        let (mut at, mut done) = (first, 0);
+                        loop {
+                            out[at] = t;
+                            done += 1;
+                            if done == limit {
+                                break;
+                            }
+                            match memchr::memchr(f, &h[at + 1..]) {
+                                Some(off) => at += 1 + off,
+                                None => break,
+                            }
+                        }
+                    });
+                }
+            };
+            // SAFETY: the same characters, an ASCII byte for an ASCII
+            // byte; `chars` given only when every byte is ASCII.
+            return Some(Object::Str(unsafe {
+                SharedStr::build_unchecked(size, chars, fill)
+            }));
+        }
+    }
     let mut hits = Hits {
         inline: [0; 32],
         len: 0,
@@ -11725,6 +14238,24 @@ fn str_replace_exact(recv: &SharedStr, from: &str, to: &str, limit: usize) -> Op
                 } else {
                     i = at + 1;
                 }
+            }
+        }
+    } else if n.len() <= 16 && h.len() >= n.len() {
+        // A short needle that starts past ASCII (`s.replace("\u{e9}",
+        // "e")`): the places of its first character's last byte, found in
+        // one vector scan as `substr_count` finds them (the two-way
+        // searcher set up and stepped for it cost 13 instructions a
+        // character of the text).
+        let k = wide_lead_last(n);
+        let last_start = h.len() - n.len();
+        let mut next = 0;
+        for p in memchr::memchr_iter(n[k], &h[k..]) {
+            if p > last_start || hits.len >= limit {
+                break;
+            }
+            if p >= next && short_bytes_eq(&h[p..p + n.len()], n) {
+                hits.push(p);
+                next = p + n.len();
             }
         }
     } else {
@@ -11903,7 +14434,11 @@ pub(crate) fn substr_find(hay: &str, needle: &str) -> Option<usize> {
         // hit is a character boundary: scan the bytes directly (no char
         // searcher) and compare the short rest inline (no `memcmp` call).
         let mut i = 0;
-        let mut budget = h.len() / n.len() + 32;
+        // (A first byte that keeps turning up without the rest, `"ab"`s
+        // searched for `"abd"`: each restart of the byte scan costs more
+        // than the bytes it skips, so the substring searcher, which looks
+        // for the needle's rarest bytes, takes the rest.)
+        let mut budget = 8;
         while i <= last_start {
             let at = i + memchr::memchr(n[0], &h[i..=last_start])?;
             if short_bytes_eq(&h[at + 1..at + n.len()], &n[1..]) {
@@ -11911,36 +14446,29 @@ pub(crate) fn substr_find(hay: &str, needle: &str) -> Option<usize> {
             }
             budget -= 1;
             if budget == 0 {
-                return hay[at + 1..].find(needle).map(|k| k + at + 1);
+                return memchr::memmem::find(&h[at + 1..], n).map(|k| k + at + 1);
             }
             i = at + 1;
         }
         return None;
     }
-    // `str::find(char)` is memchr-backed, so the candidate scan runs at
-    // vector width; the manual byte loop it replaced did not.
-    let first = needle.chars().next()?;
-    let step = first.len_utf8();
-    let mut i = 0;
-    let mut budget = h.len() / n.len() + 32;
-    while i <= last_start {
-        // `i` is always a char boundary — it starts at 0 and advances by
-        // whole characters — but `last_start` is a byte count and need
-        // not be one, so the scan runs to the end and rejects a
-        // candidate with no room for the needle after it.
-        let off = hay[i..].find(first)?;
-        let at = i + off;
-        if at > last_start {
+    // A needle that starts past ASCII: the places of its first
+    // character's last byte, as `substr_count` scans them, each a
+    // boundary where the needle's bytes match. (A byte that keeps turning
+    // up without the rest hands over to the substring searcher.)
+    let k = wide_lead_last(n);
+    let mut budget = 16;
+    for p in memchr::memchr_iter(n[k], &h[k..]) {
+        if p > last_start {
             return None;
         }
-        if h[at..at + n.len()] == *n {
-            return Some(at);
+        if short_bytes_eq(&h[p..p + n.len()], n) {
+            return Some(p);
         }
         budget -= 1;
         if budget == 0 {
-            return hay[at + step..].find(needle).map(|k| k + at + step);
+            return memchr::memmem::find(&h[p + 1..], n).map(|at| at + p + 1);
         }
-        i = at + step;
     }
     None
 }
@@ -11948,34 +14476,128 @@ pub(crate) fn substr_find(hay: &str, needle: &str) -> Option<usize> {
 /// `a == b` for the short needle tails the substring scans compare, inline
 /// (a `memcmp` call costs more than comparing a few bytes).
 #[inline(always)]
+/// The first `n` in `h`, as [`substr_find`] scans bytes: a short needle
+/// by its first byte's `memchr` and an in-line compare of the rest (a
+/// `memmem` searcher's set-up costs more than a short haystack's whole
+/// scan), anything else through `memmem`.
+/// `f` of where each of the first `limit` non-overlapping occurrences of
+/// the non-empty `needle` starts in `data`, in order: one searcher over a
+/// haystack longer than 256 bytes (a search from each match built one per
+/// match there), a plain search from each match in a shorter one (where
+/// building the searcher costs more than the search).
+fn for_each_match(data: &[u8], needle: &[u8], limit: usize, mut f: impl FnMut(usize)) {
+    debug_assert!(!needle.is_empty());
+    if data.len() > 256 {
+        for at in memchr::memmem::find_iter(data, needle).take(limit) {
+            f(at);
+        }
+        return;
+    }
+    let (mut start, mut n) = (0, 0);
+    while n < limit {
+        let Some(rel) = bytes_search(&data[start..], needle) else {
+            break;
+        };
+        f(start + rel);
+        start += rel + needle.len();
+        n += 1;
+    }
+}
+
+#[inline(always)]
+pub(crate) fn bytes_search(h: &[u8], n: &[u8]) -> Option<usize> {
+    if n.is_empty() {
+        return Some(0);
+    }
+    if n.len() > 16 || h.len() < n.len() || h.len() > 256 {
+        return memchr::memmem::find(h, n);
+    }
+    let last_start = h.len() - n.len();
+    let mut i = 0;
+    let mut budget = h.len() / n.len() + 32;
+    while i <= last_start {
+        let at = i + memchr::memchr(n[0], &h[i..=last_start])?;
+        if short_bytes_eq(&h[at + 1..at + n.len()], &n[1..]) {
+            return Some(at);
+        }
+        budget -= 1;
+        if budget == 0 {
+            return memchr::memmem::find(&h[at + 1..], n).map(|k| k + at + 1);
+        }
+        i = at + 1;
+    }
+    None
+}
+
 fn short_bytes_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y)
 }
 
 /// [`substr_find`] from the right.
 pub(crate) fn substr_rfind(hay: &str, needle: &str) -> Option<usize> {
+    // The rightmost start, at a byte offset (for a match of whole UTF-8
+    // text, a character's).
     let (h, n) = (hay.as_bytes(), needle.as_bytes());
-    if n.is_empty() {
-        return Some(h.len());
+    match n {
+        [] => Some(h.len()),
+        // (One byte: an ASCII byte, never inside a multibyte character.)
+        [b] => memchr::memrchr(*b, h),
+        _ => bytes_rfind_near_end(h, n),
     }
-    if n.len() > 16 || h.len() < n.len() {
-        return hay.rfind(needle);
+}
+
+/// The rightmost start of `n` (two bytes or more) in `h`: the needle's
+/// first byte's last few occurrences are tried where they stand, so a
+/// match near the end (a path's last separator, a line's last field) costs
+/// a backward byte scan and a comparison with no searcher built; text in
+/// which that byte keeps turning up without a match goes to the windowed
+/// forward search for what is left ([`bytes_rfind_windows`], which built
+/// a searcher and found every match of a 176-byte text to report the
+/// last: 1,080 instructions against CPython's 590).
+fn bytes_rfind_near_end(h: &[u8], n: &[u8]) -> Option<usize> {
+    if h.len() < n.len() {
+        return None;
     }
-    let first = n[0];
-    let mut end = h.len() - n.len();
-    let mut budget = h.len() / n.len() + 32;
-    loop {
-        let at = h[..=end].iter().rposition(|&b| b == first)?;
-        if at + n.len() <= h.len() && h[at..at + n.len()] == *n {
+    let (first, rest) = (n[0], &n[1..]);
+    // (One past the last place a match can start.)
+    let mut hi = h.len() - n.len() + 1;
+    for _ in 0..8 {
+        let at = memchr::memrchr(first, &h[..hi])?;
+        if h[at + 1..].starts_with(rest) {
             return Some(at);
         }
-        budget -= 1;
-        if budget == 0 || at == 0 {
-            // Everything right of `at` has been ruled out, so the
-            // rightmost match overall is the rightmost below it.
-            return hay.rfind(needle);
+        hi = at;
+    }
+    bytes_rfind_windows(&h[..hi + n.len() - 1], n)
+}
+
+/// The rightmost start of `n` (two bytes or more) in `h`, by the forward
+/// searcher (its vector prefilter is far faster than the reverse one's
+/// scan) over windows taken from the end, each four times the last (a
+/// frequent needle is found in the first, a rare one costs a forward scan
+/// of the rest). Windows overlap by `n.len() - 1` bytes, so a match across
+/// a boundary is in the earlier one, and matches are found overlapping.
+fn bytes_rfind_windows(h: &[u8], n: &[u8]) -> Option<usize> {
+    let finder = memchr::memmem::Finder::new(n);
+    let mut hi = h.len();
+    let mut size = 256usize;
+    loop {
+        let lo = hi.saturating_sub(size + n.len() - 1);
+        let window = &h[lo..hi];
+        let mut last = None;
+        let mut i = 0;
+        while let Some(k) = finder.find(&window[i..]) {
+            last = Some(i + k);
+            i += k + 1;
         }
-        end = at - 1;
+        if let Some(at) = last {
+            return Some(lo + at);
+        }
+        if lo == 0 {
+            return None;
+        }
+        hi = lo + n.len() - 1;
+        size = (size * 4).min(1 << 16);
     }
 }
 
@@ -11988,16 +14610,30 @@ pub(crate) fn substr_count(hay: &str, needle: &str) -> usize {
     if n.is_empty() || n.len() > 16 || h.len() < n.len() {
         return hay.matches(needle).count();
     }
+    // One byte: counted a vector at a time (a call of the byte scan per
+    // hit cost ten times CPython's count in text full of the character).
+    if let [byte] = *n {
+        return memchr::memchr_iter(byte, h).count();
+    }
     let last_start = h.len() - n.len();
     if n[0].is_ascii() {
-        // As `substr_find`'s ASCII scan (every hit is a boundary).
+        // As `substr_find`'s ASCII scan (every hit is a boundary). The
+        // next candidate is looked for a byte at a time first: where the
+        // first byte is frequent (`"ab"` in text full of it), restarting
+        // the vector scan at each one costs several times the bytes it
+        // skips.
         let mut count = 0;
         let mut i = 0;
         while i <= last_start {
-            let Some(off) = memchr::memchr(n[0], &h[i..=last_start]) else {
-                break;
+            let near = (i + 16).min(last_start + 1);
+            let at = match h[i..near].iter().position(|c| *c == n[0]) {
+                Some(off) => i + off,
+                None if near > last_start => break,
+                None => match memchr::memchr(n[0], &h[near..=last_start]) {
+                    Some(off) => near + off,
+                    None => break,
+                },
             };
-            let at = i + off;
             if short_bytes_eq(&h[at + 1..at + n.len()], &n[1..]) {
                 count += 1;
                 i = at + n.len();
@@ -12007,37 +14643,61 @@ pub(crate) fn substr_count(hay: &str, needle: &str) -> usize {
         }
         return count;
     }
-    let Some(first) = needle.chars().next() else {
-        return 0;
-    };
-    let step = first.len_utf8();
+    // A needle that starts past ASCII: its first character's last byte
+    // tells it from its neighbours (accented Latin letters share a lead
+    // byte), so the candidates are that byte's places, found in one
+    // vector scan of the text (the character searcher restarted at every
+    // hit, 85 instructions each), and a match of the needle's bytes
+    // there starts on a boundary, as the needle does.
+    let k = wide_lead_last(n);
     let mut count = 0;
-    let mut i = 0;
-    while i <= last_start {
-        let Some(off) = hay[i..].find(first) else {
-            break;
-        };
-        let at = i + off;
-        if at > last_start {
+    let mut next = 0;
+    for p in memchr::memchr_iter(n[k], &h[k..]) {
+        // (`p` is the candidate's start: the byte is `k` past it.)
+        if p > last_start {
             break;
         }
-        if h[at..at + n.len()] == *n {
+        if p >= next && short_bytes_eq(&h[p..p + n.len()], n) {
             count += 1;
-            i = at + n.len();
-        } else {
-            i = at + step;
+            next = p + n.len();
         }
     }
     count
 }
 
+/// The offset of the last byte of the first character of `n` (UTF-8 that
+/// starts with a character past ASCII).
+#[inline]
+fn wide_lead_last(n: &[u8]) -> usize {
+    usize::from(n[0] >= 0xC0) + usize::from(n[0] >= 0xE0) + usize::from(n[0] >= 0xF0)
+}
+
+/// CPython's argument error for a search method `name` of `str` whose
+/// substring `arg` isn't a `str` (`None` is named as itself).
+#[cold]
+fn str_arg1_error(name: &str, arg: Option<&Object>) -> RuntimeError {
+    type_error(format!(
+        "{name}() argument 1 must be str, not {}",
+        match arg {
+            None | Some(Object::None) => "None".to_owned(),
+            Some(arg) => arg.type_name_owned(),
+        }
+    ))
+}
+
 fn str_find(args: &[Object]) -> Result<Object, RuntimeError> {
     str_arity("find", args, 1, 3)?;
+    str_find_as(args, "find")
+}
+
+/// `str.find`'s search for the method `name` (`find`, or `index`, which
+/// names itself in the argument error), its arity checked.
+fn str_find_as(args: &[Object], name: &str) -> Result<Object, RuntimeError> {
     let s = str_self(args)?;
     let s = s.as_ref();
     let sub = match args.get(1).and_then(str_arg_bridged) {
         Some(p) => p,
-        None => return Err(type_error("find() expected str")),
+        None => return Err(str_arg1_error(name, args.get(1))),
     };
     // One ASCII probe for the whole call, O(1) from the receiver's
     // memoised count.
@@ -12049,10 +14709,7 @@ fn str_find(args: &[Object]) -> Result<Object, RuntimeError> {
     let (start_byte, end_byte) = if ascii {
         ((start as usize).min(s.len()), (end as usize).min(s.len()))
     } else {
-        (
-            char_offset_to_byte(s, start as usize),
-            char_offset_to_byte(s, end as usize),
-        )
+        recv_window_bytes(args, s, start as usize, end as usize, total_chars as usize)
     };
     let hay = &s[start_byte..end_byte];
     match substr_find(hay, &sub) {
@@ -12061,7 +14718,7 @@ fn str_find(args: &[Object]) -> Result<Object, RuntimeError> {
             Ok(Object::Int(if ascii {
                 abs_byte as i64
             } else {
-                byte_offset_to_char(s, abs_byte) as i64
+                recv_byte_to_char(args, s, abs_byte) as i64
             }))
         }
         None => Ok(Object::Int(-1)),
@@ -12100,6 +14757,44 @@ pub(crate) fn str_is_ascii_cached(s: &str) -> bool {
         c.set((key.0, key.1, v));
         v
     })
+}
+
+/// The byte offsets of a search window's ends (code points `start` and
+/// `end` of the receiver's `total`, see [`str_search_window`]) in text
+/// past ASCII: an exact `str` receiver's through its lookup entry (see
+/// `object::str_byte_offset`), where each end was walked to from the
+/// start of the text, the default end (the whole text) included.
+fn recv_window_bytes(
+    args: &[Object],
+    s: &str,
+    start: usize,
+    end: usize,
+    total: usize,
+) -> (usize, usize) {
+    let at = |n: usize| -> usize {
+        if n == 0 {
+            0
+        } else if n >= total {
+            s.len()
+        } else {
+            match args.first() {
+                Some(Object::Str(recv)) => {
+                    crate::object::str_byte_offset(recv, n).unwrap_or(s.len())
+                }
+                _ => char_offset_to_byte(s, n),
+            }
+        }
+    };
+    (at(start), at(end))
+}
+
+/// The code point that starts at byte offset `byte` of the receiver's
+/// text `s` (a match's place, reported as an index).
+fn recv_byte_to_char(args: &[Object], s: &str, byte: usize) -> usize {
+    match args.first() {
+        Some(Object::Str(recv)) => crate::object::str_char_index(recv, byte),
+        _ => byte_offset_to_char(s, byte),
+    }
 }
 
 fn char_offset_to_byte(s: &str, n: usize) -> usize {
@@ -12158,7 +14853,7 @@ fn str_lstrip(args: &[Object]) -> Result<Object, RuntimeError> {
             .to_owned(),
         Some(arg) => {
             let chars =
-                str_arg_bridged(arg).ok_or_else(|| type_error("lstrip() argument must be str"))?;
+                str_arg_bridged(arg).ok_or_else(|| type_error("lstrip arg must be None or str"))?;
             let set: Vec<char> = chars.chars().collect();
             s.trim_start_matches(|c| set.contains(&c)).to_owned()
         }
@@ -12179,7 +14874,7 @@ fn str_rstrip(args: &[Object]) -> Result<Object, RuntimeError> {
         None | Some(Object::None) => s.trim_end_matches(crate::unicode_case::is_space).to_owned(),
         Some(arg) => {
             let chars =
-                str_arg_bridged(arg).ok_or_else(|| type_error("rstrip() argument must be str"))?;
+                str_arg_bridged(arg).ok_or_else(|| type_error("rstrip arg must be None or str"))?;
             let set: Vec<char> = chars.chars().collect();
             s.trim_end_matches(|c| set.contains(&c)).to_owned()
         }
@@ -12227,7 +14922,7 @@ fn str_rsplit_whitespace(s: &str, maxsplit: i64) -> Vec<Object> {
 
 fn str_rsplit(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
     str_arity("rsplit", args, 0, 2)?;
-    split_keywords("rsplit", kwargs)?;
+    split_keywords("rsplit", args, kwargs)?;
     let s = str_self(args)?;
     let s = s.as_ref();
     let sep = arg_or_kw(args, 1, kwargs, "sep");
@@ -12253,6 +14948,25 @@ fn str_rsplit(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
             if sep.is_empty() {
                 return Err(value_error("empty separator"));
             }
+            // A one-byte separator from the right, by byte (no overlaps
+            // to tell apart), each field built in place.
+            if let [byte] = *sep.as_bytes() {
+                let b = s.as_bytes();
+                let limit = usize::try_from(maxsplit).unwrap_or(usize::MAX);
+                let mut out: Vec<Object> = Vec::new();
+                let mut end = b.len();
+                let mut at = b.len();
+                while at > 0 && out.len() < limit {
+                    at -= 1;
+                    if b[at] == byte {
+                        out.push(str_piece(&s[at + 1..end]));
+                        end = at;
+                    }
+                }
+                out.push(str_piece(&s[..end]));
+                out.reverse();
+                return Ok(new_str_split_list(wrap(out)));
+            }
             // Always scan right-to-left: with overlapping separators the
             // match positions differ from a left scan ('aaa'.rsplit('aa')
             // is ['a', ''], not ['', 'a'] — test_userstring).
@@ -12271,6 +14985,28 @@ fn str_rsplit(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
         }
     };
     Ok(new_str_split_list(wrap(out)))
+}
+
+/// The first position from `i` of `b` (ASCII text) holding a control
+/// byte (below `0x20`), or `b.len()`: whole words without one are skipped
+/// eight bytes at a time.
+#[inline]
+fn below_space(b: &[u8], mut i: usize) -> usize {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    while let Some(w) = b.get(i..i + 8) {
+        let x = u64::from_le_bytes(w.try_into().expect("eight bytes"));
+        // (A byte below `0x20` borrows into its high bit; ASCII text has
+        // none set otherwise.)
+        if x.wrapping_sub(0x20 * ONES) & HIGH != 0 {
+            break;
+        }
+        i += 8;
+    }
+    while i < b.len() && b[i] >= 0x20 {
+        i += 1;
+    }
+    i
 }
 
 fn str_splitlines(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
@@ -12295,8 +15031,44 @@ fn str_splitlines(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object
                 | '\u{2029}'
         )
     };
-    let mut out: Vec<Object> = Vec::new();
     let mut start = 0;
+    // An exact ASCII string's lines, by byte, each piece built in place.
+    if matches!(args.first(), Some(Object::Str(_)))
+        && !args.iter().any(|o| matches!(o, Object::WStr(_)))
+        && s.is_ascii()
+    {
+        let b = s.as_bytes();
+        // (Every line break is a control byte: the runs between them are
+        // skipped a word at a time.)
+        let mut i = below_space(b, 0);
+        // One line and no break: the string itself, as CPython gives it.
+        if i == b.len() && !b.is_empty() {
+            if let Some(whole @ Object::Str(_)) = args.first() {
+                return Ok(new_str_split_list(vec![whole.clone()]));
+            }
+        }
+        // (Room for a dozen lines at once, as CPython's split results
+        // preallocate.)
+        let mut out: Vec<Object> = Vec::with_capacity(12);
+        while i < b.len() {
+            if matches!(b[i], b'\n' | b'\r' | 0x0b | 0x0c | 0x1c | 0x1d | 0x1e) {
+                let mut end = i + 1;
+                if b[i] == b'\r' && b.get(i + 1) == Some(&b'\n') {
+                    end = i + 2;
+                }
+                out.push(str_piece(&s[start..if keepends { end } else { i }]));
+                start = end;
+                i = below_space(b, end);
+            } else {
+                i = below_space(b, i + 1);
+            }
+        }
+        if start < s.len() {
+            out.push(str_piece(&s[start..]));
+        }
+        return Ok(new_str_split_list(out));
+    }
+    let mut out: Vec<Object> = Vec::new();
     let mut iter = s.char_indices().peekable();
     while let Some((i, c)) = iter.next() {
         if is_break(c) {
@@ -12325,11 +15097,16 @@ fn str_splitlines(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object
 
 fn str_rfind(args: &[Object]) -> Result<Object, RuntimeError> {
     str_arity("rfind", args, 1, 3)?;
+    str_rfind_as(args, "rfind")
+}
+
+/// `str.rfind`'s search for the method `name` (see [`str_find_as`]).
+fn str_rfind_as(args: &[Object], name: &str) -> Result<Object, RuntimeError> {
     let s = str_self(args)?;
     let s = s.as_ref();
     let sub = match args.get(1).and_then(str_arg_bridged) {
         Some(p) => p,
-        None => return Err(type_error("rfind() expected str")),
+        None => return Err(str_arg1_error(name, args.get(1))),
     };
     let (total_chars, ascii) = recv_char_len(args, s);
     let Some((start, end)) = str_search_window(args, total_chars as i64) else {
@@ -12338,10 +15115,7 @@ fn str_rfind(args: &[Object]) -> Result<Object, RuntimeError> {
     let (start_byte, end_byte) = if ascii {
         ((start as usize).min(s.len()), (end as usize).min(s.len()))
     } else {
-        (
-            char_offset_to_byte(s, start as usize),
-            char_offset_to_byte(s, end as usize),
-        )
+        recv_window_bytes(args, s, start as usize, end as usize, total_chars as usize)
     };
     let hay = &s[start_byte..end_byte];
     match substr_rfind(hay, &sub) {
@@ -12350,7 +15124,7 @@ fn str_rfind(args: &[Object]) -> Result<Object, RuntimeError> {
             Ok(Object::Int(if ascii {
                 abs_byte as i64
             } else {
-                byte_offset_to_char(s, abs_byte) as i64
+                recv_byte_to_char(args, s, abs_byte) as i64
             }))
         }
         None => Ok(Object::Int(-1)),
@@ -12362,7 +15136,7 @@ fn str_index(args: &[Object]) -> Result<Object, RuntimeError> {
     // test_userstring.test_find_etc_raise_correct_error_messages)
     // before delegating to the `find` engine.
     str_arity("index", args, 1, 3)?;
-    let pos = str_find(args)?;
+    let pos = str_find_as(args, "index")?;
     match pos {
         Object::Int(-1) => Err(value_error("substring not found")),
         other => Ok(other),
@@ -12371,7 +15145,7 @@ fn str_index(args: &[Object]) -> Result<Object, RuntimeError> {
 
 fn str_rindex(args: &[Object]) -> Result<Object, RuntimeError> {
     str_arity("rindex", args, 1, 3)?;
-    let pos = str_rfind(args)?;
+    let pos = str_rfind_as(args, "rindex")?;
     match pos {
         Object::Int(-1) => Err(value_error("substring not found")),
         other => Ok(other),
@@ -12384,7 +15158,7 @@ fn str_count(args: &[Object]) -> Result<Object, RuntimeError> {
     let s = s.as_ref();
     let sub = match args.get(1).and_then(str_arg_bridged) {
         Some(p) => p,
-        None => return Err(type_error("count() expected str")),
+        None => return Err(str_arg1_error("count", args.get(1))),
     };
     // One ASCII probe for the whole call, as `str.find` does.
     let (total_chars, ascii) = recv_char_len(args, s);
@@ -12395,10 +15169,7 @@ fn str_count(args: &[Object]) -> Result<Object, RuntimeError> {
     let (start_byte, end_byte) = if ascii {
         ((start as usize).min(s.len()), (end as usize).min(s.len()))
     } else {
-        (
-            char_offset_to_byte(s, start as usize),
-            char_offset_to_byte(s, end as usize),
-        )
+        recv_window_bytes(args, s, start as usize, end as usize, total_chars as usize)
     };
     // An empty needle matches at every code-point boundary (CPython counts
     // `len+1`); Rust's `matches("")` already yields that, but on the bridged
@@ -12408,7 +15179,60 @@ fn str_count(args: &[Object]) -> Result<Object, RuntimeError> {
     ))
 }
 
+/// A piece of a `str` method's result: the shared one-character string for
+/// an ASCII character, else a new string of `t`.
+#[inline]
+fn str_piece(t: &str) -> Object {
+    match t.as_bytes() {
+        [] => Object::from_static(""),
+        [c] if c.is_ascii() => crate::shared_value::SharedStr::ascii_char_built(*c).map_or_else(
+            || Object::Str(crate::shared_value::SharedStr::from(t)),
+            Object::Str,
+        ),
+        _ => Object::Str(crate::shared_value::SharedStr::from(t)),
+    }
+}
+
+/// `s.partition(sep)` and `s.rpartition(sep)` of an exact `str` by an
+/// exact `str`, as CPython builds them: the separator object itself, and
+/// the string itself when the separator isn't found. `None` for anything
+/// else.
+fn str_partition_exact(args: &[Object], from_right: bool) -> Option<Object> {
+    let [Object::Str(recv), sep_obj @ Object::Str(sep)] = args else {
+        return None;
+    };
+    let (s, sep) = (&**recv, &**sep);
+    if sep.is_empty() {
+        return None;
+    }
+    let found = if from_right {
+        s.rfind(sep)
+    } else {
+        substr_find(s, sep)
+    };
+    Some(match found {
+        Some(i) => Object::new_tuple_array([
+            str_piece(&s[..i]),
+            sep_obj.clone(),
+            str_piece(&s[i + sep.len()..]),
+        ]),
+        None if from_right => Object::new_tuple_array([
+            Object::from_static(""),
+            Object::from_static(""),
+            args[0].clone(),
+        ]),
+        None => Object::new_tuple_array([
+            args[0].clone(),
+            Object::from_static(""),
+            Object::from_static(""),
+        ]),
+    })
+}
+
 fn str_partition(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let Some(r) = str_partition_exact(args, false) {
+        return Ok(r);
+    }
     let s = str_self(args)?;
     let s = s.as_ref();
     let sep = match args.get(1).and_then(str_arg_bridged) {
@@ -12436,6 +15260,9 @@ fn str_partition(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn str_rpartition(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let Some(r) = str_partition_exact(args, true) {
+        return Ok(r);
+    }
     let s = str_self(args)?;
     let s = s.as_ref();
     let sep = match args.get(1).and_then(str_arg_bridged) {
@@ -12465,6 +15292,10 @@ fn str_rpartition(args: &[Object]) -> Result<Object, RuntimeError> {
 fn str_isdigit(args: &[Object]) -> Result<Object, RuntimeError> {
     str_arity("isdigit", args, 0, 0)?;
     let s = str_self(args)?;
+    // (ASCII's only digits, decimals and numerics are `0` to `9`.)
+    if let Some(all) = ascii_all(&s, u8::is_ascii_digit) {
+        return Ok(Object::Bool(all));
+    }
     Ok(Object::Bool(
         !s.is_empty() && s.chars().all(crate::unicode_numeric::is_digit_char),
     ))
@@ -12473,6 +15304,10 @@ fn str_isdigit(args: &[Object]) -> Result<Object, RuntimeError> {
 fn str_isnumeric(args: &[Object]) -> Result<Object, RuntimeError> {
     str_arity("isnumeric", args, 0, 0)?;
     let s = str_self(args)?;
+    // (ASCII's only digits, decimals and numerics are `0` to `9`.)
+    if let Some(all) = ascii_all(&s, u8::is_ascii_digit) {
+        return Ok(Object::Bool(all));
+    }
     Ok(Object::Bool(
         !s.is_empty() && s.chars().all(crate::unicode_numeric::is_numeric_char),
     ))
@@ -12481,14 +15316,38 @@ fn str_isnumeric(args: &[Object]) -> Result<Object, RuntimeError> {
 fn str_isdecimal(args: &[Object]) -> Result<Object, RuntimeError> {
     str_arity("isdecimal", args, 0, 0)?;
     let s = str_self(args)?;
+    // (ASCII's only digits, decimals and numerics are `0` to `9`.)
+    if let Some(all) = ascii_all(&s, u8::is_ascii_digit) {
+        return Ok(Object::Bool(all));
+    }
     Ok(Object::Bool(
         !s.is_empty() && s.chars().all(crate::unicode_numeric::is_decimal_char),
     ))
 }
 
+/// A `str.is...()` predicate that holds for every character of a
+/// non-empty `s`, decided by its bytes while they're ASCII: an ASCII byte
+/// that fails `f` settles it (`false`, whatever follows), and `None` at the
+/// first non-ASCII byte leaves the rest to the Unicode tables.
+#[inline]
+fn ascii_all(s: &str, f: impl Fn(&u8) -> bool) -> Option<bool> {
+    for b in s.as_bytes() {
+        if !b.is_ascii() {
+            return None;
+        }
+        if !f(b) {
+            return Some(false);
+        }
+    }
+    Some(!s.is_empty())
+}
+
 fn str_isalpha(args: &[Object]) -> Result<Object, RuntimeError> {
     str_arity("isalpha", args, 0, 0)?;
     let s = str_self(args)?;
+    if let Some(all) = ascii_all(&s, u8::is_ascii_alphabetic) {
+        return Ok(Object::Bool(all));
+    }
     Ok(Object::Bool(
         !s.is_empty() && s.chars().all(crate::unicode_case::is_alpha),
     ))
@@ -12497,6 +15356,9 @@ fn str_isalpha(args: &[Object]) -> Result<Object, RuntimeError> {
 fn str_isalnum(args: &[Object]) -> Result<Object, RuntimeError> {
     str_arity("isalnum", args, 0, 0)?;
     let s = str_self(args)?;
+    if let Some(all) = ascii_all(&s, u8::is_ascii_alphanumeric) {
+        return Ok(Object::Bool(all));
+    }
     Ok(Object::Bool(
         !s.is_empty() && s.chars().all(crate::unicode_case::is_alnum),
     ))
@@ -12505,6 +15367,12 @@ fn str_isalnum(args: &[Object]) -> Result<Object, RuntimeError> {
 fn str_isspace(args: &[Object]) -> Result<Object, RuntimeError> {
     str_arity("isspace", args, 0, 0)?;
     let s = str_self(args)?;
+    if let Some(all) = ascii_all(
+        &s,
+        |b: &u8| matches!(b, b'\t'..=b'\r' | b'\x1c'..=b'\x1f' | b' '),
+    ) {
+        return Ok(Object::Bool(all));
+    }
     Ok(Object::Bool(
         !s.is_empty() && s.chars().all(crate::unicode_case::is_space),
     ))
@@ -12529,6 +15397,28 @@ fn str_istitle(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::Bool(crate::unicode_case::str_istitle(&str_self(
         args,
     )?)))
+}
+
+/// The methods of strings that the C API has functions for: `args` starts with
+/// the string.
+pub mod text {
+    use super::{Object, RuntimeError};
+
+    pub fn split(args: &[Object]) -> Result<Object, RuntimeError> {
+        super::str_split(args, &[])
+    }
+
+    pub fn rsplit(args: &[Object]) -> Result<Object, RuntimeError> {
+        super::str_rsplit(args, &[])
+    }
+
+    pub fn splitlines(args: &[Object]) -> Result<Object, RuntimeError> {
+        super::str_splitlines(args, &[])
+    }
+
+    pub fn replace(args: &[Object]) -> Result<Object, RuntimeError> {
+        super::str_replace_kw(args, &[])
+    }
 }
 
 fn str_isascii(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -12575,6 +15465,9 @@ fn str_zfill(args: &[Object]) -> Result<Object, RuntimeError> {
     };
     let len = s.chars().count();
     if len >= width {
+        if let Some(o @ Object::Str(_)) = args.first() {
+            return Ok(o.clone());
+        }
         return Ok(str_result(args, s.to_owned()));
     }
     let pad = width - len;
@@ -12583,7 +15476,12 @@ fn str_zfill(args: &[Object]) -> Result<Object, RuntimeError> {
     } else {
         ("", s)
     };
-    Ok(str_result(args, format!("{sign}{}{rest}", "0".repeat(pad))))
+    let mut out = String::with_capacity(s.len() + pad);
+    out.push_str(sign);
+    // SAFETY: ASCII zeros are valid UTF-8.
+    unsafe { out.as_mut_vec() }.resize(sign.len() + pad, b'0');
+    out.push_str(rest);
+    Ok(str_result(args, out))
 }
 
 fn str_ljust(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -12597,6 +15495,22 @@ fn str_rjust(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn pad_str(args: &[Object], right_align: bool) -> Result<Object, RuntimeError> {
+    // An exact ASCII `str` padded with spaces to a short width
+    // (`name.ljust(8)`): built on the stack, allocated once at its size.
+    if let [recv_obj @ Object::Str(recv), Object::Int(w)] = args {
+        let (n, width) = (SharedStr::char_count(recv), (*w).max(0) as usize);
+        if n >= width {
+            return Ok(recv_obj.clone());
+        }
+        if n == recv.len() && width <= 64 {
+            let mut buf = [b' '; 64];
+            let at = if right_align { width - n } else { 0 };
+            buf[at..at + n].copy_from_slice(recv.as_bytes());
+            // SAFETY: ASCII bytes throughout.
+            let text = unsafe { std::str::from_utf8_unchecked(&buf[..width]) };
+            return Ok(Object::Str(SharedStr::from_ascii(text)));
+        }
+    }
     let s = str_self(args)?;
     let width = match args.get(1) {
         // Negative widths are no-ops in CPython (`'x'.ljust(-3) == 'x'`);
@@ -12608,21 +15522,49 @@ fn pad_str(args: &[Object], right_align: bool) -> Result<Object, RuntimeError> {
     let fill = match args.get(2).map(str_arg_bridged) {
         Some(Some(f)) if f.chars().count() == 1 => f.chars().next().unwrap(),
         None => ' ',
-        _ => return Err(type_error("fill must be single char")),
+        Some(Some(_)) => {
+            return Err(type_error(
+                "The fill character must be exactly one character long",
+            ))
+        }
+        Some(None) => {
+            return Err(type_error(format!(
+                "The fill character must be a unicode character, not {}",
+                args[2].type_name_owned()
+            )))
+        }
     };
     let len = s.chars().count();
     if len >= width {
+        // (An exact `str` comes back as itself, as CPython's does.)
+        if let Some(o @ Object::Str(_)) = args.first() {
+            return Ok(o.clone());
+        }
         return Ok(str_result(args, s.into_owned()));
     }
-    let pad: String = std::iter::repeat_n(fill, width - len).collect();
-    Ok(str_result(
-        args,
-        if right_align {
-            format!("{pad}{s}")
+    let pad = width - len;
+    let (left, right) = if right_align { (pad, 0) } else { (0, pad) };
+    Ok(str_result(args, pad_around(&s, left, right, fill)))
+}
+
+/// `s` with `left` copies of `fill` before it and `right` after, built in
+/// one allocation of the exact size (`str.center`, `ljust`, `rjust`).
+fn pad_around(s: &str, left: usize, right: usize, fill: char) -> String {
+    let unit = fill.len_utf8();
+    let mut out = String::with_capacity(s.len() + (left + right) * unit);
+    let push_fill = |out: &mut String, n: usize| {
+        if fill.is_ascii() {
+            // SAFETY: an ASCII byte repeated is valid UTF-8.
+            let to = out.len() + n;
+            unsafe { out.as_mut_vec() }.resize(to, fill as u8);
         } else {
-            format!("{s}{pad}")
-        },
-    ))
+            out.extend(std::iter::repeat_n(fill, n));
+        }
+    };
+    push_fill(&mut out, left);
+    out.push_str(s);
+    push_fill(&mut out, right);
+    out
 }
 
 fn str_center(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -12643,10 +15585,24 @@ fn str_center(args: &[Object]) -> Result<Object, RuntimeError> {
     let fill = match args.get(2).map(str_arg_bridged) {
         Some(Some(f)) if f.chars().count() == 1 => f.chars().next().unwrap(),
         None => ' ',
-        _ => return Err(type_error("fill must be single char")),
+        Some(Some(_)) => {
+            return Err(type_error(
+                "The fill character must be exactly one character long",
+            ))
+        }
+        Some(None) => {
+            return Err(type_error(format!(
+                "The fill character must be a unicode character, not {}",
+                args[2].type_name_owned()
+            )))
+        }
     };
     let len = s.chars().count();
     if len >= width {
+        // (An exact `str` comes back as itself, as CPython's does.)
+        if let Some(o @ Object::Str(_)) = args.first() {
+            return Ok(o.clone());
+        }
         return Ok(str_result(args, s.into_owned()));
     }
     let total = width - len;
@@ -12655,14 +15611,15 @@ fn str_center(args: &[Object]) -> Result<Object, RuntimeError> {
     // is `'  Monday '`, not `' Monday  '`.
     let left = total / 2 + (total & width & 1);
     let right = total - left;
-    let lpad: String = std::iter::repeat_n(fill, left).collect();
-    let rpad: String = std::iter::repeat_n(fill, right).collect();
-    Ok(str_result(args, format!("{lpad}{s}{rpad}")))
+    Ok(str_result(args, pad_around(&s, left, right, fill)))
 }
 
 /// `str.expandtabs(tabsize=8)` — `tabsize` is positional-or-keyword in
 /// CPython's clinic signature (test/string_tests.py passes it by name).
 fn str_expandtabs_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+    if kwargs.is_empty() {
+        return str_expandtabs(args);
+    }
     let mut full = args.to_vec();
     for (k, v) in kwargs {
         if k != "tabsize" {
@@ -12707,7 +15664,7 @@ fn str_expandtabs(args: &[Object]) -> Result<Object, RuntimeError> {
             )));
         }
     };
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len() + tabsize.min(64) * 2);
     let mut col = 0usize;
     for ch in s.chars() {
         match ch {
@@ -12717,9 +15674,7 @@ fn str_expandtabs(args: &[Object]) -> Result<Object, RuntimeError> {
                 } else {
                     tabsize - (col % tabsize)
                 };
-                for _ in 0..pad {
-                    out.push(' ');
-                }
+                out.extend(std::iter::repeat_n(' ', pad));
                 col += pad;
             }
             '\n' | '\r' => {
@@ -12747,23 +15702,40 @@ fn str_encode(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
     if !recv.is_str() {
         return Err(type_error("expected str method receiver"));
     }
+    for (k, _) in kwargs {
+        let pos = match k.as_str() {
+            "encoding" => 1,
+            "errors" => 2,
+            _ => {
+                return Err(type_error(format!(
+                    "encode() got an unexpected keyword argument '{k}'"
+                )))
+            }
+        };
+        if args.len() > pos {
+            return Err(type_error(format!(
+                "argument for encode() given by name ('{k}') and position ({pos})"
+            )));
+        }
+    }
     // UTF-8 with no error handler, the common call: a `str` holds valid
     // UTF-8 (lone surrogates live in `WStr`), so its bytes are the answer,
     // as CPython's C fast path for the codec gives them.
     if let Object::Str(text) = recv {
-        let utf8 = kwargs.is_empty()
-            && match args {
-                [_] => true,
-                [_, Object::Str(enc)] => {
+        // (Keywords too.)
+        // (The names were checked above.)
+        let utf8 = kwargs.len() <= 2
+            && args.len() <= 3
+            && match arg_or_kw(args, 1, kwargs, "encoding") {
+                None => true,
+                Some(Object::Str(enc)) => {
                     matches!(&**enc, "utf-8" | "utf8" | "UTF-8" | "UTF8" | "utf_8")
                 }
-                [_, Object::Str(enc), errors] if is_builtin_error_handler(errors) => {
-                    matches!(&**enc, "utf-8" | "utf8" | "UTF-8" | "UTF8" | "utf_8")
-                }
-                _ => false,
-            };
+                Some(_) => false,
+            }
+            && arg_or_kw(args, 2, kwargs, "errors").is_none_or(is_builtin_error_handler);
         if utf8 {
-            return Ok(Object::new_bytes(text.as_bytes().to_vec()));
+            return Ok(Object::new_bytes(text.as_bytes()));
         }
     }
     // The names accept any str-shaped object, not just `Object::Str`:
@@ -12774,7 +15746,12 @@ fn str_encode(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Ru
     let encoding = match arg_or_kw(args, 1, kwargs, "encoding") {
         Some(o) => match str_arg_bridged(o) {
             Some(e) => e.into_owned(),
-            None => return Err(type_error("encode() expected str")),
+            None => {
+                return Err(type_error(format!(
+                    "encode() argument 'encoding' must be str, not {}",
+                    o.type_name_owned()
+                )))
+            }
         },
         None => "utf-8".to_owned(),
     };
@@ -12830,9 +15807,22 @@ fn str_removesuffix(args: &[Object]) -> Result<Object, RuntimeError> {
 /// (pandas' `DIFFERENT_FREQ`/`IncompatibleFrequency`). Without a `call_kw`
 /// the C-API dispatch raised a spurious "format() takes no keyword arguments".
 fn str_format_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
-    let template = str_self(args)?.into_owned();
+    // (The template is borrowed: `args` keeps it alive and unchanged.)
+    let template = str_self(args)?;
     let rest = &args[1..];
     crate::str_format_impl(&template, rest, kwargs).map(|s| str_result(args, s))
+}
+
+/// `str.format_map(mapping)`'s fast half: an exact `str` template over a
+/// small exact `dict` whose values are all strings or numbers (whose
+/// formatting runs no code), through the native engine. `None` (nothing
+/// done) for anything else or any error, which the interpreter's engine
+/// raises.
+pub(crate) fn str_format_map_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Str(template), Object::Dict(d)] = args else {
+        return None;
+    };
+    crate::str_format_map_plain(template, d).map(|out| Ok(Object::from_str(out)))
 }
 
 fn str_format_map(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -12846,61 +15836,88 @@ fn str_format_map(args: &[Object]) -> Result<Object, RuntimeError> {
 
 fn str_translate(args: &[Object]) -> Result<Object, RuntimeError> {
     let s = str_self(args)?;
+    if args.len() != 2 {
+        return Err(type_error(format!(
+            "str.translate() takes exactly one argument ({} given)",
+            args.len() - 1
+        )));
+    }
     // CPython's `str.translate(table)` accepts *any* object supporting
     // `table[ord(c)]`: a `dict` (the `str.maketrans` case), or a sequence
     // indexed by ordinal (`email.quoprimime` passes a 256-entry `list`).
     // A missing key / out-of-range index leaves the character unchanged; a
     // value of `None` deletes it.
+    // Anything else is asked for each of them.
     enum Table {
         Dict(Object),
         Seq(Vec<Object>),
+        Any(Object),
     }
-    let table = match args.get(1) {
-        Some(d @ Object::Dict(_)) => Table::Dict(d.clone()),
-        Some(Object::List(l)) => Table::Seq(l.borrow().clone()),
-        Some(Object::Tuple(t)) => Table::Seq(t.to_vec()),
-        _ => {
-            return Err(type_error(
-                "translate() argument must be a mapping or sequence",
-            ))
+    impl Table {
+        fn get(&self, cp: u32) -> Result<Option<Object>, RuntimeError> {
+            match self {
+                Table::Dict(Object::Dict(d)) => Ok(d
+                    .borrow()
+                    .get(&DictKey(Object::Int(i64::from(cp))))
+                    .cloned()),
+                Table::Dict(_) => Ok(None),
+                Table::Seq(v) => Ok(v.get(cp as usize).cloned()),
+                Table::Any(o) => {
+                    let at = Object::Int(i64::from(cp));
+                    match reentrant_interp()?.subscr_get_public(o, &at) {
+                        Ok(entry) => Ok(Some(entry)),
+                        Err(RuntimeError::PyException(e))
+                            if matches!(&e.instance, Object::Instance(i)
+                                if i.class.borrow().is_subclass_of(&builtin_types().lookup_error)) =>
+                        {
+                            Ok(None)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            }
         }
+    }
+    let table = match &args[1] {
+        d @ Object::Dict(_) => Table::Dict(d.clone()),
+        Object::List(l) => Table::Seq(l.borrow().clone()),
+        Object::Tuple(t) => Table::Seq(t.to_vec()),
+        other => Table::Any(other.clone()),
     };
     let receiver_bridged = matches!(args.first(), Some(Object::WStr(_)));
     if matches!(args.first(), Some(Object::Str(r)) if crate::shared_value::SharedStr::is_ascii(r)) {
         // CPython's `unicode_fast_translate`: an ASCII string whose
-        // characters each map to an ASCII character or to nothing is
-        // translated byte by byte, each entry looked up once. Any other
-        // entry leaves it to the general loop below.
+        // characters each map to an ASCII character, to an ASCII string
+        // (`re.escape`'s backslashed ones), or to nothing is translated
+        // byte by byte, each entry looked up once. Any other entry leaves
+        // it to the general loop below.
         const UNSEEN: u16 = 0x100;
         const DELETE: u16 = 0x101;
+        // (`STRING + k`: the `k`th string entry met.)
+        const STRING: u16 = 0x102;
         let mut map = [UNSEEN; 128];
+        let mut strings: Vec<crate::shared_value::SharedStr> = Vec::new();
         let bytes = s.as_bytes();
-        let mut out = vec![0u8; bytes.len()];
-        let mut n = 0;
+        let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
         let mut simple = true;
         for &b in bytes {
             // (`b` is ASCII, so the mask changes nothing.)
             let mut m = map[usize::from(b & 0x7f)];
             if m < UNSEEN {
-                // SAFETY: `n` trails the input position, inside `out`.
-                unsafe { *out.as_mut_ptr().add(n) = m as u8 };
-                n += 1;
+                out.push(m as u8);
                 continue;
             }
             if m == UNSEEN {
-                let entry = match &table {
-                    Table::Dict(Object::Dict(d)) => {
-                        d.borrow().get(&DictKey(Object::Int(i64::from(b)))).cloned()
-                    }
-                    Table::Dict(_) => None,
-                    Table::Seq(v) => v.get(b as usize).cloned(),
-                };
-                m = match entry {
+                m = match table.get(u32::from(b))? {
                     None => u16::from(b),
                     Some(Object::None) => DELETE,
                     Some(Object::Int(i)) if (0..128).contains(&i) => i as u16,
                     Some(Object::Str(v)) if v.len() == 1 && v.is_ascii() => {
                         u16::from(v.as_bytes()[0])
+                    }
+                    Some(Object::Str(v)) if v.is_ascii() && strings.len() < 128 => {
+                        strings.push(v);
+                        STRING + (strings.len() - 1) as u16
                     }
                     Some(_) => {
                         simple = false;
@@ -12909,13 +15926,14 @@ fn str_translate(args: &[Object]) -> Result<Object, RuntimeError> {
                 };
                 map[b as usize] = m;
             }
-            if m != DELETE {
-                // SAFETY: as above.
-                unsafe { *out.as_mut_ptr().add(n) = m as u8 };
-                n += 1;
+            if m >= STRING {
+                out.extend_from_slice(strings[usize::from(m - STRING)].as_bytes());
+            } else if m != DELETE {
+                out.push(m as u8);
             }
         }
         if simple {
+            let n = out.len();
             // SAFETY: every byte written is ASCII.
             let text = unsafe { std::str::from_utf8_unchecked(&out[..n]) };
             // (Up to two characters, the shared small strings.)
@@ -12955,19 +15973,12 @@ fn str_translate(args: &[Object]) -> Result<Object, RuntimeError> {
         } else {
             cp
         };
-        let lookup = |cp: u32| match &table {
-            Table::Dict(Object::Dict(d)) => d
-                .borrow()
-                .get(&DictKey(Object::Int(i64::from(cp))))
-                .cloned(),
-            Table::Dict(_) => None,
-            Table::Seq(v) => v.get(cp as usize).cloned(),
-        };
         let entry = match ascii_memo.get_mut(real_cp as usize) {
-            Some(slot) => slot.get_or_insert_with(|| lookup(real_cp)).clone(),
-            None => lookup(real_cp),
+            Some(Some(entry)) => entry.clone(),
+            Some(slot) => slot.insert(table.get(real_cp)?).clone(),
+            None => table.get(real_cp)?,
         };
-        match entry {
+        match entry.as_ref().map(crate::plain_args::plain) {
             Some(Object::None) => {}
             Some(Object::Int(i)) => {
                 // CPython: an out-of-range target ordinal is a ValueError.
@@ -12983,16 +15994,12 @@ fn str_translate(args: &[Object]) -> Result<Object, RuntimeError> {
                 saw_surrogate = true;
                 out.push_str(&bridge_encode_cps(&cps));
             }
-            // `str` subclass value: fall back to its text view. Any other
-            // type is a TypeError (CPython `charmaptranslate_lookup`).
-            Some(other) => match other.native_value() {
-                Some(Object::Str(v)) => out.push_str(&v),
-                _ => {
-                    return Err(type_error(
-                        "character mapping must return integer, None or str",
-                    ))
-                }
-            },
+            Some(Object::Bool(b)) => push_cp(&mut out, u32::from(b), &mut saw_surrogate),
+            Some(_) => {
+                return Err(type_error(
+                    "character mapping must return integer, None or str",
+                ))
+            }
             None => out.push(c),
         }
     }
@@ -13004,75 +16011,85 @@ fn str_translate(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn str_maketrans(args: &[Object]) -> Result<Object, RuntimeError> {
+    let code = |c: u32| DictKey(Object::Int(i64::from(c)));
     let mut d = DictData::default();
-    match args.len() {
-        1 => match &args[0] {
-            Object::Dict(map) => {
-                for (k, v) in map.borrow().iter() {
-                    let key = match &k.0 {
-                        // CPython requires exactly one character per string
-                        // key (`maketrans({'xy': 2})` is ValueError).
-                        Object::Str(s) => {
-                            let mut chars = s.chars();
-                            match (chars.next(), chars.next()) {
-                                (Some(c), None) => DictKey(Object::Int(i64::from(u32::from(c)))),
-                                _ => {
-                                    return Err(value_error(
-                                        "string keys in translate table must be of length 1",
-                                    ))
-                                }
-                            }
-                        }
-                        Object::Int(_) => k.clone(),
+    match args {
+        [Object::Dict(map)] => {
+            for (k, v) in map.borrow().iter() {
+                let key = match (text_of(&k.0), &k.0) {
+                    // CPython requires exactly one character per string
+                    // key (`maketrans({'xy': 2})` is ValueError).
+                    (Some(text), _) => match text.str_codepoints().as_deref() {
+                        Some(&[c]) => code(c),
                         _ => {
-                            return Err(type_error(
-                                "keys in translate table must be strings or integers",
+                            return Err(value_error(
+                                "string keys in translatetable must be of length 1",
                             ))
                         }
-                    };
-                    d.insert(key, v.clone());
-                }
+                    },
+                    (None, Object::Int(_) | Object::Bool(_) | Object::Long(_)) => k.clone(),
+                    (None, Object::Instance(i))
+                        if matches!(i.native.get(), Some(Object::Int(_) | Object::Long(_))) =>
+                    {
+                        k.clone()
+                    }
+                    _ => {
+                        return Err(type_error(
+                            "keys in translate table mustbe strings or integers",
+                        ))
+                    }
+                };
+                d.insert(key, v.clone());
             }
-            _ => return Err(type_error("maketrans expected dict")),
-        },
-        2 | 3 => {
-            let from = match &args[0] {
-                Object::Str(s) => s.to_string(),
-                _ => return Err(type_error("maketrans expected str")),
+        }
+        [_] => {
+            return Err(type_error(
+                "if you give only one argument to maketrans it must be a dict",
+            ))
+        }
+        [from, to, gone @ ..] if gone.len() < 2 => {
+            let argument = |n: usize, o: &Object| {
+                text_of(o).and_then(Object::str_codepoints).ok_or_else(|| {
+                    type_error(format!(
+                        "maketrans() argument {n} must be str, not {}",
+                        if matches!(o, Object::None) {
+                            "None".to_owned()
+                        } else {
+                            o.type_name_owned()
+                        }
+                    ))
+                })
             };
-            let to = match &args[1] {
-                Object::Str(s) => s.to_string(),
-                _ => return Err(type_error("maketrans expected str")),
+            let to = argument(2, to)?;
+            let gone = gone.first().map(|o| argument(3, o)).transpose()?;
+            let Some(from) = text_of(from).and_then(Object::str_codepoints) else {
+                return Err(type_error(
+                    "first maketrans argument must be a string if there is a second argument",
+                ));
             };
-            if from.chars().count() != to.chars().count() {
+            if from.len() != to.len() {
                 return Err(value_error(
                     "the first two maketrans arguments must have equal length",
                 ));
             }
-            for (a, b) in from.chars().zip(to.chars()) {
-                d.insert(
-                    DictKey(Object::Int(i64::from(u32::from(a)))),
-                    Object::Int(i64::from(u32::from(b))),
-                );
+            for (a, b) in from.iter().zip(to.iter()) {
+                d.insert(code(*a), Object::Int(i64::from(*b)));
             }
-            match args.get(2) {
-                Some(Object::Str(rm)) => {
-                    for c in rm.chars() {
-                        d.insert(DictKey(Object::Int(i64::from(u32::from(c)))), Object::None);
-                    }
-                }
-                None => {}
-                Some(other) => {
-                    return Err(type_error(format!(
-                        "maketrans() argument 3 must be str, not {}",
-                        other.type_name()
-                    )))
-                }
+            for c in gone.iter().flat_map(|g| g.iter()) {
+                d.insert(code(*c), Object::None);
             }
         }
-        _ => return Err(type_error("maketrans expected 1-3 arguments")),
+        [] => return Err(type_error("maketrans expected at least 1 argument, got 0")),
+        _ => {
+            return Err(type_error(format!(
+                "maketrans expected at most 3 arguments, got {}",
+                args.len()
+            )))
+        }
     }
-    Ok(Object::Dict(Rc::new(RefCell::new(d))))
+    Ok(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+        d,
+    )))))
 }
 
 // ---------- list methods ----------
@@ -13111,7 +16128,11 @@ fn list_index_arg(l_len: usize, idx: &Object, what: &str) -> Result<usize, Runti
             let len = l_len as i64;
             let n = if *i < 0 { i + len } else { *i };
             if n < 0 || n >= len {
-                Err(index_error("list index out of range"))
+                Err(index_error(if what == "__getitem__" {
+                    "list index out of range"
+                } else {
+                    "list assignment index out of range"
+                }))
             } else {
                 Ok(n as usize)
             }
@@ -13124,12 +16145,12 @@ fn list_index_arg(l_len: usize, idx: &Object, what: &str) -> Result<usize, Runti
             Some(res) => list_index_arg(l_len, &Object::Int(res?), what),
             None => Err(type_error(format!(
                 "list indices must be integers or slices, not {}",
-                idx.type_name()
+                idx.type_name_owned()
             ))),
         },
         _ => Err(type_error(format!(
             "list indices must be integers or slices, not {}",
-            idx.type_name()
+            idx.type_name_owned()
         ))),
     }
 }
@@ -13140,7 +16161,8 @@ fn list_getitem(args: &[Object]) -> Result<Object, RuntimeError> {
         .get(1)
         .ok_or_else(|| type_error("__getitem__ expected 1 argument"))?;
     if let Object::Slice(s) = key {
-        let sliced = crate::slice_seq(&l.borrow(), s)?;
+        let s = crate::slice_of_ints(s)?;
+        let sliced = crate::slice_seq(&l.borrow(), &s)?;
         return Ok(Object::new_list(sliced));
     }
     let l = l.borrow();
@@ -13164,7 +16186,8 @@ fn list_setitem(args: &[Object]) -> Result<Object, RuntimeError> {
         while let Some(v) = it.next_value() {
             replacement.push(v);
         }
-        let replaced = crate::apply_slice_assignment(&mut l.borrow_mut(), s, replacement)?;
+        let s = crate::slice_of_ints(s)?;
+        let replaced = crate::apply_slice_assignment(&mut l.borrow_mut(), &s, replacement)?;
         for old in replaced {
             drop(old);
         }
@@ -13185,11 +16208,10 @@ fn list_delitem(args: &[Object]) -> Result<Object, RuntimeError> {
         .get(1)
         .ok_or_else(|| type_error("__delitem__ expected 1 argument"))?;
     if let Object::Slice(s) = key {
-        let mut l = l.borrow_mut();
-        let mut indices = crate::slice_indices(l.len(), s)?;
-        indices.sort_unstable();
-        for i in indices.into_iter().rev() {
-            drop(l.remove(i));
+        let s = crate::slice_of_ints(s)?;
+        let removed = crate::apply_slice_deletion(&mut l.borrow_mut(), &s)?;
+        for old in removed {
+            drop(old);
         }
         return Ok(Object::None);
     }
@@ -13230,7 +16252,17 @@ fn list_pop(args: &[Object]) -> Result<Object, RuntimeError> {
                 }
                 n as usize
             }
-            _ => return Err(type_error("pop index must be int")),
+            Object::Long(_) => {
+                return Err(crate::error::overflow_error(
+                    "Python int too large to convert to C ssize_t",
+                ))
+            }
+            other => {
+                return Err(type_error(format!(
+                    "'{}' object cannot be interpreted as an integer",
+                    other.type_name_owned()
+                )))
+            }
         }
     } else {
         if l.is_empty() {
@@ -13238,7 +16270,45 @@ fn list_pop(args: &[Object]) -> Result<Object, RuntimeError> {
         }
         l.len() - 1
     };
+    // (The last item comes off without `remove`'s shift.)
+    if idx + 1 == l.len() {
+        if let Some(v) = l.pop() {
+            return Ok(v);
+        }
+    }
     Ok(l.remove(idx))
+}
+
+/// `l.extend(r)` of a range whose bounds are machine ints and whose length
+/// is at most 2**24: its values pushed in one borrow, sized once. `None`
+/// (nothing done) for any other.
+pub(crate) fn list_extend_range(l: &RefCell<Vec<Object>>, r: &crate::object::Range) -> Option<()> {
+    // (Bounds within 2**62, so the differences below can't overflow.)
+    let small = |v: i128| i64::try_from(v).ok().filter(|v| v.unsigned_abs() < 1 << 62);
+    let (start, stop, step) = (small(r.start)?, small(r.stop)?, small(r.step)?);
+    if r.big.is_some() {
+        return None;
+    }
+    let len = if step == 1 {
+        (stop - start).max(0)
+    } else if step > 0 && start < stop {
+        (stop - start - 1) / step + 1
+    } else if step < 0 && start > stop {
+        (start - stop - 1) / -step + 1
+    } else {
+        0
+    };
+    if len > 1 << 24 {
+        return None;
+    }
+    let mut data = l.try_borrow_mut().ok()?;
+    data.reserve(len as usize);
+    let mut v = start;
+    for _ in 0..len {
+        data.push(Object::Int(v));
+        v += step;
+    }
+    Some(())
 }
 
 fn list_extend(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -13252,14 +16322,23 @@ fn list_extend(args: &[Object]) -> Result<Object, RuntimeError> {
     // instead grow without bound (a hang that the OOM killer ends).
     match &args[1] {
         Object::List(src) => {
-            let items: Vec<Object> = src.borrow().clone();
+            let items: Vec<Object> = crate::object::cloned_vec(&src.borrow());
             l.borrow_mut().extend(items);
             return Ok(Object::None);
         }
         Object::Tuple(src) => {
-            let items: Vec<Object> = src.iter().cloned().collect();
-            l.borrow_mut().extend(items);
+            crate::object::extend_cloned(&mut l.borrow_mut(), src);
             return Ok(Object::None);
+        }
+        // A range of machine ints (`xs.extend(range(n))`): its values
+        // pushed in one borrow, sized once.
+        Object::Range(r) if list_extend_range(&l, r).is_some() => return Ok(Object::None),
+        // An exact dict's, set's or dict view's entries, gathered whole.
+        src @ (Object::Dict(_) | Object::Set(_) | Object::FrozenSet(_) | Object::DictView(_)) => {
+            if let Some(items) = crate::seqiter::plain_contents(src) {
+                l.borrow_mut().extend(items);
+                return Ok(Object::None);
+            }
         }
         _ => {}
     }
@@ -13272,13 +16351,13 @@ fn list_extend(args: &[Object]) -> Result<Object, RuntimeError> {
 
 /// `list.__iadd__(self, other)` — extend in place, return self
 /// (CPython `list_inplace_concat`; accepts any iterable).
-fn list_iadd(args: &[Object]) -> Result<Object, RuntimeError> {
+pub(crate) fn list_iadd(args: &[Object]) -> Result<Object, RuntimeError> {
     list_extend(args)?;
     Ok(args[0].clone())
 }
 
 /// `list.__imul__(self, n)` — repeat in place, return self.
-fn list_imul(args: &[Object]) -> Result<Object, RuntimeError> {
+pub(crate) fn list_imul(args: &[Object]) -> Result<Object, RuntimeError> {
     if args.len() != 2 {
         return Err(type_error("list.__imul__() expected 1 argument"));
     }
@@ -13292,7 +16371,7 @@ fn list_imul(args: &[Object]) -> Result<Object, RuntimeError> {
             None => {
                 return Err(type_error(format!(
                     "can't multiply sequence by non-int of type '{}'",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         },
@@ -13300,18 +16379,20 @@ fn list_imul(args: &[Object]) -> Result<Object, RuntimeError> {
     let l = list_self(args)?;
     let mut data = l.borrow_mut();
     if n <= 0 {
-        data.clear();
-    } else {
-        let unit = data.len();
-        let times = crate::checked_repeat_count(unit, n, "list")?;
-        let extra = unit.saturating_mul(times.saturating_sub(1));
-        if data.try_reserve_exact(extra).is_err() {
-            return Err(crate::error::memory_error(""));
-        }
-        let original = data.clone();
-        for _ in 1..n {
-            data.extend_from_slice(&original);
-        }
+        let evicted = std::mem::take(&mut *data);
+        drop(data);
+        crate::release_last_first(evicted);
+        return Ok(args[0].clone());
+    }
+    let unit = data.len();
+    let times = crate::checked_repeat_count(unit, n, "list")?;
+    let extra = unit.saturating_mul(times.saturating_sub(1));
+    if data.try_reserve_exact(extra).is_err() {
+        return Err(crate::error::memory_error(""));
+    }
+    let original = data.clone();
+    for _ in 1..n {
+        data.extend_from_slice(&original);
     }
     drop(data);
     Ok(args[0].clone())
@@ -13351,91 +16432,188 @@ fn list_remove(args: &[Object]) -> Result<Object, RuntimeError> {
         return Err(type_error("list.remove() expected 1 argument"));
     }
     let l = list_self(args)?;
+    // Items that compare natively: one scan, no clones.
+    let mut at = None;
+    if list_scan_native(&args[0], &args[1], |i| {
+        at = Some(i);
+        false
+    })
+    .is_some()
+    {
+        let Some(i) = at else {
+            return Err(value_error("list.remove(x): x not in list"));
+        };
+        let removed = l.borrow_mut().remove(i);
+        drop(removed);
+        return Ok(Object::None);
+    }
     // CPython `list.remove` walks the *live* list by index with
     // `PyObject_RichCompareBool` (identity-first, then Python `__eq__`),
     // so `ALWAYS_EQ` matches the first element and a mutating `__eq__`
     // can't panic the borrowed cell: clone each element and release the
     // borrow before comparing.
-    let mut i = 0usize;
-    loop {
-        let x = {
-            let b = l.borrow();
-            if i >= b.len() {
-                break;
-            }
-            b[i].clone()
+    if let Some(i) = list_find_live(&l, &args[1], 0, usize::MAX)? {
+        let removed = {
+            let mut b = l.borrow_mut();
+            (i < b.len()).then(|| b.remove(i))
         };
-        if crate::object::member_eq(&x, &args[1])? {
-            let removed = {
-                let mut b = l.borrow_mut();
-                if i < b.len() {
-                    Some(b.remove(i))
-                } else {
-                    None
-                }
-            };
-            if let Some(removed) = removed {
-                drop(removed);
-            }
-            return Ok(Object::None);
-        }
-        i += 1;
+        drop(removed);
+        return Ok(Object::None);
     }
     Err(value_error("list.remove(x): x not in list"))
+}
+
+/// The positions of `list` whose items equal `needle` by a comparison
+/// that runs no code (identity first, as `PyObject_RichCompareBool`
+/// compares): `f` sees each match in order and may stop the scan. `None`
+/// when an item needs the full comparison (the caller then discards what
+/// `f` saw and takes the full path, as nothing has run).
+pub(crate) fn list_scan_native(
+    list: &Object,
+    needle: &Object,
+    f: impl FnMut(usize) -> bool,
+) -> Option<()> {
+    list_scan_native_in(list, needle, None, f)
+}
+
+/// [`list_scan_native`] over the items from `bounds`' start (inclusive)
+/// to its stop (exclusive), as `list.index(x, start, stop)` adjusts them
+/// (negative counts from the end, both clamped to the list): ints only.
+fn list_scan_native_in(
+    list: &Object,
+    needle: &Object,
+    bounds: Option<(&Object, Option<&Object>)>,
+    mut f: impl FnMut(usize) -> bool,
+) -> Option<()> {
+    let Object::List(l) = list else {
+        return None;
+    };
+    let items = l.try_borrow().ok()?;
+    let len = items.len() as i64;
+    let adjust = |v: i64| if v < 0 { (v + len).max(0) } else { v.min(len) };
+    let (start, stop) = match bounds {
+        None => (0, items.len()),
+        Some((Object::Int(a), None)) => (adjust(*a) as usize, items.len()),
+        Some((Object::Int(a), Some(Object::Int(b)))) => (adjust(*a) as usize, adjust(*b) as usize),
+        Some(_) => return None,
+    };
+    let ident = crate::object::IdentityNeedle::new(needle);
+    for (i, x) in items.iter().enumerate().take(stop).skip(start) {
+        let eq = match (x, needle) {
+            (Object::Int(a), Object::Int(b)) => a == b,
+            (Object::Str(a), Object::Str(b)) => a == b,
+            _ => match ident.as_ref().and_then(|n| n.eq(x)) {
+                Some(eq) => eq,
+                None => x.is_same(needle) || crate::Interpreter::leaf_contains_eq(x, needle)?,
+            },
+        };
+        if eq && !f(i) {
+            break;
+        }
+    }
+    Some(())
 }
 
 fn list_index(args: &[Object]) -> Result<Object, RuntimeError> {
     if args.len() < 2 {
         return Err(type_error("list.index() expected at least 1 argument"));
     }
-    // Snapshot strong refs: CPython `list.index` re-reads by index because a
-    // user `__eq__` can mutate the list mid-scan; cloning the handles keeps us
-    // panic-free without holding the borrow across the comparison.
-    let items: Vec<Object> = list_self(args)?.borrow().clone();
+    if args.len() > 4 {
+        return Err(type_error(format!(
+            "index expected at most 3 arguments, got {}",
+            args.len() - 1
+        )));
+    }
+    let native = match args {
+        [list, needle] => Some((list, needle, None)),
+        [list, needle, a] => Some((list, needle, Some((a, None)))),
+        [list, needle, a, b] => Some((list, needle, Some((a, Some(b))))),
+        _ => None,
+    };
+    if let Some((list, needle, bounds)) = native {
+        let mut found = None;
+        if list_scan_native_in(list, needle, bounds, |i| {
+            found = Some(i);
+            false
+        })
+        .is_some()
+        {
+            return match found {
+                Some(i) => Ok(Object::Int(i as i64)),
+                None => Err(value_error("list.index(x): x not in list")),
+            };
+        }
+    }
     // CPython `list.index(value, start=0, stop=maxsize)`: negative bounds count
     // from the end and clamp to 0 (`PySlice_AdjustIndices` semantics), and the
     // comparison is `PyObject_RichCompareBool` (identity-first, then Python
     // `__eq__` both directions, propagating exceptions).
-    let len = items.len() as i64;
-    let adjust = |v: i64| -> i64 {
-        if v < 0 {
-            (v + len).max(0)
-        } else {
-            v.min(len)
-        }
-    };
+    let l = list_self(args)?;
+    let len = l.borrow().len() as i64;
+    // (No bound is cut to the length: a list that an `__eq__` makes longer
+    // is searched to its new end.)
+    let adjust = |v: i64| if v < 0 { (v + len).max(0) } else { v };
     let start = match args.get(2) {
         Some(o) => adjust(seq_index_bound(o)?),
         None => 0,
     };
     let stop = match args.get(3) {
         Some(o) => adjust(seq_index_bound(o)?),
-        None => len,
+        None => i64::MAX,
     };
-    let mut i = start;
-    while i < stop {
-        if crate::object::member_eq(&items[i as usize], &args[1])? {
-            return Ok(Object::Int(i));
-        }
-        i += 1;
+    match list_find_live(&l, &args[1], start as usize, stop as usize)? {
+        Some(i) => Ok(Object::Int(i as i64)),
+        None => Err(value_error("list.index(x): x not in list")),
     }
-    Err(value_error(format!("{} is not in list", args[1].repr())))
+}
+
+/// The first place from `start` to `stop` of `l` that holds `needle`. Each
+/// item is read as the comparison before it left the list, with no borrow
+/// held while an `__eq__` runs.
+pub(crate) fn list_find_live(
+    l: &Rc<RefCell<Vec<Object>>>,
+    needle: &Object,
+    start: usize,
+    stop: usize,
+) -> Result<Option<usize>, RuntimeError> {
+    for i in start..stop {
+        let Some(x) = l.borrow().get(i).cloned() else {
+            break;
+        };
+        let eq = match crate::plain_compare(&x, needle, weavepy_compiler::CompareKind::Eq) {
+            Some(eq) => eq || x.is_same(needle),
+            None => crate::object::member_eq(&x, needle)?,
+        };
+        if eq {
+            return Ok(Some(i));
+        }
+    }
+    Ok(None)
 }
 
 fn list_count(args: &[Object]) -> Result<Object, RuntimeError> {
     if args.len() != 2 {
         return Err(type_error("list.count() expected 1 argument"));
     }
-    // Snapshot strong refs (a user `__eq__` may mutate the list mid-scan).
-    // CPython compares with `PyObject_RichCompareBool`: identity-first (so
-    // `[nan].count(nan)` for the same nan is 1), then Python `__eq__` both
-    // directions, letting any `__eq__` exception propagate.
-    let items: Vec<Object> = list_self(args)?.borrow().clone();
+    let mut n = 0i64;
+    if list_scan_native(&args[0], &args[1], |_| {
+        n += 1;
+        true
+    })
+    .is_some()
+    {
+        return Ok(Object::Int(n));
+    }
+    // Item by item from the list as it stands (a user `__eq__` may change
+    // it), each compared as CPython's `PyObject_RichCompareBool` does:
+    // identity first (so `[nan].count(nan)` for the same nan is 1), then
+    // Python's `__eq__` both ways, letting its exceptions out.
+    let l = list_self(args)?;
     let mut n: i64 = 0;
-    for x in &items {
-        if crate::object::member_eq(x, &args[1])? {
-            n += 1;
-        }
+    let mut at = 0;
+    while let Some(i) = list_find_live(&l, &args[1], at, usize::MAX)? {
+        n += 1;
+        at = i + 1;
     }
     Ok(Object::Int(n))
 }
@@ -13540,6 +16718,11 @@ fn range_getitem(args: &[Object]) -> Result<Object, RuntimeError> {
     let index = args
         .get(1)
         .ok_or_else(|| type_error("__getitem__() takes exactly one argument (0 given)"))?;
+    if let Object::Slice(slc) = index {
+        if let Some(sliced) = crate::range_slice_small(&r, slc) {
+            return Ok(sliced);
+        }
+    }
     let len = crate::object::range_len_bigint(&r);
     if let Object::Slice(slc) = index {
         return crate::range_slice(&r, len, slc);
@@ -13628,14 +16811,38 @@ fn list_reverse(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::None)
 }
 
+/// `xs.clear()`'s leaf half: an exact list whose items are all plain
+/// scalars, strings or bytes (their release runs no code). `None` for
+/// anything else, which the full call clears.
+pub(crate) fn list_clear_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::List(l)] = args else {
+        return None;
+    };
+    let mut items = l.try_borrow_mut().ok()?;
+    let plain = items.iter().all(|x| {
+        matches!(
+            x,
+            Object::Int(_)
+                | Object::Float(_)
+                | Object::Bool(_)
+                | Object::None
+                | Object::Str(_)
+                | Object::Bytes(_)
+        )
+    });
+    if !plain {
+        return None;
+    }
+    items.clear();
+    Some(Ok(Object::None))
+}
+
 fn list_clear(args: &[Object]) -> Result<Object, RuntimeError> {
     if args.len() != 1 {
         return Err(type_error("clear() takes no arguments (1 given)"));
     }
     let evicted: Vec<Object> = std::mem::take(&mut *list_self(args)?.borrow_mut());
-    for v in evicted {
-        drop(v);
-    }
+    crate::release_last_first(evicted);
     Ok(Object::None)
 }
 
@@ -13644,8 +16851,8 @@ fn list_copy(args: &[Object]) -> Result<Object, RuntimeError> {
         return Err(type_error("copy() takes no arguments (1 given)"));
     }
     let l = list_self(args)?;
-    let v = l.borrow().clone();
-    Ok(Object::new_list(v))
+    let v = crate::object::cloned_vec(&l.borrow());
+    Ok(crate::gc_trace::built_list(v))
 }
 
 // ---------- dict methods ----------
@@ -13857,9 +17064,8 @@ pub(crate) fn dict_remove(
     // comparison scope (see `dict_lookup`).
     if let Some(probe) = crate::object::LeafProbe::new(key) {
         if let Ok(mut m) = d.try_borrow_mut() {
-            match m.get_index_of(&probe) {
-                Some(i) => {
-                    let (k, v) = m.shift_remove_index(i).expect("found above");
+            match m.lazy_remove_entry(&probe) {
+                Some((k, v)) => {
                     drop(m);
                     crate::object::dict_watch_bump(d);
                     crate::object::dict_mutation_event(d);
@@ -13879,7 +17085,7 @@ pub(crate) fn dict_remove(
     let (removed, deferred) = crate::object::with_key_eq_deferred(|| {
         crate::object::key_cmp_scope(|| {
             d.borrow_mut()
-                .shift_remove_entry(&DictKey(key.clone()))
+                .lazy_remove_entry(&DictKey(key.clone()))
                 .map(|(k, v)| (k.0, v))
         })
     });
@@ -13924,18 +17130,28 @@ fn dict_getitem(args: &[Object]) -> Result<Object, RuntimeError> {
         .get(1)
         .ok_or_else(|| type_error("__getitem__ expected 1 argument"))?;
     ensure_dict_key(key)?;
-    let found = dict_lookup(&d, key)?;
+    if let Some(v) = dict_lookup(&d, key)? {
+        return Ok(v);
+    }
+    // A `dict` subclass's `__missing__` serves the miss, however the
+    // method was reached (`d[key]` has its own dispatch; this is
+    // `dict.__getitem__(d, key)`, `super().__getitem__(key)` and a bound
+    // `d.__getitem__`), as CPython's `dict_subscript` looks it up.
+    if matches!(&args[0], Object::Instance(_)) {
+        if let Some(miss) = crate::instance_method(&args[0], "__missing__") {
+            return reentrant_interp()?.call_object(miss, std::slice::from_ref(key), &[]);
+        }
+    }
     // CPython's `KeyError` carries the missing key *object* as `args[0]`
     // (`e.args[0] is key`), not its repr string; `str(e)` still renders
-    // `repr(key)`. A `dict` subclass's `__missing__` also receives this
-    // exact object when the bound-method path re-raises.
-    found.ok_or_else(|| key_error_object(key.clone()))
+    // `repr(key)`.
+    Err(key_error_object(key.clone()))
 }
 
 /// The dict a `dict.__getitem__`/`__setitem__` leaf half serves: an exact
 /// dict, or the native payload of a dict-subclass instance.
 #[inline]
-fn leaf_dict_of(recv: &Object) -> Option<&Rc<RefCell<DictData>>> {
+pub(crate) fn leaf_dict_of(recv: &Object) -> Option<&Rc<RefCell<DictData>>> {
     match recv {
         Object::Dict(d) => Some(d),
         Object::Instance(inst) => match inst.native.get()? {
@@ -13944,6 +17160,66 @@ fn leaf_dict_of(recv: &Object) -> Option<&Rc<RefCell<DictData>>> {
         },
         _ => None,
     }
+}
+
+/// `list.__init__`'s leaf half, as a subclass's `__init__` chains to it
+/// (`super().__init__(*args, **kw)`): no source, or an exact list or tuple
+/// copied in, over a list whose items die running nothing (an empty one,
+/// as a fresh instance's). Anything that could run Python (an iterator
+/// source, items with finalizers) takes the full path.
+pub(crate) fn list_init_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (recv, src) = match args {
+        [recv] => (recv, None),
+        [recv, src] => (recv, Some(src)),
+        _ => return None,
+    };
+    let cell = match recv {
+        Object::List(l) => l,
+        Object::Instance(inst) => match inst.native.get()? {
+            Object::List(l) => l,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let items: Option<Vec<Object>> = match src {
+        None => None,
+        Some(Object::Tuple(t)) => Some(t.to_vec()),
+        // (The list itself: emptied first, as CPython empties it.)
+        Some(Object::List(l)) if Rc::ptr_eq(l, cell) => None,
+        Some(Object::List(l)) => Some(l.try_borrow().ok()?.clone()),
+        Some(_) => return None,
+    };
+    let mut t = cell.try_borrow_mut().ok()?;
+    let plain = |v: &Object| {
+        matches!(
+            v,
+            Object::Int(_)
+                | Object::Float(_)
+                | Object::Bool(_)
+                | Object::None
+                | Object::Str(_)
+                | Object::Bytes(_)
+        )
+    };
+    if !t.iter().all(plain) {
+        return None;
+    }
+    t.clear();
+    if let Some(items) = items {
+        t.extend(items);
+    }
+    Some(Ok(Object::None))
+}
+
+/// `dict.__init__`'s leaf half with no arguments (a subclass's
+/// `super().__init__(*args, **kw)` of none), which leaves the dict as it
+/// is. Anything else takes the full path.
+pub(crate) fn dict_init_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv] = args else {
+        return None;
+    };
+    leaf_dict_of(recv)?;
+    Some(Ok(Object::None))
 }
 
 /// `dict.__getitem__`'s leaf half (see `leaf_builtins::Fast`): a present
@@ -14007,24 +17283,47 @@ fn is_builtin_error_handler(o: &Object) -> bool {
 /// `s.encode([encoding])` with a plain codec, when every character
 /// encodes (an unencodable one raises on the full path).
 pub(crate) fn str_encode_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
-    let (Object::Str(s), rest) = args.split_first()? else {
-        return None;
+    let (recv, rest) = args.split_first()?;
+    // (A `str` subclass's instance, `str.encode` itself being the method
+    // called: its text, as the full method encodes it.)
+    let s = match recv {
+        Object::Str(s) => s,
+        Object::Instance(inst) => match inst.native.get() {
+            Some(Object::Str(s)) => s,
+            _ => return None,
+        },
+        _ => return None,
     };
     if rest.len() > 1 && !(rest.len() == 2 && is_builtin_error_handler(&rest[1])) {
         return None;
     }
     let ascii = crate::shared_value::SharedStr::is_ascii(s);
     let s: &str = s;
+    // UTF-16 and UTF-32 by the spellings code writes (CPython's encoder
+    // shortcuts them too): a `str` has no lone surrogate, so every
+    // character encodes and no handler is consulted.
+    if let Some(Object::Str(name)) = rest.first() {
+        use crate::stdlib::codecs_engine::{utf16_encode_str, utf32_encode_str};
+        let wide = match &**name {
+            "utf-16" | "utf_16" | "utf16" => Some(utf16_encode_str(s, 0)),
+            "utf-16-le" | "utf-16le" | "utf_16_le" => Some(utf16_encode_str(s, -1)),
+            "utf-16-be" | "utf-16be" | "utf_16_be" => Some(utf16_encode_str(s, 1)),
+            "utf-32" | "utf_32" | "utf32" => Some(utf32_encode_str(s, 0)),
+            "utf-32-le" | "utf-32le" | "utf_32_le" => Some(utf32_encode_str(s, -1)),
+            "utf-32-be" | "utf-32be" | "utf_32_be" => Some(utf32_encode_str(s, 1)),
+            _ => None,
+        };
+        if let Some(bytes) = wide {
+            return Some(Ok(Object::new_bytes(bytes)));
+        }
+    }
     // (The text's own bytes are copied once, straight into the result.)
     let bytes = match plain_codec(rest.first())? {
         PlainCodec::Utf8 => return Some(Ok(bytes_from_slice(s.as_bytes()))),
         PlainCodec::Ascii | PlainCodec::Latin1 if ascii => {
             return Some(Ok(bytes_from_slice(s.as_bytes())))
         }
-        PlainCodec::Latin1 => s
-            .chars()
-            .map(|c| u8::try_from(u32::from(c)).ok())
-            .collect::<Option<Vec<u8>>>()?,
+        PlainCodec::Latin1 => crate::object::latin1_bytes(s)?,
         PlainCodec::Ascii => return None,
     };
     Some(Ok(Object::new_bytes(bytes)))
@@ -14040,13 +17339,80 @@ fn bytes_from_slice(data: &[u8]) -> Object {
 
 /// `b.decode([encoding])` with a plain codec, when the bytes decode (an
 /// undecodable one raises on the full path).
-pub(crate) fn bytes_decode_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
-    let (Object::Bytes(b), rest) = args.split_first()? else {
+/// `b.decode(encoding="utf-8", errors="strict")`'s keyword half (see
+/// `leaf_builtins::register_fast_kw`): the receiver, then the two, each
+/// `Unbound` when the call left it out, decoded as [`bytes_decode_leaf`]
+/// decodes them positionally.
+pub(crate) fn bytes_decode_kw_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv, encoding, errors] = args else {
         return None;
     };
+    let encoding = match encoding {
+        Object::Unbound => Object::from_static("utf-8"),
+        Object::Str(_) => encoding.clone(),
+        _ => return None,
+    };
+    match errors {
+        Object::Unbound => bytes_decode_leaf(&[recv.clone(), encoding]),
+        Object::Str(_) => bytes_decode_leaf(&[recv.clone(), encoding, errors.clone()]),
+        _ => None,
+    }
+}
+
+/// `b.find(sub[, start[, end]])` of `bytes` with a `bytes` or `int`
+/// needle and `int` bounds: the full body, which then runs no code.
+pub(crate) fn bytes_find_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    match args {
+        [Object::Bytes(_), Object::Bytes(_) | Object::Int(_), rest @ ..]
+            if rest.len() <= 2 && rest.iter().all(|a| matches!(a, Object::Int(_))) =>
+        {
+            Some(bytes_find(args))
+        }
+        _ => None,
+    }
+}
+
+/// `b.hex([sep[, bytes_per_sep]])` of `bytes` with an exact `str` or
+/// `bytes` separator and an `int` group size: the full body, which then
+/// runs no code (only a separator's own `__len__` could).
+pub(crate) fn bytes_hex_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    match args {
+        [Object::Bytes(_)]
+        | [Object::Bytes(_), Object::Str(_) | Object::Bytes(_)]
+        | [Object::Bytes(_), Object::Str(_) | Object::Bytes(_), Object::Int(_)] => {
+            Some(bytes_hex_kw(args, &[]))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn bytes_decode_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (recv, rest) = args.split_first()?;
     if rest.len() > 1 && !(rest.len() == 2 && is_builtin_error_handler(&rest[1])) {
         return None;
     }
+    // (A `bytearray`'s bytes are read where they are: nothing below runs
+    // code.)
+    let held;
+    let b: &[u8] = match recv {
+        Object::Bytes(b) => b,
+        Object::ByteArray(b) => {
+            held = b.try_borrow().ok()?;
+            &held
+        }
+        // (A view's run, for `str(view, "utf-8")`.)
+        Object::MemoryView(mv) if !mv.released.get() && mv.is_c_contiguous() => {
+            return mv.with_bytes(|run| decode_plain(run, rest));
+        }
+        _ => return None,
+    };
+    decode_plain(b, rest)
+}
+
+/// `b` decoded by the plain codec that `rest` (an encoding, and an error
+/// handler that a caller checked) names: `None` for another codec, or for
+/// bytes that it doesn't decode.
+fn decode_plain(b: &[u8], rest: &[Object]) -> Option<Result<Object, RuntimeError>> {
     // (ASCII text is copied once, straight into the result, which is born
     // knowing its length in characters.)
     let ascii = |b: &[u8]| {
@@ -14064,7 +17430,7 @@ pub(crate) fn bytes_decode_leaf(args: &[Object]) -> Option<Result<Object, Runtim
             let text = std::str::from_utf8(b).ok()?;
             return Some(Ok(Object::Str(crate::shared_value::SharedStr::from(text))));
         }
-        PlainCodec::Latin1 => b.iter().map(|&c| char::from(c)).collect::<String>(),
+        PlainCodec::Latin1 => crate::object::latin1_string(b),
         PlainCodec::Ascii => return None,
     };
     Some(Ok(Object::from_str(text)))
@@ -14099,10 +17465,13 @@ pub(crate) fn int_to_bytes_leaf(args: &[Object]) -> Option<Result<Object, Runtim
             }
         }
     }
+    // (A wide int, `uuid.UUID.bytes`'s `self.int.to_bytes(16)`, the same.)
     match args {
-        [Object::Int(_)]
-        | [Object::Int(_), Object::Int(_)]
-        | [Object::Int(_), Object::Int(_), Object::Str(_)] => Some(int_to_bytes(args, &[])),
+        [Object::Int(_) | Object::Long(_)]
+        | [Object::Int(_) | Object::Long(_), Object::Int(_)]
+        | [Object::Int(_) | Object::Long(_), Object::Int(_), Object::Str(_)] => {
+            Some(int_to_bytes(args, &[]))
+        }
         _ => None,
     }
 }
@@ -14126,12 +17495,24 @@ pub(crate) fn dict_fromkeys_leaf(args: &[Object]) -> Option<Result<Object, Runti
         [v] => v.clone(),
         _ => return None,
     };
-    let keys: Vec<Object> = match keys {
-        Object::List(l) => l.try_borrow().ok()?.clone(),
-        Object::Tuple(t) => t.to_vec(),
-        _ => return None,
+    // (An instance that iterates as its built-in value does.)
+    let keys = match crate::seqiter::plain_payload(keys) {
+        Some(value) if !matches!(value, Object::Dict(_)) => value,
+        _ => keys,
     };
+    if let Object::Dict(src) = keys {
+        return fromkeys_of_dict(src, &value).map(Ok);
+    }
+    // (Another set's or mapping's keys differ: room for all of them.)
+    let apart = matches!(
+        keys,
+        Object::Set(_) | Object::FrozenSet(_) | Object::Range(_) | Object::DictView(_)
+    );
+    let keys = crate::seqiter::source_items(keys)?;
     let mut d = DictData::default();
+    if apart {
+        d.reserve(keys.len());
+    }
     for k in &keys {
         let probe = crate::object::LeafProbe::new(k)?;
         match d.probe_entry(&probe) {
@@ -14142,13 +17523,21 @@ pub(crate) fn dict_fromkeys_leaf(args: &[Object]) -> Option<Result<Object, Runti
             crate::dictmap::ProbeEntry::Vacant(_) => return None,
         }
     }
-    Some(Ok(Object::Dict(Rc::new(RefCell::new(d)))))
+    // (Registered with the collector, as the full path's: a value may
+    // refer back to it.)
+    let out = Object::Dict(Rc::new(RefCell::new(d)));
+    crate::gc_trace::track_built(&out);
+    Some(Ok(out))
 }
 
 pub(crate) fn int_from_bytes_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     // One to seven bytes in either order: the machine int, with no byte
     // order string or copy of the data built.
-    if let [Object::Type(t), Object::Bytes(data), rest @ ..] = args {
+    // (A `bytearray`'s or a live `memoryview`'s bytes are read in place,
+    // as `bytes(view)` would read them.)
+    if let [Object::Type(t), src @ (Object::Bytes(_) | Object::ByteArray(_) | Object::MemoryView(_)), rest @ ..] =
+        args
+    {
         let little = match rest {
             [] => Some(false),
             [Object::Str(order)] => match order.as_bytes() {
@@ -14158,15 +17547,23 @@ pub(crate) fn int_from_bytes_leaf(args: &[Object]) -> Option<Result<Object, Runt
             },
             _ => None,
         };
-        if let (Some(little), 1..=7) = (little, data.len()) {
-            if crate::sync::Rc::ptr_eq(t, &builtin_types().int_) {
-                let v = data.iter().enumerate().fold(0u64, |v, (i, &b)| {
-                    if little {
-                        v | u64::from(b) << (8 * i)
-                    } else {
-                        v << 8 | u64::from(b)
-                    }
-                });
+        let live = !matches!(src, Object::MemoryView(mv) if mv.released.get());
+        if let (Some(little), true) = (
+            little,
+            live && crate::sync::Rc::ptr_eq(t, &builtin_types().int_),
+        ) {
+            let v = src.with_bytes_view(|data| {
+                (1..=7).contains(&data.len()).then(|| {
+                    data.iter().enumerate().fold(0u64, |v, (i, &b)| {
+                        if little {
+                            v | u64::from(b) << (8 * i)
+                        } else {
+                            v << 8 | u64::from(b)
+                        }
+                    })
+                })
+            });
+            if let Some(Some(v)) = v {
                 return Some(Ok(Object::Int(v as i64)));
             }
         }
@@ -14178,6 +17575,32 @@ pub(crate) fn int_from_bytes_leaf(args: &[Object]) -> Option<Result<Object, Runt
         {
             Some(int_from_bytes_method(args, &[]))
         }
+        // A list's or tuple's ints, each in `range(256)` (or a `bool`), as
+        // the byte string the full path collects from them (reading them
+        // runs no code; anything else is the full path's to report).
+        [Object::Type(t), src @ (Object::List(_) | Object::Tuple(_)), rest @ ..]
+            if matches!(rest, [] | [Object::Str(_)])
+                && crate::sync::Rc::ptr_eq(t, &builtin_types().int_) =>
+        {
+            let byte = |o: &Object| match o {
+                Object::Int(b) => u8::try_from(*b).ok(),
+                Object::Bool(b) => Some(u8::from(*b)),
+                _ => None,
+            };
+            let data: Vec<u8> = match src {
+                Object::List(l) => l
+                    .try_borrow()
+                    .ok()?
+                    .iter()
+                    .map(byte)
+                    .collect::<Option<_>>()?,
+                Object::Tuple(t) => t.iter().map(byte).collect::<Option<_>>()?,
+                _ => return None,
+            };
+            let mut full = vec![args[0].clone(), Object::new_bytes(data)];
+            full.extend(rest.iter().cloned());
+            Some(int_from_bytes_method(&full, &[]))
+        }
         _ => None,
     }
 }
@@ -14185,7 +17608,8 @@ pub(crate) fn int_from_bytes_leaf(args: &[Object]) -> Option<Result<Object, Runt
 /// `i.bit_length()` of a machine int.
 pub(crate) fn int_bit_length_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
     let [Object::Int(v)] = args else {
-        return None;
+        // (A wide int's, by the full body, which reads it and runs no code.)
+        return matches!(args, [Object::Long(_)]).then(|| int_bit_length(args));
     };
     Some(Ok(Object::Int(i64::from(
         64 - v.unsigned_abs().leading_zeros(),
@@ -14197,8 +17621,61 @@ pub(crate) fn dict_getitem_leaf(args: &[Object]) -> Option<Result<Object, Runtim
         return None;
     };
     let probe = crate::object::LeafProbe::new(key)?;
-    let d = leaf_dict_of(recv)?.try_borrow().ok()?;
+    // SAFETY: a probe that compares natively, the value cloned out before
+    // the view ends.
+    let d = unsafe { leaf_dict_of(recv)?.peek() }?;
     d.get(&probe).map(|v| Ok(v.clone()))
+}
+
+/// `dict.pop(key[, default])`'s leaf half: a `str`/`int` key removed by
+/// exact native equality (its stored key releases without running code),
+/// or for a miss no stored key could equal the default, or the
+/// `KeyError` without one. Anything that could run Python takes the full
+/// path.
+pub(crate) fn dict_pop_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (recv, key, default) = match args {
+        [recv, key] => (recv, key, None),
+        [recv, key, default] => (recv, key, Some(default)),
+        _ => return None,
+    };
+    if crate::capi_watchers::dicts_active() {
+        return None;
+    }
+    let probe = crate::object::LeafProbe::new(key)?;
+    let cell = leaf_dict_of(recv)?;
+    // SAFETY: the removal compares natively and releases nothing while the
+    // view lives (the removed key leaves after the watchers hear of it).
+    let m = unsafe { cell.peek_mut() }?;
+    match m.lazy_remove_entry(&probe) {
+        Some((k, v)) => {
+            crate::object::dict_watch_bump(cell);
+            crate::object::dict_mutation_event(cell);
+            drop(k);
+            Some(Ok(v))
+        }
+        None if probe.miss_is_exact() => Some(match default {
+            Some(d) => Ok(d.clone()),
+            None => Err(crate::error::key_error_object(key.clone())),
+        }),
+        None => None,
+    }
+}
+
+/// `dict.popitem()`'s leaf half: the last entry of a non-empty dict as a
+/// pair (nothing is released, so nothing could finalize). An empty dict,
+/// which raises, and a dict watcher take the full path.
+pub(crate) fn dict_popitem_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [recv] = args else {
+        return None;
+    };
+    if crate::capi_watchers::dicts_active() {
+        return None;
+    }
+    let cell = leaf_dict_of(recv)?;
+    let (k, v) = cell.try_borrow_mut().ok()?.pop()?;
+    crate::object::dict_watch_bump(cell);
+    crate::object::dict_mutation_event(cell);
+    Some(Ok(Object::new_tuple_array([k.0, v])))
 }
 
 /// `dict.__setitem__`'s leaf half: a `str`/`int` key replacing an
@@ -14214,7 +17691,9 @@ pub(crate) fn dict_setitem_leaf(args: &[Object]) -> Option<Result<Object, Runtim
     }
     let probe = crate::object::LeafProbe::new(key)?;
     let cell = leaf_dict_of(recv)?;
-    let mut d = cell.try_borrow_mut().ok()?;
+    // SAFETY: the probe compares natively and the store keeps the old value
+    // until the view has ended, so nothing runs while it lives.
+    let d = unsafe { cell.peek_mut() }?;
     let (old, changed, added) = match d.probe_entry(&probe) {
         crate::dictmap::ProbeEntry::Occupied(e) => {
             let old = std::mem::replace(e.into_mut(), value.clone());
@@ -14229,7 +17708,6 @@ pub(crate) fn dict_setitem_leaf(args: &[Object]) -> Option<Result<Object, Runtim
             (None, true, true)
         }
     };
-    drop(d);
     if added {
         crate::object::dict_watch_bump(cell);
     }
@@ -14255,7 +17733,10 @@ pub(crate) fn dict_setdefault_leaf(args: &[Object]) -> Option<Result<Object, Run
     }
     let probe = crate::object::LeafProbe::new(key)?;
     let cell = leaf_dict_of(recv)?;
-    let mut d = cell.try_borrow_mut().ok()?;
+    // SAFETY: nothing below runs code while the view lives (the probe
+    // compares natively, and the insert stores clones); it ends before the
+    // watchers hear of the change. A dict borrowed elsewhere declines.
+    let d = unsafe { cell.peek_mut() }?;
     match d.probe_entry(&probe) {
         // (A default that dies unused is released with the call's operands,
         // which reap a finalizer only on the full path: one that could
@@ -14273,7 +17754,6 @@ pub(crate) fn dict_setdefault_leaf(args: &[Object]) -> Option<Result<Object, Run
             }
             let v = default.cloned().unwrap_or(Object::None);
             e.insert(DictKey(key.clone()), v.clone());
-            drop(d);
             crate::object::dict_watch_bump(cell);
             crate::object::dict_mutation_event(cell);
             Some(Ok(v))
@@ -14322,7 +17802,7 @@ fn dict_delitem(args: &[Object]) -> Result<Object, RuntimeError> {
 fn dict_view_no_args(args: &[Object], name: &str) -> Result<(), RuntimeError> {
     if args.len() > 1 {
         return Err(type_error(format!(
-            "{name}() takes no arguments ({} given)",
+            "dict.{name}() takes no arguments ({} given)",
             args.len() - 1
         )));
     }
@@ -14380,7 +17860,7 @@ fn dict_pop(args: &[Object]) -> Result<Object, RuntimeError> {
     }
     let key = args
         .get(1)
-        .ok_or_else(|| type_error("dict.pop() expected at least 1 argument"))?;
+        .ok_or_else(|| type_error("pop expected at least 1 argument, got 0"))?;
     ensure_dict_key(key)?;
     let removed = dict_remove(&d, key)?;
     if let Some((k, v)) = removed {
@@ -14393,6 +17873,24 @@ fn dict_pop(args: &[Object]) -> Result<Object, RuntimeError> {
     } else {
         Err(key_error_object(key.clone()))
     }
+}
+
+/// `d.update(other)`'s leaf half: a plain dict merged from another whose
+/// keys' hashing and equality run no code (see
+/// `Interpreter::dict_merge_plain`), `None` for anything else.
+fn dict_update_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Dict(d), Object::Dict(src)] = args else {
+        return None;
+    };
+    // (A dict updated from itself is left as it is, as CPython's
+    // `dict_merge` leaves it.)
+    if Rc::ptr_eq(d, src) {
+        return Some(Ok(Object::None));
+    }
+    if crate::capi_watchers::dicts_active() {
+        return None;
+    }
+    crate::Interpreter::dict_merge_plain(d, src).then_some(Ok(Object::None))
 }
 
 fn dict_update(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -14459,17 +17957,24 @@ fn dict_update(args: &[Object]) -> Result<Object, RuntimeError> {
 pub(crate) fn dict_clear(args: &[Object]) -> Result<Object, RuntimeError> {
     let d = dict_self(args)?;
     dict_view_no_args(args, "clear")?;
-    let evicted: Vec<(DictKey, Object)> = d.borrow_mut().drain(..).collect();
-    if !evicted.is_empty() {
+    // The table leaves whole, a fresh empty one in its place (as CPython's
+    // `dict.clear` swaps in its empty keys), and its entries are released
+    // once the borrow has ended: a finalizer among them may read the dict.
+    let evicted = {
+        let mut m = d.borrow_mut();
+        if m.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut **m))
+        }
+    };
+    if let Some(mut evicted) = evicted {
         crate::object::dict_watch_bump(&d);
         crate::object::dict_mutation_event(&d);
         if crate::capi_watchers::dicts_active() {
             crate::capi_watchers::dict_event("CLEARED", &d, None, None);
         }
-    }
-    for (k, v) in evicted {
-        drop(k.0);
-        drop(v);
+        evicted.clear_entries_inline();
     }
     Ok(Object::None)
 }
@@ -14488,11 +17993,22 @@ fn tuple_count(args: &[Object]) -> Result<Object, RuntimeError> {
     // directions), propagating any exception the comparison raises.
     let mut n: i64 = 0;
     for x in t.iter() {
-        if crate::object::member_eq(x, &args[1])? {
+        if seq_item_eq(x, &args[1])? {
             n += 1;
         }
     }
     Ok(Object::Int(n))
+}
+
+/// `PyObject_RichCompareBool(x, value)` for a sequence scan: ints and
+/// strings compared directly, anything else through [`member_eq`].
+#[inline]
+fn seq_item_eq(x: &Object, value: &Object) -> Result<bool, RuntimeError> {
+    match (x, value) {
+        (Object::Int(a), Object::Int(b)) => Ok(a == b),
+        (Object::Str(a), Object::Str(b)) => Ok(a == b),
+        _ => crate::object::member_eq(x, value),
+    }
 }
 
 fn tuple_index(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -14523,7 +18039,7 @@ fn tuple_index(args: &[Object]) -> Result<Object, RuntimeError> {
     };
     let mut i = start;
     while i < stop {
-        if crate::object::member_eq(&t[i as usize], &args[1])? {
+        if seq_item_eq(&t[i as usize], &args[1])? {
             return Ok(Object::Int(i));
         }
         i += 1;
@@ -14535,9 +18051,16 @@ fn tuple_index(args: &[Object]) -> Result<Object, RuntimeError> {
 
 pub(crate) fn dict_setdefault(args: &[Object]) -> Result<Object, RuntimeError> {
     let d = dict_self(args)?;
+    // (CPython's argument clinic words; a third argument was ignored.)
     let key = match args.get(1) {
+        Some(_) if args.len() > 3 => {
+            return Err(type_error(format!(
+                "setdefault expected at most 2 arguments, got {}",
+                args.len() - 1
+            )))
+        }
         Some(k) => DictKey(k.clone()),
-        None => return Err(type_error("setdefault() takes at least 1 argument")),
+        None => return Err(type_error("setdefault expected at least 1 argument, got 0")),
     };
     ensure_dict_key(&key.0)?;
     let default = args.get(2).cloned().unwrap_or(Object::None);
@@ -14579,16 +18102,38 @@ pub(crate) fn dict_setdefault(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(value)
 }
 
+/// `d.copy()`'s leaf half: a plain dict's copy runs no code.
+fn dict_copy_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Dict(_)] = args else {
+        return None;
+    };
+    Some(dict_copy(args))
+}
+
 fn dict_copy(args: &[Object]) -> Result<Object, RuntimeError> {
     let d = dict_self(args)?;
     dict_view_no_args(args, "copy")?;
     let cloned = d.borrow().clone();
     let out = Object::Dict(Rc::new(RefCell::new(cloned)));
-    // Tracked by its contents, as any new dict is: a copy of scalars stays
-    // deferred, and one that could close a cycle is registered.
+    // Deferred without scanning its values: every collection promotes the
+    // deferred containers that could close a cycle before it marks.
     // (`gc.is_tracked` answers for a dict as CPython does either way.)
-    crate::gc_trace::track(&out);
+    crate::gc_trace::track_built(&out);
     Ok(out)
+}
+
+/// `dict.fromkeys(src, value)` of an exact dict's keys: the source's
+/// table copied, hashes and all, with every value `value` (CPython's
+/// `dict_dict_fromkeys`, which hashes no key again). `None` while the
+/// source is borrowed.
+fn fromkeys_of_dict(src: &Rc<RefCell<DictData>>, value: &Object) -> Option<Object> {
+    let mut map = crate::object::DictMap::clone(&*src.try_borrow().ok()?);
+    for v in map.values_mut() {
+        *v = value.clone();
+    }
+    let out = Object::Dict(Rc::new(RefCell::new(DictData::from(map))));
+    crate::gc_trace::track_built(&out);
+    Some(out)
 }
 
 fn dict_fromkeys(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -14613,6 +18158,11 @@ fn dict_fromkeys(args: &[Object]) -> Result<Object, RuntimeError> {
     let plain = cls.as_ref().is_none_or(|t| Rc::ptr_eq(t, &bt.dict_));
     let interp_ptr = crate::vm_singletons::current_interpreter_ptr();
     if plain {
+        if let Object::Dict(src) = it {
+            if let Some(out) = fromkeys_of_dict(src, &value) {
+                return Ok(out);
+            }
+        }
         // Exact `dict`: build the payload directly. Iterate through the
         // interpreter when one is live so a user iterator that *raises*
         // (test_dict `BadSeq`) propagates instead of reading as exhaustion.
@@ -14634,7 +18184,9 @@ fn dict_fromkeys(args: &[Object]) -> Result<Object, RuntimeError> {
                 dict_insert(&d, k, value.clone())?;
             }
         }
-        return Ok(Object::Dict(d));
+        let out = Object::Dict(d);
+        crate::gc_trace::track_built(&out);
+        return Ok(out);
     }
     // A dict subclass: CPython's `dict_fromkeys` calls `cls()` — running
     // `__new__`/`__init__`, either of which may raise or return a foreign
@@ -14648,8 +18200,21 @@ fn dict_fromkeys(args: &[Object]) -> Result<Object, RuntimeError> {
     let globals = interp.builtins_dict();
     let target = interp.call_object_with_globals(&Object::Type(cls), &[], &[], &globals)?;
     let iter = interp.make_iter(it, &globals)?;
+    // (With `dict`'s own `__setitem__`, the stores are the table's.)
+    let table = dict_payload(&target).filter(|_| match &target {
+        Object::Instance(inst) => {
+            let own = bt.dict_.lookup("__setitem__");
+            matches!((inst.cls().lookup("__setitem__"), own), (Some(a), Some(b)) if a.is_same(&b))
+        }
+        _ => true,
+    });
     while let Some(k) = interp.iter_next(&iter, &globals)? {
-        interp.subscr_set_public(&target, &k, value.clone())?;
+        if let Some(d) = &table {
+            ensure_dict_key(&k)?;
+            dict_insert(d, k, value.clone())?;
+        } else {
+            interp.subscr_set_public(&target, &k, value.clone())?;
+        }
     }
     Ok(target)
 }
@@ -14699,7 +18264,7 @@ fn dict_ror(args: &[Object]) -> Result<Object, RuntimeError> {
 
 /// PEP 584 `d |= other` (in place): unlike binary `|`, accepts anything
 /// `dict.update` does — a mapping, or an iterable of key/value pairs.
-fn dict_ior(args: &[Object]) -> Result<Object, RuntimeError> {
+pub(crate) fn dict_ior(args: &[Object]) -> Result<Object, RuntimeError> {
     let d = dict_self(args)?;
     let other = args
         .get(1)
@@ -14735,7 +18300,7 @@ fn dict_ior(args: &[Object]) -> Result<Object, RuntimeError> {
     let mut it = other.make_iter().map_err(|_| {
         type_error(format!(
             "unsupported operand type(s) for |=: 'dict' and '{}'",
-            other.type_name()
+            other.type_name_owned()
         ))
     })?;
     let mut i = 0usize;
@@ -14825,48 +18390,124 @@ thread_local! {
     /// `test_hash_collision_concurrent_add`, where a hash-colliding
     /// `__eq__` calls `s.add(...)` during another `s.add`). Rather than
     /// panic on the re-entrant `borrow_mut`, the inner call records its op
-    /// here keyed by the set's identity; the outer frame replays it once
-    /// its own mutation completes, so the final contents match CPython.
-    static SET_DEFERRED_OPS: std::cell::RefCell<Vec<(usize, SetInplaceOp)>> =
+    /// here against the set; the outer frame replays it once its own
+    /// mutation completes, so the final contents match CPython. An op whose
+    /// outer frame was some other operation (a comparison, `remove`) waits
+    /// for the set's next in-place mutation, which replays it first.
+    ///
+    /// Each entry holds a weak handle, which keeps the set's allocation (and
+    /// so its address) from being reused while the op waits: a set that dies
+    /// with ops pending drops them, and a new set never inherits them.
+    static SET_DEFERRED_OPS: std::cell::RefCell<Vec<(DeferredSet, SetInplaceOp)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+type DeferredSet = crate::sync::Weak<RefCell<crate::object::SetData>>;
+
+/// Queue `op` against `set` (see `SET_DEFERRED_OPS`).
+fn defer_set_op(set: &Rc<RefCell<crate::object::SetData>>, op: SetInplaceOp) {
+    let dead = SET_DEFERRED_OPS.with(|q| {
+        let mut q = q.borrow_mut();
+        let dead = take_dead_set_ops(&mut q);
+        q.push((Rc::downgrade(set), op));
+        dead
+    });
+    // (Released with the queue free: their drop glue can run code.)
+    drop(dead);
+}
+
+/// Remove the entries whose set has died.
+fn take_dead_set_ops(q: &mut Vec<(DeferredSet, SetInplaceOp)>) -> Vec<SetInplaceOp> {
+    let mut dead = Vec::new();
+    let mut i = 0;
+    while i < q.len() {
+        if q[i].0.strong_count() == 0 {
+            dead.push(q.remove(i).1);
+        } else {
+            i += 1;
+        }
+    }
+    dead
 }
 
 /// Drain and return any deferred ops queued against `ptr`. The queue
 /// borrow is released before the caller applies them, so a further
 /// re-entrant mutation during replay can queue again without conflict.
-fn take_deferred_set_ops(ptr: usize) -> Vec<SetInplaceOp> {
-    SET_DEFERRED_OPS.with(|q| {
+/// Whether any set mutation is waiting in the deferred queue (see
+/// `SET_DEFERRED_OPS`), which a direct insert would overtake.
+pub(crate) fn set_ops_deferred() -> bool {
+    SET_DEFERRED_OPS.with(|q| q.try_borrow().map_or(true, |q| !q.is_empty()))
+}
+
+/// Apply the mutations queued against the set `receiver` (see
+/// `SET_DEFERRED_OPS`), if any wait and nothing holds it: an in-place
+/// method or operator that doesn't go through `set_apply_inplace` starts
+/// with this, so that it works on the set as those mutations left it.
+pub(crate) fn settle_set_ops(receiver: &Object) {
+    let Object::Set(s) = receiver else {
+        return;
+    };
+    if !set_ops_pending() {
+        return;
+    }
+    let Ok(mut b) = s.try_borrow_mut() else {
+        return;
+    };
+    for op in take_deferred_set_ops(s) {
+        apply_set_inplace_op(&mut b, op);
+    }
+}
+
+fn take_deferred_set_ops(set: &Rc<RefCell<crate::object::SetData>>) -> Vec<SetInplaceOp> {
+    let (drained, dead) = SET_DEFERRED_OPS.with(|q| {
         let mut q = q.borrow_mut();
         if q.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
+        let dead = take_dead_set_ops(&mut q);
+        let ptr = Rc::as_ptr(set);
         let mut drained = Vec::new();
         let mut i = 0;
         while i < q.len() {
-            if q[i].0 == ptr {
+            if std::ptr::eq(q[i].0.as_ptr(), ptr) {
                 drained.push(q.remove(i).1);
             } else {
                 i += 1;
             }
         }
-        drained
-    })
+        (drained, dead)
+    });
+    drop(dead);
+    drained
 }
 
 fn set_apply_inplace(args: &[Object], op: SetInplaceOp) -> Result<Object, RuntimeError> {
     match set_self(args)? {
         Object::Set(s) => {
-            let ptr = Rc::as_ptr(&s) as usize;
-            match s.try_borrow_mut() {
-                Ok(mut b) => {
+            // (Held by another thread, blocked in a call that one of its
+            // comparisons made: wait for it rather than defer to a frame
+            // that isn't this thread's.)
+            let held = s
+                .try_borrow_mut()
+                .ok()
+                .or_else(|| crate::sync::retry_past_parked(|| s.try_borrow_mut().ok()));
+            match held {
+                Some(mut b) => {
+                    // Ops deferred while another operation held the set came
+                    // first.
+                    if set_ops_pending() {
+                        for op in take_deferred_set_ops(&s) {
+                            apply_set_inplace_op(&mut b, op);
+                        }
+                    }
                     // A colliding `__eq__` that raises during `add`/`discard`
                     // aborts the mutation in CPython (test_badcmp `s.add`/
                     // `s.discard`/`s.remove` of a `BadCmp`).
                     crate::object::key_cmp_scope(|| apply_set_inplace_op(&mut b, op))?;
                     // Replay anything a re-entrant callback deferred while we
                     // held the borrow. Looping handles nested re-entrancy.
-                    loop {
-                        let replay = take_deferred_set_ops(ptr);
+                    while set_ops_pending() {
+                        let replay = take_deferred_set_ops(&s);
                         if replay.is_empty() {
                             break;
                         }
@@ -14876,11 +18517,11 @@ fn set_apply_inplace(args: &[Object], op: SetInplaceOp) -> Result<Object, Runtim
                     }
                     Ok(Object::None)
                 }
-                Err(_) => {
+                None => {
                     // An outer frame holds the borrow (re-entrant mutation
                     // from a `__hash__`/`__eq__` callback). Defer; the outer
                     // frame replays once it finishes.
-                    SET_DEFERRED_OPS.with(|q| q.borrow_mut().push((ptr, op)));
+                    defer_set_op(&s, op);
                     Ok(Object::None)
                 }
             }
@@ -14909,12 +18550,83 @@ fn set_iter_items(obj: &Object) -> Result<Vec<DictKey>, RuntimeError> {
     }
 }
 
-fn set_add(args: &[Object]) -> Result<Object, RuntimeError> {
+/// Each item of an operand of a set method, until `f` says to stop. A set's
+/// are read before the first call (which may run code that changes it), and
+/// any other iterable's as they come, as CPython reads them.
+fn each_operand_item(
+    other: &Object,
+    mut f: impl FnMut(&Object) -> Result<bool, RuntimeError>,
+) -> Result<(), RuntimeError> {
+    if matches!(other, Object::Set(_) | Object::FrozenSet(_)) {
+        for k in set_iter_items(other)? {
+            if !f(&k.0)? {
+                break;
+            }
+        }
+        return Ok(());
+    }
+    let mut it = other.make_iter()?;
+    while let Some(v) = it.next_value_checked()? {
+        if !f(&v)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The receiver of a set method: a subclass's instance as its own table.
+fn set_table(args: &[Object]) -> Result<Object, RuntimeError> {
+    let this = set_self(args)?;
+    if let Object::Instance(i) = &this {
+        if let Some(own @ (Object::Set(_) | Object::FrozenSet(_))) = i.native.get() {
+            return Ok(own.clone());
+        }
+    }
+    Ok(this)
+}
+
+/// How many items an exact set or frozenset has.
+fn set_len(o: &Object) -> Option<usize> {
+    match o {
+        Object::Set(s) => Some(s.borrow().len()),
+        Object::FrozenSet(s) => Some(s.len()),
+        _ => None,
+    }
+}
+
+/// Whether the set or frozenset `this` has `v`, with no borrow held while
+/// Python's `__eq__` runs.
+pub(crate) fn set_holds(this: &Object, v: &Object) -> Result<bool, RuntimeError> {
+    match this {
+        Object::Set(s) => crate::keyed::set_has(s, v),
+        Object::FrozenSet(s) => crate::keyed::frozen_has(s, v),
+        _ => Err(type_error("expected set")),
+    }
+}
+
+/// The receiver of a set method, a set that no operation holds and none
+/// waits to be replayed on: one element is added or removed without holding
+/// it either, whatever comparisons do.
+fn set_at_rest(args: &[Object]) -> Option<Rc<RefCell<crate::object::SetData>>> {
+    if set_ops_pending() {
+        return None;
+    }
+    match set_self(args) {
+        Ok(Object::Set(s)) if s.try_borrow_mut().is_ok() => Some(s),
+        _ => None,
+    }
+}
+
+pub(crate) fn set_add(args: &[Object]) -> Result<Object, RuntimeError> {
     let v = args
         .get(1)
         .cloned()
         .ok_or_else(|| type_error("add() expected 1 arg"))?;
     // `set.add` *inserts*: an unhashable element (incl. a `set`) raises.
+    if let Some(s) = set_at_rest(args) {
+        crate::keyed::set_store(&s, &v)?;
+        return Ok(Object::None);
+    }
     set_apply_inplace(args, SetInplaceOp::Add(set_insert_key(&v)?))
 }
 
@@ -14925,10 +18637,19 @@ fn set_discard(args: &[Object]) -> Result<Object, RuntimeError> {
         .ok_or_else(|| type_error("discard() expected 1 arg"))?;
     // `set.discard` is a membership op: a `set` operand looks up its
     // frozenset equivalent; a `list`/etc. still raises TypeError.
-    set_apply_inplace(args, SetInplaceOp::Discard(set_membership_key(&v)?))
+    let key = set_membership_key(&v)?;
+    if let Some(s) = set_at_rest(args) {
+        // (What was removed goes with no borrow held.)
+        drop(crate::keyed::set_take(&s, &key.0)?);
+        return Ok(Object::None);
+    }
+    set_apply_inplace(args, SetInplaceOp::Discard(key))
 }
 
 fn set_remove(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let Ok(receiver) = set_self(args) {
+        settle_set_ops(&receiver);
+    }
     let v = args
         .get(1)
         .cloned()
@@ -14936,8 +18657,8 @@ fn set_remove(args: &[Object]) -> Result<Object, RuntimeError> {
     let key = set_membership_key(&v)?;
     match set_self(args)? {
         Object::Set(s) => {
-            let removed = crate::object::key_cmp_scope(|| s.borrow_mut().swap_remove(&key))?;
-            if removed {
+            let removed = crate::keyed::set_take(&s, &key.0)?;
+            if removed.is_some() {
                 Ok(Object::None)
             } else {
                 // CPython's `set.remove` raises `KeyError(key)` carrying the
@@ -14952,6 +18673,9 @@ fn set_remove(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn set_pop(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let Ok(receiver) = set_self(args) {
+        settle_set_ops(&receiver);
+    }
     match set_self(args)? {
         Object::Set(s) => {
             // Sets have no insertion-order contract. Taking the last stored
@@ -14974,21 +18698,662 @@ fn set_copy(args: &[Object]) -> Result<Object, RuntimeError> {
     match set_self(args)? {
         Object::Set(s) => {
             let data: crate::object::SetData = s.borrow().clone();
-            Ok(Object::Set(Rc::new(RefCell::new(data))))
+            Ok(crate::gc_trace::built(Object::Set(Rc::new(RefCell::new(
+                data,
+            )))))
         }
         Object::FrozenSet(s) => Ok(Object::FrozenSet(s.clone())),
         _ => Err(type_error("expected set")),
     }
 }
 
-fn set_update(args: &[Object]) -> Result<Object, RuntimeError> {
+/// A value a set hashes and compares without running code.
+#[inline]
+fn set_value_native(v: &Object) -> bool {
+    match v {
+        Object::Int(_)
+        | Object::Str(_)
+        | Object::Float(_)
+        | Object::Bool(_)
+        | Object::None
+        | Object::Bytes(_) => true,
+        // (Points, edges, and other pairs.)
+        Object::Tuple(t) => t.iter().all(set_value_native),
+        _ => false,
+    }
+}
+
+/// Whether a re-entrant mutation of some set waits to be replayed (see
+/// `SET_DEFERRED_OPS`): the full method replays it first.
+#[inline]
+pub(crate) fn set_ops_pending() -> bool {
+    SET_DEFERRED_OPS.with(|q| q.try_borrow().map_or(true, |q| !q.is_empty()))
+}
+
+/// Whether every operand is an exact set or frozenset (a set method's
+/// leaf half reads their tables in place).
+fn all_sets(args: &[Object]) -> bool {
+    args.iter()
+        .all(|a| matches!(a, Object::Set(_) | Object::FrozenSet(_)))
+}
+
+/// `a.issubset(b)`, `a.issuperset(b)` and `a.isdisjoint(b)`'s leaf half:
+/// two sets or frozensets whose keys compare natively. `None` for anything
+/// else, which the full call answers.
+fn set_test_fast(
+    args: &[Object],
+    f: fn(&crate::object::SetData, &crate::object::SetData) -> bool,
+    flip: bool,
+) -> Option<Result<Object, RuntimeError>> {
+    let [a, b] = args else {
+        return None;
+    };
+    if !all_sets(args) || set_ops_pending() {
+        return None;
+    }
+    let (a, b) = if flip { (b, a) } else { (a, b) };
+    set_pair_test(a, b, f).map(|r| Ok(Object::Bool(r)))
+}
+
+fn set_issubset_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    set_test_fast(args, crate::setalg::subset, false)
+        .or_else(|| set_by_plain(args, PlainOp::IsSubset).map(Ok))
+}
+
+fn set_issuperset_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    set_test_fast(args, crate::setalg::subset, true)
+        .or_else(|| set_by_plain(args, PlainOp::IsSuperset).map(Ok))
+}
+
+fn set_isdisjoint_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    set_test_fast(args, crate::setalg::disjoint, false)
+}
+
+/// `a.union(*others)`, `a.intersection(*others)`, `a.difference(*others)`
+/// and `a.symmetric_difference(b)`'s leaf half: sets and frozensets whose
+/// keys compare natively, the result's kind the receiver's, more than one
+/// other folded by `many` where the method has such a fold. `None` for
+/// anything else.
+fn set_algebra_fast(
+    args: &[Object],
+    f: fn(&crate::object::SetData, &crate::object::SetData) -> crate::object::SetData,
+    many: Option<fn(&[Object]) -> Option<crate::object::SetData>>,
+) -> Option<Result<Object, RuntimeError>> {
+    if !all_sets(args) || set_ops_pending() {
+        return None;
+    }
+    let out = match (args, many) {
+        ([_, _], _) => set_pair_pure(args, f)?,
+        ([_, _, _, ..], Some(many)) => crate::setalg::pure(|| many(args))??,
+        _ => return None,
+    };
+    Some(Ok(set_result_like(args.first(), out)))
+}
+
+fn set_union_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let algebra = set_algebra_fast(args, crate::setalg::union, Some(crate::setalg::union_many));
+    if algebra.is_some() {
+        return algebra;
+    }
+    // Sets with sequences, ranges and dicts of plain values.
+    let [first @ (Object::Set(_) | Object::FrozenSet(_)), rest @ ..] = args else {
+        return None;
+    };
+    if set_ops_pending() || !rest.iter().all(|o| plain_source_len(o).is_some()) {
+        return None;
+    }
+    let room = rest.first().and_then(plain_source_len).unwrap_or(0);
+    let mut out = crate::setalg::with_set(first, |s| s.clone_with_room(room.min(128)))?;
+    for o in rest {
+        add_plain_items(&mut out, o)?;
+    }
+    Some(Ok(set_result_like(args.first(), out)))
+}
+
+/// How many items `o` has (of a text, at most), when [`each_plain_item`]
+/// can read them.
+fn plain_source_len(o: &Object) -> Option<usize> {
+    // SAFETY: lengths read with no code run.
+    unsafe {
+        match o {
+            Object::Tuple(t) => Some(t.len()),
+            Object::List(l) => l.peek().map(Vec::len),
+            Object::Set(s) => s.peek().map(|s| s.len()),
+            Object::FrozenSet(s) => Some(s.len()),
+            Object::Dict(d) => d.peek().map(|d| d.len()),
+            Object::DictView(v) if !matches!(v.kind, crate::object::DictViewKind::Items) => {
+                v.dict.peek().map(|d| d.len())
+            }
+            Object::Range(r) => usize::try_from(range_len_i128(r)).ok(),
+            Object::Str(s) => Some(s.len()),
+            Object::Bytes(b) => Some(b.len()),
+            Object::Instance(_) => {
+                crate::stdlib::collections_native::deque_with_items(o, <[Object]>::len)
+                    .or_else(|| crate::stdlib::struct_mod::array_len(o))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Call `f` with each item of a sequence, set, range, dict, dict view,
+/// buffer, array or deque, or of an instance that iterates as the built-in
+/// container it's built on, read where it lies: `None` once `f` says so,
+/// or for any other source. `f` runs no code.
+pub(crate) fn each_plain_item(
+    src: &Object,
+    mut f: impl FnMut(&Object) -> Option<()>,
+) -> Option<()> {
+    each_plain_item_of(src, &mut f)
+}
+
+fn each_plain_item_of(src: &Object, f: &mut dyn FnMut(&Object) -> Option<()>) -> Option<()> {
+    /// The `n` items of a buffer, unpacked a part at a time (`f` may want
+    /// no more than the first few).
+    fn parts(
+        f: &mut dyn FnMut(&Object) -> Option<()>,
+        n: usize,
+        part: impl Fn(usize, usize) -> Option<Vec<Object>>,
+    ) -> Option<()> {
+        let (mut at, mut size) = (0, 64);
+        while at < n {
+            let items = part(at, size)?;
+            if items.is_empty() {
+                break;
+            }
+            items.iter().try_for_each(&mut *f)?;
+            at += items.len();
+            size = (size * 4).min(4096);
+        }
+        Some(())
+    }
+    // SAFETY: guard-free views of the sources, each ended before anything
+    // could borrow it (nothing here runs code).
+    unsafe {
+        match src {
+            Object::Tuple(t) => t.iter().try_for_each(f),
+            Object::List(l) => l.peek()?.iter().try_for_each(f),
+            Object::Set(o) => o.peek()?.iter().try_for_each(|k| f(&k.0)),
+            Object::FrozenSet(o) => o.iter().try_for_each(|k| f(&k.0)),
+            Object::Dict(d) => d.peek()?.keys().try_for_each(|k| f(&k.0)),
+            Object::DictView(v) => {
+                let d = v.dict.peek()?;
+                match v.kind {
+                    crate::object::DictViewKind::Keys => d.keys().try_for_each(|k| f(&k.0)),
+                    crate::object::DictViewKind::Values => d.values().try_for_each(f),
+                    crate::object::DictViewKind::Items => d.iter().try_for_each(|(k, v)| {
+                        f(&Object::new_tuple_array([k.0.clone(), v.clone()]))
+                    }),
+                }
+            }
+            Object::Range(r) => {
+                let (mut at, step) = (i64::try_from(r.start).ok()?, i64::try_from(r.step).ok()?);
+                i64::try_from(r.stop).ok()?;
+                for _ in 0..range_len_i128(r) {
+                    f(&Object::Int(at))?;
+                    at = at.wrapping_add(step);
+                }
+                Some(())
+            }
+            Object::Str(s) => s.chars().try_for_each(|c| f(&Object::from_char(c))),
+            Object::Bytes(b) => b.iter().try_for_each(|&x| f(&Object::Int(i64::from(x)))),
+            Object::ByteArray(b) => b
+                .peek()?
+                .iter()
+                .try_for_each(|&x| f(&Object::Int(i64::from(x)))),
+            Object::MemoryView(mv) if !mv.released.get() && mv.shape_dims().len() == 1 => {
+                parts(f, mv.shape_dims()[0], |at, n| {
+                    crate::mv_element_part(mv, at, n).ok()
+                })
+            }
+            Object::Instance(_) => {
+                if let Some(read) = crate::stdlib::collections_native::deque_with_items(src, |xs| {
+                    xs.iter().try_for_each(&mut *f)
+                }) {
+                    return read;
+                }
+                if let Some(n) = crate::stdlib::struct_mod::array_len(src) {
+                    return parts(f, n, |at, n| {
+                        crate::stdlib::struct_mod::array_part(src, at, n)
+                    });
+                }
+                each_plain_item_of(crate::seqiter::plain_payload(src)?, f)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// `sum(src, start)` of plain numbers in a source that [`each_plain_item`]
+/// reads (a set, a dict, a view, a deque, a buffer): machine ints added
+/// where they lie, floats and big ints as a list's are. `None` for any
+/// other source, item or start.
+pub(crate) fn sum_plain_source(
+    src: &Object,
+    start: &Object,
+) -> Option<Result<Object, RuntimeError>> {
+    let (mut total, mut small) = match start {
+        Object::Int(i) => (i128::from(*i), true),
+        Object::Float(_) | Object::Long(_) => (0, false),
+        _ => return None,
+    };
+    each_plain_item(src, |v| match v {
+        Object::Int(i) => {
+            total = total.checked_add(i128::from(*i))?;
+            Some(())
+        }
+        Object::Bool(b) => {
+            total = total.checked_add(i128::from(*b))?;
+            Some(())
+        }
+        Object::Float(_) | Object::Long(_) => {
+            small = false;
+            Some(())
+        }
+        _ => None,
+    })?;
+    if small {
+        return Some(Ok(crate::object::int_from_i128(total)));
+    }
+    sum_numeric_slice(&crate::seqiter::source_items(src)?, start)
+}
+
+/// Add to `out` the items of a source that [`each_plain_item`] reads, which
+/// hash and compare natively: no code runs. `None` at an item whose place
+/// needs Python, the ones before it added.
+pub(crate) fn add_plain_items(out: &mut crate::object::SetData, src: &Object) -> Option<()> {
+    each_plain_item(src, |v| {
+        let probe = crate::object::LeafProbe::new(v)?;
+        out.insert_probe_if(&probe, crate::object::LeafProbe::miss_is_exact, || {
+            DictKey(v.clone())
+        })
+        .map(|_| ())
+    })
+}
+
+/// Positions of a table that were met: a flag for each, or where few can be
+/// (three items against a set of a million), those alone.
+enum Marks {
+    All(Vec<bool>),
+    Few(crate::fasthash::FxHashSet<usize>),
+}
+
+impl Marks {
+    /// None yet of a table's `len`, for a source of `items` items.
+    fn none_of(len: usize, items: usize) -> Self {
+        if items < len / 16 {
+            Self::Few(crate::fasthash::FxHashSet::default())
+        } else {
+            Self::All(vec![false; len])
+        }
+    }
+
+    /// Mark the position `i`: whether it wasn't yet.
+    fn add(&mut self, i: usize) -> bool {
+        match self {
+            Self::All(at) => !std::mem::replace(&mut at[i], true),
+            Self::Few(at) => at.insert(i),
+        }
+    }
+
+    fn has(&self, i: usize) -> bool {
+        match self {
+            Self::All(at) => at[i],
+            Self::Few(at) => at.contains(&i),
+        }
+    }
+
+    /// The positions marked, from the lowest.
+    fn into_positions(self) -> Vec<usize> {
+        match self {
+            Self::All(at) => (0..at.len()).filter(|&i| at[i]).collect(),
+            Self::Few(at) => {
+                let mut at: Vec<usize> = at.into_iter().collect();
+                at.sort_unstable();
+                at
+            }
+        }
+    }
+}
+
+/// What a plain source (see [`each_plain_item`]) has of a set's keys: the
+/// positions in the set that were named, and how many were.
+struct Named {
+    at: Marks,
+    count: usize,
+}
+
+impl Named {
+    /// None yet of `set`'s keys, for sources of `items` items in all.
+    fn none_of(set: &crate::object::SetData, items: usize) -> Self {
+        Self {
+            at: Marks::none_of(set.len(), items),
+            count: 0,
+        }
+    }
+
+    /// Mark `set`'s keys that `src` names, handing each other item to
+    /// `other`. `None` where an item's place needs Python, or for a source
+    /// that isn't plain.
+    fn by(
+        &mut self,
+        set: &crate::object::SetData,
+        src: &Object,
+        mut other: impl FnMut(&crate::object::LeafProbe<'_>) -> Option<()>,
+    ) -> Option<()> {
+        each_plain_item(src, |v| {
+            let probe = crate::object::LeafProbe::new(v)?;
+            match set.get_index_of(&probe) {
+                Some(i) => {
+                    self.count += usize::from(self.at.add(i));
+                    Some(())
+                }
+                None if probe.miss_is_exact() => other(&probe),
+                None => None,
+            }
+        })
+    }
+
+    /// `set` without the keys named.
+    fn others(&self, set: &crate::object::SetData) -> crate::object::SetData {
+        if self.count * 4 < set.len() {
+            let mut out = set.clone();
+            if self.count > 0 {
+                let mut i = 0..;
+                out.retain(|_| !i.next().is_some_and(|i| self.at.has(i)));
+            }
+            return out;
+        }
+        let mut out = crate::object::SetData::new();
+        for (i, e) in set.as_entries().iter().enumerate() {
+            if !self.at.has(i) {
+                out.insert_unique_hashed(e.hash, e.key.clone());
+            }
+        }
+        out
+    }
+}
+
+/// Take a plain source's items (see [`each_plain_item`]) out of the exact
+/// set `a`, adding those it lacks when `toggle`: whether that was done
+/// (`false`: nothing was touched, for the general path).
+fn set_change_by_plain(a: &Object, src: &Object, toggle: bool) -> bool {
+    let Object::Set(cell) = a else {
+        return false;
+    };
+    let Some(items) = plain_source_len(src).filter(|_| !set_ops_pending()) else {
+        return false;
+    };
+    let plan = crate::setalg::with_set(a, |set| {
+        let mut named = Named::none_of(set, items);
+        let mut new = crate::object::SetData::new();
+        named.by(set, src, |probe| {
+            if !toggle {
+                return Some(());
+            }
+            new.insert_probe_if(probe, crate::object::LeafProbe::miss_is_exact, || {
+                DictKey(probe.key.clone())
+            })
+            .map(|_| ())
+        })?;
+        let gone = named.at.into_positions();
+        let add = new.as_entries().iter().map(|e| (e.hash, e.key.clone()));
+        Some(crate::setalg::Plan::Toggle(gone, add.collect()))
+    });
+    let (Some(Some(plan)), Ok(mut set)) = (plan, cell.try_borrow_mut()) else {
+        return false;
+    };
+    let gone = plan.apply(&mut set);
+    // (What goes is released with no borrow held.)
+    drop(set);
+    drop(gone);
+    true
+}
+
+/// A set method that [`set_by_plain`] answers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlainOp {
+    Intersection,
+    Difference,
+    SymmetricDifference,
+    IsSubset,
+    IsSuperset,
+}
+
+/// A set method of an exact set or frozenset and plain sources (see
+/// [`each_plain_item`]) whose items hash and compare natively: each looked
+/// up in the receiver's table as it's read, with no set made of them.
+/// `None` for anything else.
+fn set_by_plain(args: &[Object], op: PlainOp) -> Option<Object> {
+    let (first, rest) = args.split_first()?;
+    // (A subclass's object by its own table.)
+    let (table, own) = match first {
+        Object::Set(_) | Object::FrozenSet(_) => (first, true),
+        Object::Instance(i) => match i.native.get()? {
+            t @ (Object::Set(_) | Object::FrozenSet(_)) => (t, false),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    // (Two sets are `setalg`'s, as is which one's items they share.)
+    let plain = |o: &Object| {
+        let set = matches!(o, Object::Set(_) | Object::FrozenSet(_));
+        !(set && (own || op == PlainOp::Intersection)) && plain_source_len(o).is_some()
+    };
+    if rest.is_empty()
+        || (rest.len() > 1 && op != PlainOp::Difference)
+        || !rest.iter().all(plain)
+        || set_ops_pending()
+    {
+        return None;
+    }
+    let src = &rest[0];
+    let items = rest.iter().filter_map(plain_source_len).sum();
+    crate::setalg::with_set(table, |set| {
+        Some(match op {
+            PlainOp::IsSuperset => {
+                let mut all = true;
+                let read = each_plain_item(src, |v| {
+                    let probe = crate::object::LeafProbe::new(v)?;
+                    if set.contains_hot(&probe) {
+                        return Some(());
+                    }
+                    all = !probe.miss_is_exact();
+                    None
+                });
+                if read.is_none() && all {
+                    return None;
+                }
+                return Some(Object::Bool(all));
+            }
+            PlainOp::IsSubset => {
+                // (Until every key of the set is found.)
+                let mut seen = Marks::none_of(set.len(), items);
+                let mut left = set.len();
+                let read = each_plain_item(src, |v| {
+                    let probe = crate::object::LeafProbe::new(v)?;
+                    match set.get_index_of(&probe) {
+                        Some(i) if !seen.add(i) => {}
+                        Some(_) => {
+                            left -= 1;
+                            if left == 0 {
+                                return None;
+                            }
+                        }
+                        None if probe.miss_is_exact() => {}
+                        None => return None,
+                    }
+                    Some(())
+                });
+                if read.is_none() && (left > 0 || set.is_empty()) {
+                    return None;
+                }
+                return Some(Object::Bool(left == 0));
+            }
+            PlainOp::Intersection => {
+                // (The source's own items, in its order, until every key of
+                // the set is found.)
+                let mut out = crate::object::SetData::new();
+                out.reserve(items.min(set.len()).min(64));
+                // (Whether each key of the set has been; a source much
+                // shorter than it looks in what has come.)
+                let mut seen = (items >= set.len() / 16).then(|| vec![false; set.len()]);
+                let read = each_plain_item(src, |v| {
+                    let probe = crate::object::LeafProbe::new(v)?;
+                    match set.get_index_of(&probe) {
+                        Some(i)
+                            if match &mut seen {
+                                Some(seen) => std::mem::replace(&mut seen[i], true),
+                                None => out.get_index_of(&probe).is_some(),
+                            } => {}
+                        Some(_) => {
+                            out.insert_unique_hashed(probe.hash, DictKey(v.clone()));
+                            if out.len() == set.len() {
+                                return None;
+                            }
+                        }
+                        None if probe.miss_is_exact() => {}
+                        None => return None,
+                    }
+                    Some(())
+                });
+                if read.is_none() && (out.len() < set.len() || set.is_empty()) {
+                    return None;
+                }
+                set_result_like(Some(first), out)
+            }
+            PlainOp::Difference => {
+                let mut named = Named::none_of(set, items);
+                for src in rest {
+                    named.by(set, src, |_| Some(()))?;
+                }
+                set_result_like(Some(first), named.others(set))
+            }
+            PlainOp::SymmetricDifference => {
+                let mut named = Named::none_of(set, items);
+                let mut new = crate::object::SetData::new();
+                named.by(set, src, |probe| {
+                    new.insert_probe_if(probe, crate::object::LeafProbe::miss_is_exact, || {
+                        DictKey(probe.key.clone())
+                    })
+                    .map(|_| ())
+                })?;
+                let mut out = named.others(set);
+                out.reserve(new.len());
+                for e in new.as_entries() {
+                    out.insert_unique_hashed(e.hash, e.key.clone());
+                }
+                set_result_like(Some(first), out)
+            }
+        })
+    })?
+}
+
+fn set_intersection_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    set_algebra_fast(
+        args,
+        crate::setalg::intersection,
+        Some(crate::setalg::intersection_many),
+    )
+    .or_else(|| set_by_plain(args, PlainOp::Intersection).map(Ok))
+}
+
+fn set_difference_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    set_algebra_fast(
+        args,
+        crate::setalg::difference,
+        Some(crate::setalg::difference_many),
+    )
+    .or_else(|| set_by_plain(args, PlainOp::Difference).map(Ok))
+}
+
+fn set_symmetric_difference_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    set_algebra_fast(args, crate::setalg::symmetric_difference, None)
+        .or_else(|| set_by_plain(args, PlainOp::SymmetricDifference).map(Ok))
+}
+
+/// `s.add(x)`'s leaf half: a plain set, a value that hashes and compares
+/// natively. `None` for anything else.
+fn set_add_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Set(s), v] = args else {
+        return None;
+    };
+    if !set_value_native(v) || set_ops_pending() {
+        return None;
+    }
+    // SAFETY: an insert that hashes and compares natively (checked above),
+    // the view ending with it.
+    let probe = crate::object::LeafProbe::new(v)?;
+    // (A stored key of another kind may have to compare in Python.)
+    unsafe { s.peek_mut() }?.insert_probe_if(
+        &probe,
+        crate::object::LeafProbe::miss_is_exact,
+        || DictKey(v.clone()),
+    )?;
+    Some(Ok(Object::None))
+}
+
+/// `s.update(*others)`'s leaf half: a plain set from sequences, sets, dicts
+/// and ranges of values that hash and compare natively, inserted in
+/// place (no code runs, so no snapshot is needed). `None`, touching
+/// nothing, for anything else.
+pub(crate) fn set_update_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Set(s), rest @ ..] = args else {
+        return None;
+    };
+    if set_ops_pending() {
+        return None;
+    }
+    let plain = |o: &Object| {
+        !matches!(o, Object::Set(o) if Rc::ptr_eq(o, s)) && plain_source_len(o).is_some()
+    };
+    if !rest.iter().all(plain) {
+        return None;
+    }
+    let mut b = s.try_borrow_mut().ok()?;
+    // (An empty set filled from a sequence, `s = set(); s.update(xs)`:
+    // room for a short one at once, where the table grew four times on
+    // the way to a dozen keys. Capped: a long run of equal items needs
+    // none of it.)
+    if b.is_empty() {
+        let n = rest.first().and_then(plain_source_len).unwrap_or(0);
+        b.reserve(n.min(128));
+    }
+    // An item whose place needs Python code ends this: the full method
+    // starts over, and finds the ones added so far in place.
+    for o in rest {
+        add_plain_items(&mut b, o)?;
+    }
+    Some(Ok(Object::None))
+}
+
+pub(crate) fn set_update(args: &[Object]) -> Result<Object, RuntimeError> {
     let receiver = set_self(args)?;
     if let Object::FrozenSet(_) = receiver {
         return Err(type_error("frozenset is immutable"));
     }
     if let Object::Set(s) = &receiver {
-        // Build on a snapshot so an element `__hash__` that re-enters and
-        // mutates `s` can't fire while we hold `s.borrow_mut()` (bpo-46615).
+        // Mutations deferred while another operation held the set came
+        // first (see `SET_DEFERRED_OPS`).
+        let pending = take_deferred_set_ops(s);
+        if !pending.is_empty() {
+            let mut b = s.borrow_mut();
+            for op in pending {
+                apply_set_inplace_op(&mut b, op);
+            }
+        }
+        // Each item is stored with no borrow held while its `__hash__` or
+        // an `__eq__` runs, which may change the set (bpo-46615).
+        if let Some(s) = set_at_rest(args) {
+            for other in args.iter().skip(1) {
+                if matches!(other, Object::Set(o) if Rc::ptr_eq(o, &s)) {
+                    continue;
+                }
+                each_operand_item(other, |v| crate::keyed::set_store(&s, v).map(|_| true))?;
+            }
+            return Ok(Object::None);
+        }
+        // Another operation holds the set: build on a snapshot.
         let mut acc: crate::object::SetData = s.borrow().clone();
         for other in args.iter().skip(1) {
             for k in set_iter_items(other)? {
@@ -15007,7 +19372,7 @@ fn set_update(args: &[Object]) -> Result<Object, RuntimeError> {
 /// `frozenset.union`/`intersection`/`difference`/`symmetric_difference`
 /// return a `frozenset`, while `set`'s return a `set`. Subclass receivers
 /// produce the base type (`set`/`frozenset`), matching CPython.
-fn set_result_like(receiver: Option<&Object>, body: crate::object::SetData) -> Object {
+pub(crate) fn set_result_like(receiver: Option<&Object>, body: crate::object::SetData) -> Object {
     let frozen = match receiver {
         Some(Object::FrozenSet(_)) => true,
         Some(Object::Instance(inst)) => {
@@ -15018,44 +19383,175 @@ fn set_result_like(receiver: Option<&Object>, body: crate::object::SetData) -> O
     if frozen {
         Object::FrozenSet(Rc::new(crate::object::FrozenSetObj::new(body)))
     } else {
-        Object::Set(Rc::new(RefCell::new(body)))
+        crate::gc_trace::built(Object::Set(Rc::new(RefCell::new(body))))
     }
 }
 
-fn set_union(args: &[Object]) -> Result<Object, RuntimeError> {
-    let mut out = crate::object::SetData::default();
-    if let Some(first) = args.first() {
-        for k in set_iter_items(first)? {
-            out.insert(k);
+/// `a.<method>(b)` for an exact set or frozenset and another, when the
+/// tables settle it without Python (see `setalg`): the result's table.
+fn set_pair_pure(
+    args: &[Object],
+    f: impl FnOnce(&crate::object::SetData, &crate::object::SetData) -> crate::object::SetData,
+) -> Option<crate::object::SetData> {
+    let [a, b] = args else {
+        return None;
+    };
+    crate::setalg::with_sets(a, b, |x, y| crate::setalg::pure(|| f(x, y)))?
+}
+
+/// The items of an exact tuple or list when every one hashes and
+/// compares natively (a set method's iterable argument, which then needs
+/// no set built from it and runs no Python).
+fn set_native_items(o: &Object) -> Option<Vec<Object>> {
+    let native = |xs: &[Object]| xs.iter().all(set_value_native).then(|| xs.to_vec());
+    match o {
+        Object::Tuple(t) => native(t),
+        Object::List(l) => native(&l.try_borrow().ok()?),
+        // A short text's characters (`BARE_KEY_CHARS.issuperset(key)`).
+        Object::Str(s) if s.len() <= 256 => {
+            let one = |c: char| match u8::try_from(c) {
+                Ok(b) if b < 128 => Object::Str(crate::shared_value::SharedStr::ascii_char(b)),
+                _ => Object::from_str(c.to_string()),
+            };
+            Some(s.chars().map(one).collect())
+        }
+        _ => None,
+    }
+}
+
+/// `set.union`, any error a key's `__hash__` or `__eq__` raised
+/// in it raised (see [`crate::object::key_cmp_scope`]).
+pub(crate) fn set_union(args: &[Object]) -> Result<Object, RuntimeError> {
+    // (Two sets whose keys compare natively: no scope to enter.)
+    if let Some(out) = set_pair_pure(args, crate::setalg::union) {
+        return Ok(set_result_like(args.first(), out));
+    }
+    crate::object::key_cmp_scope(|| set_union_body(args))?
+}
+
+fn set_union_body(args: &[Object]) -> Result<Object, RuntimeError> {
+    // (`a.union(b, c)` of sets, or of a set and dicts: folded over their
+    // tables, each key's hash read where it's stored.)
+    if args.len() > 2 || matches!(args.get(1), Some(Object::Dict(_))) {
+        if let Some(Some(out)) = crate::setalg::pure(|| crate::setalg::union_many(args)) {
+            return Ok(set_result_like(args.first(), out));
         }
     }
-    for other in args.iter().skip(1) {
-        for k in set_iter_items(other)? {
-            out.insert(k);
-        }
+    let table = args
+        .first()
+        .and_then(|first| crate::setalg::with_set(first, crate::object::SetData::clone));
+    let known = usize::from(table.is_some());
+    let mut out = table.unwrap_or_default();
+    for other in args.iter().skip(known) {
+        each_operand_item(other, |v| {
+            out.insert(set_insert_key(v)?);
+            Ok(true)
+        })?;
     }
     Ok(set_result_like(args.first(), out))
 }
 
-fn set_intersection(args: &[Object]) -> Result<Object, RuntimeError> {
-    let mut acc = match args.first() {
-        Some(first) => {
-            let mut s = crate::object::SetData::default();
-            for k in set_iter_items(first)? {
-                s.insert(k);
-            }
-            s
-        }
-        None => return Ok(Object::new_set()),
-    };
-    for other in args.iter().skip(1) {
-        let other_set: crate::object::SetData = set_iter_items(other)?.into_iter().collect();
-        acc.retain(|k| other_set.contains(k));
+/// `set.intersection`, any error a key's `__hash__` or `__eq__` raised
+/// in it raised (see [`crate::object::key_cmp_scope`]).
+pub(crate) fn set_intersection(args: &[Object]) -> Result<Object, RuntimeError> {
+    // (Two sets whose keys compare natively: no scope to enter.)
+    if let Some(out) = set_pair_pure(args, crate::setalg::intersection) {
+        return Ok(set_result_like(args.first(), out));
     }
-    Ok(set_result_like(args.first(), acc))
+    if let Some(r) = set_by_plain(args, PlainOp::Intersection) {
+        return Ok(r);
+    }
+    crate::object::key_cmp_scope(|| set_intersection_body(args))?
 }
 
-fn set_difference(args: &[Object]) -> Result<Object, RuntimeError> {
+fn set_intersection_body(args: &[Object]) -> Result<Object, RuntimeError> {
+    // An iterable of native values: its items that the set holds, in its
+    // order (CPython's `set_intersection` adds the iterable's own item).
+    if let [a, other] = args {
+        if let Some(items) = set_native_items(other) {
+            let out = crate::setalg::with_set(a, |x| {
+                crate::setalg::pure(|| {
+                    let mut out = crate::object::SetData::new();
+                    for v in &items {
+                        let key = DictKey(v.clone());
+                        if x.contains(&key) {
+                            out.insert(key);
+                            // (Every item is found: no more to look at.)
+                            if out.len() >= x.len() {
+                                break;
+                            }
+                        }
+                    }
+                    out
+                })
+            });
+            if let Some(Some(out)) = out {
+                return Ok(set_result_like(args.first(), out));
+            }
+        }
+    }
+    let out = intersect_all(args)?;
+    Ok(set_result_like(args.first(), out))
+}
+
+/// The items of the receiver, the first of `args`, that all the others have.
+/// Each other's items are looked up in the set of those left so far (of two
+/// sets, the shorter one's in the longer).
+fn intersect_all(args: &[Object]) -> Result<crate::object::SetData, RuntimeError> {
+    let mut left = set_table(args)?;
+    for other in args.iter().skip(1) {
+        let out = RefCell::new(crate::object::SetData::default());
+        let (walk, probe) = match (set_len(other), set_len(&left)) {
+            (Some(n), Some(m)) if n > m => (&left, other),
+            _ => (other, &left),
+        };
+        each_operand_item(walk, |v| {
+            if set_holds(probe, v)? {
+                crate::keyed::set_store(&out, v)?;
+                // (Every item of the set is found: an iterable is asked for
+                // no more.)
+                if set_len(other).is_none() {
+                    return Ok(set_len(probe) != Some(out.borrow().len()));
+                }
+            }
+            Ok(true)
+        })?;
+        left = crate::gc_trace::built(Object::Set(Rc::new(out)));
+    }
+    Ok(match &left {
+        Object::FrozenSet(s) => crate::object::SetData::clone(s),
+        // (The set just built, unless there was no other operand.)
+        Object::Set(s) if args.len() > 1 => std::mem::take(&mut *s.borrow_mut()),
+        Object::Set(s) => s.borrow().clone(),
+        _ => crate::object::SetData::default(),
+    })
+}
+
+/// `set.difference`, any error a key's `__hash__` or `__eq__` raised
+/// in it raised (see [`crate::object::key_cmp_scope`]).
+pub(crate) fn set_difference(args: &[Object]) -> Result<Object, RuntimeError> {
+    // (Two sets whose keys compare natively: no scope to enter.)
+    if let Some(out) = set_pair_pure(args, crate::setalg::difference) {
+        return Ok(set_result_like(args.first(), out));
+    }
+    if let Some(r) = set_by_plain(args, PlainOp::Difference) {
+        return Ok(r);
+    }
+    crate::object::key_cmp_scope(|| set_difference_body(args))?
+}
+
+fn set_difference_body(args: &[Object]) -> Result<Object, RuntimeError> {
+    // (The receiver's items that a set doesn't have: only looked up in it.)
+    if let ([_, other], true) = (args, args.get(1).is_some_and(|o| set_len(o).is_some())) {
+        let out = RefCell::new(crate::object::SetData::default());
+        each_operand_item(&set_table(args)?, |v| {
+            if !set_holds(other, v)? {
+                crate::keyed::set_store(&out, v)?;
+            }
+            Ok(true)
+        })?;
+        return Ok(set_result_like(args.first(), out.into_inner()));
+    }
     let mut acc = match args.first() {
         Some(first) => {
             let mut s = crate::object::SetData::default();
@@ -15073,7 +19569,20 @@ fn set_difference(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(set_result_like(args.first(), acc))
 }
 
-fn set_symmetric_difference(args: &[Object]) -> Result<Object, RuntimeError> {
+/// `set.symmetric_difference`, any error a key's `__hash__` or `__eq__` raised
+/// in it raised (see [`crate::object::key_cmp_scope`]).
+pub(crate) fn set_symmetric_difference(args: &[Object]) -> Result<Object, RuntimeError> {
+    // (Two sets whose keys compare natively: no scope to enter.)
+    if let Some(out) = set_pair_pure(args, crate::setalg::symmetric_difference) {
+        return Ok(set_result_like(args.first(), out));
+    }
+    if let Some(r) = set_by_plain(args, PlainOp::SymmetricDifference) {
+        return Ok(r);
+    }
+    crate::object::key_cmp_scope(|| set_symmetric_difference_body(args))?
+}
+
+fn set_symmetric_difference_body(args: &[Object]) -> Result<Object, RuntimeError> {
     let a: crate::object::SetData = match args.first() {
         Some(first) => set_iter_items(first)?.into_iter().collect(),
         None => return Ok(Object::new_set()),
@@ -15092,25 +19601,128 @@ fn set_symmetric_difference(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(set_result_like(args.first(), out))
 }
 
-fn set_issubset(args: &[Object]) -> Result<Object, RuntimeError> {
-    let a = set_iter_items(args.first().unwrap())?;
-    let b: crate::object::SetData = match args.get(1) {
-        Some(o) => set_iter_items(o)?.into_iter().collect(),
-        None => return Err(type_error("issubset() expected 1 arg")),
-    };
-    Ok(Object::Bool(a.iter().all(|k| b.contains(k))))
+/// `a <op> b` for an exact set or frozenset and another, when the tables
+/// settle it without Python.
+fn set_pair_test(
+    a: &Object,
+    b: &Object,
+    f: impl FnOnce(&crate::object::SetData, &crate::object::SetData) -> bool,
+) -> Option<bool> {
+    crate::setalg::with_sets(a, b, |x, y| crate::setalg::pure(|| f(x, y)))?
 }
 
+/// `set.issubset`, any error a key's `__hash__` or `__eq__` raised
+/// in it raised (see [`crate::object::key_cmp_scope`]).
+pub(crate) fn set_issubset(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let Some(r) = set_by_plain(args, PlainOp::IsSubset) {
+        return Ok(r);
+    }
+    crate::object::key_cmp_scope(|| set_issubset_body(args))?
+}
+
+fn set_issubset_body(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let [a, b] = args {
+        if let Some(r) = set_pair_test(a, b, crate::setalg::subset) {
+            return Ok(Object::Bool(r));
+        }
+    }
+    let this = set_table(args)?;
+    let Some(other) = args.get(1) else {
+        return Err(type_error("issubset() expected 1 arg"));
+    };
+    if set_len(other).is_none() {
+        // (An iterable is asked for items until they have every key.)
+        let n = set_len(&this);
+        let both = intersect_all(&[this, other.clone()])?;
+        return Ok(Object::Bool(Some(both.len()) == n));
+    }
+    subset_of(&this, other)
+}
+
+/// Whether every item of the set `a` is in the set `b`.
+fn subset_of(a: &Object, b: &Object) -> Result<Object, RuntimeError> {
+    let mut within = set_len(a) <= set_len(b);
+    if within {
+        each_operand_item(a, |v| {
+            within = set_holds(b, v)?;
+            Ok(within)
+        })?;
+    }
+    Ok(Object::Bool(within))
+}
+
+/// `set.issuperset`, any error a key's `__hash__` or `__eq__` raised
+/// in it raised (see [`crate::object::key_cmp_scope`]).
 fn set_issuperset(args: &[Object]) -> Result<Object, RuntimeError> {
-    let a: crate::object::SetData = set_iter_items(args.first().unwrap())?.into_iter().collect();
-    let b = match args.get(1) {
-        Some(o) => set_iter_items(o)?,
-        None => return Err(type_error("issuperset() expected 1 arg")),
-    };
-    Ok(Object::Bool(b.iter().all(|k| a.contains(k))))
+    if let Some(r) = set_by_plain(args, PlainOp::IsSuperset) {
+        return Ok(r);
+    }
+    crate::object::key_cmp_scope(|| set_issuperset_body(args))?
 }
 
+/// Whether `set` has each character of the ASCII `text`.
+fn ascii_chars_in(text: &[u8], set: &crate::object::SetData) -> bool {
+    let mut seen = 0u128;
+    text.iter().all(|&b| {
+        let bit = 1u128 << (b & 127);
+        if seen & bit != 0 {
+            return true;
+        }
+        seen |= bit;
+        let key = Object::Str(crate::shared_value::SharedStr::ascii_char(b));
+        set.contains(&DictKey(key))
+    })
+}
+
+fn set_issuperset_body(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let [a, b] = args {
+        if let Some(r) = set_pair_test(b, a, crate::setalg::subset) {
+            return Ok(Object::Bool(r));
+        }
+        // An ASCII text (`CHARS.issuperset(text)`): each character that
+        // occurs in it is looked up once.
+        if let Object::Str(s) = b {
+            if s.is_ascii() {
+                let r = crate::setalg::with_set(a, |x| {
+                    crate::setalg::pure(|| ascii_chars_in(s.as_bytes(), x))
+                });
+                if let Some(Some(r)) = r {
+                    return Ok(Object::Bool(r));
+                }
+            }
+        }
+        // An iterable of native values: each looked up in the set.
+        if let Some(items) = set_native_items(b) {
+            let r = crate::setalg::with_set(a, |x| {
+                crate::setalg::pure(|| items.iter().all(|v| x.contains(&DictKey(v.clone()))))
+            });
+            if let Some(Some(r)) = r {
+                return Ok(Object::Bool(r));
+            }
+        }
+    }
+    let this = set_table(args)?;
+    let Some(other) = args.get(1) else {
+        return Err(type_error("issuperset() expected 1 arg"));
+    };
+    if set_len(other).is_some() {
+        return subset_of(other, &this);
+    }
+    let mut all = true;
+    each_operand_item(other, |v| {
+        all = set_holds(&this, v)?;
+        Ok(all)
+    })?;
+    Ok(Object::Bool(all))
+}
+
+/// `set.isdisjoint`, any error a key's `__hash__` or `__eq__` raised
+/// in it raised (see [`crate::object::key_cmp_scope`]).
 fn set_isdisjoint(args: &[Object]) -> Result<Object, RuntimeError> {
+    crate::object::key_cmp_scope(|| set_isdisjoint_body(args))?
+}
+
+fn set_isdisjoint_body(args: &[Object]) -> Result<Object, RuntimeError> {
     let this = args.first().unwrap();
     let Some(other) = args.get(1) else {
         return Err(type_error("isdisjoint() expected 1 arg"));
@@ -15130,6 +19742,9 @@ fn set_isdisjoint(args: &[Object]) -> Result<Object, RuntimeError> {
         Object::FrozenSet(s) => Some(s.len()),
         _ => None,
     };
+    if let Some(r) = set_pair_test(this, other, crate::setalg::disjoint) {
+        return Ok(Object::Bool(r));
+    }
     let Some(n) = len(this) else {
         // A subclass instance's receiver: both sides' items.
         let a: crate::object::SetData = set_iter_items(this)?.into_iter().collect();
@@ -15182,24 +19797,70 @@ fn set_isdisjoint(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::Bool(true))
 }
 
-fn set_intersection_update(args: &[Object]) -> Result<Object, RuntimeError> {
+/// `set.intersection_update`, any error a key's `__hash__` or `__eq__` raised
+/// in it raised (see [`crate::object::key_cmp_scope`]).
+pub(crate) fn set_intersection_update(args: &[Object]) -> Result<Object, RuntimeError> {
+    crate::object::key_cmp_scope(|| set_intersection_update_body(args))?
+}
+
+fn set_intersection_update_body(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let Ok(receiver) = set_self(args) {
+        settle_set_ops(&receiver);
+    }
     if matches!(set_self(args)?, Object::FrozenSet(_)) {
         return Err(type_error("frozenset is immutable"));
     }
-    if let Object::Set(s) = set_self(args)? {
-        let mut keep: crate::object::SetData = s.borrow().clone();
-        for other in args.iter().skip(1) {
-            let o: crate::object::SetData = set_iter_items(other)?.into_iter().collect();
-            keep.retain(|k| o.contains(k));
+    if let [a, b] = args {
+        if crate::setalg::update(a, b, weavepy_compiler::BinOpKind::BitAnd) {
+            return Ok(Object::None);
         }
-        *s.borrow_mut() = keep;
+    }
+    if let Object::Set(s) = set_self(args)? {
+        let keep = intersect_all(args)?;
+        // (What goes is released with no borrow held.)
+        drop(std::mem::replace(&mut *s.borrow_mut(), keep));
     }
     Ok(Object::None)
 }
 
-fn set_difference_update(args: &[Object]) -> Result<Object, RuntimeError> {
+/// `set.difference_update`, any error a key's `__hash__` or `__eq__` raised
+/// in it raised (see [`crate::object::key_cmp_scope`]).
+pub(crate) fn set_difference_update(args: &[Object]) -> Result<Object, RuntimeError> {
+    crate::object::key_cmp_scope(|| set_difference_update_body(args))?
+}
+
+fn set_difference_update_body(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let Ok(receiver) = set_self(args) {
+        settle_set_ops(&receiver);
+    }
     if matches!(set_self(args)?, Object::FrozenSet(_)) {
         return Err(type_error("frozenset is immutable"));
+    }
+    if let [a, b] = args {
+        if crate::setalg::update(a, b, weavepy_compiler::BinOpKind::Sub) {
+            return Ok(Object::None);
+        }
+        // A plain source's items: each taken out of the set.
+        if set_change_by_plain(a, b, false) {
+            return Ok(Object::None);
+        }
+    }
+    if let Some(s) = set_at_rest(args) {
+        for other in args.iter().skip(1) {
+            if matches!(other, Object::Set(o) if Rc::ptr_eq(o, &s)) {
+                let gone = std::mem::take(&mut *s.borrow_mut());
+                drop(gone);
+                continue;
+            }
+            // (What was removed goes with no borrow held.)
+            each_operand_item(other, |v| {
+                crate::keyed::set_take(&s, v).map(|gone| {
+                    drop(gone);
+                    true
+                })
+            })?;
+        }
+        return Ok(Object::None);
     }
     if let Object::Set(s) = set_self(args)? {
         // Compute on a snapshot so the element `__hash__`/`__eq__` we
@@ -15216,9 +19877,44 @@ fn set_difference_update(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::None)
 }
 
-fn set_symmetric_difference_update(args: &[Object]) -> Result<Object, RuntimeError> {
+/// `set.symmetric_difference_update`, any error a key's `__hash__` or `__eq__` raised
+/// in it raised (see [`crate::object::key_cmp_scope`]).
+pub(crate) fn set_symmetric_difference_update(args: &[Object]) -> Result<Object, RuntimeError> {
+    crate::object::key_cmp_scope(|| set_symmetric_difference_update_body(args))?
+}
+
+fn set_symmetric_difference_update_body(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let Ok(receiver) = set_self(args) {
+        settle_set_ops(&receiver);
+    }
     if matches!(set_self(args)?, Object::FrozenSet(_)) {
         return Err(type_error("frozenset is immutable"));
+    }
+    if let [a, b] = args {
+        if crate::setalg::update(a, b, weavepy_compiler::BinOpKind::BitXor)
+            || set_change_by_plain(a, b, true)
+        {
+            return Ok(Object::None);
+        }
+    }
+    // Each item of the other (of a set of them, when they may repeat) is
+    // taken out if it's there and added if it isn't.
+    if let (Some(s), Some(other)) = (set_at_rest(args), args.get(1)) {
+        let of = match set_len(other) {
+            Some(_) => other.clone(),
+            None => {
+                let of = RefCell::new(crate::object::SetData::default());
+                each_operand_item(other, |v| crate::keyed::set_store(&of, v).map(|_| true))?;
+                crate::gc_trace::built(Object::Set(Rc::new(of)))
+            }
+        };
+        each_operand_item(&of, |v| {
+            if crate::keyed::set_take(&s, v)?.is_none() {
+                crate::keyed::set_store(&s, v)?;
+            }
+            Ok(true)
+        })?;
+        return Ok(Object::None);
     }
     if let Object::Set(s) = set_self(args)? {
         let b: crate::object::SetData = match args.get(1) {
@@ -15240,10 +19936,12 @@ fn set_symmetric_difference_update(args: &[Object]) -> Result<Object, RuntimeErr
 
 // ---------- bytes methods ----------
 
-fn bytes_data(args: &[Object]) -> Result<Vec<u8>, RuntimeError> {
+fn bytes_data(args: &[Object]) -> Result<std::borrow::Cow<'_, [u8]>, RuntimeError> {
     match args.first() {
-        Some(Object::Bytes(b)) => Ok(b.to_vec()),
-        Some(Object::ByteArray(b)) => Ok(b.borrow().clone()),
+        // (An immutable receiver is read in place; a `bytearray` is copied,
+        // as the method may run code that resizes it.)
+        Some(Object::Bytes(b)) => Ok(std::borrow::Cow::Borrowed(&b[..])),
+        Some(Object::ByteArray(b)) => Ok(std::borrow::Cow::Owned(b.borrow().clone())),
         _ => Err(type_error("expected bytes-like receiver")),
     }
 }
@@ -15268,6 +19966,18 @@ fn with_bytes_data<R>(
 }
 
 pub(crate) fn bytes_argview(arg: &Object) -> Result<Vec<u8>, RuntimeError> {
+    bytes_argview_cow(arg).map(std::borrow::Cow::into_owned)
+}
+
+/// [`bytes_argview`], reading a `bytes` argument in place.
+pub(crate) fn bytes_argview_cow(arg: &Object) -> Result<std::borrow::Cow<'_, [u8]>, RuntimeError> {
+    if let Object::Bytes(b) = arg {
+        return Ok(std::borrow::Cow::Borrowed(&b[..]));
+    }
+    bytes_argview_owned(arg).map(std::borrow::Cow::Owned)
+}
+
+fn bytes_argview_owned(arg: &Object) -> Result<Vec<u8>, RuntimeError> {
     match arg {
         Object::Bytes(b) => Ok(b.to_vec()),
         Object::ByteArray(b) => Ok(b.borrow().clone()),
@@ -15286,37 +19996,20 @@ pub(crate) fn bytes_argview(arg: &Object) -> Result<Vec<u8>, RuntimeError> {
             // PEP 688: an object exposing `__buffer__` works anywhere a
             // bytes-like object is accepted. Reenter the interpreter to
             // call it (CPython's PyObject_GetBuffer slot dispatch).
-            if let Some(method) = crate::instance_method(arg, "__buffer__") {
-                if let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() {
-                    // SAFETY: published by an enclosing VM frame still live
-                    // on this thread; the GIL keeps the access exclusive.
-                    let interp = unsafe { &mut *ptr };
-                    let globals = interp.builtins_dict();
-                    let r = interp.call_object_with_globals(
-                        &method,
-                        &[Object::Int(0)],
-                        &[],
-                        &globals,
-                    )?;
-                    return match &r {
-                        Object::MemoryView(mv) => Ok(mv.to_bytes()),
-                        Object::Bytes(b) => Ok(b.to_vec()),
-                        Object::ByteArray(b) => Ok(b.borrow().clone()),
-                        _ => Err(type_error(format!(
-                            "__buffer__ returned non-buffer of type '{}'",
-                            r.type_name()
-                        ))),
-                    };
-                }
+            if let Some(view) = lent_view(arg, 0) {
+                return Ok(view?.to_bytes());
             }
-            Err(type_error(format!(
-                "a bytes-like object is required, not '{}'",
-                arg.type_name()
-            )))
+            // (An `mmap`'s, whose class has no Python `__buffer__`.)
+            arg.as_bytes_view().ok_or_else(|| {
+                type_error(format!(
+                    "a bytes-like object is required, not '{}'",
+                    arg.type_name_owned()
+                ))
+            })
         }
         _ => Err(type_error(format!(
             "a bytes-like object is required, not '{}'",
-            arg.type_name()
+            arg.type_name_owned()
         ))),
     }
 }
@@ -15349,10 +20042,12 @@ fn bytes_find_needle(arg: &Object) -> Result<Vec<u8>, RuntimeError> {
                 Err(value_error("byte must be in range(0, 256)"))
             }
         }
-        _ => Err(type_error(format!(
-            "argument should be integer or bytes-like object, not '{}'",
-            arg.type_name()
-        ))),
+        _ => arg.as_bytes_view().ok_or_else(|| {
+            type_error(format!(
+                "argument should be integer or bytes-like object, not '{}'",
+                arg.type_name_owned()
+            ))
+        }),
     }
 }
 
@@ -15371,6 +20066,14 @@ fn byte_is_pyspace(c: u8) -> bool {
 }
 
 fn bytes_decode_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+    if let Some((name, _)) = kwargs
+        .iter()
+        .find(|(k, _)| k != "encoding" && k != "errors")
+    {
+        return Err(type_error(format!(
+            "decode() got an unexpected keyword argument '{name}'"
+        )));
+    }
     let data = bytes_data(args)?;
     let encoding = match arg_or_kw(args, 1, kwargs, "encoding") {
         Some(Object::Str(e)) => e.to_string(),
@@ -15421,22 +20124,91 @@ pub fn has_buffer_dunder(obj: &Object) -> bool {
 pub const PYBUF_FULL_RO: i64 = 0x13C;
 
 pub fn buffer_exported_view(obj: &Object, flags: i64) -> Option<Rc<crate::object::PyMemoryView>> {
-    let method = crate::instance_method(obj, "__buffer__")?;
+    lent_view(obj, flags)?.ok()
+}
+
+/// A view of what `obj`'s `__buffer__` lends for a request of `flags`, given
+/// back to its `__release_buffer__` once the view and all of its are gone.
+/// `None` for an object whose class has no `__buffer__`.
+pub(crate) fn lent_view(
+    obj: &Object,
+    flags: i64,
+) -> Option<Result<Rc<crate::object::PyMemoryView>, RuntimeError>> {
+    if !matches!(obj, Object::Instance(_)) {
+        return None;
+    }
     let ptr = crate::vm_singletons::current_interpreter_ptr()?;
     // SAFETY: published by an enclosing VM frame still live on this thread;
     // the GIL keeps the access exclusive.
     let interp = unsafe { &mut *ptr };
     let globals = interp.builtins_dict();
-    match interp.call_object_with_globals(&method, &[Object::Int(flags)], &[], &globals) {
-        Ok(Object::MemoryView(mv)) => Some(mv),
-        _ => None,
+    match interp.memoryview_from_object_and_flags(obj, flags, &globals) {
+        Ok(Some(Object::MemoryView(view))) => Some(Ok(view)),
+        Ok(_) => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// The lowercase hex digits of `data`, two a byte.
+fn hex_ascii(data: &[u8]) -> SharedStr {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let len = data.len() * 2;
+    // SAFETY: hex digits are ASCII, one code point a byte, `len` in all.
+    unsafe {
+        SharedStr::build_unchecked(len, Some(len), |w| {
+            let (blocks, rest) = data.as_chunks::<16>();
+            for block in blocks {
+                w.push(&crate::stdlib::binascii_mod::hex_digits_16(block));
+            }
+            for &b in rest {
+                w.push(&[HEX[usize::from(b >> 4)], HEX[usize::from(b & 15)]]);
+            }
+        })
+    }
+}
+
+/// [`hex_ascii`] with the ASCII byte `sep` between bytes' digits.
+fn hex_ascii_sep(data: &[u8], sep: u8) -> SharedStr {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let len = (data.len() * 3).saturating_sub(1);
+    // SAFETY: hex digits and `sep` are ASCII, one code point a byte, `len`
+    // in all.
+    unsafe {
+        SharedStr::build_unchecked(len, Some(len), |w| {
+            for (i, &b) in data.iter().enumerate() {
+                if i > 0 {
+                    w.push(&[sep]);
+                }
+                w.push(&[HEX[usize::from(b >> 4)], HEX[usize::from(b & 15)]]);
+            }
+        })
     }
 }
 
 fn bytes_hex_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+    // `b.hex()` of bytes without a separator: the digits straight into the
+    // string's own allocation.
+    if let ([Object::Bytes(b)], []) = (args, kwargs) {
+        return Ok(Object::Str(hex_ascii(b)));
+    }
+    // A `bytearray`'s likewise, read under its borrow (nothing runs while
+    // the digits are written, so no export need guard it).
+    if let ([Object::ByteArray(b)], []) = (args, kwargs) {
+        if let Ok(data) = b.try_borrow() {
+            return Ok(Object::Str(hex_ascii(&data)));
+        }
+    }
+    // `b.hex(":")`: one ASCII separator between every byte's digits.
+    if let ([Object::Bytes(b), Object::Str(sep)], []) = (args, kwargs) {
+        if let &[c] = sep.as_bytes() {
+            if c.is_ascii() {
+                return Ok(Object::Str(hex_ascii_sep(b, c)));
+            }
+        }
+    }
     let data = match args.first() {
         Some(Object::MemoryView(mv)) => mv.to_bytes(),
-        _ => bytes_data(args)?,
+        _ => bytes_data(args)?.into_owned(),
     };
     let mut sep_obj = args.get(1).cloned();
     let mut bps_obj = args.get(2).cloned();
@@ -15519,7 +20291,7 @@ fn bytes_hex_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
                 other => {
                     return Err(type_error(format!(
                         "sep must be str or bytes, not {}",
-                        other.type_name()
+                        other.type_name_owned()
                     )))
                 }
             }
@@ -15537,7 +20309,7 @@ fn bytes_hex_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, 
         Some(other) => {
             return Err(type_error(format!(
                 "'{}' object cannot be interpreted as an integer",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -15587,6 +20359,57 @@ fn bytes_fromhex(args: &[Object]) -> Result<Object, RuntimeError> {
     } else {
         Ok(Object::new_bytes(bytes))
     }
+}
+
+/// `b.startswith(affix)` (`endswith` with `prefix` false) of a `bytes` or
+/// `bytearray` receiver and affix, with no window. A leaf half, like
+/// [`file_write_fast`].
+fn bytes_affix_fast(args: &[Object], prefix: bool) -> Option<Result<Object, RuntimeError>> {
+    let [recv, affix] = args else {
+        return None;
+    };
+    let test = |data: &[u8]| {
+        let with = |needle: &[u8]| {
+            if prefix {
+                data.starts_with(needle)
+            } else {
+                data.ends_with(needle)
+            }
+        };
+        match affix {
+            Object::Bytes(n) => Some(with(n)),
+            Object::ByteArray(n) => Some(with(&n.try_borrow().ok()?)),
+            // A tuple of `bytes` (`name.endswith((b".py", b".txt"))`); any
+            // other item leaves it to the full method.
+            Object::Tuple(parts) => {
+                let mut hit = false;
+                for p in parts.iter() {
+                    let Object::Bytes(n) = p else {
+                        return None;
+                    };
+                    if !hit && with(n) {
+                        hit = true;
+                    }
+                }
+                Some(hit)
+            }
+            _ => None,
+        }
+    };
+    let hit = match recv {
+        Object::Bytes(b) => test(b)?,
+        Object::ByteArray(b) => test(&b.try_borrow().ok()?)?,
+        _ => return None,
+    };
+    Some(Ok(Object::Bool(hit)))
+}
+
+fn bytes_startswith_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    bytes_affix_fast(args, true)
+}
+
+fn bytes_endswith_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    bytes_affix_fast(args, false)
 }
 
 fn bytes_startswith(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -15641,11 +20464,17 @@ fn bytes_match_prefix_suffix(
     match target {
         Object::Tuple(parts) => {
             for item in parts.iter() {
+                if let Object::Bytes(n) = item {
+                    if test(n) {
+                        return Ok(true);
+                    }
+                    continue;
+                }
                 let needle = bytes_argview(item).map_err(|_| {
                     type_error(format!(
                         "tuple for {name} must only contain bytes-like objects, \
                          not '{}'",
-                        item.type_name()
+                        item.type_name_owned()
                     ))
                 })?;
                 if test(&needle) {
@@ -15654,11 +20483,12 @@ fn bytes_match_prefix_suffix(
             }
             Ok(false)
         }
+        Object::Bytes(n) => Ok(test(n)),
         _ => {
             let needle = bytes_argview(target).map_err(|_| {
                 type_error(format!(
                     "{name} first arg must be bytes or a tuple of bytes, not {}",
-                    target.type_name()
+                    target.type_name_owned()
                 ))
             })?;
             Ok(test(&needle))
@@ -15708,7 +20538,7 @@ fn bytes_find_in(data: &[u8], sub: &[u8], start: usize, end: usize) -> i64 {
     if sub.is_empty() {
         return start as i64;
     }
-    memchr::memmem::find(hay, sub).map_or(-1, |i| (start + i) as i64)
+    bytes_search(hay, sub).map_or(-1, |i| (start + i) as i64)
 }
 
 /// gh-142560: converting a search argument can run Python code (a user
@@ -15758,6 +20588,11 @@ fn bytes_search_arity(name: &str, args: &[Object]) -> Result<(), RuntimeError> {
 }
 
 fn bytes_find(args: &[Object]) -> Result<Object, RuntimeError> {
+    // `b.find(sub)` of two exact `bytes`: searched where they lie, with
+    // no copy of the needle.
+    if let [Object::Bytes(d), Object::Bytes(sub)] = args {
+        return Ok(Object::Int(bytes_find_in(d, sub, 0, d.len())));
+    }
     bytes_search_arity("find", args)?;
     let sub = bytes_needle_guarded(
         args,
@@ -15788,8 +20623,12 @@ fn bytes_rfind(args: &[Object]) -> Result<Object, RuntimeError> {
         if sub.is_empty() {
             return Ok(Object::Int(end as i64));
         }
-        let last =
-            memchr::memmem::rfind(&data[start..end], &sub).map_or(-1, |i| (start + i) as i64);
+        let hay = &data[start..end];
+        let last = match sub.as_slice() {
+            [b] => memchr::memrchr(*b, hay),
+            _ => bytes_rfind_near_end(hay, &sub),
+        }
+        .map_or(-1, |i| (start + i) as i64);
         Ok(Object::Int(last))
     })
 }
@@ -15826,8 +20665,14 @@ fn bytes_count(args: &[Object]) -> Result<Object, RuntimeError> {
             return Ok(Object::Int((end - start) as i64 + 1));
         }
         // Non-overlapping occurrences, like CPython's `stringlib_count`.
-        let n = memchr::memmem::find_iter(&data[start..end], &sub).count() as i64;
-        Ok(Object::Int(n))
+        // (One byte's are counted a vector at a time, where a match apiece
+        // cost a search: a tar header's `buf.count(NUL)`.)
+        let range = &data[start..end];
+        let n = match *sub {
+            [b] => memchr::memchr_iter(b, range).count(),
+            _ => memchr::memmem::find_iter(range, &sub).count(),
+        };
+        Ok(Object::Int(n as i64))
     })
 }
 
@@ -15846,6 +20691,16 @@ fn bytes_no_args(name: &str, args: &[Object]) -> Result<(), RuntimeError> {
 
 fn bytes_lower(args: &[Object]) -> Result<Object, RuntimeError> {
     bytes_no_args("lower", args)?;
+    // (A short exact `bytes` maps on the stack: one allocation, its own.)
+    if let Some(Object::Bytes(b)) = args.first() {
+        if b.len() <= 64 {
+            let mut buf = [0u8; 64];
+            for (o, x) in buf.iter_mut().zip(b.iter()) {
+                *o = x.to_ascii_lowercase();
+            }
+            return Ok(Object::new_bytes(&buf[..b.len()]));
+        }
+    }
     let out: Vec<u8> = bytes_data(args)?
         .iter()
         .map(|b| b.to_ascii_lowercase())
@@ -15853,8 +20708,96 @@ fn bytes_lower(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(bytes_like_result(args, out))
 }
 
+/// Whether a bytes or bytearray method's operands are plain data: the
+/// receiver, then bytes, bytearrays, ints, bools and `None`. Its body then
+/// reads them in place and runs no code (a buffer exporter's `__buffer__`,
+/// or an `__index__`, could), so a call site may run it as a leaf.
+fn bytes_plain_args(args: &[Object]) -> bool {
+    match args.split_first() {
+        Some((Object::Bytes(_) | Object::ByteArray(_), rest)) => rest.iter().all(|a| {
+            matches!(
+                a,
+                Object::Bytes(_)
+                    | Object::ByteArray(_)
+                    | Object::Int(_)
+                    | Object::Bool(_)
+                    | Object::None
+            )
+        }),
+        _ => false,
+    }
+}
+
+/// Leaf halves of the pure bytes and bytearray methods (see
+/// [`bytes_plain_args`]): the full body over plain operands, `None` for
+/// any other (the full call).
+macro_rules! bytes_leaf_halves {
+    ($($fast:ident => $body:ident),* $(,)?) => {$(
+        pub(crate) fn $fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+            bytes_plain_args(args).then(|| $body(args))
+        }
+    )*};
+}
+
+/// [`bytes_leaf_halves`] for a method that also takes keywords, called
+/// with positional operands only.
+macro_rules! bytes_leaf_halves_kw {
+    ($($fast:ident => $body:ident),* $(,)?) => {$(
+        pub(crate) fn $fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+            bytes_plain_args(args).then(|| $body(args, &[]))
+        }
+    )*};
+}
+
+bytes_leaf_halves! {
+    bytes_upper_fast => bytes_upper,
+    bytes_lower_fast => bytes_lower,
+    bytes_strip_fast => bytes_strip,
+    bytes_lstrip_fast => bytes_lstrip,
+    bytes_rstrip_fast => bytes_rstrip,
+    bytes_count_fast => bytes_count,
+    bytes_rfind_fast => bytes_rfind,
+    bytes_index_fast => bytes_index,
+    bytes_rindex_fast => bytes_rindex,
+    bytes_partition_fast => bytes_partition,
+    bytes_rpartition_fast => bytes_rpartition,
+    bytes_removeprefix_fast => bytes_removeprefix,
+    bytes_removesuffix_fast => bytes_removesuffix,
+    bytes_center_fast => bytes_center,
+    bytes_ljust_fast => bytes_ljust,
+    bytes_rjust_fast => bytes_rjust,
+    bytes_zfill_fast => bytes_zfill,
+    bytes_capitalize_fast => bytes_capitalize,
+    bytes_title_fast => bytes_title,
+    bytes_swapcase_fast => bytes_swapcase,
+    bytes_isalnum_fast => bytes_isalnum,
+    bytes_isalpha_fast => bytes_isalpha,
+    bytes_isdigit_fast => bytes_isdigit,
+    bytes_isspace_fast => bytes_isspace,
+    bytes_islower_fast => bytes_islower,
+    bytes_isupper_fast => bytes_isupper,
+}
+
+bytes_leaf_halves_kw! {
+    bytes_split_fast => bytes_split_kw,
+    bytes_rsplit_fast => bytes_rsplit_kw,
+    bytes_replace_fast => bytes_replace_kw,
+    bytes_splitlines_fast => bytes_splitlines_kw,
+    bytes_expandtabs_fast => bytes_expandtabs,
+}
+
 fn bytes_upper(args: &[Object]) -> Result<Object, RuntimeError> {
     bytes_no_args("upper", args)?;
+    // (A short exact `bytes` maps on the stack: one allocation, its own.)
+    if let Some(Object::Bytes(b)) = args.first() {
+        if b.len() <= 64 {
+            let mut buf = [0u8; 64];
+            for (o, x) in buf.iter_mut().zip(b.iter()) {
+                *o = x.to_ascii_uppercase();
+            }
+            return Ok(Object::new_bytes(&buf[..b.len()]));
+        }
+    }
     let out: Vec<u8> = bytes_data(args)?
         .iter()
         .map(|b| b.to_ascii_uppercase())
@@ -15862,68 +20805,96 @@ fn bytes_upper(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(bytes_like_result(args, out))
 }
 
-fn bytes_strip(args: &[Object]) -> Result<Object, RuntimeError> {
-    let data = bytes_data(args)?;
-    let trim_set: Vec<u8> = match args.get(1) {
-        None | Some(Object::None) => b" \t\n\r\x0b\x0c".to_vec(),
-        Some(other) => bytes_argview(other)?,
-    };
-    let start = data
-        .iter()
-        .position(|b| !trim_set.contains(b))
-        .unwrap_or(data.len());
-    let end = data
-        .iter()
-        .rposition(|b| !trim_set.contains(b))
-        .map_or(start, |i| i + 1);
-    if let Some(same) = bytes_unchanged_self(args, end - start == data.len()) {
-        return Ok(same);
-    }
-    Ok(bytes_like_result(args, data[start..end].to_vec()))
-}
-
-/// CPython's strip-family identity optimization for exact `bytes`:
-/// return *self* when nothing was removed (`test_bigmem` asserts
-/// `b.lstrip() is b`). `bytearray` always copies.
-fn bytes_unchanged_self(args: &[Object], unchanged: bool) -> Option<Object> {
-    if unchanged {
-        if let Some(recv @ Object::Bytes(_)) = args.first() {
-            return Some(recv.clone());
+/// The bytes `bytes.strip` and its kin remove (ASCII whitespace by
+/// default), as a membership table: one lookup a byte, whatever the set's
+/// size (`quote_from_bytes` strips 66 of them).
+fn bytes_strip_set(args: &[Object]) -> Result<[bool; 256], RuntimeError> {
+    let mut table = [false; 256];
+    match args.get(1) {
+        None | Some(Object::None) => {
+            for &b in b" \t\n\r\x0b\x0c" {
+                table[usize::from(b)] = true;
+            }
+        }
+        Some(Object::Bytes(set)) => {
+            for &b in set.iter() {
+                table[usize::from(b)] = true;
+            }
+        }
+        Some(other) => {
+            for b in bytes_argview(other)? {
+                table[usize::from(b)] = true;
+            }
         }
     }
-    None
+    Ok(table)
+}
+
+/// The bounds of what `bytes.strip` and its kin keep of `data`, trimming
+/// the `left` end, the `right` end or both of the bytes `args[1]` names
+/// (ASCII whitespace by default). The default and a set of a few bytes are
+/// tested byte by byte with no table to build.
+fn bytes_strip_bounds(
+    data: &[u8],
+    args: &[Object],
+    left: bool,
+    right: bool,
+) -> Result<(usize, usize), RuntimeError> {
+    #[inline(always)]
+    fn scan(data: &[u8], left: bool, right: bool, strip: impl Fn(u8) -> bool) -> (usize, usize) {
+        let start = if left {
+            data.iter().position(|&b| !strip(b)).unwrap_or(data.len())
+        } else {
+            0
+        };
+        let end = if right {
+            data[start..]
+                .iter()
+                .rposition(|&b| !strip(b))
+                .map_or(start, |i| start + i + 1)
+        } else {
+            data.len()
+        };
+        (start, end)
+    }
+    Ok(match args.get(1) {
+        None | Some(Object::None) => scan(data, left, right, byte_is_pyspace),
+        Some(Object::Bytes(set)) if set.len() <= 4 => scan(data, left, right, |b| set.contains(&b)),
+        _ => {
+            let table = bytes_strip_set(args)?;
+            scan(data, left, right, |b| table[usize::from(b)])
+        }
+    })
+}
+
+/// The `start..end` part of the receiver's `data` as `bytes.strip` and its
+/// kin return it: an exact `bytes` itself when nothing was removed
+/// (CPython's identity optimization, which `test_bigmem` asserts:
+/// `b.lstrip() is b`), else a copy of the receiver's type, made once.
+fn bytes_strip_result(args: &[Object], data: &[u8], start: usize, end: usize) -> Object {
+    match args.first() {
+        Some(recv @ Object::Bytes(_)) if end - start == data.len() => recv.clone(),
+        Some(Object::ByteArray(_)) => Object::new_bytearray(data[start..end].to_vec()),
+        _ => Object::new_bytes(&data[start..end]),
+    }
+}
+
+fn bytes_strip(args: &[Object]) -> Result<Object, RuntimeError> {
+    let data = bytes_data(args)?;
+    let (start, end) = bytes_strip_bounds(&data, args, true, true)?;
+    Ok(bytes_strip_result(args, &data, start, end))
 }
 
 fn bytes_lstrip(args: &[Object]) -> Result<Object, RuntimeError> {
     let data = bytes_data(args)?;
-    let trim_set: Vec<u8> = match args.get(1) {
-        None | Some(Object::None) => b" \t\n\r\x0b\x0c".to_vec(),
-        Some(other) => bytes_argview(other)?,
-    };
-    let start = data
-        .iter()
-        .position(|b| !trim_set.contains(b))
-        .unwrap_or(data.len());
-    if let Some(same) = bytes_unchanged_self(args, start == 0) {
-        return Ok(same);
-    }
-    Ok(bytes_like_result(args, data[start..].to_vec()))
+    let (start, end) = bytes_strip_bounds(&data, args, true, false)?;
+    Ok(bytes_strip_result(args, &data, start, end))
 }
 
 fn bytes_rstrip(args: &[Object]) -> Result<Object, RuntimeError> {
     let data = bytes_data(args)?;
-    let trim_set: Vec<u8> = match args.get(1) {
-        None | Some(Object::None) => b" \t\n\r\x0b\x0c".to_vec(),
-        Some(other) => bytes_argview(other)?,
-    };
-    let end = data
-        .iter()
-        .rposition(|b| !trim_set.contains(b))
-        .map_or(0, |i| i + 1);
-    if let Some(same) = bytes_unchanged_self(args, end == data.len()) {
-        return Ok(same);
-    }
-    Ok(bytes_like_result(args, data[..end].to_vec()))
+    let (start, end) = bytes_strip_bounds(&data, args, false, true)?;
+    Ok(bytes_strip_result(args, &data, start, end))
 }
 
 /// Shared argument parsing for `bytes.split` / `rsplit`:
@@ -15934,17 +20905,13 @@ fn bytes_split_args(
     name: &str,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>, i64), RuntimeError> {
     let data = bytes_data(args)?;
+    split_keywords(name, args, kwargs)?;
     let mut sep_obj = args.get(1).cloned();
     let mut maxsplit_obj = args.get(2).cloned();
     for (k, v) in kwargs {
         match k.as_str() {
             "sep" => sep_obj = Some(v.clone()),
-            "maxsplit" => maxsplit_obj = Some(v.clone()),
-            other => {
-                return Err(type_error(format!(
-                    "{name}() got an unexpected keyword argument '{other}'"
-                )))
-            }
+            _ => maxsplit_obj = Some(v.clone()),
         }
     }
     let sep = match sep_obj {
@@ -15968,10 +20935,88 @@ fn bytes_split_args(
             .as_i64()
             .ok_or_else(|| type_error("integer argument expected"))?,
     };
-    Ok((data, sep, maxsplit))
+    Ok((data.into_owned(), sep, maxsplit))
+}
+
+/// `b.split(sep, limit)` of bytes by non-empty bytes: at most `limit`
+/// cuts, each piece made from its slice once.
+fn bytes_split_bounded(data: &[u8], sep: &[u8], limit: usize) -> Object {
+    let mut parts = Vec::with_capacity(limit.min(16) + 1);
+    let mut start = 0;
+    for_each_match(data, sep, limit, |at| {
+        parts.push(Object::new_bytes(&data[start..at]));
+        start = at + sep.len();
+    });
+    parts.push(Object::new_bytes(&data[start..]));
+    Object::new_list(parts)
+}
+
+/// `b.split()` or `b.split(sep)` of bytes by bytes, no `maxsplit`: each
+/// piece made from its slice once.
+fn bytes_split_plain(data: &[u8], sep: Option<&[u8]>) -> Object {
+    // (The empty and one-byte pieces are the shared objects.)
+    let piece = |p: &[u8]| Object::new_bytes(p);
+    let mut parts = Vec::new();
+    match sep {
+        None => {
+            let mut i = 0;
+            while i < data.len() {
+                while i < data.len() && byte_is_pyspace(data[i]) {
+                    i += 1;
+                }
+                if i >= data.len() {
+                    break;
+                }
+                let start = i;
+                while i < data.len() && !byte_is_pyspace(data[i]) {
+                    i += 1;
+                }
+                parts.push(piece(&data[start..i]));
+            }
+        }
+        // One byte (`b.split(b" ")`): the matches counted in one pass to
+        // size the list, then the pieces cut between them in another.
+        Some(&[b]) => {
+            parts.reserve_exact(memchr::memchr_iter(b, data).count() + 1);
+            let mut start = 0;
+            for at in memchr::memchr_iter(b, data) {
+                parts.push(piece(&data[start..at]));
+                start = at + 1;
+            }
+            parts.push(piece(&data[start..]));
+        }
+        Some(sep) => {
+            let mut start = 0;
+            for_each_match(data, sep, usize::MAX, |at| {
+                parts.push(piece(&data[start..at]));
+                start = at + sep.len();
+            });
+            parts.push(piece(&data[start..]));
+        }
+    }
+    Object::new_list(parts)
 }
 
 fn bytes_split_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+    match (args, kwargs) {
+        ([Object::Bytes(b)], []) | ([Object::Bytes(b), Object::None], []) => {
+            return Ok(bytes_split_plain(b, None));
+        }
+        ([Object::Bytes(b), Object::Bytes(sep)], []) if !sep.is_empty() => {
+            return Ok(bytes_split_plain(b, Some(sep)));
+        }
+        // `b.split(b",", 1)`: a bytes separator and a small int bound.
+        ([Object::Bytes(b), Object::Bytes(sep), Object::Int(n)], [])
+            if !sep.is_empty() && *n >= 0 =>
+        {
+            return Ok(bytes_split_bounded(
+                b,
+                sep,
+                usize::try_from(*n).unwrap_or(usize::MAX),
+            ));
+        }
+        _ => {}
+    }
     let (data, sep, maxsplit) = bytes_split_args(args, kwargs, "split")?;
     let mut parts: Vec<Vec<u8>> = Vec::new();
     match sep {
@@ -15999,17 +21044,11 @@ fn bytes_split_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object
         }
         Some(sep) => {
             let mut start = 0;
-            let mut nsplit = 0i64;
-            while maxsplit < 0 || nsplit < maxsplit {
-                match memchr::memmem::find(&data[start..], &sep) {
-                    Some(rel) => {
-                        parts.push(data[start..start + rel].to_vec());
-                        start += rel + sep.len();
-                        nsplit += 1;
-                    }
-                    None => break,
-                }
-            }
+            let limit = usize::try_from(maxsplit).unwrap_or(usize::MAX);
+            for_each_match(&data, &sep, limit, |at| {
+                parts.push(data[start..at].to_vec());
+                start = at + sep.len();
+            });
             parts.push(data[start..].to_vec());
         }
     }
@@ -16209,7 +21248,61 @@ fn bytes_dunder_rmod(args: &[Object]) -> Result<Object, RuntimeError> {
     }
 }
 
+/// `bytes.join(parts)`'s leaf half: a list or tuple of `bytes` and
+/// `bytearray` parts (see [`bytes_join`]); `None` for anything else.
+fn bytes_join_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    match args {
+        [Object::Bytes(_), Object::List(_) | Object::Tuple(_)] => bytes_join_parts(args).map(Ok),
+        _ => None,
+    }
+}
+
 fn bytes_join(args: &[Object]) -> Result<Object, RuntimeError> {
+    if let Some(r) = bytes_join_parts(args) {
+        return Ok(r);
+    }
+    bytes_join_general(args)
+}
+
+fn bytes_join_parts(args: &[Object]) -> Option<Object> {
+    // `bytes` joining a list or tuple of `bytes`: one allocation of the
+    // exact size, the parts read in place (reading them runs no code).
+    if let Some(Object::Bytes(sep)) = args.first() {
+        // (A `bytearray` part is read in place too.)
+        let join = |items: &[Object]| -> Option<Object> {
+            let mut total = sep.len().checked_mul(items.len().saturating_sub(1))?;
+            for v in items {
+                let len = match v {
+                    Object::Bytes(b) => b.len(),
+                    Object::ByteArray(b) => b.try_borrow().ok()?.len(),
+                    _ => return None,
+                };
+                total = total.checked_add(len)?;
+            }
+            let mut out = Vec::with_capacity(total);
+            for (i, v) in items.iter().enumerate() {
+                if i > 0 {
+                    out.extend_from_slice(sep);
+                }
+                match v {
+                    Object::Bytes(b) => out.extend_from_slice(b),
+                    Object::ByteArray(b) => out.extend_from_slice(&b.try_borrow().ok()?),
+                    _ => return None,
+                }
+            }
+            // (No part changed size: nothing ran between the passes.)
+            (out.len() == total).then(|| Object::new_bytes(out))
+        };
+        return match args.get(1) {
+            Some(Object::List(l)) => l.try_borrow().ok().and_then(|l| join(&l)),
+            Some(Object::Tuple(t)) => join(t),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn bytes_join_general(args: &[Object]) -> Result<Object, RuntimeError> {
     let sep = bytes_data(args)?;
     let it = args
         .get(1)
@@ -16217,15 +21310,15 @@ fn bytes_join(args: &[Object]) -> Result<Object, RuntimeError> {
     // Iterate through the interpreter so user iterables / generators
     // work, not just native containers.
     let items: Vec<Object> = match it {
-        Object::List(l) => l.borrow().clone(),
-        Object::Tuple(t) => t.to_vec(),
+        Object::List(l) => crate::object::cloned_vec(&l.borrow()),
+        Object::Tuple(t) => crate::object::cloned_vec(t),
         other => {
             if let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() {
                 // SAFETY: published by an enclosing VM frame still live on
                 // this thread; the GIL keeps the access exclusive.
                 let interp = unsafe { &mut *ptr };
                 let globals = interp.builtins_dict();
-                interp.collect_iterable(other, &globals)?
+                interp.collect_fast(other, &globals)?
             } else {
                 let mut iter = other.make_iter()?;
                 let mut out = Vec::new();
@@ -16242,7 +21335,7 @@ fn bytes_join(args: &[Object]) -> Result<Object, RuntimeError> {
             type_error(format!(
                 "sequence item {}: expected a bytes-like object, {} found",
                 parts.len(),
-                v.type_name()
+                v.type_name_owned()
             ))
         })?;
         parts.push(part);
@@ -16266,12 +21359,29 @@ fn bytes_join(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn bytes_replace_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+    // One byte for another in an exact `bytes` (`b.replace(b"\\", b"/")`):
+    // a map of its bytes, a short one's on the stack.
+    if let ([Object::Bytes(data), Object::Bytes(from), Object::Bytes(to)], true) =
+        (args, kwargs.is_empty())
+    {
+        if let ([f], [t]) = (&from[..], &to[..]) {
+            let map = |x: &u8| if x == f { *t } else { *x };
+            if data.len() <= 64 {
+                let mut buf = [0u8; 64];
+                for (o, x) in buf.iter_mut().zip(data.iter()) {
+                    *o = map(x);
+                }
+                return Ok(Object::new_bytes(&buf[..data.len()]));
+            }
+            return Ok(Object::new_bytes(data.iter().map(map).collect::<Vec<u8>>()));
+        }
+    }
     let data = bytes_data(args)?;
-    let from = bytes_argview(
+    let from = bytes_argview_cow(
         args.get(1)
             .ok_or_else(|| type_error("replace() expected 2 args"))?,
     )?;
-    let to = bytes_argview(
+    let to = bytes_argview_cow(
         args.get(2)
             .ok_or_else(|| type_error("replace() expected 2 args"))?,
     )?;
@@ -16292,28 +21402,35 @@ fn bytes_replace_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Obje
             .as_i64()
             .ok_or_else(|| type_error("integer argument expected"))?,
     };
-    let mut out = Vec::new();
-    let mut done = 0i64;
-    let mut i = 0;
-    while i < data.len() {
-        let within_budget = max < 0 || done < max;
-        if within_budget && i + from.len() <= data.len() && data[i..i + from.len()] == from[..] {
-            out.extend_from_slice(&to);
-            done += 1;
-            i += from.len().max(1);
-            if from.is_empty() {
-                out.push(data[i - 1]);
+    let out = if from.is_empty() {
+        let mut out = Vec::with_capacity(data.len() + to.len() * (data.len() + 1));
+        let mut done = 0i64;
+        for &c in data.iter() {
+            if max < 0 || done < max {
+                out.extend_from_slice(&to);
+                done += 1;
             }
-        } else {
-            out.push(data[i]);
-            i += 1;
+            out.push(c);
         }
-    }
-    // An empty needle also matches at end-of-string (CPython appends a
-    // final replacement: `b"ab".replace(b"", b"-") == b"-a-b-"`).
-    if from.is_empty() && (max < 0 || done < max) {
-        out.extend_from_slice(&to);
-    }
+        // An empty needle also matches at end-of-string (CPython appends a
+        // final replacement: `b"ab".replace(b"", b"-") == b"-a-b-"`).
+        if max < 0 || done < max {
+            out.extend_from_slice(&to);
+        }
+        out
+    } else {
+        // (The output sized for the common no-growth case.)
+        let mut out = Vec::with_capacity(data.len());
+        let mut last = 0;
+        let limit = usize::try_from(max).unwrap_or(usize::MAX);
+        for_each_match(&data, &from, limit, |at| {
+            out.extend_from_slice(&data[last..at]);
+            out.extend_from_slice(&to);
+            last = at + from.len();
+        });
+        out.extend_from_slice(&data[last..]);
+        out
+    };
     Ok(bytes_like_result(args, out))
 }
 
@@ -16321,11 +21438,51 @@ fn bytes_replace_kw(args: &[Object], kwargs: &[(String, Object)]) -> Result<Obje
 /// equivalent. `table` is `None` (identity) or a bytes-like of length
 /// 256; bytes present in `delete` are dropped first. The receiver's
 /// type (bytes vs bytearray) is preserved.
+/// `bytes.translate(table[, delete])`'s leaf half: a `bytes` or
+/// `bytearray` receiver, a `None` or `bytes` table and a `bytes` deletion
+/// set, for which the body runs no code.
+pub(crate) fn bytes_translate_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    match args {
+        [Object::Bytes(_) | Object::ByteArray(_), Object::None | Object::Bytes(_)]
+        | [Object::Bytes(_) | Object::ByteArray(_), Object::None | Object::Bytes(_), Object::Bytes(_)] => {
+            Some(bytes_translate_kw(args, &[]))
+        }
+        _ => None,
+    }
+}
+
+/// The set of the bytes in `bytes`, a bit each. The last set built is
+/// kept by its bytes (a caller's constant deletion set, as `shlex.quote`'s
+/// `translate(None, delete=safe_chars)` passes on every call).
+fn byte_set(bytes: &[u8]) -> [u64; 4] {
+    thread_local! {
+        static LAST: std::cell::RefCell<(Vec<u8>, [u64; 4])> =
+            const { std::cell::RefCell::new((Vec::new(), [0; 4])) };
+    }
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        if last.0 != bytes {
+            let mut set = [0u64; 4];
+            for &b in bytes {
+                set[usize::from(b >> 6)] |= 1 << (b & 63);
+            }
+            last.0.clear();
+            last.0.extend_from_slice(bytes);
+            last.1 = set;
+        }
+        last.1
+    })
+}
+
 fn bytes_translate_kw(
     args: &[Object],
     kwargs: &[(String, Object)],
 ) -> Result<Object, RuntimeError> {
-    let data = bytes_data(args)?;
+    // (Only a receiver check here: the table and deletion set are read,
+    // which can run code, before the receiver's bytes are.)
+    if !matches!(args.first(), Some(Object::Bytes(_) | Object::ByteArray(_))) {
+        return Err(type_error("expected bytes-like receiver"));
+    }
     let mut delete_obj = args.get(2).cloned();
     for (k, v) in kwargs {
         match k.as_str() {
@@ -16352,20 +21509,38 @@ fn bytes_translate_kw(
             Some(t)
         }
     };
-    let delete = match delete_obj {
-        None => Vec::new(),
-        Some(o) => bytes_argview(&o)?,
-    };
-    let mut out = Vec::with_capacity(data.len());
-    for &b in &data {
-        if delete.contains(&b) {
-            continue;
+    // (The bytes to delete, as a set of their own; `None` for none.)
+    let gone = match &delete_obj {
+        None => None,
+        Some(o) => {
+            let delete = bytes_argview_cow(o)?;
+            (!delete.is_empty()).then(|| byte_set(&delete))
         }
-        out.push(match &table {
-            Some(t) => t[b as usize],
-            None => b,
-        });
-    }
+    };
+    let table: Option<[u8; 256]> = table.map(|t| {
+        let mut a = [0u8; 256];
+        a.copy_from_slice(&t);
+        a
+    });
+    let out: Vec<u8> = with_bytes_data(args, |data| {
+        Ok(match (&table, gone) {
+            // (Nothing deleted: every byte maps to one byte, in one pass.)
+            (Some(t), None) => data.iter().map(|&b| t[b as usize]).collect(),
+            (None, None) => data.to_vec(),
+            (_, Some(gone)) => {
+                let mut out = Vec::with_capacity(data.len());
+                for &b in data.iter() {
+                    if gone[usize::from(b >> 6)] & (1 << (b & 63)) == 0 {
+                        out.push(match &table {
+                            Some(t) => t[b as usize],
+                            None => b,
+                        });
+                    }
+                }
+                out
+            }
+        })
+    })?;
     if matches!(args.first(), Some(Object::ByteArray(_))) {
         Ok(Object::new_bytearray(out))
     } else {
@@ -16403,13 +21578,13 @@ fn bytes_partition(args: &[Object]) -> Result<Object, RuntimeError> {
     if sep.is_empty() {
         return Err(value_error("empty separator"));
     }
-    let (head, mid, tail) = match memchr::memmem::find(&data, &sep) {
+    let (head, mid, tail) = match bytes_search(&data, &sep) {
         Some(i) => (
             data[..i].to_vec(),
             sep.clone(),
             data[i + sep.len()..].to_vec(),
         ),
-        None => (data, Vec::new(), Vec::new()),
+        None => (data.into_owned(), Vec::new(), Vec::new()),
     };
     Ok(Object::new_tuple_array([
         bytes_like_result(args, head),
@@ -16433,7 +21608,7 @@ fn bytes_rpartition(args: &[Object]) -> Result<Object, RuntimeError> {
             sep.clone(),
             data[i + sep.len()..].to_vec(),
         ),
-        None => (Vec::new(), Vec::new(), data),
+        None => (Vec::new(), Vec::new(), data.into_owned()),
     };
     Ok(Object::new_tuple_array([
         bytes_like_result(args, head),
@@ -16457,7 +21632,7 @@ fn bytes_removeprefix(args: &[Object]) -> Result<Object, RuntimeError> {
     let out = if data.starts_with(&prefix) {
         data[prefix.len()..].to_vec()
     } else {
-        data
+        data.into_owned()
     };
     Ok(bytes_like_result(args, out))
 }
@@ -16477,7 +21652,7 @@ fn bytes_removesuffix(args: &[Object]) -> Result<Object, RuntimeError> {
     let out = if !suffix.is_empty() && data.ends_with(&suffix) {
         data[..data.len() - suffix.len()].to_vec()
     } else {
-        data
+        data.into_owned()
     };
     Ok(bytes_like_result(args, out))
 }
@@ -16508,7 +21683,7 @@ fn bytes_expandtabs(args: &[Object], kwargs: &[(String, Object)]) -> Result<Obje
     };
     let mut out = Vec::with_capacity(data.len());
     let mut col: i64 = 0;
-    for &b in &data {
+    for &b in data.iter() {
         match b {
             b'\t' => {
                 if tabsize > 0 {
@@ -16532,7 +21707,10 @@ fn bytes_expandtabs(args: &[Object], kwargs: &[(String, Object)]) -> Result<Obje
 
 /// Shared `center`/`ljust`/`rjust` plumbing: parse `(width,
 /// fillchar=b' ')` where fillchar must be a single byte.
-fn bytes_pad_args(args: &[Object], name: &str) -> Result<(Vec<u8>, i64, u8), RuntimeError> {
+fn bytes_pad_args<'a>(
+    args: &'a [Object],
+    name: &str,
+) -> Result<(std::borrow::Cow<'a, [u8]>, i64, u8), RuntimeError> {
     let data = bytes_data(args)?;
     let width = args
         .get(1)
@@ -16548,7 +21726,7 @@ fn bytes_pad_args(args: &[Object], name: &str) -> Result<(Vec<u8>, i64, u8), Run
                     return Err(type_error(format!(
                         "{name}() argument 2 must be a byte string of length 1, \
                          not '{}'",
-                        o.type_name()
+                        o.type_name_owned()
                     )))
                 }
             }
@@ -16557,11 +21735,20 @@ fn bytes_pad_args(args: &[Object], name: &str) -> Result<(Vec<u8>, i64, u8), Run
     Ok((data, width, fill))
 }
 
+/// A `center`/`ljust`/`rjust`/`zfill` result needing no fill: an exact
+/// `bytes` receiver itself, as CPython returns it, else a copy.
+fn bytes_unpadded(args: &[Object], data: std::borrow::Cow<'_, [u8]>) -> Object {
+    match args.first() {
+        Some(o @ Object::Bytes(_)) => o.clone(),
+        _ => bytes_like_result(args, data.into_owned()),
+    }
+}
+
 fn bytes_center(args: &[Object]) -> Result<Object, RuntimeError> {
     let (data, width, fill) = bytes_pad_args(args, "center")?;
     let len = data.len() as i64;
     if width <= len {
-        return Ok(bytes_like_result(args, data));
+        return Ok(bytes_unpadded(args, data));
     }
     // CPython biases the extra fill to the right except when `width`
     // is odd (`bytes_center` marg computation).
@@ -16576,16 +21763,21 @@ fn bytes_center(args: &[Object]) -> Result<Object, RuntimeError> {
 
 fn bytes_ljust(args: &[Object]) -> Result<Object, RuntimeError> {
     let (data, width, fill) = bytes_pad_args(args, "ljust")?;
-    let mut out = data;
-    while (out.len() as i64) < width {
-        out.push(fill);
+    if width <= data.len() as i64 {
+        return Ok(bytes_unpadded(args, data));
     }
+    let mut out = Vec::with_capacity(width as usize);
+    out.extend_from_slice(&data);
+    out.resize(width as usize, fill);
     Ok(bytes_like_result(args, out))
 }
 
 fn bytes_rjust(args: &[Object]) -> Result<Object, RuntimeError> {
     let (data, width, fill) = bytes_pad_args(args, "rjust")?;
     let len = data.len() as i64;
+    if width <= len {
+        return Ok(bytes_unpadded(args, data));
+    }
     let mut out = Vec::with_capacity(width.max(len) as usize);
     out.extend(std::iter::repeat_n(fill, (width - len).max(0) as usize));
     out.extend_from_slice(&data);
@@ -16600,7 +21792,7 @@ fn bytes_zfill(args: &[Object]) -> Result<Object, RuntimeError> {
         .ok_or_else(|| type_error("zfill() expected integer width"))?;
     let len = data.len() as i64;
     if width <= len {
-        return Ok(bytes_like_result(args, data));
+        return Ok(bytes_unpadded(args, data));
     }
     let pad = (width - len) as usize;
     let mut out = Vec::with_capacity(width as usize);
@@ -16634,7 +21826,7 @@ fn bytes_title(args: &[Object]) -> Result<Object, RuntimeError> {
     let data = bytes_data(args)?;
     let mut out = Vec::with_capacity(data.len());
     let mut prev_alpha = false;
-    for &b in &data {
+    for &b in data.iter() {
         if b.is_ascii_alphabetic() {
             out.push(if prev_alpha {
                 b.to_ascii_lowercase()
@@ -16689,7 +21881,7 @@ fn bytes_istitle(args: &[Object]) -> Result<Object, RuntimeError> {
     let data = bytes_data(args)?;
     let mut cased = false;
     let mut prev_cased = false;
-    for &b in &data {
+    for &b in data.iter() {
         if b.is_ascii_uppercase() {
             if prev_cased {
                 return Ok(Object::Bool(false));
@@ -16753,7 +21945,7 @@ pub(crate) fn bytearray_byte_arg(arg: &Object) -> Result<u8, RuntimeError> {
         }
         other => Err(type_error(format!(
             "'{}' object cannot be interpreted as an integer",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -16871,6 +22063,76 @@ pub(crate) fn bytearray_init(args: &[Object]) -> Result<Object, RuntimeError> {
     bytearray_init_kw(args, &[])
 }
 
+/// `b.append(n)` of a byte value onto a `bytearray` no view exports (a
+/// resize under one, like every other argument, is the full method's).
+pub(crate) fn bytearray_append_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::ByteArray(b), Object::Int(v @ 0..=255)] = args else {
+        return None;
+    };
+    if crate::object::bytearray_is_exported(b) {
+        return None;
+    }
+    // SAFETY: a push that runs no code; the view ends with it (a buffer
+    // borrowed elsewhere declines to the full method).
+    unsafe { b.peek_mut() }?.push(*v as u8);
+    Some(Ok(Object::None))
+}
+
+/// `b.extend(data)` of a `bytes` or another `bytearray` onto a
+/// `bytearray` no view exports.
+pub(crate) fn bytearray_extend_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::ByteArray(b), data] = args else {
+        return None;
+    };
+    if crate::object::bytearray_is_exported(b) {
+        return None;
+    }
+    match data {
+        Object::Bytes(s) => b.try_borrow_mut().ok()?.extend_from_slice(s),
+        Object::ByteArray(s) if !Rc::ptr_eq(s, b) => {
+            let s = s.try_borrow().ok()?;
+            b.try_borrow_mut().ok()?.extend_from_slice(&s);
+        }
+        // A list or tuple of ints in `range(256)`, checked whole first (any
+        // other item is the full method's to convert or refuse).
+        Object::List(_) | Object::Tuple(_) => {
+            let push = |items: &[Object]| -> Option<()> {
+                if !items
+                    .iter()
+                    .all(|v| matches!(v, Object::Int(i) if (0..256).contains(i)))
+                {
+                    return None;
+                }
+                let mut out = b.try_borrow_mut().ok()?;
+                out.extend(items.iter().map(|v| match v {
+                    Object::Int(i) => *i as u8,
+                    _ => 0,
+                }));
+                Some(())
+            };
+            match data {
+                Object::List(l) => push(&l.try_borrow().ok()?)?,
+                Object::Tuple(t) => push(t)?,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    }
+    Some(Ok(Object::None))
+}
+
+/// `b.pop()`: the last byte of a non-empty `bytearray` no view exports.
+pub(crate) fn bytearray_pop_leaf(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::ByteArray(b)] = args else {
+        return None;
+    };
+    if crate::object::bytearray_is_exported(b) {
+        return None;
+    }
+    let byte = b.try_borrow_mut().ok()?.pop()?;
+    Some(Ok(Object::Int(i64::from(byte))))
+}
+
 fn bytearray_append(args: &[Object]) -> Result<Object, RuntimeError> {
     let b = bytearray_self(args)?;
     let value = args
@@ -16935,30 +22197,31 @@ fn bytearray_extend(args: &[Object]) -> Result<Object, RuntimeError> {
         b.borrow_mut().extend_from_slice(&bytes);
         return Ok(Object::None);
     }
-    if let Some(method) = crate::instance_method(other, "__buffer__") {
-        if let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() {
-            // SAFETY: published by an enclosing VM frame still live on this
-            // thread; the GIL keeps the access exclusive.
-            let interp = unsafe { &mut *ptr };
-            let globals = interp.builtins_dict();
-            let view =
-                interp.call_object_with_globals(&method, &[Object::Int(0)], &[], &globals)?;
-            if let Some(bytes) = view.as_bytes_view() {
-                if !bytes.is_empty() {
-                    crate::object::bytearray_check_resizable(&b)?;
-                }
-                b.borrow_mut().extend_from_slice(&bytes);
-                return Ok(Object::None);
-            }
+    if let Some(view) = lent_view(other, 0) {
+        let bytes = view?.to_bytes();
+        if !bytes.is_empty() {
+            crate::object::bytearray_check_resizable(&b)?;
         }
+        b.borrow_mut().extend_from_slice(&bytes);
+        return Ok(Object::None);
+    } else if let Some(bytes) = other.as_bytes_view() {
+        // (An `mmap`'s, which has no Python hook.)
+        if !bytes.is_empty() {
+            crate::object::bytearray_check_resizable(&b)?;
+        }
+        b.borrow_mut().extend_from_slice(&bytes);
+        return Ok(Object::None);
     }
     // General protocol: any iterable of ints (each through `__index__`,
     // as CPython's `bytearray_extend` does via `_getbytevalue`).
     // Generators and user-`__iter__` objects were materialised by the
     // interpreter's dispatch shim before reaching this builtin.
-    let mut it = other
-        .make_iter()
-        .map_err(|_| type_error(format!("can't extend bytearray with {}", other.type_name())))?;
+    let mut it = other.make_iter().map_err(|_| {
+        type_error(format!(
+            "can't extend bytearray with {}",
+            other.type_name_owned()
+        ))
+    })?;
     // Collect first so a mid-iteration error leaves the target
     // unchanged (CPython builds into a fresh buffer too).
     let mut tmp: Vec<u8> = Vec::new();
@@ -17001,7 +22264,7 @@ fn bytearray_resize(args: &[Object]) -> Result<Object, RuntimeError> {
             other => {
                 return Err(type_error(format!(
                     "'{}' object cannot be interpreted as an integer",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         },
@@ -17087,6 +22350,10 @@ pub(crate) fn file_self(args: &[Object]) -> Result<Rc<crate::object::PyFile>, Ru
 /// `ValueError("I/O operation on closed file.")` (`test_io.test_io_after_close`).
 pub(crate) fn file_check_open(f: &Rc<crate::object::PyFile>) -> Result<(), RuntimeError> {
     if *f.closed.borrow() {
+        // (CPython's `StringIO` words it without the period.)
+        if f.io_kind.get() == crate::object::IoKind::StringIO {
+            return Err(value_error("I/O operation on closed file"));
+        }
         return Err(value_error("I/O operation on closed file."));
     }
     Ok(())
@@ -17154,7 +22421,34 @@ pub(crate) fn file_read(args: &[Object]) -> Result<Object, RuntimeError> {
             f.io_kind.get(),
             crate::object::IoKind::Raw | crate::object::IoKind::BytesIO
         );
-        match f.read_bytes_opt(n)? {
+        // A buffered sized read of a disk file: straight into the result's
+        // storage when one read fills it.
+        #[cfg(unix)]
+        let first = match (buffered, n) {
+            (true, Some(want)) => match f.read_sized_shared(want) {
+                Some(r) => match r? {
+                    Ok(full) => return Ok(full),
+                    Err(partial) => Some(Some(partial)),
+                },
+                None => None,
+            },
+            _ => None,
+        };
+        #[cfg(not(unix))]
+        let first = None;
+        // A read to the end of a regular file: sized by its length, into
+        // the result's storage.
+        #[cfg(unix)]
+        if n.is_none() {
+            if let Some(r) = f.read_all_shared() {
+                return r;
+            }
+        }
+        let first = match first {
+            Some(read) => read,
+            None => f.read_bytes_opt(n)?,
+        };
+        match first {
             Some(mut data) => {
                 // A *buffered* size-`n` read keeps issuing raw reads until it
                 // has `n` bytes or hits EOF/would-block — a raw read cut
@@ -17277,22 +22571,15 @@ fn inst_native_bytearray(obj: &Object) -> Option<crate::sync::Rc<RefCell<Vec<u8>
 fn acquire_writable_view(
     obj: &Object,
 ) -> Result<Option<crate::sync::Rc<crate::object::PyMemoryView>>, RuntimeError> {
-    let Some(method) = crate::instance_method(obj, "__buffer__") else {
-        return Ok(None);
-    };
-    let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() else {
-        return Ok(None);
-    };
-    // SAFETY: published by an enclosing VM frame still live on this thread;
-    // the GIL keeps the access exclusive.
-    let interp = unsafe { &mut *ptr };
-    let globals = interp.builtins_dict();
     // `inspect.BufferFlags.WRITABLE` is `0x200`; an exporter that can't
     // satisfy a writable request raises, which propagates as CPython's does.
-    let r = interp.call_object_with_globals(&method, &[Object::Int(0x200)], &[], &globals)?;
-    match r {
-        Object::MemoryView(mv) => Ok(Some(mv)),
-        _ => Ok(None),
+    match lent_view(obj, 0x200) {
+        Some(view) => view.map(Some),
+        // (An `mmap`, or an extension's object, such as an array.)
+        None => Ok(match b_memoryview(std::slice::from_ref(obj)) {
+            Ok(Object::MemoryView(mv)) => Some(mv),
+            _ => None,
+        }),
     }
 }
 
@@ -17326,9 +22613,29 @@ pub(crate) fn file_readinto(args: &[Object]) -> Result<Object, RuntimeError> {
             ));
         }
         let capacity = mv.len.get();
+        let start = mv.start.get();
+        // A buffered file's read of less than half its buffer, through the
+        // read-ahead (the view's storage borrowed only to copy each run).
+        #[cfg(unix)]
+        {
+            let mut at = 0;
+            let served = f.readinto_buffered(capacity, |run| {
+                let took = mv.buffer.with_write(|d| {
+                    let n = run.len().min(capacity - at);
+                    d.get_mut(start + at..start + at + n)?
+                        .copy_from_slice(&run[..n]);
+                    Some(n)
+                });
+                let n = took.flatten().unwrap_or(0);
+                at += n;
+                n
+            });
+            if let Some(n) = served {
+                return Ok(Object::Int(n? as i64));
+            }
+        }
         let bytes = f.read_bytes(Some(capacity))?;
         let n = bytes.len();
-        let start = mv.start.get();
         let wrote = mv
             .buffer
             .with_write(|d| d[start..start + n].copy_from_slice(&bytes));
@@ -17348,7 +22655,7 @@ pub(crate) fn file_readinto(args: &[Object]) -> Result<Object, RuntimeError> {
                 if mv.readonly.get() || !mv.is_c_contiguous() {
                     return Err(type_error(format!(
                         "readinto() argument must be read-write bytes-like object, not {}",
-                        obj.type_name()
+                        obj.type_name_owned()
                     )));
                 }
                 let capacity = mv.len.get();
@@ -17361,7 +22668,7 @@ pub(crate) fn file_readinto(args: &[Object]) -> Result<Object, RuntimeError> {
                 if wrote.is_none() {
                     return Err(type_error(format!(
                         "readinto() argument must be read-write bytes-like object, not {}",
-                        obj.type_name()
+                        obj.type_name_owned()
                     )));
                 }
                 return Ok(Object::Int(n as i64));
@@ -17382,11 +22689,32 @@ pub(crate) fn file_readinto(args: &[Object]) -> Result<Object, RuntimeError> {
         other => {
             return Err(type_error(format!(
                 "readinto() argument must be read-write bytes-like object, not {}",
-                other.map_or("nothing", |o| o.type_name())
+                other.map_or_else(
+                    || "nothing".to_owned(),
+                    crate::object::Object::type_name_owned
+                )
             )))
         }
     };
     let capacity = target.borrow().len();
+    // A buffered file's read of less than half its buffer, through the
+    // read-ahead (the target borrowed only to copy each run).
+    #[cfg(unix)]
+    {
+        let mut at = 0;
+        let served = f.readinto_buffered(capacity, |run| {
+            let Ok(mut dst) = target.try_borrow_mut() else {
+                return 0;
+            };
+            let n = run.len().min(dst.len().saturating_sub(at));
+            dst[at..at + n].copy_from_slice(&run[..n]);
+            at += n;
+            n
+        });
+        if let Some(n) = served {
+            return Ok(Object::Int(n? as i64));
+        }
+    }
     let bytes = f.read_bytes(Some(capacity))?;
     let n = bytes.len();
     target.borrow_mut()[..n].copy_from_slice(&bytes);
@@ -17421,7 +22749,7 @@ pub(crate) fn file_readline(args: &[Object]) -> Result<Object, RuntimeError> {
             Err(_) => {
                 return Err(type_error(format!(
                     "'{}' object cannot be interpreted as an integer",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         },
@@ -17545,6 +22873,10 @@ pub(crate) fn file_readlines(args: &[Object]) -> Result<Object, RuntimeError> {
     Ok(Object::new_list(lines))
 }
 
+/// The smallest write that a `BytesIO` holding nothing else keeps as its
+/// value (see `PyFile::mem_bytes_hold`).
+const HELD_WRITE: usize = 256;
+
 /// `f.write(data)` when the write only appends to a buffer: text or bytes
 /// into a file's buffer that already holds writes, text onto the end of a
 /// `StringIO`, or text to standard output's shared buffer. `None` for
@@ -17559,11 +22891,131 @@ fn file_write_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
             }
             f.stdout_write_pure(s).map(|r| r.map(|()| count()))
         }
-        [Object::File(f), Object::Bytes(b)] => f
-            .write_bytes_pure(b)
-            .then(|| Ok(Object::Int(b.len() as i64))),
+        [Object::File(f), Object::Bytes(b)] => {
+            if !f.write_bytes_pure(b) {
+                if !f.mem_bytes_append(b) {
+                    return None;
+                }
+                // (A whole message in one write, as `multiprocessing` reads
+                // one: what `getvalue()` would copy.)
+                if b.len() >= HELD_WRITE {
+                    f.mem_bytes_hold(b);
+                }
+            }
+            Some(Ok(Object::Int(b.len() as i64)))
+        }
+        // (A buffer's bytes, read in place, into a `BytesIO`: the stream's
+        // own buffer is refused by the append, which can't borrow it.)
+        [Object::File(f), Object::ByteArray(b)] => {
+            let b = b.try_borrow().ok()?;
+            f.mem_bytes_append(&b)
+                .then(|| Ok(Object::Int(b.len() as i64)))
+        }
+        // (A live one-dimensional view of unsigned bytes, likewise; a view
+        // of the stream's own buffer is an export the append refuses.)
+        [Object::File(f), Object::MemoryView(mv)] if !mv.released.get() => {
+            let (start, len) = crate::mv_plain_bytes(mv)?;
+            mv.buffer.with_read(|all| {
+                let data = all.get(start..start.checked_add(len)?)?;
+                f.mem_bytes_append(data)
+                    .then(|| Ok(Object::Int(len as i64)))
+            })
+        }
         _ => None,
     }
+}
+
+/// `f.tell()` of an open `BytesIO`: its position. A leaf half, like
+/// [`file_write_fast`].
+fn file_tell_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::File(f)] = args else {
+        return None;
+    };
+    let p = f.mem_bytes_tell()?;
+    Some(Ok(Object::Int(i64::try_from(p).ok()?)))
+}
+
+/// `f.seek(n)` or `f.seek(n, 0)` of an open `BytesIO`, `n` not negative:
+/// the new position. A leaf half, like [`file_write_fast`].
+fn file_seek_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (f, at) = match args {
+        [Object::File(f), Object::Int(n)] | [Object::File(f), Object::Int(n), Object::Int(0)] => {
+            (f, *n)
+        }
+        _ => return None,
+    };
+    let at_usize = usize::try_from(at).ok()?;
+    f.mem_bytes_seek(at_usize)?;
+    Some(Ok(Object::Int(at)))
+}
+
+/// `BytesIO.getvalue()` or `StringIO.getvalue()` of an open stream: the
+/// contents, as the full method returns them. A leaf half, like
+/// [`file_write_fast`].
+fn file_getvalue_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::File(f)] = args else {
+        return None;
+    };
+    if let Some(v) = f.mem_value_cached() {
+        return Some(Ok(v));
+    }
+    if f.is_closed() {
+        return None;
+    }
+    f.getvalue().map(Ok)
+}
+
+/// `f.read([n])` of an open `BytesIO`: its bytes at the position, copied
+/// once into the result. A leaf half, like [`file_write_fast`].
+fn file_read_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let (f, n) = match args {
+        [Object::File(f)] | [Object::File(f), Object::None] => (f, None),
+        [Object::File(f), Object::Int(n)] => (f, usize::try_from(*n).ok()),
+        _ => return None,
+    };
+    if f.binary {
+        if let Some(v) = f.mem_bytes_read_with(n, |run| (Object::new_bytes(run), run.len())) {
+            return Some(Ok(v));
+        }
+        // (A buffered disk file's read the read-ahead holds whole.)
+        return n.and_then(|n| f.read_ahead_pure(n)).map(Ok);
+    }
+    f.mem_text_read_ascii(n).map(Ok)
+}
+
+/// `f.readinto(b)` of an open `BytesIO` into a `bytearray` no view
+/// exports, or a live, writable, contiguous `memoryview`: the bytes copied
+/// straight from the stream. A leaf half, like [`file_write_fast`].
+fn file_readinto_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::File(f), target] = args else {
+        return None;
+    };
+    // (A `BytesIO`'s bytes where they are; a buffered file's from its
+    // read-ahead when that holds the whole target.)
+    let fill = |dst: &mut [u8]| {
+        let room = dst.len();
+        f.mem_bytes_read_with(Some(room), |run| {
+            dst[..run.len()].copy_from_slice(run);
+            (run.len(), run.len())
+        })
+        .or_else(|| {
+            f.read_ahead_into(room, |run| dst.copy_from_slice(run))
+                .map(|()| room)
+        })
+    };
+    let copied = match target {
+        Object::ByteArray(b) => fill(&mut b.try_borrow_mut().ok()?)?,
+        Object::MemoryView(mv)
+            if !mv.released.get() && !mv.readonly.get() && mv.is_c_contiguous() =>
+        {
+            let (start, room) = (mv.start.get(), mv.len.get());
+            mv.buffer
+                .with_write(|all| fill(all.get_mut(start..start + room)?))
+                .flatten()?
+        }
+        _ => return None,
+    };
+    Some(Ok(Object::Int(copied as i64)))
 }
 
 /// `f.readline()` when a whole line waits in the stream's buffer (see
@@ -17653,6 +23105,9 @@ pub(crate) fn file_write(args: &[Object]) -> Result<Object, RuntimeError> {
             if !f.binary {
                 return Err(type_error("string argument expected, got 'memoryview'"));
             }
+            // (A released view's `ValueError`, a strided one's
+            // `BufferError`, as CPython's `PyBUF_SIMPLE` request raises.)
+            data.check_simple_buffer()?;
             f.write_bytes(&mv.to_bytes())?
         }
         // A `str`/`bytes` subclass instance writes its wrapped native
@@ -17673,7 +23128,7 @@ pub(crate) fn file_write(args: &[Object]) -> Result<Object, RuntimeError> {
             if !f.binary {
                 return Err(type_error(format!(
                     "write() argument must be str, not {}",
-                    other.type_name()
+                    other.type_name_owned()
                 )));
             }
             f.write_bytes(&bytes_argview(other)?)?
@@ -17713,7 +23168,7 @@ pub(crate) fn file_writelines(args: &[Object]) -> Result<Object, RuntimeError> {
             other => {
                 return Err(type_error(format!(
                     "writelines() argument must be a list of strings, not '{}'",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         }
@@ -18095,7 +23550,7 @@ fn mem_dict_slot(receiver: &Object) -> Object {
             if d.is_empty() {
                 Object::None
             } else {
-                Object::Dict(Rc::new(RefCell::new(d.clone())))
+                crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(d.clone()))))
             }
         }
         Object::File(f) => {
@@ -18107,7 +23562,7 @@ fn mem_dict_slot(receiver: &Object) -> Object {
                 for (k, v) in attrs.iter() {
                     d.insert(DictKey(Object::from_str(k.clone())), v.clone());
                 }
-                Object::Dict(Rc::new(RefCell::new(d)))
+                crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(d))))
             }
         }
         _ => Object::None,
@@ -18275,10 +23730,10 @@ pub(crate) fn file_setstate_mem(args: &[Object]) -> Result<Object, RuntimeError>
         let newline = validate_stringio_newline(&items[1])?;
         let pos = pos_from_state(&items[2], "third")?;
         if let FileBackend::MemText { data, pos: tpos } = &mut *f.backend.borrow_mut() {
-            *data = txt;
+            *data = txt.into();
             // The pickled position counts characters; the backend stores a
-            // byte offset (see `memtext_byte_of_char`).
-            *tpos = crate::object::memtext_byte_of_char(data, pos);
+            // byte offset (see `TextBuf::byte_of_char`).
+            *tpos = data.byte_of_char(pos);
         }
         f.set_newline(newline.as_deref());
     } else {
@@ -18290,6 +23745,7 @@ pub(crate) fn file_setstate_mem(args: &[Object]) -> Result<Object, RuntimeError>
         };
         let pos = pos_from_state(&items[1], "second")?;
         if let FileBackend::MemBytes { data, pos: bpos } = &mut *f.backend.borrow_mut() {
+            f.mem_changed();
             *data.borrow_mut() = buf;
             *bpos = pos;
         }
@@ -18394,6 +23850,31 @@ fn memoryview_self(args: &[Object]) -> Result<Rc<crate::object::PyMemoryView>, R
     }
 }
 
+/// `a == b` where one is a memoryview over contiguous unsigned bytes (its
+/// format `B`) and the other one too, or a `bytes` or `bytearray`: the bytes
+/// compared where they lie. `None` for any other view.
+pub(crate) fn plain_view_eq(a: &Object, b: &Object) -> Option<bool> {
+    fn with<R>(o: &Object, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        match o {
+            Object::Bytes(b) => Some(f(b)),
+            Object::ByteArray(b) => Some(f(&b.try_borrow().ok()?)),
+            Object::MemoryView(mv)
+                if !mv.released.get()
+                    && mv.itemsize.get() == 1
+                    && !mv.zero_dim.get()
+                    && mv.shape.borrow().is_empty()
+                    && mv.suboffsets.borrow().is_empty()
+                    && mv.format.borrow().as_str() == "B"
+                    && mv.is_c_contiguous() =>
+            {
+                Some(mv.with_bytes(f))
+            }
+            _ => None,
+        }
+    }
+    with(a, |x| with(b, |y| x == y))?
+}
+
 /// CPython `memory_richcompare` for EQ: `Some(eq)` when both sides expose a
 /// buffer, `None` (→ NotImplemented) when the other side has no buffer or its
 /// `bf_getbuffer` refuses the FULL_RO request (a `_testbuffer.ndarray` built
@@ -18437,7 +23918,9 @@ fn memoryview_tobytes(
 ) -> Result<Object, RuntimeError> {
     let mv = memoryview_self(args)?;
     if mv.released.get() {
-        return Err(value_error("memoryview: released"));
+        return Err(value_error(
+            "operation forbidden on released memoryview object",
+        ));
     }
     // `tobytes(order=None)`: 'C'/None gather row-major, 'F' column-major,
     // 'A' follows the view's own layout ('F' only when Fortran-contiguous).
@@ -18461,7 +23944,7 @@ fn memoryview_tobytes(
         Some(other) => {
             return Err(type_error(format!(
                 "tobytes() argument 'order' must be str or None, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -18471,9 +23954,9 @@ fn memoryview_tobytes(
         _ => false,
     };
     if !fortran {
-        return Ok(Object::Bytes(SharedSlice::from(
-            mv.to_bytes().into_boxed_slice(),
-        )));
+        // (A contiguous view's bytes go straight into the result; a
+        // strided one's are gathered first.)
+        return Ok(Object::Bytes(mv.with_bytes(|b| SharedSlice::from(b))));
     }
     // Fortran gather: first index varies fastest.
     let shape = mv.shape_dims();
@@ -18505,13 +23988,30 @@ fn memoryview_tobytes(
 fn memoryview_tolist(args: &[Object]) -> Result<Object, RuntimeError> {
     let mv = memoryview_self(args)?;
     if mv.released.get() {
-        return Err(value_error("memoryview: released"));
+        return Err(value_error(
+            "operation forbidden on released memoryview object",
+        ));
     }
     // CPython `memoryview.tolist` unpacks elements per the view's format
     // (`'l'` → ints, `'d'` → floats, …), nesting one list per dimension.
     // Non-native / multi-member formats raise NotImplementedError
     // (`adjust_fmt` parity).
+    // (A contiguous one-dimensional view of unsigned bytes: its bytes, as
+    // ints, in one pass.)
+    if mv.itemsize.get() == 1
+        && !mv.zero_dim.get()
+        && mv.shape.borrow().is_empty()
+        && mv.format.borrow().as_str() == "B"
+        && mv.is_c_contiguous()
+    {
+        let items = mv.with_bytes(|run| run.iter().map(|&b| Object::Int(i64::from(b))).collect());
+        return Ok(Object::new_list(items));
+    }
     let shape = mv.shape_dims();
+    // (One dimension, its elements read under one borrow of the buffer.)
+    if shape.len() == 1 {
+        return Ok(Object::new_list(crate::mv_element_objects(&mv)?));
+    }
     let fmt = crate::mv_adjust_fmt(&mv.format.borrow())?;
     // Recurse one dimension per level, accumulating the multi-index;
     // `read_element` resolves each leaf (linear- or suboffset-addressed).
@@ -18648,8 +24148,8 @@ fn memoryview_release(args: &[Object]) -> Result<Object, RuntimeError> {
     let inner = mv.release_inner.borrow_mut().take();
     let exporter = mv.exporter.borrow().clone();
     mv.release();
-    if let Some(inner_obj) = inner {
-        pep688_release_hook(&inner_obj, exporter.as_ref())?;
+    if let Some(inner) = inner.and_then(std::sync::Arc::into_inner) {
+        pep688_release_hook(&inner, exporter.as_ref());
     }
     Ok(Object::None)
 }
@@ -18660,19 +24160,20 @@ fn memoryview_release(args: &[Object]) -> Result<Object, RuntimeError> {
 /// carries a native buffer (a `bytearray` subclass), the C base's
 /// releasebuffer runs afterwards, so the view is dead once the hook returns
 /// (`releasebuffer_maybe_call_super`).
-fn pep688_release_hook(inner: &Object, exporter: Option<&Object>) -> Result<(), RuntimeError> {
+/// An exception that the hook raises is reported, not raised.
+pub(crate) fn pep688_release_hook(inner: &Object, exporter: Option<&Object>) {
     let Some(exp @ Object::Instance(inst)) = exporter else {
-        return Ok(());
+        return;
     };
     let Some(hook) = inst.cls().lookup("__release_buffer__") else {
-        return Ok(());
+        return;
     };
     if matches!(hook, Object::Builtin(_)) {
         // Native releasebuffer (plain bytearray & co): drop the export now.
         if let Object::MemoryView(iv) = inner {
             iv.release();
         }
-        return Ok(());
+        return;
     }
     // Python hook: the passed view is export-restricted (CPython's
     // `_Py_MEMORYVIEW_RESTRICTED` — reads work, new exports raise
@@ -18680,9 +24181,9 @@ fn pep688_release_hook(inner: &Object, exporter: Option<&Object>) -> Result<(), 
     if let Object::MemoryView(iv) = inner {
         iv.restricted.set(true);
     }
-    let ptr = crate::vm_singletons::current_interpreter_ptr().ok_or_else(|| {
-        type_error("__release_buffer__ requires a running interpreter".to_owned())
-    })?;
+    let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() else {
+        return;
+    };
     // SAFETY: published by `publish_interpreter_ptr` from a `&mut
     // Interpreter` still on the call stack; the GIL makes this thread's
     // access exclusive.
@@ -18694,7 +24195,13 @@ fn pep688_release_hook(inner: &Object, exporter: Option<&Object>) -> Result<(), 
             iv.release();
         }
     }
-    res.map(|_| ())
+    if let Err(err) = res {
+        let msg = format!(
+            "Exception ignored in __release_buffer__ of {}",
+            inst.cls().name
+        );
+        interp.write_unraisable_msg(&err, &Object::None, &msg, Some(&msg));
+    }
 }
 
 fn memoryview_cast(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
@@ -18864,7 +24371,7 @@ fn memoryview_cast(args: &[Object], kwargs: &[(String, Object)]) -> Result<Objec
     // `mv` is left untouched, matching CPython's non-mutating `cast`.
     let cast = mv.shallow_clone();
     let zero_dim = dims.is_empty();
-    *cast.format.borrow_mut() = fmt.to_string();
+    *cast.format.borrow_mut() = fmt.clone();
     cast.itemsize.set(itemsize);
     *cast.strides.borrow_mut() = crate::object::c_contiguous_strides(&dims, itemsize);
     *cast.shape.borrow_mut() = dims;
@@ -19023,7 +24530,7 @@ fn reentrant_delitem(args: &[Object]) -> Result<Object, RuntimeError> {
 
 /// `bytearray.__iadd__(other)` — in-place extend with any bytes-like,
 /// returning the receiver (CPython `bytearray_iconcat`).
-fn bytearray_iadd(args: &[Object]) -> Result<Object, RuntimeError> {
+pub(crate) fn bytearray_iadd(args: &[Object]) -> Result<Object, RuntimeError> {
     let recv = args
         .first()
         .cloned()
@@ -19036,21 +24543,23 @@ fn bytearray_iadd(args: &[Object]) -> Result<Object, RuntimeError> {
         Object::Bytes(b) => b.to_vec(),
         // Cloning first makes `b += b` safe (no aliasing borrow).
         Object::ByteArray(b) => b.borrow().clone(),
-        Object::MemoryView(mv) => mv.to_bytes(),
-        _ => {
-            return Err(type_error(format!(
+        _ => other.as_bytes_view().ok_or_else(|| {
+            type_error(format!(
                 "can't concat {} to bytearray",
-                other.type_name()
-            )));
-        }
+                other.type_name_owned()
+            ))
+        })?,
     };
+    if !extra.is_empty() {
+        crate::object::bytearray_check_resizable(&ba)?;
+    }
     ba.borrow_mut().extend_from_slice(&extra);
     Ok(recv)
 }
 
 /// `bytearray.__imul__(n)` — in-place repeat, returning the receiver
 /// (CPython `bytearray_irepeat`).
-fn bytearray_imul(args: &[Object]) -> Result<Object, RuntimeError> {
+pub(crate) fn bytearray_imul(args: &[Object]) -> Result<Object, RuntimeError> {
     let recv = args
         .first()
         .cloned()
@@ -19059,7 +24568,10 @@ fn bytearray_imul(args: &[Object]) -> Result<Object, RuntimeError> {
     let n = args.get(1).and_then(|o| o.as_i64()).ok_or_else(|| {
         type_error(format!(
             "can't multiply sequence by non-int of type '{}'",
-            args.get(1).map_or("NoneType", |o| o.type_name())
+            args.get(1).map_or_else(
+                || "NoneType".to_owned(),
+                crate::object::Object::type_name_owned
+            )
         ))
     })?;
     let mut data = ba.borrow_mut();
@@ -19097,6 +24609,24 @@ fn mappingproxy_delegate(args: &[Object], method: &str) -> Option<Result<Object,
         return None;
     };
     let inner = (**inner).clone();
+    // A wrapped instance whose class answers the name with a native method
+    // (an `OrderedDict`'s `values`, `Signature.parameters.values()`), not
+    // shadowed by the instance and found by the default attribute lookup:
+    // the method's body, called with the mapping first, as the bound
+    // method built for the call would call it.
+    if let Object::Instance(i) = &inner {
+        let cls = i.cls_raw();
+        if crate::Interpreter::default_getattribute(cls) && i.attr_get_str(method).is_none() {
+            if let Some(Object::Builtin(b)) = cls.lookup(method) {
+                if b.binds_instance {
+                    let mut call_args = Vec::with_capacity(args.len());
+                    call_args.push(inner.clone());
+                    call_args.extend_from_slice(&args[1..]);
+                    return Some((b.call)(&call_args));
+                }
+            }
+        }
+    }
     let rest = args[1..].to_vec();
     Some((|| {
         let interp = reentrant_interp()?;
@@ -19261,7 +24791,7 @@ pub(crate) fn namespace_reduce(args: &[Object]) -> Result<Object, RuntimeError> 
         .first()
         .ok_or_else(|| type_error("__reduce__() missing self"))?;
     let d = ns_dict_of(recv)
-        .ok_or_else(|| type_error(format!("cannot pickle '{}' object", recv.type_name())))?;
+        .ok_or_else(|| type_error(format!("cannot pickle '{}' object", recv.type_name_owned())))?;
     // A fresh dict object, not the live `ns_dict` Rc: the namespace and
     // its dict would otherwise share one object id, and pickle's memo
     // would resolve the state back to the namespace itself.
@@ -19273,7 +24803,7 @@ pub(crate) fn namespace_reduce(args: &[Object]) -> Result<Object, RuntimeError> 
     Ok(Object::new_tuple_array([
         ns_class_of(recv),
         Object::new_tuple_array([]),
-        Object::Dict(Rc::new(RefCell::new(snapshot))),
+        crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(snapshot)))),
     ]))
 }
 
@@ -19294,7 +24824,7 @@ pub(crate) fn namespace_replace(
     let self_dict = ns_dict_of(recv).ok_or_else(|| {
         type_error(format!(
             "descriptor '__replace__' requires a 'types.SimpleNamespace' object but received a '{}'",
-            recv.type_name()
+            recv.type_name_owned()
         ))
     })?;
     let cls = ns_class_of(recv);
@@ -19326,7 +24856,7 @@ pub(crate) fn namespace_replace(
         return Err(type_error(format!(
             "expect types.SimpleNamespace type, but {}() returned '{}' object",
             cls_name,
-            new.type_name()
+            new.type_name_owned()
         )));
     };
     let entries: Vec<(DictKey, Object)> = self_dict
@@ -19397,11 +24927,49 @@ pub(crate) fn install_mappingproxy_methods(ty: &Rc<crate::types::TypeObject>) {
             BuiltinFn {
                 name: "__class_getitem__",
                 binds_instance: false,
-                call: Box::new(class_getitem),
+                call: crate::plain_args::call("__class_getitem__", class_getitem),
                 call_kw: None,
             },
         )))),
     );
+}
+
+/// [`view_isdisjoint`]'s leaf half: a dict's keys view against a list, a
+/// tuple or a set of keys that hash and compare natively.
+fn view_isdisjoint_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::DictView(v), other] = args else {
+        return None;
+    };
+    if v.kind != crate::object::DictViewKind::Keys {
+        return None;
+    }
+    let d = v.dict.try_borrow().ok()?;
+    let apart = |xs: &mut dyn Iterator<Item = &Object>| -> Option<bool> {
+        for x in xs {
+            let probe = crate::object::LeafProbe::new(x)?;
+            if d.get(&probe).is_some() {
+                return Some(false);
+            }
+            if !probe.miss_is_exact() {
+                return None;
+            }
+        }
+        Some(true)
+    };
+    let r = match other {
+        Object::List(l) => apart(&mut l.try_borrow().ok()?.iter()),
+        Object::Tuple(t) => apart(&mut t.iter()),
+        Object::Set(s) => {
+            let s = s.try_borrow().ok()?;
+            // (Of a longer set, its table is the one to look in.)
+            if s.len() > d.len() {
+                return None;
+            }
+            apart(&mut s.iter().map(|k| &k.0))
+        }
+        _ => return None,
+    };
+    r.map(|apart| Ok(Object::Bool(apart)))
 }
 
 fn view_isdisjoint(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -19409,20 +24977,49 @@ fn view_isdisjoint(args: &[Object]) -> Result<Object, RuntimeError> {
         .get(1)
         .cloned()
         .ok_or_else(|| type_error("isdisjoint() expected an argument"))?;
-    let mut other_iter = other.make_iter()?;
-    // `DictKey` is hashable like CPython's dict keys; the inner Rcs are
-    // borrowed read-only during hashing, so the mutable-key-type lint
-    // doesn't apply.
-    #[allow(clippy::mutable_key_type)]
-    let mut other_set = std::collections::HashSet::new();
-    while let Some(v) = other_iter.next_value() {
-        other_set.insert(crate::object::DictKey(v));
+    // A keys view against a view or a set: on their tables.
+    if let Some(r) = crate::keys_disjoint(&args[0], &other) {
+        return Ok(Object::Bool(r));
     }
-    let mut self_iter = args[0].make_iter()?;
-    while let Some(v) = self_iter.next_value() {
-        if other_set.contains(&crate::object::DictKey(v)) {
-            return Ok(Object::Bool(false));
+    // Each item of the other is looked up in the dictionary; of the view's
+    // own in the other where that's a longer set or view.
+    let Object::DictView(v) = &args[0] else {
+        return Err(type_error("isdisjoint() expected a dictionary view"));
+    };
+    let items = v.kind == crate::object::DictViewKind::Items;
+    let n = v.dict.borrow().len();
+    if let Object::DictView(o) = &other {
+        if o.kind != crate::object::DictViewKind::Values
+            && o.dict.borrow().len() > n
+            && !Rc::ptr_eq(&o.dict, &v.dict)
+        {
+            return view_isdisjoint(&[other.clone(), args[0].clone()]);
         }
     }
-    Ok(Object::Bool(true))
+    let mut apart = true;
+    if set_len(&other).is_some_and(|m| m > n) {
+        each_operand_item(&args[0], |x| {
+            apart = !set_holds(&other, x)?;
+            Ok(apart)
+        })?;
+        return Ok(Object::Bool(apart));
+    }
+    each_operand_item(&other, |x| {
+        let (key, value) = match x {
+            _ if !items => (x, None),
+            Object::Tuple(t) if t.len() == 2 => (&t[0], Some(&t[1])),
+            _ => return Ok(true),
+        };
+        ensure_dict_key(key)?;
+        apart = match (dict_lookup(&v.dict, key)?, value) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(own), Some(value)) => {
+                !(own.is_same(value)
+                    || crate::object::key_cmp_scope(|| DictKey(own) == DictKey(value.clone()))?)
+            }
+        };
+        Ok(apart)
+    })?;
+    Ok(Object::Bool(apart))
 }

@@ -16,6 +16,7 @@
 
 import sys
 import _sre
+from _operator import index as _index
 from types import GenericAlias as _GenericAlias
 from types import MappingProxyType as _MappingProxy
 from . import _parser
@@ -64,8 +65,11 @@ def _subject_len(string):
         n = len(string)
         _len_cache = (string, n)
         return n
-    try:
+    if isinstance(string, (str, bytes, bytearray)):
         return len(string)
+    try:
+        # (Any other buffer by its bytes, not its items.)
+        return memoryview(string).nbytes
     except TypeError:
         # CPython `_sre` wording (test_re test_bug_40736).
         raise TypeError(
@@ -80,6 +84,11 @@ def _plain_slice(string, s, e):
     subclass) yields plain `bytes` — h11 parses headers out of a
     `bytearray` receive buffer and asserts the groups are `bytes`.
     """
+    if not isinstance(string, (str, bytes, bytearray)):
+        view = memoryview(string)
+        if view.format != "B" or view.ndim != 1:
+            view = view.cast("B")
+        return bytes(view[s:e])
     piece = string[s:e]
     t = type(piece)
     if t is str or t is bytes:
@@ -90,6 +99,10 @@ def _plain_slice(string, s, e):
 
 
 def _clamp_span(string, pos, endpos):
+    if pos is not None and type(pos) is not int:
+        pos = _index(pos)
+    if endpos is not None and type(endpos) is not int:
+        endpos = _index(endpos)
     if pos is not None and not -_MAXSIZE - 1 <= pos <= _MAXSIZE:
         raise OverflowError("Python int too large to convert to C ssize_t")
     if endpos is not None and not -_MAXSIZE - 1 <= endpos <= _MAXSIZE:
@@ -240,6 +253,8 @@ class Pattern:
         return self._subx(repl, string, count)
 
     def _subx(self, repl, string, count):
+        if type(count) is not int:
+            count = _index(count)
         # CPython substitutes nothing for a negative count.
         if count < 0:
             count = 0
@@ -287,6 +302,8 @@ class Pattern:
         return empty.join(out), n
 
     def split(self, string, maxsplit=0):
+        if type(maxsplit) is not int:
+            maxsplit = _index(maxsplit)
         if maxsplit < 0:
             return [string]
         g = self.groups
@@ -460,7 +477,9 @@ class Match:
             return None
 
     def expand(self, template):
-        return _expand_template(_parse_template(self.re, template), self)
+        # (The parsed template by the cache `sub` keeps, as CPython's
+        # `expand` goes through `re._compile_template`.)
+        return _expand_template(_compile_template(self.re, template), self)
 
     def __copy__(self):
         return self
@@ -543,10 +562,6 @@ def _is_literal(repl):
         return b'\\' not in memoryview(repl).tobytes()
     except TypeError:
         return False
-
-
-def _parse_template(pattern, repl):
-    return _parser.parse_template(repl, pattern)
 
 
 def _compile_template(pattern, repl):

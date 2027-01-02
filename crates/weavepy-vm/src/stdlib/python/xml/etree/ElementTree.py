@@ -1530,6 +1530,11 @@ class TreeBuilder:
         return elem
 
 
+# Makes the handlers of start and end events natively, once installed (see
+# the end of this module).
+_event_handler = None
+
+
 # also see ElementTree and TreeBuilder
 class XMLParser:
     """Element structure builder for XML source data based on the expat parser.
@@ -1598,11 +1603,19 @@ class XMLParser:
         for event_name in events_to_report:
             if event_name == "start":
                 parser.ordered_attributes = 1
+                if _event_handler is not None:
+                    parser.StartElementHandler = _event_handler(
+                        event_name, append, self._start)
+                    continue
                 def handler(tag, attrib_in, event=event_name, append=append,
                             start=self._start):
                     append((event, start(tag, attrib_in)))
                 parser.StartElementHandler = handler
             elif event_name == "end":
+                if _event_handler is not None:
+                    parser.EndElementHandler = _event_handler(
+                        event_name, append, self._end)
+                    continue
                 def handler(tag, event=event_name, append=append,
                             end=self._end):
                     append((event, end(tag)))

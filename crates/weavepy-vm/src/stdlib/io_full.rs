@@ -130,7 +130,7 @@ pub fn build(cache: &ModuleCache) -> Rc<PyModule> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "text_encoding",
                 binds_instance: false,
-                call: Box::new(crate::stdlib::io::io_text_encoding),
+                call: crate::plain_args::call("text_encoding", crate::stdlib::io::io_text_encoding),
                 call_kw: None,
             })),
         );
@@ -139,8 +139,8 @@ pub fn build(cache: &ModuleCache) -> Rc<PyModule> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "open",
                 binds_instance: false,
-                call: Box::new(io_open),
-                call_kw: Some(Box::new(io_open_kw)),
+                call: crate::plain_args::call("open", io_open),
+                call_kw: Some(crate::plain_args::call_kw("open", io_open_kw)),
             })),
         );
         d.insert(
@@ -148,8 +148,8 @@ pub fn build(cache: &ModuleCache) -> Rc<PyModule> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "open_code",
                 binds_instance: false,
-                call: Box::new(io_open_code),
-                call_kw: Some(Box::new(io_open_code_kw)),
+                call: crate::plain_args::call("open_code", io_open_code),
+                call_kw: Some(crate::plain_args::call_kw("open_code", io_open_code_kw)),
             })),
         );
     }
@@ -175,7 +175,7 @@ fn install_closed_getset(ty: &Rc<TypeObject>) {
         Object::Builtin(Rc::new(BuiltinFn {
             name: "closed",
             binds_instance: true,
-            call: Box::new(closed_get),
+            call: crate::plain_args::call("closed", closed_get),
             call_kw: None,
         })),
         Object::None,
@@ -227,7 +227,7 @@ fn make_protocol(name: &'static str, bases: Vec<Rc<TypeObject>>) -> Rc<TypeObjec
             Object::Builtin(Rc::new(BuiltinFn {
                 name: stub_name,
                 binds_instance: true,
-                call: Box::new(stub_method),
+                call: crate::plain_args::call(stub_name, stub_method),
                 call_kw: None,
             })),
         );
@@ -314,7 +314,7 @@ pub(crate) fn io_open_kw(
             Some(other) => {
                 return Err(type_error(format!(
                     "open() argument 'mode' must be str, not {}",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         };
@@ -365,7 +365,11 @@ fn open_flags_for_mode(mode: &str) -> i64 {
 
 /// Adopt an already-open OS file descriptor (e.g. produced by an `opener`
 /// callback or `os.open`) into a `PyFile`.
-fn file_from_fd(fd_obj: &Object, mode: &str, name: String) -> Result<Object, RuntimeError> {
+pub(crate) fn file_from_fd(
+    fd_obj: &Object,
+    mode: &str,
+    name: String,
+) -> Result<Object, RuntimeError> {
     let fd = match fd_obj {
         Object::Int(n) => *n,
         _ => return Err(type_error("opener returned a non-integer file descriptor")),
@@ -401,7 +405,7 @@ fn file_from_fd(fd_obj: &Object, mode: &str, name: String) -> Result<Object, Run
         let f = unsafe { std::fs::File::from_raw_fd(fd) };
         let from_bare_fd = name.is_empty();
         let display = if from_bare_fd { fd.to_string() } else { name };
-        let pyfile = PyFile::new(display, mode, FileBackend::Disk(f));
+        let pyfile = PyFile::new(display, mode.to_string(), FileBackend::Disk(f));
         // A file opened over a bare integer descriptor reports the fd *as an
         // int* for `f.name` (CPython's `FileIO.name` is the original argument):
         // `open(fd, ...).name == fd` (`test_io.test_attributes`). A path-opened
@@ -426,7 +430,7 @@ fn file_from_fd(fd_obj: &Object, mode: &str, name: String) -> Result<Object, Run
             .map_err(|e| crate::error::io_error_to_py(&e))?;
         let from_bare_fd = name.is_empty();
         let display = if from_bare_fd { fd.to_string() } else { name };
-        let pyfile = PyFile::new(display, mode, FileBackend::Disk(f));
+        let pyfile = PyFile::new(display, mode.to_string(), FileBackend::Disk(f));
         if from_bare_fd {
             pyfile.name_is_fd.set(true);
         }
@@ -519,6 +523,12 @@ pub(crate) fn validate_text_encoding(encoding: &str) -> Result<(), RuntimeError>
     };
     // SAFETY: published by the enclosing VM frame on this thread.
     let interp = unsafe { &mut *ptr };
+    // A name the registry already resolved answers from its memo, as
+    // CPython's C lookup answers from `codec_search_cache` without a
+    // Python call.
+    if memo_is_text_encoding(interp, encoding) == Some(true) {
+        return Ok(());
+    }
     // Be tolerant of early bootstrap: if `codecs` isn't importable yet (or has
     // no `lookup`), skip validation rather than wedge interpreter start-up.
     // Only the codec lookup itself — which raises `LookupError` for an unknown
@@ -543,6 +553,57 @@ pub(crate) fn validate_text_encoding(encoding: &str) -> Result<(), RuntimeError>
         }
     }
     Ok(())
+}
+
+/// Whether `encoding` names a text codec, read from the frozen `codecs`
+/// module's `_LOOKUP_MEMO` (the `CodecInfo` an earlier `lookup` of this
+/// exact spelling returned) without calling Python. `None` when there is
+/// no answer in place: the module isn't loaded, a user codec is
+/// registered (those are read fresh), the name was never looked up, or
+/// the flag isn't a plain instance attribute.
+fn memo_is_text_encoding(interp: &crate::Interpreter, encoding: &str) -> Option<bool> {
+    let Some(Object::Module(m)) = interp.module_cache().get("codecs") else {
+        return None;
+    };
+    let memo = {
+        let d = m.dict.try_borrow().ok()?;
+        match d.get(&crate::object::StrKey("_USER_CODECS")) {
+            Some(Object::Dict(u)) if u.try_borrow().ok()?.is_empty() => {}
+            _ => return None,
+        }
+        match d.get(&crate::object::StrKey("_LOOKUP_MEMO")) {
+            Some(Object::Dict(memo)) => memo.clone(),
+            _ => return None,
+        }
+    };
+    let info = memo
+        .try_borrow()
+        .ok()?
+        .get(&crate::object::StrKey(encoding))
+        .cloned()?;
+    let Object::Instance(inst) = &info else {
+        return None;
+    };
+    // `getattr(info, "_is_text_encoding")` without running code: plain
+    // attribute lookup, a bool on the class (no descriptor to call), the
+    // instance's own bool first.
+    let cls = inst.cls_raw();
+    if !cls
+        .dunder(crate::types::Dunder::GetAttribute)
+        .object_owner()
+    {
+        return None;
+    }
+    let on_class = match cls.lookup("_is_text_encoding") {
+        Some(Object::Bool(b)) => Some(b),
+        Some(_) => return None,
+        None => None,
+    };
+    match inst.attr_get_str("_is_text_encoding") {
+        Some(Object::Bool(b)) => Some(b),
+        Some(_) => None,
+        None => on_class,
+    }
 }
 
 /// PEP 597: emit `EncodingWarning` when `open()` opens a *text* stream with no
@@ -649,7 +710,7 @@ fn coerce_open_path(obj: &Object) -> Result<String, RuntimeError> {
         other => {
             return Err(type_error(format!(
                 "expected str, bytes or os.PathLike object, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -718,7 +779,7 @@ pub(crate) fn io_open(args: &[Object]) -> Result<Object, RuntimeError> {
             Some(other) => {
                 return Err(type_error(format!(
                     "open() argument 'mode' must be str, not {}",
-                    other.type_name()
+                    other.type_name_owned()
                 )))
             }
         };
@@ -752,7 +813,7 @@ pub(crate) fn io_open(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "open() argument 'mode' must be str, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };

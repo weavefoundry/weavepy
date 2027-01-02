@@ -5,8 +5,7 @@
 //! numpy is mostly hand-written C, but `numpy.random` is itself
 //! Cython-generated (`_generator`, `_mt19937`, `bit_generator`, …), and
 //! pandas is ~70% Cython. They lean on a further cluster of leaves —
-//! the single-threaded lock API (`PyThread_allocate_lock` &co), a handful
-//! of `PyUnicode_*` builders, the in-place number ops, list-slice
+//! a handful of `PyUnicode_*` builders, the in-place number ops, list-slice
 //! assignment, the static-/class-method constructors, and a few data
 //! symbols (`PyWrapperDescr_Type`, `_PyByteArray_empty_string`).
 //!
@@ -18,72 +17,27 @@
 
 #![allow(clippy::missing_safety_doc)]
 
-use core::ffi::{c_char, c_int, c_longlong, c_void};
+use core::ffi::{c_char, c_int, c_void};
 use std::ptr;
 
 use weavepy_vm::object::Object;
 
+use crate::addrmap::AddrMap;
 use crate::object::{PyObject, PySsizeT};
 use crate::types::PyTypeObject;
-
-// ---------------------------------------------------------------------------
-// The single-threaded lock API
-// ---------------------------------------------------------------------------
-//
-// Cython's generated module-exec allocates locks (e.g. for the cached
-// `__pyx_*` globals and, in numpy.random, the bit-generator guard).
-// WeavePy runs one interpreter thread under a single GIL, so a lock is a
-// non-NULL opaque handle whose acquire always succeeds and whose release
-// is a no-op — exactly the value CPython's lock returns to an uncontended
-// single thread. The handle is a leaked one-byte allocation so each lock
-// has a distinct, non-NULL identity (Cython NULL-checks the handle).
-
-/// CPython's `PyLockStatus`: `PY_LOCK_FAILURE = 0`, `PY_LOCK_ACQUIRED = 1`,
-/// `PY_LOCK_INTR = 2`.
-const PY_LOCK_ACQUIRED: c_int = 1;
-
-#[no_mangle]
-pub extern "C" fn PyThread_allocate_lock() -> *mut c_void {
-    Box::into_raw(Box::new(0u8)) as *mut c_void
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn PyThread_free_lock(lock: *mut c_void) {
-    if !lock.is_null() {
-        unsafe { drop(Box::from_raw(lock as *mut u8)) };
-    }
-}
-
-/// `PyThread_acquire_lock(lock, waitflag)` — 1 on success, 0 on failure.
-/// Uncontended single thread: always succeeds.
-#[no_mangle]
-pub extern "C" fn PyThread_acquire_lock(_lock: *mut c_void, _waitflag: c_int) -> c_int {
-    1
-}
-
-#[no_mangle]
-pub extern "C" fn PyThread_acquire_lock_timed(
-    _lock: *mut c_void,
-    _microseconds: c_longlong,
-    _intr_flag: c_int,
-) -> c_int {
-    PY_LOCK_ACQUIRED
-}
-
-#[no_mangle]
-pub extern "C" fn PyThread_release_lock(_lock: *mut c_void) {}
 
 // ---------------------------------------------------------------------------
 // Thread state / module state
 // ---------------------------------------------------------------------------
 
 /// `PyThreadState_GetFrame(tstate)` — the current frame (new ref) or NULL.
-/// WeavePy executes Python on the Rust stack and exposes no C-level
-/// `PyFrameObject` for the running frame, so report "no frame" (CPython
-/// permits NULL). Cython uses it only for traceback/line bookkeeping.
+/// (Of the calling thread, which is the only one that `tstate` can be.)
 #[no_mangle]
 pub extern "C" fn PyThreadState_GetFrame(_tstate: *mut c_void) -> *mut PyObject {
-    ptr::null_mut()
+    let frame = crate::interp::with_interp_mut(|vm| vm.capi_current_py_frame()).flatten();
+    frame.map_or(ptr::null_mut(), |f| {
+        crate::object::into_owned(weavepy_vm::object::Object::Frame(f))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -109,21 +63,33 @@ pub extern "C" fn PyThreadState_GetFrame(_tstate: *mut c_void) -> *mut PyObject 
 // `threading.Thread` — pandas' ujson encoder does both at run time — so a
 // per-thread registry would hand workers NULL state and re-run the
 // registration.
-static MODULE_STATE: std::sync::Mutex<Option<std::collections::HashMap<usize, Box<[u8]>>>> =
-    std::sync::Mutex::new(None);
+static MODULE_STATE: AddrMap = AddrMap::new();
 /// `PyState_FindModule` index: `PyModuleDef*` → a stable immortal C box
 /// for the module created from that def. CPython keys its
 /// `interp->modules_by_index` by `def->m_base.m_index`; the def pointer is
 /// the equivalent stable per-extension singleton and avoids mutating the
 /// caller's def. See [`register_find_module`] / [`PyState_FindModule`].
-static FIND_MODULE: std::sync::Mutex<Option<std::collections::HashMap<usize, usize>>> =
-    std::sync::Mutex::new(None);
+static FIND_MODULE: AddrMap = AddrMap::new();
 
 /// The native-identity key for a module's C pointer, or `None` if `module`
 /// does not resolve to a WeavePy `Object::Module`.
-fn module_state_key(module: *mut PyObject) -> Option<usize> {
+#[inline]
+pub(crate) fn module_state_key(module: *mut PyObject) -> Option<usize> {
     if module.is_null() {
         return None;
+    }
+    if crate::object::is_weavepy_owned(module)
+        && ptr::eq(
+            unsafe { (*module).ob_type },
+            crate::types::PyModule_Type.as_ptr(),
+        )
+    {
+        // SAFETY: a module is one of the values that have an ordinary box,
+        // which has no prefix.
+        let bx = unsafe { &*module.cast::<crate::object::PyObjectBox>() };
+        if let Object::Module(rc) = &bx.payload.obj {
+            return Some(weavepy_vm::sync::Rc::as_ptr(rc) as usize);
+        }
     }
     match unsafe { crate::object::clone_object(module) } {
         Object::Module(rc) => Some(weavepy_vm::sync::Rc::as_ptr(&rc) as usize),
@@ -140,34 +106,18 @@ pub(crate) fn ensure_module_state(key: usize, size: usize) -> *mut c_void {
     if size == 0 {
         return ptr::null_mut();
     }
-    MODULE_STATE
-        .lock()
-        .ok()
-        .map(|mut g| {
-            let buf = g
-                .get_or_insert_with(std::collections::HashMap::new)
-                .entry(key)
-                .or_insert_with(|| vec![0u8; size].into_boxed_slice());
-            buf.as_mut_ptr() as *mut c_void
-        })
-        .unwrap_or(ptr::null_mut())
+    MODULE_STATE.get_or_insert(key, || {
+        Box::leak(vec![0u8; size].into_boxed_slice()).as_mut_ptr() as usize
+    }) as *mut c_void
 }
 
 /// `PyModule_GetState(module)` — the `m_size` state buffer allocated at module
 /// creation (see [`ensure_module_state`]), or NULL for a stateless module.
 #[no_mangle]
 pub extern "C" fn PyModule_GetState(module: *mut PyObject) -> *mut c_void {
-    let Some(key) = module_state_key(module) else {
-        return ptr::null_mut();
-    };
-    MODULE_STATE
-        .lock()
-        .ok()
-        .and_then(|mut g| {
-            g.as_mut()
-                .and_then(|m| m.get_mut(&key).map(|buf| buf.as_mut_ptr() as *mut c_void))
-        })
-        .unwrap_or(ptr::null_mut())
+    module_state_key(module)
+        .and_then(|key| MODULE_STATE.get(key))
+        .map_or(ptr::null_mut(), |at| at as *mut c_void)
 }
 
 /// Register the module created from single-phase `def` so a later
@@ -188,10 +138,7 @@ pub(crate) fn register_find_module(def: *mut c_void, module: Object) {
         return;
     }
     let key = def as usize;
-    if FIND_MODULE
-        .lock()
-        .is_ok_and(|g| g.as_ref().is_some_and(|m| m.contains_key(&key)))
-    {
+    if FIND_MODULE.get(key).is_some() {
         return;
     }
     let boxed = crate::object::into_owned(module);
@@ -202,10 +149,7 @@ pub(crate) fn register_find_module(def: *mut c_void, module: Object) {
     unsafe {
         (*boxed).ob_refcnt = crate::object::IMMORTAL_REFCNT;
     }
-    if let Ok(mut g) = FIND_MODULE.lock() {
-        g.get_or_insert_with(std::collections::HashMap::new)
-            .insert(key, boxed as usize);
-    }
+    FIND_MODULE.get_or_insert(key, || boxed as usize);
 }
 
 /// Drop the `PyState_FindModule` registration for `def`
@@ -215,11 +159,7 @@ pub(crate) fn unregister_find_module(def: *mut c_void) {
     if def.is_null() {
         return;
     }
-    if let Ok(mut g) = FIND_MODULE.lock() {
-        if let Some(m) = g.as_mut() {
-            m.remove(&(def as usize));
-        }
-    }
+    FIND_MODULE.remove(def as usize);
 }
 
 /// `PyState_FindModule(def)` — the module previously created from `def`
@@ -233,13 +173,8 @@ pub extern "C" fn PyState_FindModule(def: *mut c_void) -> *mut PyObject {
         return ptr::null_mut();
     }
     FIND_MODULE
-        .lock()
-        .ok()
-        .and_then(|g| {
-            g.as_ref()
-                .and_then(|m| m.get(&(def as usize)).map(|&p| p as *mut PyObject))
-        })
-        .unwrap_or(ptr::null_mut())
+        .get(def as usize)
+        .map_or(ptr::null_mut(), |m| m as *mut PyObject)
 }
 
 // ---------------------------------------------------------------------------
@@ -260,10 +195,13 @@ pub unsafe extern "C" fn PyList_SetSlice(
         crate::errors::set_type_error("PyList_SetSlice: list is NULL");
         return -1;
     }
-    let rc = match unsafe { crate::object::clone_object(list) } {
+    if let Some(done) = unsafe { crate::seqs::splice(list, low, high, itemlist) } {
+        return done;
+    }
+    let rc = match unsafe { crate::object::clone_object_value(list) } {
         Object::List(rc) => rc,
         _ => {
-            crate::errors::set_type_error("PyList_SetSlice: expected list");
+            unsafe { crate::errors::PyErr_BadInternalCall() };
             return -1;
         }
     };
@@ -308,6 +246,15 @@ pub unsafe extern "C" fn PyException_GetTraceback(exc: *mut PyObject) -> *mut Py
     if exc.is_null() {
         return ptr::null_mut();
     }
+    let raised = unsafe { crate::object::clone_object(exc) };
+    if matches!(&raised, Object::Instance(i)
+        if i.cls().is_subclass_of(&weavepy_vm::builtin_types::builtin_types().base_exception))
+        && unsafe { crate::object::raised_note(exc) }.is_some_and(|n| *n != 0)
+    {
+        // (It leaves one that's there alone.)
+        crate::interp::with_interp_mut(|interp| interp.attach_c_traceback(&raised));
+    }
+    drop(raised);
     let tb = unsafe { crate::abstract_::PyObject_GetAttrString(exc, c"__traceback__".as_ptr()) };
     if tb.is_null() {
         crate::errors::clear_thread_local();
@@ -361,32 +308,6 @@ pub unsafe extern "C" fn _PyLong_Copy(v: *mut PyObject) -> *mut PyObject {
 // Unicode builders / locale codecs
 // ---------------------------------------------------------------------------
 
-/// `PyUnicode_FromWideChar(w, size)` — build a `str` from a `wchar_t`
-/// array (4-byte code points on macOS/Linux). `size < 0` means `w` is
-/// NUL-terminated.
-#[no_mangle]
-pub unsafe extern "C" fn PyUnicode_FromWideChar(w: *const i32, size: PySsizeT) -> *mut PyObject {
-    if w.is_null() {
-        crate::errors::set_value_error("PyUnicode_FromWideChar: NULL pointer");
-        return ptr::null_mut();
-    }
-    let n = if size < 0 {
-        let mut n = 0isize;
-        while unsafe { *w.offset(n) } != 0 {
-            n += 1;
-        }
-        n as usize
-    } else {
-        size as usize
-    };
-    let mut s = String::with_capacity(n);
-    for i in 0..n {
-        let cp = unsafe { *w.add(i) } as u32;
-        s.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-    }
-    crate::object::into_owned(Object::from_str(s))
-}
-
 /// `PyUnicode_DecodeLocale(str, errors)` — decode a NUL-terminated C string
 /// using the locale encoding. Modern macOS/Linux locales are UTF-8, so this
 /// is the UTF-8 decode WeavePy already provides.
@@ -431,6 +352,12 @@ pub unsafe extern "C" fn PyUnicode_Resize(
         return -1;
     }
     let n = if length < 0 { 0 } else { length as usize };
+    if let Some(kind @ crate::direct::Kind::Str) =
+        unsafe { crate::direct::kind_of(old, (*old).ob_type) }
+    {
+        unsafe { *p_unicode = crate::direct::resized(old, kind, n) };
+        return 0;
+    }
     let np = unsafe { crate::mirror::resize_unicode(old, n) };
     if np.is_null() {
         crate::errors::set_value_error("PyUnicode_Resize: not a resizable unicode object");
@@ -468,6 +395,12 @@ pub unsafe extern "C" fn _Py_FatalErrorFunc(func: *const c_char, msg: *const c_c
     };
     eprintln!("Fatal Python error: in {f}: {m}");
     std::process::abort();
+}
+
+/// `Py_FatalError(msg)`, which the limited API calls as a function.
+#[no_mangle]
+pub unsafe extern "C" fn Py_FatalError(msg: *const c_char) {
+    unsafe { _Py_FatalErrorFunc(std::ptr::null(), msg) }
 }
 
 // ---------------------------------------------------------------------------

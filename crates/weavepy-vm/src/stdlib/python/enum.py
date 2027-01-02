@@ -1,6 +1,7 @@
 import sys
 import builtins as bltns
 from types import MappingProxyType, DynamicClassAttribute
+from _weave_enum import _plain_member, _settle_member
 
 
 __all__ = [
@@ -240,6 +241,9 @@ class _proto_member:
         """
         convert each quasi-member into an instance of the new enum class
         """
+        # (An ordinary member of an ordinary enumeration, with those after it.)
+        if _settle_member(self, enum_class, member_name, EnumType, Enum, Flag):
+            return
         # first step: remove ourself from enum_class
         delattr(enum_class, member_name)
         # second step: create member based on enum_class
@@ -348,6 +352,17 @@ class EnumDict(dict):
 
         Single underscore (sunder) names are reserved.
         """
+        if (
+                _plain_member(self._cls_name, key, value)
+                and key not in self._member_names
+                and key not in self._ignore
+                and key not in self
+            ):
+            # an ordinary name with a plain value
+            self._member_names[key] = None
+            self._last_values.append(value)
+            super().__setitem__(key, value)
+            return
         if self._cls_name is not None and _is_private(self._cls_name, key):
             # do nothing, name will be a normal attribute
             pass

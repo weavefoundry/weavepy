@@ -178,11 +178,9 @@ pub unsafe extern "C" fn PyUnicodeWriter_WriteASCII(
     0
 }
 
-/// `PyUnicodeWriter_WriteWideChar(writer, str, size)` — `wchar_t` is
-/// 32-bit on every non-Windows target WeavePy builds; `size < 0` means
+/// `PyUnicodeWriter_WriteWideChar(writer, str, size)`: `size < 0` means
 /// `wcslen`.
 #[no_mangle]
-#[allow(clippy::unnecessary_cast)]
 pub unsafe extern "C" fn PyUnicodeWriter_WriteWideChar(
     writer: *mut PyUnicodeWriter,
     s: *const libc::wchar_t,
@@ -200,33 +198,9 @@ pub unsafe extern "C" fn PyUnicodeWriter_WriteWideChar(
         size as usize
     };
     let units = unsafe { std::slice::from_raw_parts(s, len) };
-    let mut out = Vec::with_capacity(len);
-    if std::mem::size_of::<libc::wchar_t>() == 2 {
-        // UTF-16 surrogate pairs (Windows).
-        let mut i = 0;
-        while i < units.len() {
-            let u = units[i] as u32 & 0xFFFF;
-            if (0xD800..0xDC00).contains(&u) && i + 1 < units.len() {
-                let lo = units[i + 1] as u32 & 0xFFFF;
-                if (0xDC00..0xE000).contains(&lo) {
-                    out.push(0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00));
-                    i += 2;
-                    continue;
-                }
-            }
-            out.push(u);
-            i += 1;
-        }
-    } else {
-        for &u in units {
-            let cp = u as u32;
-            if cp > 0x10_FFFF {
-                crate::errors::set_value_error("character is not in range [U+0000; U+10ffff]");
-                return -1;
-            }
-            out.push(cp);
-        }
-    }
+    let Some(out) = crate::strings::wide_codepoints(units) else {
+        return -1;
+    };
     w.cps.extend(out);
     0
 }
@@ -922,6 +896,16 @@ pub unsafe extern "C" fn PyUnicode_Equal(a: *mut PyObject, b: *mut PyObject) -> 
         unsafe { crate::errors::PyErr_BadInternalCall() };
         return -1;
     }
+    let read = (unsafe { crate::peek::value_of(a) }, unsafe {
+        crate::peek::value_of(b)
+    });
+    match (read.0.as_deref(), read.1.as_deref()) {
+        (Some(Object::Str(x)), Some(Object::Str(y))) => {
+            return c_int::from(x.as_bytes() == y.as_bytes());
+        }
+        (Some(Object::WStr(x)), Some(Object::WStr(y))) => return c_int::from(x[..] == y[..]),
+        _ => {}
+    }
     let (Some(x), Some(y)) = (
         unsafe { clone_object_value(a) }.str_codepoints(),
         unsafe { clone_object_value(b) }.str_codepoints(),
@@ -1067,6 +1051,7 @@ pub unsafe extern "C" fn PyType_Freeze(ty: *mut PyTypeObject) -> c_int {
     }
     t.immutable.set(true);
     t.frozen_heap_type.set(true);
+    unsafe { (*ty).tp_flags |= crate::layout::tpflags::IMMUTABLETYPE };
     0
 }
 
@@ -1117,7 +1102,7 @@ pub unsafe extern "C" fn PyType_GetFullyQualifiedName(ty: *mut PyTypeObject) -> 
     } else {
         format!("{modname}.{qualname}")
     };
-    into_owned(Object::from_str(full))
+    crate::texts::make(&full)
 }
 
 // ---------------------------------------------------------------------------
@@ -1160,7 +1145,7 @@ pub unsafe extern "C" fn Py_fopen(path: *mut PyObject, mode: *const c_char) -> *
     let f = unsafe { libc::fopen(cpath.as_ptr(), mode) };
     if f.is_null() {
         unsafe {
-            crate::wave4::PyErr_SetFromErrno(crate::errors::PyExc_OSError);
+            crate::stable_tail::PyErr_SetFromErrno(crate::errors::PyExc_OSError);
         }
     }
     f
@@ -1587,12 +1572,6 @@ pub unsafe extern "C" fn PyCode_GetFreevars(code: *mut PyObject) -> *mut PyObjec
 // Tracing / ref tracing / atexit (honest no-ops and registries)
 // ---------------------------------------------------------------------------
 
-/// `PyEval_SetTraceAllThreads(func, arg)` — like the profile twin, the
-/// VM's tracing is Python-level (`sys.settrace`); C tracers are not
-/// invoked.
-#[no_mangle]
-pub extern "C" fn PyEval_SetTraceAllThreads(_func: *mut c_void, _arg: *mut PyObject) {}
-
 /// `PyThreadState_EnterTracing`/`LeaveTracing` — suppress C tracer
 /// re-entry; nothing to suppress here.
 #[no_mangle]
@@ -1766,6 +1745,34 @@ pub extern "C" fn PyContext_ClearWatcher(id: c_int) -> c_int {
 // ---------------------------------------------------------------------------
 // Stable-ABI function forms of the object-header macros
 // ---------------------------------------------------------------------------
+
+/// `Py_REFCNT(ob)` as a function, for the limited API of 3.14.
+#[no_mangle]
+pub unsafe extern "C" fn Py_REFCNT(ob: *mut PyObject) -> isize {
+    // (The low half: what's over it is the flags of an immortal one.)
+    unsafe { (*ob).ob_refcnt as u32 as isize }
+}
+
+/// `Py_Is(x, y)` as a function; and the three like it, below.
+#[no_mangle]
+pub unsafe extern "C" fn Py_Is(x: *mut PyObject, y: *mut PyObject) -> c_int {
+    c_int::from(std::ptr::eq(x, y))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Py_IsNone(x: *mut PyObject) -> c_int {
+    c_int::from(std::ptr::eq(x, crate::singletons::none_ptr()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Py_IsTrue(x: *mut PyObject) -> c_int {
+    c_int::from(std::ptr::eq(x, crate::singletons::true_ptr()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Py_IsFalse(x: *mut PyObject) -> c_int {
+    c_int::from(std::ptr::eq(x, crate::singletons::false_ptr()))
+}
 
 /// `Py_TYPE(ob)` as a function (the limited API links it instead of
 /// reading `ob_type` inline).

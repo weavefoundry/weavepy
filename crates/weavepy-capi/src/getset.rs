@@ -156,6 +156,116 @@ pub unsafe fn collect_getsets(mut defs: *mut PyGetSetDef) -> Vec<(String, Object
     out
 }
 
+/// Report what the `blocks` getter of the object at `slf` answered, `out` of
+/// the pointer `raw`, when it's neither a tuple nor a list, for the diagnostics
+/// that ask for it.
+#[cold]
+unsafe fn show_blocks(slf: *mut PyObject, raw: *mut PyObject, out: &Object) {
+    let on = out.type_name_owned();
+    let sequence = on == "tuple" || on == "list";
+    if blocks_diag_enabled() && !sequence {
+        let rawty = unsafe { crate::object::debug_type_name(raw) };
+        eprintln!(
+            "[BLOCKS-BAD] self_body=0x{:x} raw=0x{:x} rawtype={rawty} out={on}",
+            slf as usize, raw as usize,
+        );
+        if let Some(hist) = crate::mirror::lookup_free_bt(raw as usize) {
+            eprintln!(
+                "[BLOCKS-BAD] raw 0x{:x} free history ({} frees):",
+                raw as usize,
+                hist.len()
+            );
+            for (i, (freed_ty, bt)) in hist.iter().enumerate() {
+                eprintln!("  free #{i}: type={freed_ty} :: {bt}");
+            }
+        } else {
+            eprintln!(
+                "[BLOCKS-BAD] raw 0x{:x} has no recorded mirror-free (freed via non-mirror path?)",
+                raw as usize
+            );
+        }
+    }
+    if crate::mirror::watch_enabled() && sequence {
+        crate::mirror::watch_ptr(raw as usize);
+    }
+}
+
+/// What reads an attribute of an extension type's object.
+#[derive(Clone, Copy)]
+pub(crate) enum Accessor {
+    Getter(Getter),
+    /// The field of this type at this offset.
+    Member(c_int, PySsizeT),
+}
+
+/// The [`Accessor`] behind each function that [`make_getter`] and
+/// [`make_member`] made.
+static ACCESSORS: crate::ptrset::TypeTable = crate::ptrset::TypeTable::new();
+
+fn note_accessor(getter: &Rc<BuiltinFn>, accessor: Accessor) {
+    let known: &'static Accessor = Box::leak(Box::new(accessor));
+    // (Kept, so that its address stays its own.)
+    let at = Rc::into_raw(getter.clone()) as usize;
+    ACCESSORS.add(at, 1, Some(std::ptr::from_ref(known) as usize));
+}
+
+/// The [`Accessor`] that `getter` calls, if it is one of those.
+pub(crate) fn accessor(getter: &Object) -> Option<Accessor> {
+    let Object::Builtin(b) = getter else {
+        return None;
+    };
+    let (flags, known) = ACCESSORS.get(Rc::as_ptr(b) as usize);
+    // SAFETY: leaked by `note_accessor`.
+    (flags != 0).then(|| unsafe { *(known as *const Accessor) })
+}
+
+/// The member of type `ty` at `offset` of `body`, a new reference; `None` if
+/// the object lacks it for now, for which there is an error to make.
+///
+/// # Safety
+/// `body` must be a live object whose struct has that field.
+#[inline]
+pub(crate) unsafe fn member_out(
+    body: *mut PyObject,
+    ty: c_int,
+    offset: PySsizeT,
+) -> Option<*mut PyObject> {
+    if ty == member_types::T_OBJECT || ty == member_types::T_OBJECT_EX {
+        let field = unsafe { (body as *const u8).offset(offset as isize) };
+        let p = unsafe { std::ptr::read_unaligned(field as *const *mut PyObject) };
+        if !p.is_null() {
+            unsafe { crate::object::Py_IncRef(p) };
+            return Some(p);
+        }
+        if ty == member_types::T_OBJECT_EX {
+            return None;
+        }
+    }
+    Some(crate::object::into_owned(unsafe {
+        read_member(body, ty, offset)
+    }))
+}
+
+/// A getter of C's, and the closure it's called with.
+pub(crate) type Getter = (
+    unsafe extern "C" fn(*mut PyObject, *mut std::ffi::c_void) -> *mut PyObject,
+    usize,
+);
+
+/// The [`Getter`] at `slot` of `args[0]`, for the VM to call in place of
+/// [`make_getter`]'s function.
+fn run_getter(slot: usize, args: &[Object], _own: bool) -> Result<Object, RuntimeError> {
+    // SAFETY: leaked by `make_getter`.
+    let (get, closure) = unsafe { *(slot as *const Getter) };
+    let [slf] = args else {
+        return Err(type_error("getter expects 1 argument".to_owned()));
+    };
+    let slf = crate::instance::Lent::of(slf);
+    crate::dunder_shim::made(crate::interp::call_released(|| unsafe {
+        get(slf.ptr(), closure as *mut std::ffi::c_void)
+    }))
+}
+
 fn make_getter(
     name: &'static str,
     g: unsafe extern "C" fn(*mut PyObject, *mut std::ffi::c_void) -> *mut PyObject,
@@ -167,52 +277,39 @@ fn make_getter(
                 "getter for '{name}' expects 1 argument"
             )));
         }
-        let self_p = crate::object::into_owned(args[0].clone());
-        let self_body = self_p as usize;
-        let raw =
-            crate::interp::ensure_active(|| unsafe { g(self_p, closure as *mut std::ffi::c_void) });
-        unsafe { crate::object::Py_DecRef(self_p) };
+        let slf = crate::instance::Lent::new(&args[0]);
+        let raw = crate::interp::ensure_active_released(|| unsafe {
+            g(slf.ptr(), closure as *mut std::ffi::c_void)
+        });
         if raw.is_null() {
-            return Err(take_pending_or_default());
+            drop(slf);
+            let e = take_pending_or_default();
+            crate::interp::release_drops();
+            return Err(e);
         }
-        let out = unsafe { crate::object::clone_object(raw) };
-        if name == "blocks" {
-            let on = out.type_name_owned();
-            if blocks_diag_enabled() && on != "tuple" && on != "list" {
-                let rawty = unsafe { crate::object::debug_type_name(raw) };
-                eprintln!(
-                    "[BLOCKS-BAD] self_body=0x{:x} raw=0x{:x} rawtype={} out={}",
-                    self_body, raw as usize, rawty, on,
-                );
-                if let Some(hist) = crate::mirror::lookup_free_bt(raw as usize) {
-                    eprintln!(
-                        "[BLOCKS-BAD] raw 0x{:x} free history ({} frees):",
-                        raw as usize,
-                        hist.len()
-                    );
-                    for (i, (freed_ty, bt)) in hist.iter().enumerate() {
-                        eprintln!("  free #{i}: type={freed_ty} :: {bt}");
-                    }
-                } else {
-                    eprintln!(
-                        "[BLOCKS-BAD] raw 0x{:x} has no recorded mirror-free (freed via non-mirror path?)",
-                        raw as usize
-                    );
-                }
-            }
-            if crate::mirror::watch_enabled() && (on == "tuple" || on == "list") {
-                crate::mirror::watch_ptr(raw as usize);
-            }
+        if name == "blocks" && (blocks_diag_enabled() || crate::mirror::watch_enabled()) {
+            let out = unsafe { crate::object::clone_object(raw) };
+            unsafe { show_blocks(slf.ptr(), raw, &out) };
+            unsafe { crate::object::Py_DecRef(raw) };
+            crate::interp::release_drops();
+            return Ok(out);
         }
-        unsafe { crate::object::Py_DecRef(raw) };
+        let out = unsafe { crate::object::take_object(raw) };
+        crate::interp::release_drops();
         Ok(out)
     };
-    let getter = Object::Builtin(Rc::new(BuiltinFn {
+    let getter = Rc::new(BuiltinFn {
         name,
         binds_instance: false,
         call: Box::new(body),
         call_kw: None,
-    }));
+    });
+    if !(name == "blocks" && (blocks_diag_enabled() || crate::mirror::watch_enabled())) {
+        let known: &'static Getter = Box::leak(Box::new((g, closure)));
+        crate::dunder_shim::note_getter(&getter, run_getter, std::ptr::from_ref(known) as usize);
+        note_accessor(&getter, Accessor::Getter((g, closure)));
+    }
+    let getter = Object::Builtin(getter);
     // A getset getter is named after the C attribute (`numpy.dtype.str`);
     // tag it so the VM invokes this closure directly rather than routing a
     // `BuiltinFn { name: "str" }` through the `str(obj)` builtin fast-path.
@@ -231,28 +328,127 @@ fn make_setter(
                 "setter for '{name}' expects 2 arguments (self, value)"
             )));
         }
-        let self_p = crate::object::into_owned(args[0].clone());
-        let val_p = crate::object::into_owned(args[1].clone());
-        let r = crate::interp::ensure_active(|| unsafe {
-            s(self_p, val_p, closure as *mut std::ffi::c_void)
-        });
-        unsafe {
-            crate::object::Py_DecRef(self_p);
-            crate::object::Py_DecRef(val_p);
-        }
-        if r < 0 {
-            return Err(take_pending_or_default());
-        }
-        Ok(Object::None)
+        set((s, closure), &args[0], &args[1])
     };
-    let setter = Object::Builtin(Rc::new(BuiltinFn {
+    let setter = Rc::new(BuiltinFn {
         name,
         binds_instance: false,
         call: Box::new(body),
         call_kw: None,
-    }));
+    });
+    let known: &'static Setter = Box::leak(Box::new((s, closure)));
+    // (Kept, so that its address stays its own.)
+    let at = Rc::into_raw(setter.clone()) as usize;
+    let slot = std::ptr::from_ref(known) as usize;
+    SETTERS.add(at, 1, Some(slot));
+    crate::dunder_shim::note_getter(&setter, run_setter, slot);
+    let setter = Object::Builtin(setter);
     weavepy_vm::descr_registry::mark_native_descr_accessor(&setter);
     setter
+}
+
+/// A setter of C's, and the closure it's called with.
+type Setter = (
+    unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut std::ffi::c_void) -> c_int,
+    usize,
+);
+
+/// Have a [`Setter`] store `value` in `slf`.
+#[inline(always)]
+fn set((set, closure): Setter, slf: &Object, value: &Object) -> Result<Object, RuntimeError> {
+    let slf = crate::instance::Lent::of(slf);
+    let value = crate::instance::Lent::of(value);
+    let r = crate::interp::call_released(|| unsafe {
+        set(slf.ptr(), value.ptr(), closure as *mut std::ffi::c_void)
+    });
+    drop((slf, value));
+    let done = if r < 0 {
+        Err(take_pending_or_default())
+    } else {
+        Ok(Object::None)
+    };
+    crate::interp::release_drops();
+    done
+}
+
+/// The [`Setter`] at `slot`, for the VM to call in place of [`make_setter`]'s
+/// function.
+fn run_setter(slot: usize, args: &[Object], _own: bool) -> Result<Object, RuntimeError> {
+    let [slf, value] = args else {
+        return Err(type_error("setter expects 2 arguments".to_owned()));
+    };
+    // SAFETY: leaked by `make_setter`.
+    set(unsafe { *(slot as *const Setter) }, slf, value)
+}
+
+/// The [`Setter`] behind each function that [`make_setter`] made.
+static SETTERS: crate::ptrset::TypeTable = crate::ptrset::TypeTable::new();
+
+/// A store that a [`Setter`] made, to be made by it again.
+struct Known {
+    ty: usize,
+    /// The version of the class that this holds for.
+    version: u64,
+    /// (Kept, so that its address stays its own.)
+    name: Object,
+    setter: Option<&'static Setter>,
+}
+
+static KNOWN: crate::lock::GilMutex<Vec<Option<Known>>> = crate::lock::GilMutex::new(Vec::new());
+
+/// `o.name = value`, by the setter that the type of `o`, an extension's
+/// object, has for `name`: 0, or -1 with the error set. `None`, with nothing
+/// done, if it has none.
+///
+/// # Safety
+/// `o` and `value` must be live, under the GIL.
+pub(crate) unsafe fn store(o: *mut PyObject, name: &Object, value: *mut PyObject) -> Option<c_int> {
+    const PLACES: usize = 64;
+    let ty = unsafe { (*o).ob_type };
+    if crate::types::known_flags(ty) & crate::types::tyflag::INLINE == 0 {
+        return None;
+    }
+    let Object::Str(key) = name else {
+        return None;
+    };
+    let cls = unsafe { crate::types::bridge_ref(ty) }?;
+    let version = cls.attr_version.stamp();
+    let at = (ty as usize >> 4) ^ (key.as_ptr() as usize >> 3);
+    let at = (at ^ (at >> 7)) % PLACES;
+    let found = {
+        let known = KNOWN.lock().ok()?;
+        known.get(at).and_then(Option::as_ref).and_then(|k| {
+            (k.ty == ty as usize && k.version == version && k.name.is_same(name))
+                .then_some(k.setter)
+        })
+    };
+    let setter = found.unwrap_or_else(|| {
+        let setter = match weavepy_vm::Interpreter::native_setter(cls, name) {
+            Some(Object::Builtin(b)) => match SETTERS.get(Rc::as_ptr(&b) as usize) {
+                (0, _) => None,
+                // SAFETY: leaked by `make_setter`.
+                (_, known) => Some(unsafe { &*(known as *const Setter) }),
+            },
+            _ => None,
+        };
+        let new = Known {
+            ty: ty as usize,
+            version,
+            name: name.clone(),
+            setter,
+        };
+        let old = KNOWN.lock().ok().and_then(|mut known| {
+            if known.is_empty() {
+                known.resize_with(PLACES, || None);
+            }
+            known[at].replace(new)
+        });
+        drop(old);
+        setter
+    });
+    let (set, closure) = *setter?;
+    // SAFETY: as the interpreter calls it.
+    Some(unsafe { set(o, value, closure as *mut std::ffi::c_void) })
 }
 
 /// Deleter for a C getset: CPython's `getset_set` with `value == NULL`.
@@ -289,6 +485,25 @@ fn make_deleter(
     }));
     weavepy_vm::descr_registry::mark_native_descr_accessor(&deleter);
     deleter
+}
+
+/// Where a type of a spec with the members `defs` keeps one of the things
+/// that `PyType_FromSpec` learns of from a member: the offset of the member
+/// `name` (`__vectorcalloffset__`, or `__dictoffset__`), or 0 without one.
+///
+/// # Safety
+/// `defs` must point at an array of members that ends as C's do.
+pub(crate) unsafe fn special_offset(mut defs: *const PyMemberDef, name: &CStr) -> PySsizeT {
+    // SAFETY: the caller's contract.
+    unsafe {
+        while !(*defs).name.is_null() {
+            if CStr::from_ptr((*defs).name) == name {
+                return (*defs).offset;
+            }
+            defs = defs.add(1);
+        }
+    }
+    0
 }
 
 /// Decode a null-terminated `PyMemberDef[]` array into descriptor pairs.
@@ -339,7 +554,15 @@ fn make_member(name: &'static str, ty: c_int, offset: PySsizeT, readonly: bool) 
             let self_obj = args
                 .first()
                 .ok_or_else(|| type_error(format!("member '{name}' getter expects self")))?;
-            let self_p = crate::object::into_owned(self_obj.clone());
+            if let Object::Foreign(soul) = self_obj {
+                let body = soul.ptr as *mut PyObject;
+                if unsafe { member_unset(body, ty, offset) } {
+                    return Err(no_member(self_obj, name));
+                }
+                return Ok(unsafe { read_member(body, ty, offset) });
+            }
+            let slf = crate::instance::Lent::new(self_obj);
+            let self_p = slf.ptr();
             // A `tp_members` field lives at a fixed offset in the instance's
             // C struct. That storage exists for two kinds of object: one of
             // *our* inline-storage instances (RFC 0045) and a *foreign*
@@ -348,27 +571,30 @@ fn make_member(name: &'static str, ty: c_int, offset: PySsizeT, readonly: bool) 
             // `PyArray_Descr.typeobj` is read this way). For a plain
             // dict-backed instance the offset names no real field, so it
             // reads as `None`.
-            let has_field = matches!(self_obj, Object::Foreign(_))
-                // A member declared on a *metaclass* reads from the class
-                // object itself (numpy's `_DTypeMeta.type` projects
-                // `PyArray_DTypeMeta.scalar_type`, so `StrDType.type` must
-                // read the real C type struct — RFC 0076 WS1).
-                || matches!(self_obj, Object::Type(t) if t.c_ext_ptr.get() != 0)
+            // A member declared on a *metaclass* reads from the class
+            // object itself (numpy's `_DTypeMeta.type` projects
+            // `PyArray_DTypeMeta.scalar_type`, so `StrDType.type` must
+            // read the real C type struct — RFC 0076 WS1).
+            let has_field = matches!(self_obj, Object::Type(t) if t.c_ext_ptr.get() != 0)
                 || unsafe { crate::mirror::is_instance_body(self_p) };
             let out = if has_field {
+                if unsafe { member_unset(self_p, ty, offset) } {
+                    return Err(no_member(self_obj, name));
+                }
                 unsafe { read_member(self_p, ty, offset) }
             } else {
                 Object::None
             };
-            unsafe { crate::object::Py_DecRef(self_p) };
             Ok(out)
         };
-        let getter = Object::Builtin(Rc::new(BuiltinFn {
+        let getter = Rc::new(BuiltinFn {
             name,
             binds_instance: false,
             call: Box::new(g),
             call_kw: None,
-        }));
+        });
+        note_accessor(&getter, Accessor::Member(ty, offset));
+        let getter = Object::Builtin(getter);
         weavepy_vm::descr_registry::mark_native_descr_accessor(&getter);
         getter
     };
@@ -419,6 +645,25 @@ fn int_obj(v: i128) -> Object {
         Ok(i) => Object::Int(i),
         Err(_) => Object::Long(Rc::new(num_bigint::BigInt::from(v))),
     }
+}
+
+/// Whether the member of type `ty` at `offset` of `body` is an attribute that
+/// the object lacks for now: a `T_OBJECT_EX` with a null pointer.
+#[inline]
+unsafe fn member_unset(body: *mut PyObject, ty: c_int, offset: PySsizeT) -> bool {
+    ty == member_types::T_OBJECT_EX
+        && unsafe {
+            let field = (body as *const u8).offset(offset as isize);
+            std::ptr::read_unaligned(field as *const *mut PyObject).is_null()
+        }
+}
+
+#[cold]
+fn no_member(obj: &Object, name: &str) -> RuntimeError {
+    weavepy_vm::error::attribute_error(format!(
+        "'{}' object has no attribute '{name}'",
+        obj.type_name_owned()
+    ))
 }
 
 /// Read the `T_*` field of `body` at `offset` into a Python value

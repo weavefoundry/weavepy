@@ -349,7 +349,7 @@ fn wcio_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Run
         Some(other) => {
             return Err(type_error(format!(
                 "argument 2 must be str, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -499,7 +499,7 @@ fn wcio_init(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Run
         other => {
             return Err(type_error(format!(
                 "expected int or str, not {}",
-                other.type_name(),
+                other.type_name_owned(),
             )))
         }
     };
@@ -594,7 +594,8 @@ fn wcio_write(args: &[Object]) -> Result<Object, RuntimeError> {
     let data = args.get(1).and_then(|o| o.as_bytes_view()).ok_or_else(|| {
         type_error(format!(
             "a bytes-like object is required, not '{}'",
-            args.get(1).map_or("NoneType", |o| o.type_name())
+            args.get(1)
+                .map_or_else(|| "NoneType".into(), Object::type_name_owned)
         ))
     })?;
     let n = write_console(handle, &data)?;
@@ -608,7 +609,7 @@ fn wcio_write(args: &[Object]) -> Result<Object, RuntimeError> {
 pub(crate) fn windows_console_io_type() -> Rc<TypeObject> {
     use crate::object::MethodWrapper;
     thread_local! {
-        static CLS: RefCell<Option<Rc<TypeObject>>> = const { RefCell::new(None) };
+        static CLS: crate::gil::ReleaseUnderGil<RefCell<Option<Rc<TypeObject>>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
     }
     CLS.with(|slot| {
         if let Some(c) = slot.borrow().as_ref() {

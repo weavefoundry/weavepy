@@ -90,7 +90,7 @@ fn b(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeError>) ->
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }))
 }
@@ -103,8 +103,8 @@ fn bkw(
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(move |args| body(args, &[])),
-        call_kw: Some(Box::new(body)),
+        call: crate::plain_args::call(name, move |args| body(args, &[])),
+        call_kw: Some(crate::plain_args::call_kw(name, body)),
     }))
 }
 
@@ -134,8 +134,24 @@ trait JsonChar: Copy + Into<u32> {
     }
     fn text(s: &[Self]) -> std::borrow::Cow<'_, str>;
     fn position(s: &[Self], offset: usize) -> usize;
-    fn append(s: &[Self], out: &mut Vec<u32>);
-    fn first(s: &[Self]) -> u32;
+    /// The text of a string with escapes in it, as it is put together.
+    type Text: Default;
+    fn append(s: &[Self], out: &mut Self::Text);
+    fn push(c: u32, out: &mut Self::Text);
+    fn finish(out: Self::Text) -> Object;
+}
+
+/// Text put together from UTF-8: code points once it has an escaped lone
+/// surrogate in it.
+enum Utf8Text {
+    Plain(String),
+    Wide(Vec<u32>),
+}
+
+impl Default for Utf8Text {
+    fn default() -> Self {
+        Self::Plain(String::new())
+    }
 }
 
 impl JsonChar for u8 {
@@ -158,12 +174,33 @@ impl JsonChar for u8 {
         s[..end].iter().filter(|&&c| c & 0xc0 != 0x80).count() + (offset - end)
     }
 
-    fn append(s: &[Self], out: &mut Vec<u32>) {
-        out.extend(Self::text(s).chars().map(u32::from));
+    type Text = Utf8Text;
+
+    fn append(s: &[Self], out: &mut Utf8Text) {
+        match out {
+            Utf8Text::Plain(text) => text.push_str(&Self::text(s)),
+            Utf8Text::Wide(cps) => cps.extend(Self::text(s).chars().map(u32::from)),
+        }
     }
 
-    fn first(s: &[Self]) -> u32 {
-        Self::text(s).chars().next().map_or(0, u32::from)
+    fn push(c: u32, out: &mut Utf8Text) {
+        if let Utf8Text::Plain(text) = out {
+            if let Some(c) = char::from_u32(c) {
+                text.push(c);
+                return;
+            }
+            *out = Utf8Text::Wide(text.chars().map(u32::from).collect());
+        }
+        if let Utf8Text::Wide(cps) = out {
+            cps.push(c);
+        }
+    }
+
+    fn finish(out: Utf8Text) -> Object {
+        match out {
+            Utf8Text::Plain(text) => Object::from_str(text),
+            Utf8Text::Wide(cps) => Object::str_from_codepoints(cps),
+        }
     }
 }
 
@@ -180,12 +217,18 @@ impl JsonChar for u32 {
         offset
     }
 
+    type Text = Vec<u32>;
+
     fn append(s: &[Self], out: &mut Vec<u32>) {
         out.extend_from_slice(s);
     }
 
-    fn first(s: &[Self]) -> u32 {
-        s.first().copied().unwrap_or(0)
+    fn push(c: u32, out: &mut Vec<u32>) {
+        out.push(c);
+    }
+
+    fn finish(out: Vec<u32>) -> Object {
+        Object::str_from_codepoints(out)
     }
 }
 
@@ -226,8 +269,7 @@ thread_local! {
     /// without memoisation each call re-decodes the whole document to code
     /// points — O(n) per call, O(n^2) over a parse. Keyed on the string's
     /// heap identity (holding the object so the pointer can't be reused).
-    static SCANSTRING_CACHE: std::cell::RefCell<Option<(usize, Object, Rc<Vec<u32>>)>> =
-        const { std::cell::RefCell::new(None) };
+    static SCANSTRING_CACHE: crate::gil::ReleaseUnderGil<std::cell::RefCell<Option<(usize, Object, Rc<Vec<u32>>)>>> = const { crate::gil::ReleaseUnderGil::new(std::cell::RefCell::new(None)) };
 }
 
 /// Code points of `o`, reusing the thread-local cache when the same
@@ -371,7 +413,7 @@ fn scan_string_with_memo<C: JsonChar>(
     memo: Option<&mut KeyMemo>,
 ) -> Result<(Object, usize), RuntimeError> {
     let begin = end.wrapping_sub(1);
-    let mut out: Vec<u32> = Vec::new();
+    let mut out = C::Text::default();
     loop {
         // Scan for the next terminator: '"', '\\', or a control char (<0x20).
         let chunk_start = end;
@@ -392,7 +434,7 @@ fn scan_string_with_memo<C: JsonChar>(
             }
             i += 1;
         }
-        if cps[i].into() == 0x22 && out.is_empty() && chunk_start == begin.wrapping_add(1) {
+        if cps[i].into() == 0x22 && chunk_start == begin.wrapping_add(1) {
             let span = &cps[chunk_start..i];
             let value = match memo {
                 Some(memo) => C::key(span, memo),
@@ -409,11 +451,15 @@ fn scan_string_with_memo<C: JsonChar>(
         } else if terminator != 0x5c {
             // a literal control character
             if strict {
-                let ch = char::from_u32(terminator).unwrap_or('\u{fffd}');
-                let msg = format!("Invalid control character {:?} at", ch);
-                return Err(decode_error(interp, &msg, doc, cps, end - 1));
+                return Err(decode_error(
+                    interp,
+                    "Invalid control character at",
+                    doc,
+                    cps,
+                    end - 1,
+                ));
             }
-            out.push(terminator);
+            C::push(terminator, &mut out);
             continue;
         }
         // Backslash escape: `end` points at the char after the backslash.
@@ -439,13 +485,13 @@ fn scan_string_with_memo<C: JsonChar>(
                 0x72 => 0x0d, // \r
                 0x74 => 0x09, // \t
                 _ => {
-                    let c = char::from_u32(C::first(&cps[end..])).unwrap_or('\u{fffd}');
-                    let msg = format!("Invalid \\escape: {:?}", c);
-                    return Err(decode_error(interp, &msg, doc, cps, end - 1));
+                    // (The accelerator's wording, which is what `json` raises.)
+                    let msg = "Invalid \\escape";
+                    return Err(decode_error(interp, msg, doc, cps, end - 1));
                 }
             };
             end += 1;
-            out.push(ch);
+            C::push(ch, &mut out);
         } else {
             // '\uXXXX'
             let mut uni = decode_uxxxx(interp, doc, cps, end)?;
@@ -461,10 +507,10 @@ fn scan_string_with_memo<C: JsonChar>(
                     end += 6;
                 }
             }
-            out.push(uni);
+            C::push(uni, &mut out);
         }
     }
-    let value = Object::str_from_codepoints(out);
+    let value = C::finish(out);
     let value = match memo {
         Some(memo) => memo.intern(value),
         None => value,
@@ -686,12 +732,47 @@ fn json_make_scanner(args: &[Object]) -> Result<Object, RuntimeError> {
             native_int,
             parse_constant,
         });
-        Ok(Object::Builtin(Rc::new(BuiltinFn {
+        let held = Rc::downgrade(&cfg);
+        // (`_CONSTANTS.__getitem__`, the usual `parse_constant`, is none of
+        // the program's.)
+        let hooked = [
+            &cfg.object_hook,
+            &cfg.object_pairs_hook,
+            &cfg.parse_constant,
+        ]
+        .into_iter()
+        .any(|f| match f {
+            Object::None | Object::Builtin(_) | Object::Type(_) => false,
+            Object::BoundMethod(m) => !matches!(m.receiver, Object::Dict(_)),
+            _ => true,
+        }) || !cfg.native_float
+            || !cfg.native_int;
+        let scanner = Rc::new(BuiltinFn {
             name: "scanner",
             binds_instance: false,
             call: Box::new(move |a| scanner_call(&cfg, a)),
             call_kw: None,
-        })))
+        });
+        // A decoder's hooks may well be its own methods, and the scanner is
+        // an attribute of the decoder.
+        if hooked {
+            crate::gc_trace::register_builtin_referents(
+                &scanner,
+                Box::new(move |visit| {
+                    let Some(cfg) = held.upgrade() else { return };
+                    for f in [
+                        &cfg.object_hook,
+                        &cfg.object_pairs_hook,
+                        &cfg.parse_float,
+                        &cfg.parse_int,
+                        &cfg.parse_constant,
+                    ] {
+                        visit(f);
+                    }
+                }),
+            );
+        }
+        Ok(Object::Builtin(scanner))
     })
 }
 
@@ -940,8 +1021,16 @@ fn parse_object<C: JsonChar>(
     let mut object = if is_set(&cfg.object_pairs_hook) {
         DecodedObject::Pairs(Vec::new())
     } else {
-        DecodedObject::Dict(DictData::default())
+        // (Room for as many keys as the last object this deep had: the
+        // objects of a list are mostly records of one shape.)
+        let room = memo.sizes[memo.depth % memo.sizes.len()] as usize;
+        let mut dict = DictData::default();
+        if room != 0 {
+            dict.reserve(room);
+        }
+        DecodedObject::Dict(dict)
     };
+    memo.depth += 1;
     let mut nextchar = cps.get(end).copied().map(Into::into);
 
     if nextchar != Some(0x22) {
@@ -953,6 +1042,10 @@ fn parse_object<C: JsonChar>(
         }
         if nextchar == Some(0x7d) {
             // empty object
+            memo.depth -= 1;
+            if let DecodedObject::Dict(dict) = &mut object {
+                *dict = DictData::default();
+            }
             let result = finish_object(interp, cfg, object)?;
             return Ok((result, end + 1));
         } else if nextchar != Some(0x22) {
@@ -1072,6 +1165,15 @@ fn parse_object<C: JsonChar>(
             )));
         }
     }
+    memo.depth -= 1;
+    if let DecodedObject::Dict(dict) = &mut object {
+        let (n, room) = (dict.len(), dict.capacity());
+        if room > n * 2 + 2 {
+            dict.shrink_to_fit();
+        }
+        let at = memo.depth % memo.sizes.len();
+        memo.sizes[at] = n.min(1 << 16) as u32;
+    }
     let result = finish_object(interp, cfg, object)?;
     Ok((result, end))
 }
@@ -1079,29 +1181,57 @@ fn parse_object<C: JsonChar>(
 /// Only immutable string storage can enter the decoder's key memo.
 /// Separate tables allow lookup with borrowed input text before allocating
 /// a string. Escaped spellings still share the same canonical storage.
+///
+/// UTF-8 keys are filed under their `hash(key)`: computed once, from the
+/// input text, and kept on the new key string, so the dict insert that
+/// follows reuses it (a keyed set hashed each new key twice more, about
+/// 90 instructions apiece). The hash is the interpreter's own randomized
+/// one, so a document can't flood the table; two keys that share a hash
+/// keep the first in the memo and give the second a string of its own.
 #[derive(Default)]
 struct KeyMemo {
-    utf8: HashSet<SharedStr>,
+    utf8: crate::fasthash::FxHashMap<i64, SharedStr>,
     wide: HashSet<SharedSlice<u32>>,
+    /// How many objects are open around the text being read.
+    depth: usize,
+    /// How many keys the last object at each depth had (deeper ones share).
+    sizes: [u32; 8],
 }
 
 impl KeyMemo {
     fn utf8(&mut self, text: &str) -> Object {
-        if let Some(existing) = self.utf8.get(text) {
-            return Object::Str(existing.clone());
+        use std::collections::hash_map::Entry;
+        let h = crate::object::py_str_hash(text);
+        match self.utf8.entry(h) {
+            Entry::Occupied(e) if e.get().as_str() == text => Object::Str(e.get().clone()),
+            Entry::Occupied(_) => {
+                let value = SharedStr::from(text);
+                SharedStr::prime_hash(&value, h);
+                Object::Str(value)
+            }
+            Entry::Vacant(e) => {
+                let value = SharedStr::from(text);
+                SharedStr::prime_hash(&value, h);
+                e.insert(value.clone());
+                Object::Str(value)
+            }
         }
-        let value: SharedStr = SharedStr::from(text);
-        self.utf8.insert(value.clone());
-        Object::Str(value)
     }
 
     fn intern(&mut self, value: Object) -> Object {
         match value {
             Object::Str(text) => {
-                if let Some(existing) = self.utf8.get(text.as_ref()) {
-                    return Object::Str(existing.clone());
+                let h = SharedStr::hash_cached(&text);
+                match self.utf8.entry(h) {
+                    std::collections::hash_map::Entry::Occupied(e) => {
+                        if e.get().as_str() == text.as_str() {
+                            return Object::Str(e.get().clone());
+                        }
+                    }
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(text.clone());
+                    }
                 }
-                self.utf8.insert(text.clone());
                 Object::Str(text)
             }
             Object::WStr(cps) => {
@@ -1136,11 +1266,14 @@ fn finish_object(
                 .map(|(k, v)| Object::new_tuple_array([k, v]))
                 .collect();
             let arg = Object::new_list(pair_objs);
+            crate::gc_trace::track_built(&arg);
             return interp.call_object(cfg.object_pairs_hook.clone(), &[arg], &[]);
         }
         DecodedObject::Dict(dict) => dict,
     };
     let dict_obj = Object::Dict(Rc::new(RefCell::new(d)));
+    // (Deferred without scanning, as every built container's.)
+    crate::gc_trace::track_built(&dict_obj);
     if is_set(&cfg.object_hook) {
         return interp.call_object(cfg.object_hook.clone(), &[dict_obj], &[]);
     }
@@ -1170,7 +1303,7 @@ fn parse_array<C: JsonChar>(
     }
     if nextchar == Some(0x5d) {
         // ']'
-        return Ok((Object::new_list(values), end + 1));
+        return Ok((built_list(values), end + 1));
     }
     loop {
         let (value, new_end) = match scan_once(interp, cfg, doc, cps, end, memo) {
@@ -1233,7 +1366,14 @@ fn parse_array<C: JsonChar>(
             )));
         }
     }
-    Ok((Object::new_list(values), end))
+    Ok((built_list(values), end))
+}
+
+/// A decoded array: a new list, its tracking deferred without a scan.
+fn built_list(values: Vec<Object>) -> Object {
+    let list = Object::new_list(values);
+    crate::gc_trace::track_built(&list);
+    list
 }
 
 // ---------------------------------------------------------------------------
@@ -1296,7 +1436,8 @@ impl JsonWriter {
             HEX[((c >> 4) & 15) as usize],
             HEX[(c & 15) as usize],
         ];
-        self.push_str(std::str::from_utf8(&bytes).expect("ASCII escape"));
+        // SAFETY: ASCII bytes.
+        self.push_str(unsafe { std::str::from_utf8_unchecked(&bytes) });
     }
 
     fn escape(&mut self, c: u32) {
@@ -1318,6 +1459,10 @@ impl JsonWriter {
     }
 
     fn quoted_utf8(&mut self, s: &str, ascii: bool) {
+        if self.wide.is_none() {
+            self.quoted_text(s, ascii);
+            return;
+        }
         self.push_str("\"");
         let mut start = 0;
         if ascii {
@@ -1340,6 +1485,43 @@ impl JsonWriter {
         }
         self.push_str(&s[start..]);
         self.push_str("\"");
+    }
+
+    /// [`Self::quoted_utf8`] into the UTF-8 buffer: room made once for
+    /// the text and its quotes, then a run of bytes that need no escape at
+    /// a time (with `ascii`, each code point past ASCII escaped as it is
+    /// met). A character at a time, each escape checked as UTF-8 again,
+    /// cost 30 instructions a character of accented text.
+    fn quoted_text(&mut self, s: &str, ascii: bool) {
+        let bytes = s.as_bytes();
+        // (The bytes that end a run: quotes, backslashes, controls, and
+        // with `ascii` everything past ASCII.)
+        let stop = |b: u8| b == b'"' || b == b'\\' || b < 0x20 || (ascii && b >= 0x7f);
+        self.text.reserve(bytes.len() + 2);
+        self.text.push('"');
+        let mut at = 0;
+        while at < bytes.len() {
+            let run = bytes[at..]
+                .iter()
+                .position(|&b| stop(b))
+                .unwrap_or(bytes.len() - at);
+            self.text.push_str(&s[at..at + run]);
+            at += run;
+            let Some(&b) = bytes.get(at) else {
+                break;
+            };
+            if b < 0x80 {
+                self.escape(u32::from(b));
+                at += 1;
+                continue;
+            }
+            let Some(c) = s[at..].chars().next() else {
+                break;
+            };
+            self.escape(u32::from(c));
+            at += c.len_utf8();
+        }
+        self.text.push('"');
     }
 
     fn quoted_wide(&mut self, cps: &[u32], ascii: bool) {
@@ -1554,7 +1736,7 @@ fn encoder_call(cfg: &EncoderCfg, args: &[Object]) -> Result<Object, RuntimeErro
     };
     with_interp(|interp| {
         let mut out = JsonWriter::default();
-        let mut cycle: HashSet<usize> = HashSet::new();
+        let mut cycle: crate::fasthash::FxHashSet<usize> = crate::fasthash::FxHashSet::default();
         let track = !matches!(cfg.markers, Object::None);
         encode_value(
             interp,
@@ -1610,6 +1792,10 @@ fn json_kind(o: &Object) -> Kind {
             } else {
                 Kind::Other
             }
+        }
+        // (`numpy.float64` is a `float`.)
+        Object::Foreign(s) if matches!(crate::foreign::number(s), Some(Object::Float(_))) => {
+            Kind::Float
         }
         _ => Kind::Other,
     }
@@ -1693,6 +1879,10 @@ fn floatstr(interp: &mut Interpreter, o: &Object, allow_nan: bool) -> Result<Obj
                 _ => return Err(type_error("expected float")),
             }
         }
+        Object::Foreign(s) => match crate::foreign::number(s) {
+            Some(Object::Float(x)) => x,
+            _ => return Err(type_error("expected float")),
+        },
         _ => return Err(type_error("expected float")),
     };
     if x.is_nan() {
@@ -1790,7 +1980,7 @@ fn encode_value(
     level: usize,
     out: &mut JsonWriter,
     track: bool,
-    cycle: &mut HashSet<usize>,
+    cycle: &mut crate::fasthash::FxHashSet<usize>,
 ) -> Result<(), RuntimeError> {
     let _depth_guard = match crate::recursion::enter() {
         crate::recursion::Enter::Ok(g) => g,
@@ -1816,7 +2006,7 @@ fn encode_value_impl(
     level: usize,
     out: &mut JsonWriter,
     track: bool,
-    cycle: &mut HashSet<usize>,
+    cycle: &mut crate::fasthash::FxHashSet<usize>,
 ) -> Result<(), RuntimeError> {
     match json_kind(o) {
         Kind::Str => write_encoded_string(interp, cfg, o, out)?,
@@ -1880,7 +2070,7 @@ fn encode_list(
     level: usize,
     out: &mut JsonWriter,
     track: bool,
-    cycle: &mut HashSet<usize>,
+    cycle: &mut crate::fasthash::FxHashSet<usize>,
 ) -> Result<(), RuntimeError> {
     // A native `list` is indexed *live* each iteration (re-reading its
     // current length), exactly like `_json.c`'s `PyList_GET_SIZE` loop, so a
@@ -1956,7 +2146,7 @@ fn encode_dict(
     level: usize,
     out: &mut JsonWriter,
     track: bool,
-    cycle: &mut HashSet<usize>,
+    cycle: &mut crate::fasthash::FxHashSet<usize>,
 ) -> Result<(), RuntimeError> {
     if items.is_empty() {
         out.push_str("{}");
@@ -2035,8 +2225,18 @@ fn encode_dict(
 /// (`test_speedups.test_unsortable_keys`).
 fn sort_items(
     interp: &mut Interpreter,
-    items: Vec<(Object, Object)>,
+    mut items: Vec<(Object, Object)>,
 ) -> Result<Vec<(Object, Object)>, RuntimeError> {
+    // All `str` keys (a dict's are distinct, so no two items ever compare
+    // their values): the keys' code-point order, which their UTF-8 bytes
+    // sort in, with no tuples built and no `list.sort` call.
+    if items.iter().all(|(k, _)| matches!(k, Object::Str(_))) {
+        items.sort_unstable_by(|(a, _), (b, _)| match (a, b) {
+            (Object::Str(a), Object::Str(b)) => a.as_bytes().cmp(b.as_bytes()),
+            _ => std::cmp::Ordering::Equal,
+        });
+        return Ok(items);
+    }
     let tuples: Vec<Object> = items
         .into_iter()
         .map(|(k, v)| Object::new_tuple_array([k, v]))

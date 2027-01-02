@@ -140,6 +140,8 @@ pub(crate) struct State {
     handlers: std::sync::OnceLock<[usize; 3]>,
     /// Each class's [`KeyMap`].
     keymaps: [KeyMap; 3],
+    /// The paths [`path_steps`] last compiled.
+    path_memo: RefCell<[Option<PathMemo>; PATH_MEMOS]>,
 }
 
 impl State {
@@ -353,6 +355,29 @@ const E_ATTRIB: usize = 1;
 const E_CHILDREN: usize = 2;
 const E_TEXT: usize = 3;
 
+/// Field `f` of `i`, an `Element`: read by position when the instance's
+/// values lie over its class's shared names with the field where
+/// `Element.__init__` puts it (what the class's [`KeyMap`] says of that
+/// position, once a [`scan`] has filled it), else by name
+/// ([`get_field`]). `None` for a field not set.
+#[inline]
+fn field(st: &State, i: &PyInstance, f: usize) -> Option<Object> {
+    if let Some(keys) = class_of(i).shared_keys.get() {
+        let kp: *const crate::inst_dict::SharedKeys = keys;
+        let km = &st.keymaps[ELEMENT];
+        if km.keys.load(Ordering::Relaxed) == kp as usize
+            && km.len.load(Ordering::Relaxed) > f
+            && km.field_at(f) == f + 1
+        {
+            // SAFETY: a read that ends before anything else runs.
+            if let Some(v) = unsafe { i.dict.split_peek() }.and_then(|s| s.get_over(kp, f)) {
+                return Some(v.clone());
+            }
+        }
+    }
+    get_field(i, &st.names.element_fields[f])
+}
+
 /// Which of `fields` the attribute name `s` is: the name at position
 /// `hint` first, then by identity (interned names), then by contents.
 #[inline]
@@ -377,9 +402,32 @@ struct KeyMap {
     len: AtomicUsize,
     /// Four bits per name: the field index plus one (0 = not a field).
     map: [AtomicU64; 2],
+    /// How many names there are before the first that is not a field, if
+    /// the first few are the fields in their order (else 0).
+    whole: AtomicUsize,
 }
 
 impl KeyMap {
+    /// The values of `i`, all of them fields and the first few in the
+    /// fields' order, read where they are. `None` for any other instance
+    /// (and before the map is made).
+    ///
+    /// # Safety
+    ///
+    /// Nothing may store an attribute while they are in use.
+    #[inline]
+    unsafe fn in_order<'a>(&self, i: &'a PyInstance) -> Option<&'a [Object]> {
+        let kp: *const crate::inst_dict::SharedKeys = class_of(i).shared_keys.get()?;
+        if self.keys.load(Ordering::Relaxed) != kp as usize {
+            return None;
+        }
+        // SAFETY: the caller's contract.
+        let split = unsafe { i.dict.split_peek() }?;
+        split.get_over(kp, 0)?;
+        let values = split.values();
+        (values.len() <= self.whole.load(Ordering::Relaxed)).then_some(values)
+    }
+
     #[inline]
     fn field_at(&self, pos: usize) -> usize {
         let w = self.map[pos / 16].load(Ordering::Relaxed);
@@ -402,6 +450,10 @@ impl KeyMap {
         self.map[0].store(m[0], Ordering::Relaxed);
         self.map[1].store(m[1], Ordering::Relaxed);
         self.len.store(n, Ordering::Relaxed);
+        let whole = (0..n).take_while(|pos| self.field_at(*pos) != 0).count();
+        let ordered = (0..3).all(|pos| self.field_at(pos) == pos + 1);
+        self.whole
+            .store(if ordered { whole } else { 0 }, Ordering::Relaxed);
         self.keys
             .store(std::ptr::from_ref(keys) as usize, Ordering::Relaxed);
     }
@@ -550,15 +602,11 @@ fn is_element(st: &State, o: &Object) -> bool {
 }
 
 fn new_list(items: Vec<Object>) -> Object {
-    let l = Object::new_list(items);
-    crate::gc_trace::track(&l);
-    l
+    crate::gc_trace::built_list(items)
 }
 
 fn new_dict(d: DictData) -> Object {
-    let o = Object::Dict(Rc::new(RefCell::new(d)));
-    crate::gc_trace::track(&o);
-    o
+    crate::gc_trace::built_dict(d)
 }
 
 /// A copy of `attrib` (`{**attrib}`) for an exact `dict`, `None` for
@@ -754,7 +802,12 @@ fn el_getitem(st: &State, a: &[Object], _kw: Kw) -> Option<Result<Object, Runtim
 
 /// The exact `dict` an exact, plain element's `attrib` holds.
 fn attrib_of(st: &State, o: &Object) -> Option<Dict> {
-    match element_view(st, o)?.attrib? {
+    let i = plain(st, o)?;
+    // (As `view` asks of the children: a list, when set.)
+    if !matches!(field(st, i, E_CHILDREN), None | Some(Object::List(_))) {
+        return None;
+    }
+    match field(st, i, E_ATTRIB)? {
         Object::Dict(d) => Some(d),
         _ => None,
     }
@@ -925,17 +978,19 @@ fn new_iter(cls: Rc<TypeObject>, root: Object, tag: Object, mode: i64) -> Object
     } else {
         (new_list(vec![root, Object::Int(F_VISIT_ROOT)]), tag)
     };
-    let mut i = PyInstance::new(t.cls.clone());
-    i.slots = RefCell::new(SlotStorage::from_layout(
-        t.layout.clone(),
-        vec![
-            stack,
-            tag,
-            Object::Int(mode),
-            Object::Bool(false),
-            Object::Type(cls),
-        ],
-    ));
+    let i = PyInstance::with_slots(
+        t.cls.clone(),
+        SlotStorage::from_layout(
+            t.layout.clone(),
+            vec![
+                stack,
+                tag,
+                Object::Int(mode),
+                Object::Bool(false),
+                Object::Type(cls),
+            ],
+        ),
+    );
     let o = Object::Instance(Rc::new(i));
     crate::gc_trace::track(&o);
     o
@@ -1017,7 +1072,10 @@ impl Frames<'_> {
     #[inline]
     fn set_marker(&mut self, marker: i64) {
         let n = self.0.len();
-        self.0[n - 1] = Object::Int(marker);
+        match &mut self.0[n - 1] {
+            Object::Int(m) => *m = marker,
+            other => *other = Object::Int(marker),
+        }
     }
 
     #[inline]
@@ -1127,10 +1185,53 @@ fn iter_next(a: &[Object]) -> Result<Object, RuntimeError> {
 /// runs in place over the iterator's fields and stack, since it runs no
 /// Python code.
 fn iter_next_fast(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
-    let t = iter_type();
     let Some(Object::Instance(it)) = a.first() else {
         return None;
     };
+    match leaf_step(it)? {
+        Ok(Step::Yield(v)) => Some(Ok(v)),
+        // The full body raises `StopIteration` (the core loop asks it
+        // again for an exhausted leaf iterator anyway).
+        Ok(Step::Done | Step::Decline) => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// How a `for` loop's step of an element iterator went (see
+/// [`for_step`]).
+pub(crate) enum ForStep {
+    Item(Object),
+    /// The iterator is exhausted (and stays so).
+    End,
+    /// Not an element iterator, or a step that needs its full `__next__`.
+    Other,
+}
+
+/// A `for` loop's step over `it` in compiled code: an element iterator's
+/// next element or text (`for e in elem`, `elem.iter()`,
+/// `elem.itertext()`), or its end with no `StopIteration` raised to say
+/// so, when the step runs no Python code.
+#[inline]
+pub(crate) fn for_step(it: &PyInstance) -> ForStep {
+    if !std::ptr::eq(class_of(it), Rc::as_ptr(&iter_type().cls))
+        || crate::gil::free_threading_enabled()
+    {
+        return ForStep::Other;
+    }
+    match leaf_step(it) {
+        Some(Ok(Step::Yield(v))) => ForStep::Item(v),
+        Some(Ok(Step::Done)) => ForStep::End,
+        _ => ForStep::Other,
+    }
+}
+
+/// One step of the element iterator `it` over its fields and stack in
+/// place, when it runs no Python code: what it yields, or `Done` at its
+/// end (which it keeps: the next step is `Done` too). `None`, or
+/// `Decline`, with nothing consumed, for a step the full body takes (a
+/// running iterator, an element the natives don't serve).
+fn leaf_step(it: &PyInstance) -> Option<Result<Step, RuntimeError>> {
+    let t = iter_type();
     let mut exhausted = Object::None;
     let r = write(&it.slots, |s| {
         let v = s.values_for_layout_mut(&t.layout)?;
@@ -1141,8 +1242,11 @@ fn iter_next_fast(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
             // negative and the element is dropped (after this borrow);
             // the full body raises `StopIteration`.
             let i = *i;
-            if i < 0 || !matches!(v[IT_RUNNING], Object::Bool(false)) {
+            if !matches!(v[IT_RUNNING], Object::Bool(false)) {
                 return None;
+            }
+            if i < 0 {
+                return Some(Ok(Step::Done));
             }
             let st = state_of_cls(cls)?;
             return match child_native(st, &v[IT_TAG], i)? {
@@ -1153,7 +1257,7 @@ fn iter_next_fast(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
                 None => {
                     v[IT_STACK] = Object::Int(-1);
                     exhausted = std::mem::replace(&mut v[IT_TAG], Object::None);
-                    None
+                    Some(Ok(Step::Done))
                 }
             };
         }
@@ -1169,13 +1273,7 @@ fn iter_next_fast(a: &[Object]) -> Option<Result<Object, RuntimeError>> {
     })
     .flatten();
     release(exhausted);
-    match r? {
-        Ok(Step::Yield(v)) => Some(Ok(v)),
-        // The full body raises `StopIteration` (the core loop asks it
-        // again for an exhausted leaf iterator anyway).
-        Ok(Step::Done | Step::Decline) => None,
-        Err(e) => Some(Err(e)),
-    }
+    r
 }
 
 /// One step of a sequence iterator (`iter(elem)`): `elem[i]`.
@@ -1209,6 +1307,11 @@ fn seq_step(
     });
     release(gone);
     Ok(child.map_or(Step::Done, Step::Yield))
+}
+
+/// Whether `cls` is `Element` itself, no subclass.
+pub(super) fn is_element_class(cls: &TypeObject) -> bool {
+    state_of_cls(cls).is_some_and(|st| std::ptr::from_ref(cls) as usize == st.class_ptrs[ELEMENT])
 }
 
 #[inline]
@@ -1258,7 +1361,8 @@ fn visit(st: &State, e: &PyInstance, tag: &Object) -> Visit {
                 v.etag = val.clone();
             }
         }
-        E_CHILDREN => v.children = Some(val.clone()),
+        // (A step that yields the element reads them at the next step.)
+        E_CHILDREN if v.hit != Some(true) => v.children = Some(val.clone()),
         _ => {}
     });
     v
@@ -1268,6 +1372,70 @@ fn visit(st: &State, e: &PyInstance, tag: &Object) -> Visit {
 /// already running, so no instance attribute can redirect it.
 const F_VISIT_ROOT: i64 = -5;
 
+/// [`step_iter`] over elements as the natives make them, which is all that
+/// most trees have: the next element, or `None` where the walk (as far as
+/// it got) needs [`step_iter`].
+fn quick_iter(st: &State, frames: &mut Frames<'_>, tag: &Object) -> Option<Object> {
+    let km = &st.keymaps[ELEMENT];
+    // The children of `e`, if it has any.
+    let parent = |e: &PyInstance| {
+        // SAFETY: read at once.
+        match unsafe { km.in_order(e) }?.get(E_CHILDREN)? {
+            Object::List(l) => Some((!read(l, Vec::is_empty)?).then(|| l.clone())),
+            _ => None,
+        }
+    };
+    loop {
+        let (obj, marker) = frames.top()?;
+        if marker == F_VISITED {
+            let Object::Instance(e) = obj else {
+                return None;
+            };
+            match parent(e)? {
+                Some(l) => frames.set_top(Object::List(l), 0),
+                None => frames.pop(),
+            }
+            continue;
+        }
+        if marker < 0 {
+            return None;
+        }
+        let Object::List(l) = obj else { return None };
+        // (`None`: the end. The outer one: anything else.)
+        let next = read(l, |v| {
+            let Some(c) = v.get(marker as usize) else {
+                return Some(None);
+            };
+            let e = st.exact(ELEMENT, c)?;
+            // SAFETY: read at once.
+            let own = unsafe { km.in_order(e) }?.get(E_TAG)?;
+            let hit = match (tag, own) {
+                (Object::None, _) => true,
+                (Object::Str(a), Object::Str(b)) => SharedStr::ptr_eq(a, b) || **a == **b,
+                _ => return None,
+            };
+            Some(Some(if hit {
+                (Some(c.clone()), None)
+            } else {
+                (None, parent(e)?)
+            }))
+        })??;
+        match next {
+            None => frames.pop(),
+            Some((hit, children)) => {
+                frames.set_marker(marker + 1);
+                if let Some(c) = hit {
+                    frames.push(c.clone(), F_VISITED);
+                    return Some(c);
+                }
+                if let Some(l) = children {
+                    frames.push(Object::List(l), 0);
+                }
+            }
+        }
+    }
+}
+
 fn step_iter(
     st: &State,
     frames: &mut Frames<'_>,
@@ -1275,7 +1443,9 @@ fn step_iter(
     it: &PyInstance,
     leaf: bool,
 ) -> Result<Step, RuntimeError> {
-    let n = &st.names;
+    if let Some(e) = quick_iter(st, frames, tag) {
+        return Ok(Step::Yield(e));
+    }
     loop {
         let Some((obj, marker)) = frames.top() else {
             return Ok(Step::Done);
@@ -1317,12 +1487,21 @@ fn step_iter(
                 }
             }
             F_VISITED => {
-                let obj = frames.top_obj();
-                let Object::Instance(e) = &obj else {
+                let Object::Instance(e) = obj else {
                     frames.pop();
                     continue;
                 };
-                match get_field(e, &n.children) {
+                let children = field(st, e, E_CHILDREN);
+                let obj = match &children {
+                    // (A leaf of the tree, most often.)
+                    Some(Object::List(l)) if read(l, Vec::is_empty) == Some(true) => {
+                        frames.pop();
+                        continue;
+                    }
+                    Some(Object::List(_)) => Object::None,
+                    _ => frames.top_obj(),
+                };
+                match children {
                     Some(l @ Object::List(_)) => frames.set_top(l, 0),
                     _ if leaf => return Ok(Step::Decline),
                     other => {
@@ -1418,7 +1597,7 @@ fn text_bearing(tag: &Object) -> bool {
 /// element whose children are a list): `Some(None)` past the end.
 fn child_native(st: &State, e: &Object, i: i64) -> Option<Option<Object>> {
     let inst = st.exact(ELEMENT, e)?;
-    match get_field(inst, &st.names.children)? {
+    match field(st, inst, E_CHILDREN)? {
         Object::List(l) => Some(item(&l, i as usize)),
         _ => None,
     }
@@ -1540,6 +1719,24 @@ fn step_text(
     }
 }
 
+/// The children of `o`, an exact, plain `Element`, as iterating it yields
+/// them (`list(elem)`, `sorted(elem)`), with no iterator made. `None` for
+/// anything else.
+pub(crate) fn element_items(o: &Object) -> Option<Vec<Object>> {
+    let Object::Instance(i) = o else {
+        return None;
+    };
+    if crate::gil::free_threading_enabled() {
+        return None;
+    }
+    let st = state_of_cls(class_of(i))?;
+    let v = element_view(st, o)?;
+    Some(match v.children {
+        Some(l) => crate::object::cloned_vec(&l.try_borrow().ok()?),
+        None => Vec::new(),
+    })
+}
+
 /// `iter(elem)` for an exact `Element` (which has no `__iter__`: CPython
 /// iterates it through `__getitem__`), as a native iterator. `None` for
 /// anything else.
@@ -1601,6 +1798,23 @@ fn el_itertext(st: &State, a: &[Object], kw: Kw) -> Option<Result<Object, Runtim
 
 // ---------------------------------------------------------------------
 // Element.find, findall and findtext.
+
+/// The steps [`path_steps`] last compiled for a path, with what it read
+/// them from: they stand while the path is that one and nothing has
+/// stored into `ElementTree`'s namespace, `ElementPath`'s, or
+/// `ElementPath._cache` since (their mutation stamps, and the count of
+/// module names rebound in place).
+struct PathMemo {
+    path: SharedStr,
+    which: usize,
+    stamps: [u64; 4],
+    cache: Dict,
+    steps: Rc<Vec<PathStep>>,
+}
+
+/// How many paths' steps a module keeps (one `find` or `findall` call
+/// site each, in the common loop).
+const PATH_MEMOS: usize = 4;
 
 /// One step of a selector `ElementPath` compiled: which of its `select`
 /// closures it is, with the closure's tag, key or value.
@@ -1691,16 +1905,63 @@ fn path_steps(
     which: usize,
     path: &Object,
     namespaces: &Object,
-) -> Option<Vec<PathStep>> {
+) -> Option<Rc<Vec<PathStep>>> {
     let Object::Str(p) = path else {
         return None;
     };
-    if !matches!(namespaces, Object::None) || p.ends_with('/') {
+    if !matches!(namespaces, Object::None) {
         return None;
     }
-    let path_ns = st.path_ns.upgrade()?;
+    let (ns, path_ns) = (st.ns.upgrade()?, st.path_ns.upgrade()?);
+    // SAFETY: stamp reads, each ended before anything else runs.
+    let stamps = |cache: &Dict| unsafe {
+        Some([
+            ns.peek()?.mutation_stamp(),
+            path_ns.peek()?.mutation_stamp(),
+            cache.peek()?.mutation_stamp(),
+            crate::object::global_value_epoch(),
+        ])
+    };
+    let slot = (SharedStr::as_ptr(p).cast::<u8>() as usize >> 4).wrapping_add(which) % PATH_MEMOS;
+    // SAFETY: nothing below runs code while the memo is viewed.
+    if let Some(Some(m)) = unsafe { st.path_memo.peek() }.map(|ms| &ms[slot]) {
+        if m.which == which
+            && (SharedStr::ptr_eq(&m.path, p) || *m.path == **p)
+            && stamps(&m.cache) == Some(m.stamps)
+        {
+            return Some(m.steps.clone());
+        }
+    }
+    let (steps, cache) = path_steps_slow(st, &path_ns, which, path, p)?;
+    let steps = Rc::new(steps);
+    if let (Some(stamps), Ok(mut ms)) = (stamps(&cache), st.path_memo.try_borrow_mut()) {
+        ms[slot] = Some(PathMemo {
+            path: p.clone(),
+            which,
+            stamps,
+            cache,
+            steps: steps.clone(),
+        });
+    }
+    Some(steps)
+}
+
+/// [`path_steps`] from `ElementPath`'s own cache (`path_ns` its
+/// namespace, `p` the path's text): the steps, and the cache they came
+/// from.
+#[inline(never)]
+fn path_steps_slow(
+    st: &State,
+    path_ns: &Dict,
+    which: usize,
+    path: &Object,
+    p: &SharedStr,
+) -> Option<(Vec<PathStep>, Dict)> {
+    if p.ends_with('/') {
+        return None;
+    }
     match st.global("ElementPath")? {
-        Object::Module(m) if Rc::ptr_eq(&m.dict, &path_ns) => {}
+        Object::Module(m) if Rc::ptr_eq(&m.dict, path_ns) => {}
         _ => return None,
     }
     let (cache, ok) = {
@@ -1730,7 +1991,7 @@ fn path_steps(
     if probe.exotic.get() {
         return None;
     }
-    compile_selector(&path_ns, &selector)
+    Some((compile_selector(path_ns, &selector)?, cache))
 }
 
 /// An `ElementPath._cache` probe for the key `(path,)`, compared natively:
@@ -1770,7 +2031,7 @@ impl crate::dictmap::Probe for PathKey<'_> {
 /// `e.tag == tag` for an exact element `e` and a `str` tag.
 fn tag_is(st: &State, e: &Object, tag: &SharedStr) -> Option<bool> {
     let inst = st.exact(ELEMENT, e)?;
-    match get_field(inst, &st.names.tag).unwrap_or(Object::None) {
+    match field(st, inst, E_TAG).unwrap_or(Object::None) {
         Object::Str(s) => Some(SharedStr::ptr_eq(&s, tag) || *s == **tag),
         Object::None | Object::Function(_) | Object::Builtin(_) => Some(false),
         _ => None,
@@ -1916,7 +2177,7 @@ fn el_findtext(st: &State, a: &[Object], kw: Kw) -> Option<Result<Object, Runtim
         return Some(Ok(default));
     };
     let inst = st.exact(ELEMENT, &first)?;
-    Some(Ok(match get_field(inst, &st.names.text) {
+    Some(Ok(match field(st, inst, E_TEXT) {
         None | Some(Object::None) => Object::from_static(""),
         Some(t) => t,
     }))
@@ -2856,6 +3117,81 @@ pub(crate) struct Session {
     tail: Object,
     root: Object,
     cls: Rc<TypeObject>,
+    /// What an element's start and end add to a queue of events, if they
+    /// do (see [`event_handler`]).
+    events: [Option<Event>; 2],
+}
+
+/// The name of an event, and the `deque` it goes to.
+type Event = (Object, Object);
+
+/// `_event_handler(event, append, handler)`: a handler for an element's
+/// start or end that calls `handler` and appends `(event, result)`, as
+/// `XMLParser._setevents` makes one. A [`Session`] takes it apart.
+fn event_handler(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [_, _, _] = args else {
+        return Err(type_error("_event_handler() takes 3 arguments"));
+    };
+    Ok(Object::BoundMethod(Rc::new(
+        crate::object::BoundMethod::new(
+            Object::new_tuple(args.to_vec()),
+            Object::Builtin(report().clone()),
+        ),
+    )))
+}
+
+/// The function that [`event_handler`] binds to its arguments.
+fn report() -> &'static Rc<BuiltinFn> {
+    static F: std::sync::OnceLock<Rc<BuiltinFn>> = std::sync::OnceLock::new();
+    F.get_or_init(|| {
+        Rc::new(BuiltinFn {
+            name: "handler",
+            binds_instance: true,
+            call: Box::new(|a| {
+                let Some((Object::Tuple(t), rest)) = a.split_first() else {
+                    return Err(type_error("handler() needs an argument"));
+                };
+                let value = with_interp(|i| i.call_object(t[2].clone(), rest, &[]))?;
+                let event = Object::new_tuple(vec![t[0].clone(), value]);
+                with_interp(|i| i.call_object(t[1].clone(), &[event], &[]))?;
+                Ok(Object::None)
+            }),
+            call_kw: None,
+        })
+    })
+}
+
+/// The handler that `handler` calls, and the event it reports if it is one
+/// of [`event_handler`]'s over a `deque`. `None` for any other reporter.
+fn reported(handler: &Object) -> Option<(Object, Option<Event>)> {
+    let Object::BoundMethod(bm) = handler else {
+        return Some((handler.clone(), None));
+    };
+    let (Object::Builtin(b), Object::Tuple(t)) = (&bm.function, &bm.receiver) else {
+        return Some((handler.clone(), None));
+    };
+    if !Rc::ptr_eq(b, report()) {
+        return Some((handler.clone(), None));
+    }
+    let Object::BoundMethod(append) = &t[1] else {
+        return None;
+    };
+    let queue = &append.receiver;
+    if !matches!(&append.function, Object::Builtin(b) if b.name == "append")
+        || crate::stdlib::collections_native::deque_with_items(queue, |_| ()).is_none()
+    {
+        return None;
+    }
+    Some((t[2].clone(), Some((t[0].clone(), queue.clone()))))
+}
+
+/// Queue `event` of `elem`.
+fn queue(event: Option<&Event>, elem: &Object) {
+    if let Some((name, queue)) = event {
+        let pair = Object::new_tuple(vec![name.clone(), elem.clone()]);
+        // (It fails for no `deque`.)
+        let _ = crate::stdlib::collections_native::deque_append(&[queue.clone(), pair]);
+    }
 }
 
 type Ext = Rc<dyn std::any::Any + Send + Sync>;
@@ -2888,8 +3224,10 @@ impl Session {
         if crate::gil::free_threading_enabled() {
             return None;
         }
-        let (parser, ext) = native_handler(start, 0)?;
-        let (end_parser, _) = native_handler(end, 1)?;
+        let (start, started) = reported(start)?;
+        let (end, ended) = reported(end)?;
+        let (parser, ext) = native_handler(&start, 0)?;
+        let (end_parser, _) = native_handler(&end, 1)?;
         if !Rc::ptr_eq(&parser, &end_parser) {
             return None;
         }
@@ -2938,6 +3276,7 @@ impl Session {
             tail: f.tail,
             root: f.root,
             cls,
+            events: [started, ended],
         }))
     }
 
@@ -3081,6 +3420,7 @@ impl Session {
         }
         append(&self.elems, elem.clone());
         self.stack.push((children, tag));
+        queue(self.events[0].as_ref(), &elem);
         self.last = elem;
         self.tail = Object::Int(0);
         Some(())
@@ -3097,6 +3437,7 @@ impl Session {
         self.flush();
         let elem = write(&self.elems, Vec::pop)??;
         self.stack.pop();
+        queue(self.events[1].as_ref(), &elem);
         self.last = elem;
         self.tail = Object::Int(1);
         Some(())
@@ -3446,6 +3787,7 @@ fn install(args: &[Object]) -> Result<Object, RuntimeError> {
         path_funcs,
         handlers: std::sync::OnceLock::new(),
         keymaps: Default::default(),
+        path_memo: RefCell::new(Default::default()),
     });
     let mut handlers = [0; 3];
     for spec in SPECS {
@@ -3486,6 +3828,15 @@ fn install(args: &[Object]) -> Result<Object, RuntimeError> {
             .insert(DictKey(Object::Str(interned(name))), f);
     }
     let _ = state.handlers.set(handlers);
+    ns.borrow_mut().insert(
+        DictKey(Object::Str(interned("_event_handler"))),
+        Object::Builtin(Rc::new(BuiltinFn {
+            name: "_event_handler",
+            binds_instance: false,
+            call: Box::new(event_handler),
+            call_kw: None,
+        })),
+    );
     for cls in &classes {
         cls.bump_attr_version();
     }

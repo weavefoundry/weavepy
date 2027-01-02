@@ -1727,10 +1727,9 @@ fn mod_reset_event(args: &[Object]) -> Result<Object, RuntimeError> {
 /// address (INADDR_ANY / in6addr_any), port 0.
 fn mod_bind_local(args: &[Object]) -> Result<Object, RuntimeError> {
     let sock = uintptr_arg(args.first(), "handle")?;
-    let family = match args.get(1) {
-        Some(Object::Int(n)) => *n,
-        Some(Object::Bool(v)) => i64::from(*v),
-        _ => return Err(type_error("family must be an int")),
+    // (`socket.AF_INET` is a member of an `IntEnum`.)
+    let Some(family) = args.get(1).and_then(Object::as_i64) else {
+        return Err(type_error("family must be an int"));
     };
     let ret = if family == i64::from(ws::AF_INET) {
         let mut sa: ws::SOCKADDR_IN = unsafe { std::mem::zeroed() };

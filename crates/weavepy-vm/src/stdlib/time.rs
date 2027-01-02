@@ -8,9 +8,8 @@
 
 use crate::sync::Rc;
 use crate::sync::RefCell;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[cfg(not(unix))]
 #[cfg(not(unix))]
 use chrono::Local;
 use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
@@ -19,18 +18,87 @@ use crate::error::{type_error, RuntimeError};
 use crate::import::ModuleCache;
 use crate::object::{BuiltinFn, DictData, DictKey, Object, PyModule};
 
-/// Process-wide origin of `time.monotonic()` / `time.perf_counter()`.
-/// One clock for every thread: a per-thread origin made readings from
-/// two threads disagree by however long the second thread's first call
-/// came after the first's (a `threading.Thread` started 200 ms in read
-/// ~0 where the main thread read ~0.2), which breaks every cross-thread
-/// deadline (`Condition.wait(timeout)` bookkeeping, `queue.Queue.get`,
-/// `concurrent.futures.wait`) and any elapsed-time comparison across
-/// threads. CPython reads one `mach_absolute_time()`/`CLOCK_MONOTONIC`.
-static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+/// The clock of `time.monotonic()` and `time.perf_counter()`, in
+/// nanoseconds: the system's own reading, as CPython's is, so that readings
+/// of two threads or two processes compare, and a program's first one is
+/// far from zero (`monotonic() - 0 > interval` holds). Read as directly as
+/// the system lets it be: `clock_gettime` (which `Instant` calls) costs a
+/// third more than `mach_absolute_time` does.
+#[cfg(target_vendor = "apple")]
+#[allow(deprecated)]
+fn monotonic_nanos() -> i64 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    // The clock's ticks to nanoseconds: the numerator in the high half, the
+    // denominator in the low one, 0 until they're asked for.
+    static SCALE: AtomicU64 = AtomicU64::new(0);
+    #[cold]
+    fn scale() -> u64 {
+        let mut info = libc::mach_timebase_info { numer: 1, denom: 1 };
+        // SAFETY: fills in the struct it's given.
+        let failed = unsafe { libc::mach_timebase_info(&raw mut info) } != 0;
+        let packed = if failed || info.denom == 0 {
+            (1 << 32) | 1
+        } else {
+            (u64::from(info.numer) << 32) | u64::from(info.denom)
+        };
+        SCALE.store(packed, Relaxed);
+        packed
+    }
+    // SAFETY: reads a clock.
+    let ticks = unsafe { libc::mach_absolute_time() };
+    let scale = match SCALE.load(Relaxed) {
+        0 => scale(),
+        known => known,
+    };
+    let (numer, denom) = (scale >> 32, scale & 0xffff_ffff);
+    if numer == denom {
+        return ticks as i64;
+    }
+    (ticks / denom * numer + ticks % denom * numer / denom) as i64
+}
 
-fn monotonic_elapsed() -> Duration {
-    EPOCH.get_or_init(Instant::now).elapsed()
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn monotonic_nanos() -> i64 {
+    cpu_clock_ns(libc::CLOCK_MONOTONIC)
+}
+
+#[cfg(windows)]
+fn monotonic_nanos() -> i64 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn QueryPerformanceCounter(count: *mut i64) -> i32;
+        fn QueryPerformanceFrequency(frequency: *mut i64) -> i32;
+    }
+    static FREQUENCY: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let frequency = *FREQUENCY.get_or_init(|| {
+        let mut n = 0;
+        // SAFETY: fills in the number it's given (it can't fail since
+        // Windows XP).
+        unsafe { QueryPerformanceFrequency(&raw mut n) };
+        n.max(1)
+    });
+    let mut ticks = 0;
+    // SAFETY: as above.
+    unsafe { QueryPerformanceCounter(&raw mut ticks) };
+    let nanos = i128::from(ticks) * 1_000_000_000 / i128::from(frequency);
+    nanos as i64
+}
+
+#[cfg(not(any(unix, windows)))]
+fn monotonic_nanos() -> i64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = EPOCH.get_or_init(std::time::Instant::now);
+    start.elapsed().as_nanos() as i64
+}
+
+/// `time.monotonic()`'s value.
+pub(crate) fn monotonic_secs() -> f64 {
+    monotonic_nanos() as f64 / 1e9
+}
+
+/// Whether `f` is `time.monotonic` itself.
+pub(crate) fn is_monotonic(f: &Object) -> bool {
+    matches!(f, Object::Builtin(b) if b.name == "monotonic" && !b.binds_instance)
 }
 
 pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
@@ -273,7 +341,7 @@ fn b(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeError>) ->
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }))
 }
@@ -293,8 +361,7 @@ fn struct_time_type() -> Rc<crate::types::TypeObject> {
     // (The registry memoises the type per thread too; this skips building
     // the layout and the name lookup for every `localtime`.)
     thread_local! {
-        static TYPE: std::cell::OnceCell<Rc<crate::types::TypeObject>> =
-            const { std::cell::OnceCell::new() };
+        static TYPE: crate::gil::ReleaseUnderGil<std::cell::OnceCell<Rc<crate::types::TypeObject>>> = const { crate::gil::ReleaseUnderGil::new(std::cell::OnceCell::new()) };
     }
     TYPE.with(|t| {
         t.get_or_init(|| {
@@ -321,8 +388,7 @@ fn make_struct_time(values: Vec<Object>) -> Object {
 /// `tm_gmtoff` and `tm_zone` (the order `with_tz_extras` stores them in).
 fn struct_time_keys() -> std::rc::Rc<[DictKey]> {
     thread_local! {
-        static KEYS: std::cell::OnceCell<std::rc::Rc<[DictKey]>> =
-            const { std::cell::OnceCell::new() };
+        static KEYS: crate::gil::ReleaseUnderGil<std::cell::OnceCell<std::rc::Rc<[DictKey]>>> = const { crate::gil::ReleaseUnderGil::new(std::cell::OnceCell::new()) };
     }
     KEYS.with(|k| {
         k.get_or_init(|| {
@@ -353,8 +419,7 @@ fn make_struct_time_tz(values: Vec<Object>, gmtoff: i64, zone: Object) -> Object
 #[cfg(unix)]
 fn zone_str(bytes: &[u8]) -> Object {
     thread_local! {
-        static LAST: std::cell::RefCell<Option<(Vec<u8>, Object)>> =
-            const { std::cell::RefCell::new(None) };
+        static LAST: crate::gil::ReleaseUnderGil<std::cell::RefCell<Option<(Vec<u8>, Object)>>> = const { crate::gil::ReleaseUnderGil::new(std::cell::RefCell::new(None)) };
     }
     LAST.with(|last| {
         if let Some((b, z)) = &*last.borrow() {
@@ -368,6 +433,35 @@ fn zone_str(bytes: &[u8]) -> Object {
     })
 }
 
+/// `time.strptime` for the usual formats (see `strptime_native`).
+fn strptime_plain(args: &[Object]) -> Option<Object> {
+    let (s, format) = match args {
+        [Object::Str(s)] => (s, "%a %b %d %H:%M:%S %Y"),
+        [Object::Str(s), Object::Str(f)] => (s, &**f),
+        _ => return None,
+    };
+    let p = super::strptime_native::parse(s, format)?;
+    if p.offset.is_some() {
+        return None;
+    }
+    let (weekday, yday) = super::datetime_native::week_and_year_day(p.year, p.month, p.day)?;
+    Some(make_struct_time(
+        [
+            p.year,
+            p.month,
+            p.day,
+            p.hour,
+            p.minute,
+            p.second,
+            p.weekday.unwrap_or(weekday),
+            yday,
+            -1,
+        ]
+        .map(Object::Int)
+        .to_vec(),
+    ))
+}
+
 /// `time.strptime(string[, format])` — parse a time string to a
 /// `struct_time`. CPython's `timemodule.c` delegates to the pure-Python
 /// `_strptime._strptime_time`; we do the same so the full locale-aware
@@ -378,6 +472,9 @@ fn time_strptime(args: &[Object]) -> Result<Object, RuntimeError> {
             "strptime() takes 1 or 2 arguments ({} given)",
             args.len()
         )));
+    }
+    if let Some(t) = strptime_plain(args) {
+        return Ok(t);
     }
     let ptr = crate::vm_singletons::current_interpreter_ptr().ok_or_else(|| {
         crate::error::runtime_error("time.strptime requires a running interpreter")
@@ -422,15 +519,23 @@ fn time_get_clock_info(args: &[Object]) -> Result<Object, RuntimeError> {
         _ => return Err(type_error("get_clock_info() argument must be a str")),
     };
     let (implementation, monotonic, adjustable) = match name.as_str() {
-        "monotonic" | "perf_counter" => ("mach_absolute_time()", true, false),
+        "monotonic" | "perf_counter" => {
+            let clock = if cfg!(target_vendor = "apple") {
+                "mach_absolute_time()"
+            } else if cfg!(windows) {
+                "QueryPerformanceCounter()"
+            } else {
+                "clock_gettime(CLOCK_MONOTONIC)"
+            };
+            (clock, true, false)
+        }
         "time" => ("clock_gettime(CLOCK_REALTIME)", false, true),
         "process_time" => ("clock_gettime(CLOCK_PROCESS_CPUTIME_ID)", true, false),
         "thread_time" => ("clock_gettime(CLOCK_THREAD_CPUTIME_ID)", true, false),
         other => return Err(crate::error::value_error(format!("unknown clock: {other}"))),
     };
     thread_local! {
-        static CLOCK_INFO_TYPE: RefCell<Option<Rc<crate::types::TypeObject>>> =
-            const { RefCell::new(None) };
+        static CLOCK_INFO_TYPE: crate::gil::ReleaseUnderGil<RefCell<Option<Rc<crate::types::TypeObject>>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
     }
     let cls = CLOCK_INFO_TYPE.with(|slot| {
         if let Some(c) = slot.borrow().as_ref() {
@@ -471,16 +576,15 @@ fn time_get_clock_info(args: &[Object]) -> Result<Object, RuntimeError> {
 }
 
 fn time_monotonic(_args: &[Object]) -> Result<Object, RuntimeError> {
-    let elapsed = monotonic_elapsed();
-    Ok(Object::Float(elapsed.as_secs_f64()))
+    Ok(Object::Float(monotonic_secs()))
 }
 
 fn time_monotonic_ns(_args: &[Object]) -> Result<Object, RuntimeError> {
-    let elapsed = monotonic_elapsed();
-    Ok(Object::Int(elapsed.as_nanos() as i64))
+    Ok(Object::Int(monotonic_nanos()))
 }
 
-/// CPU time consumed, in nanoseconds, from the requested POSIX clock.
+/// The requested POSIX clock's reading (CPU time consumed, or the
+/// monotonic clock), in nanoseconds.
 /// Non-Unix targets fall back to the monotonic wall clock (the closest
 /// available upper bound; the Windows CI lane only runs the Rust tests).
 #[cfg(unix)]
@@ -503,7 +607,7 @@ fn process_time_ns_value() -> i64 {
     }
     #[cfg(not(unix))]
     {
-        monotonic_elapsed().as_nanos() as i64
+        monotonic_nanos()
     }
 }
 
@@ -514,7 +618,7 @@ fn thread_time_ns_value() -> i64 {
     }
     #[cfg(not(unix))]
     {
-        monotonic_elapsed().as_nanos() as i64
+        monotonic_nanos()
     }
 }
 
@@ -544,7 +648,7 @@ fn time_sleep(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "'{}' object cannot be interpreted as an integer or float",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => return Err(type_error("sleep() takes exactly one argument (0 given)")),
@@ -752,8 +856,9 @@ fn gettmarg(arg: Option<&Object>, func: &str) -> Result<TmFields, RuntimeError> 
         // A `struct_time`'s visible fields are its tuple's (they are
         // read-only).
         Some(Object::Instance(inst))
-            if std::ptr::eq(inst.cls_raw(), Rc::as_ptr(&struct_time_type()))
-                && matches!(inst.native.get(), Some(Object::Tuple(t)) if t.len() == 9) =>
+            if matches!(inst.native.get(), Some(Object::Tuple(t))
+                if t.len() == 9
+                    || !std::ptr::eq(inst.cls_raw(), Rc::as_ptr(&struct_time_type()))) =>
         {
             match inst.native.get() {
                 Some(Object::Tuple(t)) => t.to_vec(),
@@ -952,6 +1057,24 @@ fn strftime_chunk(chunk: &str, tm: &libc::tm) -> String {
     }
 }
 
+/// `fmt`, an ASCII format with no `%Z`, rendered for a `date`, `time` or
+/// `datetime`'s fields as `time.strftime` renders it for their time tuple.
+#[cfg(unix)]
+pub(crate) fn strftime_fields(fmt: &str, [y, m, d, hh, mm, ss, wday, yday]: [i64; 8]) -> String {
+    // SAFETY: an all-zero `tm` is a valid one (its zone a null pointer).
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = (y - 1900) as i32;
+    tm.tm_mon = (m - 1) as i32;
+    tm.tm_mday = d as i32;
+    tm.tm_hour = hh as i32;
+    tm.tm_min = mm as i32;
+    tm.tm_sec = ss as i32;
+    tm.tm_wday = wday as i32;
+    tm.tm_yday = (yday - 1) as i32;
+    tm.tm_isdst = -1;
+    strftime_chunk(fmt, &tm)
+}
+
 fn time_strftime(args: &[Object]) -> Result<Object, RuntimeError> {
     // A format string may carry lone surrogates: `_pydatetime._wrap_strftime`
     // splices the object's `%Z`/`%z`/`%f` values in *before* calling us, so a
@@ -959,7 +1082,8 @@ fn time_strftime(args: &[Object]) -> Result<Object, RuntimeError> {
     // (`t.strftime('%y\ud800%m')`) arrives as an `Object::WStr`. Bridge the
     // code points into the PUA window — non-ASCII chars are copied through
     // verbatim (never handed to libc), then mapped back at the end.
-    let cps = match args.first() {
+    let format = args.first().map(crate::plain_args::plain);
+    let cps = match &format {
         // An ASCII format (the usual one) is its own bridge encoding.
         Some(Object::Str(s)) if s.is_ascii() => {
             return strftime_bridged(s.to_string(), args);
@@ -968,7 +1092,7 @@ fn time_strftime(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "strftime() argument 1 must be str, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => return Err(type_error("strftime expects format string")),
@@ -1116,7 +1240,7 @@ fn time_ctime(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "ctime() argument must be a number, not '{}'",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -1175,7 +1299,8 @@ fn float_to_timestamp(f: f64) -> Result<i64, RuntimeError> {
             "timestamp out of range for platform time_t",
         ));
     }
-    Ok(f as i64)
+    // (Rounded down, as `_PyTime_ROUND_FLOOR` does: `-1.5` is in second -2.)
+    Ok(f.floor() as i64)
 }
 
 #[cfg(not(unix))]
@@ -1296,6 +1421,52 @@ fn time_localtime(args: &[Object]) -> Result<Object, RuntimeError> {
     #[cfg(not(unix))]
     {
         Ok(struct_time_from_local(local_from_timestamp(secs)?))
+    }
+}
+
+/// The year, month, day, hour, minute and second of the time `secs`, in
+/// UTC or as `time.localtime` gives it.
+pub(crate) fn civil_fields(secs: i64, utc: bool) -> Option<[i64; 6]> {
+    if utc {
+        let dt = utc_from_timestamp(secs).ok()?;
+        return Some([
+            i64::from(dt.year()),
+            i64::from(dt.month()),
+            i64::from(dt.day()),
+            i64::from(dt.hour()),
+            i64::from(dt.minute()),
+            i64::from(dt.second()),
+        ]);
+    }
+    #[cfg(unix)]
+    {
+        let t: libc::time_t = secs as libc::time_t;
+        // SAFETY: an all-zero `tm` is a valid one, and `localtime_r`
+        // fills it.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        if unsafe { libc::localtime_r(&raw const t, &raw mut tm) }.is_null() {
+            return None;
+        }
+        Some([
+            i64::from(tm.tm_year) + 1900,
+            i64::from(tm.tm_mon) + 1,
+            i64::from(tm.tm_mday),
+            i64::from(tm.tm_hour),
+            i64::from(tm.tm_min),
+            i64::from(tm.tm_sec),
+        ])
+    }
+    #[cfg(not(unix))]
+    {
+        let dt = local_from_timestamp(secs).ok()?;
+        Some([
+            i64::from(dt.year()),
+            i64::from(dt.month()),
+            i64::from(dt.day()),
+            i64::from(dt.hour()),
+            i64::from(dt.minute()),
+            i64::from(dt.second()),
+        ])
     }
 }
 

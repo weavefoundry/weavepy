@@ -811,3 +811,31 @@ pub fn builtin_doc_for(path: &str) -> Option<&'static str> {
         .ok()
         .map(|i| BUILTIN_DOCS[i].1)
 }
+
+/// [`builtin_doc_for`] of `"{owner}.{name}"`, without building the key:
+/// a bound builtin method's `__doc__` walks its receiver's MRO with one
+/// lookup a class, and `functools.wraps` reads it for every wrapper. A
+/// class with no members in the table (most of an `io` class's MRO) is
+/// one hash lookup.
+pub fn builtin_doc_for_member(owner: &str, name: &str) -> Option<&'static str> {
+    // Each class's members, a run of the sorted table (`"list."` sorts
+    // ahead of every other key that starts `"list"` and goes on).
+    static OWNERS: std::sync::OnceLock<std::collections::HashMap<&'static str, (usize, usize)>> =
+        std::sync::OnceLock::new();
+    let owners = OWNERS.get_or_init(|| {
+        let mut m = std::collections::HashMap::new();
+        for (i, (k, _)) in BUILTIN_DOCS.iter().enumerate() {
+            if let Some((owner, _)) = k.split_once('.') {
+                m.entry(owner)
+                    .and_modify(|r: &mut (usize, usize)| r.1 = i + 1)
+                    .or_insert((i, i + 1));
+            }
+        }
+        m
+    });
+    let &(a, b) = owners.get(owner)?;
+    let run = &BUILTIN_DOCS[a..b];
+    run.binary_search_by(|(k, _)| k[owner.len() + 1..].cmp(name))
+        .ok()
+        .map(|i| run[i].1)
+}

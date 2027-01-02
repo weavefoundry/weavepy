@@ -12,7 +12,7 @@ use std::mem::{align_of, size_of, ManuallyDrop, MaybeUninit};
 use std::ops::Deref;
 use std::ptr::{self, NonNull};
 use std::sync::{
-    atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     Arc, Weak,
 };
 
@@ -32,6 +32,10 @@ mod sealed {
 /// the allocation for the weak owners (see [`ThinWeak`]).
 pub unsafe trait ThinPayload: sealed::Sealed {
     type View: ?Sized;
+    /// Whether an allocation may be an object of C's too, as it is
+    /// ([`ThinArc::c_object`]): it has the words of CPython's struct for the
+    /// value, and no destructor.
+    const C_OBJECT: bool = false;
     /// Release the last reference to a payload. A payload whose release
     /// can release more containers goes through `rc::release_nested`.
     fn release_last(last: Arc<Self>) {
@@ -44,6 +48,11 @@ pub unsafe trait ThinPayload: sealed::Sealed {
 /// The words from an `Arc` allocation's start (its strong count) to the
 /// payload: the two counts. Every thin payload is aligned to at most 16.
 const COUNT_WORDS: usize = 2;
+
+/// What tells the address of a type from a count of weak references in the
+/// word after the strong count: C has the object from then on, and nothing
+/// has a weak reference to it (see [`ThinArc::c_object`]).
+const TYPED: usize = 1 << 16;
 
 /// A single-word strong owner of a length-prefixed Arc payload. Its word
 /// addresses the allocation's start, the strong count, as an `Rc`'s does:
@@ -133,10 +142,78 @@ impl<T: ?Sized + ThinPayload> ThinArc<T> {
     }
 
     pub fn weak_count(this: &Self) -> usize {
+        if this.is_typed() {
+            return 0;
+        }
         Arc::weak_count(&this.arc_view())
     }
 
+    /// The count of weak references, the strong ones' own among them, or the
+    /// address of the C type.
+    #[inline(always)]
+    fn weak_word(&self) -> &AtomicUsize {
+        // SAFETY: the second word of the live allocation (`ArcInner` is
+        // `repr(C)`), which is only ever read and written atomically.
+        unsafe { &*self.data.as_ptr().add(1).cast::<AtomicUsize>() }
+    }
+
+    /// Whether C has seen the object (see [`Self::c_object`]).
+    #[inline(always)]
+    fn is_typed(&self) -> bool {
+        T::C_OBJECT && self.weak_word().load(Ordering::Relaxed) >= TYPED
+    }
+
+    /// The allocation as an object of C's: its first word is the count of
+    /// references, C's and the interpreter's alike, the second is `ty`, its
+    /// type, from now on, and what follows is as CPython's struct has it.
+    /// The reference stays the caller's.
+    ///
+    /// A value that something has a weak reference to can't be one.
+    #[inline(always)]
+    pub fn c_object(this: &Self, ty: usize) -> *mut std::ffi::c_void {
+        const { assert!(T::C_OBJECT && !std::mem::needs_drop::<T>()) };
+        let word = this.weak_word();
+        let now = word.load(Ordering::Relaxed);
+        if now != ty {
+            assert!(now == 1 && ty >= TYPED, "a weak reference to a C object");
+            word.store(ty, Ordering::Relaxed);
+        }
+        this.data.as_ptr().cast()
+    }
+
+    /// The owner of a reference to the object at `p`, C's own until now.
+    ///
+    /// # Safety
+    ///
+    /// `p` came from [`Self::c_object`] of the same payload type, and the
+    /// caller gives a reference up.
+    #[inline(always)]
+    pub unsafe fn from_c_object(p: *mut std::ffi::c_void) -> Self {
+        Self {
+            // SAFETY: the caller's contract.
+            data: unsafe { NonNull::new_unchecked(p.cast()) },
+            ownership: PhantomData,
+        }
+    }
+
+    /// Free the object at `p`, whose last reference C has given up: its
+    /// count is zero.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::from_c_object`]'s, but that no reference is left.
+    #[inline]
+    pub unsafe fn free_c_object(p: *mut std::ffi::c_void) {
+        // SAFETY: nothing but the caller has the object, so that its count is
+        // the caller's to write; the one reference is dropped at once.
+        unsafe {
+            (*p.cast::<AtomicUsize>()).store(1, Ordering::Relaxed);
+            drop(Self::from_c_object(p));
+        }
+    }
+
     pub fn downgrade(this: &Self) -> ThinWeak<T> {
+        assert!(!this.is_typed(), "a weak reference to a C object");
         let weak = Weak::into_raw(Arc::downgrade(&this.arc_view()));
         ThinWeak {
             // SAFETY: a weak pointer from a live Arc is its non-null payload
@@ -144,6 +221,17 @@ impl<T: ?Sized + ThinPayload> ThinArc<T> {
             data: unsafe { NonNull::new_unchecked(weak.cast::<usize>().cast_mut()) },
             ownership: PhantomData,
         }
+    }
+
+    /// The payload of a handle that is its allocation's only owner.
+    ///
+    /// # Safety
+    ///
+    /// No other strong or weak owner of the allocation exists.
+    #[inline]
+    pub(crate) unsafe fn get_mut_unchecked(this: &mut Self) -> &mut T {
+        // SAFETY: the caller's contract; this owner keeps it alive.
+        unsafe { &mut *this.raw().cast_mut() }
     }
 
     pub fn get_mut(this: &mut Self) -> Option<&mut T> {
@@ -156,9 +244,18 @@ impl<T: ?Sized + ThinPayload> ThinArc<T> {
             unsafe {
                 let counts = this.data.as_ptr().cast::<std::sync::atomic::AtomicUsize>();
                 let sole = (*counts).load(std::sync::atomic::Ordering::Relaxed) == 1
-                    && (*counts.add(1)).load(std::sync::atomic::Ordering::Relaxed) == 1;
+                    && ((*counts.add(1)).load(std::sync::atomic::Ordering::Relaxed) == 1
+                        || this.is_typed());
                 return sole.then(|| &mut *this.raw().cast_mut());
             }
+        }
+        if this.is_typed() {
+            // (No weak reference can add an owner.)
+            // SAFETY: as above.
+            return unsafe {
+                let count = &*this.data.as_ptr().cast::<AtomicUsize>();
+                (count.load(Ordering::Acquire) == 1).then(|| &mut *this.raw().cast_mut())
+            };
         }
         let mut view = this.arc_view();
         let raw = ptr::from_mut(Arc::get_mut(&mut view)?);
@@ -193,10 +290,48 @@ impl<T: ?Sized + ThinPayload> Drop for ThinArc<T> {
             }
             // Text and byte payloads have no destructor: their last owner
             // can free them without `Arc`'s locked decrements.
-            if !std::mem::needs_drop::<T>() && crate::rc::try_free_last(self.raw()) {
-                return;
+            if !std::mem::needs_drop::<T>() {
+                if crate::rc::try_free_last(self.raw()) {
+                    return;
+                }
+                if T::C_OBJECT {
+                    release_c_object(self);
+                    return;
+                }
             }
             T::release_last(Arc::from_raw(self.raw()))
+        }
+    }
+}
+
+/// [`ThinArc`]'s drop of what may be an object of C's, whose second word is
+/// its type then, no count of `Arc`'s.
+///
+/// # Safety
+///
+/// `this` has a strong reference, which it gives up here.
+#[inline(never)]
+unsafe fn release_c_object<T: ?Sized + ThinPayload>(this: &ThinArc<T>) {
+    // SAFETY: as `Arc`'s own drop: whoever takes the last reference sees
+    // every other owner's writes, and is alone with the allocation. The
+    // payload has no destructor.
+    unsafe {
+        let raw = this.raw();
+        if this.is_typed() && crate::rc::refcounts_biased() {
+            // (The last one: `Drop` would have released another.)
+            crate::rc::free_arc(raw);
+            return;
+        }
+        let count = &*this.data.as_ptr().cast::<AtomicUsize>();
+        if count.fetch_sub(1, Ordering::Release) != 1 {
+            return;
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
+        if this.is_typed() {
+            crate::rc::free_arc(raw);
+        } else {
+            // (The strong references' own weak one.)
+            drop(Weak::from_raw(raw));
         }
     }
 }
@@ -324,15 +459,31 @@ pub struct SliceStorage<T> {
     items: [T],
 }
 impl<T> sealed::Sealed for SliceStorage<T> {}
-// SAFETY: repr(C) places the immutable usize first; the last slice carries len.
-// The constructors initialize exactly that many elements in the original Arc.
+impl<T> SliceStorage<T> {
+    /// Elements in the allocation past the slice's own: a zero after plain
+    /// one-byte ones (`bytes`), so that C can be handed them where they are
+    /// ([`SharedSlice::as_c_bytes`]), as it can a `str`'s text.
+    const TAIL: usize = if size_of::<T>() == 1 && !std::mem::needs_drop::<T>() {
+        1
+    } else {
+        0
+    };
+}
+// SAFETY: repr(C) places the immutable usize first; the last slice carries len
+// (and the tail). The constructors initialize exactly that many elements in the
+// original Arc.
 unsafe impl<T> ThinPayload for SliceStorage<T> {
     type View = [T];
+    /// (CPython's `PyBytesObject`: a count, the type, the length, the hash,
+    /// the bytes, and a zero.)
+    const C_OBJECT: bool = Self::TAIL == 1;
     fn pointer(data: *const usize, len: usize) -> *const Self {
-        ptr::slice_from_raw_parts(data.cast::<T>(), len) as *const Self
+        ptr::slice_from_raw_parts(data.cast::<T>(), len + Self::TAIL) as *const Self
     }
+    #[inline(always)]
     fn view(&self) -> &[T] {
-        &self.items
+        // SAFETY: the items are the slice's `len` and the tail.
+        unsafe { self.items.get_unchecked(..self.len) }
     }
 }
 
@@ -350,10 +501,27 @@ impl<T> SharedSlice<T> {
             .extend(Layout::new::<AtomicI64>())
             .expect("slice header exceeds layout limit")
             .0
-            .extend(Layout::array::<T>(len).expect("slice elements exceed layout limit"))
+            .extend(
+                Layout::array::<T>(len + SliceStorage::<T>::TAIL)
+                    .expect("slice elements exceed layout limit"),
+            )
             .expect("slice header exceeds layout limit")
             .0
             .pad_to_align()
+    }
+
+    /// Write the zero after the `len` items at `dst` (see
+    /// [`SliceStorage::TAIL`]).
+    ///
+    /// # Safety
+    ///
+    /// `dst` must be the items' place in an allocation of [`Self::layout`].
+    #[inline(always)]
+    unsafe fn end(dst: *mut T, len: usize) {
+        if SliceStorage::<T>::TAIL == 1 {
+            // SAFETY: (the caller's contract; one byte wide)
+            unsafe { dst.add(len).cast::<u8>().write(0) };
+        }
     }
 
     /// The memoised Python hash of the contents, computing and recording
@@ -366,7 +534,7 @@ impl<T> SharedSlice<T> {
         if h != -1 {
             return h;
         }
-        let h = compute(&storage.items);
+        let h = compute(ThinPayload::view(storage));
         storage.hash.store(h, Ordering::Relaxed);
         h
     }
@@ -387,7 +555,8 @@ impl<T> SharedSlice<T> {
         let len = items.len();
         let storage = Arc::<[Word]>::new_uninit_slice(layout.size() / size_of::<Word>());
         let data = Arc::into_raw(storage).cast::<T>().cast_mut();
-        let raw = ptr::slice_from_raw_parts_mut(data, len) as *mut SliceStorage<T>;
+        let raw = ptr::slice_from_raw_parts_mut(data, len + SliceStorage::<T>::TAIL)
+            as *mut SliceStorage<T>;
         // SAFETY: the original word slice and target have identical padded
         // payload size/alignment. All fields are initialized before any Arc
         // can read them. Vec's iterator moves exactly len elements without
@@ -396,9 +565,19 @@ impl<T> SharedSlice<T> {
             ptr::addr_of_mut!((*raw).len).write(len);
             ptr::addr_of_mut!((*raw).hash).write(AtomicI64::new(-1));
             let dst = ptr::addr_of_mut!((*raw).items).cast::<T>();
-            for (i, value) in items.into_iter().enumerate() {
-                dst.add(i).write(value);
+            if std::mem::needs_drop::<T>() {
+                for (i, value) in items.into_iter().enumerate() {
+                    dst.add(i).write(value);
+                }
+            } else {
+                // (Elements with no drop glue move as one bulk copy: the
+                // `Vec` then frees only its buffer.)
+                let mut items = std::mem::ManuallyDrop::new(items);
+                ptr::copy_nonoverlapping(items.as_ptr(), dst, len);
+                items.set_len(0);
+                std::mem::ManuallyDrop::drop(&mut items);
             }
+            Self::end(dst, len);
             Self::from_arc(Arc::from_raw(raw))
         }
     }
@@ -424,7 +603,8 @@ impl<T> SharedSlice<T> {
         let len = items.len();
         let storage = Arc::<[Word]>::new_uninit_slice(layout.size() / size_of::<Word>());
         let data = Arc::into_raw(storage).cast::<T>().cast_mut();
-        let raw = ptr::slice_from_raw_parts_mut(data, len) as *mut SliceStorage<T>;
+        let raw = ptr::slice_from_raw_parts_mut(data, len + SliceStorage::<T>::TAIL)
+            as *mut SliceStorage<T>;
         // SAFETY: equal size/alignment conversion as in from_vec_aligned. The
         // initialized Copy elements are copied once, with no temporary Vec.
         unsafe {
@@ -432,6 +612,116 @@ impl<T> SharedSlice<T> {
             ptr::addr_of_mut!((*raw).hash).write(AtomicI64::new(-1));
             let dst = ptr::addr_of_mut!((*raw).items).cast::<T>();
             ptr::copy_nonoverlapping(items.as_ptr(), dst, len);
+            Self::end(dst, len);
+            Self::from_arc(Arc::from_raw(raw))
+        }
+    }
+}
+impl SharedSlice<u8> {
+    /// The address of the bytes, which a zero follows: a C string where
+    /// they lie, for as long as `this` (or another owner of them) lives.
+    #[inline]
+    pub fn as_c_bytes(this: &Self) -> *const u8 {
+        // SAFETY: (the pointer covers the zero, which the slice doesn't)
+        unsafe { ptr::addr_of!((*this.raw()).items) }.cast()
+    }
+
+    /// `len` bytes that C is to write: nothing is in them yet.
+    #[inline]
+    pub fn staged(len: usize) -> Self {
+        // SAFETY: a byte is one whatever the allocator left in it, and who
+        // reads it before C has written it gets what CPython would give.
+        unsafe { Self::build_uninit(len, |_| {}) }
+    }
+
+    /// The first bytes of `this`, or all of them and more after those that
+    /// are for C to write, `len` in all: in the same allocation, resized, if
+    /// nothing else has it.
+    pub fn resized(mut this: Self, len: usize) -> Self {
+        let old = this.len();
+        if ThinArc::get_mut(&mut this).is_none() {
+            let new = Self::staged(len);
+            // SAFETY: no more than either has.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    Self::as_c_bytes(&this),
+                    Self::as_c_bytes(&new).cast_mut(),
+                    old.min(len),
+                );
+            }
+            return new;
+        }
+        // SAFETY: the sole owner's allocation, and the payload's layouts; the
+        // length and the zero are written at once, and a byte is one whatever
+        // is in it.
+        unsafe {
+            resize_payload(&mut this.data, Self::layout(old), Self::layout(len));
+            let raw = this.payload();
+            raw.write(len);
+            let storage = this.raw().cast_mut();
+            (*storage).hash.store(-1, Ordering::Relaxed);
+            Self::end(ptr::addr_of_mut!((*storage).items).cast::<u8>(), len);
+        }
+        this
+    }
+}
+
+/// Resize the allocation at `data`, whose payload has the layout `old`, for
+/// one of `new`.
+///
+/// # Safety
+///
+/// Only the caller has the allocation, which `Arc` made for such a payload;
+/// the payload's length is the caller's to write next.
+unsafe fn resize_payload(data: &mut NonNull<usize>, old: Layout, new: Layout) {
+    // (`ArcInner` is `repr(C)`: the two counts, and the payload after them.)
+    let whole = |payload: Layout| {
+        Layout::new::<[usize; COUNT_WORDS]>()
+            .extend(payload)
+            .expect("object exceeds layout limit")
+            .0
+            .pad_to_align()
+    };
+    let (old, new) = (whole(old), whole(new));
+    // SAFETY: the layout that it was allocated with.
+    let moved = unsafe { std::alloc::realloc(data.as_ptr().cast(), old, new.size()) };
+    *data = NonNull::new(moved.cast()).unwrap_or_else(|| std::alloc::handle_alloc_error(new));
+}
+impl<T: Copy> SharedSlice<T> {
+    /// A slice of `len` elements that `fill` writes in place through the
+    /// pointer to its first element: one allocation, no copy.
+    ///
+    /// # Safety
+    ///
+    /// `fill` must initialize all `len` elements.
+    pub unsafe fn build_uninit(len: usize, fill: impl FnOnce(*mut T)) -> Self {
+        let layout = Self::layout(len);
+        macro_rules! allocate {
+            ($($word:ty),*) => { $(if layout.align() == align_of::<$word>() && layout.size() % size_of::<$word>() == 0 {
+                // SAFETY: the caller's contract.
+                return unsafe { Self::fill_aligned::<$word>(len, layout, fill) };
+            })* };
+        }
+        allocate!(u8, u16, u32, usize, u64, AtomicU64, u128);
+        panic!("unsupported shared slice alignment: {}", layout.align());
+    }
+
+    /// # Safety
+    ///
+    /// As [`Self::build_uninit`]'s.
+    unsafe fn fill_aligned<Word>(len: usize, layout: Layout, fill: impl FnOnce(*mut T)) -> Self {
+        let storage = Arc::<[Word]>::new_uninit_slice(layout.size() / size_of::<Word>());
+        let data = Arc::into_raw(storage).cast::<T>().cast_mut();
+        let raw = ptr::slice_from_raw_parts_mut(data, len + SliceStorage::<T>::TAIL)
+            as *mut SliceStorage<T>;
+        // SAFETY: as in `from_copy_aligned`; `fill` initializes the
+        // elements (the caller's word) before any Arc can read them.
+        unsafe {
+            ptr::addr_of_mut!((*raw).len).write(len);
+            ptr::addr_of_mut!((*raw).hash).write(AtomicI64::new(-1));
+            let dst = ptr::addr_of_mut!((*raw).items).cast::<T>();
+            fill(dst);
+            Self::end(dst, len);
             Self::from_arc(Arc::from_raw(raw))
         }
     }
@@ -460,6 +750,15 @@ impl<T: Copy, const N: usize> From<&[T; N]> for SharedSlice<T> {
 /// The code-point count of a [`StrStorage`] not yet counted.
 const CHARS_UNKNOWN: usize = usize::MAX;
 
+/// [`StrStorage::chars`] of a string not yet counted, or of one too long.
+pub(crate) const NO_CHARS: u32 = u32::MAX;
+
+/// [`StrStorage::state`] of ASCII text, as CPython's `PyASCIIObject` has it:
+/// one byte a character, right after the struct.
+const STATE_ASCII: u32 = 1 << 2 | 1 << 5 | 1 << 6;
+/// The bit of it that says that the text is ASCII.
+const ASCII_BIT: u32 = 1 << 6;
+
 /// UTF-8 text payload: [`SliceStorage`]'s length and memoised hash, plus
 /// the memoised code-point count (`CHARS_UNKNOWN` until first needed).
 /// CPython's PEP 393 strings know their length in code points, and with
@@ -467,26 +766,192 @@ const CHARS_UNKNOWN: usize = usize::MAX;
 /// bounds, and every ASCII fast path the same O(1) answer, and lets a
 /// string derived from ASCII text (a split field, a case mapping, a join
 /// of ASCII parts) be born knowing it.
+///
+/// A NUL byte that isn't part of the text follows it, so that C can be
+/// handed the text where it is ([`SharedStr::as_c_text`]).
+///
+/// The words of an ASCII string are those of CPython's `PyASCIIObject`: a
+/// count, the type, the length, the hash, the `state`, and the text after
+/// four bytes that nobody reads there, where the count of code points is. So
+/// that C has the same object (see [`ThinArc::c_object`]).
 #[repr(C)]
 #[derive(Debug)]
 pub struct StrStorage {
     len: usize,
     hash: AtomicI64,
-    chars: AtomicUsize,
+    state: AtomicU32,
+    chars: AtomicU32,
     bytes: [u8],
 }
 impl sealed::Sealed for StrStorage {}
+
+impl StrStorage {
+    /// [`Self::state`] and [`Self::chars`] of `len` bytes that are `chars`
+    /// code points, if that is known.
+    #[inline(always)]
+    fn counted(len: usize, chars: usize) -> (u32, u32) {
+        let state = if chars == len { STATE_ASCII } else { 0 };
+        (state, u32::try_from(chars).unwrap_or(NO_CHARS))
+    }
+
+    /// The count of code points, if it is known.
+    #[inline(always)]
+    fn known(&self) -> usize {
+        let n = self.chars.load(Ordering::Relaxed);
+        if n != NO_CHARS {
+            n as usize
+        } else if self.state.load(Ordering::Relaxed) & ASCII_BIT != 0 {
+            self.len
+        } else {
+            CHARS_UNKNOWN
+        }
+    }
+
+    /// Remember that there are `chars` code points.
+    #[inline]
+    fn note_chars(&self, chars: usize) {
+        let (state, chars) = Self::counted(self.len, chars);
+        self.state.store(state, Ordering::Relaxed);
+        self.chars.store(chars, Ordering::Relaxed);
+    }
+}
 // SAFETY: repr(C) places the immutable usize first; the byte tail carries
-// len. The constructors below initialize the header and exactly len bytes.
+// len + 1. The constructors below initialize the header and those bytes.
 unsafe impl ThinPayload for StrStorage {
     type View = [u8];
+    const C_OBJECT: bool = true;
     // `data` is the word-aligned header the byte view was cast from.
     #[allow(clippy::cast_ptr_alignment)]
     fn pointer(data: *const usize, len: usize) -> *const Self {
-        ptr::slice_from_raw_parts(data.cast::<u8>(), len) as *const Self
+        ptr::slice_from_raw_parts(data.cast::<u8>(), len + 1) as *const Self
     }
+    #[inline]
     fn view(&self) -> &[u8] {
-        &self.bytes
+        // SAFETY: the tail is `len` bytes of text and the NUL after it.
+        unsafe { self.bytes.get_unchecked(..self.len) }
+    }
+}
+
+/// The longest new string whose bytes are tested for ASCII as it is made
+/// (see [`born_count`]).
+const BORN_COUNT_MAX: usize = 256;
+
+/// The code-point count a new string of `text` is born with: its length
+/// where it is short and pure ASCII (a few word tests), `CHARS_UNKNOWN`
+/// otherwise (counted at first need).
+///
+/// The first `len(s)`, `s[i]` or slice of a string that doesn't know its
+/// count leaves every in-line lane for the general one, which counts it
+/// (some 250 instructions for a ten-character field), and most strings a
+/// program makes (a formatted line, a joined key, `str(n)`) are short
+/// ASCII text looked at once or twice.
+#[inline(always)]
+fn born_count(text: &[u8]) -> usize {
+    let len = text.len();
+    let p = text.as_ptr();
+    // SAFETY: every read lies within the `len` bytes of `text`.
+    let ascii = unsafe {
+        if len > BORN_COUNT_MAX {
+            return CHARS_UNKNOWN;
+        } else if len >= 16 {
+            ascii_wide(p, len)
+        } else if len >= 8 {
+            let acc =
+                p.cast::<u64>().read_unaligned() | p.add(len - 8).cast::<u64>().read_unaligned();
+            acc & 0x8080_8080_8080_8080 == 0
+        } else if len >= 4 {
+            let acc =
+                p.cast::<u32>().read_unaligned() | p.add(len - 4).cast::<u32>().read_unaligned();
+            acc & 0x8080_8080 == 0
+        } else if len > 0 {
+            (*p | *p.add(len / 2) | *p.add(len - 1)) & 0x80 == 0
+        } else {
+            true
+        }
+    };
+    if ascii {
+        len
+    } else {
+        CHARS_UNKNOWN
+    }
+}
+
+/// Whether the `len` bytes at `p` (sixteen or more) are all ASCII: their
+/// vectors or-ed together, thirty-two bytes a turn and the last ones
+/// again, and one test of the top bits. (The library's `is_ascii` aligns
+/// first and goes a word at a time, three times the instructions for an
+/// eighty-byte line.)
+///
+/// # Safety
+///
+/// `p` is valid for reads of `len` bytes, and `len >= 16`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn ascii_wide(p: *const u8, len: usize) -> bool {
+    use std::arch::x86_64::{_mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128};
+    // SAFETY: the caller's contract; SSE2 is part of the target.
+    unsafe {
+        let load = |at: usize| _mm_loadu_si128(p.add(at).cast());
+        let mut acc = load(len - 16);
+        if len >= 32 {
+            acc = _mm_or_si128(acc, load(len - 32));
+            let mut at = 0;
+            while at + 32 <= len {
+                acc = _mm_or_si128(acc, _mm_or_si128(load(at), load(at + 16)));
+                at += 32;
+            }
+        } else {
+            acc = _mm_or_si128(acc, load(0));
+        }
+        _mm_movemask_epi8(acc) == 0
+    }
+}
+
+/// As above, with NEON.
+///
+/// # Safety
+///
+/// `p` is valid for reads of `len` bytes, and `len >= 16`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn ascii_wide(p: *const u8, len: usize) -> bool {
+    use std::arch::aarch64::{vld1q_u8, vmaxvq_u8, vorrq_u8};
+    // SAFETY: the caller's contract; NEON is part of the target.
+    unsafe {
+        let load = |at: usize| vld1q_u8(p.add(at));
+        let mut acc = load(len - 16);
+        if len >= 32 {
+            acc = vorrq_u8(acc, load(len - 32));
+            let mut at = 0;
+            while at + 32 <= len {
+                acc = vorrq_u8(acc, vorrq_u8(load(at), load(at + 16)));
+                at += 32;
+            }
+        } else {
+            acc = vorrq_u8(acc, load(0));
+        }
+        vmaxvq_u8(acc) < 0x80
+    }
+}
+
+/// As above, a word at a time.
+///
+/// # Safety
+///
+/// `p` is valid for reads of `len` bytes, and `len >= 16`.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[inline(always)]
+unsafe fn ascii_wide(p: *const u8, len: usize) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let word = |at: usize| p.add(at).cast::<u64>().read_unaligned();
+        let mut acc = word(len - 16) | word(len - 8);
+        let mut at = 0;
+        while at + 16 <= len {
+            acc |= word(at) | word(at + 8);
+            at += 16;
+        }
+        acc & 0x8080_8080_8080_8080 == 0
     }
 }
 
@@ -524,10 +989,10 @@ unsafe fn copy_text(src: *const u8, dst: *mut u8, len: usize) {
 
 impl StrStorage {
     /// The padded payload layout for `len` bytes of text: three header
-    /// words, then the bytes, rounded up to whole words.
+    /// words, then the bytes and a NUL, rounded up to whole words.
     fn layout(len: usize) -> Layout {
         Layout::new::<[usize; 3]>()
-            .extend(Layout::array::<u8>(len).expect("string exceeds layout limit"))
+            .extend(Layout::array::<u8>(len + 1).expect("string exceeds layout limit"))
             .expect("string exceeds layout limit")
             .0
             .pad_to_align()
@@ -549,15 +1014,19 @@ impl StrStorage {
         let words = Self::layout(len).size() / size_of::<usize>();
         let storage = Arc::<[usize]>::new_uninit_slice(words);
         let data = Arc::into_raw(storage).cast::<u8>().cast_mut();
-        let raw = ptr::slice_from_raw_parts_mut(data, len) as *mut Self;
+        let raw = ptr::slice_from_raw_parts_mut(data, len + 1) as *mut Self;
         // SAFETY: the word slice and the payload have identical padded
         // size and alignment. The header is written here and the bytes by
         // `init` (the caller's contract) before any reader can exist.
         unsafe {
             ptr::addr_of_mut!((*raw).len).write(len);
             ptr::addr_of_mut!((*raw).hash).write(AtomicI64::new(-1));
-            ptr::addr_of_mut!((*raw).chars).write(AtomicUsize::new(chars));
-            init(ptr::addr_of_mut!((*raw).bytes).cast::<u8>());
+            let (state, chars) = Self::counted(len, chars);
+            ptr::addr_of_mut!((*raw).state).write(AtomicU32::new(state));
+            ptr::addr_of_mut!((*raw).chars).write(AtomicU32::new(chars));
+            let bytes = ptr::addr_of_mut!((*raw).bytes).cast::<u8>();
+            bytes.add(len).write(0);
+            init(bytes);
             ThinArc::from_arc(Arc::from_raw(raw))
         }
     }
@@ -586,7 +1055,7 @@ impl ThinArc<StrStorage> {
         let Some(new_len) = old_len.checked_add(extra.len()) else {
             return false;
         };
-        let old_chars = this.storage().chars.load(Ordering::Relaxed);
+        let old_chars = this.storage().known();
         let new_chars = if old_chars == CHARS_UNKNOWN {
             CHARS_UNKNOWN
         } else {
@@ -617,13 +1086,18 @@ impl ThinArc<StrStorage> {
                 return false;
             }
             let data = grown.add(offset).cast::<usize>();
-            let raw = ptr::slice_from_raw_parts_mut(data.cast::<u8>(), new_len) as *mut StrStorage;
+            let raw =
+                ptr::slice_from_raw_parts_mut(data.cast::<u8>(), new_len + 1) as *mut StrStorage;
             ptr::addr_of_mut!((*raw).len).write(new_len);
             (*raw).hash.store(-1, Ordering::Relaxed);
-            (*raw).chars.store(new_chars, Ordering::Relaxed);
+            (*raw).note_chars(new_chars);
             let dst = ptr::addr_of_mut!((*raw).bytes).cast::<u8>();
             ptr::copy_nonoverlapping(extra.as_ptr(), dst.add(old_len), extra.len());
+            dst.add(new_len).write(0);
             this.data = NonNull::new_unchecked(grown.cast::<usize>());
+            // (C has none of its references, and the text may not be one
+            // that C could have as it is any more.)
+            this.weak_word().store(1, Ordering::Relaxed);
         }
         true
     }
@@ -635,6 +1109,11 @@ pub struct SharedStr(ThinArc<StrStorage>);
 #[derive(Debug)]
 pub struct WeakStr(ThinWeak<StrStorage>);
 impl SharedStr {
+    /// The text, as a `&str`.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        self
+    }
     /// The allocation's address: equal for every strong and weak owner of
     /// the same string, and never reused while one exists.
     pub fn addr(this: &Self) -> usize {
@@ -642,6 +1121,17 @@ impl SharedStr {
     }
     pub fn as_ptr(this: &Self) -> *const str {
         ptr::from_ref(&**this)
+    }
+    /// [`ThinArc::word`] of the string: its allocation isn't read.
+    #[inline]
+    pub fn text_word(this: &Self) -> usize {
+        ThinArc::word(&this.0)
+    }
+    /// The text with a NUL after it, for C: valid while the string is.
+    #[inline]
+    pub fn as_c_text(this: &Self) -> *const std::ffi::c_char {
+        // SAFETY: (the pointer covers the NUL, which `as_bytes` doesn't)
+        unsafe { ptr::addr_of!((*this.0.raw()).bytes) }.cast()
     }
     pub fn ptr_eq(this: &Self, other: &Self) -> bool {
         ThinArc::ptr_eq(&this.0, &other.0)
@@ -660,6 +1150,14 @@ impl SharedStr {
         storage.hash.store(h, Ordering::Relaxed);
         h
     }
+    /// Record `h`, which must be `py_str_hash` of this text, as its
+    /// memoised `hash(s)` (a builder that hashed the text before making
+    /// the string, so the first dict insert doesn't hash it again).
+    #[inline]
+    pub fn prime_hash(this: &Self, h: i64) {
+        debug_assert_eq!(h, crate::object::py_str_hash(this));
+        this.0.storage().hash.store(h, Ordering::Relaxed);
+    }
     /// The memoised `hash(s)` if it has been computed.
     #[inline]
     pub fn known_hash(this: &Self) -> Option<i64> {
@@ -670,25 +1168,129 @@ impl SharedStr {
     #[inline]
     pub fn char_count(this: &Self) -> usize {
         let storage = this.0.storage();
-        let n = storage.chars.load(Ordering::Relaxed);
+        let n = storage.known();
         if n != CHARS_UNKNOWN {
             return n;
         }
         let n = this.chars().count();
-        storage.chars.store(n, Ordering::Relaxed);
+        storage.note_chars(n);
         n
     }
     /// The code-point count if it is already known, without counting.
     #[inline]
     pub fn known_char_count(this: &Self) -> Option<usize> {
-        let n = this.0.storage().chars.load(Ordering::Relaxed);
+        let n = this.0.storage().known();
         (n != CHARS_UNKNOWN).then_some(n)
     }
     /// Whether the text is pure ASCII (one byte per code point), from the
     /// memoised count.
     #[inline]
     pub fn is_ascii(this: &Self) -> bool {
-        Self::char_count(this) == this.len()
+        let storage = this.0.storage();
+        storage.state.load(Ordering::Relaxed) & ASCII_BIT != 0
+            || (storage.chars.load(Ordering::Relaxed) == NO_CHARS
+                && Self::char_count(this) == storage.len)
+    }
+
+    /// The string as an object of C's of the type `ty`, `str`'s, if it is
+    /// ASCII (see [`ThinArc::c_object`]).
+    #[inline(always)]
+    pub fn c_object(this: &Self, ty: usize) -> Option<*mut std::ffi::c_void> {
+        Self::is_ascii(this).then(|| ThinArc::c_object(&this.0, ty))
+    }
+
+    /// A string of `len` ASCII characters that C is to write: nothing is in
+    /// them yet (see [`Self::settle`]).
+    pub fn staged(len: usize) -> Self {
+        // SAFETY: nobody reads the text before `settle` has seen it.
+        let s = unsafe { StrStorage::alloc(len, len, |_| {}) };
+        s.storage().chars.store(NO_CHARS, Ordering::Relaxed);
+        Self(s)
+    }
+
+    /// Whether the text may be one that C has written since anyone looked at
+    /// it here, `this` being ASCII by its own word.
+    #[inline(always)]
+    pub fn unsettled(this: &Self) -> bool {
+        this.0.storage().chars.load(Ordering::Relaxed) == NO_CHARS
+    }
+
+    /// See to it that text that C wrote is what it is said to be. False if it
+    /// isn't, and the string can't be used.
+    pub fn settle(this: &Self) -> bool {
+        let storage = this.0.storage();
+        let ascii = ThinPayload::view(storage).is_ascii();
+        if ascii {
+            storage.note_chars(storage.len);
+        }
+        ascii
+    }
+
+    /// [`Self::settle`] of text that is known to be ASCII.
+    #[inline(always)]
+    pub fn sealed(this: &Self) {
+        let storage = this.0.storage();
+        debug_assert!(ThinPayload::view(storage).is_ascii());
+        storage.note_chars(storage.len);
+    }
+
+    /// The first characters of `this`, an ASCII string, or all of them and
+    /// more after those that are for C to write, `len` in all: in the same
+    /// allocation, resized, if nothing else has it.
+    pub fn resized(mut this: Self, len: usize) -> Self {
+        let old = this.0.storage().len;
+        if ThinArc::get_mut(&mut this.0).is_none() {
+            let new = Self::staged(len);
+            // SAFETY: no more than either has.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    Self::as_c_text(&this).cast::<u8>(),
+                    Self::as_c_text(&new).cast::<u8>().cast_mut(),
+                    old.min(len),
+                );
+            }
+            return new;
+        }
+        // SAFETY: as in `SharedSlice::resized`.
+        unsafe {
+            resize_payload(
+                &mut this.0.data,
+                StrStorage::layout(old),
+                StrStorage::layout(len),
+            );
+            this.0.payload().write(len);
+            let storage = this.0.raw().cast_mut();
+            (*storage).hash.store(-1, Ordering::Relaxed);
+            (*storage).note_chars(len);
+            (*storage).chars.store(NO_CHARS, Ordering::Relaxed);
+            ptr::addr_of_mut!((*storage).bytes)
+                .cast::<u8>()
+                .add(len)
+                .write(0);
+        }
+        this
+    }
+
+    /// [`ThinArc::from_c_object`] of a string.
+    ///
+    /// # Safety
+    ///
+    /// As that one's.
+    #[inline(always)]
+    pub unsafe fn from_c_object(p: *mut std::ffi::c_void) -> Self {
+        // SAFETY: the caller's contract.
+        Self(unsafe { ThinArc::from_c_object(p) })
+    }
+
+    /// [`ThinArc::free_c_object`] of a string.
+    ///
+    /// # Safety
+    ///
+    /// As that one's.
+    #[inline]
+    pub unsafe fn free_c_object(p: *mut std::ffi::c_void) {
+        // SAFETY: the caller's contract.
+        unsafe { ThinArc::<StrStorage>::free_c_object(p) };
     }
     pub fn strong_count(this: &Self) -> usize {
         ThinArc::strong_count(&this.0)
@@ -753,6 +1355,14 @@ impl SharedStr {
         });
         debug_assert!(std::str::from_utf8(out.0.as_ref()).is_ok());
         debug_assert!(chars.is_none_or(|n| n == out.chars().count()));
+        // (A short ASCII result knows its count from here: see
+        // `born_count`.)
+        if chars.is_none() {
+            let n = born_count(out.0.as_ref());
+            if n != CHARS_UNKNOWN {
+                out.0.storage().note_chars(n);
+            }
+        }
         out
     }
 
@@ -760,9 +1370,13 @@ impl SharedStr {
     /// owner (see `ThinArc::<StrStorage>::try_extend_unique`); `false`
     /// leaves it untouched.
     pub fn try_append(this: &mut Self, suffix: &str) -> bool {
+        // (Another owner: nothing below can succeed.)
+        if Self::strong_count(this) != 1 {
+            return false;
+        }
         // Keep a known count known: `len(s)` after `s += t` in a loop would
         // otherwise recount the whole string each time.
-        let extra_chars = if this.0.storage().chars.load(Ordering::Relaxed) == CHARS_UNKNOWN {
+        let extra_chars = if this.0.storage().known() == CHARS_UNKNOWN {
             0
         } else {
             suffix.chars().count()
@@ -788,6 +1402,21 @@ impl SharedStr {
                 for p in parts {
                     out.push(p.as_bytes());
                 }
+            })
+        }
+    }
+
+    /// `a + b` in one allocation, born knowing its code-point count when
+    /// both operands know theirs (`len(a + b)` then counts nothing).
+    pub fn concat_pair(a: &Self, b: &Self) -> Self {
+        let (ca, cb) = (a.0.storage().known(), b.0.storage().known());
+        let chars = (ca != CHARS_UNKNOWN && cb != CHARS_UNKNOWN).then(|| ca + cb);
+        // SAFETY: a concatenation of `str`s is UTF-8, of the operands'
+        // code points.
+        unsafe {
+            Self::build_unchecked(a.len() + b.len(), chars, |out| {
+                out.push(a.as_bytes());
+                out.push(b.as_bytes());
             })
         }
     }
@@ -920,7 +1549,7 @@ pub(crate) fn small_table_addr() -> Option<usize> {
 
 /// [`SharedStr::small`]'s strings: the 256 Latin-1 characters by code
 /// point, then the empty string.
-fn small_table() -> &'static [SharedStr; 257] {
+pub(crate) fn small_table() -> &'static [SharedStr; 257] {
     SMALL_TABLE.get_or_init(|| {
         std::array::from_fn(|i| {
             let mut buf = [0; 4];
@@ -941,9 +1570,10 @@ impl SharedStr {
     fn fresh(value: &str) -> Self {
         let len = value.len();
         // SAFETY: exactly `len` bytes of UTF-8 are copied; the count is
-        // left for first use.
+        // its length for short ASCII text, and left for first use
+        // otherwise.
         Self(unsafe {
-            StrStorage::alloc(len, if len == 0 { 0 } else { CHARS_UNKNOWN }, |dst| {
+            StrStorage::alloc(len, born_count(value.as_bytes()), |dst| {
                 copy_text(value.as_ptr(), dst, len);
             })
         })
@@ -960,9 +1590,10 @@ impl From<&str> for SharedStr {
         }
         let len = value.len();
         // SAFETY: exactly `len` bytes of UTF-8 are copied; the count is
-        // left for first use.
+        // its length for short ASCII text, and left for first use
+        // otherwise.
         Self(unsafe {
-            StrStorage::alloc(len, if len == 0 { 0 } else { CHARS_UNKNOWN }, |dst| {
+            StrStorage::alloc(len, born_count(value.as_bytes()), |dst| {
                 copy_text(value.as_ptr(), dst, len);
             })
         })
@@ -1043,14 +1674,15 @@ unsafe impl ThinPayload for crate::tuple_storage::TupleStorage {
             let p = Arc::as_ptr(&last);
             // SAFETY: `last` is the tuple's one strong owner, so with no
             // weak handle either (`sole_owner`) nothing else reads its
-            // items. Each item's count is given up once: in place here, or
+            // items. Each item's count is given up once: in place here (the
+            // last first), or
             // by the nested release below (which sees the blanked items as
             // scalars).
             unsafe {
                 if crate::rc::sole_owner(p) {
                     let items: &mut [crate::object::Object] = &mut *p.cast_mut();
                     let mut done = 0;
-                    for item in items.iter() {
+                    for item in items.iter().rev() {
                         match item.strong_word() {
                             Some(word) if !crate::rc::plain_release(word) => break,
                             _ => done += 1,
@@ -1061,9 +1693,13 @@ unsafe impl ThinPayload for crate::tuple_storage::TupleStorage {
                         crate::rc::free_arc(p);
                         return;
                     }
-                    for item in &mut items[..done] {
+                    let (rest, gone) = items.split_at_mut(items.len() - done);
+                    for item in gone {
                         ptr::write(item, crate::object::Object::None);
                     }
+                    // (The release goes front to back; CPython's tuples let
+                    // their last item go first.)
+                    rest.reverse();
                 }
             }
         }
@@ -1121,20 +1757,114 @@ mod tests {
 
     #[test]
     fn indexing_cursor_does_not_block_in_place_appends() {
-        let mut text = SharedStr::from("mañana mañana");
-        assert_eq!(crate::object::str_char_at(&text, 9), Some('ñ'));
+        // (Ten words, so character 37 is past the short walk from either
+        // end and takes the thread's cursor entry.)
+        let mut text = SharedStr::from("mañana ".repeat(10).as_str());
+        assert_eq!(crate::object::str_char_at(&text, 37), Some('ñ'));
         assert_eq!(SharedStr::weak_count(&text), 1);
         assert!(SharedStr::try_append(&mut text, "ñ"));
-        assert_eq!(&*text, "mañana mañanañ");
-        assert_eq!(crate::object::str_char_at(&text, 13), Some('ñ'));
-        assert_eq!(crate::object::str_char_at(&text, 9), Some('ñ'));
+        assert_eq!(&*text, format!("{}ñ", "mañana ".repeat(10)));
+        assert_eq!(crate::object::str_char_at(&text, 70), Some('ñ'));
+        assert_eq!(crate::object::str_char_at(&text, 37), Some('ñ'));
         // Another strong owner still keeps the text in place.
         let other = text.clone();
         assert!(!SharedStr::try_append(&mut text, "x"));
         assert!(SharedStr::ptr_eq(&text, &other));
         drop(other);
         assert!(SharedStr::try_append(&mut text, "x"));
-        assert_eq!(crate::object::str_char_at(&text, 14), Some('x'));
+        assert_eq!(crate::object::str_char_at(&text, 71), Some('x'));
+    }
+
+    /// The words of a C object: its count, its type, its size, and its hash.
+    fn c_words(p: *mut std::ffi::c_void) -> [usize; 4] {
+        // SAFETY: the tests' own objects, whose first words these are.
+        unsafe { *p.cast::<[usize; 4]>() }
+    }
+
+    #[test]
+    fn strings_and_bytes_are_c_objects_where_they_are() {
+        const TYPE: usize = 0x7f00_1234_5678;
+        for text in ["ab", "some text", &"x".repeat(500)] {
+            let s = SharedStr::fresh(text);
+            let p = SharedStr::c_object(&s, TYPE).unwrap();
+            assert_eq!(p, SharedStr::c_object(&s, TYPE).unwrap());
+            assert_eq!(c_words(p)[..3], [1, TYPE, text.len()]);
+            assert_eq!(SharedStr::weak_count(&s), 0);
+            // SAFETY: a reference for the new handle, as C takes one.
+            let back = unsafe {
+                (*p.cast::<AtomicUsize>()).fetch_add(1, Ordering::Relaxed);
+                SharedStr::from_c_object(p)
+            };
+            assert!(SharedStr::ptr_eq(&s, &back) && SharedStr::strong_count(&s) == 2);
+            drop(s);
+            assert_eq!(&*back, text);
+            // The text goes on in place, and is C's again after it.
+            let mut back = back;
+            if SharedStr::try_append(&mut back, "\u{e9}") {
+                assert_eq!(&*back, format!("{text}\u{e9}"));
+                assert!(SharedStr::c_object(&back, TYPE).is_none());
+            }
+            let b = SharedSlice::<u8>::from(text.as_bytes());
+            let q = ThinArc::c_object(&b, TYPE);
+            assert_eq!(c_words(q)[..3], [1, TYPE, text.len()]);
+            // SAFETY: C's last reference is this one.
+            unsafe {
+                std::mem::forget(b);
+                (*q.cast::<AtomicUsize>()).store(0, Ordering::Relaxed);
+                SharedSlice::<u8>::free_c_object(q);
+            }
+        }
+        assert!(SharedStr::c_object(&SharedStr::fresh("\u{e9}t"), TYPE).is_none());
+    }
+
+    #[test]
+    fn staged_text_is_settled_once_it_is_written() {
+        for n in [2, 7, 8, 40, 700] {
+            let s = SharedStr::staged(n);
+            assert!(SharedStr::unsettled(&s));
+            // SAFETY: the sole owner's text.
+            let write = |at: usize, c: u8| unsafe {
+                SharedStr::as_c_text(&s)
+                    .cast::<u8>()
+                    .cast_mut()
+                    .add(at)
+                    .write(c);
+            };
+            for at in 0..n {
+                write(at, b'a');
+            }
+            assert!(SharedStr::settle(&s) && !SharedStr::unsettled(&s));
+            assert_eq!(&*s, "a".repeat(n));
+            for len in [0, 1, n, n + 1, 5 * n] {
+                let made = SharedStr::resized(SharedStr::fresh(&s), len);
+                assert!(SharedStr::unsettled(&made));
+                // SAFETY: as above.
+                unsafe {
+                    let to = SharedStr::as_c_text(&made).cast::<u8>().cast_mut();
+                    for at in n..len {
+                        to.add(at).write(b'b');
+                    }
+                    assert_eq!(*to.add(len), 0);
+                }
+                let want = format!(
+                    "{}{}",
+                    "a".repeat(n.min(len)),
+                    "b".repeat(len.saturating_sub(n))
+                );
+                assert!(SharedStr::settle(&made));
+                assert_eq!(&*made, want);
+                // Another owner keeps what it had.
+                let other = made.clone();
+                let more = SharedStr::resized(made, len + 1);
+                assert!(!SharedStr::ptr_eq(&other, &more) && *other == *want);
+                let bytes = SharedSlice::<u8>::resized(SharedSlice::from(s.as_bytes()), len);
+                assert_eq!(bytes.len(), len);
+                assert_eq!(bytes[..n.min(len)], s.as_bytes()[..n.min(len)]);
+            }
+            write(n - 1, 0xe9);
+            assert!(!SharedStr::settle(&s));
+            write(n - 1, b'a');
+        }
     }
 
     #[test]
@@ -1187,6 +1917,25 @@ mod tests {
     }
 
     #[test]
+    fn new_strings_are_born_counted_only_when_ascii() {
+        for len in 0..=300usize {
+            let ascii = vec![b'a'; len];
+            let want = if len <= BORN_COUNT_MAX {
+                len
+            } else {
+                CHARS_UNKNOWN
+            };
+            assert_eq!(born_count(&ascii), want, "{len}");
+            // One byte with its top bit set, at each place in turn.
+            for at in 0..len {
+                let mut bytes = ascii.clone();
+                bytes[at] = 0xC3;
+                assert_eq!(born_count(&bytes), CHARS_UNKNOWN, "{len} {at}");
+            }
+        }
+    }
+
+    #[test]
     fn strings_memoise_code_point_counts_through_appends() {
         for text in [
             "",
@@ -1199,11 +1948,12 @@ mod tests {
         ] {
             // A fresh allocation: a shared small string (see
             // `SharedStr::small`) has other owners, and its count may
-            // already be known.
+            // already be known. (A short ASCII one is born with its
+            // count: its bytes are its code points.)
             let value = SharedStr::fresh(text);
             assert_eq!(
                 SharedStr::known_char_count(&value),
-                text.is_empty().then_some(0)
+                text.is_ascii().then_some(text.len())
             );
             assert_eq!(SharedStr::char_count(&value), text.chars().count());
             assert_eq!(

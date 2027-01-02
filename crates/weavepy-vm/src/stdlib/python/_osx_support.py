@@ -1,7 +1,6 @@
 """Shared OS X support functions."""
 
 import os
-import re
 import sys
 
 __all__ = [
@@ -103,12 +102,16 @@ def _get_system_version():
             pass
         else:
             try:
-                m = re.search(r'<key>ProductUserVisibleVersion</key>\s*'
-                              r'<string>(.*?)</string>', f.read())
+                # (WeavePy: found by hand, so that `sysconfig` doesn't
+                # bring in `re` for it.)
+                _, _, rest = f.read().partition(
+                    '<key>ProductUserVisibleVersion</key>')
             finally:
                 f.close()
-            if m is not None:
-                _SYSTEM_VERSION = '.'.join(m.group(1).split('.')[:2])
+            rest = rest.lstrip()
+            if rest.startswith('<string>') and '</string>' in rest:
+                version = rest[len('<string>'):rest.index('</string>')]
+                _SYSTEM_VERSION = '.'.join(version.split('.')[:2])
             # else: fall back to the default behaviour
 
     return _SYSTEM_VERSION
@@ -263,6 +266,7 @@ def _remove_universal_flags(_config_vars):
     for cv in _UNIVERSAL_CONFIG_VARS:
         # Do not alter a config var explicitly overridden by env var
         if cv in _config_vars and cv not in os.environ:
+            import re
             flags = _config_vars[cv]
             flags = re.sub(r'-arch\s+\w+\s', ' ', flags, flags=re.ASCII)
             flags = re.sub(r'-isysroot\s*\S+', ' ', flags)
@@ -286,6 +290,7 @@ def _remove_unsupported_archs(_config_vars):
     if 'CC' in os.environ:
         return _config_vars
 
+    import re
     if re.search(r'-arch\s+ppc', _config_vars['CFLAGS']) is not None:
         # NOTE: Cannot use subprocess here because of bootstrap
         # issues when building Python itself
@@ -320,6 +325,7 @@ def _override_all_archs(_config_vars):
         arch = os.environ['ARCHFLAGS']
         for cv in _UNIVERSAL_CONFIG_VARS:
             if cv in _config_vars and '-arch' in _config_vars[cv]:
+                import re
                 flags = _config_vars[cv]
                 flags = re.sub(r'-arch\s+\w+\s', ' ', flags)
                 flags = flags + ' ' + arch
@@ -341,6 +347,9 @@ def _check_for_unavailable_sdk(_config_vars):
     # to /usr and /System/Library by either a standalone CLT
     # package or the CLT component within Xcode.
     cflags = _config_vars.get('CFLAGS', '')
+    if '-isysroot' not in cflags:
+        return _config_vars
+    import re
     m = re.search(r'-isysroot\s*(\S+)', cflags)
     if m is not None:
         sdk = m.group(1)
@@ -540,6 +549,7 @@ def get_platform_osx(_config_vars, osname, release, machine):
 
             machine = 'fat'
 
+            import re
             archs = re.findall(r'-arch\s+(\S+)', cflags)
             archs = tuple(sorted(set(archs)))
 

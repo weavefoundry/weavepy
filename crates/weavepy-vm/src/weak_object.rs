@@ -29,6 +29,16 @@ macro_rules! weak_object {
         const _: () = assert!(std::mem::size_of::<WeakObject>() == 16);
 
         impl WeakObject {
+            /// The tag of [`Self::Tuple`], whose handle points past the
+            /// counts of its allocation (the others' point at them).
+            pub(crate) const TUPLE: u8 = 0;
+
+            /// The weak count of the allocation, right before the payload.
+            #[inline(always)]
+            pub(crate) fn weak_count_word(&self) -> *const std::sync::atomic::AtomicUsize {
+                (self.addr() - std::mem::size_of::<usize>()) as *const _
+            }
+
             /// The handle as its variant's tag and its pointer (never `0`),
             /// for a table that packs them beside other fields.
             #[inline]

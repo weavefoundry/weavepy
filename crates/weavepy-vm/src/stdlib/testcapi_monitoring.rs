@@ -28,7 +28,7 @@ fn codelike_active(cl: &Object) -> Result<Rc<RefCell<Vec<Object>>>, RuntimeError
     }
     Err(type_error(format!(
         "expected a code-like, got {}",
-        cl.type_name()
+        cl.type_name_owned()
     )))
 }
 
@@ -37,7 +37,7 @@ fn int_arg(args: &[Object], pos: usize, func: &str) -> Result<i64, RuntimeError>
         Some(Object::Int(i)) => Ok(*i),
         Some(other) => Err(type_error(format!(
             "{func}: argument {pos} must be int, not {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
         None => Err(type_error(format!("{func}: missing argument {pos}"))),
     }
@@ -55,7 +55,7 @@ fn enter_scope(args: &[Object]) -> Result<Object, RuntimeError> {
     for pos in 1..args.len() {
         events.push(int_arg(args, pos, "monitoring_enter_scope")? as usize);
     }
-    crate::trace::with_monitoring(|m| {
+    crate::trace::read_monitoring(|m| {
         let mut a = active.borrow_mut();
         for (i, ev) in events.iter().enumerate() {
             if i >= a.len() || *ev >= 32 {
@@ -160,16 +160,15 @@ fn fire(event_idx: usize, kind: FireKind, args: &[Object]) -> Result<Object, Run
         if mask & (1 << tool) == 0 {
             continue;
         }
-        let cb = crate::trace::with_monitoring(|m| m.callbacks[tool][event_idx].clone());
+        let cb = crate::trace::read_monitoring(|m| m.callbacks[tool][event_idx].clone());
         let Some(cb) = cb else { continue };
         let r = interp.call_object_with_globals(&cb, &cb_args, &[], &outer)?;
         if r.is_same(&disable) {
             if crate::trace::event_mask(event_idx) & crate::trace::LOCAL_EVENTS_MASK == 0 {
                 // Uninstrumented events cannot be disabled; CPython
                 // also drops the callback to break the loop.
-                crate::trace::with_monitoring(|m| {
-                    m.callbacks[tool][event_idx] = None;
-                });
+                let _callback =
+                    crate::trace::edit_monitoring(|m| m.callbacks[tool][event_idx].take());
                 return Err(value_error(format!(
                     "Cannot disable {} events. Callback removed.",
                     crate::trace::monitoring_event_name(event_idx)

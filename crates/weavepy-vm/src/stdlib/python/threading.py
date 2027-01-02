@@ -147,6 +147,10 @@ def RLock(*args, **kwargs):
         )
     if _CRLock is None:
         return _PyRLock(*args, **kwargs)
+    # WeavePy: a plain call when there's nothing to forward (forwarding an
+    # empty `*args, **kwargs` cost several times the lock).
+    if not args and not kwargs:
+        return _CRLock()
     return _CRLock(*args, **kwargs)
 
 class _RLock:
@@ -301,6 +305,11 @@ class Condition:
         self.acquire = lock.acquire
         self.release = lock.release
         self.locked = lock.locked
+        # WeavePy: set before the optional attributes below (CPython sets
+        # it after them), so that every Condition assigns its attributes
+        # in one order, whichever of them its lock has, and keeps the
+        # class's shared attribute layout.
+        self._waiters = _deque()
         # If the lock defines _release_save() and/or _acquire_restore(),
         # these override the default implementations (which just call
         # release() and acquire() on the lock).  Ditto for _is_owned().
@@ -310,7 +319,6 @@ class Condition:
             self._acquire_restore = lock._acquire_restore
         if hasattr(lock, '_is_owned'):
             self._is_owned = lock._is_owned
-        self._waiters = _deque()
 
     def _at_fork_reinit(self):
         self._lock._at_fork_reinit()
@@ -520,6 +528,10 @@ class Semaphore:
                 if timeout is not None:
                     if endtime is None:
                         endtime = _time() + timeout
+                        # WeavePy: a wait of no time makes a lock, and lets go
+                        # of it, to say no. (Executors ask at each submit.)
+                        if timeout <= 0:
+                            break
                     else:
                         timeout = endtime - _time()
                         if timeout <= 0:
@@ -672,7 +684,8 @@ class Event:
         """
         with self._cond:
             signaled = self._flag
-            if not signaled:
+            # WeavePy: (nothing to wait for with a timeout of 0.)
+            if not signaled and (timeout is None or timeout > 0):
                 signaled = self._cond.wait(timeout)
             return signaled
 

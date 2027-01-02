@@ -153,10 +153,58 @@ fn disk_dir() -> Option<&'static PathBuf> {
     .as_ref()
 }
 
-/// The artifact path for a frozen module. Frozen names are dotted
-/// identifiers (`os.path`), safe as single filename components.
-fn disk_path(name: &str) -> Option<PathBuf> {
-    Some(disk_dir()?.join(name))
+/// The artifact path for a frozen module's source: its name and the
+/// source's hash, so two builds whose frozen sources differ (a developer's
+/// branches, a benchmark's merge-base build run between the PR's) keep an
+/// artifact each instead of compiling and replacing the other's at every
+/// start. Frozen names are dotted identifiers (`os.path`), safe as single
+/// filename components.
+fn disk_path(name: &str, source: &str) -> Option<PathBuf> {
+    let hash = crate::stdlib::frozen_source_hash(name, source);
+    Some(disk_dir()?.join(format!("{name}.{hash:016x}")))
+}
+
+/// After a write of `keep`, remove `name`'s artifacts for other sources
+/// (and its unhashed one, an earlier layout's) that no start has replaced
+/// for a day, so the directory doesn't grow with every source change. (A
+/// fresher one may belong to a build still in use.)
+fn prune_stale(name: &str, keep: &std::path::Path) {
+    let Some(dir) = keep.parent() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let day = std::time::Duration::from_hours(24);
+    for entry in entries.flatten() {
+        let file = entry.file_name();
+        let Some(file) = file.to_str() else {
+            continue;
+        };
+        // (An unhashed name is an earlier layout's artifact.)
+        let Some(rest) = file.strip_prefix(name) else {
+            continue;
+        };
+        let hashed = rest
+            .strip_prefix('.')
+            .is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !(rest.is_empty() || hashed) {
+            continue;
+        }
+        let path = entry.path();
+        if path == keep {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > day);
+        if old {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 /// Try the on-disk cache for a frozen module. On a healthy hit the
@@ -166,7 +214,7 @@ fn disk_path(name: &str) -> Option<PathBuf> {
 pub fn get_disk(name: &str, source: &str, filename: &str) -> Option<CodeObject> {
     use std::io::Read;
     use weavepy_compiler::native_code;
-    let mut file = std::fs::File::open(disk_path(name)?).ok()?;
+    let mut file = std::fs::File::open(disk_path(name, source)?).ok()?;
     let size = usize::try_from(file.metadata().ok()?.len()).ok()?;
     let mut head = [0u8; FROZEN_HEADER_LEN];
     file.read_exact(&mut head).ok()?;
@@ -245,18 +293,35 @@ impl weavepy_compiler::CodeBytes for Payload {
             return;
         }
         read(weavepy_compiler::CodeBytes::bytes(self));
+        // (Every [`LINUX_READS_PER_DROP`]th read: a run reads most bodies in
+        // bursts from one module, and dropping the pages after each read
+        // faults them back in for the next.)
         #[cfg(target_os = "linux")]
-        // SAFETY: a read-only file mapping: dropping its page table entries
-        // loses nothing, and the next read faults the pages back in.
-        unsafe {
-            libc::madvise(
-                self.map.as_ptr().cast_mut().cast(),
-                self.map.len(),
-                libc::MADV_DONTNEED,
-            );
+        {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static READS: AtomicU32 = AtomicU32::new(0);
+            if READS.fetch_add(1, Ordering::Relaxed) % LINUX_READS_PER_DROP
+                == LINUX_READS_PER_DROP - 1
+            {
+                // SAFETY: a read-only file mapping: dropping its page table
+                // entries loses nothing, and the next read faults the pages
+                // back in.
+                unsafe {
+                    libc::madvise(
+                        self.map.as_ptr().cast_mut().cast(),
+                        self.map.len(),
+                        libc::MADV_DONTNEED,
+                    );
+                }
+            }
         }
     }
 }
+
+/// The body reads between drops of a mapping's pages on Linux (see
+/// `Payload::read`).
+#[cfg(target_os = "linux")]
+const LINUX_READS_PER_DROP: u32 = 64;
 
 #[cfg(target_os = "macos")]
 impl Drop for Payload {
@@ -396,7 +461,7 @@ fn discard_disk_cache() {
 }
 
 pub fn write_disk(name: &str, source: &str, code: &CodeObject) {
-    let Some(path) = disk_path(name) else {
+    let Some(path) = disk_path(name, source) else {
         return;
     };
     if let Some(parent) = path.parent() {
@@ -416,7 +481,9 @@ pub fn write_disk(name: &str, source: &str, code: &CodeObject) {
     // half-written artifact.
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     if std::fs::write(&tmp, &bytes).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+        if std::fs::rename(&tmp, &path).is_ok() {
+            prune_stale(name, &path);
+        }
     } else {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -435,96 +502,10 @@ pub fn clear() {
     CACHE.with(|c| c.borrow_mut().clear());
 }
 
-// ---------------------------------------------------------------------
-// Keyed results beside the frozen code (a regular expression's compiled
-// program, see `_sre._cache_get`): what a pure-Python compiler made from
-// its input, kept so a later process takes it instead of compiling again.
-//
-// Layout: `<cache_dir>/weavepy/<kind>-<CACHE_TAG>-<tag>/<key hash>`, where
-// `tag` names the compiler's own version (its sources' hashes), holding the
-// magic `WPYR`, the key's and the value's lengths, the key itself (a hash
-// collision is a miss) and the value.
-
-const RESULT_MAGIC: &[u8; 4] = b"WPYR";
-
-/// FNV-1a over `bytes` (a stable hash: artifacts outlive the process).
-fn stable_hash(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    })
-}
-
-fn result_path(kind: &str, tag: u64, key: &[u8]) -> Option<PathBuf> {
-    let dir = disk_dir()?
-        .parent()?
-        .join(format!("{kind}-{}-{tag:016x}", crate::pycache::CACHE_TAG));
-    Some(dir.join(format!("{:016x}", stable_hash(key))))
-}
-
-/// The value stored for `key` among `kind`'s results of the compiler
-/// version `tag`, if any (a damaged or colliding artifact is a miss).
-pub fn result_get(kind: &str, tag: u64, key: &[u8]) -> Option<Vec<u8>> {
-    let bytes = std::fs::read(result_path(kind, tag, key)?).ok()?;
-    let word = |at: usize| -> Option<usize> {
-        Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize)
-    };
-    if bytes.get(0..4)? != RESULT_MAGIC {
-        return None;
-    }
-    let (klen, vlen) = (word(4)?, word(8)?);
-    if bytes.len() != 12 + klen + vlen || &bytes[12..12 + klen] != key {
-        return None;
-    }
-    Some(bytes[12 + klen..].to_vec())
-}
-
-/// The most results one process stores, and the most a kind's directory
-/// takes: a program that builds its patterns from its input (a pattern per
-/// word it escapes) would otherwise fill the disk with ones never seen
-/// again.
-const RESULT_PUTS_PER_PROCESS: u32 = 256;
-const RESULT_DIR_ENTRIES: usize = 4096;
-
-/// Store `value` for `key` among `kind`'s results of the compiler version
-/// `tag` (best effort: a failed write leaves nothing behind).
-pub fn result_put(kind: &str, tag: u64, key: &[u8], value: &[u8]) {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static PUTS: AtomicU32 = AtomicU32::new(0);
-    static FULL: OnceLock<bool> = OnceLock::new();
-    if PUTS.fetch_add(1, Ordering::Relaxed) >= RESULT_PUTS_PER_PROCESS {
-        return;
-    }
-    let Some(path) = result_path(kind, tag, key) else {
-        return;
-    };
-    // (Counted once a process: the cap is approximate across processes.)
-    let full = *FULL.get_or_init(|| {
-        path.parent()
-            .and_then(|d| std::fs::read_dir(d).ok())
-            .is_some_and(|d| d.count() >= RESULT_DIR_ENTRIES)
-    });
-    if full {
-        return;
-    }
-    let (Ok(klen), Ok(vlen)) = (u32::try_from(key.len()), u32::try_from(value.len())) else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let mut bytes = Vec::with_capacity(12 + key.len() + value.len());
-    bytes.extend_from_slice(RESULT_MAGIC);
-    bytes.extend_from_slice(&klen.to_le_bytes());
-    bytes.extend_from_slice(&vlen.to_le_bytes());
-    bytes.extend_from_slice(key);
-    bytes.extend_from_slice(value);
-    // As `write_disk`: a reader never sees a partial artifact.
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    if std::fs::write(&tmp, &bytes).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    } else {
-        let _ = std::fs::remove_file(&tmp);
-    }
+/// Where `name` goes beside the directory of frozen code: `None` when no
+/// cache is kept.
+pub(crate) fn beside(name: &str) -> Option<PathBuf> {
+    Some(disk_dir()?.parent()?.join(name))
 }
 
 #[cfg(test)]

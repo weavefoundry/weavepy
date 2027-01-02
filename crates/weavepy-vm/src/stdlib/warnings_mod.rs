@@ -143,7 +143,9 @@ fn with_state<R>(f: impl FnOnce(&mut WarnState) -> R) -> R {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let st = guard.get_or_insert_with(|| WarnState {
         filters: Object::new_list(default_filters()),
-        once_registry: Object::Dict(Rc::new(RefCell::new(DictData::default()))),
+        once_registry: crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+            DictData::default(),
+        )))),
         default_action: Object::from_static("default"),
         filters_version: 0,
         context: Object::None,
@@ -425,13 +427,21 @@ fn get_warnings_context_filters() -> Result<Option<Rc<RefCell<Vec<Object>>>>, Ru
     if matches!(var, Object::None) {
         return Ok(None);
     }
-    let ip = interp()?;
-    let get = ip.load_attr_public(&var, "get")?;
-    let globals = ip.builtins_dict();
-    let ctx = ip.call_object_with_globals(&get, &[Object::None], &[], &globals)?;
+    // (An exact `ContextVar`, the one `_warnings` makes, read natively,
+    // as C's `PyContextVar_Get` reads it.)
+    let ctx = match crate::stdlib::contextvars_native::get_exact(&var, &Object::None) {
+        Some(r) => r?,
+        None => {
+            let ip = interp()?;
+            let get = ip.load_attr_public(&var, "get")?;
+            let globals = ip.builtins_dict();
+            ip.call_object_with_globals(&get, &[Object::None], &[], &globals)?
+        }
+    };
     if matches!(ctx, Object::None) {
         return Ok(None);
     }
+    let ip = interp()?;
     let filters = ip.load_attr_public(&ctx, "_filters")?;
     match filters {
         Object::List(l) => Ok(Some(l)),
@@ -1082,7 +1092,8 @@ fn setup_context(
     let registry = match registry {
         Some(r) => r,
         None => {
-            let fresh = Object::Dict(Rc::new(RefCell::new(DictData::default())));
+            let fresh =
+                crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(DictData::default()))));
             globals.borrow_mut().insert(registry_key, fresh.clone());
             fresh
         }

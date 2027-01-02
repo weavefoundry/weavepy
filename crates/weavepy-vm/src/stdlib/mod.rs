@@ -57,20 +57,25 @@ pub(crate) fn frozen_source_hash(name: &str, source: &str) -> u64 {
 }
 
 pub(crate) mod ast_build;
+pub mod ast_construct;
 pub mod ast_convert;
 pub mod ast_mod;
+mod ast_semantics;
 mod ast_validate;
 pub mod asyncio_mod;
 pub mod binascii_mod;
 pub mod bisect_accel;
 pub mod bz2_mod;
+pub mod cjk_runs;
 pub mod cmath_mod;
 pub mod codecs_engine;
 pub mod codecs_mod;
+pub(crate) mod copy_native;
 pub mod csv_mod;
 pub mod datetime_accel;
 pub mod datetime_mod;
 pub(crate) mod datetime_native;
+mod decimal_limbs;
 pub(crate) mod decimal_native;
 pub(crate) mod elementtree_native;
 pub mod errno_mod;
@@ -82,6 +87,7 @@ pub mod gc_mod;
 #[cfg(unix)]
 pub mod grp_mod;
 pub mod gzip_mod;
+pub(crate) mod handle_table;
 pub mod hashlib_mod;
 pub mod heapq_accel;
 pub mod hmac_mod;
@@ -90,10 +96,14 @@ pub mod interpreters_mod;
 pub mod io;
 pub mod itertools_mod;
 pub mod json_accel;
+pub(crate) mod logging_native;
 pub mod lzma_mod;
 pub mod marshal_mod;
 pub mod math;
 pub mod pickle_accel;
+pub(crate) mod pprint_native;
+pub(crate) mod toml_native;
+pub(crate) mod zoneinfo_native;
 // RFC 0063 — the Windows wave: shared NT plumbing (CRT fd layer,
 // winerror bridge) plus the native module quartet the frozen Windows
 // stdlib consumes.
@@ -112,6 +122,8 @@ pub mod os_process;
 #[cfg(windows)]
 pub mod overlapped_mod;
 #[cfg(unix)]
+mod posix_files;
+#[cfg(unix)]
 pub mod posixsubprocess_mod;
 #[cfg(unix)]
 pub mod pwd_mod;
@@ -121,11 +133,13 @@ pub mod resource_mod;
 pub mod select_mod;
 pub mod shutil_mod;
 pub mod signal_mod;
+mod socket_constants;
 pub mod socket_mod;
 pub mod sqlite3_native;
 pub mod sre_mod;
 pub(crate) mod sre_objects;
 pub mod statistics_accel;
+pub(crate) mod strptime_native;
 pub mod struct_mod;
 pub mod subprocess_mod;
 pub mod symtable_mod;
@@ -172,8 +186,10 @@ pub mod asyncio_events;
 pub mod collections_native;
 pub mod collections_odict;
 pub mod contextvars_native;
+pub mod enum_native;
 pub mod gc_real;
 pub mod local_native;
+pub mod lsprof_native;
 pub mod multiprocessing_mod;
 pub mod queue_native;
 pub mod thread_real;
@@ -304,6 +320,7 @@ pub fn register_all(cache: &ModuleCache) {
     // RFC 0052 — native lexer core behind the frozen `_tokenize` module
     // (the CPython 3.13 `Parser/lexer` port `tokenize.py` drives).
     cache.register_builtin("_tokenize_core", tokenize_mod::build);
+    cache.register_builtin("_cjk_runs", cjk_runs::build);
     cache.register_builtin("_gzip", gzip_mod::build);
     cache.register_builtin("_bz2", bz2_mod::build);
     cache.register_builtin("_lzma", lzma_mod::build);
@@ -313,7 +330,9 @@ pub fn register_all(cache: &ModuleCache) {
     // Native `SimpleQueue.put` behind the `_queue` Python shim (the
     // bound form must be a `builtin_function_or_method` —
     // test_types.test_method_descriptor_crash).
+    cache.register_builtin("_weave_enum", enum_native::build);
     cache.register_builtin("_weave_queue", queue_native::build);
+    cache.register_builtin("_weave_lsprof", lsprof_native::build);
     cache.register_builtin("_weave_local", local_native::build);
     // Atomic `deque` end operations behind the `_collections` Python
     // stand-in (CPython documents append/pop from either side as
@@ -324,6 +343,7 @@ pub fn register_all(cache: &ModuleCache) {
     cache.register_builtin("_weave_datetime", datetime_accel::build);
     cache.register_builtin("_weave_decimal", decimal_native::build);
     cache.register_builtin("_weave_elementtree", elementtree_native::build);
+    cache.register_builtin("_weave_zoneinfo", zoneinfo_native::build);
     cache.register_builtin("_weave_pickle", pickle_accel::build);
     cache.register_builtin("gc", gc_real::build);
     cache.register_builtin("_multiprocessing", multiprocessing_mod::build);

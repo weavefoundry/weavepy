@@ -6,15 +6,19 @@
 //! Semantic validation and Rust-AST conversion still run afterward.
 
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 
 use crate::builtin_types::builtin_types;
 use crate::error::RuntimeError;
+use crate::fasthash::ObjectIdHasher;
+use crate::inst_dict::Attrs;
 use crate::object::{DictData, LeafNameProbe, Object};
 use crate::sync::Rc;
 use crate::types::{PyInstance, TypeObject};
 
 struct Field {
     name: String,
+    hash: i64,
     required: bool,
     sum: Option<Rc<TypeObject>>,
 }
@@ -138,6 +142,7 @@ fn shape(cls: &TypeObject, sums: &[Rc<TypeObject>]) -> Option<Shape> {
         let (required, sum) = rule(value, sums)?;
         fields.push(Field {
             name: name.to_string(),
+            hash: crate::object::py_str_hash(name),
             required,
             sum,
         });
@@ -160,14 +165,16 @@ fn integer(value: Option<Object>) -> Option<i64> {
     }
 }
 
-fn valid_positions(dict: &DictData) -> Option<bool> {
-    let line = integer(field(dict, "lineno")?)?;
-    let col = integer(field(dict, "col_offset")?)?;
-    let end_line = match field(dict, "end_lineno")? {
+fn valid_positions(node: &Attrs<'_>) -> Option<bool> {
+    let field =
+        |name: &'static str| Some(node.get(name, crate::object::literal_hash(name))?.cloned());
+    let line = integer(field("lineno")?)?;
+    let col = integer(field("col_offset")?)?;
+    let end_line = match field("end_lineno")? {
         None | Some(Object::None) => line,
         value => integer(value)?,
     };
-    let end_col = match field(dict, "end_col_offset")? {
+    let end_col = match field("end_col_offset")? {
         None | Some(Object::None) => col,
         value => integer(value)?,
     };
@@ -189,6 +196,9 @@ fn child(value: &Object, ast: &TypeObject, work: &mut Vec<Work>, depth: usize) -
         Object::Instance(inst) if inst.cls().is_subclass_of(ast) => {
             work.push(Work::Enter(inst.clone(), depth));
         }
+        // (The constant `...`: one in a module's annotations or overloads
+        // would otherwise send the whole tree to the Python validator.)
+        Object::Instance(inst) if Rc::ptr_eq(&inst.cls(), &builtin_types().ellipsis_) => {}
         // In particular, decline subclasses with customized __class__ or
         // list iteration, rather than bypassing isinstance/iteration hooks.
         Object::None
@@ -216,8 +226,8 @@ fn check(tree: &Object, ast: &Rc<TypeObject>, sums: &[Rc<TypeObject>]) -> Option
     }
     // These caches live for one callback-free, GIL-held walk only. They never
     // hide class/schema mutations between compile calls or pin user classes.
-    let mut shapes = HashMap::new();
-    let mut states = HashMap::new();
+    let mut shapes: HashMap<_, _, BuildHasherDefault<ObjectIdHasher>> = HashMap::default();
+    let mut states: HashMap<_, _, BuildHasherDefault<ObjectIdHasher>> = HashMap::default();
     let mut work = vec![Work::Enter(root.clone(), 0)];
     let mut visited = 0usize;
     while let Some(item) = work.pop() {
@@ -246,16 +256,13 @@ fn check(tree: &Object, ast: &Rc<TypeObject>, sums: &[Rc<TypeObject>]) -> Option
             entry.insert(shape(&cls, sums)?);
         }
         let info = shapes.get(&cls_ptr)?;
-        // Don't materialize a dictionary for empty context/operator nodes.
-        let dict = inst.dict.get().map(|dict| dict.borrow());
-        if info.positions && !valid_positions(dict.as_deref()?)? {
+        // (No node gets a dictionary for this.)
+        let attrs = inst.attrs();
+        if info.positions && !valid_positions(&attrs)? {
             return None;
         }
         for item in &info.fields {
-            let value = match dict.as_deref() {
-                Some(dict) => field(dict, &item.name)?,
-                None => None,
-            };
+            let value = attrs.get(&item.name, item.hash)?.cloned();
             let Some(value) = value.filter(|value| !matches!(value, Object::None)) else {
                 if item.required {
                     return None;
@@ -283,6 +290,92 @@ fn check(tree: &Object, ast: &Rc<TypeObject>, sums: &[Rc<TypeObject>]) -> Option
         }
     }
     Some(())
+}
+
+/// `_ast._children(node, AST)`: the nodes `ast.iter_child_nodes(node)`
+/// yields, as a list, where reading the fields calls no Python code; None
+/// where it might.
+pub(super) fn children(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [Object::Instance(node), Object::Type(ast)] = args else {
+        return Ok(Object::None);
+    };
+    Ok(plain_children(node, ast).map_or(Object::None, Object::new_list))
+}
+
+fn plain_children(node: &PyInstance, ast: &TypeObject) -> Option<Vec<Object>> {
+    if crate::object::exotic_str_keys_possible() || ast.c_ext_ptr.get() != 0 {
+        return None;
+    }
+    let cls = node.cls();
+    if cls.c_ext_ptr.get() != 0
+        || !crate::Interpreter::default_getattribute(&cls)
+        || cls.lookup("__getattr__").is_some()
+    {
+        return None;
+    }
+    let Object::Tuple(names) = cls.lookup("_fields")? else {
+        return None;
+    };
+    let mut found = Vec::new();
+    let attrs = node.attrs();
+    if attrs
+        .get("_fields", crate::object::py_str_hash("_fields"))?
+        .is_some()
+    {
+        return None;
+    }
+    // None: a value whose `__class__` could answer.
+    let is_node = |value: &Object| match value {
+        Object::Instance(inst) => {
+            let cls = inst.cls();
+            if cls.is_subclass_of(ast) {
+                return Some(true);
+            }
+            Rc::ptr_eq(&cls, &builtin_types().ellipsis_).then_some(false)
+        }
+        Object::None
+        | Object::Bool(_)
+        | Object::Int(_)
+        | Object::Long(_)
+        | Object::Float(_)
+        | Object::Complex(_)
+        | Object::Str(_)
+        | Object::WStr(_)
+        | Object::Bytes(_)
+        | Object::Tuple(_)
+        | Object::FrozenSet(_)
+        | Object::Dict(_)
+        | Object::Set(_) => Some(false),
+        _ => None,
+    };
+    for name in names.iter() {
+        let Object::Str(name) = name else {
+            return None;
+        };
+        match attrs.get(name, crate::shared_value::SharedStr::hash_cached(name))? {
+            Some(Object::List(items)) => {
+                for item in items.borrow().iter() {
+                    match item {
+                        Object::List(_) => {}
+                        item if is_node(item)? => found.push(item.clone()),
+                        _ => {}
+                    }
+                }
+            }
+            Some(value) => {
+                if is_node(value)? {
+                    found.push(value.clone());
+                }
+            }
+            None => {
+                // Only a None default, or nothing at all, reads as no node.
+                if !matches!(cls.lookup(name), None | Some(Object::None)) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(found)
 }
 
 pub(super) fn validate_fields(args: &[Object]) -> Result<Object, RuntimeError> {

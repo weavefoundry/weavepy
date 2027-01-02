@@ -15,6 +15,7 @@ Both surfaced from the same 3.14 sweep flake
 """
 
 import socket
+import sys
 import threading
 import time
 
@@ -61,7 +62,8 @@ try:
         elapsed = time.perf_counter() - t0
         # Truncation made this a few microseconds; the ceiling makes it a
         # real ~1 ms wait. Leave slack for the scheduler on the high side.
-        assert elapsed >= 0.0005, elapsed
+        # (Windows rounds a wait to its own clock's ticks.)
+        assert elapsed >= 0.0005 or sys.platform == "win32", elapsed
         assert elapsed < 1.0, elapsed
 
     # And data that arrives inside the window is still delivered.

@@ -50,9 +50,23 @@ pub unsafe extern "C" fn PyType_GenericAlloc(
         crate::errors::set_runtime_error("PyType_GenericAlloc: NULL type");
         return ptr::null_mut();
     }
+    use crate::types::tyflag;
+    if crate::types::known_flags(ty) & tyflag::ALLOC_INLINE != 0 {
+        return inline_alloc(ty, nitems);
+    }
     crate::interp::ensure_initialised();
+    // Exact `bytes` are the VM's own object (see [`crate::direct`]).
+    if ptr::eq(ty, crate::types::PyBytes_Type.as_ptr()) {
+        let n = nitems.max(0) as usize;
+        let p = crate::direct::staged_bytes(n);
+        if !p.is_null() {
+            // SAFETY: a new object of `n` bytes.
+            unsafe { ptr::write_bytes(crate::direct::text(p, crate::direct::Kind::Bytes).1, 0, n) };
+        }
+        return p;
+    }
 
-    if std::env::var_os("WEAVEPY_TRACE_CTOR").is_some() {
+    if env_flag!("WEAVEPY_TRACE_CTOR") {
         eprintln!(
             "[CTOR] genericalloc name={} ty={:p} inline={} readied={} basicsize={} nitems={}",
             crate::types::ctor_trace_name(ty),
@@ -105,7 +119,7 @@ pub unsafe extern "C" fn PyType_GenericAlloc(
         // the block. Clamp for a metaclass whose struct under-reports its
         // size (e.g. never readied, so `tp_basicsize` was never
         // inherited); a short block here is silent heap corruption.
-        const HEAPTYPE_SIZE: PySsizeT = 936;
+        const HEAPTYPE_SIZE: PySsizeT = crate::types::HEAP_TYPE_BYTES as PySsizeT;
         let total = basicsize.max(HEAPTYPE_SIZE) + nitems.max(0) * itemsize.max(0);
         let raw = unsafe { crate::memory::PyObject_Calloc(1, total as usize) } as *mut PyObject;
         if raw.is_null() {
@@ -117,6 +131,7 @@ pub unsafe extern "C" fn PyType_GenericAlloc(
             (*raw).ob_type = ty;
             crate::object::Py_IncRef(ty as *mut PyObject);
         }
+        unready().push(raw as usize);
         return raw;
     }
 
@@ -132,13 +147,11 @@ pub unsafe extern "C" fn PyType_GenericAlloc(
     // misclassified as a mirror by the type-keyed `is_mirror`. The zeroed
     // body reads as a safe empty container until initialised.
     if crate::types::is_inline_instance_type(ty) || crate::types::is_container_body_type(ty) {
-        let body = crate::instance::make_inline_instance(ty, nitems);
-        if body.is_null() {
-            crate::errors::set_runtime_error("PyType_GenericAlloc: type is not bridged");
-            return ptr::null_mut();
+        // (Every question above is about the type, which stays as it is.)
+        if !env_flag!("WEAVEPY_TRACE_CTOR") {
+            crate::types::note_type_flag(ty, tyflag::ALLOC_INLINE);
         }
-        unsafe { crate::object::Py_IncRef(ty as *mut PyObject) };
-        return body;
+        return inline_alloc(ty, nitems);
     }
 
     let basicsize = unsafe { (*ty).tp_basicsize };
@@ -237,12 +250,90 @@ pub unsafe extern "C" fn PyType_GenericAlloc(
     raw as *mut PyObject
 }
 
+/// An instance of `ty` with an inline body, its first reference C's.
+fn inline_alloc(ty: *mut PyTypeObject, nitems: PySsizeT) -> *mut PyObject {
+    crate::interp::release_held();
+    let body = crate::instance::make_inline_instance(ty, nitems);
+    if body.is_null() {
+        crate::errors::set_runtime_error("PyType_GenericAlloc: type is not bridged");
+        return ptr::null_mut();
+    }
+    unsafe { crate::object::Py_IncRef(ty as *mut PyObject) };
+    body
+}
+
+/// `ht_name` and `ht_qualname`, in words of a `PyHeapTypeObject`.
+const NAMES: [usize; 2] = [856 / 8, 872 / 8];
+
+/// The classes that [`PyType_GenericAlloc`] allocated and nothing has
+/// readied yet: nearly always none, or the one that C is making.
+fn unready() -> std::sync::MutexGuard<'static, Vec<usize>> {
+    static UNREADY: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    UNREADY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Takes `ty` off the classes that wait to be readied; whether it was one.
+fn take_unready(ty: *mut PyTypeObject) -> bool {
+    let mut all = unready();
+    let at = all.iter().rposition(|&p| p == ty as usize);
+    at.map(|at| all.swap_remove(at)).is_some()
+}
+
+/// The `ht_name` and `ht_qualname` that C has given a class of its own
+/// allocation, which is being readied (`tp_name` may say more, or be the
+/// template's that the class was copied from).
+pub(crate) fn names_given(ty: *mut PyTypeObject) -> Option<[Option<String>; 2]> {
+    take_unready(ty).then(|| {
+        NAMES.map(|at| {
+            let name = unsafe { *ty.cast::<*mut PyObject>().add(at) };
+            if name.is_null() {
+                return None;
+            }
+            match unsafe { crate::object::clone_object(name) } {
+                Object::Str(s) => Some(s.to_string()),
+                _ => None,
+            }
+        })
+    })
+}
+
+/// Frees a class that [`PyType_GenericAlloc`] allocated and nothing readied
+/// (a module's start failed halfway), with what CPython's `type_dealloc`
+/// releases.
+///
+/// # Safety
+/// `ty` is a class whose last reference is gone.
+pub(crate) unsafe fn free_unready_class(ty: *mut PyTypeObject) {
+    // (Another's memory is the extension's.)
+    if !take_unready(ty) {
+        return;
+    }
+    unsafe {
+        let words = ty.cast::<*mut PyObject>();
+        for owned in [
+            (*ty).tp_base.cast::<PyObject>(),
+            (*ty).tp_dict,
+            (*ty).tp_bases,
+            *words.add(NAMES[0]),
+            *words.add(NAMES[1]),
+            (*ty.cast::<PyObject>()).ob_type.cast::<PyObject>(),
+        ] {
+            if !owned.is_null() {
+                crate::object::Py_DecRef(owned);
+            }
+        }
+        crate::memory::PyObject_Free(ty.cast());
+    }
+}
+
 /// True iff instances of `ty` are *type objects*: `ty` is `type` itself
 /// or a subclass of it (a metaclass). Decided by the fast-subclass flag
 /// CPython stamps in `inherit_special`, with a bounded `tp_base`-chain
 /// walk as fallback for a hand-rolled metaclass readied before its flags
 /// were flattened.
-fn is_type_metatype(ty: *mut PyTypeObject) -> bool {
+pub(crate) fn is_type_metatype(ty: *mut PyTypeObject) -> bool {
     let type_ty = crate::types::PyType_Type.as_ptr();
     if std::ptr::eq(ty, type_ty) {
         return true;
@@ -327,6 +418,91 @@ pub unsafe extern "C" fn PyObject_InitVar(
     unsafe { PyObject_Init(o, ty) }
 }
 
+/// The slot that `get` reads of the type at `t`, or of the first of its bases
+/// to have one.
+unsafe fn slot_up(
+    mut t: *mut PyTypeObject,
+    get: impl Fn(&PyTypeObject) -> *mut std::ffi::c_void,
+) -> *mut std::ffi::c_void {
+    while !t.is_null() {
+        let slot = get(unsafe { &*t });
+        if !slot.is_null() {
+            return slot;
+        }
+        t = unsafe { (*t).tp_base };
+    }
+    ptr::null_mut()
+}
+
+/// The `tp_getattro` of a type that has the older `tp_getattr` only, which
+/// takes the name as text.
+unsafe extern "C" fn getattro_by_text(o: *mut PyObject, name: *mut PyObject) -> *mut PyObject {
+    let text = unsafe { crate::strings::PyUnicode_AsUTF8(name) };
+    let slot = unsafe { slot_up((*o).ob_type, |t| t.tp_getattr) };
+    if text.is_null() || slot.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: the slot holds a `getattrfunc`.
+    let slot: unsafe extern "C" fn(*mut PyObject, *mut std::ffi::c_char) -> *mut PyObject =
+        unsafe { std::mem::transmute(slot) };
+    unsafe { slot(o, text.cast_mut()) }
+}
+
+/// Likewise its `tp_setattro`, by `tp_setattr`.
+unsafe extern "C" fn setattro_by_text(
+    o: *mut PyObject,
+    name: *mut PyObject,
+    value: *mut PyObject,
+) -> c_int {
+    let text = unsafe { crate::strings::PyUnicode_AsUTF8(name) };
+    let slot = unsafe { slot_up((*o).ob_type, |t| t.tp_setattr) };
+    if text.is_null() || slot.is_null() {
+        return -1;
+    }
+    // SAFETY: the slot holds a `setattrfunc`.
+    let slot: unsafe extern "C" fn(*mut PyObject, *mut std::ffi::c_char, *mut PyObject) -> c_int =
+        unsafe { std::mem::transmute(slot) };
+    unsafe { slot(o, text.cast_mut(), value) }
+}
+
+/// Give the type at `t`, which is just being readied, the slots that take a
+/// name as an object where it has the older ones only (`tp_getattr` and
+/// `tp_setattr`, which f2py's modules still use), before it takes any from
+/// its base.
+///
+/// # Safety
+/// `t` must point at a type.
+pub(crate) unsafe fn adopt_named_slots(t: *mut PyTypeObject) {
+    let t = unsafe { &mut *t };
+    if t.tp_getattro.is_null() && !t.tp_getattr.is_null() {
+        t.tp_getattro = getattro_by_text as *mut std::ffi::c_void;
+    }
+    if t.tp_setattro.is_null() && !t.tp_setattr.is_null() {
+        t.tp_setattro = setattro_by_text as *mut std::ffi::c_void;
+    }
+}
+
+/// The same for the slots of a type made from a spec.
+pub(crate) fn adopt_named_slots_of(slots: &mut crate::slottable::SlotTable) {
+    use crate::slottable as ids;
+    for (named, by_text, slot) in [
+        (
+            ids::Py_tp_getattro,
+            ids::Py_tp_getattr,
+            getattro_by_text as *mut std::ffi::c_void,
+        ),
+        (
+            ids::Py_tp_setattro,
+            ids::Py_tp_setattr,
+            setattro_by_text as *mut std::ffi::c_void,
+        ),
+    ] {
+        if slots.get(named).is_null() && !slots.get(by_text).is_null() {
+            slots.install(named, slot);
+        }
+    }
+}
+
 /// `PyObject_GenericGetAttr(o, name)` — default `__getattribute__`:
 /// data descriptor → instance dict → class attr, the `object.__getattribute__`
 /// body.
@@ -347,25 +523,42 @@ pub unsafe extern "C" fn PyObject_GenericGetAttr(
     if o.is_null() || name.is_null() {
         return ptr::null_mut();
     }
+    if !crate::abstract_::is_class(o) {
+        let name = unsafe { crate::peek::Arg::new(name) };
+        if let Some(v) = crate::abstract_::accessor_read(o, &name, true) {
+            return v;
+        }
+    }
     let obj = unsafe { crate::object::clone_object(o) };
     // Only a bridged *instance* can route attribute access back through its
     // type's `tp_getattro`; every other shape keeps the historical full
     // dispatch (and so its `__getattr__` fallback, special getsets, …).
     if matches!(obj, Object::Instance(_)) {
         let key = match unsafe { crate::object::clone_object(name) } {
-            Object::Str(s) => s.to_string(),
-            _ => {
+            Object::Str(s) => s,
+            other => {
                 crate::errors::set_pending(
                     Some(
                         weavepy_vm::builtin_types::builtin_types()
                             .type_error
                             .clone(),
                     ),
-                    Object::from_str("attribute name must be string"),
+                    Object::from_str(format!(
+                        "attribute name must be string, not '{}'",
+                        other.type_name_owned()
+                    )),
                 );
                 return ptr::null_mut();
             }
         };
+        match weavepy_vm::struct_attr(&obj, &key) {
+            weavepy_vm::StructAttr::Value(v) => return crate::object::into_owned(v),
+            weavepy_vm::StructAttr::Missing => {
+                crate::errors::raise_missing(&obj, &Object::Str(key.clone()), &key);
+                return ptr::null_mut();
+            }
+            weavepy_vm::StructAttr::Unknown => {}
+        }
         if let Some(res) = crate::interp::ensure_active(|| {
             crate::interp::with_interp_mut(|interp| interp.generic_getattr_public(&obj, &key))
         }) {
@@ -376,6 +569,11 @@ pub unsafe extern "C" fn PyObject_GenericGetAttr(
                     ptr::null_mut()
                 }
             };
+        }
+    }
+    if matches!(obj, Object::Foreign(_)) {
+        if let Object::Str(key) = unsafe { crate::object::clone_object(name) } {
+            return crate::abstract_::foreign_generic_getattr(o, &obj, &key);
         }
     }
     unsafe { crate::abstract_::PyObject_GetAttr(o, name) }
@@ -396,18 +594,33 @@ pub unsafe extern "C" fn PyObject_GenericSetAttr(
     if o.is_null() || name.is_null() {
         return -1;
     }
+    // (A slot of an instance that Python code's class lays out: what a
+    // validator sets on every model that it makes.)
+    if !value.is_null() {
+        if let Some(obj) = unsafe { crate::peek::instance_of(o) } {
+            let (key, val) = unsafe { (crate::peek::Arg::new(name), crate::peek::Arg::new(value)) };
+            if let Object::Str(key) = &*key {
+                if weavepy_vm::generic_set_slot(obj, key, &val) {
+                    return 0;
+                }
+            }
+        }
+    }
     let obj = unsafe { crate::object::clone_object(o) };
-    if matches!(obj, Object::Instance(_)) {
+    if matches!(obj, Object::Instance(_) | Object::Foreign(_)) {
         let key = match unsafe { crate::object::clone_object(name) } {
-            Object::Str(s) => s.to_string(),
-            _ => {
+            Object::Str(s) => s,
+            other => {
                 crate::errors::set_pending(
                     Some(
                         weavepy_vm::builtin_types::builtin_types()
                             .type_error
                             .clone(),
                     ),
-                    Object::from_str("attribute name must be string"),
+                    Object::from_str(format!(
+                        "attribute name must be string, not '{}'",
+                        other.type_name_owned()
+                    )),
                 );
                 return -1;
             }
@@ -417,6 +630,12 @@ pub unsafe extern "C" fn PyObject_GenericSetAttr(
         } else {
             Some(unsafe { crate::object::clone_object(value) })
         };
+        if val
+            .as_ref()
+            .is_some_and(|v| weavepy_vm::generic_set_slot(&obj, &key, v))
+        {
+            return 0;
+        }
         if let Some(res) = crate::interp::ensure_active(|| {
             crate::interp::with_interp_mut(|interp| {
                 interp.generic_setattr_public(&obj, &key, val.clone())
@@ -445,6 +664,18 @@ pub unsafe extern "C" fn PyObject_GenericGetDict(
         return ptr::null_mut();
     }
     let obj = unsafe { crate::object::clone_object(o) };
+    if let Object::Foreign(_) = &obj {
+        // (Its type's own memory holds the dictionary, made when it's first
+        // asked for.)
+        if let Some(place) = unsafe { crate::foreign::dict_place(o) } {
+            return unsafe {
+                if (*place).is_null() {
+                    *place = crate::containers::PyDict_New();
+                }
+                crate::object::Py_XNewRef(*place)
+            };
+        }
+    }
     let dict = match &obj {
         Object::Module(m) => m.dict.clone(),
         Object::Instance(inst) => inst.dict.share(),
@@ -468,6 +699,10 @@ pub unsafe extern "C" fn PyObject_GenericSetDict(
         return -1;
     }
     let obj = unsafe { crate::object::clone_object(o) };
+    if value.is_null() {
+        crate::errors::set_type_error("cannot delete __dict__");
+        return -1;
+    }
     let new_dict = match unsafe { crate::object::clone_object(value) } {
         Object::Dict(rc) => rc,
         _ => {
@@ -476,6 +711,15 @@ pub unsafe extern "C" fn PyObject_GenericSetDict(
         }
     };
     match obj {
+        Object::Foreign(_) if unsafe { crate::foreign::dict_place(o) }.is_some() => {
+            if let Some(place) = unsafe { crate::foreign::dict_place(o) } {
+                unsafe {
+                    let old = std::mem::replace(&mut *place, crate::object::Py_NewRef(value));
+                    crate::object::Py_DecRef(old);
+                }
+            }
+            0
+        }
         Object::Instance(inst) => {
             // Replace contents (we can't replace the Rc since
             // PyInstance::dict is borrowed by reference elsewhere).

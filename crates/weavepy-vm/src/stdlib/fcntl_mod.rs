@@ -97,7 +97,7 @@ fn builtin(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeErro
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }))
 }
@@ -126,7 +126,7 @@ fn fcntl_fcntl(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(Object::None) | None => fcntl_with_int(fd, op, 0),
         Some(other) => Err(type_error(format!(
             "fcntl() argument 3 must be an integer or bytes, not '{}'",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -174,7 +174,7 @@ fn fcntl_ioctl(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(Object::None) | None => ioctl_with_int(fd, request, 0),
         Some(other) => Err(type_error(format!(
             "ioctl() argument 3 must be an integer or bytes, not '{}'",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -234,7 +234,7 @@ fn fcntl_lockf(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "lockf() whence must be an int, got '{}'",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -283,7 +283,7 @@ fn optional_off(arg: Option<&Object>, name: &str) -> Result<i64, RuntimeError> {
         Some(Object::None) | None => Ok(0),
         Some(other) => Err(type_error(format!(
             "lockf() {name} must be an int, got '{}'",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -332,7 +332,7 @@ fn extract_int(arg: Option<&Object>, name: &str) -> Result<i64, RuntimeError> {
         Some(Object::Bool(b)) => Ok(i64::from(*b)),
         Some(other) => Err(type_error(format!(
             "{name} must be an int, got '{}'",
-            other.type_name()
+            other.type_name_owned()
         ))),
         None => Err(value_error(format!("missing {name}"))),
     }

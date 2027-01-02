@@ -62,7 +62,7 @@ pub struct ModuleCache {
     /// import from another thread block until the body finishes, like
     /// CPython's per-module import lock (bpo-34572,
     /// test_pickle test_unpickle_module_race).
-    pub initializing: Rc<RefCell<std::collections::HashMap<String, u64>>>,
+    pub initializing: Rc<RefCell<crate::fasthash::FxHashMap<String, u64>>>,
     /// Names currently inside `load_one`'s find+create+exec sequence,
     /// mapped to the loading thread — CPython's per-module
     /// `_ModuleLockManager` window, which is *wider* than
@@ -116,7 +116,7 @@ impl Default for ModuleCache {
             builtins: Rc::new(RefCell::new(HashMap::new())),
             frozen: Rc::new(FrozenRegistry::default()),
             frozen_tests_override: Rc::new(crate::sync::Cell::new(0)),
-            initializing: Rc::new(RefCell::new(std::collections::HashMap::new())),
+            initializing: Rc::new(RefCell::new(crate::fasthash::FxHashMap::default())),
             loading: Rc::new(RefCell::new(std::collections::HashMap::new())),
             import_waiting: Rc::new(RefCell::new(std::collections::HashMap::new())),
             startup_path0: Rc::new(RefCell::new(None)),
@@ -149,6 +149,15 @@ impl ModuleCache {
         self.modules.borrow().get(&StrKey(full_name)).cloned()
     }
 
+    /// [`Self::get`] with `hash`, which must be `py_str_hash(full_name)`
+    /// (a `str` object's memoized hash), so the probe doesn't hash it.
+    pub fn get_hashed(&self, full_name: &str, hash: i64) -> Option<Object> {
+        self.modules
+            .borrow()
+            .get(&crate::object::StrKeyHashed { s: full_name, hash })
+            .cloned()
+    }
+
     /// Install a loaded module in the cache. CPython treats
     /// `sys.modules` writes as authoritative — subsequent imports
     /// of the same name return whatever is in the cache, regardless
@@ -162,7 +171,22 @@ impl ModuleCache {
         }
         self.modules
             .borrow_mut()
-            .insert(DictKey(Object::from_str(full_name)), module);
+            .insert(DictKey(crate::stdlib::sys::intern_name(full_name)), module);
+    }
+
+    /// The module `full_name` names, or the one `make` makes, installed: one
+    /// for all the threads that ask at once.
+    pub fn get_or_insert_with(&self, full_name: &str, make: impl FnOnce() -> Object) -> Object {
+        if let Some(m) = self.get(full_name) {
+            return m;
+        }
+        let made = make();
+        crate::gc_trace::track(&made);
+        self.modules
+            .borrow_mut()
+            .entry(DictKey(crate::stdlib::sys::intern_name(full_name)))
+            .or_insert(made)
+            .clone()
     }
 
     pub fn remove(&self, full_name: &str) {
@@ -387,24 +411,6 @@ impl ModuleCache {
         })
     }
 
-    /// CPython `FileFinder`'s case check (`_relax_case`): the on-disk
-    /// spelling of `path`'s final component must match the requested
-    /// name byte-for-byte, even on case-insensitive filesystems —
-    /// `import RAnDoM` must not resolve `random.py`
-    /// (test_import.test_case_sensitivity). `PYTHONCASEOK` relaxes it.
-    pub(crate) fn entry_case_ok(path: &Path) -> bool {
-        if std::env::var_os("PYTHONCASEOK").is_some() {
-            return true;
-        }
-        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-            return true;
-        };
-        match std::fs::read_dir(dir) {
-            Ok(rd) => rd.flatten().any(|e| e.file_name() == name),
-            Err(_) => true,
-        }
-    }
-
     /// The package (`<dir>/<rel>/__init__.py`, first) or module
     /// (`<dir>/<rel>.py`) source for `rel` under path entry `dir`, probed
     /// against the cached directory listings (see [`dir_listing`]): one
@@ -412,7 +418,7 @@ impl ModuleCache {
     /// listing's exact spelling is the case check. `PYTHONCASEOK` keeps the
     /// per-candidate probes (its case-insensitive match is the
     /// filesystem's).
-    fn probe_source(dir: &Path, rel: &Path) -> Option<(PathBuf, bool)> {
+    pub(crate) fn probe_source(dir: &Path, rel: &Path) -> Option<(PathBuf, bool)> {
         if std::env::var_os("PYTHONCASEOK").is_some() {
             let pkg_init = dir.join(rel).join("__init__.py");
             if pkg_init.is_file() {
@@ -429,7 +435,12 @@ impl ModuleCache {
             Some(p) if !p.as_os_str().is_empty() => dir.join(p),
             _ => dir.to_path_buf(),
         };
-        let names = dir_listing(&parent)?;
+        Self::probe_listed(&parent, &*dir_listing(&parent)?, leaf)
+    }
+
+    /// [`Self::probe_source`] for `leaf` in `parent`, whose entries are
+    /// `names`.
+    fn probe_listed(parent: &Path, names: &Names, leaf: &str) -> Option<(PathBuf, bool)> {
         if names.contains(std::ffi::OsStr::new(leaf)) {
             let pkg_dir = parent.join(leaf);
             if dir_has(&pkg_dir, "__init__.py") {
@@ -524,6 +535,9 @@ impl ModuleCache {
     /// instead of one per candidate).
     pub fn find_source_shadowing_stdlib(&self, full_name: &str) -> Option<(PathBuf, bool)> {
         let rel: PathBuf = full_name.split('.').collect();
+        // (A name with no dots is looked up in the listing the landmark was
+        // looked for in.)
+        let flat = !full_name.contains('.') && std::env::var_os("PYTHONCASEOK").is_none();
         for dir in self.search_dirs() {
             let leaf = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if leaf.starts_with("python")
@@ -531,32 +545,23 @@ impl ModuleCache {
             {
                 return None;
             }
-            if Self::has_stdlib_landmark(&dir) {
-                return None;
+            let listing = listing_of(&dir);
+            if let Some((_, true)) = listing {
+                if dir.join(LANDMARK).is_file() {
+                    return None;
+                }
             }
             // Package directory before module file, as in `find_source`.
-            if let Some(hit) = Self::probe_source(&dir, &rel) {
-                return Some(hit);
+            let hit = match &listing {
+                Some((names, _)) if flat => Self::probe_listed(&dir, names, full_name),
+                None if flat => None,
+                _ => Self::probe_source(&dir, &rel),
+            };
+            if hit.is_some() {
+                return hit;
             }
         }
         None
-    }
-
-    /// Whether `dir` holds an `os.py` file, the stdlib landmark. The
-    /// listing settles the usual miss; a name matching in any case is
-    /// confirmed with a `stat`, which also matches a differently cased
-    /// entry where the filesystem ignores case.
-    fn has_stdlib_landmark(dir: &Path) -> bool {
-        const LANDMARK: &str = "os.py";
-        let Some(names) = dir_listing(dir) else {
-            return false;
-        };
-        let candidate = names.contains(std::ffi::OsStr::new(LANDMARK))
-            || names.iter().any(|n| {
-                n.as_encoded_bytes()
-                    .eq_ignore_ascii_case(LANDMARK.as_bytes())
-            });
-        candidate && dir.join(LANDMARK).is_file()
     }
 
     /// Whether a frozen name is a bundled *third-party facade* rather
@@ -582,31 +587,49 @@ impl ModuleCache {
     /// `_NamespacePath`), or empty if no candidates exist.
     pub fn find_namespace_package(&self, full_name: &str) -> Vec<PathBuf> {
         let rel: PathBuf = full_name.split('.').collect();
-        let mut hits = Vec::new();
-        for dir in self.search_dirs() {
-            let pkg_dir = dir.join(&rel);
-            // A directory with a sourceless `__init__.pyc` is a *regular*
-            // package (CPython's FileFinder checks both suffixes); it must
-            // reach the Python-level fallback's SourcelessFileLoader, not
-            // be swallowed as a PEP 420 namespace portion.
-            if let Some(names) = dir_listing(&pkg_dir) {
-                if !names.contains(std::ffi::OsStr::new("__init__.py"))
-                    && !names.contains(std::ffi::OsStr::new("__init__.pyc"))
-                {
-                    hits.push(pkg_dir);
-                }
-            }
+        self.search_dirs()
+            .iter()
+            .filter_map(|dir| Self::namespace_portion(dir, &rel))
+            .collect()
+    }
+
+    /// The directory `rel` under `dir` if a namespace package has it as a
+    /// portion (PEP 420): there, spelled as the name is where the filesystem
+    /// ignores case, too (see [`Self::probe_source`]), and no package of its
+    /// own. One with a sourceless `__init__.pyc` is a *regular* package
+    /// (CPython's FileFinder checks both suffixes); it must reach the
+    /// Python-level fallback's SourcelessFileLoader, not be swallowed as a
+    /// portion.
+    pub(crate) fn namespace_portion(dir: &Path, rel: &Path) -> Option<PathBuf> {
+        let portion = dir.join(rel);
+        let spelled = |parent: &Path, leaf: &std::ffi::OsStr| {
+            dir_listing(parent).is_some_and(|names| names.contains(leaf))
+        };
+        if !spelled(portion.parent()?, rel.file_name()?)
+            && std::env::var_os("PYTHONCASEOK").is_none()
+        {
+            return None;
         }
-        hits
+        let names = dir_listing(&portion)?;
+        let regular = names.contains(std::ffi::OsStr::new("__init__.py"))
+            || names.contains(std::ffi::OsStr::new("__init__.pyc"));
+        (!regular).then_some(portion)
     }
 }
+
+/// The file that marks a directory as a stdlib tree.
+const LANDMARK: &str = "os.py";
+
+/// A directory's entry names.
+type Names = std::collections::HashSet<std::ffi::OsString>;
 
 thread_local! {
     /// Directory listings of import search locations, each with the
     /// directory's modification time when it was read (CPython
-    /// `FileFinder`'s `_path_cache` / `_path_mtime`).
+    /// `FileFinder`'s `_path_cache` / `_path_mtime`), and whether an entry
+    /// is spelled `os.py` in any case (see [`LANDMARK`]).
     static DIR_LISTINGS: std::cell::RefCell<
-        HashMap<PathBuf, (DirStamp, std::rc::Rc<std::collections::HashSet<std::ffi::OsString>>)>,
+        HashMap<PathBuf, (DirStamp, (std::rc::Rc<Names>, bool))>,
     > = std::cell::RefCell::new(HashMap::new());
 }
 
@@ -646,9 +669,14 @@ impl DirStamp {
 /// removing an entry moves the directory's mtime; `importlib
 /// .invalidate_caches()` also drops every listing (see
 /// [`clear_dir_listings`]), as CPython's finders do.
-pub fn dir_listing(
-    dir: &Path,
-) -> Option<std::rc::Rc<std::collections::HashSet<std::ffi::OsString>>> {
+pub fn dir_listing(dir: &Path) -> Option<std::rc::Rc<Names>> {
+    listing_of(dir).map(|(names, _)| names)
+}
+
+/// [`dir_listing`], and whether an entry is spelled `os.py` in any case:
+/// then a `stat` settles whether the directory has the stdlib's landmark,
+/// matching a differently cased entry where the filesystem ignores case.
+fn listing_of(dir: &Path) -> Option<(std::rc::Rc<Names>, bool)> {
     // An empty entry (`sys.path[0]` under `-c` / the REPL) is the current
     // directory, as CPython's `FileFinder('')` makes it `'.'`.
     let dir = if dir.as_os_str().is_empty() {
@@ -662,20 +690,24 @@ pub fn dir_listing(
     }
     let stamp = DirStamp::of(&meta)?;
     DIR_LISTINGS.with(|c| {
-        if let Some((m, names)) = c.borrow().get(dir) {
+        if let Some((m, listing)) = c.borrow().get(dir) {
             if *m == stamp {
-                return Some(names.clone());
+                return Some(listing.clone());
             }
         }
-        let names: std::collections::HashSet<std::ffi::OsString> = std::fs::read_dir(dir)
+        let names: Names = std::fs::read_dir(dir)
             .ok()?
             .flatten()
             .map(|e| e.file_name())
             .collect();
-        let names = std::rc::Rc::new(names);
+        let landmark = names.iter().any(|n| {
+            n.as_encoded_bytes()
+                .eq_ignore_ascii_case(LANDMARK.as_bytes())
+        });
+        let listing = (std::rc::Rc::new(names), landmark);
         c.borrow_mut()
-            .insert(dir.to_path_buf(), (stamp, names.clone()));
-        Some(names)
+            .insert(dir.to_path_buf(), (stamp, listing.clone()));
+        Some(listing)
     })
 }
 
@@ -713,21 +745,23 @@ pub fn resolve_relative(
     //   bits = package.rsplit('.', level - 1)
     //   if len(bits) < level: raise ImportError
     //   base = bits[0]
-    //
-    // Rust's `rsplitn(n, '.')` matches Python's `rsplit('.', n - 1)`:
-    // it yields *at most* `n` parts, rightmost first. The leftmost
-    // chunk (the base we want) is therefore the last element.
-    let parts: Vec<&str> = pkg.rsplitn(level as usize, '.').collect();
-    if parts.len() < level as usize {
-        return Err("attempted relative import beyond top-level package");
+    let mut base = pkg;
+    for _ in 1..level {
+        let Some((parent, _)) = base.rsplit_once('.') else {
+            return Err("attempted relative import beyond top-level package");
+        };
+        base = parent;
     }
-    let base = parts.last().copied().unwrap_or("");
     let resolved = if name.is_empty() {
         base.to_owned()
     } else if base.is_empty() {
         name.to_owned()
     } else {
-        format!("{base}.{name}")
+        let mut s = String::with_capacity(base.len() + 1 + name.len());
+        s.push_str(base);
+        s.push('.');
+        s.push_str(name);
+        s
     };
     if resolved.is_empty() {
         Err("relative import produced empty module name")

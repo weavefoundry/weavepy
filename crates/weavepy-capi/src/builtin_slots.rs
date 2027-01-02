@@ -517,6 +517,13 @@ pub fn install() {
         install_mapping(&PyList_Type, mutable_map);
         set_iter(&PyList_Type);
 
+        for (ty, gives_back) in [
+            (&PyBytes_Type, false),
+            (&PyByteArray_Type, true),
+            (&crate::types::PyMemoryView_Type, true),
+        ] {
+            (*ty.as_ptr()).tp_as_buffer = crate::buffer::own_procs(gives_back);
+        }
         install_sequence(&PyByteArray_Type, mutable_seq);
         install_mapping(&PyByteArray_Type, mutable_map);
         set_iter(&PyByteArray_Type);

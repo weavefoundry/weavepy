@@ -27,6 +27,11 @@ fn struct_group_type() -> Rc<crate::types::TypeObject> {
 
 /// # Safety
 /// `g` must point to a live `libc::group` returned by libc.
+/// Held from a `grp` call of libc's until its answer is copied: the
+/// answer lies in a buffer that the next call, on any thread, reuses.
+#[cfg(unix)]
+static TURN: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 #[cfg(unix)]
 unsafe fn group_to_object(g: *const libc::group) -> Object {
     unsafe fn cstr(p: *const libc::c_char) -> Object {
@@ -81,7 +86,7 @@ fn grp_getgrgid(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "gid should be integer, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => {
@@ -101,6 +106,7 @@ fn grp_getgrgid(args: &[Object]) -> Result<Object, RuntimeError> {
             })
         })?
     };
+    let _turn = TURN.lock();
     let g = unsafe { libc::getgrgid(raw) };
     if g.is_null() {
         return Err(key_error(format!("getgrgid(): gid not found: {gid}")));
@@ -133,7 +139,7 @@ pub(super) fn name_arg_to_cstring(
         Some(other) => {
             return Err(type_error(format!(
                 "{func}() argument 'name' must be str, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => {
@@ -150,6 +156,7 @@ pub(super) fn name_arg_to_cstring(
 #[cfg(unix)]
 fn grp_getgrnam(args: &[Object]) -> Result<Object, RuntimeError> {
     let (name, cname) = name_arg_to_cstring(args, "getgrnam")?;
+    let _turn = TURN.lock();
     let g = unsafe { libc::getgrnam(cname.as_ptr()) };
     if g.is_null() {
         return Err(key_error(format!("getgrnam(): name not found: '{name}'")));
@@ -165,6 +172,7 @@ fn grp_getgrall(args: &[Object]) -> Result<Object, RuntimeError> {
             args.len()
         )));
     }
+    let _turn = TURN.lock();
     let mut entries = Vec::new();
     unsafe {
         libc::setgrent();
@@ -184,7 +192,7 @@ fn builtin(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeErro
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }))
 }

@@ -54,7 +54,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         let bf = BuiltinFn {
             name: "parse",
             binds_instance: false,
-            call: Box::new(parse),
+            call: crate::plain_args::call("parse", parse),
             call_kw: None,
         };
         d.insert(
@@ -75,7 +75,43 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "_validate_fields",
                 binds_instance: false,
-                call: Box::new(super::ast_validate::validate_fields),
+                call: crate::plain_args::call(
+                    "_validate_fields",
+                    super::ast_validate::validate_fields,
+                ),
+                call_kw: None,
+            })),
+        );
+        d.insert(
+            DictKey(Object::from_static("_children")),
+            Object::Builtin(Rc::new(BuiltinFn {
+                name: "_children",
+                binds_instance: false,
+                call: crate::plain_args::call("_children", super::ast_validate::children),
+                call_kw: None,
+            })),
+        );
+        d.insert(
+            DictKey(Object::from_static("_construct_with")),
+            Object::Builtin(Rc::new(BuiltinFn {
+                name: "_construct_with",
+                binds_instance: false,
+                call: crate::plain_args::call(
+                    "_construct_with",
+                    super::ast_construct::construct_with,
+                ),
+                call_kw: None,
+            })),
+        );
+        d.insert(
+            DictKey(Object::from_static("_validate_nodes")),
+            Object::Builtin(Rc::new(BuiltinFn {
+                name: "_validate_nodes",
+                binds_instance: false,
+                call: crate::plain_args::call(
+                    "_validate_nodes",
+                    super::ast_semantics::validate_nodes,
+                ),
                 call_kw: None,
             })),
         );
@@ -443,7 +479,7 @@ fn spec_dict<'f>(ty: &str, fields: impl Iterator<Item = (&'f str, Object)>) -> O
     for (k, v) in fields {
         d.insert(DictKey(Object::from_str(k)), v);
     }
-    Object::Dict(Rc::new(RefCell::new(d)))
+    crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(d))))
 }
 
 /// Node classes the frozen `ast` builder would instantiate with nothing
@@ -471,7 +507,8 @@ pub(crate) struct Direct {
 struct CheckedClasses(FxHashMap<u64, Checked>);
 
 thread_local! {
-    static CHECKED: std::cell::RefCell<CheckedClasses> = std::cell::RefCell::default();
+    static CHECKED: crate::gil::ReleaseUnderGil<std::cell::RefCell<CheckedClasses>> =
+        crate::gil::ReleaseUnderGil::new(std::cell::RefCell::default());
 }
 
 struct Checked {
@@ -564,7 +601,7 @@ impl Direct {
         ok.then_some(self.classes.len() - 1)
     }
 
-    fn eligible(cls: &crate::types::TypeObject, new: &Object) -> bool {
+    pub(super) fn eligible(cls: &crate::types::TypeObject, new: &Object) -> bool {
         let types = crate::builtin_types::builtin_types();
         !cls.flags.is_builtin
             && !cls.forbids_dict
@@ -586,17 +623,7 @@ impl Direct {
         if let Some((_, _, key)) = class.names.iter().find(|n| (n.0, n.1) == at) {
             return key.clone();
         }
-        let plain = !matches!(name, "__class__" | "__dict__")
-            && matches!(
-                cls.lookup(name),
-                None | Some(
-                    Object::None
-                        | Object::Bool(_)
-                        | Object::Int(_)
-                        | Object::Str(_)
-                        | Object::Tuple(_)
-                )
-            );
+        let plain = super::ast_construct::plain_store(cls, name);
         let key = match plain.then(|| crate::stdlib::sys::intern_name(name)) {
             Some(Object::Str(key)) => Some(key),
             _ => None,
@@ -651,7 +678,11 @@ impl Drop for Direct {
 }
 
 /// The generic attribute store of a fresh node: the displaced value.
-fn store(inst: &crate::types::PyInstance, key: &SharedStr, value: Object) -> Option<Object> {
+pub(super) fn store(
+    inst: &crate::types::PyInstance,
+    key: &SharedStr,
+    value: Object,
+) -> Option<Object> {
     let value = match inst.split_store(key, value) {
         Ok(old) => return old,
         Err(value) => value,

@@ -20,6 +20,8 @@ chrono           = { workspace = true }
 indexmap         = { workspace = true }
 itoa             = { workspace = true }
 regex            = { workspace = true }
+regex-automata   = { workspace = true }
+regex-syntax     = { workspace = true }
 fancy-regex      = { workspace = true }
 serde_json       = { workspace = true }
 zmij             = { workspace = true }
@@ -40,6 +42,8 @@ blake2s_simd     = { workspace = true }
 base64           = { workspace = true }
 crc32fast        = { workspace = true }
 flate2           = { workspace = true }
+zlib-rs          = { workspace = true }
+scrypt           = { workspace = true }
 
 # RFC 0019 — numerics and serialization.
 num-bigint       = { workspace = true }
@@ -63,6 +67,7 @@ memmap2               = { workspace = true }
 memchr                = { workspace = true }
 libc                  = { workspace = true }
 rustls                = { workspace = true }
+ring                  = { workspace = true }
 rustls-pki-types      = { workspace = true }
 pkcs8                 = { workspace = true }
 rustls-pemfile        = { workspace = true }
@@ -71,6 +76,7 @@ x509-parser           = { workspace = true }
 
 # RFC 0024 — real OS threads, GIL, cycle GC, weakrefs.
 parking_lot           = { workspace = true }
+parking_lot_core      = { workspace = true }
 crossbeam-channel     = { workspace = true }
 crossbeam-utils       = { workspace = true }
 
@@ -106,6 +112,10 @@ jit = [
     "dep:weavepy-jit",
     "dep:weavepy-codegen",
 ]
+# A diagnostic: count the reads that mark a class's attribute version
+# seen, by caller, and print them at exit under `WEAVEPY_SEEN_TRACE`
+# (see `types::SeenVersion`).
+seen-trace = []
 
 [lints]
 workspace = true

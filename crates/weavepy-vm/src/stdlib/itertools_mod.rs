@@ -8,18 +8,12 @@
 //! `f_back` hops separate it from its caller — a Python-level `islice`
 //! in `StackSummary.extract` would skew the chain.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
-
 use crate::sync::Rc;
 use crate::sync::RefCell;
-use crate::sync::Weak;
 
 use crate::error::{type_error, value_error, RuntimeError};
 use crate::import::ModuleCache;
-use crate::object::{
-    BuiltinFn, DictData, DictKey, LazyIterKind, Object, PyLazyIter, PyModule, TeeShared,
-};
+use crate::object::{BuiltinFn, DictData, DictKey, LazyIterKind, Object, PyLazyIter, PyModule};
 
 pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
     let dict = Rc::new(RefCell::new(DictData::default()));
@@ -40,7 +34,7 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
                     Object::Builtin(Rc::new(BuiltinFn {
                         name: $name,
                         binds_instance: false,
-                        call: Box::new($f),
+                        call: crate::plain_args::call($name, $f),
                         call_kw: None,
                     })),
                 );
@@ -50,8 +44,38 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
         reg!("islice_core", islice_core);
         reg!("islice_set_cnt", islice_set_cnt);
         reg!("repeat_core", repeat_core);
-        reg!("tee_core", tee_core);
+        let tee_fn = Rc::new(BuiltinFn {
+            name: "tee_native",
+            binds_instance: false,
+            call: crate::plain_args::call("tee_native", tee_native),
+            call_kw: None,
+        });
+        crate::leaf_builtins::register_fast(&tee_fn, tee_native_fast);
+        d.insert(
+            DictKey(Object::from_static("tee_native")),
+            Object::Builtin(tee_fn),
+        );
+        let copy_fn = Rc::new(BuiltinFn {
+            name: "__copy__",
+            binds_instance: true,
+            call: crate::plain_args::call("__copy__", tee_copy),
+            call_kw: None,
+        });
+        crate::leaf_builtins::register_fast(&copy_fn, tee_copy_fast);
+        d.insert(
+            DictKey(Object::from_static("tee_copy")),
+            Object::Builtin(copy_fn),
+        );
         reg!("lazy_state", lazy_state);
+        d.insert(
+            DictKey(Object::from_static("count_repr")),
+            Object::Builtin(Rc::new(BuiltinFn {
+                name: "__repr__",
+                binds_instance: true,
+                call: crate::plain_args::call("__repr__", count_repr),
+                call_kw: None,
+            })),
+        );
         reg!("count_core", count_core);
         reg!("cycle_core", cycle_core);
         reg!("chain_core", chain_core);
@@ -74,6 +98,32 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
             register_classmethod_descriptor
         );
         reg!("_register_types", register_types);
+        // `__next__` for the classes whose Python one is
+        // `return next(self._core)`: a method (it binds the instance).
+        let core_next_fn = Rc::new(BuiltinFn {
+            name: "__next__",
+            binds_instance: true,
+            call: crate::plain_args::call("__next__", core_next),
+            call_kw: None,
+        });
+        crate::leaf_builtins::register_fast(&core_next_fn, core_next_fast);
+        // `__iter__` returning the instance (CPython's `PyObject_SelfIter`,
+        // `_tee`'s): a method with a leaf half.
+        let iter_self_fn = Rc::new(BuiltinFn {
+            name: "__iter__",
+            binds_instance: true,
+            call: crate::plain_args::call("__iter__", iter_self),
+            call_kw: None,
+        });
+        crate::leaf_builtins::register_fast(&iter_self_fn, iter_self_fast);
+        d.insert(
+            DictKey(Object::from_static("_iter_self")),
+            Object::Builtin(iter_self_fn),
+        );
+        d.insert(
+            DictKey(Object::from_static("_core_next")),
+            Object::Builtin(core_next_fn),
+        );
         reg!("groupby_core", groupby_core);
         reg!("grouper_core", grouper_core);
         reg!("groupby_setstate", groupby_setstate);
@@ -260,57 +310,108 @@ fn repeat_core(args: &[Object]) -> Result<Object, RuntimeError> {
     }))
 }
 
-/// Live native [`TeeShared`]s keyed by the address of the Python
-/// `_tee_dataobject` instance they mirror. Branches created from the
-/// same data object (tee siblings, copies, co-unpickled branches) must
-/// share one buffer/busy-flag; a weak registry provides that identity
-/// without creating an Rc cycle through the data object. An entry can
-/// only be live while some branch (which also owns the data object)
-/// is alive, so a dead data object's address can never collide with a
-/// live entry.
-static TEE_REGISTRY: Mutex<Option<HashMap<usize, Weak<RefCell<TeeShared>>>>> = Mutex::new(None);
+/// `tee(iterable, n, _tee, _tee_dataobject)`: `n` branches (of class
+/// `_tee`) over one block of `iter(iterable)`'s items, or over the block
+/// another branch reads when the iterable is one, from its place there.
+fn tee_native(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [iterable, n, Object::Type(tee_cls), Object::Type(data_cls)] = args else {
+        return Err(type_error("tee_native expected 4 arguments"));
+    };
+    let n = crate::builtins::coerce_index_i64(n)?;
+    let Ok(n) = usize::try_from(n) else {
+        return Err(value_error("n must be >= 0"));
+    };
+    if n == 0 {
+        return Ok(Object::new_tuple(Vec::new()));
+    }
+    let interp = crate::builtins::reentrant_interp()?;
+    let globals = interp.builtins_dict();
+    let source = interp.make_iter(iterable, &globals)?;
+    Ok(tee_branches(&source, n, tee_cls, data_cls))
+}
 
-/// `tee_core(data, index)` — one branch over a `_tee_dataobject`.
-fn tee_core(args: &[Object]) -> Result<Object, RuntimeError> {
-    let [data, index] = args else {
-        return Err(type_error("tee_core expected 2 arguments"));
+/// [`tee_native`]'s leaf half: an iterable whose iterator is made without
+/// running code.
+fn tee_native_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [iterable, Object::Int(n), Object::Type(tee_cls), Object::Type(data_cls)] = args else {
+        return None;
     };
-    let index = nonneg_int(index, "index")? as usize;
-    let Object::Instance(inst) = data else {
-        return Err(type_error("tee_core: data must be a _tee_dataobject"));
-    };
-    let key = Rc::as_ptr(inst) as usize;
-    let mut guard = TEE_REGISTRY.lock().expect("tee registry poisoned");
-    let registry = guard.get_or_insert_with(HashMap::new);
-    registry.retain(|_, w| w.strong_count() > 0);
-    let shared = match registry.get(&key).and_then(Weak::upgrade) {
-        Some(shared) => shared,
-        None => {
-            let d = inst.dict_cell().borrow();
-            let source = match d.get(&DictKey(Object::from_static("source"))) {
-                Some(Object::None) | None => None,
-                Some(src) => Some(src.clone()),
-            };
-            let buffer = match d.get(&DictKey(Object::from_static("buffer"))) {
-                Some(Object::List(items)) => items.clone(),
-                _ => return Err(type_error("tee_core: data.buffer must be a list")),
-            };
-            drop(d);
-            let shared = Rc::new(RefCell::new(TeeShared {
-                source,
-                buffer,
-                busy: false,
-            }));
-            registry.insert(key, Rc::downgrade(&shared));
-            shared
+    let n = usize::try_from(*n).ok().filter(|n| (1..=64).contains(n))?;
+    let source = pure_iter(iterable)?.ok()?;
+    Some(Ok(tee_branches(&source, n, tee_cls, data_cls)))
+}
+
+/// `n` new branches over the iterator `source`.
+fn tee_branches(
+    source: &Object,
+    n: usize,
+    tee_cls: &Rc<crate::types::TypeObject>,
+    data_cls: &Rc<crate::types::TypeObject>,
+) -> Object {
+    let (block, index) = tee_place(source, Some(data_cls));
+    let mut out = Vec::with_capacity(n.min(1 << 16));
+    for _ in 0..n {
+        let mut branch = PyLazyIter::new(LazyIterKind::TeeBranch {
+            block: block.clone(),
+            index,
+        });
+        branch.cls = Some(tee_cls.clone());
+        out.push(Object::LazyIter(Rc::new(branch)));
+    }
+    Object::new_tuple(out)
+}
+
+/// Where a new branch over the iterator `source` starts: the place of the
+/// branch that `source` is, else a new block's first.
+fn tee_place(
+    source: &Object,
+    data_cls: Option<&Rc<crate::types::TypeObject>>,
+) -> (Rc<PyLazyIter>, usize) {
+    if let Object::LazyIter(l) = source {
+        if let Ok(LazyIterKind::TeeBranch { block, index }) = l.state.try_borrow().as_deref() {
+            return (block.clone(), *index);
         }
+    }
+    let mut block = PyLazyIter::new(LazyIterKind::TeeBlock {
+        source: source.clone(),
+        items: Vec::new(),
+        next: crate::object::TeeLink(None),
+        busy: false,
+    });
+    block.cls = data_cls.cloned();
+    (Rc::new(block), 0)
+}
+
+/// `_tee.__copy__(self)`: another branch at the same place.
+fn tee_copy(args: &[Object]) -> Result<Object, RuntimeError> {
+    tee_copy_fast(args).unwrap_or_else(|| {
+        Err(type_error(
+            "descriptor '__copy__' for 'itertools._tee' objects needs a tee",
+        ))
+    })
+}
+
+/// [`tee_copy`], all of it (no code runs).
+fn tee_copy_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::LazyIter(l)] = args else {
+        return None;
     };
-    drop(guard);
-    Ok(make_lazy(LazyIterKind::TeeBranch {
-        shared,
-        data: data.clone(),
-        index,
-    }))
+    let kind = match l.state.try_borrow().as_deref() {
+        Ok(LazyIterKind::TeeBranch { block, index }) => LazyIterKind::TeeBranch {
+            block: block.clone(),
+            index: *index,
+        },
+        _ => return None,
+    };
+    let mut copy = PyLazyIter::new(kind);
+    copy.cls.clone_from(&l.cls);
+    Some(Ok(Object::LazyIter(Rc::new(copy))))
+}
+
+/// Whether `t` is the module's `_tee` class, which CPython's lets nobody
+/// subclass.
+pub(crate) fn is_exact_tee(t: &crate::types::TypeObject) -> bool {
+    t.lazy_ctor.get() == K_TEE
 }
 
 fn make_lazy(kind: LazyIterKind) -> Object {
@@ -456,8 +557,10 @@ const K_COMBINATIONS: u8 = 16;
 const K_CWR: u8 = 17;
 const K_BATCHED: u8 = 18;
 const K_GROUPBY: u8 = 19;
+const K_TEE: u8 = 20;
 
-const KINDS: [(&str, u8); 19] = [
+const KINDS: [(&str, u8); 20] = [
+    ("_tee", K_TEE),
     ("groupby", K_GROUPBY),
     ("chain", K_CHAIN),
     ("count", K_COUNT),
@@ -478,6 +581,204 @@ const KINDS: [(&str, u8); 19] = [
     ("combinations_with_replacement", K_CWR),
     ("batched", K_BATCHED),
 ];
+
+/// `__next__(self)` of the frozen `itertools.py` classes that step their
+/// native core (`return next(self._core)`): the adapter itself when the
+/// instance is one (an exact class's), else the instance's `_core` (a
+/// subclass's), stepped in place with no Python frame, as CPython's C
+/// types step (`c.__next__()`, `threading`'s `_counter`).
+fn core_next(args: &[Object]) -> Result<Object, RuntimeError> {
+    let [slf] = args else {
+        return Err(type_error(format!(
+            "expected 0 arguments, got {}",
+            args.len().saturating_sub(1)
+        )));
+    };
+    let interp = crate::builtins::reentrant_interp()?;
+    let core = match slf {
+        Object::LazyIter(_) => slf.clone(),
+        _ => interp.load_attr_public(slf, "_core")?,
+    };
+    let globals = interp.builtins_dict();
+    // (A `StopIteration` the source raised goes on, value and all.)
+    match interp.iter_step(&core, &globals)? {
+        Some(v) => Ok(v),
+        None => Err(crate::error::stop_iteration()),
+    }
+}
+
+/// `_iter_self`'s leaf half.
+fn iter_self_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    match args {
+        [o] => Some(Ok(o.clone())),
+        _ => None,
+    }
+}
+
+/// The native adapter an instance iterates as, when its class's
+/// `__iter__` is `_iter_self` and its `__next__` is `_core_next` over a
+/// `_core` from the instance dict, with no `__len__` or `__length_hint__`
+/// for a length hint to call (a subclass's): `list(t)` takes
+/// the adapter's pure steps, each one `next(t)` would take, with nothing
+/// else to observe. `None` for anything else.
+pub(crate) fn drains_as_core(
+    interp: &crate::Interpreter,
+    inst: &crate::types::PyInstance,
+) -> Option<Rc<PyLazyIter>> {
+    if !core_drains(interp, inst.cls_raw()) {
+        return None;
+    }
+    let core = core_attr(inst)?;
+    match core {
+        Object::LazyIter(l) => Some(l),
+        _ => None,
+    }
+}
+
+/// Whether instances of `cls` iterate as the native adapter in their
+/// `_core` (see [`drains_as_core`]): `_iter_self` and `_core_next` the
+/// class's methods, the default attribute access, and no length hint.
+fn core_drains(interp: &crate::Interpreter, cls: &crate::types::TypeObject) -> bool {
+    cls.memo_verdict(crate::types::Verdict::CoreDrains, "", || {
+        let native_fast = |name: &str, want: crate::leaf_builtins::Fast| {
+            matches!(cls.lookup(name), Some(Object::Builtin(b))
+                if matches!(interp.leaf_call_kind(&b),
+                    Some(crate::LeafKind::Fast(f)) if std::ptr::fn_addr_eq(f, want)))
+        };
+        native_fast("__iter__", iter_self_fast)
+            && native_fast("__next__", core_next_fast)
+            && cls
+                .dunder(crate::types::Dunder::GetAttribute)
+                .object_owner()
+            && cls.lookup("_core").is_none()
+            && cls.lookup("__len__").is_none()
+            && cls.lookup("__length_hint__").is_none()
+    })
+}
+
+/// Whether `iter(inst)` is `inst` itself, its class's `__iter__` being
+/// the native `_iter_self` of a class that iterates as its `_core` (an
+/// `itertools` class's subclass): a `for` loop keeps
+/// the instance as its iterator.
+pub(crate) fn iter_is_self(inst: &crate::types::PyInstance) -> bool {
+    let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() else {
+        return false;
+    };
+    // SAFETY: published by the enclosing VM frame on this thread.
+    core_drains(unsafe { &*ptr }, inst.cls_raw())
+}
+
+/// An instance's `_core` attribute, read from its dict by the position
+/// the last read found it at.
+fn core_attr(inst: &crate::types::PyInstance) -> Option<Object> {
+    struct CoreName {
+        hash: i64,
+        memo: crate::inst_dict::PosMemo,
+    }
+    static NAME: std::sync::OnceLock<CoreName> = std::sync::OnceLock::new();
+    let n = NAME.get_or_init(|| CoreName {
+        hash: crate::object::py_str_hash("_core"),
+        memo: crate::inst_dict::PosMemo::new(),
+    });
+    inst.attr_get_memo("_core", n.hash, &n.memo)
+}
+
+/// `count.__repr__(self)`, as CPython's `count_repr`: the class's name
+/// over the current value, and the step unless it is the int 1.
+fn count_repr(args: &[Object]) -> Result<Object, RuntimeError> {
+    let (core, name) = match args {
+        [Object::LazyIter(l)] => (
+            l.clone(),
+            l.cls
+                .as_ref()
+                .map_or_else(|| "count".to_owned(), |c| c.name.clone()),
+        ),
+        [Object::Instance(inst)] => match core_attr(inst) {
+            Some(Object::LazyIter(l)) => (l, inst.cls().name.clone()),
+            _ => return Err(type_error("count.__repr__: not a count object")),
+        },
+        _ => return Err(type_error("count.__repr__ expected a count object")),
+    };
+    let (current, step) = match &*core.state.borrow() {
+        LazyIterKind::Count { current, step } => (current.clone(), step.clone()),
+        _ => return Err(type_error("count.__repr__: not a count object")),
+    };
+    let interp = crate::builtins::reentrant_interp()?;
+    let short = rsplit_short(&name);
+    // (An int subclass's 1 too, as `PyLong_Check` takes it.)
+    let unit = match &step {
+        Object::Int(1) | Object::Bool(true) => true,
+        Object::Instance(_) => matches!(
+            step.native_value(),
+            Some(Object::Int(1) | Object::Bool(true))
+        ),
+        _ => false,
+    };
+    let text = if unit {
+        format!("{short}({})", interp.repr_object(&current)?)
+    } else {
+        format!(
+            "{short}({}, {})",
+            interp.repr_object(&current)?,
+            interp.repr_object(&step)?
+        )
+    };
+    Ok(Object::from_str(text))
+}
+
+/// A class name's last dotted part (`_PyType_Name`).
+fn rsplit_short(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+/// `__iter__(self)`: `self`.
+fn iter_self(args: &[Object]) -> Result<Object, RuntimeError> {
+    match args {
+        [o] => Ok(o.clone()),
+        _ => Err(type_error(format!(
+            "expected 0 arguments, got {}",
+            args.len().saturating_sub(1)
+        ))),
+    }
+}
+
+/// [`core_next`]'s leaf half for an instance (a subclass's):
+/// its `_core`, read from its dict under the default attribute access,
+/// stepped when the step runs no code. `None` for anything else (an
+/// adapter itself, a step that needs the interpreter, the end).
+fn core_next_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let inst = match args {
+        [Object::Instance(inst)] => inst,
+        // An exact object is its own core (`c.__next__()`, `nx()` of a
+        // bound `__next__`).
+        [Object::LazyIter(l)] => return crate::seqiter::itertools_pure_next(l).map(step_result),
+        _ => return None,
+    };
+    let cls = inst.cls_raw();
+    if !cls.memo_verdict(crate::types::Verdict::CoreInDict, "", || {
+        cls.dunder(crate::types::Dunder::GetAttribute)
+            .object_owner()
+            && cls.lookup("_core").is_none()
+    }) {
+        return None;
+    }
+    let core = core_attr(inst)?;
+    let Object::LazyIter(l) = &core else {
+        return None;
+    };
+    crate::seqiter::itertools_pure_next(l).map(step_result)
+}
+
+/// A pure step's item, or its end's `StopIteration` (raised natively, as
+/// the general step's end would be).
+fn step_result(r: Option<Object>) -> Result<Object, RuntimeError> {
+    r.ok_or_else(crate::error::stop_iteration)
+}
+
+/// Whether `t` is the module's own `repeat` class (not a subclass).
+pub(crate) fn is_exact_repeat(t: &crate::types::TypeObject) -> bool {
+    t.lazy_ctor.get() == K_REPEAT
+}
 
 /// `_register_types(namespace)`: mark the module's exact classes.
 fn register_types(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -640,13 +941,29 @@ pub(crate) fn native_new(
     iter_of: &mut dyn FnMut(&Object) -> Option<Result<Object, RuntimeError>>,
     pool_of: &mut dyn FnMut(&Object) -> Option<Result<Object, RuntimeError>>,
 ) -> Option<Result<Object, RuntimeError>> {
+    // A keyword that names a positional parameter (`combinations(xs,
+    // r=2)`, `accumulate(xs, func=f)`, `count(step=2)`): moved into its
+    // place, as the argument parser binds it.
+    if let Some(folded) = fold_positional_keywords(kind, args, kwargs) {
+        let (args, kwargs) = folded?;
+        return native_new(kind, &args, &kwargs, iter_of, pool_of);
+    }
     let n = args.len();
     // The keywords a kind understands; any other declines.
     let mut fillvalue = Object::None;
     let mut repeat = 1i64;
     let mut initial = Object::None;
     let mut key = Object::None;
+    let mut strict = false;
     match kind {
+        K_BATCHED => {
+            for (k, v) in kwargs {
+                match (k.as_str(), v) {
+                    ("strict", Object::Bool(b)) => strict = *b,
+                    _ => return None,
+                }
+            }
+        }
         K_GROUPBY => {
             for (k, v) in kwargs {
                 if k != "key" {
@@ -685,7 +1002,7 @@ pub(crate) fn native_new(
     let core = match kind {
         K_CHAIN => {
             let source = Object::Iter(Rc::new(RefCell::new(
-                Object::new_tuple(args.to_vec()).make_iter().ok()?,
+                Object::tuple_from_slice(args).make_iter().ok()?,
             )));
             chain_core(&[source, Object::None])
         }
@@ -771,6 +1088,14 @@ pub(crate) fn native_new(
             };
             let source = take!(iter_of(&args[0]));
             islice_core(&[source, start, stop, step])
+        }
+        K_TEE => {
+            let [it] = args else {
+                return None;
+            };
+            let source = take!(iter_of(it));
+            let (block, index) = tee_place(&source, None);
+            Ok(make_lazy(LazyIterKind::TeeBranch { block, index }))
         }
         K_PAIRWISE => {
             let [it] = args else {
@@ -867,28 +1192,77 @@ pub(crate) fn native_new(
             };
             let size = small_int(size).filter(|s| *s >= 1)?;
             let source = take!(iter_of(it));
-            batched_core(&[source, Object::Int(size), Object::Bool(false)])
+            batched_core(&[source, Object::Int(size), Object::Bool(strict)])
         }
         _ => return None,
     };
     Some(core)
 }
 
+/// [`native_new`]'s keywords that name a positional parameter of `kind`
+/// after its first (`r`, `func`, `times`, `start`, `step`), moved into
+/// their places: `None` when there are none (nothing to do), `Some(None)`
+/// to decline (a parameter given twice, or a gap with no default before
+/// it), or the arguments and the keywords left.
+#[allow(clippy::type_complexity)]
+fn fold_positional_keywords(
+    kind: u8,
+    args: &[Object],
+    kwargs: &[(String, Object)],
+) -> Option<Option<(Vec<Object>, Vec<(String, Object)>)>> {
+    // Each parameter's name and default (`None`: required).
+    let params: &[(&str, Option<Object>)] = match kind {
+        K_ACCUMULATE => &[("iterable", None), ("func", Some(Object::None))],
+        K_COMBINATIONS | K_CWR | K_PERMUTATIONS => &[("iterable", None), ("r", None)],
+        K_COUNT => &[
+            ("start", Some(Object::Int(0))),
+            ("step", Some(Object::Int(1))),
+        ],
+        K_REPEAT => &[("object", None), ("times", None)],
+        K_BATCHED => &[("iterable", None), ("n", None)],
+        _ => return None,
+    };
+    // (Only the parameters after the first fold: a first one by keyword
+    // is rare, and the class's own `__new__` takes it.)
+    let foldable = |k: &str| {
+        params.iter().skip(1).any(|(name, _)| *name == k) || (kind == K_COUNT && k == "start")
+    };
+    if !kwargs.iter().any(|(k, _)| foldable(k)) {
+        return None;
+    }
+    let mut pos = args.to_vec();
+    for (i, (name, _)) in params.iter().enumerate() {
+        let Some((_, v)) = kwargs.iter().find(|(k, _)| k == name) else {
+            continue;
+        };
+        if i < args.len() || (i == 0 && kind != K_COUNT) {
+            return Some(None);
+        }
+        while pos.len() < i {
+            let Some(d) = params[pos.len()].1.clone() else {
+                return Some(None);
+            };
+            pos.push(d);
+        }
+        // (A later parameter given by keyword before an earlier one
+        // filled its place out of order: the class's `__new__` decides.)
+        if pos.len() != i {
+            return Some(None);
+        }
+        pos.push(v.clone());
+    }
+    let rest = kwargs
+        .iter()
+        .filter(|(k, _)| !params.iter().any(|(name, _)| name == k))
+        .cloned()
+        .collect();
+    Some(Some((pos, rest)))
+}
+
 /// `iter(x)` for the core loop: an iterator is its own, a native
 /// container builds one; anything that might run code declines.
 fn pure_iter(o: &Object) -> Option<Result<Object, RuntimeError>> {
-    match o {
-        Object::Iter(_) | Object::Generator(_) | Object::LazyIter(_) => Some(Ok(o.clone())),
-        Object::List(_)
-        | Object::Tuple(_)
-        | Object::Str(_)
-        | Object::Range(_)
-        | Object::Dict(_)
-        | Object::Set(_)
-        | Object::FrozenSet(_)
-        | Object::Bytes(_) => Some(Ok(Object::Iter(Rc::new(RefCell::new(o.make_iter().ok()?))))),
-        _ => None,
-    }
+    crate::seqiter::pure_iter(o).map(Ok)
 }
 
 /// `tuple(x)` for the core loop, over a tuple or a list.
@@ -896,6 +1270,15 @@ fn pure_pool(o: &Object) -> Option<Result<Object, RuntimeError>> {
     match o {
         Object::Tuple(_) => Some(Ok(o.clone())),
         Object::List(l) => Some(Ok(Object::new_tuple(l.try_borrow().ok()?.clone()))),
+        // A short str's characters (`product("ab", repeat=2)`).
+        Object::Str(t) if t.len() <= 256 => Some(Ok(Object::new_tuple(Object::str_chars(t)))),
+        // A short range's ints (`product(range(10), repeat=2)`).
+        Object::Range(r) if r.big.is_none() && crate::object::range_len_i128(r) <= 4096 => {
+            match crate::object::collect_small_int_range(o)? {
+                Ok(items) => Some(Ok(Object::new_tuple(items))),
+                Err(_) => None,
+            }
+        }
         _ => None,
     }
 }
@@ -906,10 +1289,53 @@ pub(crate) fn native_new_pure(
     cls: &Rc<crate::types::TypeObject>,
     args: &[Object],
 ) -> Option<Object> {
+    // `islice(it, n)`, the commonest by far, with no argument unpacked
+    // into objects of its own.
+    if let (K_ISLICE, [src, Object::Int(stop @ 0..)]) = (cls.lazy_ctor.get(), args) {
+        return Some(Object::LazyIter(Rc::new(PyLazyIter {
+            state: RefCell::new(LazyIterKind::Islice {
+                source: pure_iter(src)?.ok()?,
+                next_idx: 0,
+                pos: 0,
+                stop: Some(stop.unsigned_abs()),
+                step: 1,
+                done: false,
+            }),
+            cls: Some(cls.clone()),
+            no_gen_lane: std::sync::atomic::AtomicBool::new(false),
+        })));
+    }
     let core = native_new(
         cls.lazy_ctor.get(),
         args,
         &[],
+        &mut pure_iter,
+        &mut pure_pool,
+    )?
+    .ok()?;
+    Some(with_class(core, cls))
+}
+
+/// [`native_new_pure`] with keywords, `names` (strings) naming `values`
+/// (`product(xs, repeat=2)`): `None` for every other shape.
+pub(crate) fn native_new_pure_kw(
+    cls: &Rc<crate::types::TypeObject>,
+    args: &[Object],
+    names: &[Object],
+    values: &[Object],
+) -> Option<Object> {
+    let kwargs = names
+        .iter()
+        .zip(values)
+        .map(|(n, v)| match n {
+            Object::Str(s) => Some((s.to_string(), v.clone())),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let core = native_new(
+        cls.lazy_ctor.get(),
+        args,
+        &kwargs,
         &mut pure_iter,
         &mut pure_pool,
     )?
@@ -1183,9 +1609,8 @@ fn lazy_state(args: &[Object]) -> Result<Object, RuntimeError> {
         LazyIterKind::Repeat { obj, times } => {
             vec![obj.clone(), times.map_or(Object::None, Object::Int)]
         }
-        LazyIterKind::TeeBranch { data, index, .. } => {
-            vec![data.clone(), Object::Int(*index as i64)]
-        }
+        LazyIterKind::TeeBranch { index, .. } => vec![Object::Int(*index as i64)],
+        LazyIterKind::TeeBlock { .. } => Vec::new(),
         LazyIterKind::Count { current, step } => vec![current.clone(), step.clone()],
         LazyIterKind::Cycle {
             source,
@@ -1202,6 +1627,9 @@ fn lazy_state(args: &[Object]) -> Result<Object, RuntimeError> {
             source.clone().unwrap_or(Object::None),
             active.clone().unwrap_or(Object::None),
         ],
+        LazyIterKind::Ahead { item, rest } => {
+            vec![item.clone().unwrap_or(Object::None), rest.clone()]
+        }
         LazyIterKind::Compress { data, selectors } => {
             vec![data.clone(), selectors.clone()]
         }
@@ -1346,7 +1774,8 @@ fn lazy_state(args: &[Object]) -> Result<Object, RuntimeError> {
         LazyIterKind::Map { .. }
         | LazyIterKind::Filter { .. }
         | LazyIterKind::Zip { .. }
-        | LazyIterKind::Enumerate { .. } => {
+        | LazyIterKind::Enumerate { .. }
+        | LazyIterKind::CallIter { .. } => {
             return Err(type_error("lazy_state: not a native itertools core"))
         }
     };

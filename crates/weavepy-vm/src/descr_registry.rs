@@ -76,7 +76,23 @@ static DESCR_META: LazyLock<parking_lot::RwLock<HashMap<usize, StoredMeta>>> =
 static TAGGED: LazyLock<parking_lot::RwLock<HashSet<usize>>> =
     LazyLock::new(|| parking_lot::RwLock::new(HashSet::default()));
 
+/// A filter over every key [`note_key`] has ever been given: a clear bit
+/// proves a key was never tagged, so dropping one of the many builtins no
+/// table knows (a weak reference's getter, a bound native method) skips
+/// the locked probe. Bits are never cleared; a reused address that hits a
+/// stale bit only takes the probe.
+static TAGGED_FILTER: [std::sync::atomic::AtomicU64; 4096] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4096];
+
+#[inline]
+fn filter_bit(k: usize) -> (usize, u64) {
+    let h = ((k as u64) >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - 18);
+    ((h >> 6) as usize, 1u64 << (h & 63))
+}
+
 fn note_key(k: usize) {
+    let (w, b) = filter_bit(k);
+    TAGGED_FILTER[w].fetch_or(b, std::sync::atomic::Ordering::Relaxed);
     TAGGED.write().insert(k);
 }
 
@@ -86,7 +102,13 @@ fn note_key(k: usize) {
 /// under the lock and dropped after it is released (their drops can
 /// re-enter here).
 pub(crate) fn forget(k: usize) {
-    if !TAGGED.write().remove(&k) {
+    // (The common case, a builtin no table knows: its filter bit is
+    // clear, or else the read-locked probe says so.)
+    let (w, b) = filter_bit(k);
+    if TAGGED_FILTER[w].load(std::sync::atomic::Ordering::Relaxed) & b == 0 {
+        return;
+    }
+    if !TAGGED.read().contains(&k) || !TAGGED.write().remove(&k) {
         return;
     }
     DESCR_META.write().remove(&k);
@@ -98,6 +120,8 @@ pub(crate) fn forget(k: usize) {
     LIVE_C_DOC.write().remove(&k);
     let writable = BUILTIN_WRITABLE_MODULE.write().remove(&k);
     drop(writable);
+    let doc = BUILTIN_DOC.write().remove(&k);
+    drop(doc);
 }
 
 /// The stored form of [`DescrMeta`]. `objclass` is held *weakly*: the
@@ -151,6 +175,17 @@ pub fn module_of(obj: &Object) -> Option<&'static str> {
     BUILTIN_MODULE.read().get(&k).copied()
 }
 
+/// The name an extension's function is shown by in an error: its class and
+/// name for a method, its module and name for a module's function.
+pub fn qualified_name_of(b: &crate::object::BuiltinFn) -> Option<String> {
+    let k = std::ptr::from_ref(b).cast::<()>() as usize;
+    if let Some(m) = DESCR_META.read().get(&k) {
+        return Some(m.qualname.clone());
+    }
+    let module = *BUILTIN_MODULE.read().get(&k)?;
+    Some(format!("{module}.{}", crate::builtin_display_name(b.name)))
+}
+
 /// As [`module_of`] but keyed directly off a `BuiltinFn` handle — used by the
 /// dispatch loop's by-name builtin fast-paths to tell a real `builtins`
 /// function apart from a same-named accelerator (e.g. `_operator.pow` must
@@ -198,7 +233,7 @@ static SURFACE_ONLY: LazyLock<parking_lot::RwLock<HashSet<usize>>> =
     LazyLock::new(|| parking_lot::RwLock::new(HashSet::default()));
 
 /// The default-allocator `__new__` builtins (`make_default_new` /
-/// `make_owned_new`), by identity. Several *real* constructing builtins
+/// `make_typed_new`), by identity. Several *real* constructing builtins
 /// are also named `__new__` (`mappingproxy`, exception groups, struct
 /// sequences…), so the instantiation path cannot key on the name alone
 /// now that the allocators are stored as raw builtins.
@@ -279,6 +314,30 @@ pub fn is_native_descr_accessor(b: &Rc<crate::object::BuiltinFn>) -> bool {
 static BUILTIN_WRITABLE_MODULE: LazyLock<parking_lot::RwLock<HashMap<usize, Object>>> =
     LazyLock::new(|| parking_lot::RwLock::new(HashMap::default()));
 
+/// The docstring a native function carries in place of the Python
+/// method it replaced (a `decimal` method's). PROCESS-GLOBAL for the same
+/// reason as [`BUILTIN_MODULE`].
+static BUILTIN_DOC: LazyLock<parking_lot::RwLock<HashMap<usize, Object>>> =
+    LazyLock::new(|| parking_lot::RwLock::new(HashMap::default()));
+
+/// Give the builtin `obj` the docstring `doc` (a `str`).
+pub fn register_doc(obj: &Object, doc: Object) {
+    if let Some(k) = key(obj) {
+        note_key(k);
+        BUILTIN_DOC.write().insert(k, doc);
+    }
+}
+
+/// The docstring given to `obj` by [`register_doc`], if any.
+pub fn doc_of(obj: &Object) -> Option<Object> {
+    let k = key(obj)?;
+    // (Almost no builtin has one: the tagged set answers first.)
+    if !TAGGED.read().contains(&k) {
+        return None;
+    }
+    BUILTIN_DOC.read().get(&k).cloned()
+}
+
 /// Record a runtime `__module__` assignment on a builtin function.
 /// Returns `false` if `obj` is not a taggable representation.
 pub fn set_builtin_module(obj: &Object, value: Object) -> bool {
@@ -286,6 +345,25 @@ pub fn set_builtin_module(obj: &Object, value: Object) -> bool {
     note_key(k);
     BUILTIN_WRITABLE_MODULE.write().insert(k, value);
     true
+}
+
+/// What an extension's function is bound to, by its key: the module of a
+/// module's function, as CPython's `m_self`.
+static BUILTIN_SELF: LazyLock<parking_lot::RwLock<HashMap<usize, Object>>> =
+    LazyLock::new(|| parking_lot::RwLock::new(HashMap::default()));
+
+/// Give the function `obj` of an extension, which lives for good, the
+/// `__self__` that C made it with.
+pub fn set_builtin_self(obj: &Object, value: Object) {
+    let Some(k) = key(obj) else { return };
+    note_key(k);
+    BUILTIN_SELF.write().insert(k, value);
+}
+
+/// The `__self__` given to `obj` by [`set_builtin_self`], if any.
+pub fn builtin_self_value(obj: &Object) -> Option<Object> {
+    let k = key(obj)?;
+    BUILTIN_SELF.read().get(&k).cloned()
 }
 
 /// A runtime `__module__` assigned via [`set_builtin_module`], if any.
@@ -301,6 +379,21 @@ fn key(obj: &Object) -> Option<usize> {
         Object::Builtin(b) => Some(Rc::as_ptr(b).cast::<()>() as usize),
         Object::Property(p) => Some(Rc::as_ptr(p).cast::<()>() as usize),
         _ => None,
+    }
+}
+
+impl DescrMeta {
+    /// The descriptor's `repr()`, unless it's a plain function's.
+    pub fn repr(&self) -> Option<String> {
+        let what = match self.kind {
+            DescrKind::Method => "method",
+            DescrKind::Wrapper => "slot wrapper",
+            DescrKind::GetSet => "attribute",
+            DescrKind::Member => "member",
+            DescrKind::StaticBuiltin => return None,
+        };
+        let owner = self.objclass.error_tp_name();
+        Some(format!("<{what} '{}' of '{owner}' objects>", self.name))
     }
 }
 
@@ -392,10 +485,10 @@ pub fn text_signature_of(obj: &Object) -> Option<&'static str> {
 // bridge attach a *reader* that consults the C field on each access,
 // so whatever the extension wrote after ready is served live.
 
-/// Decodes the current docstring behind `addr`, a C struct address
+/// Finds the current docstring behind `addr`, a C struct address
 /// whose meaning the installer fixed (`weavepy-capi` passes the
 /// `PyMethodDef` entry address and re-reads its `ml_doc`).
-pub type LiveDocReader = unsafe fn(usize) -> Option<String>;
+pub type LiveDocReader = unsafe fn(usize) -> Option<&'static std::ffi::CStr>;
 
 /// Per-object doc readers. PROCESS-GLOBAL for the same reason as
 /// [`BUILTIN_MODULE`]: the descriptor objects travel across threads
@@ -416,7 +509,53 @@ pub fn register_live_c_doc(obj: &Object, addr: usize, read: LiveDocReader) {
 pub fn live_c_doc_of(obj: &Object) -> Option<String> {
     let k = key(obj)?;
     let (addr, read) = *LIVE_C_DOC.read().get(&k)?;
-    unsafe { read(addr) }
+    unsafe { read(addr) }.map(|doc| doc.to_string_lossy().into_owned())
+}
+
+/// What `__doc__` shows of [`live_c_doc_of`] for `obj`, which is named
+/// `name`: `None` for an empty one. The string made for a text is kept with
+/// it, and good for as long as C has the same bytes there (`contextlib`
+/// reads the docstring of its function in every `with`).
+pub(crate) fn live_c_doc_shown(obj: &Object, name: &str) -> Option<Object> {
+    const WAYS: usize = 64;
+    /// The struct's address, the bytes read there, and what's shown.
+    type Kept = (usize, Vec<u8>, Object);
+    thread_local! {
+        static KEPT: crate::gil::ReleaseUnderGil<std::cell::RefCell<Vec<Option<Kept>>>> =
+            const { crate::gil::ReleaseUnderGil::new(std::cell::RefCell::new(Vec::new())) };
+    }
+    let k = key(obj)?;
+    let (addr, read) = *LIVE_C_DOC.read().get(&k)?;
+    let raw = unsafe { read(addr) }?;
+    let make = || {
+        crate::c_doc_without_signature(name, &raw.to_string_lossy())
+            .map_or(Object::None, Object::from_str)
+    };
+    let bytes = raw.to_bytes();
+    if bytes.len() > 4096 {
+        return Some(make());
+    }
+    let at = (addr >> 5) % WAYS;
+    let (shown, old) = KEPT
+        .try_with(|kept| {
+            let Ok(mut kept) = kept.try_borrow_mut() else {
+                return (make(), None);
+            };
+            if kept.is_empty() {
+                kept.resize_with(WAYS, || None);
+            }
+            if let Some((a, b, shown)) = &kept[at] {
+                if *a == addr && b == bytes {
+                    return (shown.clone(), None);
+                }
+            }
+            let shown = make();
+            let old = kept[at].replace((addr, bytes.to_vec(), shown.clone()));
+            (shown, old)
+        })
+        .unwrap_or_else(|_| (make(), None));
+    drop(old);
+    Some(shown)
 }
 
 /// Class-doc hook: given a class, returns the current `tp_doc` of the
@@ -472,7 +611,17 @@ pub fn descr_type(obj: &Object) -> Option<Rc<TypeObject>> {
 /// entry is a `wrapper_descriptor`, not a `method_descriptor`). The set
 /// mirrors CPython's slotdefs — operator/protocol dunders are slots, while
 /// `tp_methods` dunders (`__reduce__`, `__sizeof__`, …) are plain methods.
-pub fn is_slot_wrapper_name(name: &str) -> bool {
+pub fn is_slot_wrapper_of(owner: &str, name: &str) -> bool {
+    // (These have a method of the name too, which the type's dictionary holds
+    // instead: `METH_COEXIST`.)
+    if matches!(
+        (owner, name),
+        ("dict", "__getitem__" | "__contains__")
+            | ("list", "__getitem__")
+            | ("set" | "frozenset", "__contains__")
+    ) {
+        return false;
+    }
     matches!(
         name,
         "__add__"
@@ -511,7 +660,6 @@ pub fn is_slot_wrapper_name(name: &str) -> bool {
             | "__int__"
             | "__float__"
             | "__index__"
-            | "__round__"
             | "__iadd__"
             | "__isub__"
             | "__imul__"
@@ -532,7 +680,6 @@ pub fn is_slot_wrapper_name(name: &str) -> bool {
             | "__contains__"
             | "__iter__"
             | "__next__"
-            | "__reversed__"
             | "__repr__"
             | "__str__"
             | "__hash__"
@@ -552,5 +699,7 @@ pub fn is_slot_wrapper_name(name: &str) -> bool {
             | "__delete__"
             | "__init__"
             | "__del__"
+            | "__buffer__"
+            | "__release_buffer__"
     )
 }

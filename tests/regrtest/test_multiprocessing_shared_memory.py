@@ -6,6 +6,10 @@ create a region, write a payload, read it back, and clean up.
 
 import _multiprocessing
 import os
+import unittest
+
+if not hasattr(_multiprocessing, "SharedMemory"):
+    raise unittest.SkipTest("no shm_open here")
 
 
 def main():

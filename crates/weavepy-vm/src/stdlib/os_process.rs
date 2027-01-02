@@ -103,6 +103,14 @@ pub(super) fn register(d: &mut DictData) {
         // `sched_yield` is `HAVE_SCHED_H` surface — absent on Windows.
         reg!("sched_yield", os_sched_yield);
 
+        // `pidfd_open` is Linux's (asyncio's child watcher polls the
+        // descriptor where the kernel has the call: `can_use_pidfd`).
+        #[cfg(target_os = "linux")]
+        {
+            reg_kw!("pidfd_open", os_pidfd_open);
+            con!("PIDFD_NONBLOCK", i64::from(libc::O_NONBLOCK));
+        }
+
         // --- W* / wait option constants ---
         con!("WUNTRACED", i64::from(WUNTRACED));
         con!("WCONTINUED", i64::from(WCONTINUED));
@@ -361,7 +369,7 @@ fn mapping_keys_values(env: &Object) -> Result<Option<(Vec<Object>, Vec<Object>)
 fn iterate_to_vec(obj: &Object) -> Result<Vec<Object>, RuntimeError> {
     let mut it = obj
         .make_iter()
-        .map_err(|_| type_error(format!("{} object is not iterable", obj.type_name())))?;
+        .map_err(|_| type_error(format!("{} object is not iterable", obj.type_name_owned())))?;
     let mut out = Vec::new();
     while let Some(v) = it.next_value() {
         out.push(v);
@@ -483,16 +491,37 @@ fn os_fork(_args: &[Object]) -> Result<Object, RuntimeError> {
     // the address space is snapshotted. The child then never observes
     // partially initialized modules (test_fork1
     // test_threaded_import_lock_fork).
+    ready_child_hooks();
     crate::stdlib::imp_mod::import_lock_acquire();
+    // The frame JIT's worker stands still across the fork, holding no
+    // allocator lock for the child to inherit.
+    #[cfg(feature = "jit")]
+    crate::frame_jit::background::quiesce_for_fork();
+    // Threads without the GIL stand still across it too: the child would
+    // inherit what each was in the middle of. (Unless one gets to no safe
+    // point for a second.)
+    let world = crate::world::stop(std::time::Duration::from_secs(1));
     // SAFETY: `fork(2)`. In the child only this thread survives; we run the
     // registered after-in-child handlers (CPython's `PyOS_AfterFork_Child`).
     let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        // (Nobody is there to go on.)
+        std::mem::forget(world);
+    } else {
+        drop(world);
+    }
+    #[cfg(feature = "jit")]
+    crate::frame_jit::background::fork_done();
     if pid < 0 {
         let _ = crate::stdlib::imp_mod::import_lock_release();
         run_atfork(AtForkPhase::Parent);
         return Err(last_os_err());
     }
     if pid == 0 {
+        // Before anything here takes a lock: a thread of the parent's may
+        // have been going to sleep, or waking another, as it forked.
+        // SAFETY: the child's one thread, which has used no lock since.
+        unsafe { parking_lot_core::start_over_in_child() };
         // C-level after-fork (before the Python `_after_fork` handlers).
         // FIRST rebuild the GIL: only this thread survived, but the GIL's
         // `parking_lot` lock/condvars were copied with the vanished peers'
@@ -522,9 +551,10 @@ fn os_fork(_args: &[Object]) -> Result<Object, RuntimeError> {
         let cur = crate::vm_singletons::current_worker_thread_id();
         crate::thread_registry::registry().reset_after_fork_in_child(cur);
         // Every other OS thread vanished with the fork, so the infra-thread
-        // baseline shrinks to this lone survivor. Re-sample it so a *nested*
-        // fork in the child judges "multi-threaded" against the right floor.
-        capture_thread_baseline();
+        // baseline shrinks to this lone survivor, for a *nested* fork in the
+        // child to judge "multi-threaded" against the right floor.
+        THREAD_BASELINE.store(1, std::sync::atomic::Ordering::Release);
+        THREAD_BASELINE_SET.store(true, std::sync::atomic::Ordering::Release);
         // gh-110395: a `kqueue` control descriptor is not inherited across
         // `fork(2)`. Close every live kqueue object in the child (before the
         // Python `after_in_child` handlers run) so it observes `kq.closed`,
@@ -567,6 +597,22 @@ fn os_fork(_args: &[Object]) -> Result<Object, RuntimeError> {
         }
     }
     Ok(Object::Int(i64::from(pid)))
+}
+
+/// Mark `fd` as one that a new program doesn't inherit: one call, as
+/// CPython's, where `fcntl` takes two. (Linux makes its descriptors so.)
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(crate) fn close_on_exec(fd: libc::c_int) {
+    // SAFETY: both only change the descriptor's flags; an error changes
+    // nothing.
+    unsafe {
+        if libc::ioctl(fd, libc::FIOCLEX as _) != 0 {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
 }
 
 /// Baseline count of WeavePy *infrastructure* OS threads — the parked
@@ -675,6 +721,9 @@ pub fn process_is_multithreaded() -> bool {
             // program's.)
             #[cfg(feature = "jit")]
             let now = now.saturating_sub(crate::frame_jit::background::worker_threads());
+            // (Nor are the OS threads parked between Python threads: with
+            // no Python thread running, none of them runs anything.)
+            let now = now.saturating_sub(crate::stdlib::thread_real::pooled_os_threads());
             return now > THREAD_BASELINE.load(std::sync::atomic::Ordering::Acquire);
         }
     }
@@ -837,7 +886,7 @@ fn resolve_path(file: &[u8], env: &Object) -> Vec<Vec<u8>> {
             // A plain `dict` is str-keyed ("PATH"); `os.environ`'s `_Environ`
             // backing store is bytes-keyed (b"PATH").
             d.get(&DictKey(Object::from_static("PATH")))
-                .or_else(|| d.get(&DictKey(Object::new_bytes(b"PATH".to_vec()))))
+                .or_else(|| d.get(&DictKey(Object::new_bytes(b"PATH"))))
                 .and_then(bytes_of)
         })
         .unwrap_or_else(|| b"/usr/bin:/bin".to_vec());
@@ -1332,7 +1381,7 @@ fn os_wait4(args: &[Object]) -> Result<Object, RuntimeError> {
 #[allow(clippy::cast_lossless)]
 fn build_rusage(ru: &libc::rusage) -> Object {
     let tv = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1_000_000.0;
-    Object::new_tuple_array([
+    super::resource_mod::rusage_object(vec![
         Object::Float(tv(ru.ru_utime)),
         Object::Float(tv(ru.ru_stime)),
         Object::Int(ru.ru_maxrss as i64),
@@ -1399,6 +1448,54 @@ wmacro!(w_coredump, bool, WCOREDUMP);
 // ---------------------------------------------------------------------------
 // process groups / sessions
 // ---------------------------------------------------------------------------
+
+/// `os.pidfd_open(pid, flags=0)`: a file descriptor referring to the
+/// process `pid` (close-on-exec, as the kernel makes it), with CPython's
+/// argument errors.
+#[cfg(target_os = "linux")]
+fn os_pidfd_open(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, RuntimeError> {
+    let vals = crate::stdlib::asyncio_mod::clinic_args(
+        "pidfd_open",
+        args,
+        kwargs,
+        &["pid", "flags"],
+        2,
+        1,
+    )?;
+    let index = |o: &Object| match crate::builtins::try_coerce_index_i64(o) {
+        Some(r) => r,
+        None => Err(type_error(format!(
+            "'{}' object cannot be interpreted as an integer",
+            o.type_name_owned()
+        ))),
+    };
+    let pid = index(vals[0].as_ref().expect("required"))?;
+    let pid = libc::pid_t::try_from(pid).map_err(|_| {
+        crate::error::overflow_error(if pid < 0 {
+            "Python int too small to convert to C int"
+        } else {
+            "Python int too large to convert to C int"
+        })
+    })?;
+    let flags = match &vals[1] {
+        Some(o) => {
+            let v = index(o)?;
+            if v < 0 {
+                return Err(value_error("Cannot convert negative int"));
+            }
+            libc::c_uint::try_from(v).map_err(|_| {
+                crate::error::overflow_error("Python int too large to convert to C unsigned int")
+            })?
+        }
+        None => 0,
+    };
+    // SAFETY: a plain system call on two integers.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, flags) };
+    if fd < 0 {
+        return Err(last_os_err());
+    }
+    Ok(Object::Int(fd as i64))
+}
 
 #[cfg(unix)]
 fn os_setsid(_args: &[Object]) -> Result<Object, RuntimeError> {
@@ -1821,7 +1918,7 @@ fn environb_snapshot() -> Object {
         let vb = os_str_bytes(&v);
         d.insert(DictKey(Object::new_bytes(kb)), Object::new_bytes(vb));
     }
-    Object::Dict(Rc::new(RefCell::new(d)))
+    crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(d))))
 }
 
 #[cfg(unix)]
@@ -1895,7 +1992,7 @@ pub(super) fn register_at_fork_kw(
             if !is_callable(v) {
                 return Err(type_error(format!(
                     "register_at_fork() argument '{k}' must be callable, not {}",
-                    v.type_name()
+                    v.type_name_owned()
                 )));
             }
             has_handler = true;
@@ -1926,6 +2023,88 @@ pub(super) fn register_at_fork_kw(
     Ok(Object::None)
 }
 
+/// Decode the functions that the after-in-child hooks run, before the fork:
+/// a child that decoded them (as every child would, for the parent never
+/// calls them) wrote to a hundred pages it shares with the parent, each of
+/// which the system copies. The functions are found by the names that the
+/// hooks use, in their modules; one missed is decoded by the child.
+#[cfg(unix)]
+fn ready_child_hooks() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    /// How many hooks there were when this last looked.
+    static READY: AtomicUsize = AtomicUsize::new(0);
+    /// The most functions it prepares.
+    const MOST: usize = 48;
+
+    fn function_of(o: &Object) -> Option<Rc<crate::object::PyFunction>> {
+        match o {
+            Object::Function(f) => Some(f.clone()),
+            Object::BoundMethod(m) => match &m.function {
+                Object::Function(f) => Some(f.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    let Some(ptr) = crate::vm_singletons::current_interpreter_ptr() else {
+        return;
+    };
+    // SAFETY: published by the active builtin call on this thread; nothing
+    // below runs Python code.
+    let interp = unsafe { &*ptr };
+    let mut todo: Vec<Rc<crate::object::PyFunction>> = {
+        let hooks = interp.atfork_handlers.borrow();
+        let n = hooks.after_in_child.len();
+        if READY.swap(n, Ordering::Relaxed) == n {
+            return;
+        }
+        hooks
+            .after_in_child
+            .iter()
+            .filter_map(function_of)
+            .collect()
+    };
+    let mut done = std::collections::HashSet::new();
+    while let Some(f) = todo.pop() {
+        let code = f.code();
+        if done.len() >= MOST || !done.insert(Rc::as_ptr(&code) as usize) {
+            continue;
+        }
+        crate::code_vm_ext(&code);
+        let Ok(globals) = f.globals.try_borrow() else {
+            continue;
+        };
+        let named = |d: &DictData, name: &str| d.get(&DictKey(Object::from_str(name))).cloned();
+        for name in &code.names {
+            match named(&globals, name) {
+                Some(found @ Object::Function(_)) => todo.extend(function_of(&found)),
+                // (`for x in _dangling`, `with _lock:`)
+                Some(Object::Instance(inst)) => {
+                    for special in ["__iter__", "__enter__", "__exit__"] {
+                        let method = inst.cls().lookup(special);
+                        todo.extend(method.as_ref().and_then(function_of));
+                    }
+                }
+                Some(_) => {}
+                // An attribute's: a method of one of the module's classes.
+                None => {
+                    for class in globals.values() {
+                        let Object::Type(class) = class else {
+                            continue;
+                        };
+                        if class.flags.is_builtin {
+                            continue;
+                        }
+                        let method = class.dict.try_borrow().ok().and_then(|d| named(&d, name));
+                        todo.extend(method.as_ref().and_then(function_of));
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 fn run_atfork(phase: AtForkPhase) {
     // `PyOS_BeforeFork`/`PyOS_AfterFork_*` run the *current*
@@ -1947,7 +2126,10 @@ fn run_atfork(phase: AtForkPhase) {
             return;
         }
         for h in handlers {
-            let _ = interp.call_object(h, &[], &[]);
+            if let Err(err) = interp.call_object(h.clone(), &[], &[]) {
+                // As CPython's: reported, and the next hook runs.
+                interp.write_unraisable_msg(&err, &h, &h.repr(), None);
+            }
         }
     }
 }

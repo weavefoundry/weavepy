@@ -161,7 +161,7 @@ fn m(name: &'static str, f: fn(&[Object]) -> Result<Object, RuntimeError>) -> Ob
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: true,
-        call: Box::new(f),
+        call: crate::plain_args::call(name, f),
         call_kw: None,
     }))
 }
@@ -195,6 +195,8 @@ fn mmap_type() -> Rc<TypeObject> {
         ("__repr__", mm_repr),
         ("__getitem__", mm_getitem),
         ("__setitem__", mm_setitem),
+        ("__buffer__", mm_buffer),
+        ("__release_buffer__", mm_release_buffer),
     ] {
         td.insert(DictKey(Object::from_static(name)), m(name, fn_));
     }
@@ -229,8 +231,8 @@ fn mmap_type() -> Rc<TypeObject> {
             BuiltinFn {
                 name: "mmap.__new__",
                 binds_instance: false,
-                call: Box::new(|args| mm_new(args, &[])),
-                call_kw: Some(Box::new(mm_new)),
+                call: crate::plain_args::call("mmap.__new__", |args| mm_new(args, &[])),
+                call_kw: Some(crate::plain_args::call_kw("mmap.__new__", mm_new)),
             },
         )))),
     );
@@ -266,6 +268,8 @@ pub struct MmapRegion {
     len: AtomicUsize,
     /// Buffer-protocol export flag: `access == ACCESS_READ`.
     readonly: bool,
+    /// Memoryviews that are released and still there.
+    released: AtomicUsize,
     /// Windows keeps the `memmap2` mapping alive here; Unix owns a raw
     /// region released in `Drop`.
     #[cfg(windows)]
@@ -337,6 +341,17 @@ impl SharedMemBuffer for MmapRegion {
     fn is_readonly(&self) -> bool {
         self.readonly
     }
+    fn on_view_release(&self, _holders: usize) {
+        self.released.fetch_add(1, Ordering::Relaxed);
+    }
+    fn on_view_gone(&self) {
+        self.released.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether anyone but the map itself uses its memory.
+fn exported(region: &Rc<MmapRegion>) -> bool {
+    Rc::strong_count(region) > 1 + region.released.load(Ordering::Relaxed)
 }
 
 struct MmapState {
@@ -412,6 +427,36 @@ pub fn shared_buffer(inst: &Rc<PyInstance>) -> Option<Rc<dyn SharedMemBuffer>> {
     let cell = state_cell(inst).ok()?;
     let region = crate::rc_unsize!(cell.borrow().region.clone() => dyn SharedMemBuffer);
     Some(region)
+}
+
+/// `mm.__buffer__(flags)`: a view of the mapping.
+fn mm_buffer(args: &[Object]) -> Result<Object, RuntimeError> {
+    const WRITABLE: i64 = 1;
+    let region = shared_buffer(&self_arg(args)?).ok_or_else(closed_error)?;
+    let flags = args.get(1).and_then(Object::as_i64).unwrap_or(0);
+    if flags & WRITABLE != 0 && region.is_readonly() {
+        return Err(buffer_error("Object is not writable."));
+    }
+    let view = crate::object::PyMemoryView::from_shared(region);
+    view.exporter.replace(Some(args[0].clone()));
+    Ok(Object::MemoryView(Rc::new(view)))
+}
+
+/// `mm.__release_buffer__(view)`.
+fn mm_release_buffer(args: &[Object]) -> Result<Object, RuntimeError> {
+    let inst = self_arg(args)?;
+    let Some(Object::MemoryView(view)) = args.get(1) else {
+        return Err(type_error("expected a memoryview object"));
+    };
+    let ours = match (&view.buffer, shared_buffer(&inst)) {
+        (crate::object::MemoryViewBuffer::Shared(r), Some(own)) => r.data_ptr() == own.data_ptr(),
+        _ => false,
+    };
+    if !ours {
+        return Err(value_error("memoryview's buffer is not this object"));
+    }
+    view.release();
+    Ok(Object::None)
 }
 
 fn self_arg(args: &[Object]) -> Result<Rc<PyInstance>, RuntimeError> {
@@ -663,6 +708,7 @@ fn mm_new(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runtim
             ptr: AtomicPtr::new(ptr.cast()),
             len: AtomicUsize::new(map_size as usize),
             readonly: access == ACCESS_READ,
+            released: AtomicUsize::new(0),
         };
         let id = alloc_state(MmapState {
             region: Rc::new(region),
@@ -760,6 +806,7 @@ fn mm_new(args: &[Object], kwargs: &[(String, Object)]) -> Result<Object, Runtim
             ptr: AtomicPtr::new(ptr),
             len: AtomicUsize::new(len),
             readonly: access == ACCESS_READ,
+            released: AtomicUsize::new(0),
             win_backing: Some(backing),
         };
         let id = alloc_state(MmapState {
@@ -1040,6 +1087,9 @@ fn mm_flush(args: &[Object]) -> Result<Object, RuntimeError> {
 
 fn mm_close(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = self_arg(args)?;
+    if state_cell(&inst).is_ok_and(|c| exported(&c.borrow().region)) {
+        return Err(buffer_error("cannot close exported pointers exist"));
+    }
     if let Ok(id) = state_id(&inst) {
         // Drop the registry's reference. Any `memoryview` still exporting
         // the region holds its own `Arc`, so the mapping survives until
@@ -1127,20 +1177,12 @@ fn locate(hay: &[u8], needle: &[u8], base: i64, reverse: bool) -> i64 {
     if n == 0 {
         return base + if reverse { h as i64 } else { 0 };
     }
-    if reverse {
-        for i in (0..=h - n).rev() {
-            if &hay[i..i + n] == needle {
-                return base + i as i64;
-            }
-        }
+    let at = if reverse {
+        memchr::memmem::rfind(hay, needle)
     } else {
-        for i in 0..=h - n {
-            if &hay[i..i + n] == needle {
-                return base + i as i64;
-            }
-        }
-    }
-    -1
+        memchr::memmem::find(hay, needle)
+    };
+    at.map_or(-1, |i| base + i as i64)
 }
 
 fn mm_gfind(args: &[Object], reverse: bool) -> Result<Object, RuntimeError> {
@@ -1279,7 +1321,7 @@ fn mm_resize(args: &[Object]) -> Result<Object, RuntimeError> {
     // CPython's `is_resizeable`, in order: extant buffer exports →
     // BufferError; `trackfd=False` → ValueError; readonly / copy-on-write
     // → TypeError.
-    if Rc::strong_count(&st.region) > 1 {
+    if exported(&st.region) {
         return Err(buffer_error(
             "mmap can't resize with extant buffers exported.",
         ));
@@ -1422,6 +1464,54 @@ fn unpack_slice(
     Ok((start, stop, step))
 }
 
+/// The iterator of a mapping (its `sq_item` gives one-byte `bytes`, where
+/// `m[i]` gives an int), or, `reversed`, the one from its end. A subclass's
+/// goes through `m[i]`. `None` for any other object, and for a class that
+/// says how itself.
+pub(crate) fn sequence_iter(o: &Object, reversed: bool) -> Option<Object> {
+    let Object::Instance(inst) = o else {
+        return None;
+    };
+    let cls = inst.cls_raw();
+    let own = cls.lookup("__getitem__")?;
+    let native = cls
+        .mro
+        .borrow()
+        .iter()
+        .find(|c| c.flags.is_builtin && c.name == "mmap")?
+        .lookup("__getitem__")?;
+    let exact = cls.flags.is_builtin;
+    if !own.is_same(&native) || (reversed && !exact) {
+        return None;
+    }
+    let map = inst.clone();
+    // (Past the last item, `None` ends the iteration.)
+    let at = std::sync::atomic::AtomicUsize::new(0);
+    let item = move |_: &[Object]| -> Result<Object, RuntimeError> {
+        let n = at.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let cell = state_cell(&map)?;
+        let region = cell.borrow().region.clone();
+        let buf = region.as_slice();
+        let i = if reversed {
+            buf.len().checked_sub(n + 1)
+        } else {
+            Some(n)
+        };
+        Ok(match i.and_then(|i| buf.get(i)) {
+            Some(b) if exact => Object::new_bytes(std::slice::from_ref(b)),
+            Some(b) => Object::Int(i64::from(*b)),
+            None => Object::None,
+        })
+    };
+    let item = Object::Builtin(Rc::new(BuiltinFn {
+        name: "item",
+        binds_instance: false,
+        call: crate::plain_args::call("item", item),
+        call_kw: None,
+    }));
+    Some(crate::seqiter::callable_iter(item, Object::None))
+}
+
 fn mm_getitem(args: &[Object]) -> Result<Object, RuntimeError> {
     let inst = self_arg(args)?;
     state_cell(&inst)?;
@@ -1440,9 +1530,7 @@ fn mm_getitem(args: &[Object]) -> Result<Object, RuntimeError> {
         }
         if adj.step == 1 {
             let s = adj.start as usize;
-            return Ok(Object::Bytes(SharedSlice::from(
-                buf[s..s + adj.len as usize].to_vec().into_boxed_slice(),
-            )));
+            return Ok(Object::new_bytes(&buf[s..s + adj.len as usize]));
         }
         let mut out = Vec::with_capacity(adj.len as usize);
         let mut cur = adj.start;

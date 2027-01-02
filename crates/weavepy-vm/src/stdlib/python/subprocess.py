@@ -40,6 +40,7 @@ import time
 import signal
 import builtins
 import warnings
+import types
 
 _mswindows = (os.name == "nt")
 
@@ -118,8 +119,8 @@ except ImportError:
 # CPython exposes these as module-level toggles consulted by `_execute_child`
 # and, crucially, by `multiprocessing.util.spawnv_passfds` (which forwards
 # `subprocess._USE_VFORK` as the final `allow_vfork` argument to
-# `_posixsubprocess.fork_exec`). They must exist as attributes even though our
-# native `fork_exec` performs a plain fork/exec regardless of the flag.
+# `_posixsubprocess.fork_exec`, which copies no memory of this process either
+# way when nothing asks for a hook in the child).
 _USE_POSIX_SPAWN = False
 _USE_VFORK = True
 
@@ -341,9 +342,7 @@ class TimeoutExpired(SubprocessError):
 class CompletedProcess:
     """The return value of `run(...)`."""
 
-    import types as _types
-    __class_getitem__ = classmethod(_types.GenericAlias)
-    del _types
+    __class_getitem__ = classmethod(types.GenericAlias)
 
     def __init__(self, args, returncode, stdout=None, stderr=None):
         self.args = args
@@ -474,9 +473,7 @@ class Popen:
 
     # `Popen[bytes]` / `Popen[str]` produce a `types.GenericAlias` for typing
     # (test_class_getitems), matching CPython's classmethod(GenericAlias).
-    import types as _types
-    __class_getitem__ = classmethod(_types.GenericAlias)
-    del _types
+    __class_getitem__ = classmethod(types.GenericAlias)
 
     def __init__(self, args, bufsize=-1, executable=None, stdin=None,
                  stdout=None, stderr=None, preexec_fn=None, close_fds=True,
@@ -841,6 +838,15 @@ class Popen:
 
         fds_to_keep = set(int(fd) for fd in pass_fds)
         errpipe_read, errpipe_write = os.pipe()
+        # errpipe_write must not be in the low fds 0, 1, or 2, which the
+        # child's own streams take.
+        if errpipe_write < 3:
+            low_fds_to_close = []
+            while errpipe_write < 3:
+                low_fds_to_close.append(errpipe_write)
+                errpipe_write = os.dup(errpipe_write)
+            for low_fd in low_fds_to_close:
+                os.close(low_fd)
         fds_to_keep.add(errpipe_write)
 
         try:
@@ -1919,7 +1925,10 @@ def run(*popenargs, input=None, capture_output=False, timeout=None,
                 # to the exception.
                 exc.stdout, exc.stderr = process.communicate()
             else:
-                stdout, stderr = process.communicate()
+                # POSIX _communicate already populated the output so
+                # far into the TimeoutExpired exception. (What the killed
+                # child started may hold the pipes open for longer.)
+                process.wait()
             raise
         except:  # noqa: E722 - re-raise after cleanup, like CPython.
             process.kill()

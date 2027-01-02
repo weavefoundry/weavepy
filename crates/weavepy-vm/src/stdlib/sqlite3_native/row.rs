@@ -1,14 +1,12 @@
 //! `Row` (`row.c`) and `Blob` (`blob.c`) heap types.
 
-use std::collections::HashMap;
 use std::os::raw::c_int;
 
 use rusqlite::ffi;
 
-use super::cursor::CursorState;
 use super::{
-    interp, method, next_handle, operational_error_class, programming_error_class, raise,
-    raise_sqlite_error, self_instance, ConnState,
+    interp, method, method_fast, next_handle, operational_error_class, programming_error_class,
+    raise, raise_sqlite_error, self_instance, ConnState,
 };
 use crate::error::{index_error, type_error, value_error, RuntimeError};
 use crate::object::{DictData, DictKey, Object};
@@ -42,7 +40,7 @@ pub(crate) fn row_class() -> Rc<TypeObject> {
         );
         dict.insert(
             DictKey(Object::from_static("__getitem__")),
-            method("__getitem__", row_getitem),
+            method_fast("__getitem__", row_getitem, row_getitem_fast),
         );
         dict.insert(
             DictKey(Object::from_static("__len__")),
@@ -74,16 +72,44 @@ pub(crate) fn row_class() -> Rc<TypeObject> {
     .clone()
 }
 
-/// Fast-path constructor used by the cursor when `row_factory is Row`.
-pub(crate) fn make_row(cursor_obj: &Object, st: &Rc<RefCell<CursorState>>, data: Object) -> Object {
-    let _ = cursor_obj;
-    let inst = PyInstance::new(row_class());
-    let desc = st.borrow().description.clone();
-    {
-        let mut d = inst.dict_cell().borrow_mut();
-        d.insert(DictKey(Object::from_static(ROW_DATA_KEY)), data);
-        d.insert(DictKey(Object::from_static(ROW_DESC_KEY)), desc);
+/// [`row_class`]'s address, once there is one (it lives as long as the
+/// process).
+static ROW_CLASS_AT: std::sync::atomic::AtomicPtr<TypeObject> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// [`row_class`]'s address.
+#[inline]
+pub(crate) fn row_class_at() -> *const TypeObject {
+    let at = ROW_CLASS_AT.load(std::sync::atomic::Ordering::Relaxed);
+    if !at.is_null() {
+        return at;
     }
+    let at = Rc::as_ptr(&row_class()).cast_mut();
+    ROW_CLASS_AT.store(at, std::sync::atomic::Ordering::Relaxed);
+    at
+}
+
+/// Whether `cls` is `sqlite3.Row` itself. (No class is built to ask.)
+#[inline]
+pub(crate) fn is_row_class(cls: &TypeObject) -> bool {
+    std::ptr::eq(cls, ROW_CLASS_AT.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The tuple a row's iterator walks.
+pub(crate) fn row_values(inst: &PyInstance) -> Option<Object> {
+    inst.slots
+        .try_borrow()
+        .ok()?
+        .get(ROW_DATA_KEY)
+        .filter(|v| matches!(v, Object::Tuple(_)))
+        .cloned()
+}
+
+/// Fast-path constructor used by the cursor when `row_factory is Row`.
+pub(crate) fn make_row(desc: Object, data: Object) -> Object {
+    let inst = PyInstance::new(row_class());
+    inst.slot_set(ROW_DATA_KEY, data);
+    inst.slot_set(ROW_DESC_KEY, desc);
     Object::Instance(Rc::new(inst))
 }
 
@@ -117,48 +143,87 @@ fn row_init(args: &[Object]) -> Result<Object, RuntimeError> {
     let desc = ip
         .load_attr_public(&cursor, "description")
         .unwrap_or(Object::None);
-    let mut d = inst.dict_cell().borrow_mut();
-    d.insert(DictKey(Object::from_static(ROW_DATA_KEY)), data);
-    d.insert(DictKey(Object::from_static(ROW_DESC_KEY)), desc);
+    inst.slot_set(ROW_DATA_KEY, data);
+    inst.slot_set(ROW_DESC_KEY, desc);
     Ok(Object::None)
 }
 
+/// A row's values and its cursor's `description`. (In the instance's
+/// slots: a `Row` has no `__dict__` to show them in.)
 fn row_parts(args: &[Object]) -> Result<(Object, Object), RuntimeError> {
-    let inst = self_instance(args)?;
-    let d = inst.dict_cell().borrow();
-    let data = d
-        .get(&DictKey(Object::from_static(ROW_DATA_KEY)))
+    let Some(Object::Instance(inst)) = args.first() else {
+        return Err(type_error("method requires an instance"));
+    };
+    let slots = inst.slots.borrow();
+    let data = slots
+        .get(ROW_DATA_KEY)
         .cloned()
         .ok_or_else(|| type_error("Row.__init__ not called"))?;
-    let desc = d
-        .get(&DictKey(Object::from_static(ROW_DESC_KEY)))
-        .cloned()
-        .unwrap_or(Object::None);
+    let desc = slots.get(ROW_DESC_KEY).cloned().unwrap_or(Object::None);
     Ok((data, desc))
 }
 
-fn desc_names(desc: &Object) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Object::Tuple(cols) = desc {
-        for col in cols.iter() {
-            if let Object::Tuple(t) = col {
-                if let Some(Object::Str(name)) = t.first() {
-                    out.push(name.to_string());
-                }
-            }
-        }
+/// The columns' names in the description `desc`.
+fn desc_names(desc: &Object) -> impl Iterator<Item = &Object> {
+    let cols: &[Object] = match desc {
+        Object::Tuple(cols) => cols,
+        _ => &[],
+    };
+    cols.iter().filter_map(|col| match col {
+        Object::Tuple(t) => t.first().filter(|n| matches!(n, Object::Str(_))),
+        _ => None,
+    })
+}
+
+/// Which column `name` is, case aside as SQLite has it (row.c compares
+/// ASCII letters so).
+fn column_at(desc: &Object, name: &str) -> Option<usize> {
+    desc_names(desc).position(|n| matches!(n, Object::Str(n) if n.eq_ignore_ascii_case(name)))
+}
+
+/// `row[key]`'s leaf half: an exact `str` or a machine `int` that names a
+/// value. Anything else, errors included, is the full body's.
+fn row_getitem_fast(args: &[Object]) -> Option<Result<Object, RuntimeError>> {
+    let [Object::Instance(inst), key] = args else {
+        return None;
+    };
+    let slots = inst.slots.try_borrow().ok()?;
+    let Object::Tuple(items) = slots.get(ROW_DATA_KEY)? else {
+        return None;
+    };
+    let at = match key {
+        Object::Int(i) if *i < 0 => usize::try_from(*i + items.len() as i64).ok()?,
+        Object::Int(i) => *i as usize,
+        Object::Str(name) => column_at(slots.get(ROW_DESC_KEY)?, name)?,
+        _ => return None,
+    };
+    items.get(at).cloned().map(Ok)
+}
+
+/// The entries of `dict(row)`, for an exact [`row_class`] instance: each
+/// name with the value that `row[name]` gives (the first of two columns
+/// named alike). No code runs.
+pub(crate) fn row_entries(inst: &PyInstance) -> Option<Vec<(Object, Object)>> {
+    if crate::gil::free_threading_enabled() || !is_row_class(inst.cls_raw()) {
+        return None;
     }
-    out
+    let slots = inst.slots.try_borrow().ok()?;
+    let Object::Tuple(items) = slots.get(ROW_DATA_KEY)? else {
+        return None;
+    };
+    let desc = slots.get(ROW_DESC_KEY)?;
+    desc_names(desc)
+        .map(|n| {
+            let Object::Str(name) = n else { return None };
+            let at = column_at(desc, name)?;
+            Some((n.clone(), items.get(at)?.clone()))
+        })
+        .collect()
 }
 
 fn row_keys(args: &[Object]) -> Result<Object, RuntimeError> {
     let (_, desc) = row_parts(args)?;
-    Ok(Object::new_list(
-        desc_names(&desc)
-            .into_iter()
-            .map(Object::from_str)
-            .collect(),
-    ))
+    Ok(Object::new_list(desc_names(&desc).cloned().collect()))
 }
 
 fn row_len(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -171,14 +236,11 @@ fn row_len(args: &[Object]) -> Result<Object, RuntimeError> {
 
 fn row_iter(args: &[Object]) -> Result<Object, RuntimeError> {
     let (data, _) = row_parts(args)?;
-    let ip = interp()?;
-    let iter_fn = ip
-        .builtins_dict()
-        .borrow()
-        .get(&DictKey(Object::from_static("iter")))
-        .cloned()
-        .ok_or_else(|| RuntimeError::Internal("_sqlite3: no iter builtin".into()))?;
-    super::call(ip, &iter_fn, &[data])
+    match &data {
+        // (Its iterator, as `iter()` makes it.)
+        Object::Tuple(_) => Ok(Object::Iter(Rc::new(RefCell::new(data.make_iter()?)))),
+        _ => Err(type_error("Row data must be a tuple")),
+    }
 }
 
 fn row_getitem(args: &[Object]) -> Result<Object, RuntimeError> {
@@ -203,17 +265,10 @@ fn row_getitem(args: &[Object]) -> Result<Object, RuntimeError> {
             }
             Ok(items[real as usize].clone())
         }
-        Object::Str(name) => {
-            let want = name.to_string();
-            for (i, col) in desc_names(&desc).iter().enumerate() {
-                // Case-insensitive per sqlite semantics (row.c uses a
-                // custom ASCII-only case-insensitive compare).
-                if col.eq_ignore_ascii_case(&want) {
-                    return Ok(items[i].clone());
-                }
-            }
-            Err(index_error(format!("No item with key {want:?}")))
-        }
+        Object::Str(name) => match column_at(&desc, name).and_then(|i| items.get(i)) {
+            Some(v) => Ok(v.clone()),
+            None => Err(index_error(format!("No item with key {:?}", &**name))),
+        },
         Object::Slice(_) => {
             // Delegate slicing to the underlying tuple via the VM.
             let ip = interp()?;
@@ -236,16 +291,8 @@ fn row_eq(args: &[Object]) -> Result<Object, RuntimeError> {
     if !other_inst.cls().is_subclass_of(&row_class()) {
         return Ok(crate::vm_singletons::not_implemented());
     }
-    let od = other_inst.dict_cell().borrow();
-    let other_data = od
-        .get(&DictKey(Object::from_static(ROW_DATA_KEY)))
-        .cloned()
-        .unwrap_or(Object::None);
-    let other_desc = od
-        .get(&DictKey(Object::from_static(ROW_DESC_KEY)))
-        .cloned()
-        .unwrap_or(Object::None);
-    drop(od);
+    let other_data = other_inst.slot_get(ROW_DATA_KEY).unwrap_or(Object::None);
+    let other_desc = other_inst.slot_get(ROW_DESC_KEY).unwrap_or(Object::None);
     // Tuple equality through the VM so element-wise `__eq__` runs.
     let ip = interp()?;
     let data_eq = ip.load_attr_public(&data, "__eq__")?;
@@ -298,10 +345,9 @@ pub(crate) struct BlobState {
     pub connection: Object,
 }
 
-fn blob_registry() -> &'static parking_lot::Mutex<HashMap<i64, Rc<RefCell<BlobState>>>> {
-    static REG: std::sync::OnceLock<parking_lot::Mutex<HashMap<i64, Rc<RefCell<BlobState>>>>> =
-        std::sync::OnceLock::new();
-    REG.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+fn blob_registry() -> &'static super::Registry<BlobState> {
+    static REG: std::sync::OnceLock<super::Registry<BlobState>> = std::sync::OnceLock::new();
+    REG.get_or_init(super::Registry::default)
 }
 
 pub(crate) fn blob_class() -> Rc<TypeObject> {
@@ -416,22 +462,14 @@ pub(crate) fn blob_open(
     let handle = next_handle();
     blob_registry().lock().insert(handle, state);
     let inst = PyInstance::new(blob_class());
-    inst.dict_cell().borrow_mut().insert(
-        DictKey(Object::from_static(BLOB_HANDLE_KEY)),
-        Object::Int(handle),
-    );
+    inst.slot_set(BLOB_HANDLE_KEY, Object::Int(handle));
     Ok(Object::Instance(Rc::new(inst)))
 }
 
 fn raw_blob_state(args: &[Object]) -> Result<Rc<RefCell<BlobState>>, RuntimeError> {
     let inst = self_instance(args)?;
-    let handle = inst
-        .dict_cell()
-        .borrow()
-        .get(&DictKey(Object::from_static(BLOB_HANDLE_KEY)))
-        .cloned();
-    match handle {
-        Some(Object::Int(h)) => blob_registry().lock().get(&h).cloned().ok_or_else(|| {
+    match super::handle_of(&inst, BLOB_HANDLE_KEY) {
+        Some(h) => blob_registry().lock().get(&h).cloned().ok_or_else(|| {
             raise(
                 programming_error_class(),
                 "Cannot operate on a closed blob.",

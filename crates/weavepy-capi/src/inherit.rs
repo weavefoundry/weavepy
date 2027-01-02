@@ -123,7 +123,7 @@ unsafe fn inherit_struct(t: *mut PyTypeObject, base: *mut PyTypeObject) {
     copy_void(&mut sub.tp_finalize, b.tp_finalize);
     copy_void(&mut sub.tp_traverse, b.tp_traverse);
     copy_void(&mut sub.tp_clear, b.tp_clear);
-    copy_void(&mut sub.tp_vectorcall, b.tp_vectorcall);
+    // (`tp_vectorcall` makes the base's instances: it isn't inherited.)
 
     // Instance size is inherited when the subtype declares none —
     // CPython's `inherit_special`. pybind11's `make_default_metaclass`

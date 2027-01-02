@@ -43,12 +43,17 @@ __all__ = [
 Union = type(int | str)
 
 
-def _idfunc(*args):
-    # The C `_idfunc` is METH_O (identity). typing.py assigns it as
-    # `NewType.__call__`; a PyCFunction is not a descriptor so CPython
-    # calls it with one argument, while this Python function gets bound
-    # and receives (self, x). Return the last argument to serve both.
-    return args[-1]
+try:
+    # The C `_idfunc` (METH_O identity), which `typing.py` assigns as
+    # `NewType.__call__`: a builtin, not a descriptor, so the call passes
+    # the argument alone.
+    from _operator import _typing_idfunc
+
+    _idfunc = _typing_idfunc()
+    del _typing_idfunc
+except ImportError:
+    def _idfunc(*args):
+        return args[-1]
 
 
 _no_default_singleton = None

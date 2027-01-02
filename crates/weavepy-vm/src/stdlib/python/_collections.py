@@ -40,7 +40,16 @@ from _collections_abc import (
     KeysView as _KeysView,
     ValuesView as _ValuesView,
 )
+# (Not imported in the class bodies below: a program that replaces
+# `builtins.__import__` sees each import, and CPython's module makes none.)
+import _weave_collections as _native
 from _weave_collections import iterator_index as _deque_iterator_index
+from _weave_collections import _extend_method as _deque_extend_method
+from _weave_collections import _contains_method as _deque_contains_method
+from _weave_collections import _eq_method as _deque_eq_method
+from _weave_collections import _plain_find as _deque_plain_find
+from _weave_collections import _plain_count as _deque_plain_count
+from _weave_collections import _plain_method as _deque_plain_method
 from _weave_collections import (
     install_tuplegetter as _install_tuplegetter,
     tuplegetter_get as _tuplegetter_get,
@@ -65,12 +74,16 @@ from _weave_collections import (
     count_elements as _count_elements_native,
     dd_init as _dd_init,
     dd_missing as _dd_missing,
+    dd_repr as _dd_repr,
+    dd_copy as _dd_copy,
     install_defaultdict as _install_defaultdict,
+    install_deque as _install_deque,
 )
 # The native `OrderedDict` operations (`stdlib/collections_odict.rs`).
 from _weave_collections import (
     install_odict as _install_odict,
     od_clear as _od_clear,
+    od_copy_for as _od_copy_for,
     od_delitem as _od_delitem,
     od_iter as _od_iter,
     od_keys_equal as _od_keys_equal,
@@ -79,9 +92,11 @@ from _weave_collections import (
     od_popitem as _od_popitem,
     od_reversed as _od_reversed,
     od_setdefault as _od_setdefault,
+    od_method as _od_method,
     od_items as _od_items,
     od_keys as _od_keys,
     od_setitem as _od_setitem,
+    od_store_pair as _od_store_pair,
     od_update_fast as _od_update_fast,
     od_values as _od_values,
     odv_items_iter as _odv_items_iter,
@@ -93,17 +108,19 @@ from _weave_collections import (
 )
 
 
-# Per-`repr` recursion guard for `defaultdict.__repr__` (the moral
-# equivalent of CPython's `Py_ReprEnter` on the defaultdict object).
-_dd_repr_running = set()
-
-
 def _count_elements(mapping, iterable):
     """Tally elements from the iterable (Counter's inner loop)."""
     # A dict (or a subclass keeping `dict.get` and `dict.__setitem__`,
     # like `Counter`) is tallied natively, as CPython's C helper does.
     if _count_elements_native(mapping, iterable):
         return
+    _count_elements_py(mapping, iterable)
+
+
+def _count_elements_py(mapping, iterable):
+    # (Its own function: a loop that never runs in the caller's body, the
+    # native tally answering, would leave that body interpreted for
+    # thousands of calls while the loop optimizer waits for it.)
     mapping_get = mapping.get
     for elem in iterable:
         mapping[elem] = mapping_get(elem, 0) + 1
@@ -160,25 +177,15 @@ class defaultdict(dict):
     # first value (gh-91618 — test_factory_conflict_with_set_value).
     __missing__ = _dd_missing
 
-    def __repr__(self):
-        # CPython's `defdict_repr` wraps the *factory* repr in
-        # `Py_ReprEnter`: a factory whose repr reaches back into this
-        # mapping (a bound method of self, or a factory that reprs the
-        # dict — gh-145492) renders as `...` instead of recursing.
-        key = id(self)
-        if key in _dd_repr_running:
-            factory_repr = "..."
-        else:
-            _dd_repr_running.add(key)
-            try:
-                factory_repr = repr(self.default_factory)
-            finally:
-                _dd_repr_running.discard(key)
-        return f"{type(self).__name__}({factory_repr}, {dict.__repr__(self)})"
+    # Native (CPython's `defdict_repr`): the factory's repr is wrapped in
+    # `Py_ReprEnter`, so a factory whose repr reaches back into this
+    # mapping (a bound method of self, or a factory that reprs the dict,
+    # gh-145492) renders as `...` instead of recursing.
+    __repr__ = _dd_repr
 
-    def copy(self):
-        return type(self)(self.default_factory, self)
-
+    # Native (CPython's `defdict_copy`): `type(self)(self.default_factory,
+    # self)`, the exact class's built in place.
+    copy = _dd_copy
     __copy__ = copy
 
     def __reduce__(self):
@@ -249,6 +256,11 @@ class deque:
                 raise TypeError("an integer is required")
             if maxlen < 0:
                 raise ValueError("maxlen must be non-negative")
+            # (Stored as a plain int, as the C deque keeps a `Py_ssize_t`:
+            # `maxlen=True` bounds it at 1, and the native methods read
+            # only an int.)
+            if type(maxlen) is not int:
+                maxlen = int.__index__(maxlen)
         self._data = []
         self._head = 0
         self._maxlen = maxlen
@@ -282,10 +294,16 @@ class deque:
     # head index. The unbound form keeps gh-92063's foreign-receiver
     # TypeError. Being builtins also makes `d.append` a
     # `builtin_function_or_method`, like the C accelerator's.
-    from _weave_collections import (
-        append, appendleft, pop, popleft, rotate,
-        __len__, __bool__, __getitem__, __iter__, __reversed__,
-    )
+    append = _native.append
+    appendleft = _native.appendleft
+    pop = _native.pop
+    popleft = _native.popleft
+    rotate = _native.rotate
+    __len__ = _native.__len__
+    __bool__ = _native.__bool__
+    __getitem__ = _native.__getitem__
+    __iter__ = _native.__iter__
+    __reversed__ = _native.__reversed__
 
     def extend(self, iterable):
         # `d.extend(d)` iterates a snapshot (CPython special-cases
@@ -301,10 +319,17 @@ class deque:
         for item in iterable:
             self.appendleft(item)
 
+    # (Native for a list or tuple, which goes in at once; the methods
+    # above for anything else.)
+    extend = _deque_extend_method(extend, False)
+    extendleft = _deque_extend_method(extendleft, True)
+
     def clear(self):
         self._state += 1
         del self._data[:]
         self._head = 0
+
+    clear = _deque_plain_method(clear, 4)
 
     def copy(self):
         return type(self)(self._flat(), self._maxlen)
@@ -315,6 +340,10 @@ class deque:
         # CPython `deque_count`: per-comparison mutation trip-wire — an
         # `__eq__` that mutates the deque raises RuntimeError.
         data = self._flat()
+        # (Plain items and value: counted natively.)
+        result = _deque_plain_count(data, value)
+        if result is not None:
+            return result
         state = self._state
         n = len(data)
         result = 0
@@ -338,6 +367,13 @@ class deque:
             start = max(0, start + n)
         if stop < 0:
             stop += n
+        # (Plain items and value: found natively.)
+        if type(start) is int and type(stop) is int:
+            found = _deque_plain_find(data, value, start, stop)
+            if found is not None:
+                if found >= 0:
+                    return found
+                raise ValueError("deque.index(x): x not in deque")
         for i in range(start, min(stop, n)):
             item = data[i]
             hit = item is value or item == value
@@ -345,7 +381,7 @@ class deque:
                 raise RuntimeError("deque mutated during iteration")
             if hit:
                 return i
-        raise ValueError(f"{value!r} is not in deque")
+        raise ValueError("deque.index(x): x not in deque")
 
     def insert(self, i, x):
         if self._maxlen is not None and len(self) >= self._maxlen:
@@ -372,12 +408,22 @@ class deque:
         raise ValueError("deque.remove(x): x not in deque")
 
     def reverse(self):
-        self._state += 1
+        # (CPython's `deque_reverse` leaves the mutation counter alone.)
         self._flat().reverse()
+
+    # (Native when every comparison is plain, and for an unbounded
+    # deque's insert; the methods above otherwise.)
+    index = _deque_plain_method(index, 0)
+    remove = _deque_plain_method(remove, 1)
+    insert = _deque_plain_method(insert, 2)
 
     def __contains__(self, x):
         # CPython `deque_contains`: mutation during a comparison raises.
         data = self._flat()
+        # (Plain items and value: searched natively.)
+        found = _deque_plain_find(data, x, 0, len(data))
+        if found is not None:
+            return found >= 0
         state = self._state
         i = 0
         while i < len(data):
@@ -391,6 +437,10 @@ class deque:
                 return True
             i += 1
         return False
+
+    # (Native for plain items and value; the method above for anything
+    # else.)
+    __contains__ = _deque_contains_method(__contains__)
 
     def _slot(self, idx):
         # Translate a logical index into a `_data` slot, honoring the
@@ -457,6 +507,10 @@ class deque:
         if not isinstance(other, deque):
             return NotImplemented
         return self._flat() != other._flat()
+
+    # (Native for plain items; the methods above for anything else.)
+    __eq__ = _deque_eq_method(__eq__, False)
+    __ne__ = _deque_eq_method(__ne__, True)
 
     def __lt__(self, other):
         if not isinstance(other, deque):
@@ -535,6 +589,10 @@ class deque:
             _repr_running.discard(k)
 
 
+# (`deque()` and `deque(list_or_tuple)` build natively while its
+# `__init__` is this one.)
+_install_deque(deque)
+
 _repr_running = set()
 
 
@@ -558,7 +616,7 @@ class _deque_iterator:
     def __iter__(self):
         return self
 
-    from _weave_collections import iterator_next as __next__
+    __next__ = _native.iterator_next
 
     def __length_hint__(self):
         deq = self._deq
@@ -637,7 +695,16 @@ class OrderedDict(dict):
     pop = _od_pop
     clear = _od_clear
 
-    def __init__(self, other=(), /, **kwds):
+    def __init__(self, other=_NO_ITEMS, /, **kwds):
+        # (Nothing to add: the order dict starts on first use.)
+        if other is _NO_ITEMS:
+            if not kwds:
+                return
+            # (Keywords alone, `OrderedDict(a=1)`, stored natively in
+            # order when the class keeps the native `__setitem__`.)
+            if type(self).__setitem__ is _od_setitem:
+                _od_update_fast(self, kwds)
+                return
         self.__update(other, kwds)
 
     def __update(self, other, kwds):
@@ -646,8 +713,13 @@ class OrderedDict(dict):
         # class keeping the native `__setitem__` takes the common sources
         # natively.
         if type(self).__setitem__ is _od_setitem:
-            if not _od_update_fast(self, other):
-                self.__update_from(other)
+            done = _od_update_fast(self, other)
+            if done is not True:
+                # (A generator's item the native loop took but couldn't
+                # store comes back in a tuple.)
+                if done is not False:
+                    self.__store_pair(done[0])
+                self.__update_from(other, _od_store_pair)
             if kwds:
                 _od_update_fast(self, kwds)
             return
@@ -655,7 +727,7 @@ class OrderedDict(dict):
         for key, value in kwds.items():
             self[key] = value
 
-    def __update_from(self, other):
+    def __update_from(self, other, store=None):
         if type(other) is dict:
             for key, value in list(other.items()):
                 self[key] = value
@@ -668,19 +740,35 @@ class OrderedDict(dict):
         items = getattr(other, "items", None)
         if items is not None:
             other = items()
+        if store is not None:
+            # (The native `__setitem__`: an exact pair with a plain key
+            # is stored by one native call, anything else as below.)
+            for pair in other:
+                if not store(self, pair):
+                    self.__store_pair(pair)
+            return
         for pair in other:
-            it = iter(pair)
-            try:
-                key = next(it)
-            except StopIteration:
-                raise ValueError("need more than 0 values to unpack") from None
-            try:
-                value = next(it)
-            except StopIteration:
-                raise ValueError("need more than 1 value to unpack") from None
-            for _ in it:
-                raise ValueError("too many values to unpack (expected 2)")
-            self[key] = value
+            # (A 2-tuple, the common pair, unpacks as `__store_pair`
+            # would; anything else goes through it for its errors.)
+            if type(pair) is tuple and len(pair) == 2:
+                key, value = pair
+                self[key] = value
+                continue
+            self.__store_pair(pair)
+
+    def __store_pair(self, pair):
+        it = iter(pair)
+        try:
+            key = next(it)
+        except StopIteration:
+            raise ValueError("need more than 0 values to unpack") from None
+        try:
+            value = next(it)
+        except StopIteration:
+            raise ValueError("need more than 1 value to unpack") from None
+        for _ in it:
+            raise ValueError("too many values to unpack (expected 2)")
+        self[key] = value
 
     def update(self, other=(), /, **kwds):
         self.__update(other, kwds)
@@ -700,6 +788,9 @@ class OrderedDict(dict):
             return self[key]
         self[key] = default
         return default
+
+    # (Native for the exact class; the method above for a subclass.)
+    setdefault = _od_method(setdefault, 0)
 
     def __repr__(self):
         'od.__repr__() <==> repr(od)'
@@ -740,6 +831,9 @@ class OrderedDict(dict):
         # (gh-148660).
         if type(self) is OrderedDict:
             new = OrderedDict()
+            # (Plain keys: copied natively, in order, with no code run.)
+            if _od_update_fast(new, self):
+                return new
             for key in _od_iter(self):
                 value = dict.get(self, key, _od_missing)
                 if value is _od_missing:
@@ -751,10 +845,24 @@ class OrderedDict(dict):
             new[key] = self[key]
         return new
 
+    # (The exact class's copy with plain keys, natively.)
+    copy = _od_copy_for(copy)
+
     @classmethod
     def fromkeys(cls, iterable, value=None):
         '''Create a new ordered dictionary with keys from iterable and values set to value.
         '''
+        # WeavePy: an exact OrderedDict takes the keys of a list, tuple or
+        # str in one native pass (`dict.fromkeys` keeps the first
+        # occurrence's order, as the loop below does) and is built from
+        # that dict whole; a subclass may override `__setitem__`, and an
+        # unhashable key raises from the loop, which words the error as
+        # CPython's OrderedDict does.
+        if cls is OrderedDict and type(iterable) in (list, tuple, str):
+            try:
+                return OrderedDict(dict.fromkeys(iterable, value))
+            except TypeError:
+                pass
         self = cls()
         for key in iterable:
             self[key] = value
@@ -784,6 +892,11 @@ class OrderedDict(dict):
         if eq is NotImplemented:
             return NotImplemented
         return not eq
+
+    # (Native for the exact class against a dict or an OrderedDict; the
+    # methods above otherwise.)
+    __eq__ = _od_method(__eq__, 1)
+    __ne__ = _od_method(__ne__, 2)
 
     def __sizeof__(self):
         # dict payload + one order entry per key: mirrors the C
@@ -833,7 +946,7 @@ class _deque_reverse_iterator:
     def __iter__(self):
         return self
 
-    from _weave_collections import reverse_iterator_next as __next__
+    __next__ = _native.reverse_iterator_next
 
     def __length_hint__(self):
         deq = self._deq

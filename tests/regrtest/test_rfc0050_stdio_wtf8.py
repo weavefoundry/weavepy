@@ -79,22 +79,24 @@ assert out.split() == [
 # sys.argv (as a lone surrogate) back to the same OS bytes on stdout.
 # ---------------------------------------------------------------------------
 
-env = dict(os.environ)
-proc = subprocess.run(
-    [PY.encode(), b"-c",
-     b"import sys; sys.stdout.buffer.write(sys.argv[1].encode('utf-8', 'surrogateescape'))",
-     b"a\xffb"],
-    env=env, capture_output=True, timeout=60,
-)
-assert proc.returncode == 0, proc.stderr
-assert proc.stdout == b"a\xffb", proc.stdout
+# (Windows passes its arguments as text.)
+if os.name != "nt":
+    env = dict(os.environ)
+    proc = subprocess.run(
+        [PY.encode(), b"-c",
+         b"import sys; sys.stdout.buffer.write(sys.argv[1].encode('utf-8', 'surrogateescape'))",
+         b"a\xffb"],
+        env=env, capture_output=True, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == b"a\xffb", proc.stdout
 
-# The same escape must be visible as a lone surrogate inside the child.
-proc = subprocess.run(
-    [PY.encode(), b"-c", b"import sys; print(ascii(sys.argv[1]))", b"a\xffb"],
-    env=env, capture_output=True, timeout=60,
-)
-assert proc.returncode == 0, proc.stderr
-assert proc.stdout.decode().strip() == "'a\\udcffb'", proc.stdout
+    # The same escape must be visible as a lone surrogate inside the child.
+    proc = subprocess.run(
+        [PY.encode(), b"-c", b"import sys; print(ascii(sys.argv[1]))", b"a\xffb"],
+        env=env, capture_output=True, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.decode().strip() == "'a\\udcffb'", proc.stdout
 
 print("stdio matrix + wtf8 argv round-trip ok")

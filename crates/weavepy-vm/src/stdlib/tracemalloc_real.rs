@@ -32,7 +32,7 @@
 
 use crate::error::{runtime_error, type_error, value_error, RuntimeError};
 use crate::object::{BuiltinFn, DictData, DictKey, Object, PyModule, SetData};
-use crate::shared_value::{SharedStr, ThinArc, ThinWeak, WeakSlice, WeakStr};
+use crate::shared_value::{SharedSlice, SharedStr, ThinArc, ThinWeak, WeakSlice};
 use crate::sync::{Rc, RefCell, Weak};
 
 use std::collections::HashMap;
@@ -59,9 +59,11 @@ pub fn is_tracking() -> bool {
 /// Python API observes.)
 #[derive(Debug)]
 enum Probe {
-    Bytes(WeakSlice<u8>),
+    /// (These two may be objects of C's, which have no weak references: a
+    /// strong one is alone when the object is dead.)
+    Bytes(SharedSlice<u8>),
     ByteArray(Weak<RefCell<Vec<u8>>>),
-    Str(WeakStr),
+    Str(SharedStr),
     WStr(WeakSlice<u32>),
     Tuple(ThinWeak<crate::object::TupleStorage>),
     List(Weak<RefCell<Vec<Object>>>),
@@ -74,9 +76,9 @@ enum Probe {
 impl Probe {
     fn alive(&self) -> bool {
         match self {
-            Probe::Bytes(w) => w.strong_count() > 0,
+            Probe::Bytes(v) => ThinArc::strong_count(v) > 1,
             Probe::ByteArray(w) => w.strong_count() > 0,
-            Probe::Str(w) => w.strong_count() > 0,
+            Probe::Str(v) => SharedStr::strong_count(v) > 1,
             Probe::WStr(w) => w.strong_count() > 0,
             Probe::Tuple(w) => w.strong_count() > 0,
             Probe::List(w) => w.strong_count() > 0,
@@ -133,13 +135,38 @@ pub struct TraceState {
     pub peak: u64,
     /// Insert counter driving the periodic sweep.
     inserts_since_sweep: u64,
+    /// Bytes traced since the last sweep, and the traced total that
+    /// sweep left: a trace's liveness probe is a weak reference, which
+    /// keeps a dead object's allocation (a `bytes` payload's included)
+    /// until the sweep drops it, so bytes drive the sweep too.
+    bytes_since_sweep: u64,
+    after_sweep: u64,
 }
+
+/// The bytes traced since a sweep past which the next insert sweeps (or
+/// past the total that sweep left, when that's larger).
+const SWEEP_BYTES: u64 = 16 << 20;
 
 thread_local! {
     static TRACE_STATE: RefCell<TraceState> = RefCell::new(TraceState {
         nframe: 1,
         ..TraceState::default()
     });
+}
+
+/// For an OS thread that goes on to run another Python thread (see
+/// `thread_real`'s worker pool): no traces of its own, as a new thread starts with.
+pub(crate) fn reset_thread() {
+    let old = TRACE_STATE.try_with(|cell| {
+        std::mem::replace(
+            &mut *cell.borrow_mut(),
+            TraceState {
+                nframe: 1,
+                ..TraceState::default()
+            },
+        )
+    });
+    drop(old);
 }
 
 pub fn with_state<R>(f: impl FnOnce(&mut TraceState) -> R) -> R {
@@ -160,6 +187,8 @@ fn sweep(st: &mut TraceState) {
         }
     });
     st.inserts_since_sweep = 0;
+    st.bytes_since_sweep = 0;
+    st.after_sweep = st.current;
 }
 
 /// Snapshot the current Python call stack: at most `nframe` frames,
@@ -186,9 +215,9 @@ fn capture_frames(nframe: usize) -> (Vec<(String, i64)>, u16) {
 fn probe_for(obj: &Object) -> Option<(usize, Probe)> {
     let key = crate::builtins::object_identity(obj) as usize;
     let probe = match obj {
-        Object::Bytes(rc) => Probe::Bytes(ThinArc::downgrade(rc)),
+        Object::Bytes(rc) => Probe::Bytes(rc.clone()),
         Object::ByteArray(rc) => Probe::ByteArray(Rc::downgrade(rc)),
-        Object::Str(rc) => Probe::Str(SharedStr::downgrade(rc)),
+        Object::Str(rc) => Probe::Str(rc.clone()),
         Object::WStr(rc) => Probe::WStr(ThinArc::downgrade(rc)),
         Object::Tuple(rc) => Probe::Tuple(ThinArc::downgrade(rc)),
         Object::List(rc) => Probe::List(Rc::downgrade(rc)),
@@ -233,12 +262,18 @@ pub fn track_new_object(obj: &Object) {
             st.current = st.current.saturating_sub(old.size);
         }
         st.current += size;
+        st.inserts_since_sweep += 1;
+        st.bytes_since_sweep += size;
+        // (Swept before the peak is read: the dead objects' bytes come
+        // off the total first, as CPython's free hook takes them off at
+        // once.)
+        if st.inserts_since_sweep >= 65536
+            || st.bytes_since_sweep >= SWEEP_BYTES.max(st.after_sweep)
+        {
+            sweep(&mut st);
+        }
         if st.current > st.peak {
             st.peak = st.current;
-        }
-        st.inserts_since_sweep += 1;
-        if st.inserts_since_sweep >= 65536 {
-            sweep(&mut st);
         }
     });
 }
@@ -248,7 +283,7 @@ pub fn track_new_object(obj: &Object) {
 /// stack attributes the cells to the calling site — CPython 3.12+
 /// skips the callee's still-incomplete frame the same way
 /// (`test_tracemalloc.test_no_incomplete_frames`).
-pub fn track_new_cells(cells: &[Rc<RefCell<Object>>]) {
+pub fn track_new_cells<'a>(cells: impl IntoIterator<Item = &'a crate::cells::Cell>) {
     for cell in cells {
         track_new_object(&Object::Cell(cell.clone()));
     }
@@ -257,7 +292,12 @@ pub fn track_new_cells(cells: &[Rc<RefCell<Object>>]) {
 /// C-API `PyTraceMalloc_Track`: record (or re-record, replacing the
 /// size — CPython semantics) a domain-tagged block. Returns `false`
 /// when tracing is off (the C API then returns -2). Teardown-safe.
+#[inline]
 pub fn track_domain(domain: u32, ptr: usize, size: u64) -> bool {
+    is_tracking() && track_domain_block(domain, ptr, size)
+}
+
+fn track_domain_block(domain: u32, ptr: usize, size: u64) -> bool {
     TRACE_STATE
         .try_with(|cell| {
             let mut st = cell.borrow_mut();
@@ -293,7 +333,12 @@ pub fn track_domain(domain: u32, ptr: usize, size: u64) -> bool {
 /// C-API `PyTraceMalloc_Untrack`: forget a tracked block. Returns
 /// `false` when tracing is off. Unknown pointers are ignored (blocks
 /// allocated before `start()`).
+#[inline]
 pub fn untrack_domain(domain: u32, ptr: usize) -> bool {
+    is_tracking() && untrack_domain_block(domain, ptr)
+}
+
+fn untrack_domain_block(domain: u32, ptr: usize) -> bool {
     TRACE_STATE
         .try_with(|cell| {
             let mut st = cell.borrow_mut();
@@ -377,11 +422,17 @@ pub fn start_tracing(nframe: u32) {
         s.nframe = nframe.max(1);
         s.enabled = true;
     });
-    TRACING.store(true, Ordering::Relaxed);
+    if !TRACING.swap(true, Ordering::Relaxed) {
+        // (Constructions proved quiet ask again: `park::QuickInit::gen`.)
+        crate::hot_gates::bump_loop_gen();
+        crate::trace::allocation_tracing_changed(true);
+    }
 }
 
 fn stop_tracing() {
-    TRACING.store(false, Ordering::Relaxed);
+    if TRACING.swap(false, Ordering::Relaxed) {
+        crate::trace::allocation_tracing_changed(false);
+    }
     with_state(|s| {
         s.enabled = false;
         s.live.clear();
@@ -453,7 +504,7 @@ fn t_start(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "'{}' object cannot be interpreted as an integer",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };

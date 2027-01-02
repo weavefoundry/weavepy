@@ -30,6 +30,7 @@ use weavepy_compiler::{BinOpKind, CompareKind};
 use crate::error::RuntimeError;
 use crate::object::Object;
 use crate::sync::Rc;
+use crate::types::TypeObject;
 
 /// VM-side soul of a foreign `PyObject` (see [`Object::Foreign`]).
 ///
@@ -40,6 +41,17 @@ use crate::sync::Rc;
 pub struct PyForeignSoul {
     /// The raw `*mut PyObject`, as an integer.
     pub ptr: usize,
+    /// Its type's names, shared by the souls of all its instances.
+    pub class: Rc<ForeignClass>,
+}
+
+/// What a [`PyForeignSoul`] knows of its type.
+#[derive(Debug)]
+pub struct ForeignClass {
+    /// The type's address.
+    pub ty: usize,
+    /// The class that stands for it, once asked for (see [`class`]).
+    known: OnceLock<Rc<TypeObject>>,
     /// The *bare* type name (the tail of `tp_name` after the last `.`), i.e.
     /// what Python's `type(x).__name__` reports (`float64`, `Nano`). Cached so
     /// `repr` fallbacks and `__name__` need no C round-trip.
@@ -51,6 +63,56 @@ pub struct PyForeignSoul {
     /// (`unsupported operand type(s) for /: 'float' and 'X'`, `'X' object is
     /// not iterable`, …), so error text must use *this*, never `type_name`.
     pub tp_name: SharedStr,
+}
+
+impl ForeignClass {
+    /// The names of the type at `ty`.
+    pub fn new(ty: usize, type_name: SharedStr, tp_name: SharedStr) -> Self {
+        Self {
+            ty,
+            known: OnceLock::new(),
+            type_name,
+            tp_name,
+        }
+    }
+}
+
+/// The class of `s`, if its type has one of the VM's. (A type with none may
+/// get one later: only an answer is kept.)
+#[inline]
+pub fn class(s: &PyForeignSoul) -> Option<&Rc<TypeObject>> {
+    // SAFETY: the soul has a reference to the object, whose second word is
+    // its type; an extension may give it another.
+    let live = unsafe { *(s.ptr as *const usize).add(1) };
+    if live != s.class.ty {
+        return None;
+    }
+    match s.class.known.get() {
+        Some(t) => Some(t),
+        None => class_ask(s),
+    }
+}
+
+#[cold]
+fn class_ask(s: &PyForeignSoul) -> Option<&Rc<TypeObject>> {
+    let Ok(Object::Type(t)) = hooks().map(|h| (h.get_type)(s.ptr)) else {
+        return None;
+    };
+    // (A type whose class depends on the interpreter that asks isn't one
+    // that was readied.)
+    if t.c_ext_ptr.get() != s.class.ty {
+        return None;
+    }
+    Some(s.class.known.get_or_init(|| t))
+}
+
+impl std::ops::Deref for PyForeignSoul {
+    type Target = ForeignClass;
+
+    #[inline]
+    fn deref(&self) -> &ForeignClass {
+        &self.class
+    }
 }
 
 impl std::fmt::Debug for PyForeignSoul {
@@ -69,8 +131,57 @@ pub fn soul_trace_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("WEAVEPY_FOREIGN_TRACE").is_some())
 }
 
+/// Whether any of the switches is on that log or count the references of
+/// extensions' objects: each is then taken and released by the functions
+/// that do, and in line otherwise.
+#[inline]
+pub fn debugging() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        [
+            "WEAVEPY_FOREIGN_TRACE",
+            "WEAVEPY_TRACK_SOULS",
+            "WEAVEPY_FREEBOX_TRACE",
+            "WEAVEPY_IBOX_TRACE",
+            "WEAVEPY_IBOX_BT",
+            "WEAVEPY_WATCH_BLOCKS",
+        ]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+    })
+}
+
 impl Drop for PyForeignSoul {
+    #[inline]
     fn drop(&mut self) {
+        // One of several references goes with nothing else to do.
+        if self.ptr != 0 && !debugging() {
+            let count = self.ptr as *mut isize;
+            // SAFETY: the soul has a reference to the object, whose first
+            // word is its count; an immortal one's low half is negative.
+            unsafe {
+                if (*count as i32) < 0 {
+                    return;
+                }
+                if *count > 1 {
+                    *count -= 1;
+                    return;
+                }
+            }
+            if let Ok(h) = hooks() {
+                (h.decref)(self.ptr);
+                return;
+            }
+        }
+        self.last();
+    }
+}
+
+impl PyForeignSoul {
+    /// Release the soul's reference through the bridge.
+    #[cold]
+    #[inline(never)]
+    fn last(&self) {
         if soul_trace_enabled() {
             eprintln!("[SOUL-DROP] ptr=0x{:x} type={}", self.ptr, self.tp_name);
         }
@@ -103,8 +214,14 @@ pub struct ForeignHooks {
     pub call: fn(usize, &[Object], &[(String, Object)]) -> Result<Object, RuntimeError>,
     /// `PyObject_GetAttrString(ptr, name)`.
     pub getattr: fn(usize, &str) -> Result<Object, RuntimeError>,
-    /// `PyObject_SetAttrString(ptr, name, value)` (value `None` ⇒ delete).
-    pub setattr: fn(usize, &str, Option<&Object>) -> Result<(), RuntimeError>,
+    /// Whether an attribute read of an instance of the type at this address
+    /// is the generic one, on a type whose instances have no dictionary.
+    pub plain_getattr: fn(usize) -> bool,
+    /// Whether attribute reads of the objects of the extension type are the
+    /// generic ones, which ask the object's own dictionary too.
+    pub generic_getattr: fn(usize) -> bool,
+    /// See [`set_in_dict`].
+    pub set_in_dict: fn(usize, &str, Option<&Object>) -> Result<bool, RuntimeError>,
     /// `PyObject_GetItem(ptr, key)`.
     pub getitem: fn(usize, &Object) -> Result<Object, RuntimeError>,
     /// `PyObject_SetItem` / `PyObject_DelItem` (value `None` ⇒ delete).
@@ -138,6 +255,8 @@ pub struct ForeignHooks {
     /// `Py_TPFLAGS_BASETYPE` — `class Y(np.flexible)` must raise "not an
     /// acceptable base type" (RFC 0076 WS1, numpy test_gh_23737).
     pub type_flags: fn(usize) -> u64,
+    /// See [`number`].
+    pub number: fn(usize) -> Option<Object>,
     /// Live `d_getset->doc` of a harvested C getset descriptor. An
     /// extension can write the docstring into the C struct *after* the
     /// type was readied (numpy's `add_docstring(np.ndarray.flat, …)` at
@@ -222,6 +341,8 @@ pub struct ForeignHooks {
     /// `PyUnicodeWriter_WriteChar(w, 0x110000)` reaches Python as the
     /// `ValueError` it set (RFC 0077 WS12).
     pub take_pending_error: fn() -> Option<RuntimeError>,
+    /// See [`class_changed`].
+    pub class_changed: fn(&Object),
 }
 
 static HOOKS: OnceLock<ForeignHooks> = OnceLock::new();
@@ -229,6 +350,16 @@ static HOOKS: OnceLock<ForeignHooks> = OnceLock::new();
 /// Install the cpyext bridge. Idempotent; a second call is ignored.
 pub fn install(hooks: ForeignHooks) {
     let _ = HOOKS.set(hooks);
+}
+
+/// The instance `obj` has another class now (`obj.__class__ = C`): the struct
+/// that C knows it by, if any, gets that one's type.
+pub(crate) fn class_changed(obj: &Object) {
+    if let (Object::Instance(inst), Some(hooks)) = (obj, HOOKS.get()) {
+        if inst.c_body.is_set() {
+            (hooks.class_changed)(obj);
+        }
+    }
 }
 
 /// True once the binary-ABI layer has installed its bridge.
@@ -243,20 +374,41 @@ fn hooks() -> Result<&'static ForeignHooks, RuntimeError> {
 }
 
 /// Construct a foreign proxy soul for `ptr`, pinning one reference.
-/// `type_name` is the *bare* tail; `tp_name` is the full C `tp_name`.
+/// `class` has its type's names.
 /// Returns the raw soul; the caller wraps it in [`Object::Foreign`].
-pub fn wrap(ptr: usize, type_name: SharedStr, tp_name: SharedStr) -> Rc<PyForeignSoul> {
+pub fn wrap(ptr: usize, class: Rc<ForeignClass>) -> Rc<PyForeignSoul> {
     if soul_trace_enabled() {
-        eprintln!("[SOUL-WRAP] ptr=0x{ptr:x} type={tp_name}");
+        eprintln!("[SOUL-WRAP] ptr=0x{ptr:x} type={}", class.tp_name);
     }
     if let Some(h) = HOOKS.get() {
         (h.incref)(ptr);
     }
-    Rc::new(PyForeignSoul {
-        ptr,
-        type_name,
-        tp_name,
+    Rc::new(PyForeignSoul { ptr, class })
+}
+
+/// Whether the instances of the extension type `class` are known to lack the
+/// attribute `name`: their type reads attributes the generic way, and an
+/// earlier read found the class without it.
+pub fn instances_lack(class: &ForeignClass, name: &Object) -> bool {
+    let Object::Str(name) = name else {
+        return false;
+    };
+    if crate::object::exotic_str_keys_possible() || &**name == "__class__" {
+        return false;
+    }
+    class.known.get().is_some_and(|c| {
+        reads_plainly(c)
+            && c.verdict_cached(crate::types::Verdict::ValueAttrMissing, name) == Some(true)
     })
+}
+
+/// [`wrap`] of a reference that the soul takes over.
+#[inline(always)]
+pub fn adopt(ptr: usize, class: Rc<ForeignClass>) -> Rc<PyForeignSoul> {
+    if debugging() && soul_trace_enabled() {
+        eprintln!("[SOUL-ADOPT] ptr=0x{ptr:x} type={}", class.tp_name);
+    }
+    Rc::new(PyForeignSoul { ptr, class })
 }
 
 // --- VM-facing operations (thin wrappers that surface a clean error
@@ -354,8 +506,54 @@ pub fn getattr(s: &PyForeignSoul, name: &str) -> Result<Object, RuntimeError> {
     (hooks()?.getattr)(s.ptr, name)
 }
 
-pub fn setattr(s: &PyForeignSoul, name: &str, value: Option<&Object>) -> Result<(), RuntimeError> {
-    (hooks()?.setattr)(s.ptr, name, value)
+/// The class of `obj`, an object of an extension's own or an instance of an
+/// extension's own type (not of a Python class that derives from one) that
+/// is read by the generic lookup.
+#[inline]
+pub(crate) fn ext_class(obj: &Object) -> Option<&TypeObject> {
+    match obj {
+        Object::Foreign(s) => class(s).map(|c| &**c),
+        Object::Instance(inst) if inst.c_body.is_struct() && inst.native.get().is_none() => {
+            Some(inst.cls_raw())
+                .filter(|c| c.c_ext_ptr.get() != 0 && crate::Interpreter::default_getattribute(c))
+        }
+        _ => None,
+    }
+}
+
+/// The class of `obj`, [`ext_class`]'s, when it alone decides what an
+/// attribute read of `obj` finds: the read is the generic one, no
+/// `__getattr__` waits behind it, and `obj` has no dictionary.
+pub(crate) fn plain_class(obj: &Object) -> Option<&TypeObject> {
+    let cls = ext_class(obj)?;
+    reads_plainly(cls).then_some(cls)
+}
+
+/// The class of `obj`, [`ext_class`]'s, when it and the dictionary that `obj`
+/// keeps with the VM decide what an attribute read of `obj` finds.
+pub(crate) fn generic_class(obj: &Object) -> Option<&TypeObject> {
+    let cls = ext_class(obj)?;
+    (hooks().is_ok_and(|h| (h.generic_getattr)(cls.c_ext_ptr.get()))
+        && !cls.dunder(crate::types::Dunder::GetAttr).present())
+    .then_some(cls)
+}
+
+/// Whether the extension type `cls` alone decides what an attribute read of
+/// its instances finds (see [`plain_class`]).
+fn reads_plainly(cls: &TypeObject) -> bool {
+    hooks().is_ok_and(|h| (h.plain_getattr)(cls.c_ext_ptr.get()))
+        && crate::Interpreter::default_getattribute(cls)
+        && !cls.dunder(crate::types::Dunder::GetAttr).present()
+}
+
+/// `name = value`, or a deletion for none, in the dictionary that the type of
+/// `s` gives it room for (`tp_dictoffset`): `false` if there's no such room.
+pub fn set_in_dict(
+    s: &PyForeignSoul,
+    name: &str,
+    value: Option<&Object>,
+) -> Result<bool, RuntimeError> {
+    (hooks()?.set_in_dict)(s.ptr, name, value)
 }
 
 pub fn getitem(s: &PyForeignSoul, key: &Object) -> Result<Object, RuntimeError> {
@@ -413,6 +611,14 @@ pub fn has_seq_concat() -> bool {
 /// `tp_flags` of a readied foreign type; 0 when the bridge is absent.
 pub fn type_flags(ptr: usize) -> u64 {
     HOOKS.get().map_or(0, |h| (h.type_flags)(ptr))
+}
+
+/// The `float` or `complex` that `s` is, when its type is a subtype of one of
+/// these (`numpy.float64`, `numpy.complex128`): the value in its struct, which
+/// `float`'s and `complex`'s own methods read. No code runs. `None` for any
+/// other object.
+pub fn number(s: &PyForeignSoul) -> Option<Object> {
+    HOOKS.get().and_then(|h| (h.number)(s.ptr))
 }
 
 /// Live C-side docstring of a harvested getset descriptor (`None` when

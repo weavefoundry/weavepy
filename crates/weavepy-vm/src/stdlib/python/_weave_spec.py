@@ -18,11 +18,11 @@ The loader taxonomy matches CPython's:
 
 
 def make_spec_and_loader(name, filename, is_package, search_locations):
-    from importlib.machinery import (
-        BuiltinImporter,
+    # (Not from `importlib.machinery`, whose `__getattr__` would be asked for
+    # a `__path__` each time, and imports `warnings` to answer.)
+    from importlib._bootstrap import BuiltinImporter, FrozenImporter, ModuleSpec
+    from importlib._bootstrap_external import (
         ExtensionFileLoader,
-        FrozenImporter,
-        ModuleSpec,
         SourceFileLoader,
     )
 
@@ -46,7 +46,7 @@ def make_spec_and_loader(name, filename, is_package, search_locations):
             # search locations — so `spec.submodule_search_locations`
             # *is* `module.__path__` (the dynamic `_NamespacePath`
             # object included; bpo-32303 asserts loader consistency).
-            from importlib.machinery import NamespaceLoader
+            from importlib._bootstrap_external import NamespaceLoader
             loader = NamespaceLoader.__new__(NamespaceLoader)
             loader._path = search_locations
             spec = ModuleSpec(name, loader, origin=None, is_package=True)
@@ -94,7 +94,7 @@ def make_spec_and_loader(name, filename, is_package, search_locations):
     if is_package and search_locations:
         spec.submodule_search_locations = list(search_locations)
     try:
-        from importlib.util import cache_from_source
+        from importlib._bootstrap_external import cache_from_source
         spec.cached = cache_from_source(filename)
     except Exception:
         pass

@@ -163,7 +163,7 @@ fn builtin(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeErro
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }))
 }
@@ -200,7 +200,7 @@ fn decode_locale_cstr(ptr: *const libc::c_char) -> String {
     }
     // Undecodable in the current locale: fall back to Latin-1 so the data
     // is at least preserved byte-for-byte.
-    bytes.iter().map(|&b| b as char).collect()
+    crate::object::latin1_string(bytes)
 }
 
 #[cfg(unix)]
@@ -249,6 +249,7 @@ fn l_setlocale(args: &[Object]) -> Result<Object, RuntimeError> {
             if res.is_null() {
                 return Err(value_error("unsupported locale setting"));
             }
+            crate::error::forget_strerror_texts();
             Ok(Object::from_str(decode_locale_cstr(res)))
         }
         Some(_) => Err(crate::error::type_error(
@@ -323,7 +324,9 @@ fn l_localeconv(_args: &[Object]) -> Result<Object, RuntimeError> {
     ] {
         ins(k, Object::Int(i64::from(v)));
     }
-    Ok(Object::Dict(Rc::new(RefCell::new(d))))
+    Ok(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+        d,
+    )))))
 }
 
 /// A NUL-terminated wide-char copy of `s` for `wcscoll`/`wcsxfrm`.
@@ -559,7 +562,9 @@ fn l_localeconv(_args: &[Object]) -> Result<Object, RuntimeError> {
     ] {
         ins(k, Object::Int(CHAR_MAX));
     }
-    Ok(Object::Dict(Rc::new(RefCell::new(d))))
+    Ok(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+        d,
+    )))))
 }
 
 #[cfg(not(unix))]

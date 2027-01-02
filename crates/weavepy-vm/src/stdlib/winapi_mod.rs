@@ -703,8 +703,15 @@ fn win_connect_named_pipe(
         match err {
             ERROR_IO_PENDING => ov.set_pending(true),
             // A client that connected between CreateNamedPipe and here
-            // reports PIPE_CONNECTED; CPython treats that as done.
-            535 /* ERROR_PIPE_CONNECTED */ | ERROR_SUCCESS => ov.set_pending(false),
+            // reports PIPE_CONNECTED, and nothing will set the event: a
+            // wait for the result (`multiprocessing.Pipe()` makes one) would
+            // never end.
+            535 /* ERROR_PIPE_CONNECTED */ => {
+                // SAFETY: the event is the operation's own, open with it.
+                unsafe { thr::SetEvent(ov.event as HANDLE) };
+                ov.set_pending(false);
+            }
+            ERROR_SUCCESS => ov.set_pending(false),
             _ => {
                 ov.discard();
                 return Err(nt_support::win32_error_to_py(err as i32, None));
@@ -1497,8 +1504,7 @@ fn overlapped_registry() -> &'static Mutex<HashMap<i64, OverlappedState>> {
 static NEXT_OVERLAPPED_ID: AtomicI64 = AtomicI64::new(1);
 
 thread_local! {
-    static OVERLAPPED_CLASS: RefCell<Option<Rc<crate::types::TypeObject>>> =
-        const { RefCell::new(None) };
+    static OVERLAPPED_CLASS: crate::gil::ReleaseUnderGil<RefCell<Option<Rc<crate::types::TypeObject>>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
 }
 
 /// A live handle to a registry entry, used only during construction of
@@ -1596,7 +1602,7 @@ fn overlapped_method(
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: true,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }))
 }

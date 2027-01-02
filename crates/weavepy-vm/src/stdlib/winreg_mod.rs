@@ -270,7 +270,7 @@ fn method(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeError
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: true,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }))
 }
@@ -340,7 +340,7 @@ fn u32_arg(o: &Object, func: &str, param: &str) -> Result<u32, RuntimeError> {
     let v = as_int_i128(o).ok_or_else(|| {
         type_error(format!(
             "{func}() argument '{param}' must be int, not {}",
-            o.type_name()
+            o.type_name_owned()
         ))
     })?;
     if !(i128::from(i32::MIN)..=i128::from(u32::MAX)).contains(&v) {
@@ -430,7 +430,7 @@ fn wide_arg(o: Option<&Object>, func: &str, param: &str) -> Result<Vec<u16>, Run
         }
         None => Err(type_error(format!(
             "{func}() argument '{param}' must be str, not {}",
-            obj.type_name()
+            obj.type_name_owned()
         ))),
     }
 }
@@ -452,7 +452,7 @@ fn wide_arg_opt(
             }
             None => Err(type_error(format!(
                 "{func}() argument '{param}' must be str or None, not {}",
-                obj.type_name()
+                obj.type_name_owned()
             ))),
         },
     }
@@ -468,7 +468,7 @@ fn opt_ptr(buf: Option<&Vec<u16>>) -> *const u16 {
 // ---------------------------------------------------------------------------
 
 thread_local! {
-    static HKEY_CLASS: RefCell<Option<Rc<TypeObject>>> = const { RefCell::new(None) };
+    static HKEY_CLASS: crate::gil::ReleaseUnderGil<RefCell<Option<Rc<TypeObject>>>> = const { crate::gil::ReleaseUnderGil::new(RefCell::new(None)) };
 }
 
 /// The `PyHKEY` type object, built once per thread (poll-object

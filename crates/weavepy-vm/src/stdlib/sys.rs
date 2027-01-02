@@ -120,7 +120,7 @@ pub fn build_with_state(
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "excepthook",
                 binds_instance: false,
-                call: Box::new(sys_default_excepthook),
+                call: crate::plain_args::call("excepthook", sys_default_excepthook),
                 call_kw: None,
             })),
         );
@@ -383,7 +383,9 @@ pub fn build_with_state(
                                 d.insert(DictKey(Object::Int(ident as i64)), Object::Frame(f));
                             }
                         }
-                        Ok(Object::Dict(Rc::new(RefCell::new(d))))
+                        Ok(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+                            d,
+                        )))))
                     }),
                     call_kw: None,
                 })),
@@ -403,7 +405,9 @@ pub fn build_with_state(
                             let value = exc.borrow().last().cloned().unwrap_or(Object::None);
                             d.insert(DictKey(Object::Int(ident as i64)), value);
                         }
-                        Ok(Object::Dict(Rc::new(RefCell::new(d))))
+                        Ok(crate::gc_trace::built(Object::Dict(Rc::new(RefCell::new(
+                            d,
+                        )))))
                     }),
                     call_kw: None,
                 })),
@@ -417,7 +421,36 @@ pub fn build_with_state(
         d.insert(
             DictKey(Object::from_static("_is_gil_enabled")),
             builtin("_is_gil_enabled", |_| {
-                Ok(Object::Bool(!crate::gil::free_threading_enabled()))
+                Ok(Object::Bool(crate::gil::gil_enabled()))
+            }),
+        );
+        d.insert(
+            DictKey(Object::from_static("_is_interned")),
+            builtin("_is_interned", |args| match args {
+                [s @ Object::Str(_)] => Ok(Object::Bool(str_is_interned(s))),
+                [Object::WStr(_)] => Ok(Object::Bool(false)),
+                [Object::Instance(i)]
+                    if matches!(i.native.get(), Some(Object::Str(_) | Object::WStr(_))) =>
+                {
+                    Ok(Object::Bool(false))
+                }
+                [other] => Err(type_error(format!(
+                    "_is_interned() argument must be str, not {}",
+                    other.type_name_owned()
+                ))),
+                _ => Err(type_error(format!(
+                    "sys._is_interned() takes exactly one argument ({} given)",
+                    args.len()
+                ))),
+            }),
+        );
+        // The configured CPU count (`-X cpu_count`), `-1` when unset.
+        d.insert(
+            DictKey(Object::from_static("_get_cpu_count_config")),
+            builtin("_get_cpu_count_config", |_| {
+                Ok(Object::Int(
+                    crate::vm_singletons::cpu_count_override().unwrap_or(-1),
+                ))
             }),
         );
         d.insert(
@@ -464,8 +497,13 @@ pub fn build_with_state(
             Object::Builtin(Rc::new(BuiltinFn {
                 name: "set_asyncgen_hooks",
                 binds_instance: false,
-                call: Box::new(|args| sys_set_asyncgen_hooks(args, &[])),
-                call_kw: Some(Box::new(sys_set_asyncgen_hooks)),
+                call: crate::plain_args::call("set_asyncgen_hooks", |args| {
+                    sys_set_asyncgen_hooks(args, &[])
+                }),
+                call_kw: Some(crate::plain_args::call_kw(
+                    "set_asyncgen_hooks",
+                    sys_set_asyncgen_hooks,
+                )),
             })),
         );
         // `displayhook` — invoked by the REPL after every
@@ -494,8 +532,13 @@ pub fn build_with_state(
                 Object::Builtin(Rc::new(BuiltinFn {
                     name: "breakpointhook",
                     binds_instance: false,
-                    call: Box::new(|args| sys_breakpointhook_kw(args, &[])),
-                    call_kw: Some(Box::new(sys_breakpointhook_kw)),
+                    call: crate::plain_args::call("breakpointhook", |args| {
+                        sys_breakpointhook_kw(args, &[])
+                    }),
+                    call_kw: Some(crate::plain_args::call_kw(
+                        "breakpointhook",
+                        sys_breakpointhook_kw,
+                    )),
                 })),
             );
         }
@@ -1119,6 +1162,7 @@ fn builtin_module_names_value() -> Object {
         "_bisect",
         "_blake2",
         "_bz2",
+        "_cjk_runs",
         "_codecs",
         "_contextvars",
         "_csv",
@@ -1208,7 +1252,7 @@ fn builtin(name: &'static str, body: fn(&[Object]) -> Result<Object, RuntimeErro
     Object::Builtin(Rc::new(BuiltinFn {
         name,
         binds_instance: false,
-        call: Box::new(body),
+        call: crate::plain_args::call(name, body),
         call_kw: None,
     }))
 }
@@ -1272,7 +1316,7 @@ fn sys_call_tracing(args: &[Object]) -> Result<Object, RuntimeError> {
         other => {
             return Err(type_error(format!(
                 "call_tracing() argument 2 must be tuple, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -1305,9 +1349,10 @@ thread_local! {
     // limit on conversion, but `sys.get/set_int_max_str_digits` must round-trip
     // (test_int reads/sets it; many modules query it at import).
     static INT_MAX_STR_DIGITS: std::cell::Cell<i64> = const { std::cell::Cell::new(4300) };
-    // `sys.setswitchinterval` value: advisory for WeavePy's GIL (the
-    // holder yields on bytecode-count boundaries, not a timer), but the
-    // set/get pair must round-trip (test_sys test_switchinterval).
+    // `sys.setswitchinterval` value as it was given, for the set/get
+    // pair's round trip (test_sys test_switchinterval). The GIL's own
+    // copy (`EvalBreaker::switch_interval`) is what a busy holder's
+    // checkpoints time a hand-off against.
     static SWITCH_INTERVAL: std::cell::Cell<f64> = const { std::cell::Cell::new(0.005) };
 }
 
@@ -1325,7 +1370,7 @@ fn sys_setswitchinterval(args: &[Object]) -> Result<Object, RuntimeError> {
         other => {
             return Err(type_error(format!(
                 "must be real number, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
     };
@@ -1335,6 +1380,13 @@ fn sys_setswitchinterval(args: &[Object]) -> Result<Object, RuntimeError> {
         ));
     }
     SWITCH_INTERVAL.with(|c| c.set(interval));
+    // (At least a microsecond, CPython's unit; at most what a duration
+    // holds.)
+    crate::gil::global_gil_ref()
+        .breaker
+        .set_switch_interval(std::time::Duration::from_secs_f64(
+            interval.clamp(1e-6, 1e9),
+        ));
     Ok(Object::None)
 }
 
@@ -1418,8 +1470,24 @@ fn sys_setrecursionlimit(args: &[Object]) -> Result<Object, RuntimeError> {
 thread_local! {
     // (Fx-hashed: interning runs for every name of every code object a
     // module loads, and SipHash showed in import profiles.)
-    static INTERN_POOL: RefCell<std::collections::HashSet<SharedStr, crate::fasthash::FxBuildHasher>> =
-        const { RefCell::new(std::collections::HashSet::with_hasher(crate::fasthash::FxBuildHasher)) };
+    // (Released under the GIL at its thread's exit: it holds strings.)
+    static INTERN_POOL: crate::gil::ReleaseUnderGil<
+        RefCell<std::collections::HashSet<SharedStr, crate::fasthash::FxBuildHasher>>,
+    > = const {
+        crate::gil::ReleaseUnderGil::new(RefCell::new(std::collections::HashSet::with_hasher(
+            crate::fasthash::FxBuildHasher,
+        )))
+    };
+}
+
+/// Empty the calling thread's intern pool: a worker's last act while it
+/// still holds the GIL (see [`crate::vm_singletons::clear_thread_python_tls`]).
+pub(crate) fn forget_thread_interns() {
+    let _ = INTERN_POOL.try_with(|pool| {
+        if let Ok(mut pool) = pool.try_borrow_mut() {
+            pool.clear();
+        }
+    });
 }
 
 /// Canonicalize `name` through the interpreter's intern pool, seeding it
@@ -1440,10 +1508,68 @@ pub(crate) fn intern_name(name: &str) -> Object {
     })
 }
 
+/// The pooled string of a literal's text, or a fresh one while the pool is
+/// in use or its thread is exiting.
+pub(crate) fn intern_static(text: &'static str) -> SharedStr {
+    INTERN_POOL
+        .try_with(|pool| {
+            let mut map = pool.try_borrow_mut().ok()?;
+            if let Some(existing) = map.get(text) {
+                return Some(existing.clone());
+            }
+            let fresh = SharedStr::from(text);
+            map.insert(fresh.clone());
+            Some(fresh)
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| SharedStr::from(text))
+}
+
+/// [`intern_name`] for a code object's name, through a per-thread memo
+/// of recent names by the pooled name's address: the names a module's
+/// code objects share (`self`, `append`) skip the pool's hash and probe.
+/// Each entry holds its name, so no other text comes to sit at its
+/// address.
+pub(crate) fn intern_code_name(name: &weavepy_compiler::Name) -> Object {
+    const N: usize = 512;
+    thread_local! {
+        static MEMO: crate::gil::ReleaseUnderGil<
+            RefCell<[Option<(weavepy_compiler::Name, SharedStr)>; N]>,
+        > = const { crate::gil::ReleaseUnderGil::new(RefCell::new([const { None }; N])) };
+    }
+    let addr = name.addr();
+    let slot = (addr >> 4 ^ addr >> 13) % N;
+    let hit = MEMO
+        .try_with(|m| {
+            let m = m.try_borrow().ok()?;
+            match &m[slot] {
+                Some((n, pooled)) if weavepy_compiler::Name::ptr_eq(n, name) => {
+                    Some(pooled.clone())
+                }
+                _ => None,
+            }
+        })
+        .ok()
+        .flatten();
+    if let Some(pooled) = hit {
+        return Object::Str(pooled);
+    }
+    let obj = intern_name(name);
+    if let Object::Str(pooled) = &obj {
+        let _ = MEMO.try_with(|m| {
+            if let Ok(mut m) = m.try_borrow_mut() {
+                m[slot] = Some((name.clone(), pooled.clone()));
+            }
+        });
+    }
+    obj
+}
+
 /// `sys.intern` for an existing string: the pooled object for its value,
 /// which becomes `text` itself on first sight. The native unpickler interns
 /// attribute names this way, exactly as `load_build` does.
-pub(crate) fn intern_shared(text: &SharedStr) -> SharedStr {
+pub fn intern_shared(text: &SharedStr) -> SharedStr {
     INTERN_POOL.with(|pool| {
         let mut map = pool.borrow_mut();
         if let Some(existing) = map.get(text.as_ref()) {
@@ -1453,6 +1579,39 @@ pub(crate) fn intern_shared(text: &SharedStr) -> SharedStr {
             text.clone()
         }
     })
+}
+
+/// [`intern_shared`] through a per-thread memo of recent names by
+/// identity: a setter called with the same name object again (a frozen
+/// dataclass's `object.__setattr__(self, 'x', x)`, a `setattr` in a loop)
+/// skips the pool's hash and probe. Each entry holds the name it was
+/// asked for, so no other string can come to sit at its address.
+pub(crate) fn intern_shared_memo(text: &SharedStr) -> SharedStr {
+    const N: usize = 64;
+    thread_local! {
+        static MEMO: crate::gil::ReleaseUnderGil<std::cell::RefCell<[Option<(SharedStr, SharedStr)>; N]>> = const { crate::gil::ReleaseUnderGil::new(std::cell::RefCell::new([const { None }; N])) };
+    }
+    let slot = (text.as_ptr() as usize >> 4) % N;
+    let hit = MEMO
+        .try_with(|m| {
+            let m = m.try_borrow().ok()?;
+            match &m[slot] {
+                Some((asked, pooled)) if SharedStr::ptr_eq(asked, text) => Some(pooled.clone()),
+                _ => None,
+            }
+        })
+        .ok()
+        .flatten();
+    if let Some(pooled) = hit {
+        return pooled;
+    }
+    let pooled = intern_shared(text);
+    let _ = MEMO.try_with(|m| {
+        if let Ok(mut m) = m.try_borrow_mut() {
+            m[slot] = Some((text.clone(), pooled.clone()));
+        }
+    });
+    pooled
 }
 
 /// CPython's `intern_string_constants` rule (codeobject.c): a str
@@ -1466,7 +1625,9 @@ pub(crate) fn cpython_interns_constant(s: &str) -> bool {
         (Some(c), None) if (c as u32) < 256 => return true,
         _ => {}
     }
-    s.is_ascii() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    // (Every name character is ASCII, so one pass that stops at the first
+    // other character, a docstring's first space, decides.)
+    s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// Is `o` the pooled (`sys.intern`) instance for its value? `marshal`
@@ -1721,7 +1882,7 @@ fn sys_default_excepthook(args: &[Object]) -> Result<Object, RuntimeError> {
     if !value_is_exception {
         let msg = format!(
             "TypeError: print_exception(): Exception expected for value, {} found\n",
-            value.type_name()
+            value.type_name_owned()
         );
         if let Ok(interp) = crate::builtins::reentrant_interp() {
             let g = interp.builtins_dict();
@@ -1812,7 +1973,7 @@ fn sys_audit(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(crate::error::type_error(format!(
                 "sys.audit() argument 1 must be str, not '{}'",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => return Err(crate::error::type_error("sys.audit() missing event name")),
@@ -1855,7 +2016,7 @@ pub fn audit_event(event: &str, args: &[Object]) -> Result<(), RuntimeError> {
     // interpreter mutably. Mutation from this thread is exclusive
     // because the VM holds the GIL across the whole audit event.
     let interp = unsafe { &mut *ptr };
-    let arg_tuple = Object::new_tuple(args.to_vec());
+    let arg_tuple = Object::tuple_from_slice(args);
     let outer = interp.builtins_dict();
     // `PyThreadState_EnterTracing`: hooks run untraced by default.
     let _suppress = crate::trace::TracingSuppressGuard::enter();
@@ -1940,11 +2101,11 @@ fn build_jit_module() -> Object {
 }
 
 fn sys_gettrace(_args: &[Object]) -> Result<Object, RuntimeError> {
-    Ok(crate::trace::trace_hook_raw().unwrap_or(Object::None))
+    Ok(crate::trace::trace_hook_raw().map_or(Object::None, |h| h.shown()))
 }
 
 fn sys_getprofile(_args: &[Object]) -> Result<Object, RuntimeError> {
-    Ok(crate::trace::profile_hook_raw().unwrap_or(Object::None))
+    Ok(crate::trace::profile_hook_raw().map_or(Object::None, |h| h.shown()))
 }
 
 /// Best-effort CPython-shaped `sys.getsizeof` estimate. Shared with
@@ -2767,6 +2928,11 @@ fn sys_getrefcount(args: &[Object]) -> Result<Object, RuntimeError> {
         return Err(type_error("getrefcount() takes exactly 1 argument"));
     };
     let strong = crate::gc_trace::strong_count_for(obj);
+    if crate::rc::is_pinned(strong) {
+        // (As an immortal object's, of which CPython's free-threaded build
+        // has more too.)
+        return Ok(Object::Int(3_221_225_472));
+    }
     // Clones held only by the C-API layer's pin caches (a parked
     // argument-pinned identity box, a dead-except-pin scalar/tuple pin —
     // RFC 0076 WS1) are infrastructure too: on CPython the corresponding
@@ -2813,7 +2979,7 @@ fn borrowed_argument_discount(obj: &Object) -> usize {
         return 0;
     };
     let code = &shell.code;
-    let Some(ins) = code.instructions.get(load_pc) else {
+    let Some(ins) = code.instructions.plain().get(load_pc) else {
         return 0;
     };
     let is_borrow = code
@@ -2878,8 +3044,19 @@ fn sys_set_coroutine_origin_tracking_depth(args: &[Object]) -> Result<Object, Ru
 thread_local! {
     /// PEP 525 `sys.set_asyncgen_hooks` — `(firstiter, finalizer)`.
     /// Per-thread in CPython (a `PyThreadState` field).
-    static ASYNCGEN_HOOKS: std::cell::RefCell<(Object, Object)> =
-        const { std::cell::RefCell::new((Object::None, Object::None)) };
+    static ASYNCGEN_HOOKS: crate::gil::ReleaseUnderGil<std::cell::RefCell<(Object, Object)>> = const { crate::gil::ReleaseUnderGil::new(std::cell::RefCell::new((Object::None, Object::None))) };
+}
+
+/// For an OS thread that goes on to run another Python thread (see
+/// `thread_real`'s worker pool): the default coroutine origin tracking depth, asyncgen hooks,
+/// `int_max_str_digits` and switch interval, as a new thread starts with.
+pub(crate) fn reset_thread() {
+    let _ = CORO_ORIGIN_DEPTH.try_with(|d| d.set(0));
+    let old = ASYNCGEN_HOOKS
+        .try_with(|h| std::mem::replace(&mut *h.borrow_mut(), (Object::None, Object::None)));
+    drop(old);
+    let _ = INT_MAX_STR_DIGITS.try_with(|d| d.set(4300));
+    let _ = SWITCH_INTERVAL.try_with(|d| d.set(0.005));
 }
 
 /// The currently-installed `(firstiter, finalizer)` asyncgen hooks.
@@ -2901,7 +3078,7 @@ fn check_asyncgen_hook(v: &Object, which: &str) -> Result<(), RuntimeError> {
     } else {
         Err(type_error(format!(
             "callable {which} expected, got {}",
-            v.type_name()
+            v.type_name_owned()
         )))
     }
 }

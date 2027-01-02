@@ -63,7 +63,10 @@ pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
                 Object::Builtin(Rc::new(BuiltinFn {
                     name: Box::leak(name.to_owned().into_boxed_str()),
                     binds_instance: false,
-                    call: Box::new(body),
+                    call: crate::plain_args::call(
+                        Box::leak(name.to_owned().into_boxed_str()),
+                        body,
+                    ),
                     call_kw: None,
                 })),
             );
@@ -162,7 +165,7 @@ fn extract_c_int(obj: &Object, name: &str) -> Result<i32, RuntimeError> {
         Object::Long(_) => Err(overflow_error("Python int too large to convert to C int")),
         other => Err(type_error(format!(
             "{name} must be an int, not {}",
-            other.type_name()
+            other.type_name_owned()
         ))),
     }
 }
@@ -199,9 +202,11 @@ fn termios_tcgetattr(args: &[Object]) -> Result<Object, RuntimeError> {
         Object::Int(mode.c_lflag as i64),
         Object::Int(ispeed as i64),
         Object::Int(ospeed as i64),
-        Object::List(Rc::new(RefCell::new(cc))),
+        crate::gc_trace::built(Object::List(Rc::new(RefCell::new(cc)))),
     ];
-    Ok(Object::List(Rc::new(RefCell::new(items))))
+    Ok(crate::gc_trace::built(Object::List(Rc::new(RefCell::new(
+        items,
+    )))))
 }
 
 #[cfg(unix)]
@@ -217,7 +222,7 @@ fn termios_tcsetattr(args: &[Object]) -> Result<Object, RuntimeError> {
         Some(other) => {
             return Err(type_error(format!(
                 "tcsetattr, arg 3: must be 7 element list, not {}",
-                other.type_name()
+                other.type_name_owned()
             )))
         }
         None => return Err(type_error("tcsetattr() missing 'attributes'")),
@@ -238,7 +243,7 @@ fn termios_tcsetattr(args: &[Object]) -> Result<Object, RuntimeError> {
             Object::Long(_) => Err(overflow_error("Python int too large to convert to C long")),
             other => Err(type_error(format!(
                 "tcsetattr: an integer is required (got type {})",
-                other.type_name()
+                other.type_name_owned()
             ))),
         }
     };

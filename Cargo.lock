@@ -990,8 +990,6 @@ dependencies = [
 [[package]]
 name = "libmimalloc-sys"
 version = "0.1.49"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
 dependencies = [
  "cc",
 ]
@@ -1221,8 +1219,6 @@ dependencies = [
 [[package]]
 name = "parking_lot_core"
 version = "0.9.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
 dependencies = [
  "cfg-if",
  "libc",
@@ -2406,6 +2402,7 @@ dependencies = [
  "cc",
  "libc",
  "libloading",
+ "memchr",
  "num-bigint",
  "num-traits",
  "stacker",
@@ -2443,6 +2440,7 @@ name = "weavepy-codegen"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "smallvec",
  "windows-sys 0.61.2",
 ]
 
@@ -2557,14 +2555,19 @@ dependencies = [
  "num-rational",
  "num-traits",
  "parking_lot",
+ "parking_lot_core",
  "pkcs8",
  "regex",
+ "regex-automata",
+ "regex-syntax",
+ "ring",
  "rusqlite",
  "rust_decimal",
  "rustls",
  "rustls-native-certs",
  "rustls-pemfile",
  "rustls-pki-types",
+ "scrypt",
  "serde_json",
  "sha1",
  "sha2",
@@ -2583,6 +2586,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "x509-parser",
  "xz2",
+ "zlib-rs",
  "zmij",
  "zstd",
  "zstd-safe",

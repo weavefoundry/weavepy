@@ -10,10 +10,12 @@
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int};
 use std::ptr;
+use weavepy_compiler::UnaryKind;
 use weavepy_vm::sync::Rc;
 
 use weavepy_vm::error::RuntimeError;
 use weavepy_vm::object::{DictKey, Object};
+use weavepy_vm::types::CSlot;
 
 use crate::object::{PyHashT, PyObject, PySsizeT};
 
@@ -69,6 +71,9 @@ pub unsafe extern "C" fn PyObject_Repr(o: *mut PyObject) -> *mut PyObject {
     if o.is_null() {
         return ptr::null_mut();
     }
+    if let Some(text) = unsafe { crate::own_slots::text(o, weavepy_vm::types::CSlot::Repr) } {
+        return text;
+    }
     let obj = unsafe { crate::object::clone_object(o) };
     // RFC 0046 (wave 4): a *foreign* object's `repr` must come from its own
     // `tp_repr` (numpy's `dtype` prints as `dtype('float64')`); the VM-side
@@ -84,6 +89,13 @@ pub unsafe extern "C" fn PyObject_Repr(o: *mut PyObject) -> *mut PyObject {
         if crate::errors::pending().is_some() {
             return ptr::null_mut();
         }
+        // (`float`'s and `complex`'s, which the type took over.)
+        if let Some(n) = unsafe { crate::foreign::number_at(o) } {
+            return crate::texts::make(&n.repr());
+        }
+        // (`object`'s. The interpreter would ask this again.)
+        let text = format!("<{} object at {:#x}>", obj.type_name_owned(), o as usize);
+        return crate::texts::make(&text);
     }
     // A VM object with a Python-level `__repr__` (a user/extension class
     // instance, or a class with a metaclass `__repr__`) must dispatch that
@@ -105,9 +117,9 @@ pub unsafe extern "C" fn PyObject_Repr(o: *mut PyObject) -> *mut PyObject {
         match crate::interp::ensure_active(|| {
             crate::interp::with_interp_mut(|interp| interp.repr_object(&obj))
         }) {
-            Some(Ok(s)) => return crate::object::into_owned(Object::from_str(s)),
+            Some(Ok(s)) => return crate::texts::make(&s),
             Some(Err(e)) => {
-                if std::env::var_os("WEAVEPY_TRACE_REPRERR").is_some() {
+                if env_flag!("WEAVEPY_TRACE_REPRERR") {
                     if let Object::Instance(i) = &obj {
                         let r = i.cls().lookup("__repr__");
                         eprintln!(
@@ -126,13 +138,23 @@ pub unsafe extern "C" fn PyObject_Repr(o: *mut PyObject) -> *mut PyObject {
         }
     }
     let s = repr_for(&obj);
-    crate::object::into_owned(Object::from_str(s))
+    crate::texts::make(&s)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_Str(o: *mut PyObject) -> *mut PyObject {
     if o.is_null() {
         return ptr::null_mut();
+    }
+    if std::ptr::eq(
+        unsafe { (*o).ob_type },
+        crate::types::PyUnicode_Type.as_ptr(),
+    ) {
+        unsafe { crate::object::Py_IncRef(o) };
+        return o;
+    }
+    if let Some(text) = unsafe { crate::own_slots::text(o, weavepy_vm::types::CSlot::Str) } {
+        return text;
     }
     let obj = unsafe { crate::object::clone_object(o) };
     // RFC 0046 (wave 4): a foreign object's `str` comes from its `tp_str`
@@ -146,6 +168,7 @@ pub unsafe extern "C" fn PyObject_Str(o: *mut PyObject) -> *mut PyObject {
         if crate::errors::pending().is_some() {
             return ptr::null_mut();
         }
+        return unsafe { PyObject_Repr(o) };
     }
     // Dispatch a Python-level `__str__` (defined *or inherited*) for VM
     // instances and metaclass-`__str__` classes, matching the `str()`
@@ -163,7 +186,7 @@ pub unsafe extern "C" fn PyObject_Str(o: *mut PyObject) -> *mut PyObject {
         match crate::interp::ensure_active(|| {
             crate::interp::with_interp_mut(|interp| interp.str_object(&obj))
         }) {
-            Some(Ok(s)) => return crate::object::into_owned(Object::from_str(s)),
+            Some(Ok(s)) => return crate::texts::make(&s),
             Some(Err(e)) => {
                 crate::errors::set_pending_from_runtime(e);
                 return ptr::null_mut();
@@ -172,7 +195,7 @@ pub unsafe extern "C" fn PyObject_Str(o: *mut PyObject) -> *mut PyObject {
         }
     }
     let s = str_for(&obj);
-    crate::object::into_owned(Object::from_str(s))
+    crate::texts::make(&s)
 }
 
 /// CPython-faithful `repr`/`str` for a *foreign* extension object
@@ -353,19 +376,490 @@ pub unsafe extern "C" fn PyObject_GetAttr(o: *mut PyObject, attr: *mut PyObject)
     if o.is_null() || attr.is_null() {
         return ptr::null_mut();
     }
+    let name = unsafe { crate::peek::Arg::new(attr) };
+    getattr_named(o, &name)
+}
+
+/// The attribute `name` of `o`, null with the exception set.
+pub(crate) fn getattr_named(o: *mut PyObject, name: &Object) -> *mut PyObject {
+    let of_class = is_class(o);
+    let lent = if of_class {
+        None
+    } else {
+        unsafe { crate::peek::instance_of(o) }
+    };
+    if of_class {
+        if let Some(v) = class_reads::get(o, name) {
+            return v;
+        }
+    } else {
+        // (An instance in a box is of a class that Python code made, with
+        // nothing of C's to ask for the name.)
+        if lent.is_none() || !unsafe { crate::peek::is_boxed(o) } {
+            if let Some(v) = accessor_read(o, name, false) {
+                return v;
+            }
+        }
+        match lent.and_then(|obj| Some((obj, read_of_instance(o, obj, name)?))) {
+            Some((_, Some(p))) => return p,
+            Some((obj, None)) => {
+                if let Object::Str(key) = name {
+                    crate::errors::raise_missing(obj, name, key);
+                    return ptr::null_mut();
+                }
+            }
+            None => {}
+        }
+    }
     // RFC 0069 WS5 — attribute dispatch can recurse through extension
     // `tp_getattro` chains that never charge `Py_EnterRecursiveCall`.
     if c_stack_exhausted(" while getting an attribute") {
         return ptr::null_mut();
     }
-    let key = match unsafe { crate::object::clone_object(attr) } {
-        Object::Str(s) => s.to_string(),
-        _ => {
-            crate::errors::set_type_error("attribute name must be string");
-            return ptr::null_mut();
+    let Some(name) = attr_name(name) else {
+        return ptr::null_mut();
+    };
+    let Object::Str(key) = name else {
+        return ptr::null_mut();
+    };
+    let own;
+    let obj = match lent {
+        Some(obj) => obj,
+        None => {
+            own = unsafe { crate::peek::Arg::new(o) };
+            &*own
         }
     };
-    do_getattr(o, &key)
+    if !matches!(obj, Object::Foreign(_)) {
+        match weavepy_vm::Interpreter::optional_attr_quick(obj, name) {
+            Some(Some(v)) => {
+                if of_class {
+                    class_reads::note(o, obj, name, &v);
+                }
+                let of_module = matches!(v, Object::Builtin(_)) && matches!(obj, Object::Module(_));
+                let p = crate::object::into_owned(v);
+                if of_module {
+                    crate::constants::keep_function(p);
+                }
+                return p;
+            }
+            Some(None)
+                if matches!(obj, Object::Instance(_)) || weavepy_vm::misses_by_class(obj) =>
+            {
+                crate::errors::raise_missing(obj, name, key);
+                return ptr::null_mut();
+            }
+            // (Asked this way, a name that a function lacks is remembered.)
+            None if weavepy_vm::misses_by_class(obj) => {
+                let read = crate::interp::ensure_active(|| {
+                    crate::interp::with_interp_mut(|interp| interp.optional_attr(obj, key))
+                });
+                match read {
+                    Some(Ok(Some(v))) => return crate::object::into_owned(v),
+                    Some(Ok(None)) => {
+                        crate::errors::raise_missing(obj, name, key);
+                        return ptr::null_mut();
+                    }
+                    Some(Err(e)) => {
+                        crate::errors::set_pending_from_runtime(e);
+                        return ptr::null_mut();
+                    }
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    do_getattr(o, key)
+}
+
+/// The attribute `name` of `obj`, an instance of a class that Python code made
+/// whose struct is `o`: a value of its own where an earlier read found it, or
+/// a method of its class; or `Some(None)`, as it has none. `None` for one that
+/// takes a longer way.
+#[inline]
+fn read_of_instance(
+    o: *mut PyObject,
+    obj: &Object,
+    name: &Object,
+) -> Option<Option<*mut PyObject>> {
+    let (Object::Instance(inst), Object::Str(text)) = (obj, name) else {
+        return None;
+    };
+    // (Serializers of classes' instances read it of every one.)
+    if &**text == "__dict__" && weavepy_vm::Interpreter::reads_own_dict(inst) {
+        let dict = Object::Dict(inst.dict_shared());
+        return Some(Some(match crate::object::out_again(&dict) {
+            Some(p) => p,
+            None => crate::object::into_owned(dict),
+        }));
+    }
+    if let Some(found) = weavepy_vm::Interpreter::attr_in_place(inst, text) {
+        return Some(found.map(|v| match crate::object::out_again(v) {
+            Some(p) => p,
+            None => crate::object::into_owned(v.clone()),
+        }));
+    }
+    let (function, func) = class_reads::method(unsafe { (*o).ob_type }.cast(), inst, text, name)?;
+    let bound = weavepy_vm::object::BoundMethod::new(obj.clone(), function);
+    unsafe { crate::object::Py_IncRef(o) };
+    Some(Some(crate::methods::mint(Rc::new(bound), func, o)))
+}
+
+/// The attribute `name` of `o`, no class, if one of [`crate::attr_reads`]'s
+/// functions or fields has it: null with an exception set if that raised.
+#[inline]
+pub(crate) fn accessor_read(
+    o: *mut PyObject,
+    name: &Object,
+    generic: bool,
+) -> Option<*mut PyObject> {
+    use crate::attr_reads::{get, note, Got};
+    let mut got = unsafe { get(o, name, generic) };
+    if matches!(got, Got::Unknown) {
+        unsafe { note(o, name) };
+        got = unsafe { get(o, name, generic) };
+    }
+    match got {
+        Got::Read(v) => Some(v),
+        _ => None,
+    }
+}
+
+/// Whether `o` is a class, as `PyType_Check` has it.
+#[inline]
+pub(crate) fn is_class(o: *mut PyObject) -> bool {
+    let ty = unsafe { (*o).ob_type };
+    !ty.is_null() && unsafe { (*ty).tp_flags } & crate::layout::tpflags::TYPE_SUBCLASS != 0
+}
+
+/// The attributes of classes that C read last: compiled code asks for the same
+/// member of an enumeration, or constant of a class, over and over.
+pub(crate) mod class_reads {
+    use super::{ptr, Object, PyObject};
+    use crate::lock::GilMutex;
+    use weavepy_vm::shared_value::SharedStr;
+    use weavepy_vm::types::PyInstance;
+    use weavepy_vm::{ClassPlace, Interpreter};
+
+    struct Read {
+        /// The class's struct, and its metaclass's when that was looked at.
+        o: usize,
+        meta: usize,
+        place: ClassPlace,
+        /// The struct of the function that is there, which stays for the next
+        /// time (a `with` block reads two), with a reference; or 0.
+        function: usize,
+    }
+
+    impl Drop for Read {
+        fn drop(&mut self) {
+            if self.function != 0 {
+                unsafe { crate::object::Py_DecRef(self.function as *mut PyObject) };
+            }
+        }
+    }
+
+    /// Let go of the functions: a collection is about to see who holds them.
+    pub(crate) fn let_go() {
+        // (Dropped when the table is free again: that may run code.)
+        let old = READS.lock().map(|mut reads| std::mem::take(&mut *reads));
+        drop(old);
+    }
+
+    const SIZE: usize = 256;
+
+    static READS: GilMutex<Vec<Option<Read>>> = GilMutex::new(Vec::new());
+
+    #[inline]
+    fn at(o: *mut PyObject, name: &SharedStr) -> usize {
+        let (o, name) = (o as usize >> 4, SharedStr::text_word(name) >> 4);
+        let h = (o ^ name.rotate_left(17)).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as usize);
+        h >> (usize::BITS - SIZE.trailing_zeros())
+    }
+
+    /// The attribute `name` of the class `o`, a new reference, if it was read
+    /// before and the class is as it was.
+    #[inline]
+    pub(super) fn get(o: *mut PyObject, name: &Object) -> Option<*mut PyObject> {
+        let Object::Str(text) = name else {
+            return None;
+        };
+        let reads = READS.lock().ok()?;
+        let read = reads.get(at(o, text))?.as_ref()?;
+        if read.o != o as usize
+            || read.meta != unsafe { (*o).ob_type } as usize
+            || !read.place.is_for(name)
+        {
+            return None;
+        }
+        // SAFETY: a class that C knows is never freed; the value is copied, or
+        // its struct takes a reference, before anything runs.
+        let v = unsafe { read.place.read() }?;
+        if read.function != 0 {
+            let p = read.function as *mut PyObject;
+            unsafe { crate::object::Py_IncRef(p) };
+            return Some(p);
+        }
+        if let Some(p) = crate::object::out_again(v) {
+            return Some(p);
+        }
+        let v = v.clone();
+        drop(reads);
+        Some(crate::object::into_owned(v))
+    }
+
+    /// The function that is the method `name` of `inst`, whose type is `ty`,
+    /// and its struct with a new reference.
+    #[inline]
+    pub(super) fn method(
+        ty: *mut PyObject,
+        inst: &PyInstance,
+        text: &SharedStr,
+        name: &Object,
+    ) -> Option<(Object, *mut PyObject)> {
+        let o = ty;
+        let find = || {
+            let reads = READS.lock().ok()?;
+            let read = reads.get(at(o, text))?.as_ref()?;
+            if read.o != o as usize
+                || read.function == 0
+                || read.meta != unsafe { (*o).ob_type } as usize
+                || !read.place.is_for(name)
+            {
+                return None;
+            }
+            // SAFETY: as in `get`.
+            let v = unsafe { read.place.read() }?;
+            if !matches!(v, Object::Function(_)) {
+                return None;
+            }
+            let p = read.function as *mut PyObject;
+            unsafe { crate::object::Py_IncRef(p) };
+            Some((v.clone(), p))
+        };
+        if !Interpreter::method_is_of_class(inst, text) {
+            return None;
+        }
+        if let Some(found) = find() {
+            return Some(found);
+        }
+        let cls = inst.cls();
+        let v = cls.lookup(text)?;
+        if !matches!(v, Object::Function(_)) {
+            return None;
+        }
+        note(o, &Object::Type(cls), name, &v);
+        find()
+    }
+
+    /// The class `obj`, whose struct is `o`, was asked for `name`, which it has.
+    #[inline(never)]
+    pub(super) fn note(o: *mut PyObject, obj: &Object, name: &Object, v: &Object) {
+        let (Object::Type(cls), Object::Str(text)) = (obj, name) else {
+            return;
+        };
+        // (Some structs stand for the class of whichever interpreter runs.)
+        let known = unsafe { crate::types::bridge_ref(o.cast()) };
+        if !known.is_some_and(|t| ptr::eq(&raw const **t, &raw const **cls)) {
+            return;
+        }
+        let Some(place) = Interpreter::class_place(cls, name) else {
+            return;
+        };
+        let function = if matches!(v, Object::Function(_)) {
+            crate::object::into_owned(v.clone()) as usize
+        } else {
+            0
+        };
+        let read = Read {
+            o: o as usize,
+            meta: unsafe { (*o).ob_type } as usize,
+            place,
+            function,
+        };
+        let old = READS.lock().map(|mut reads| {
+            if reads.is_empty() {
+                reads.resize_with(SIZE, || None);
+            }
+            reads[at(o, text)].replace(read)
+        });
+        drop(old);
+    }
+}
+
+/// `name` as an attribute's name, a string or an instance of a class that
+/// derives from `str`; `None`, with a `TypeError` set, for anything else.
+fn attr_name(name: &Object) -> Option<&Object> {
+    match name {
+        Object::Str(_) => return Some(name),
+        Object::Instance(inst) => {
+            if let Some(text @ Object::Str(_)) = inst.native.get() {
+                return Some(text);
+            }
+        }
+        _ => {}
+    }
+    crate::errors::set_type_error(format!(
+        "attribute name must be string, not '{}'",
+        type_name(name)
+    ));
+    None
+}
+
+/// What a probe for an attribute found.
+pub(crate) enum Probe {
+    Found(*mut PyObject),
+    Missing,
+    /// Another exception than `AttributeError` is set.
+    Raised,
+    /// `o` or its name is one that only [`PyObject_GetAttr`] reads.
+    Unknown,
+}
+
+/// The attribute `name` of `o`, for the C API's probes: that `o` has none is
+/// an answer, for which no exception is made. For one that only asks
+/// `whether` there is one, what is found is null.
+fn probe_attr(o: *mut PyObject, name: &Object, whether: bool) -> Probe {
+    let Object::Str(key) = name else {
+        return Probe::Unknown;
+    };
+    if o.is_null() {
+        return Probe::Unknown;
+    }
+    let of_class = is_class(o);
+    if let Some(obj) = (!of_class)
+        .then(|| unsafe { crate::peek::instance_of(o) })
+        .flatten()
+    {
+        if whether {
+            let (Object::Instance(inst), Object::Str(text)) = (obj, name) else {
+                return Probe::Unknown;
+            };
+            if &**text == "__dict__" && weavepy_vm::Interpreter::reads_own_dict(inst) {
+                return Probe::Found(ptr::null_mut());
+            }
+            match weavepy_vm::Interpreter::attr_in_place(inst, text) {
+                Some(Some(_)) => return Probe::Found(ptr::null_mut()),
+                Some(None) => return Probe::Missing,
+                None => {}
+            }
+        } else if let Some(found) = read_of_instance(o, obj, name) {
+            return found.map_or(Probe::Missing, Probe::Found);
+        }
+    } else if !crate::object::is_weavepy_owned(o)
+        && !unsafe { crate::direct::is(o) }
+        && unsafe { crate::foreign::known_to_lack(o, name) }
+    {
+        return Probe::Missing;
+    }
+    if c_stack_exhausted(" while getting an attribute") {
+        return Probe::Raised;
+    }
+    if !whether && of_class {
+        if let Some(p) = class_reads::get(o, name) {
+            return Probe::Found(p);
+        }
+    }
+    let obj = unsafe { crate::object::clone_object(o) };
+    if matches!(obj, Object::Foreign(_)) && own_getattro(o).is_some() {
+        return Probe::Unknown;
+    }
+    let hand = |v: Object| {
+        Probe::Found(if whether {
+            ptr::null_mut()
+        } else {
+            crate::object::into_owned(v)
+        })
+    };
+    if whether {
+        match weavepy_vm::Interpreter::has_attr_quick(&obj, name) {
+            Some(true) => return Probe::Found(ptr::null_mut()),
+            Some(false) => return Probe::Missing,
+            None => {}
+        }
+    } else if let Some(found) = weavepy_vm::Interpreter::optional_attr_quick(&obj, name) {
+        return found.map_or(Probe::Missing, hand);
+    }
+    if let Some(v) = attr_of_namespace(&obj, key) {
+        return hand(v);
+    }
+    match crate::interp::ensure_active(|| {
+        crate::interp::with_interp_mut(|interp| {
+            if whether {
+                return Ok(interp.has_attr(&obj, name)?.then_some(Object::None));
+            }
+            interp.optional_attr(&obj, key)
+        })
+    }) {
+        Some(Ok(Some(v))) => hand(v),
+        Some(Ok(None)) => Probe::Missing,
+        Some(Err(e)) => {
+            crate::errors::set_pending_from_runtime(e);
+            Probe::Raised
+        }
+        None => Probe::Unknown,
+    }
+}
+
+/// [`probe_attr`] of a name that C holds as an object.
+///
+/// # Safety
+/// `o` and `name` must each be null or a live object.
+pub(crate) unsafe fn probe_attr_named(o: *mut PyObject, name: *mut PyObject) -> Probe {
+    if name.is_null() {
+        return Probe::Unknown;
+    }
+    probe_attr(o, &*unsafe { crate::peek::Arg::new(name) }, false)
+}
+
+/// [`probe_attr`] of a name that C holds as text.
+///
+/// # Safety
+/// `o` must be null or a live object, and `name` null or a C string.
+pub(crate) unsafe fn probe_attr_text(o: *mut PyObject, name: *const c_char) -> Probe {
+    if name.is_null() {
+        return Probe::Unknown;
+    }
+    probe_attr(o, &crate::names::of(unsafe { CStr::from_ptr(name) }), false)
+}
+
+/// Whether `o` has the attribute `name`: `Err` where that has to be read off
+/// the attribute itself, `Ok(-1)` with an exception set.
+fn has_attr(o: *mut PyObject, name: Object) -> Result<c_int, ()> {
+    match probe_attr(o, &name, true) {
+        Probe::Found(_) => Ok(1),
+        Probe::Missing => Ok(0),
+        Probe::Raised => Ok(-1),
+        Probe::Unknown => Err(()),
+    }
+}
+
+/// [`has_attr`] for the functions that swallow the exception.
+fn has_attr_quietly(o: *mut PyObject, name: Object) -> Option<c_int> {
+    let r = has_attr(o, name).ok()?;
+    if r < 0 {
+        crate::errors::clear_thread_local();
+    }
+    Some(r.max(0))
+}
+
+type GetAttrO = unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject;
+
+/// The `tp_getattro` of `o`'s type, if the extension wrote it itself.
+pub(crate) fn own_getattro(o: *mut PyObject) -> Option<GetAttrO> {
+    let tp = unsafe { (*o).ob_type };
+    if tp.is_null() {
+        return None;
+    }
+    let getattro = unsafe { (*tp).tp_getattro };
+    let generic = crate::genericalloc::PyObject_GenericGetAttr
+        as unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject
+        as usize;
+    if getattro.is_null() || getattro as usize == generic {
+        return None;
+    }
+    Some(unsafe { std::mem::transmute::<*mut std::ffi::c_void, GetAttrO>(getattro) })
 }
 
 #[no_mangle]
@@ -376,14 +870,11 @@ pub unsafe extern "C" fn PyObject_GetAttrString(
     if o.is_null() || attr.is_null() {
         return ptr::null_mut();
     }
-    let key = unsafe { CStr::from_ptr(attr) }
-        .to_string_lossy()
-        .into_owned();
-    do_getattr(o, &key)
+    getattr_named(o, &crate::names::of(unsafe { CStr::from_ptr(attr) }))
 }
 
 fn trace_resolved(key: &str, v: &Object) {
-    if std::env::var_os("WEAVEPY_TRACE_GETATTR").is_none() {
+    if !env_flag!("WEAVEPY_TRACE_GETATTR") {
         return;
     }
     let detail = match v {
@@ -392,14 +883,14 @@ fn trace_resolved(key: &str, v: &Object) {
             format!("Type(name={:?}, ptr={:?})", t.name, p)
         }
         Object::Foreign(s) => format!("Foreign(ptr={:?})", s.ptr),
-        other => type_name(other).to_owned(),
+        other => type_name(other),
     };
     eprintln!("[GETATTR] key={key:?} resolved -> {detail}");
 }
 
 fn do_getattr(o: *mut PyObject, key: &str) -> *mut PyObject {
     let obj = unsafe { crate::object::clone_object(o) };
-    if std::env::var_os("WEAVEPY_TRACE_GETATTR").is_some() {
+    if env_flag!("WEAVEPY_TRACE_GETATTR") {
         let extra = match &obj {
             Object::Type(t) => {
                 let has = t.lookup(key).is_some();
@@ -420,9 +911,9 @@ fn do_getattr(o: *mut PyObject, key: &str) -> *mut PyObject {
     if matches!(obj, Object::Foreign(_)) {
         return foreign_getattr_dispatch(o, &obj, key);
     }
-    // Fast path: the handful of container/instance shapes `attr_lookup`
-    // resolves without re-entering the interpreter.
-    if let Some(v) = attr_lookup(&obj, key) {
+    // Fast path: a module's or a class's attribute, found without
+    // re-entering the interpreter.
+    if let Some(v) = attr_of_namespace(&obj, key) {
         trace_resolved(key, &v);
         return crate::object::into_owned(v);
     }
@@ -446,6 +937,9 @@ fn do_getattr(o: *mut PyObject, key: &str) -> *mut PyObject {
             ptr::null_mut()
         }
         None => {
+            if let Some(v) = attr_lookup(&obj, key) {
+                return crate::object::into_owned(v);
+            }
             crate::errors::set_pending(
                 Some(
                     weavepy_vm::builtin_types::builtin_types()
@@ -474,21 +968,18 @@ fn do_getattr(o: *mut PyObject, key: &str) -> *mut PyObject {
 ///    getters / binds methods with the foreign object as `self`, and never
 ///    re-enters the foreign getattr hook — so there is no recursion.
 fn foreign_getattr_dispatch(o: *mut PyObject, obj: &Object, key: &str) -> *mut PyObject {
-    let tp = unsafe { (*o).ob_type };
-    if !tp.is_null() {
-        let getattro = unsafe { (*tp).tp_getattro };
-        let generic = crate::genericalloc::PyObject_GenericGetAttr
-            as unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject
-            as usize;
-        if !getattro.is_null() && getattro as usize != generic {
-            let name_obj = crate::object::into_owned(Object::from_str(key));
-            let f: unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject =
-                unsafe { std::mem::transmute(getattro) };
-            let r = unsafe { f(o, name_obj) };
-            unsafe { crate::object::Py_DecRef(name_obj) };
-            return r;
-        }
+    if let Some(f) = own_getattro(o) {
+        let name_obj = crate::texts::make(key);
+        let r = unsafe { f(o, name_obj) };
+        unsafe { crate::object::Py_DecRef(name_obj) };
+        return r;
     }
+    foreign_generic_getattr(o, obj, key)
+}
+
+/// `PyObject_GenericGetAttr` of `o`, which is `obj`, whose memory an
+/// extension allocated.
+pub(crate) fn foreign_generic_getattr(o: *mut PyObject, obj: &Object, key: &str) -> *mut PyObject {
     match crate::interp::ensure_active(|| {
         crate::interp::with_interp_mut(|interp| interp.resolve_foreign_via_type(obj, key))
     }) {
@@ -498,6 +989,17 @@ fn foreign_getattr_dispatch(o: *mut PyObject, obj: &Object, key: &str) -> *mut P
             ptr::null_mut()
         }
         _ => {
+            // The object's own dictionary, if its type has room for one.
+            let dict = unsafe { crate::foreign::dict_place(o) }.map(|place| unsafe { *place });
+            if let Some(dict) = dict.filter(|d| !d.is_null()) {
+                let name = crate::texts::make(key);
+                let found = unsafe { crate::wave4::PyDict_GetItemWithError(dict, name) };
+                unsafe { crate::object::Py_DecRef(name) };
+                if !found.is_null() {
+                    unsafe { crate::object::Py_IncRef(found) };
+                    return found;
+                }
+            }
             crate::errors::set_pending(
                 Some(
                     weavepy_vm::builtin_types::builtin_types()
@@ -532,15 +1034,22 @@ fn bind_type_attr(t: &weavepy_vm::sync::Rc<weavepy_vm::types::TypeObject>, raw: 
     }
 }
 
+/// [`attr_lookup`] of a module or a class. An instance's attributes are the
+/// interpreter's to find: its class may have a `__getattribute__`, and a
+/// property's getter may raise.
+fn attr_of_namespace(o: &Object, key: &str) -> Option<Object> {
+    match o {
+        Object::Module(m) if !weavepy_vm::object::module_reads_plainly(m) => None,
+        Object::Module(_) | Object::Type(_) => attr_lookup(o, key),
+        _ => None,
+    }
+}
+
 fn attr_lookup(o: &Object, key: &str) -> Option<Object> {
     match o {
         Object::Module(m) => {
             let kk = DictKey(Object::from_str(key));
             m.dict.borrow().get(&kk).cloned()
-        }
-        Object::Dict(rc) => {
-            let kk = DictKey(Object::from_str(key));
-            rc.borrow().get(&kk).cloned()
         }
         Object::Type(t) => {
             // Mirror `type.__getattribute__`: a class/static method found
@@ -551,6 +1060,10 @@ fn attr_lookup(o: &Object, key: &str) -> Option<Object> {
             // Cython's class-creation path — e.g. `EnumType.__prepare__`
             // fetched while building a `class X(Enum)` inside a `.pyx`.
             let raw = t.lookup(key)?;
+            // (The full protocol asks the metaclass first.)
+            if weavepy_vm::Interpreter::metaclass_comes_first(t, key) {
+                return None;
+            }
             // A member/getset found in the class's own MRO serves
             // *instances*; on the class itself the metatype's data
             // descriptor wins (`C.__dict__` is `type.__dict__['__dict__']
@@ -669,32 +1182,8 @@ fn attr_lookup(o: &Object, key: &str) -> Option<Object> {
     }
 }
 
-fn type_name(o: &Object) -> &'static str {
-    use Object as O;
-    match o {
-        O::None => "NoneType",
-        O::Bool(_) => "bool",
-        O::Int(_) | O::Long(_) => "int",
-        O::Float(_) => "float",
-        O::Complex(_) => "complex",
-        O::Str(_) => "str",
-        O::Bytes(_) => "bytes",
-        O::ByteArray(_) => "bytearray",
-        O::Tuple(_) => "tuple",
-        O::List(_) => "list",
-        O::Dict(_) => "dict",
-        O::Set(_) => "set",
-        O::FrozenSet(_) => "frozenset",
-        O::Range(_) => "range",
-        O::Module(_) => "module",
-        O::Type(_) => "type",
-        O::Function(_) | O::Builtin(_) => "function",
-        O::BoundMethod(_) => "method",
-        O::Generator(_) => "generator",
-        O::Coroutine(_) => "coroutine",
-        O::Slice(_) => "slice",
-        _ => "object",
-    }
+fn type_name(o: &Object) -> String {
+    o.type_name_owned()
 }
 
 /// Best-effort human-readable name for a callable, for tracing only.
@@ -706,7 +1195,7 @@ fn callable_label(o: &Object) -> String {
         O::Type(t) => format!("type:{}", t.name),
         O::BoundMethod(bm) => format!("bound:{}", callable_label(&bm.function)),
         O::Instance(i) => format!("inst:{}", i.cls().name),
-        other => type_name(other).to_string(),
+        other => type_name(other),
     }
 }
 
@@ -719,11 +1208,41 @@ pub unsafe extern "C" fn PyObject_SetAttr(
     if o.is_null() || attr.is_null() {
         return -1;
     }
-    let key = match unsafe { crate::object::clone_object(attr) } {
-        Object::Str(s) => s.to_string(),
-        _ => return -1,
+    let name = unsafe { crate::peek::Arg::new(attr) };
+    setattr_named(o, &name, value)
+}
+
+/// `o.name = value`, or `del o.name` where that is null.
+fn setattr_named(o: *mut PyObject, name: &Object, value: *mut PyObject) -> c_int {
+    let Some(name) = attr_name(name) else {
+        return -1;
     };
-    do_setattr(o, &key, value)
+    let Object::Str(key) = name else {
+        return -1;
+    };
+    if !value.is_null() {
+        if let Some(obj) = unsafe { crate::peek::instance_of(o) } {
+            // (In a box, so of a class that Python code made.)
+            if unsafe { crate::peek::is_boxed(o) } {
+                let v = unsafe { crate::peek::Arg::new(value) };
+                if weavepy_vm::Interpreter::set_attr_in_place(obj, name, &v) {
+                    return 0;
+                }
+            }
+        }
+        if let Some(done) = unsafe { crate::getset::store(o, name, value) } {
+            return done;
+        }
+        let obj = unsafe { crate::object::clone_object(o) };
+        if matches!(obj, Object::Instance(_)) {
+            let v = unsafe { crate::peek::Arg::new(value) };
+            let stored = crate::interp::with_interp_mut(|i| i.store_attr_quick(&obj, name, &v));
+            if stored == Some(true) {
+                return 0;
+            }
+        }
+    }
+    do_setattr(o, key, value)
 }
 
 #[no_mangle]
@@ -735,14 +1254,50 @@ pub unsafe extern "C" fn PyObject_SetAttrString(
     if o.is_null() || attr.is_null() {
         return -1;
     }
-    let key = unsafe { CStr::from_ptr(attr) }
-        .to_string_lossy()
-        .into_owned();
-    do_setattr(o, &key, value)
+    let name = crate::names::of(unsafe { CStr::from_ptr(attr) });
+    setattr_named(o, &name, value)
+}
+
+/// Stores `key` in (or, with a null `value`, deletes it from) the dictionary
+/// of a class that C has allocated and hasn't readied: mypyc sets
+/// `__orig_bases__` between `tp_alloc` and `PyType_Ready`, which keeps what
+/// is there.
+#[cold]
+fn set_on_unready_class(
+    ty: *mut crate::types::PyTypeObject,
+    key: &str,
+    value: *mut PyObject,
+) -> c_int {
+    unsafe {
+        if (*ty).tp_dict.is_null() {
+            (*ty).tp_dict = crate::containers::PyDict_New();
+        }
+        let dict = (*ty).tp_dict;
+        let name = crate::object::into_owned(Object::from_str(key));
+        let done = if value.is_null() {
+            crate::containers::PyDict_DelItem(dict, name)
+        } else {
+            crate::containers::PyDict_SetItem(dict, name, value)
+        };
+        crate::object::Py_DecRef(name);
+        if done != 0 && value.is_null() {
+            crate::errors::PyErr_Clear();
+            crate::errors::set_attribute_error(format!(
+                "type object '{}' has no attribute '{key}'",
+                crate::types::ctor_trace_name(ty)
+            ));
+        }
+        done
+    }
 }
 
 fn do_setattr(o: *mut PyObject, key: &str, value: *mut PyObject) -> c_int {
     let obj = unsafe { crate::object::clone_object(o) };
+    if matches!(obj, Object::Foreign(_))
+        && crate::genericalloc::is_type_metatype(unsafe { (*o).ob_type })
+    {
+        return set_on_unready_class(o.cast(), key, value);
+    }
     // RFC 0029 (wave 5): route through the VM's full `STORE_ATTR`/`DELETE_ATTR`
     // dispatch — the same logic bytecode runs — so a metaclass `__setattr__`,
     // a data descriptor (`property` setter), and most importantly *class*
@@ -775,7 +1330,7 @@ fn do_setattr(o: *mut PyObject, key: &str, value: *mut PyObject) -> c_int {
             let v = if value.is_null() {
                 m.dict
                     .borrow_mut()
-                    .shift_remove(&DictKey(Object::from_str(key)));
+                    .lazy_remove(&DictKey(Object::from_str(key)));
                 return 0;
             } else {
                 unsafe { crate::object::clone_object(value) }
@@ -787,8 +1342,7 @@ fn do_setattr(o: *mut PyObject, key: &str, value: *mut PyObject) -> c_int {
         }
         Object::Dict(rc) => {
             if value.is_null() {
-                rc.borrow_mut()
-                    .shift_remove(&DictKey(Object::from_str(key)));
+                rc.borrow_mut().lazy_remove(&DictKey(Object::from_str(key)));
             } else {
                 let v = unsafe { crate::object::clone_object(value) };
                 rc.borrow_mut().insert(DictKey(Object::from_str(key)), v);
@@ -799,7 +1353,7 @@ fn do_setattr(o: *mut PyObject, key: &str, value: *mut PyObject) -> c_int {
             if value.is_null() {
                 inst.dict_cell()
                     .borrow_mut()
-                    .shift_remove(&DictKey(Object::from_str(key)));
+                    .lazy_remove(&DictKey(Object::from_str(key)));
             } else {
                 let v = unsafe { crate::object::clone_object(value) };
                 inst.dict_cell()
@@ -817,6 +1371,12 @@ fn do_setattr(o: *mut PyObject, key: &str, value: *mut PyObject) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_HasAttr(o: *mut PyObject, attr: *mut PyObject) -> c_int {
+    if !attr.is_null() {
+        let name = unsafe { crate::object::clone_object(attr) };
+        if let Some(r) = has_attr_quietly(o, name) {
+            return r;
+        }
+    }
     let p = unsafe { PyObject_GetAttr(o, attr) };
     if p.is_null() {
         crate::errors::clear_thread_local();
@@ -835,6 +1395,11 @@ pub unsafe extern "C" fn PyObject_HasAttr(o: *mut PyObject, attr: *mut PyObject)
 /// for the names in a `from … import …`.
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_HasAttrWithError(o: *mut PyObject, attr: *mut PyObject) -> c_int {
+    if !attr.is_null() {
+        if let Ok(r) = has_attr(o, unsafe { crate::object::clone_object(attr) }) {
+            return r;
+        }
+    }
     let p = unsafe { PyObject_GetAttr(o, attr) };
     if !p.is_null() {
         unsafe { crate::object::Py_DecRef(p) };
@@ -853,6 +1418,12 @@ pub unsafe extern "C" fn PyObject_HasAttrWithError(o: *mut PyObject, attr: *mut 
 
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_HasAttrString(o: *mut PyObject, attr: *const c_char) -> c_int {
+    if !attr.is_null() {
+        let name = crate::names::of(unsafe { CStr::from_ptr(attr) });
+        if let Some(r) = has_attr_quietly(o, name) {
+            return r;
+        }
+    }
     let p = unsafe { PyObject_GetAttrString(o, attr) };
     if p.is_null() {
         crate::errors::clear_thread_local();
@@ -886,7 +1457,25 @@ unsafe fn sync_arg_container_sizes(args: *mut PyObject) {
     if args.is_null() {
         return;
     }
-    let trace = std::env::var_os("WEAVEPY_TRACE_SETSEED").is_some();
+    if std::ptr::eq(
+        unsafe { (*args).ob_type },
+        crate::types::PyTuple_Type.as_ptr(),
+    ) {
+        for i in 0.. {
+            // (Most arguments have no size that a program can change.)
+            let Some(e) = (unsafe { builtin_item(args, i) }) else {
+                return;
+            };
+            let ty = unsafe { (*e).ob_type };
+            if e != crate::singletons::none_ptr()
+                && !crate::mirror::is_leaf_type(ty)
+                && !std::ptr::eq(ty, crate::types::PyTuple_Type.as_ptr())
+            {
+                unsafe { crate::mirror::sync_container_size(e) };
+            }
+        }
+    }
+    let trace = env_flag!("WEAVEPY_TRACE_SETSEED");
     match unsafe { crate::object::clone_object(args) } {
         Object::Tuple(items) => {
             if trace {
@@ -941,11 +1530,11 @@ unsafe fn foreign_tp_call(
     args: *mut PyObject,
     kwargs: *mut PyObject,
 ) -> Option<*mut PyObject> {
-    if crate::object::is_weavepy_owned(callable) {
-        return None;
-    }
     let tp = unsafe { (*callable).ob_type } as *mut crate::types::PyTypeObject;
-    if tp.is_null() {
+    if tp.is_null()
+        || (crate::object::is_weavepy_owned(callable)
+            && crate::types::type_flags(tp).0 & crate::types::tyflag::INLINE == 0)
+    {
         return None;
     }
     let tp_call = unsafe { (*tp).tp_call };
@@ -984,6 +1573,14 @@ pub unsafe extern "C" fn PyObject_Call(
         unsafe { sync_arg_container_sizes(args) };
         return r;
     }
+    if !env_flag!("WEAVEPY_TRACE_CALL") {
+        if let Some(r) = unsafe { crate::vectorcall::call_unpacked(callable, args, kwargs) } {
+            if !args.is_null() {
+                unsafe { sync_arg_container_sizes(args) };
+            }
+            return r;
+        }
+    }
     let target = unsafe { crate::object::clone_object(callable) };
     let arg_vec = if args.is_null() {
         Vec::new()
@@ -1007,7 +1604,7 @@ pub unsafe extern "C" fn PyObject_Call(
         }
     };
 
-    if std::env::var_os("WEAVEPY_TRACE_CALL").is_some() {
+    if env_flag!("WEAVEPY_TRACE_CALL") {
         let keys: Vec<&str> = kwarg_pairs.iter().map(|(k, _)| k.as_str()).collect();
         eprintln!(
             "[TRACE_CALL] target={} name={} nargs={} kwargs={:?} (kwptr_null={})",
@@ -1019,7 +1616,7 @@ pub unsafe extern "C" fn PyObject_Call(
         );
     }
 
-    let result = invoke_callable(target, arg_vec, kwarg_pairs);
+    let result = invoke_callable(target, &arg_vec, &kwarg_pairs);
     unsafe { sync_arg_container_sizes(args) };
     result
 }
@@ -1034,7 +1631,7 @@ pub unsafe extern "C" fn PyObject_CallObject(
 
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_CallNoArgs(callable: *mut PyObject) -> *mut PyObject {
-    unsafe { PyObject_Call(callable, ptr::null_mut(), ptr::null_mut()) }
+    unsafe { crate::vectorcall::PyObject_Vectorcall(callable, ptr::null(), 0, ptr::null_mut()) }
 }
 
 #[no_mangle]
@@ -1045,28 +1642,12 @@ pub unsafe extern "C" fn PyObject_CallOneArg(
     if callable.is_null() {
         return ptr::null_mut();
     }
-    if !crate::object::is_weavepy_owned(callable) {
-        let args = unsafe { crate::containers::PyTuple_New(1) };
-        unsafe {
-            crate::object::Py_IncRef(arg);
-            crate::containers::PyTuple_SetItem(args, 0, arg);
-        }
-        let r = unsafe { foreign_tp_call(callable, args, ptr::null_mut()) };
-        unsafe { crate::object::Py_DecRef(args) };
-        if let Some(r) = r {
-            unsafe { crate::mirror::sync_container_size(arg) };
-            return r;
-        }
-    }
-    let target = unsafe { crate::object::clone_object(callable) };
-    let arg_obj = if arg.is_null() {
-        Object::None
+    let arg = if arg.is_null() {
+        crate::singletons::none_ptr()
     } else {
-        unsafe { crate::object::clone_object(arg) }
+        arg
     };
-    let result = invoke_callable(target, vec![arg_obj], Vec::new());
-    unsafe { crate::mirror::sync_container_size(arg) };
-    result
+    unsafe { crate::vectorcall::PyObject_Vectorcall(callable, &arg, 1, ptr::null_mut()) }
 }
 
 /// `PyObject_CallTwoArgs(callable, a, b)` — convenience for the
@@ -1080,18 +1661,14 @@ pub unsafe extern "C" fn PyObject_CallTwoArgs(
     if callable.is_null() {
         return ptr::null_mut();
     }
-    let target = unsafe { crate::object::clone_object(callable) };
-    let arg_a = if a.is_null() {
-        Object::None
-    } else {
-        unsafe { crate::object::clone_object(a) }
-    };
-    let arg_b = if b.is_null() {
-        Object::None
-    } else {
-        unsafe { crate::object::clone_object(b) }
-    };
-    invoke_callable(target, vec![arg_a, arg_b], Vec::new())
+    let args = [a, b].map(|p| {
+        if p.is_null() {
+            crate::singletons::none_ptr()
+        } else {
+            p
+        }
+    });
+    unsafe { crate::vectorcall::PyObject_Vectorcall(callable, args.as_ptr(), 2, ptr::null_mut()) }
 }
 
 fn key_string(o: &Object) -> String {
@@ -1101,10 +1678,10 @@ fn key_string(o: &Object) -> String {
     }
 }
 
-fn invoke_callable(
+pub(crate) fn invoke_callable(
     target: Object,
-    args: Vec<Object>,
-    kwargs: Vec<(String, Object)>,
+    args: &[Object],
+    kwargs: &[(String, Object)],
 ) -> *mut PyObject {
     let result: Result<Object, RuntimeError> = match target {
         // A WeavePy builtin (incl. a foreign C function bridged through
@@ -1125,19 +1702,20 @@ fn invoke_callable(
         // way to reach it.
         Object::Builtin(bf) => {
             let routed = crate::interp::with_interp_mut(|interp| {
-                interp.call_object(Object::Builtin(bf.clone()), &args, &kwargs)
+                interp.call_object(Object::Builtin(bf.clone()), args, kwargs)
             });
             match routed {
                 Some(r) => r,
-                None => invoke_builtin(&bf, &args, &kwargs),
+                None => invoke_builtin(&bf, args, kwargs),
             }
         }
-        Object::Type(_) | Object::Function(_) | Object::BoundMethod(_) => {
+        // (An instance is one of a class of Python's, whose `__call__` the
+        // VM knows how to find: an extension type's went to its slot.)
+        Object::Type(_) | Object::Function(_) | Object::BoundMethod(_) | Object::Instance(_) => {
             // For non-Builtin callables we need the VM to do the
             // dispatch (locals, frame setup, etc.).
-            let r = crate::interp::with_interp_mut(|interp| {
-                interp.call_object(target.clone(), &args, &kwargs)
-            });
+            let r =
+                crate::interp::with_interp_mut(|interp| interp.call_object(target, args, kwargs));
             match r {
                 Some(r) => r,
                 None => Err(weavepy_vm::error::runtime_error(
@@ -1153,7 +1731,7 @@ fn invoke_callable(
             if let Some(call) = attr_lookup(&other, "__call__") {
                 invoke_callable_inner(call, args, kwargs)
             } else {
-                if std::env::var_os("WEAVEPY_TRACE_NOTCALL").is_some() {
+                if env_flag!("WEAVEPY_TRACE_NOTCALL") {
                     eprintln!(
                         "[NOTCALL] capi invoke_callable {} nargs={}\n{}",
                         type_name(&other),
@@ -1168,12 +1746,18 @@ fn invoke_callable(
             }
         }
     };
+    hand_result(result)
+}
+
+/// What C gets of a call into the VM: the result, or null with the
+/// exception set.
+pub(crate) fn hand_result(result: Result<Object, RuntimeError>) -> *mut PyObject {
     // The call may have mutated a C-resident bytearray through the VM
     // (aiohttp's parser: `self._buf.extend(...)` then macro-reads the
     // buffer); re-publish the struct fields before C code resumes.
     crate::mirror::sync_bytearray_boxes();
     match result {
-        Ok(v) => crate::object::into_owned(v),
+        Ok(v) => crate::constants::result_out(v),
         Err(err) => {
             install_runtime_error(err);
             ptr::null_mut()
@@ -1183,15 +1767,14 @@ fn invoke_callable(
 
 fn invoke_callable_inner(
     target: Object,
-    args: Vec<Object>,
-    kwargs: Vec<(String, Object)>,
+    args: &[Object],
+    kwargs: &[(String, Object)],
 ) -> Result<Object, RuntimeError> {
     match target {
-        Object::Builtin(bf) => invoke_builtin(&bf, &args, &kwargs),
+        Object::Builtin(bf) => invoke_builtin(&bf, args, kwargs),
         _ => {
-            let r = crate::interp::with_interp_mut(|interp| {
-                interp.call_object(target.clone(), &args, &kwargs)
-            });
+            let r =
+                crate::interp::with_interp_mut(|interp| interp.call_object(target, args, kwargs));
             r.unwrap_or_else(|| Err(weavepy_vm::error::runtime_error("no active interpreter")))
         }
     }
@@ -1232,6 +1815,20 @@ fn install_runtime_error(err: RuntimeError) {
 pub unsafe extern "C" fn PyObject_IsTrue(o: *mut PyObject) -> c_int {
     if o.is_null() {
         return -1;
+    }
+    if std::ptr::eq(o, crate::singletons::true_ptr()) {
+        return 1;
+    }
+    if std::ptr::eq(o, crate::singletons::false_ptr())
+        || std::ptr::eq(o, crate::singletons::none_ptr())
+    {
+        return 0;
+    }
+    if let Some(n) = unsafe { builtin_len(o) } {
+        return c_int::from(n != 0);
+    }
+    if let Some(r) = unsafe { crate::own_slots::truth(o) } {
+        return r;
     }
     let obj = unsafe { crate::object::clone_object(o) };
     // RFC 0046 (wave 4): a *foreign* object (a numpy scalar such as
@@ -1301,7 +1898,18 @@ unsafe fn type_has_nb_bool(o: *mut PyObject) -> bool {
         return false;
     }
     let nb = unsafe { (*ty).tp_as_number };
-    !nb.is_null() && !unsafe { (*nb).nb_bool }.is_null()
+    !nb.is_null() && !unsafe { types_own((*nb).nb_bool) }.is_null()
+}
+
+/// `slot` of an extension's type, or null for one that it took from a
+/// built-in type's struct (`tp_as_number = PyFloat_Type.tp_as_number`): that
+/// asks the function that is asking here (see
+/// [`crate::types::is_builtin_slot`]).
+fn types_own(slot: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
+    if !slot.is_null() && crate::types::is_builtin_slot(slot as usize) {
+        return ptr::null_mut();
+    }
+    slot
 }
 
 /// CPython-faithful truthiness for a *foreign* extension object
@@ -1319,7 +1927,7 @@ unsafe fn foreign_is_true(o: *mut PyObject) -> c_int {
     // `nb_bool` (inquiry): `int (*)(PyObject*)` returning 1 / 0 / -1.
     let nb = unsafe { (*ty).tp_as_number };
     if !nb.is_null() {
-        let slot = unsafe { (*nb).nb_bool };
+        let slot = types_own(unsafe { (*nb).nb_bool });
         if !slot.is_null() {
             let f: unsafe extern "C" fn(*mut PyObject) -> c_int =
                 unsafe { std::mem::transmute(slot) };
@@ -1330,7 +1938,7 @@ unsafe fn foreign_is_true(o: *mut PyObject) -> c_int {
     // truthy iff non-zero, propagating a negative (error) result.
     let mp = unsafe { (*ty).tp_as_mapping };
     if !mp.is_null() {
-        let slot = unsafe { (*mp).mp_length };
+        let slot = types_own(unsafe { (*mp).mp_length });
         if !slot.is_null() {
             return len_to_truth(unsafe {
                 let f: unsafe extern "C" fn(*mut PyObject) -> PySsizeT = std::mem::transmute(slot);
@@ -1340,7 +1948,7 @@ unsafe fn foreign_is_true(o: *mut PyObject) -> c_int {
     }
     let sq = unsafe { (*ty).tp_as_sequence };
     if !sq.is_null() {
-        let slot = unsafe { (*sq).sq_length };
+        let slot = types_own(unsafe { (*sq).sq_length });
         if !slot.is_null() {
             return len_to_truth(unsafe {
                 let f: unsafe extern "C" fn(*mut PyObject) -> PySsizeT = std::mem::transmute(slot);
@@ -1348,7 +1956,43 @@ unsafe fn foreign_is_true(o: *mut PyObject) -> c_int {
             });
         }
     }
-    1
+    // (`float`'s and `complex`'s `nb_bool`, which the type took over.)
+    unsafe { crate::foreign::number_at(o) }.map_or(1, |n| c_int::from(n.is_truthy()))
+}
+
+/// The operands `a` and `b` as the slot of `float` or `complex` sees them
+/// that at least one of them has by inheritance, being an object that an
+/// extension allocated: the numbers in their structs. `None` if there is no
+/// such one, or if one of them isn't a number. `slot` reads the slot from a
+/// type.
+///
+/// # Safety
+/// `a` and `b` must be live.
+pub(crate) unsafe fn inherited_numbers(
+    a: *mut PyObject,
+    b: *mut PyObject,
+    slot: impl Fn(&crate::layout::PyTypeObjectFull) -> *mut std::ffi::c_void,
+) -> Option<(Object, Object)> {
+    let mut any = false;
+    let mut value = |p: *mut PyObject| -> Option<Object> {
+        let o = unsafe { crate::object::clone_object(p) };
+        if !matches!(o, Object::Foreign(_)) {
+            use Object as O;
+            let number = |o: &O| {
+                matches!(
+                    o,
+                    O::Int(_) | O::Long(_) | O::Bool(_) | O::Float(_) | O::Complex(_)
+                )
+            };
+            return (number(&o) || o.native_value().as_ref().is_some_and(number)).then_some(o);
+        }
+        let n = unsafe { crate::foreign::number_at(p) }?;
+        let ty = unsafe { &*(*p).ob_type.cast::<crate::layout::PyTypeObjectFull>() };
+        any |= types_own(slot(ty)).is_null();
+        Some(n)
+    };
+    let both = (value(a)?, value(b)?);
+    any.then_some(both)
 }
 
 /// CPython-faithful `int()` for a *foreign* extension object (numpy
@@ -1369,7 +2013,7 @@ unsafe fn foreign_as_int(o: *mut PyObject) -> *mut PyObject {
     if nb.is_null() {
         return ptr::null_mut();
     }
-    for slot in [unsafe { (*nb).nb_int }, unsafe { (*nb).nb_index }] {
+    for slot in unsafe { [(*nb).nb_int, (*nb).nb_index] }.map(types_own) {
         if !slot.is_null() {
             let f: unsafe extern "C" fn(*mut PyObject) -> *mut PyObject =
                 unsafe { std::mem::transmute(slot) };
@@ -1400,7 +2044,7 @@ unsafe fn foreign_nb_index(o: *mut PyObject) -> *mut PyObject {
     if nb.is_null() {
         return ptr::null_mut();
     }
-    let slot = unsafe { (*nb).nb_index };
+    let slot = types_own(unsafe { (*nb).nb_index });
     if slot.is_null() {
         return ptr::null_mut();
     }
@@ -1430,7 +2074,7 @@ pub(crate) unsafe fn foreign_nb_float(o: *mut PyObject) -> *mut PyObject {
     if nb.is_null() {
         return ptr::null_mut();
     }
-    let slot = unsafe { (*nb).nb_float };
+    let slot = types_own(unsafe { (*nb).nb_float });
     if slot.is_null() {
         return ptr::null_mut();
     }
@@ -1479,14 +2123,14 @@ unsafe fn foreign_unary(o: *mut PyObject, which: UnarySlot) -> *mut PyObject {
     if nb.is_null() {
         return ptr::null_mut();
     }
-    let slot = unsafe {
+    let slot = types_own(unsafe {
         match which {
             UnarySlot::Negative => (*nb).nb_negative,
             UnarySlot::Positive => (*nb).nb_positive,
             UnarySlot::Absolute => (*nb).nb_absolute,
             UnarySlot::Invert => (*nb).nb_invert,
         }
-    };
+    });
     if slot.is_null() {
         return ptr::null_mut();
     }
@@ -1620,6 +2264,60 @@ pub(crate) unsafe fn richcompare_via_vm(
     })
 }
 
+/// `a == b` or `a != b` where neither has more to say than whether they are
+/// the same object: `None` and instances of classes that leave it to `object`,
+/// against one another and against numbers and strings.
+///
+/// # Safety
+/// `a` and `b` must be live, non-null `PyObject*`.
+#[inline]
+unsafe fn compares_by_identity(a: *mut PyObject, b: *mut PyObject, op: c_int) -> Option<bool> {
+    if !matches!(op, 2 | 3) {
+        return None;
+    }
+    let none = crate::singletons::none_ptr();
+    let quiet = |p: *mut PyObject| {
+        p == none
+            || matches!(unsafe { crate::peek::instance_of(p) }, Some(Object::Instance(inst))
+                if weavepy_vm::object::compares_by_identity(inst))
+    };
+    let plain = |p: *mut PyObject| {
+        let ty = unsafe { (*p).ob_type };
+        crate::types::is_flat_scalar(ty) || ptr::eq(ty, crate::types::PyUnicode_Type.as_ptr())
+    };
+    let settled = if quiet(a) {
+        a == b || quiet(b) || plain(b)
+    } else {
+        plain(a) && quiet(b)
+    };
+    settled.then_some((a == b) == (op == 2))
+}
+
+/// `a op b` of two of the VM's own objects, where the answer runs no code
+/// (see `Interpreter::compare_quiet`).
+///
+/// # Safety
+/// `a` and `b` must be live, non-null `PyObject*`.
+unsafe fn compare_quietly(a: *mut PyObject, b: *mut PyObject, op: c_int) -> Option<bool> {
+    if let Some(same) = unsafe { compares_by_identity(a, b, op) } {
+        return Some(same);
+    }
+    let ours = |p: *mut PyObject| {
+        let shared = unsafe { crate::direct::is(p) };
+        shared
+            || crate::object::is_weavepy_owned(p)
+                && crate::types::known_flags(unsafe { (*p).ob_type }) & crate::types::tyflag::INLINE
+                    == 0
+    };
+    if !ours(a) || !ours(b) {
+        return None;
+    }
+    let kind = weavepy_compiler::CompareKind::from_arg(op as u32)?;
+    let oa = unsafe { crate::peek::Arg::new(a) };
+    let ob = unsafe { crate::peek::Arg::new(b) };
+    weavepy_vm::Interpreter::compare_quiet(&oa, &ob, kind)
+}
+
 /// Slot-semantics variant of [`richcompare_via_vm`] backing the
 /// synthesized `tp_richcompare` bridge: dispatch only `a`'s own dunder for
 /// `op` (CPython's `slot_tp_richcompare`), returning `NotImplemented` when
@@ -1655,10 +2353,18 @@ pub unsafe extern "C" fn PyObject_RichCompare(
     op: c_int,
 ) -> *mut PyObject {
     if a.is_null() || b.is_null() {
-        crate::errors::set_type_error("bad argument to internal function");
+        unsafe { crate::errors::PyErr_BadInternalCall() };
         return ptr::null_mut();
     }
-    if std::env::var_os("WEAVEPY_CMP_BT").is_some() {
+    if let Some(r) = unsafe { crate::scalars::compare(a, b, op) } {
+        // (Immortal.)
+        return if r {
+            crate::singletons::true_ptr()
+        } else {
+            crate::singletons::false_ptr()
+        };
+    }
+    if env_flag!("WEAVEPY_CMP_BT") {
         let oa = unsafe { crate::object::clone_object(a) };
         let ob = unsafe { crate::object::clone_object(b) };
         let na = type_name(&oa);
@@ -1672,6 +2378,25 @@ pub unsafe extern "C" fn PyObject_RichCompare(
                 std::backtrace::Backtrace::force_capture()
             );
         }
+    }
+    if crate::types::is_list_or_tuple(unsafe { (*a).ob_type }) {
+        if let Some(r) = unsafe { crate::scalars::compare_tuples(a, b, op, 4) } {
+            return if r {
+                crate::singletons::true_ptr()
+            } else {
+                crate::singletons::false_ptr()
+            };
+        }
+        if let Some(r) = unsafe { crate::seqs::compare(a, b, op) } {
+            return r;
+        }
+    }
+    if let Some(r) = unsafe { compare_quietly(a, b, op) } {
+        return if r {
+            crate::singletons::true_ptr()
+        } else {
+            crate::singletons::false_ptr()
+        };
     }
     let _wpg = WpDepthGuard::enter("PyObject_RichCompare", a, b);
     // RFC 0047 (wave 5): CPython's `do_richcompare` dispatches through the
@@ -1711,7 +2436,7 @@ pub unsafe extern "C" fn PyObject_RichCompare(
             5 => ">=",
             _ => "compare",
         };
-        if std::env::var_os("WEAVEPY_CMP_BT").is_some() {
+        if env_flag!("WEAVEPY_CMP_BT") {
             eprintln!(
                 "[CMP_BT] '{}' between '{}' and '{}'\n{:?}",
                 sym,
@@ -1991,10 +2716,37 @@ pub unsafe extern "C" fn PyObject_RichCompareBool(
             return 0;
         }
     }
+    if let Some(r) = unsafe { crate::scalars::compare(a, b, op) } {
+        return c_int::from(r);
+    }
+    if crate::types::is_list_or_tuple(unsafe { (*a).ob_type }) {
+        if let Some(r) = unsafe { crate::scalars::compare_tuples(a, b, op, 4) } {
+            return c_int::from(r);
+        }
+        if let Some(r) = unsafe { crate::seqs::compare(a, b, op) } {
+            return unsafe { truth_of_new(r) };
+        }
+    }
+    if let Some(r) = unsafe { compare_quietly(a, b, op) } {
+        return c_int::from(r);
+    }
     let _wpg = WpDepthGuard::enter("PyObject_RichCompareBool", a, b);
+    // (An extension's object: its type's function answers, and needs no
+    // values.)
+    let inline = |p: *mut PyObject| {
+        crate::types::known_flags(unsafe { (*p).ob_type }) & crate::types::tyflag::INLINE != 0
+    };
+    let asked = inline(a) || inline(b);
+    if asked {
+        let r = unsafe { richcompare_via_slot(a, b, op) };
+        if r != crate::singletons::not_implemented_ptr() {
+            return unsafe { truth_of_new(r) };
+        }
+        unsafe { crate::object::Py_DecRef(r) };
+    }
     let oa = unsafe { crate::object::clone_object(a) };
     let ob = unsafe { crate::object::clone_object(b) };
-    let _cmp_trace = std::env::var_os("WEAVEPY_TRACE_CMP").is_some();
+    let _cmp_trace = env_flag!("WEAVEPY_TRACE_CMP");
     if _cmp_trace {
         eprintln!(
             "[CMP] op={} a={:?}<{}> b={:?}<{}> a_id=0x{:x} b_id=0x{:x}",
@@ -2007,7 +2759,7 @@ pub unsafe extern "C" fn PyObject_RichCompareBool(
             b as usize,
         );
     }
-    if std::env::var_os("WEAVEPY_CMP_BT").is_some() {
+    if env_flag!("WEAVEPY_CMP_BT") {
         let na = type_name(&oa);
         let nb = type_name(&ob);
         if (na == "NoneType" || nb == "NoneType") && (na != nb) {
@@ -2050,23 +2802,15 @@ pub unsafe extern "C" fn PyObject_RichCompareBool(
     // this with `Py_EQ`) returned all-`False` for object-dtype Period arrays.
     // Inlined (rather than delegating to `PyObject_RichCompare`) so the
     // no-interpreter fallback below cannot recurse back into this function.
-    let slot_r = unsafe { richcompare_via_slot(a, b, op) };
-    if slot_r.is_null() {
-        return -1;
-    }
-    if slot_r != crate::singletons::not_implemented_ptr() {
-        let truth = unsafe { PyObject_IsTrue(slot_r) };
-        unsafe { crate::object::Py_DecRef(slot_r) };
-        return truth;
-    }
-    unsafe { crate::object::Py_DecRef(slot_r) };
-    if let Some(r) = unsafe { richcompare_via_vm(a, b, op) } {
-        if r.is_null() {
-            return -1;
+    if !asked {
+        let slot_r = unsafe { richcompare_via_slot(a, b, op) };
+        if slot_r != crate::singletons::not_implemented_ptr() {
+            return unsafe { truth_of_new(slot_r) };
         }
-        let truth = unsafe { PyObject_IsTrue(r) };
-        unsafe { crate::object::Py_DecRef(r) };
-        return truth;
+        unsafe { crate::object::Py_DecRef(slot_r) };
+    }
+    if let Some(r) = unsafe { richcompare_via_vm(a, b, op) } {
+        return unsafe { truth_of_new(r) };
     }
     // No `tp_richcompare` slot and no active interpreter (very early init):
     // last-resort structural equality for `==`/`!=`, matching CPython's
@@ -2077,6 +2821,16 @@ pub unsafe extern "C" fn PyObject_RichCompareBool(
         3 => i32::from(!oa.eq_value(&ob)),
         _ => -1,
     }
+}
+
+/// Whether `r`, a new reference that goes with this, is true: -1 for null.
+unsafe fn truth_of_new(r: *mut PyObject) -> c_int {
+    if r.is_null() {
+        return -1;
+    }
+    let truth = unsafe { PyObject_IsTrue(r) };
+    unsafe { crate::object::Py_DecRef(r) };
+    truth
 }
 
 fn compare_objects(a: &Object, b: &Object) -> Option<std::cmp::Ordering> {
@@ -2098,13 +2852,54 @@ fn compare_objects(a: &Object, b: &Object) -> Option<std::cmp::Ordering> {
     }
 }
 
+/// The hash of `None`, `True`, or `False`, if `o` is one.
+#[inline]
+unsafe fn hash_of_constant(o: *mut PyObject) -> Option<PyHashT> {
+    use std::sync::OnceLock;
+    static OF_NONE: OnceLock<i64> = OnceLock::new();
+    if std::ptr::eq(o, crate::singletons::true_ptr()) {
+        return Some(1);
+    }
+    if std::ptr::eq(o, crate::singletons::false_ptr()) {
+        return Some(0);
+    }
+    std::ptr::eq(o, crate::singletons::none_ptr()).then(|| {
+        *OF_NONE.get_or_init(|| weavepy_vm::object::key_hash(&Object::None).unwrap_or(0)) as PyHashT
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_Hash(o: *mut PyObject) -> PyHashT {
     if o.is_null() {
         return -1;
     }
+    if unsafe { crate::direct::is(o) } {
+        if let Some(h) = unsafe { crate::direct::known_hash(o) } {
+            return h;
+        }
+    }
+    // (A string's, an integer's: no call can come of it.)
+    if let Some(v) = unsafe { crate::peek::value_of(o) } {
+        if crate::peek::plain_key(&v) {
+            let h = weavepy_vm::object::key_hash(&v).unwrap_or(-2) as PyHashT;
+            if matches!(*v, Object::Str(_)) {
+                // (Compiled code reads a string's from the object.)
+                unsafe { (*o.cast::<crate::layout::PyASCIIObject>()).hash = h };
+            }
+            return h;
+        }
+    }
+    if let Some(h) = unsafe { hash_of_constant(o) } {
+        return h;
+    }
+    if let Some(h) = unsafe { crate::ckeys::hash(o) } {
+        return h.map_or(-1, |h| h as PyHashT);
+    }
     let _wpg = WpDepthGuard::enter("PyObject_Hash", o, ptr::null_mut());
-    let obj = unsafe { crate::object::clone_object(o) };
+    let obj = unsafe { crate::peek::Arg::new(o) };
+    if let Some(h) = weavepy_vm::object::quiet_hash(&obj) {
+        return h as PyHashT;
+    }
     // RFC 0047 (wave 5): route through the VM's `do_hash_call` (the same
     // path the `hash()` builtin uses) so a value hashed from inside a C
     // extension matches the VM's CPython-faithful hash bit-for-bit. Cython's
@@ -2131,7 +2926,7 @@ pub unsafe extern "C" fn PyObject_Hash(o: *mut PyObject) -> PyHashT {
     // hash so callers still get a stable, non-error value.
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    DictKey(obj).hash(&mut hasher);
+    DictKey(obj.take()).hash(&mut hasher);
     let h = hasher.finish() as PyHashT;
     if h == -1 {
         -2
@@ -2159,8 +2954,27 @@ pub unsafe extern "C" fn PyObject_IsInstance(o: *mut PyObject, cls: *mut PyObjec
     if o.is_null() || cls.is_null() {
         return 0;
     }
+    if let Some(answer) = unsafe { instance_by_type((*o).ob_type, cls) } {
+        return c_int::from(answer);
+    }
+    if !crate::object::is_weavepy_owned(o) && !is_class(o) {
+        // (An extension's own object, whose class is that of its type.)
+        if let Some(of) = unsafe { crate::types::bridge_ref((*o).ob_type) } {
+            if let Some(answer) = unsafe { instance_by_classes(of, cls) } {
+                return c_int::from(answer);
+            }
+        }
+    }
     let ob = unsafe { crate::object::clone_object(o) };
     let classinfo = unsafe { crate::object::clone_object(cls) };
+    if let (Object::Instance(inst), Object::Type(cls)) = (&ob, &classinfo) {
+        if let Some(answer) = weavepy_vm::instance_by_class(&inst.cls(), cls, false) {
+            return c_int::from(answer);
+        }
+    }
+    if let Some(answer) = weavepy_vm::isinstance_quick(&ob, &classinfo) {
+        return c_int::from(answer);
+    }
     // Route through the interpreter's full `isinstance()` protocol so ABCMeta
     // virtual subclasses (`numbers.Number`, `collections.abc`, pandas'
     // `ABCSeries`/`ABCIndex`), tuples of classinfos and PEP 604 unions all
@@ -2206,7 +3020,7 @@ fn isinstance_structural(ob: &Object, classinfo: &Object) -> c_int {
         Object::Instance(inst) => Some(inst.cls()),
         Object::Type(_) => Some(weavepy_vm::builtin_types::builtin_types().type_.clone()),
         _ => weavepy_vm::builtin_types::builtin_types()
-            .by_name(type_name(ob))
+            .by_name(&type_name(ob))
             .clone(),
     };
     actual.map_or(0, |a| i32::from(a.is_subclass_of(class)))
@@ -2241,16 +3055,194 @@ pub unsafe extern "C" fn PyObject_IsSubclass(o: *mut PyObject, cls: *mut PyObjec
     }
 }
 
+/// The length of a `list`, `tuple`, `dict` or `str` of ours that says so
+/// itself, whatever its length.
+#[inline]
+unsafe fn builtin_len(o: *mut PyObject) -> Option<usize> {
+    let ty = unsafe { (*o).ob_type };
+    if std::ptr::eq(ty, crate::types::PyList_Type.as_ptr()) {
+        return unsafe { crate::mirror::list_len_now(o) };
+    }
+    if std::ptr::eq(ty, crate::types::PyTuple_Type.as_ptr()) {
+        return Some(
+            unsafe { (*(o as *const crate::layout::PyVarObject)).ob_size }.max(0) as usize,
+        );
+    }
+    if std::ptr::eq(ty, crate::types::PyUnicode_Type.as_ptr()) {
+        return unsafe { crate::mirror::unicode_len(o) };
+    }
+    if std::ptr::eq(ty, crate::types::PyDict_Type.as_ptr()) && crate::object::is_weavepy_owned(o) {
+        if let Object::Dict(rc) = unsafe { &(*crate::mirror::prefix_of(o)).obj } {
+            // SAFETY: nothing runs before the length is read.
+            return match unsafe { rc.peek() } {
+                Some(table) => Some(table.len()),
+                None => Some(rc.try_borrow().ok()?.len()),
+            };
+        }
+    }
+    None
+}
+
+/// Item `i`, counted from the end if negative, of a `list` or `tuple` of
+/// ours, as a borrowed reference: the pointer in its slot. `None` if there's
+/// no such item, and where the VM has to be asked.
+#[inline]
+unsafe fn builtin_item(o: *mut PyObject, i: PySsizeT) -> Option<*mut PyObject> {
+    let at = |n: usize| {
+        let i = if i < 0 { i + n as PySsizeT } else { i };
+        (i >= 0 && (i as usize) < n).then_some(i as usize)
+    };
+    let ty = unsafe { (*o).ob_type };
+    if std::ptr::eq(ty, crate::types::PyTuple_Type.as_ptr()) {
+        let n = unsafe { (*(o as *const crate::layout::PyVarObject)).ob_size }.max(0) as usize;
+        let slots = unsafe { ptr::addr_of!((*(o as *const crate::layout::PyTupleObject)).ob_item) };
+        let item = unsafe { *(slots as *const *mut PyObject).add(at(n)?) };
+        return (!item.is_null()).then_some(item);
+    }
+    if !std::ptr::eq(ty, crate::types::PyList_Type.as_ptr()) {
+        return None;
+    }
+    unsafe { crate::mirror::list_at(o, i) }
+}
+
+/// Whether `o` is an exact `dict`.
+#[inline]
+unsafe fn is_plain_dict(o: *mut PyObject) -> bool {
+    std::ptr::eq(unsafe { (*o).ob_type }, crate::types::PyDict_Type.as_ptr())
+        && crate::object::is_weavepy_owned(o)
+}
+
+/// The value of `key`, an exact `int` of ours that fits.
+#[inline]
+unsafe fn small_index(key: *mut PyObject) -> Option<PySsizeT> {
+    if !std::ptr::eq(
+        unsafe { (*key).ob_type },
+        crate::types::PyLong_Type.as_ptr(),
+    ) {
+        return None;
+    }
+    match unsafe { crate::object::clone_object(key) } {
+        Object::Int(i) => Some(i as PySsizeT),
+        _ => None,
+    }
+}
+
+/// `o[i] = v` for a `list` of ours that has such an item: false, with
+/// nothing done, for anything else.
+unsafe fn store_builtin_item(o: *mut PyObject, i: PySsizeT, v: *mut PyObject) -> bool {
+    let Some(n) = (unsafe { crate::mirror::list_len_now(o) }) else {
+        return false;
+    };
+    let i = if i < 0 { i + n as PySsizeT } else { i };
+    if i < 0 || i as usize >= n {
+        return false;
+    }
+    // (The list takes the reference.)
+    unsafe {
+        crate::object::Py_IncRef(v);
+        if crate::mirror::list_store(o, i, v) {
+            return true;
+        }
+        crate::object::Py_DecRef(v);
+    }
+    false
+}
+
+/// Whether an object of the class `of` is an instance of `cls`, a class or a
+/// tuple of them, where the classes settle it (see
+/// [`weavepy_vm::instance_by_class`]).
+unsafe fn instance_by_classes(
+    of: &weavepy_vm::types::TypeObject,
+    cls: *mut PyObject,
+) -> Option<bool> {
+    if std::ptr::eq(
+        unsafe { (*cls).ob_type },
+        crate::types::PyTuple_Type.as_ptr(),
+    ) {
+        let n = unsafe { (*(cls as *const crate::layout::PyVarObject)).ob_size };
+        for i in 0..n {
+            if unsafe { instance_by_classes(of, builtin_item(cls, i)?) }? {
+                return Some(true);
+            }
+        }
+        return Some(false);
+    }
+    if !is_class(cls) {
+        return None;
+    }
+    let cls = unsafe { crate::types::bridge_ref(cls as *mut _) }?;
+    weavepy_vm::instance_by_class(of, cls, false)
+}
+
+/// Whether an object of type `ty` is an instance of `cls`, or of one of the
+/// classes in the tuple `cls`, where that takes no more than the types:
+/// `None` where a metaclass, `__class__` or the VM's own classes have a say.
+unsafe fn instance_by_type(
+    ty: *mut crate::types::PyTypeObject,
+    cls: *mut PyObject,
+) -> Option<bool> {
+    if ty as *mut PyObject == cls {
+        return Some(true);
+    }
+    let is = |a: *mut crate::types::PyTypeObject, b: &crate::types::StaticType| {
+        std::ptr::eq(a, b.as_ptr())
+    };
+    let builtin = is(ty, &crate::types::PyList_Type)
+        || is(ty, &crate::types::PyTuple_Type)
+        || is(ty, &crate::types::PyDict_Type)
+        || is(ty, &crate::types::PyLong_Type)
+        || is(ty, &crate::types::PyFloat_Type)
+        || is(ty, &crate::types::PyUnicode_Type)
+        || is(ty, &crate::types::PyBytes_Type);
+    if !builtin {
+        return None;
+    }
+    let kind = unsafe { (*cls).ob_type };
+    if is(kind, &crate::types::PyTuple_Type) {
+        let n = unsafe { (*(cls as *const crate::layout::PyVarObject)).ob_size };
+        for i in 0..n {
+            if unsafe { instance_by_type(ty, builtin_item(cls, i)?) }? {
+                return Some(true);
+            }
+        }
+        return Some(false);
+    }
+    if !is(kind, &crate::types::PyType_Type) {
+        // (A class with a metaclass, pydantic's models': unless that has a
+        // check of its own.)
+        let of = unsafe { crate::types::bridge_ref(ty) }?;
+        let cls = unsafe { crate::types::bridge_ref(cls as *mut _) }?;
+        return weavepy_vm::instance_by_class(of, cls, true);
+    }
+    // (Every base of theirs is `object`.)
+    Some(is(
+        cls as *mut crate::types::PyTypeObject,
+        &crate::types::PyBaseObject_Type,
+    ))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_Length(o: *mut PyObject) -> PySsizeT {
     if o.is_null() {
         return -1;
     }
+    if let Some(n) = unsafe { builtin_len(o) } {
+        return n as PySsizeT;
+    }
+    if let Some(n) = unsafe { crate::mirror::unicode_len(o) } {
+        return n as PySsizeT;
+    }
+    if let Some(n) = unsafe { crate::own_slots::length(o) } {
+        return n;
+    }
+    if let Some(n) = unsafe { crate::leaves::length(o) } {
+        return n;
+    }
     let obj = unsafe { crate::object::clone_object(o) };
     if let Some(n) = sequence_len(&obj) {
         return n;
     }
-    if std::env::var_os("WEAVEPY_LEN_DBG").is_some() {
+    if env_flag!("WEAVEPY_LEN_DBG") {
         eprintln!(
             "[LEN_DBG] PyObject_Length o={:p} obj_variant={} weavepy_owned={} mirror={}",
             o,
@@ -2322,7 +3314,7 @@ unsafe fn foreign_len(o: *mut PyObject) -> Option<PySsizeT> {
     }
     let seq = unsafe { (*ty).tp_as_sequence };
     if !seq.is_null() {
-        let slot = unsafe { (*seq).sq_length };
+        let slot = types_own(unsafe { (*seq).sq_length });
         if !slot.is_null() {
             let f: LenFunc = unsafe { std::mem::transmute(slot) };
             return Some(unsafe { f(o) });
@@ -2330,7 +3322,7 @@ unsafe fn foreign_len(o: *mut PyObject) -> Option<PySsizeT> {
     }
     let map = unsafe { (*ty).tp_as_mapping };
     if !map.is_null() {
-        let slot = unsafe { (*map).mp_length };
+        let slot = types_own(unsafe { (*map).mp_length });
         if !slot.is_null() {
             let f: LenFunc = unsafe { std::mem::transmute(slot) };
             return Some(unsafe { f(o) });
@@ -2357,14 +3349,41 @@ fn sequence_len(o: &Object) -> Option<PySsizeT> {
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_GetItem(o: *mut PyObject, key: *mut PyObject) -> *mut PyObject {
     if o.is_null() || key.is_null() {
-        crate::errors::set_type_error("bad argument to internal function");
+        unsafe { crate::errors::PyErr_BadInternalCall() };
         return ptr::null_mut();
+    }
+    if let Some(i) = unsafe { small_index(key) } {
+        if let Some(item) = unsafe { builtin_item(o, i) } {
+            unsafe { crate::object::Py_IncRef(item) };
+            return item;
+        }
+    }
+    if unsafe { is_plain_dict(o) } {
+        let Some(value) = (unsafe { crate::containers::dict_item_as::<true>(o, key) }) else {
+            return ptr::null_mut();
+        };
+        if value.is_null() {
+            crate::errors::set_key_error(unsafe { crate::object::clone_object(key) });
+        }
+        return value;
+    }
+    if let Some(Object::Instance(inst)) = unsafe { crate::peek::instance_of(o) } {
+        if weavepy_vm::Interpreter::subscripts_as_dict(inst).is_some() {
+            // (A key that isn't there may be `__missing__`'s to answer.)
+            match unsafe { crate::containers::dict_item_as::<true>(o, key) } {
+                Some(value) if value.is_null() => {}
+                found => return found.unwrap_or(ptr::null_mut()),
+            }
+        }
     }
     // RFC 0069 WS5 — subscript dispatch recurses through extension
     // `mp_subscript`/`sq_item` chains (numpy's sequence discovery)
     // that never charge `Py_EnterRecursiveCall`.
     if c_stack_exhausted(" while subscripting an object") {
         return ptr::null_mut();
+    }
+    if let Some(item) = unsafe { crate::own_slots::get_item(o, key) } {
+        return item;
     }
     let obj = unsafe { crate::object::clone_object(o) };
     let k = unsafe { crate::object::clone_object(key) };
@@ -2445,6 +3464,26 @@ pub unsafe extern "C" fn PyObject_SetItem(
     if o.is_null() || key.is_null() {
         return -1;
     }
+    if !v.is_null() {
+        if let Some(i) = unsafe { small_index(key) } {
+            if unsafe { store_builtin_item(o, i, v) } {
+                return 0;
+            }
+        }
+        if unsafe { is_plain_dict(o) } {
+            return unsafe { crate::containers::PyDict_SetItem(o, key, v) };
+        }
+    }
+    if !v.is_null() {
+        if let Some(r) = unsafe { crate::own_slots::set_item(o, key, v) } {
+            return r;
+        }
+        if let Some(Object::Instance(inst)) = unsafe { crate::peek::instance_of(o) } {
+            if weavepy_vm::Interpreter::stores_as_dict(inst).is_some() {
+                return unsafe { crate::containers::PyDict_SetItem(o, key, v) };
+            }
+        }
+    }
     let obj = unsafe { crate::object::clone_object(o) };
     let k = unsafe { crate::object::clone_object(key) };
     let val = if v.is_null() {
@@ -2498,7 +3537,7 @@ pub unsafe extern "C" fn PyObject_SetItem(
                     unsafe { crate::mirror::sync_list_ob_item(o) };
                     0
                 } else {
-                    crate::errors::set_value_error("list assignment index out of range");
+                    crate::errors::set_index_error("list assignment index out of range");
                     -1
                 }
             }
@@ -2517,8 +3556,13 @@ pub unsafe extern "C" fn PyObject_SetItem(
 #[no_mangle]
 pub unsafe extern "C" fn PyObject_DelItem(o: *mut PyObject, key: *mut PyObject) -> c_int {
     if o.is_null() || key.is_null() {
-        crate::errors::set_type_error("bad argument to internal function");
+        unsafe { crate::errors::PyErr_BadInternalCall() };
         return -1;
+    }
+    if let Some(i) = unsafe { small_index(key) } {
+        if let Some(done) = unsafe { crate::seqs::delete(o, i) } {
+            return done;
+        }
     }
     let obj = unsafe { crate::object::clone_object(o) };
     let k = unsafe { crate::object::clone_object(key) };
@@ -2545,7 +3589,7 @@ pub unsafe extern "C" fn PyObject_DelItem(o: *mut PyObject, key: *mut PyObject) 
     // No active interpreter: native-only fallback.
     match obj {
         Object::Dict(rc) => {
-            if rc.borrow_mut().shift_remove(&DictKey(k)).is_some() {
+            if rc.borrow_mut().lazy_remove(&DictKey(k)).is_some() {
                 unsafe { crate::mirror::sync_dict_ma_used(o) };
                 0
             } else {
@@ -2586,8 +3630,26 @@ pub unsafe extern "C" fn PyObject_GetIter(o: *mut PyObject) -> *mut PyObject {
     if o.is_null() {
         return ptr::null_mut();
     }
+    if let Some(it) = unsafe { crate::own_slots::iter(o) } {
+        return it;
+    }
     let obj = unsafe { crate::object::clone_object(o) };
-    let r = crate::interp::with_interp_mut(|interp| interp.iter_object(obj));
+    let r = match obj {
+        // (An iterator is its own.)
+        Object::Iter(_) | Object::Generator(_) => {
+            unsafe { crate::object::Py_IncRef(o) };
+            return o;
+        }
+        Object::List(_)
+        | Object::Tuple(_)
+        | Object::Dict(_)
+        | Object::Str(_)
+        | Object::Set(_)
+        | Object::FrozenSet(_)
+        | Object::Range(_)
+        | Object::Bytes(_) => crate::interp::with_interp_quietly(|i| i.iter_object(obj)),
+        obj => crate::interp::with_interp_mut(|i| i.iter_object(obj)),
+    };
     match r {
         Some(Ok(it)) => crate::object::into_owned(it),
         Some(Err(err)) => {
@@ -2606,7 +3668,18 @@ pub unsafe extern "C" fn PyIter_Next(it: *mut PyObject) -> *mut PyObject {
     if it.is_null() {
         return ptr::null_mut();
     }
+    if let Some(item) = unsafe { crate::object::own_iterator_next(it) } {
+        return item;
+    }
+    if let Some(item) = unsafe { crate::dunder_shim::static_next(it) } {
+        return item;
+    }
     let obj = unsafe { crate::object::clone_object(it) };
+    if let Object::Iter(c) = &obj {
+        if let Some(item) = unsafe { crate::object::step_quietly(c) } {
+            return item;
+        }
+    }
     let r = crate::interp::with_interp_mut(|interp| interp.iter_next_object(obj));
     match r {
         Some(Ok(Some(v))) => crate::object::into_owned(v),
@@ -2643,6 +3716,43 @@ pub unsafe extern "C" fn PyIter_Send(
         crate::errors::set_runtime_error("PyIter_Send: NULL iterator");
         return -1;
     }
+    let next = arg.is_null() || ptr::eq(arg, crate::singletons::none_ptr());
+    let ty = unsafe { (*iter).ob_type };
+    let stepped = if !crate::object::is_weavepy_owned(iter)
+        || crate::types::known_flags(ty) & crate::types::tyflag::INLINE != 0
+    {
+        // An extension's: its own function.
+        type Send = unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut *mut PyObject) -> c_int;
+        type Next = unsafe extern "C" fn(*mut PyObject) -> *mut PyObject;
+        let full = unsafe { &*ty.cast::<crate::layout::PyTypeObjectFull>() };
+        let send = unsafe { full.tp_as_async.as_ref() }.map_or(ptr::null_mut(), |m| m.am_send);
+        if !send.is_null() {
+            let arg = if arg.is_null() {
+                crate::singletons::none_ptr()
+            } else {
+                arg
+            };
+            // SAFETY: `am_send` is a `sendfunc`.
+            let send: Send = unsafe { std::mem::transmute(send) };
+            return unsafe { send(iter, arg, presult) };
+        }
+        (next && !full.tp_iternext.is_null()).then(|| {
+            // SAFETY: `tp_iternext` is an `iternextfunc`.
+            let step: Next = unsafe { std::mem::transmute(full.tp_iternext) };
+            unsafe { step(iter) }
+        })
+    } else if next {
+        unsafe { crate::object::own_iterator_next(iter) }
+    } else {
+        None
+    };
+    if let Some(item) = stepped {
+        if !item.is_null() {
+            unsafe { *presult = item };
+            return 1;
+        }
+        return unsafe { crate::mypyc_tail::_PyGen_FetchStopIterationValue(presult) };
+    }
     let obj = unsafe { crate::object::clone_object(iter) };
     let sent = if arg.is_null() {
         Object::None
@@ -2658,17 +3768,7 @@ pub unsafe extern "C" fn PyIter_Send(
         Some(Err(weavepy_vm::error::RuntimeError::PyException(pe)))
             if pe.type_name() == "StopIteration" =>
         {
-            let value = match &pe.instance {
-                Object::Instance(inst) => inst
-                    .slot_get("value")
-                    .filter(|v| !matches!(v, Object::None))
-                    .or_else(|| match inst.slot_get("args") {
-                        Some(Object::Tuple(t)) => t.first().cloned(),
-                        _ => None,
-                    })
-                    .unwrap_or(Object::None),
-                _ => Object::None,
-            };
+            let value = stop_value(&pe.instance);
             unsafe { *presult = crate::object::into_owned(value) };
             0 // PYGEN_RETURN
         }
@@ -2683,22 +3783,40 @@ pub unsafe extern "C" fn PyIter_Send(
     }
 }
 
+/// The value that `exc`, a `StopIteration`, brings.
+pub(crate) fn stop_value(exc: &Object) -> Object {
+    match exc {
+        Object::Instance(inst) => inst
+            .slot_get("value")
+            .filter(|v| !matches!(v, Object::None))
+            .or_else(|| match inst.slot_get("args") {
+                Some(Object::Tuple(t)) => t.first().cloned(),
+                _ => None,
+            })
+            .unwrap_or(Object::None),
+        _ => Object::None,
+    }
+}
+
+/// The next item of `it`, in `*item`: 1 with one, 0 at the end, and -1 with
+/// the error set.
 #[no_mangle]
-pub unsafe extern "C" fn PyIter_NextItem(it: *mut PyObject, finished: *mut c_int) -> *mut PyObject {
-    if !finished.is_null() {
-        unsafe {
-            *finished = 0;
-        }
+pub unsafe extern "C" fn PyIter_NextItem(it: *mut PyObject, item: *mut *mut PyObject) -> c_int {
+    let next = unsafe { PyIter_Next(it) };
+    if !item.is_null() {
+        unsafe { *item = next };
     }
-    let r = unsafe { PyIter_Next(it) };
-    if r.is_null() && !finished.is_null() {
-        if crate::errors::pending().is_none() {
-            unsafe {
-                *finished = 1;
-            }
-        }
+    if !next.is_null() {
+        return 1;
     }
-    r
+    if it.is_null() || crate::errors::pending().is_none() {
+        return 0;
+    }
+    if unsafe { crate::wave4::PyIter_Check(it) } == 0 {
+        let name = unsafe { crate::object::clone_object(it) }.type_name_owned();
+        crate::errors::set_type_error(format!("expected an iterator, got '{name}'"));
+    }
+    -1
 }
 
 // ----------------------------------------------------------------
@@ -2756,10 +3874,69 @@ fn tsdbg() -> bool {
     *ON.get_or_init(|| std::env::var_os("WEAVEPY_TSDBG").is_some())
 }
 
-fn binop(a: *mut PyObject, b: *mut PyObject, op: BinOp) -> *mut PyObject {
+#[inline]
+pub(crate) fn binop(a: *mut PyObject, b: *mut PyObject, op: BinOp) -> *mut PyObject {
     if a.is_null() || b.is_null() {
         return ptr::null_mut();
     }
+    if let Some(r) = unsafe { crate::scalars::binop(a, b, op) } {
+        return r;
+    }
+    binop_general(a, b, op)
+}
+
+fn binop_general(a: *mut PyObject, b: *mut PyObject, op: BinOp) -> *mut PyObject {
+    // (The left operand's own slot, where the right one's doesn't come
+    // first: a subtype's does.)
+    if !matches!(op, BinOp::Pow) && !tsdbg() {
+        let (ta, tb) = unsafe { ((*a).ob_type, (*b).ob_type) };
+        let slot = unsafe { number_slot(ta, op) };
+        if !slot.is_null()
+            && unsafe { crate::own_slots::has_operator(a, op.kind(), slot) }
+            && (ta == tb || unsafe { crate::types::PyType_IsSubtype(tb, ta) } == 0)
+        {
+            type BinaryFunc = unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject;
+            // SAFETY: a `binaryfunc`, as all of the number slots but the
+            // powers are.
+            let f: BinaryFunc = unsafe { std::mem::transmute(slot) };
+            let r = unsafe { f(a, b) };
+            if r != crate::singletons::not_implemented_ptr() {
+                return r;
+            }
+        }
+    }
+    // An extension's own object: the slots decide, and the operands needn't
+    // be values of the VM's unless they decline.
+    let own = |p: *mut PyObject| {
+        !crate::object::is_weavepy_owned(p) && unsafe { crate::object::is_own_object(p) }
+    };
+    let slots_first = !tsdbg() && (own(a) || own(b));
+    if slots_first {
+        let r = unsafe { number_slot_binop(a, b, op) };
+        if r != crate::singletons::not_implemented_ptr() {
+            return r;
+        }
+    }
+    binop_rest(a, b, op, slots_first)
+}
+
+/// `a op b` where one of the two is known to be an object of an extension's
+/// own, the VM's value of which is asking: [`binop`], with nothing to find
+/// out about the operands before their slots are called.
+pub(crate) fn foreign_binop(a: *mut PyObject, b: *mut PyObject, op: BinOp) -> *mut PyObject {
+    if tsdbg() {
+        return binop(a, b, op);
+    }
+    let r = unsafe { number_slot_binop(a, b, op) };
+    if r != crate::singletons::not_implemented_ptr() {
+        return r;
+    }
+    binop_rest(a, b, op, true)
+}
+
+/// [`binop`] past the operands' slots, which were called already if
+/// `slots_first`, and declined.
+fn binop_rest(a: *mut PyObject, b: *mut PyObject, op: BinOp, slots_first: bool) -> *mut PyObject {
     let oa = unsafe { crate::object::clone_object(a) };
     let ob = unsafe { crate::object::clone_object(b) };
     if tsdbg() {
@@ -2782,7 +3959,11 @@ fn binop(a: *mut PyObject, b: *mut PyObject, op: BinOp) -> *mut PyObject {
     // operand". Native operands fall through to the VM below.
     let either_foreign = matches!(oa, Object::Foreign(_)) || matches!(ob, Object::Foreign(_));
     if either_foreign {
-        let r = unsafe { number_slot_binop(a, b, op) };
+        let r = if slots_first {
+            crate::singletons::not_implemented_ptr()
+        } else {
+            unsafe { number_slot_binop(a, b, op) }
+        };
         if r.is_null() {
             // A slot raised; its exception is pending.
             if tsdbg() {
@@ -2840,6 +4021,22 @@ fn binop(a: *mut PyObject, b: *mut PyObject, op: BinOp) -> *mut PyObject {
                     };
                 }
             }
+            // (The slot of `float` or `complex` that a type took over.)
+            let slot =
+                |t: &crate::layout::PyTypeObjectFull| unsafe { suite_slot(t.tp_as_number, op) };
+            if let Some((x, y)) = unsafe { inherited_numbers(a, b, slot) } {
+                let r = crate::interp::ensure_active(|| {
+                    crate::interp::with_interp_mut(|i| i.binary_op_public(&x, &y, binop_kind(op)))
+                });
+                match r {
+                    Some(Ok(v)) => return crate::object::into_owned(v),
+                    Some(Err(e)) => {
+                        install_runtime_error(e);
+                        return ptr::null_mut();
+                    }
+                    None => {}
+                }
+            }
             crate::errors::set_type_error(binop_decline_message(op, a, b));
             return ptr::null_mut();
         }
@@ -2893,6 +4090,45 @@ fn binop_kind(op: BinOp) -> weavepy_compiler::BinOpKind {
     }
 }
 
+/// The slot for `op` in a type's number suite, null without one.
+///
+/// # Safety
+/// `nb` is null or a suite.
+#[inline]
+unsafe fn suite_slot(
+    nb: *const crate::layout::PyNumberMethods,
+    op: BinOp,
+) -> *mut std::ffi::c_void {
+    let Some(nb) = (unsafe { nb.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    match op {
+        BinOp::Add => nb.nb_add,
+        BinOp::Sub => nb.nb_subtract,
+        BinOp::Mul => nb.nb_multiply,
+        BinOp::MatMul => nb.nb_matrix_multiply,
+        BinOp::TrueDiv => nb.nb_true_divide,
+        BinOp::FloorDiv => nb.nb_floor_divide,
+        BinOp::Rem => nb.nb_remainder,
+        BinOp::Pow => nb.nb_power,
+        BinOp::And => nb.nb_and,
+        BinOp::Or => nb.nb_or,
+        BinOp::Xor => nb.nb_xor,
+        BinOp::Lshift => nb.nb_lshift,
+        BinOp::Rshift => nb.nb_rshift,
+    }
+}
+
+/// [`suite_slot`] of `ty`'s own suite.
+///
+/// # Safety
+/// `ty` is a type.
+#[inline]
+unsafe fn number_slot(ty: *mut crate::types::PyTypeObject, op: BinOp) -> *mut std::ffi::c_void {
+    let ty = ty.cast::<crate::layout::PyTypeObjectFull>();
+    unsafe { suite_slot((*ty).tp_as_number, op) }
+}
+
 /// CPython `binary_op1` over the operands' `tp_as_number` slots: try
 /// `type(a)`'s slot, then (when `type(b)` differs) `type(b)`'s, honouring
 /// the `NotImplemented` decline protocol — both slots are invoked as
@@ -2915,28 +4151,7 @@ unsafe fn number_slot_binop(a: *mut PyObject, b: *mut PyObject, op: BinOp) -> *m
         }
         unsafe { (*ty).tp_as_number }
     }
-    let slot_of = |nb: *mut crate::layout::PyNumberMethods| -> *mut std::ffi::c_void {
-        if nb.is_null() {
-            return ptr::null_mut();
-        }
-        unsafe {
-            match op {
-                BinOp::Add => (*nb).nb_add,
-                BinOp::Sub => (*nb).nb_subtract,
-                BinOp::Mul => (*nb).nb_multiply,
-                BinOp::MatMul => (*nb).nb_matrix_multiply,
-                BinOp::TrueDiv => (*nb).nb_true_divide,
-                BinOp::FloorDiv => (*nb).nb_floor_divide,
-                BinOp::Rem => (*nb).nb_remainder,
-                BinOp::Pow => (*nb).nb_power,
-                BinOp::And => (*nb).nb_and,
-                BinOp::Or => (*nb).nb_or,
-                BinOp::Xor => (*nb).nb_xor,
-                BinOp::Lshift => (*nb).nb_lshift,
-                BinOp::Rshift => (*nb).nb_rshift,
-            }
-        }
-    };
+    let slot_of = |nb| unsafe { suite_slot(nb, op) };
     let invoke = |slot: *mut std::ffi::c_void| -> *mut PyObject {
         if matches!(op, BinOp::Pow) {
             // `nb_power` is a ternaryfunc; pass `None` for the modulus.
@@ -2984,7 +4199,7 @@ unsafe fn number_slot_binop(a: *mut PyObject, b: *mut PyObject, op: BinOp) -> *m
     } else {
         slot_b_raw
     };
-    if std::env::var_os("WEAVEPY_SLOTDBG").is_some() {
+    if env_flag!("WEAVEPY_SLOTDBG") {
         let nsa = unsafe { number_suite(a) };
         let base_a = unsafe {
             let tf = ta as *mut crate::layout::PyTypeObjectFull;
@@ -3062,7 +4277,7 @@ unsafe fn number_slot_binop(a: *mut PyObject, b: *mut PyObject, op: BinOp) -> *m
 }
 
 #[derive(Clone, Copy, Debug)]
-enum BinOp {
+pub(crate) enum BinOp {
     Add,
     Sub,
     Mul,
@@ -3076,6 +4291,28 @@ enum BinOp {
     Xor,
     Lshift,
     Rshift,
+}
+
+impl BinOp {
+    /// The interpreter's name for it.
+    fn kind(self) -> weavepy_compiler::BinOpKind {
+        use weavepy_compiler::BinOpKind as K;
+        match self {
+            Self::Add => K::Add,
+            Self::Sub => K::Sub,
+            Self::Mul => K::Mult,
+            Self::MatMul => K::MatMult,
+            Self::TrueDiv => K::Div,
+            Self::FloorDiv => K::FloorDiv,
+            Self::Rem => K::Mod,
+            Self::Pow => K::Pow,
+            Self::And => K::BitAnd,
+            Self::Or => K::BitOr,
+            Self::Xor => K::BitXor,
+            Self::Lshift => K::LShift,
+            Self::Rshift => K::RShift,
+        }
+    }
 }
 
 fn apply_binop(a: &Object, b: &Object, op: BinOp) -> Option<Object> {
@@ -3296,6 +4533,9 @@ pub unsafe extern "C" fn PyNumber_Negative(o: *mut PyObject) -> *mut PyObject {
     if o.is_null() {
         return ptr::null_mut();
     }
+    if let Some(r) = unsafe { crate::own_slots::number(o, CSlot::Unary(UnaryKind::Neg)) } {
+        return r;
+    }
     let obj = unsafe { crate::object::clone_object(o) };
     if tsdbg() {
         eprintln!(
@@ -3334,6 +4574,9 @@ pub unsafe extern "C" fn PyNumber_Positive(o: *mut PyObject) -> *mut PyObject {
     if o.is_null() {
         return ptr::null_mut();
     }
+    if let Some(r) = unsafe { crate::own_slots::number(o, CSlot::Unary(UnaryKind::Pos)) } {
+        return r;
+    }
     let obj = unsafe { crate::object::clone_object(o) };
     match obj {
         // `+x` is the identity for the native numeric scalars (CPython's
@@ -3356,6 +4599,9 @@ pub unsafe extern "C" fn PyNumber_Positive(o: *mut PyObject) -> *mut PyObject {
 pub unsafe extern "C" fn PyNumber_Absolute(o: *mut PyObject) -> *mut PyObject {
     if o.is_null() {
         return ptr::null_mut();
+    }
+    if let Some(r) = unsafe { crate::own_slots::number(o, CSlot::Abs) } {
+        return r;
     }
     let obj = unsafe { crate::object::clone_object(o) };
     match obj {
@@ -3394,6 +4640,23 @@ fn long_from_ascii_bytes(bytes: &[u8]) -> *mut PyObject {
 pub unsafe extern "C" fn PyNumber_Long(o: *mut PyObject) -> *mut PyObject {
     if o.is_null() {
         return ptr::null_mut();
+    }
+    // An `int` is its own answer. (`True` has another type.)
+    if std::ptr::eq(unsafe { (*o).ob_type }, crate::types::PyLong_Type.as_ptr()) {
+        unsafe { crate::object::Py_IncRef(o) };
+        return o;
+    }
+    // (An extension's own number, asked with no value made of it.)
+    if !crate::object::is_weavepy_owned(o) && !unsafe { crate::direct::is(o) } && !is_class(o) {
+        let r = unsafe { foreign_as_int(o) };
+        if !r.is_null() || crate::errors::has_pending() {
+            return r;
+        }
+    }
+    for which in [CSlot::Int, CSlot::Index] {
+        if let Some(r) = unsafe { crate::own_slots::number(o, which) } {
+            return r;
+        }
     }
     match unsafe { crate::object::clone_object(o) } {
         Object::Int(i) => crate::object::into_owned(Object::Int(i)),
@@ -3473,7 +4736,18 @@ pub unsafe extern "C" fn PyNumber_Long(o: *mut PyObject) -> *mut PyObject {
                     return result;
                 }
             }
-            if std::env::var_os("WEAVEPY_DEBUG_INT").is_some() {
+            // A string of a class derived from `str`, `bytes`, or `bytearray`.
+            if let Object::Instance(inst) = &other {
+                if let Some(text @ (Object::Str(_) | Object::Bytes(_) | Object::ByteArray(_))) =
+                    inst.native.get()
+                {
+                    let text = crate::object::into_owned(text.clone());
+                    let r = unsafe { PyNumber_Long(text) };
+                    unsafe { crate::object::Py_DecRef(text) };
+                    return r;
+                }
+            }
+            if env_flag!("WEAVEPY_DEBUG_INT") {
                 eprintln!(
                     "[PyNumber_Long] cannot convert to int: type={} debug={:?}",
                     other.type_name(),
@@ -3497,6 +4771,11 @@ pub unsafe extern "C" fn PyNumber_Long(o: *mut PyObject) -> *mut PyObject {
 pub unsafe extern "C" fn PyNumber_Float(o: *mut PyObject) -> *mut PyObject {
     if o.is_null() {
         return ptr::null_mut();
+    }
+    // A `float` is its own answer.
+    if std::ptr::eq(unsafe { (*o).ob_type }, crate::types::PyFloat_Type.as_ptr()) {
+        unsafe { crate::object::Py_IncRef(o) };
+        return o;
     }
     let obj = unsafe { crate::object::clone_object(o) };
     match &obj {
@@ -3526,7 +4805,15 @@ pub unsafe extern "C" fn PyNumber_Float(o: *mut PyObject) -> *mut PyObject {
         crate::numbers::FloatProtocol::NoProtocol => {
             // CPython's `PyNumber_Float` parses a `str`/`bytes` argument via
             // `PyFloat_FromString` before giving up.
-            if matches!(obj, Object::Str(_) | Object::Bytes(_)) {
+            // (One of a class derived from them as well.)
+            let native = match &obj {
+                Object::Instance(inst) => inst.native.get(),
+                _ => None,
+            };
+            if matches!(
+                native.unwrap_or(&obj),
+                Object::Str(_) | Object::Bytes(_) | Object::ByteArray(_)
+            ) {
                 return unsafe { crate::wave4::PyFloat_FromString(o) };
             }
             // The `float()` builtin's distinctive message (differs from
@@ -3593,6 +4880,13 @@ pub unsafe extern "C" fn PySequence_Check(o: *mut PyObject) -> c_int {
     if o.is_null() {
         return 0;
     }
+    let ty = unsafe { (*o).ob_type };
+    if crate::types::is_list_or_tuple(ty) {
+        return 1;
+    }
+    if crate::types::is_flat_scalar(ty) {
+        return 0;
+    }
     let obj = unsafe { crate::object::clone_object(o) };
     // CPython: `PyDict_Check(s)` short-circuits to 0 (a mapping is never a
     // sequence even though it carries `mp_subscript`).
@@ -3652,11 +4946,17 @@ pub unsafe extern "C" fn PySequence_Check(o: *mut PyObject) -> c_int {
             // raise "Could not convert object to sequence". A foreign sequence
             // that really has `sq_item` (numpy's `_array_converter`) returns 1
             // at the C-slot check above and never reaches here.
-            if matches!(
-                inst.cls().lookup("__getitem__"),
-                Some(Object::Function(_) | Object::BoundMethod(_))
-            ) {
-                return 1;
+            match inst.cls().lookup("__getitem__") {
+                Some(Object::Function(_) | Object::BoundMethod(_) | Object::None) => return 1,
+                // A class written in Python whose `__getitem__` is served
+                // natively and that declares itself a sequence
+                // (`Py_TPFLAGS_SEQUENCE`: `array.array`, whose C type in
+                // CPython has `sq_item`): Pillow's `putdata(array(...))`
+                // asks exactly this.
+                Some(Object::Builtin(_)) if inst.cls().collection_flags() & (1 << 5) != 0 => {
+                    return 1
+                }
+                _ => {}
             }
         }
     }
@@ -3708,10 +5008,41 @@ pub unsafe extern "C" fn PySequence_Size(o: *mut PyObject) -> PySsizeT {
     unsafe { PyObject_Length(o) }
 }
 
+/// `o[i]`, if `o` is a `str` or a `bytes` that has it: a new reference.
+unsafe fn flat_item(o: *mut PyObject, i: PySsizeT) -> Option<*mut PyObject> {
+    let ty = unsafe { (*o).ob_type };
+    let text = std::ptr::eq(ty, crate::types::PyUnicode_Type.as_ptr());
+    if !text && !std::ptr::eq(ty, crate::types::PyBytes_Type.as_ptr()) {
+        return None;
+    }
+    let n = if text {
+        unsafe { crate::mirror::unicode_len(o) }? as PySsizeT
+    } else {
+        unsafe { (*o.cast::<crate::layout::PyVarObject>()).ob_size }
+    };
+    let i = if i < 0 { i + n } else { i };
+    if !(0..n).contains(&i) {
+        return None;
+    }
+    if text {
+        return unsafe { crate::units::item(o, i as usize) };
+    }
+    let first = unsafe { std::ptr::addr_of!((*o.cast::<crate::layout::PyBytesObject>()).ob_sval) };
+    let byte = unsafe { *first.cast::<u8>().add(i as usize) };
+    Some(crate::object::into_owned(Object::Int(i64::from(byte))))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn PySequence_GetItem(o: *mut PyObject, i: PySsizeT) -> *mut PyObject {
     if o.is_null() {
         return ptr::null_mut();
+    }
+    if let Some(item) = unsafe { builtin_item(o, i) } {
+        unsafe { crate::object::Py_IncRef(item) };
+        return item;
+    }
+    if let Some(item) = unsafe { flat_item(o, i) } {
+        return item;
     }
     // RFC 0069 WS5: structurally recursive abstract entry — extension code
     // (numpy's dimension discovery) recurses through here without
@@ -3772,6 +5103,9 @@ pub unsafe extern "C" fn PySequence_SetItem(
     if o.is_null() {
         return -1;
     }
+    if !v.is_null() && unsafe { store_builtin_item(o, i, v) } {
+        return 0;
+    }
     let key = crate::object::into_owned(Object::Int(i as i64));
     let result = unsafe { PyObject_SetItem(o, key, v) };
     unsafe { crate::object::Py_DecRef(key) };
@@ -3783,92 +5117,51 @@ pub unsafe extern "C" fn PySequence_Contains(o: *mut PyObject, v: *mut PyObject)
     if o.is_null() || v.is_null() {
         return -1;
     }
+    if let Some(found) = unsafe { crate::own_slots::contains(o, v) } {
+        return found;
+    }
+    if unsafe { crate::seqs::Seq::of(o) }.is_some() {
+        return unsafe { crate::seqs::search(o, v, crate::seqs::Search::Has) } as c_int;
+    }
+    match unsafe { crate::peek::value_of(o) }.as_deref() {
+        Some(Object::Dict(_)) => return unsafe { crate::containers::PyDict_Contains(o, v) },
+        // (A set that is looked for stands for a frozen one: the general way.)
+        Some(Object::Set(_) | Object::FrozenSet(_))
+            if unsafe { crate::peek::value_of(v) }.is_some_and(|v| crate::peek::plain_key(&v))
+                || unsafe { crate::peek::instance_of(v) }.is_some_and(
+                    |v| matches!(v, Object::Instance(inst) if inst.native.get().is_none()),
+                ) =>
+        {
+            return unsafe { crate::containers::PySet_Contains(o, v) };
+        }
+        Some(Object::Str(s)) => {
+            if let Some(Object::Str(part)) = unsafe { crate::peek::value_of(v) }.as_deref() {
+                return c_int::from(s.contains(part.as_ref()));
+            }
+        }
+        _ => {}
+    }
+    if let Some(Object::Instance(inst)) = unsafe { crate::peek::instance_of(o) } {
+        if weavepy_vm::Interpreter::contains_as_dict(inst).is_some() {
+            return unsafe { crate::containers::PyDict_Contains(o, v) };
+        }
+    }
+    // Everything else (dict views, ranges, bytes, a user `__contains__`, a
+    // foreign object's `sq_contains`) resolves through the VM's containment,
+    // matching CPython's `sq_contains` / `_PySequence_IterSearch` dispatch
+    // and installing a real exception on failure instead of a bare `-1`.
     let obj = unsafe { crate::object::clone_object(o) };
     let needle = unsafe { crate::object::clone_object(v) };
-    // A `list`/`tuple` haystack: a shallow `eq_value` hit is definitive, but a
-    // *miss* is not — instance elements compare by `__eq__` through the VM
-    // (CPython's `PySequence_Contains` calls `PyObject_RichCompare`). Cython's
-    // `other.time() in self.end` (pandas `BusinessHour._apply`, a tuple of
-    // `datetime.time` instances) lands here and must dispatch.
-    fn plain_scalar(o: &Object) -> bool {
-        matches!(
-            o,
-            Object::None
-                | Object::Bool(_)
-                | Object::Int(_)
-                | Object::Long(_)
-                | Object::Float(_)
-                | Object::Complex(_)
-                | Object::Str(_)
-                | Object::WStr(_)
-                | Object::Bytes(_)
-                | Object::ByteArray(_)
-        )
-    }
-    let seq_items: Option<Vec<Object>> = match &obj {
-        Object::List(rc) => Some(rc.borrow().clone()),
-        Object::Tuple(items) => Some(items.iter().cloned().collect()),
-        _ => None,
-    };
-    if let Some(items) = seq_items {
-        if items.iter().any(|x| x.eq_value(&needle)) {
-            return 1;
-        }
-        if plain_scalar(&needle) && items.iter().all(plain_scalar) {
-            return 0;
-        }
-        let res = crate::interp::ensure_active(|| {
-            crate::interp::with_interp_mut(|interp| interp.py_contains(&obj, &needle))
-        });
-        return match res {
-            Some(Ok(found)) => i32::from(found),
-            Some(Err(e)) => {
-                crate::errors::set_pending_from_runtime(e);
-                -1
-            }
-            None => 0,
-        };
-    }
-    match obj {
-        Object::Str(s) => match needle {
-            Object::Str(n) => i32::from(s.contains(n.as_ref())),
-            _ => 0,
-        },
-        Object::Set(rc) => i32::from(rc.borrow().contains(&DictKey(needle))),
-        Object::FrozenSet(s) => i32::from(s.contains(&DictKey(needle))),
-        // `key in dict`. CPython dispatches the dict's `sq_contains`; Cython
-        // compiles `val in <module-global dict>` (pandas' `_try_infer_map`'s
-        // `if val in _TYPE_MAP`) to `PySequence_Contains`, *not*
-        // `PyDict_Contains`. Without this arm the dict fell through to the old
-        // `_ => -1` — an error return with no exception set — which surfaced as
-        // `infer_dtype` failing with "C extension reported failure without
-        // setting an exception" for *every* input (the function's first act is
-        // `_try_infer_map`).
-        Object::Dict(rc) => i32::from(rc.borrow().contains_key(&DictKey(needle))),
-        // Everything else (mappingproxy, dict views, ranges, bytes, a user
-        // `__contains__`, a foreign object's `sq_contains`) resolves through
-        // the VM's containment, matching CPython's `sq_contains` /
-        // `_PySequence_IterSearch` dispatch and — crucially — installing a real
-        // exception on failure instead of the bare `-1`.
-        other => {
-            let res = crate::interp::ensure_active(|| {
-                crate::interp::with_interp_mut(|interp| interp.py_contains(&other, &needle))
-            });
-            match res {
-                Some(Ok(found)) => i32::from(found),
-                Some(Err(e)) => {
-                    crate::errors::set_pending_from_runtime(e);
-                    -1
-                }
-                // No interpreter active (pure C-side): best-effort native test.
-                None => match other.contains(&needle) {
-                    Ok(found) => i32::from(found),
-                    Err(e) => {
-                        crate::errors::set_pending_from_runtime(e);
-                        -1
-                    }
-                },
-            }
+    let res = crate::interp::ensure_active(|| {
+        crate::interp::with_interp_mut(|interp| interp.py_contains(&obj, &needle))
+    })
+    // No interpreter active (pure C-side): best-effort native test.
+    .unwrap_or_else(|| obj.contains(&needle));
+    match res {
+        Ok(found) => c_int::from(found),
+        Err(e) => {
+            crate::errors::set_pending_from_runtime(e);
+            -1
         }
     }
 }
@@ -3905,10 +5198,132 @@ pub(crate) unsafe fn collect_iterable(o: *mut PyObject) -> Option<Vec<Object>> {
     }
 }
 
+/// The items of `o` by its iterator, with a reference to each for the caller;
+/// `None` with the exception set.
+pub(crate) unsafe fn collect_pointers(o: *mut PyObject) -> Option<Vec<*mut PyObject>> {
+    let it = unsafe { PyObject_GetIter(o) };
+    if it.is_null() {
+        return None;
+    }
+    unsafe { drain_pointers(it) }
+}
+
+/// [`collect_pointers`] of the iterator `it`, whose reference goes with it.
+pub(crate) unsafe fn drain_pointers(it: *mut PyObject) -> Option<Vec<*mut PyObject>> {
+    let mut items = Vec::new();
+    // (An iterator of ours by index over an extension's sequence, as NumPy's
+    // arrays make: no one else has it, and their function for an item is
+    // called without it.)
+    let alone = unsafe { (*it).ob_refcnt } == 1 && crate::object::is_weavepy_owned(it);
+    let source = alone
+        .then(|| {
+            let value = unsafe { crate::peek::Arg::new(it) };
+            let (Object::Instance(_), Some((seq, at))) =
+                (&*value, weavepy_vm::Interpreter::seqiter_source(&value))
+            else {
+                return None;
+            };
+            let p = crate::object::into_owned(seq);
+            let slot = unsafe { static_sq_item(p) };
+            if slot.is_none() {
+                unsafe { crate::object::Py_DecRef(p) };
+            }
+            Some((p, slot?, at))
+        })
+        .flatten();
+    if let Some((seq, item, at)) = source {
+        for i in at as PySsizeT.. {
+            let v = unsafe { item(seq, i) };
+            if v.is_null() {
+                break;
+            }
+            items.push(v);
+        }
+        unsafe { crate::object::Py_DecRef(seq) };
+        for end in unsafe {
+            [
+                crate::errors::PyExc_IndexError,
+                crate::errors::PyExc_StopIteration,
+            ]
+        } {
+            if crate::errors::has_pending()
+                && unsafe { crate::errors::PyErr_ExceptionMatches(end) } != 0
+            {
+                unsafe { crate::errors::PyErr_Clear() };
+            }
+        }
+    } else {
+        loop {
+            let v = unsafe { PyIter_Next(it) };
+            if v.is_null() {
+                break;
+            }
+            items.push(v);
+        }
+    }
+    unsafe { crate::object::Py_DecRef(it) };
+    if crate::errors::has_pending() {
+        for v in items {
+            unsafe { crate::object::Py_DecRef(v) };
+        }
+        return None;
+    }
+    Some(items)
+}
+
+type SqItem = unsafe extern "C" fn(*mut PyObject, PySsizeT) -> *mut PyObject;
+
+/// The `sq_item` of `o`'s type, if that's one compiled into an extension.
+/// (Python code can't replace it there.)
+unsafe fn static_sq_item(o: *mut PyObject) -> Option<SqItem> {
+    let ty = unsafe { (*o).ob_type };
+    if unsafe { (*ty).tp_flags } & crate::layout::tpflags::HEAPTYPE != 0
+        || crate::types::is_weavepy_owned_type(ty)
+    {
+        return None;
+    }
+    let slots = unsafe { (*ty.cast::<crate::layout::PyTypeObjectFull>()).tp_as_sequence };
+    if slots.is_null() {
+        return None;
+    }
+    let slot = types_own(unsafe { (*slots).sq_item });
+    // SAFETY: `sq_item` is a `ssizeargfunc`.
+    (!slot.is_null()).then(|| unsafe { std::mem::transmute::<*mut std::ffi::c_void, SqItem>(slot) })
+}
+
+/// A new list of `items`, whose references go with them.
+pub(crate) unsafe fn list_of_pointers(items: &[*mut PyObject]) -> *mut PyObject {
+    let list = unsafe { crate::containers::PyList_New(items.len() as PySsizeT) };
+    for (i, &v) in items.iter().enumerate() {
+        if list.is_null() {
+            unsafe { crate::object::Py_DecRef(v) };
+        } else {
+            unsafe { crate::containers::PyList_SetItem(list, i as PySsizeT, v) };
+        }
+    }
+    list
+}
+
+/// A new tuple of `items`, whose references go with them.
+pub(crate) unsafe fn tuple_of_pointers(items: &[*mut PyObject]) -> *mut PyObject {
+    let tuple = unsafe { crate::containers::PyTuple_New(items.len() as PySsizeT) };
+    for (i, &v) in items.iter().enumerate() {
+        if tuple.is_null() {
+            unsafe { crate::object::Py_DecRef(v) };
+        } else {
+            unsafe { crate::containers::PyTuple_SetItem(tuple, i as PySsizeT, v) };
+        }
+    }
+    tuple
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn PySequence_List(o: *mut PyObject) -> *mut PyObject {
     if o.is_null() {
         return ptr::null_mut();
+    }
+    if let Some(of) = unsafe { crate::seqs::Seq::of(o) } {
+        return unsafe { crate::seqs::list_of(of, 0, of.len()) };
     }
     let obj = unsafe { crate::object::clone_object(o) };
     match obj {
@@ -3921,8 +5336,8 @@ pub unsafe extern "C" fn PySequence_List(o: *mut PyObject) -> *mut PyObject {
         // `list(self)` (`cdef class` `__richcmp__`, `__hash__`, …) compiles
         // straight to `PySequence_List`, so returning an empty list here
         // silently corrupted every `list(cdef_instance)`.
-        _ => match unsafe { collect_iterable(o) } {
-            Some(items) => crate::object::into_owned(Object::new_list(items)),
+        _ => match unsafe { collect_pointers(o) } {
+            Some(items) => unsafe { list_of_pointers(&items) },
             None => ptr::null_mut(),
         },
     }
@@ -3933,14 +5348,22 @@ pub unsafe extern "C" fn PySequence_Tuple(o: *mut PyObject) -> *mut PyObject {
     if o.is_null() {
         return ptr::null_mut();
     }
+    if std::ptr::eq(unsafe { (*o).ob_type }, crate::types::PyTuple_Type.as_ptr()) {
+        // (A tuple is its own copy.)
+        unsafe { crate::object::Py_IncRef(o) };
+        return o;
+    }
+    if let Some(of) = unsafe { crate::seqs::Seq::of(o) } {
+        return unsafe { crate::seqs::tuple_of(of, 0, of.len()) };
+    }
     let obj = unsafe { crate::object::clone_object(o) };
     match obj {
         Object::List(rc) => crate::object::into_owned(Object::new_tuple(rc.borrow().clone())),
         Object::Tuple(items) => crate::object::into_owned(Object::Tuple(items)),
         // As with `PySequence_List`, coerce any iterable via its iterator
         // protocol (`tuple(self)` → `PySequence_Tuple`).
-        _ => match unsafe { collect_iterable(o) } {
-            Some(items) => crate::object::into_owned(Object::new_tuple(items)),
+        _ => match unsafe { collect_pointers(o) } {
+            Some(items) => unsafe { tuple_of_pointers(&items) },
             None => ptr::null_mut(),
         },
     }
@@ -3955,7 +5378,29 @@ pub unsafe extern "C" fn PyMapping_Check(o: *mut PyObject) -> c_int {
     if o.is_null() {
         return 0;
     }
-    matches!(unsafe { crate::object::clone_object(o) }, Object::Dict(_)).into()
+    // (Whatever is subscripted: CPython's test is `mp_subscript` alone, which
+    // sequences have as well.)
+    let ty = unsafe { (*o).ob_type };
+    if crate::types::is_list_or_tuple(ty) {
+        return 1;
+    }
+    if crate::types::is_flat_scalar(ty) {
+        return 0;
+    }
+    let slots = unsafe { (*ty.cast::<crate::layout::PyTypeObjectFull>()).tp_as_mapping };
+    if !slots.is_null() && !unsafe { (*slots).mp_subscript }.is_null() {
+        return 1;
+    }
+    let obj = unsafe { crate::object::clone_object(o) };
+    if matches!(obj, Object::Dict(_) | Object::MappingProxy(_)) || sequence_object_has_sq_item(&obj)
+    {
+        return 1;
+    }
+    // A class has the slot for its `__getitem__`.
+    let Object::Instance(inst) = &obj else {
+        return 0;
+    };
+    c_int::from(inst.cls().lookup("__getitem__").is_some())
 }
 
 #[no_mangle]
@@ -3976,9 +5421,7 @@ pub unsafe extern "C" fn PyMapping_GetItemString(
     if o.is_null() || key.is_null() {
         return ptr::null_mut();
     }
-    let k = crate::object::into_owned(Object::from_str(
-        unsafe { CStr::from_ptr(key) }.to_string_lossy(),
-    ));
+    let k = crate::texts::make(&unsafe { CStr::from_ptr(key) }.to_string_lossy());
     let result = unsafe { PyObject_GetItem(o, k) };
     unsafe { crate::object::Py_DecRef(k) };
     result
@@ -4004,9 +5447,7 @@ pub unsafe extern "C" fn PyMapping_HasKeyString(o: *mut PyObject, key: *const c_
     if o.is_null() || key.is_null() {
         return 0;
     }
-    let k = crate::object::into_owned(Object::from_str(
-        unsafe { CStr::from_ptr(key) }.to_string_lossy(),
-    ));
+    let k = crate::texts::make(&unsafe { CStr::from_ptr(key) }.to_string_lossy());
     let result = unsafe { PyMapping_HasKey(o, k) };
     unsafe { crate::object::Py_DecRef(k) };
     result
@@ -4021,9 +5462,7 @@ pub unsafe extern "C" fn PyMapping_SetItemString(
     if o.is_null() || key.is_null() {
         return -1;
     }
-    let k = crate::object::into_owned(Object::from_str(
-        unsafe { CStr::from_ptr(key) }.to_string_lossy(),
-    ));
+    let k = crate::texts::make(&unsafe { CStr::from_ptr(key) }.to_string_lossy());
     let result = unsafe { PyObject_SetItem(o, k, v) };
     unsafe { crate::object::Py_DecRef(k) };
     result
@@ -4040,7 +5479,7 @@ pub unsafe extern "C" fn PyMapping_DelItemString(o: *mut PyObject, key: *const c
                 .to_string_lossy()
                 .into_owned();
             let dk = DictKey(Object::from_str(key_s.clone()));
-            if rc.borrow_mut().shift_remove(&dk).is_some() {
+            if rc.borrow_mut().lazy_remove(&dk).is_some() {
                 unsafe { crate::mirror::sync_dict_ma_used(o) };
                 0
             } else {
@@ -4063,7 +5502,7 @@ pub unsafe extern "C" fn PyMapping_DelItem(o: *mut PyObject, k: *mut PyObject) -
     match unsafe { crate::object::clone_object(o) } {
         Object::Dict(rc) => {
             let dk = DictKey(unsafe { crate::object::clone_object(k) });
-            if rc.borrow_mut().shift_remove(&dk).is_some() {
+            if rc.borrow_mut().lazy_remove(&dk).is_some() {
                 0
             } else {
                 crate::errors::set_pending(
@@ -4085,7 +5524,7 @@ pub unsafe extern "C" fn PyMapping_Keys(o: *mut PyObject) -> *mut PyObject {
     match unsafe { crate::object::clone_object(o) } {
         Object::Dict(rc) => {
             let items: Vec<Object> = rc.borrow().keys().map(|k| k.0.clone()).collect();
-            crate::object::into_owned(Object::new_list(items))
+            crate::bare::list_of(items)
         }
         _ => ptr::null_mut(),
     }
@@ -4099,7 +5538,7 @@ pub unsafe extern "C" fn PyMapping_Values(o: *mut PyObject) -> *mut PyObject {
     match unsafe { crate::object::clone_object(o) } {
         Object::Dict(rc) => {
             let items: Vec<Object> = rc.borrow().values().cloned().collect();
-            crate::object::into_owned(Object::new_list(items))
+            crate::bare::list_of(items)
         }
         _ => ptr::null_mut(),
     }
@@ -4117,7 +5556,7 @@ pub unsafe extern "C" fn PyMapping_Items(o: *mut PyObject) -> *mut PyObject {
                 .iter()
                 .map(|(k, v)| Object::new_tuple(vec![k.0.clone(), v.clone()]))
                 .collect();
-            crate::object::into_owned(Object::new_list(items))
+            crate::bare::list_of(items)
         }
         _ => ptr::null_mut(),
     }
@@ -4180,7 +5619,7 @@ pub unsafe extern "C" fn _PyObject_GenericSetAttrWithDict(
     value: *mut PyObject,
     _dict: *mut PyObject,
 ) -> c_int {
-    unsafe { PyObject_SetAttr(o, attr, value) }
+    unsafe { crate::genericalloc::PyObject_GenericSetAttr(o, attr, value) }
 }
 
 #[no_mangle]
@@ -4252,7 +5691,7 @@ pub unsafe extern "C" fn PyObject_Format(o: *mut PyObject, spec: *mut PyObject) 
     match crate::interp::ensure_active(|| {
         crate::interp::with_interp_mut(|interp| interp.format_public(&obj, &spec_str))
     }) {
-        Some(Ok(s)) => return crate::object::into_owned(Object::from_str(s)),
+        Some(Ok(s)) => return crate::texts::make(&s),
         Some(Err(e)) => {
             crate::errors::set_pending_from_runtime(e);
             return ptr::null_mut();
@@ -4310,7 +5749,7 @@ fn c_stack_headroom_ok() -> bool {
 /// is the boundary's own guard. Returns `true` (with a pending
 /// `RecursionError`) when the caller must fail the call.
 #[inline]
-fn c_stack_exhausted(where_: &str) -> bool {
+pub(crate) fn c_stack_exhausted(where_: &str) -> bool {
     if c_stack_headroom_ok() {
         return false;
     }
@@ -4367,15 +5806,35 @@ pub unsafe extern "C" fn PyNumber_Index(o: *mut PyObject) -> *mut PyObject {
         crate::errors::set_type_error("PyNumber_Index: NULL");
         return ptr::null_mut();
     }
+    // (An extension's own number, asked with no value made of it.)
+    if !crate::object::is_weavepy_owned(o) && !unsafe { crate::direct::is(o) } && !is_class(o) {
+        let r = unsafe { foreign_nb_index(o) };
+        if !r.is_null() || crate::errors::has_pending() {
+            return r;
+        }
+    }
+    if let Some(r) = unsafe { crate::own_slots::number(o, CSlot::Index) } {
+        return r;
+    }
     match unsafe { crate::object::clone_object(o) } {
         Object::Int(_) | Object::Long(_) | Object::Bool(_) => unsafe {
             crate::object::Py_IncRef(o);
             o
         },
-        Object::Float(_) | Object::Complex(_) => {
-            crate::errors::set_type_error(
-                "__index__ returned non-int (the object cannot be interpreted as an integer)",
-            );
+        // (These have no `__index__`: NumPy asks of a list whether it's one.)
+        other @ (Object::Float(_)
+        | Object::Complex(_)
+        | Object::None
+        | Object::Str(_)
+        | Object::Bytes(_)
+        | Object::Tuple(_)
+        | Object::List(_)
+        | Object::Dict(_)
+        | Object::Slice(_)) => {
+            crate::errors::set_type_error(format!(
+                "'{}' object cannot be interpreted as an integer",
+                other.type_name()
+            ));
             ptr::null_mut()
         }
         other => {
@@ -4403,7 +5862,7 @@ pub unsafe extern "C" fn PyNumber_Index(o: *mut PyObject) -> *mut PyObject {
                     // asserts the exact text).
                     crate::errors::set_type_error(format!(
                         "'{}' object cannot be interpreted as an integer",
-                        other.type_name()
+                        unsafe { crate::numbers::debug_type_name(o) }
                     ));
                     return ptr::null_mut();
                 }
@@ -4428,18 +5887,30 @@ pub unsafe extern "C" fn PyNumber_Index(o: *mut PyObject) -> *mut PyObject {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn PyNumber_AsSsize_t(o: *mut PyObject, _exc: *mut PyObject) -> PySsizeT {
-    if o.is_null() {
-        crate::errors::set_type_error("PyNumber_AsSsize_t: NULL");
-        return -1;
+pub unsafe extern "C" fn PyNumber_AsSsize_t(o: *mut PyObject, exc: *mut PyObject) -> PySsizeT {
+    let mut overflow = 0;
+    let v = unsafe { crate::numbers::PyLong_AsLongLongAndOverflow(o, &raw mut overflow) };
+    if overflow == 0 {
+        return v as PySsizeT;
     }
-    let idx = unsafe { PyNumber_Index(o) };
-    if idx.is_null() {
-        return -1;
+    // Past what fits, the nearest that does, or `exc`.
+    if exc.is_null() {
+        return if overflow < 0 {
+            PySsizeT::MIN
+        } else {
+            PySsizeT::MAX
+        };
     }
-    let v = unsafe { crate::numbers::PyLong_AsLong(idx) };
-    unsafe { crate::object::Py_DecRef(idx) };
-    v as PySsizeT
+    let text = Object::from_str(format!(
+        "cannot fit '{}' into an index-sized integer",
+        unsafe { crate::numbers::debug_type_name(o) }
+    ));
+    let text = crate::object::into_owned(text);
+    unsafe {
+        crate::errors::PyErr_SetObject(exc, text);
+        crate::object::Py_DecRef(text);
+    }
+    -1
 }
 
 #[no_mangle]
@@ -4514,6 +5985,9 @@ pub unsafe extern "C" fn PyNumber_Invert(o: *mut PyObject) -> *mut PyObject {
     if o.is_null() {
         return ptr::null_mut();
     }
+    if let Some(r) = unsafe { crate::own_slots::number(o, CSlot::Unary(UnaryKind::Invert)) } {
+        return r;
+    }
     match unsafe { crate::object::clone_object(o) } {
         Object::Int(i) => crate::object::into_owned(Object::Int(!i)),
         Object::Bool(b) => crate::object::into_owned(Object::Int(!i64::from(b))),
@@ -4525,6 +5999,75 @@ pub unsafe extern "C" fn PyNumber_Invert(o: *mut PyObject) -> *mut PyObject {
         ref other => unsafe {
             unary_fallback(o, other, UnarySlot::Invert, "bad operand type for unary ~")
         },
+    }
+}
+
+/// `a <op>= b` for one of the VM's own containers that change in place, or an
+/// instance of a class over one: a new reference to what comes of it, which
+/// is `a` itself unless `b` has a say. `None`, with nothing done, for
+/// anything else.
+///
+/// # Safety
+/// `a` and `b` must be live.
+unsafe fn container_in_place(
+    a: *mut PyObject,
+    b: *mut PyObject,
+    op: BinOp,
+) -> Option<*mut PyObject> {
+    let ty = unsafe { (*a).ob_type };
+    if crate::types::is_flat_scalar(ty)
+        || ptr::eq(ty, crate::types::PyUnicode_Type.as_ptr())
+        || !matches!(
+            op,
+            BinOp::Add | BinOp::Mul | BinOp::Or | BinOp::And | BinOp::Sub | BinOp::Xor
+        )
+    {
+        return None;
+    }
+    let of = unsafe { crate::object::clone_object(a) };
+    let changes = |o: &Object| {
+        matches!(
+            o,
+            Object::List(_) | Object::Set(_) | Object::Dict(_) | Object::ByteArray(_)
+        )
+    };
+    let takes = match &of {
+        Object::Instance(inst) => inst.native.get().is_some_and(changes),
+        o => changes(o),
+    };
+    // (What C allocated answers through its own slots.)
+    let by = unsafe { crate::object::clone_object(b) };
+    if !takes || matches!(by, Object::Foreign(_)) {
+        return None;
+    }
+    let r = crate::interp::ensure_active(|| {
+        crate::interp::with_interp_mut(|interp| interp.inplace_op_public(&of, &by, op.kind()))
+    })?;
+    Some(match r {
+        Ok(v) if v.is_same(&of) => {
+            unsafe {
+                publish_container(a);
+                crate::object::Py_IncRef(a);
+            }
+            a
+        }
+        Ok(v) => crate::object::into_owned(v),
+        Err(e) => {
+            install_runtime_error(e);
+            ptr::null_mut()
+        }
+    })
+}
+
+/// Have the struct `p` of a container show what the VM made of it.
+unsafe fn publish_container(p: *mut PyObject) {
+    unsafe {
+        crate::mirror::sync_list_ob_item(p);
+        crate::mirror::sync_dict_ma_used(p);
+        crate::mirror::sync_set_used(p);
+        if crate::mirror::is_faithful_bytearray(p) {
+            crate::mirror::sync_bytearray_fields(p);
+        }
     }
 }
 
@@ -4595,11 +6138,10 @@ unsafe fn number_inplace_slot(
         ty = unsafe { (*ty).tp_base };
         guard += 1;
     }
-    if slot.is_null() {
-        return None;
-    }
 
-    let r = if matches!(op, BinOp::Pow) {
+    let r = if slot.is_null() {
+        return unsafe { container_in_place(a, b, op) };
+    } else if matches!(op, BinOp::Pow) {
         // `nb_inplace_power` is a ternaryfunc; pass `None` for the modulus.
         let f: TernaryFunc = unsafe { std::mem::transmute(slot) };
         unsafe { f(a, b, crate::singletons::none_ptr()) }
@@ -4798,7 +6340,7 @@ pub unsafe extern "C" fn PyNumber_ToBase(o: *mut PyObject, base: c_int) -> *mut 
     if o.is_null() {
         return ptr::null_mut();
     }
-    let v = unsafe { crate::numbers::PyLong_AsLong(o) };
+    let v = unsafe { crate::numbers::as_i64(o) };
     if crate::errors::pending().is_some() {
         return ptr::null_mut();
     }
@@ -4808,7 +6350,7 @@ pub unsafe extern "C" fn PyNumber_ToBase(o: *mut PyObject, base: c_int) -> *mut 
         16 => format!("{:#x}", v),
         _ => v.to_string(),
     };
-    crate::object::into_owned(Object::from_str(s))
+    crate::texts::make(&s)
 }
 
 // ----------------------------------------------------------------
@@ -4843,6 +6385,9 @@ pub unsafe extern "C" fn PySequence_Concat(a: *mut PyObject, b: *mut PyObject) -
                 }
             }
         }
+    }
+    if let Some(both) = unsafe { crate::seqs::concat(a, b) } {
+        return both;
     }
     let oa = unsafe { crate::object::clone_object(a) };
     let ob = unsafe { crate::object::clone_object(b) };
@@ -4902,20 +6447,25 @@ pub unsafe extern "C" fn PySequence_Repeat(o: *mut PyObject, n: PySsizeT) -> *mu
         return ptr::null_mut();
     }
     let count = n.max(0) as usize;
+    if count == 1
+        && ptr::eq(
+            unsafe { (*o).ob_type },
+            crate::types::PyUnicode_Type.as_ptr(),
+        )
+    {
+        unsafe { crate::object::Py_IncRef(o) };
+        return o;
+    }
+    if let Some(p) = unsafe { crate::seqs::repeat(o, count) } {
+        return p;
+    }
+    if let Some(p) = unsafe { crate::units::repeat(o, count) } {
+        return p;
+    }
     match unsafe { crate::object::clone_object(o) } {
-        Object::List(rc) => {
-            let mut out = Vec::with_capacity(rc.borrow().len() * count);
-            for _ in 0..count {
-                out.extend(rc.borrow().iter().cloned());
-            }
-            crate::object::into_owned(Object::new_list(out))
-        }
-        Object::Tuple(items) => {
-            let mut out = Vec::with_capacity(items.len() * count);
-            for _ in 0..count {
-                out.extend(items.iter().cloned());
-            }
-            crate::object::into_owned(Object::new_tuple(out))
+        // (A longer one may not fit, which the general way reports.)
+        Object::Str(s) if count.saturating_mul(s.len()) < 1 << 20 => {
+            crate::object::into_owned(Object::from_str(s.repeat(count)))
         }
         // `str`/`bytes`/`bytearray` and *foreign* sequences (numpy/pandas
         // objects) carry repetition in their type's `sq_repeat`/`nb_multiply`
@@ -4940,12 +6490,42 @@ pub unsafe extern "C" fn PySequence_InPlaceConcat(
     a: *mut PyObject,
     b: *mut PyObject,
 ) -> *mut PyObject {
+    if a.is_null() || b.is_null() {
+        return ptr::null_mut();
+    }
+    if ptr::eq(unsafe { (*a).ob_type }, crate::types::PyList_Type.as_ptr()) {
+        // (Whatever `b` is, as `list.extend` takes it.)
+        if unsafe { crate::containers::PyList_Extend(a, b) } < 0 {
+            return ptr::null_mut();
+        }
+        unsafe { crate::object::Py_IncRef(a) };
+        return a;
+    }
+    let ty = unsafe { (*a).ob_type }.cast::<crate::layout::PyTypeObjectFull>();
+    if let Some(m) = unsafe { (*ty).tp_as_sequence.as_ref() } {
+        let slot = m.sq_inplace_concat;
+        if !slot.is_null() && !crate::builtin_slots::is_generic_concat_bridge(slot) {
+            // SAFETY: `sq_inplace_concat` is a `binaryfunc`.
+            let f: unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject =
+                unsafe { std::mem::transmute(slot) };
+            return unsafe { f(a, b) };
+        }
+    }
+    if let Some(r) = unsafe { number_inplace_slot(a, b, BinOp::Add) } {
+        return r;
+    }
     unsafe { PySequence_Concat(a, b) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn PySequence_InPlaceRepeat(o: *mut PyObject, n: PySsizeT) -> *mut PyObject {
-    unsafe { PySequence_Repeat(o, n) }
+    if o.is_null() {
+        return ptr::null_mut();
+    }
+    let times = unsafe { crate::numbers::PyLong_FromSsize_t(n) };
+    let r = unsafe { container_in_place(o, times, BinOp::Mul) };
+    unsafe { crate::object::Py_DecRef(times) };
+    r.unwrap_or_else(|| unsafe { PySequence_Repeat(o, n) })
 }
 
 #[no_mangle]
@@ -4953,12 +6533,7 @@ pub unsafe extern "C" fn PySequence_Count(o: *mut PyObject, v: *mut PyObject) ->
     if o.is_null() || v.is_null() {
         return -1;
     }
-    let target = unsafe { crate::object::clone_object(v) };
-    match unsafe { crate::object::clone_object(o) } {
-        Object::List(rc) => rc.borrow().iter().filter(|x| x.eq_value(&target)).count() as PySsizeT,
-        Object::Tuple(items) => items.iter().filter(|x| x.eq_value(&target)).count() as PySsizeT,
-        _ => 0,
-    }
+    unsafe { crate::seqs::search(o, v, crate::seqs::Search::Count) }
 }
 
 #[no_mangle]
@@ -4966,24 +6541,7 @@ pub unsafe extern "C" fn PySequence_Index(o: *mut PyObject, v: *mut PyObject) ->
     if o.is_null() || v.is_null() {
         return -1;
     }
-    let target = unsafe { crate::object::clone_object(v) };
-    match unsafe { crate::object::clone_object(o) } {
-        Object::List(rc) => match rc.borrow().iter().position(|x| x.eq_value(&target)) {
-            Some(idx) => idx as PySsizeT,
-            None => {
-                crate::errors::set_value_error("sequence.index(x): x not in sequence");
-                -1
-            }
-        },
-        Object::Tuple(items) => match items.iter().position(|x| x.eq_value(&target)) {
-            Some(idx) => idx as PySsizeT,
-            None => {
-                crate::errors::set_value_error("sequence.index(x): x not in sequence");
-                -1
-            }
-        },
-        _ => -1,
-    }
+    unsafe { crate::seqs::search(o, v, crate::seqs::Search::Index) }
 }
 
 #[no_mangle]
@@ -4995,55 +6553,34 @@ pub unsafe extern "C" fn PySequence_GetSlice(
     if o.is_null() {
         return ptr::null_mut();
     }
-    match unsafe { crate::object::clone_object(o) } {
-        Object::List(rc) => {
-            let v = rc.borrow();
-            let lo = lo.max(0).min(v.len() as PySsizeT) as usize;
-            let hi = hi.max(0).min(v.len() as PySsizeT) as usize;
-            let lo = lo.min(hi);
-            crate::object::into_owned(Object::new_list(v[lo..hi].to_vec()))
+    if let Some(of) = unsafe { crate::seqs::Seq::of(o) } {
+        return unsafe { crate::seqs::slice(of, lo, hi) };
+    }
+    let obj = unsafe { crate::object::clone_object(o) };
+    // Generic path, like CPython (`mp_subscript` with a slice
+    // object): `obj[lo:hi]` through the VM's full subscript
+    // dispatch, so bytes/bytearray/memoryview, instance
+    // `__getitem__`, and extension slot wrappers all slice.
+    // RFC 0075 WS7 — grpcio's cygrpc server poller slices a
+    // `bytes` tag through this entry point; the old
+    // list/tuple/str-only table killed the serving thread with
+    // a TypeError on the first inbound RPC.
+    let key = Object::Slice(weavepy_vm::sync::Rc::new(weavepy_vm::object::PySlice {
+        start: Object::Int(lo as i64),
+        stop: Object::Int(hi as i64),
+        step: Object::None,
+    }));
+    match crate::interp::ensure_active(|| {
+        crate::interp::with_interp_mut(|interp| interp.subscr_get_public(&obj, &key))
+    }) {
+        Some(Ok(v)) => crate::object::into_owned(v),
+        Some(Err(e)) => {
+            crate::errors::set_pending_from_runtime(e);
+            ptr::null_mut()
         }
-        Object::Tuple(items) => {
-            let lo = lo.max(0).min(items.len() as PySsizeT) as usize;
-            let hi = hi.max(0).min(items.len() as PySsizeT) as usize;
-            let lo = lo.min(hi);
-            crate::object::into_owned(Object::new_tuple(items[lo..hi].to_vec()))
-        }
-        Object::Str(s) => {
-            let chars: Vec<char> = s.chars().collect();
-            let lo = lo.max(0).min(chars.len() as PySsizeT) as usize;
-            let hi = hi.max(0).min(chars.len() as PySsizeT) as usize;
-            let lo = lo.min(hi);
-            let collected: String = chars[lo..hi].iter().collect();
-            crate::object::into_owned(Object::from_str(collected))
-        }
-        obj => {
-            // Generic path, like CPython (`mp_subscript` with a slice
-            // object): `obj[lo:hi]` through the VM's full subscript
-            // dispatch, so bytes/bytearray/memoryview, instance
-            // `__getitem__`, and extension slot wrappers all slice.
-            // RFC 0075 WS7 — grpcio's cygrpc server poller slices a
-            // `bytes` tag through this entry point; the old
-            // list/tuple/str-only table killed the serving thread with
-            // a TypeError on the first inbound RPC.
-            let key = Object::Slice(weavepy_vm::sync::Rc::new(weavepy_vm::object::PySlice {
-                start: Object::Int(lo as i64),
-                stop: Object::Int(hi as i64),
-                step: Object::None,
-            }));
-            match crate::interp::ensure_active(|| {
-                crate::interp::with_interp_mut(|interp| interp.subscr_get_public(&obj, &key))
-            }) {
-                Some(Ok(v)) => crate::object::into_owned(v),
-                Some(Err(e)) => {
-                    crate::errors::set_pending_from_runtime(e);
-                    ptr::null_mut()
-                }
-                None => {
-                    crate::errors::set_type_error("PySequence_GetSlice: not a sequence");
-                    ptr::null_mut()
-                }
-            }
+        None => {
+            crate::errors::set_type_error("PySequence_GetSlice: not a sequence");
+            ptr::null_mut()
         }
     }
 }
@@ -5058,33 +6595,23 @@ pub unsafe extern "C" fn PySequence_SetSlice(
     if o.is_null() {
         return -1;
     }
-    let replacement: Vec<Object> = if v.is_null() {
-        Vec::new()
-    } else {
-        match unsafe { crate::object::clone_object(v) } {
-            Object::List(rc) => rc.borrow().clone(),
-            Object::Tuple(items) => items.iter().cloned().collect(),
-            _ => return -1,
+    if let Some(n) = unsafe { crate::mirror::list_len_now(o) } {
+        let (lo, hi) = crate::seqs::cut_from_end(lo, hi, n);
+        let done = unsafe { crate::seqs::splice(o, lo as PySsizeT, hi as PySsizeT, v) };
+        if let Some(done) = done {
+            return done;
         }
-    };
-    match unsafe { crate::object::clone_object(o) } {
-        Object::List(rc) => {
-            {
-                let mut list = rc.borrow_mut();
-                let len = list.len();
-                let lo = (lo.max(0) as usize).min(len);
-                let hi = (hi.max(0) as usize).min(len);
-                let hi = hi.max(lo);
-                list.splice(lo..hi, replacement);
-            }
-            // Keep the faithful mirror's `ob_item` coherent with the spliced
-            // prefix `Rc` (see `PyObject_SetItem`); a slice replacement can
-            // grow or shrink the list, so `ob_size` is republished too.
-            unsafe { crate::mirror::sync_list_ob_item(o) };
-            0
-        }
-        _ => -1,
     }
+    let part = crate::object::into_owned(Object::Slice(weavepy_vm::sync::Rc::new(
+        weavepy_vm::object::PySlice {
+            start: Object::Int(lo as i64),
+            stop: Object::Int(hi as i64),
+            step: Object::None,
+        },
+    )));
+    let r = unsafe { PyObject_SetItem(o, part, v) };
+    unsafe { crate::object::Py_DecRef(part) };
+    r
 }
 
 #[no_mangle]
@@ -5101,34 +6628,11 @@ pub unsafe extern "C" fn PySequence_DelItem(o: *mut PyObject, idx: PySsizeT) -> 
     if o.is_null() {
         return -1;
     }
-    match unsafe { crate::object::clone_object(o) } {
-        Object::List(rc) => {
-            let mut list = rc.borrow_mut();
-            let len = list.len();
-            let i = if idx < 0 {
-                (len as PySsizeT + idx) as usize
-            } else {
-                idx as usize
-            };
-            if i >= len {
-                crate::errors::set_pending(
-                    Some(
-                        weavepy_vm::builtin_types::builtin_types()
-                            .index_error
-                            .clone(),
-                    ),
-                    Object::from_static("list assignment index out of range"),
-                );
-                return -1;
-            }
-            list.remove(i);
-            drop(list);
-            // Keep the faithful mirror's `ob_item` coherent (see
-            // `PyObject_SetItem`); a deletion shifts the tail and shrinks
-            // `ob_size`.
-            unsafe { crate::mirror::sync_list_ob_item(o) };
-            0
-        }
-        _ => -1,
+    if let Some(done) = unsafe { crate::seqs::delete(o, idx) } {
+        return done;
     }
+    let i = unsafe { crate::numbers::PyLong_FromSsize_t(idx) };
+    let r = unsafe { PyObject_DelItem(o, i) };
+    unsafe { crate::object::Py_DecRef(i) };
+    r
 }

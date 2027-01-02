@@ -11,6 +11,7 @@ use super::{
 };
 use crate::error::{type_error, RuntimeError};
 use crate::object::Object;
+use crate::shared_value::SharedStr;
 use crate::sync::Rc;
 use crate::sync::RefCell;
 
@@ -28,7 +29,10 @@ pub(crate) struct Statement {
     pub ptr: usize,
     /// First-keyword classification (`INSERT`/`UPDATE`/`DELETE`/`REPLACE`).
     pub is_dml: bool,
-    pub sql: String,
+    pub sql: SharedStr,
+    /// The `description` built for it and how often SQLite had prepared it
+    /// again by then (see [`build_description`]).
+    pub described: Option<(c_int, Object)>,
     /// The `sqlite3*` this statement was prepared against — guards the
     /// statement cache across `Connection.__init__` re-init.
     pub db: usize,
@@ -72,7 +76,8 @@ impl Statement {
             return Ok(Self {
                 ptr: 0,
                 is_dml: false,
-                sql: sql.to_owned(),
+                sql: SharedStr::from(sql),
+                described: None,
                 db: db as usize,
             });
         }
@@ -92,7 +97,8 @@ impl Statement {
         Ok(Self {
             ptr: stmt as usize,
             is_dml,
-            sql: sql.to_owned(),
+            sql: SharedStr::from(sql),
+            described: None,
             db: db as usize,
         })
     }
@@ -176,12 +182,13 @@ pub(crate) fn sql_is_dml(sql: &str) -> bool {
             break;
         }
     }
-    let word: String = s
-        .chars()
-        .take_while(|c| c.is_ascii_alphabetic())
-        .collect::<String>()
-        .to_ascii_uppercase();
-    matches!(word.as_str(), "INSERT" | "UPDATE" | "DELETE" | "REPLACE")
+    let end = s
+        .bytes()
+        .position(|b| !b.is_ascii_alphabetic())
+        .unwrap_or(s.len());
+    ["INSERT", "UPDATE", "DELETE", "REPLACE"]
+        .iter()
+        .any(|w| s[..end].eq_ignore_ascii_case(w))
 }
 
 /// CPython pre-checks the SQL byte length against
@@ -257,9 +264,9 @@ fn bind_one(
             unsafe { ffi::sqlite3_bind_double(stmt, idx, *f) }
         }
         Object::Str(s) => {
-            let text = s.to_string();
+            let text: &str = s;
             // SAFETY: SQLITE_TRANSIENT makes sqlite copy the buffer
-            // before returning, so the temporary is safe to drop.
+            // before returning.
             unsafe {
                 ffi::sqlite3_bind_text64(
                     stmt,
@@ -431,15 +438,11 @@ pub(crate) fn bind_parameters(
                     .ok_or_else(|| crate::error::index_error("list index out of range"))
             })
         }
-        Object::Tuple(t) => {
-            let items: Vec<Object> = t.iter().cloned().collect();
-            bind_sequence(ip, db, stmt, expected, items.len(), |_, i| {
-                items
-                    .get(i)
-                    .cloned()
-                    .ok_or_else(|| crate::error::index_error("tuple index out of range"))
-            })
-        }
+        Object::Tuple(t) => bind_sequence(ip, db, stmt, expected, t.len(), |_, i| {
+            t.get(i)
+                .cloned()
+                .ok_or_else(|| crate::error::index_error("tuple index out of range"))
+        }),
         other => {
             let cls = crate::builtins::class_of(other);
             let dict_cls = crate::builtin_types::builtin_types().dict_.clone();
@@ -583,6 +586,9 @@ pub(crate) const PARSE_COLNAMES: i64 = 2;
 
 /// Per-column converter resolution, done once per execute.
 pub(crate) fn resolve_converters(stmt: &Statement, detect_types: i64) -> Vec<Option<Object>> {
+    if detect_types == 0 {
+        return Vec::new();
+    }
     let n = stmt.column_count();
     let mut out = Vec::with_capacity(n as usize);
     for i in 0..n {
@@ -625,10 +631,21 @@ pub(crate) fn resolve_converters(stmt: &Statement, detect_types: i64) -> Vec<Opt
 
 /// The `description` 7-tuples. With PARSE_COLNAMES the visible name is
 /// truncated at the `[type]` annotation (`_pysqlite_build_column_name`).
-pub(crate) fn build_description(stmt: &Statement, detect_types: i64) -> Object {
+///
+/// Kept with the statement while SQLite has it prepared as it was: a
+/// change of the schema has it prepared again, which its counter shows.
+pub(crate) fn build_description(stmt: &mut Statement, detect_types: i64) -> Object {
     let n = stmt.column_count();
     if n == 0 {
         return Object::None;
+    }
+    // SAFETY: live statement; its counters only grow.
+    let prepared =
+        unsafe { ffi::sqlite3_stmt_status(stmt.stmt(), ffi::SQLITE_STMTSTATUS_REPREPARE, 0) };
+    if let Some((then, desc)) = &stmt.described {
+        if *then == prepared {
+            return desc.clone();
+        }
     }
     let mut cols = Vec::with_capacity(n as usize);
     for i in 0..n {
@@ -648,7 +665,9 @@ pub(crate) fn build_description(stmt: &Statement, detect_types: i64) -> Object {
             Object::None,
         ]));
     }
-    Object::new_tuple(cols)
+    let desc = Object::new_tuple(cols);
+    stmt.described = Some((prepared, desc.clone()));
+    desc
 }
 
 /// Read the current row, applying converters and the text factory.
@@ -660,6 +679,10 @@ pub(crate) fn fetch_row(
 ) -> Result<Vec<Object>, RuntimeError> {
     let n = stmt.column_count();
     let mut out = Vec::with_capacity(n as usize);
+    // (With no converter to run, the text factory can't change between two
+    // columns but through itself.)
+    let text_is_str =
+        converters.iter().all(Option::is_none) && is_str_type(&conn.borrow().text_factory);
     for i in 0..n {
         // Converter columns receive raw bytes (or None for NULL) —
         // regardless of the sqlite storage class.
@@ -685,6 +708,19 @@ pub(crate) fn fetch_row(
                 // SAFETY: as above.
                 Object::Float(unsafe { ffi::sqlite3_column_double(stmt.stmt(), i) })
             }
+            ffi::SQLITE_TEXT if text_is_str => {
+                match with_column_bytes(stmt, i, |b| {
+                    std::str::from_utf8(b).ok().map(Object::from_str)
+                }) {
+                    Some(Some(text)) => text,
+                    None => Object::from_static(""),
+                    // (Not UTF-8: the error is raised below.)
+                    Some(None) => {
+                        let bytes = column_bytes(stmt, i).unwrap_or_default();
+                        apply_text_factory(ip, conn, bytes, stmt, i)?
+                    }
+                }
+            }
             ffi::SQLITE_BLOB => Object::new_bytes(column_bytes(stmt, i).unwrap_or_default()),
             _ => {
                 // TEXT — routed through the connection's text_factory.
@@ -700,17 +736,27 @@ pub(crate) fn fetch_row(
 /// Raw column bytes; `None` when sqlite hands back a NULL pointer
 /// (SQL NULL or a zero-sized value).
 fn column_bytes(stmt: &Statement, i: i32) -> Option<Vec<u8>> {
+    with_column_bytes(stmt, i, <[u8]>::to_vec)
+}
+
+/// `f` over the raw column bytes in place (see [`column_bytes`]).
+#[inline]
+fn with_column_bytes<R>(stmt: &Statement, i: i32, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
     // SAFETY: live statement positioned on a row; blob pointer is valid
-    // for `bytes` bytes until the next sqlite call on this statement.
+    // for `bytes` bytes until the next sqlite call on this statement,
+    // which `f` doesn't make.
     unsafe {
         let p = ffi::sqlite3_column_blob(stmt.stmt(), i).cast::<u8>();
         let n = ffi::sqlite3_column_bytes(stmt.stmt(), i) as usize;
-        if p.is_null() {
-            None
-        } else {
-            Some(std::slice::from_raw_parts(p, n).to_vec())
-        }
+        (!p.is_null()).then(|| f(std::slice::from_raw_parts(p, n)))
     }
+}
+
+/// Whether `factory` is `str` itself, the default text factory.
+#[inline]
+pub(crate) fn is_str_type(factory: &Object) -> bool {
+    matches!(factory, Object::Type(t)
+        if Rc::ptr_eq(t, &crate::builtin_types::builtin_types().str_))
 }
 
 fn apply_text_factory(
@@ -723,8 +769,7 @@ fn apply_text_factory(
     let factory = conn.borrow().text_factory.clone();
     // Default (str): decode UTF-8, with CPython's OperationalError shape
     // on failure.
-    let is_str = matches!(&factory, Object::Type(t) if t.name == "str");
-    if is_str {
+    if is_str_type(&factory) {
         return match String::from_utf8(bytes) {
             Ok(s) => Ok(Object::from_str(s)),
             Err(e) => Err(raise(
@@ -756,10 +801,11 @@ fn apply_text_factory(
 }
 
 /// Interface-level check used by cursor.execute: sql must be str.
-pub(crate) fn require_sql_str(obj: Option<&Object>) -> Result<String, RuntimeError> {
+pub(crate) fn require_sql_str(obj: Option<&Object>) -> Result<SharedStr, RuntimeError> {
     match obj {
+        Some(Object::Str(s)) => Ok(s.clone()),
         Some(other) => match super::as_text(other) {
-            Some(text) => text,
+            Some(text) => text.map(SharedStr::from),
             None => Err(type_error(format!(
                 "execute() argument 1 must be str, not {}",
                 other.type_name_owned()
@@ -774,18 +820,26 @@ pub(crate) fn require_sql_str(obj: Option<&Object>) -> Result<String, RuntimeErr
 /// in use (single borrower) and returned by the cursor when finished.
 pub(crate) fn cache_take(conn: &Rc<RefCell<ConnState>>, sql: &str) -> Option<Statement> {
     let mut st = conn.borrow_mut();
-    if let Some(pos) = st.stmt_cache.iter().position(|(s, _)| s == sql) {
-        let (sql, ptr) = st.stmt_cache.remove(pos);
-        let stmt = Statement {
-            ptr,
-            is_dml: sql_is_dml(&sql),
-            sql,
-            db: st.db,
-        };
-        stmt.reset();
-        return Some(stmt);
-    }
-    None
+    // (The last one used first: a loop runs one statement again and again.)
+    let pos = st.stmt_cache.iter().rposition(|held| &*held.sql == sql)?;
+    let held = st.stmt_cache.remove(pos);
+    // (Reset and its bindings cleared when it was put here.)
+    Some(Statement {
+        ptr: held.ptr,
+        is_dml: held.is_dml,
+        sql: held.sql,
+        described: held.described,
+        db: st.db,
+    })
+}
+
+/// A statement waiting in a connection's cache.
+pub(crate) struct Cached {
+    sql: SharedStr,
+    /// Raw `sqlite3_stmt*`.
+    pub ptr: usize,
+    is_dml: bool,
+    described: Option<(c_int, Object)>,
 }
 
 pub(crate) fn cache_put(conn: &Rc<RefCell<ConnState>>, mut stmt: Statement) {
@@ -801,13 +855,17 @@ pub(crate) fn cache_put(conn: &Rc<RefCell<ConnState>>, mut stmt: Statement) {
         return;
     }
     stmt.reset();
-    let sql = std::mem::take(&mut stmt.sql);
-    st.stmt_cache.push((sql, stmt.ptr));
+    st.stmt_cache.push(Cached {
+        sql: stmt.sql.clone(),
+        ptr: stmt.ptr,
+        is_dml: stmt.is_dml,
+        described: stmt.described.take(),
+    });
     stmt.ptr = 0;
     while st.stmt_cache.len() > st.cached_statements {
-        let (_, ptr) = st.stmt_cache.remove(0);
+        let held = st.stmt_cache.remove(0);
         // SAFETY: evicted pointer is a live statement owned by the cache.
-        unsafe { ffi::sqlite3_finalize(ptr as *mut ffi::sqlite3_stmt) };
+        unsafe { ffi::sqlite3_finalize(held.ptr as *mut ffi::sqlite3_stmt) };
     }
 }
 

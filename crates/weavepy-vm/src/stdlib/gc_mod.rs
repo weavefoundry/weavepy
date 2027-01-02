@@ -19,6 +19,14 @@ thread_local! {
     static GC_THRESHOLD: RefCell<(i64, i64, i64)> = const { RefCell::new((2000, 10, 10)) };
 }
 
+/// For an OS thread that goes on to run another Python thread (see
+/// `thread_real`'s worker pool): the collector settings `gc` reports, as a new thread starts with.
+pub(crate) fn reset_thread() {
+    let _ = GC_ENABLED.try_with(|c| *c.borrow_mut() = true);
+    let _ = GC_DEBUG.try_with(|c| *c.borrow_mut() = 0);
+    let _ = GC_THRESHOLD.try_with(|c| *c.borrow_mut() = (2000, 10, 10));
+}
+
 pub fn build(_cache: &ModuleCache) -> Rc<PyModule> {
     let dict = Rc::new(RefCell::new(DictData::default()));
     {
@@ -242,7 +250,7 @@ fn get_stats(_args: &[Object]) -> Result<Object, RuntimeError> {
         DictKey(Object::from_static("uncollectable")),
         Object::Int(0),
     );
-    Ok(Object::new_list(vec![Object::Dict(Rc::new(RefCell::new(
-        stat,
-    )))]))
+    Ok(Object::new_list(vec![crate::gc_trace::built(
+        Object::Dict(Rc::new(RefCell::new(stat))),
+    )]))
 }

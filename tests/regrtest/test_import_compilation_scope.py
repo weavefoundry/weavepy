@@ -1,4 +1,5 @@
 """Nested, failed, and sustained imports retain ordinary Python behavior."""
+import importlib
 import os
 import sys
 import tempfile
@@ -7,6 +8,9 @@ import tempfile
 def write_module(directory, name, source):
     with open(os.path.join(directory, name + ".py"), "w") as stream:
         stream.write(source)
+    # (A directory's listing is cached by its modification time, which two
+    # writes close together can share.)
+    importlib.invalidate_caches()
 
 
 with tempfile.TemporaryDirectory() as directory:

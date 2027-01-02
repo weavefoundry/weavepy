@@ -72,6 +72,11 @@ indexmap    = "2.5"
 itoa        = "1.0"
 portable-atomic = "1.15"
 regex       = "1.10"
+# The lazy byte automaton alone (no pattern parser, Unicode tables or full
+# DFA): `_sre` translates its own compiled code for a search's start
+# prefilter.
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "meta", "hybrid", "perf"] }
+regex-syntax   = { version = "0.8", default-features = false, features = ["std"] }
 fancy-regex = "0.13"
 serde       = { version = "1.0", features = ["derive"] }
 serde_json  = "1.0"
@@ -100,6 +105,9 @@ crc32fast   = "1.4"
 # `zlib` conformance: preset dictionaries (`set_dictionary`), configurable
 # `window_bits` (`new_with_window_bits`), and gzip framing (`new_gzip`).
 flate2      = { version = "1.0", default-features = false, features = ["zlib-rs"] }
+# (Its checksum alone, which `flate2` doesn't export.)
+zlib-rs     = { version = "0.6", default-features = false }
+scrypt      = { version = "0.11", default-features = false }
 
 # RFC 0019 — numerics and serialization.
 num-bigint  = "0.4"
@@ -138,6 +146,8 @@ memchr                = "2.8"
 libc                  = "0.2"
 libmimalloc-sys       = { version = "0.1.49", default-features = false }
 rustls                = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# rustls's crypto provider; `hashlib` takes its SHA-256, SHA-384 and SHA-512.
+ring                  = { version = "0.17", default-features = false }
 rustls-pki-types      = "1.7"
 # PKCS#8 "ENCRYPTED PRIVATE KEY" (PBES2) decryption for password-protected
 # keys in SSLContext.load_cert_chain.
@@ -152,6 +162,8 @@ x509-parser           = "0.16"
 
 # RFC 0024 — real OS threads, GIL, cycle GC, weakrefs.
 parking_lot           = "0.12"
+parking_lot_core      = "0.9"
+smallvec              = { version = "1.15", features = ["union"] }
 crossbeam-channel     = "0.5"
 crossbeam-utils       = "0.8"
 
@@ -195,13 +207,25 @@ proptest    = "1.5"
 # patch only flips on the already-compiled coders; the crate is otherwise byte-
 # for-byte lzma-sys 0.1.20 (heavy non-compiled trees like docs/po/tests/cli are
 # trimmed). The override applies transitively, so `xz2` picks it up too.
+#
+# `libmimalloc-sys` is patched to reuse the block freed last (see
+# `vendor/libmimalloc-sys/README.md`); `mimalloc` picks it up.
+#
+# `parking_lot_core` has one more function, for the child of a `fork` (see
+# `vendor/parking_lot_core/README.md`); `parking_lot` picks it up.
 [patch.crates-io]
 lzma-sys = { path = "vendor/lzma-sys" }
+libmimalloc-sys = { path = "vendor/libmimalloc-sys" }
+parking_lot_core = { path = "vendor/parking_lot_core" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
 unreachable_pub        = "warn"
 missing_debug_implementations = "warn"
+# `--cfg weavepy_memcheck` builds an interpreter for Valgrind's Memcheck: the
+# system allocator, and no dead instances kept for reuse, so that a use of
+# freed memory shows (see tools/memcheck.sh).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(weavepy_memcheck)"] }
 
 [workspace.lints.clippy]
 # Sensible-but-strict default. Loosen per-crate as needed.

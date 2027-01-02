@@ -1443,6 +1443,11 @@ fn run_subprocess(
             } else {
                 TestStatus::Fail
             };
+            // A script that has nothing to run here (no C compiler, no zone
+            // data) says so by raising `SkipTest` as it loads.
+            if test_status == TestStatus::Fail && skipped_at_load(&stderr) {
+                test_status = TestStatus::Skip;
+            }
             // RFC 0068 WS7: a `divergence` row grades `Divergence` only
             // when the run failed *exactly* its enumerated ids. A clean
             // pass, an error exit, or a different failure set keeps the
@@ -1623,6 +1628,15 @@ fn system_exit_is_success(code: &weavepy::vm::object::Object) -> bool {
         Object::Str(s) => s.is_empty(),
         _ => false,
     }
+}
+
+/// Whether a script's standard error ends with an uncaught `SkipTest`.
+fn skipped_at_load(stderr: &str) -> bool {
+    stderr
+        .trim_end()
+        .lines()
+        .next_back()
+        .is_some_and(|line| line.starts_with("unittest.case.SkipTest"))
 }
 
 /// RFC 0068 WS7 — grade a failing run against a `divergence` row's

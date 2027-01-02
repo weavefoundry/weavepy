@@ -1,11 +1,18 @@
 """Exact weakref methods preserve their wrapper and callback owners."""
 import gc
 import threading
+import traceback
 import weakref
 
 
 class Node:
     pass
+
+
+def is_dead(representation):
+    # (A live weakref's repr holds two addresses, whose hex digits can
+    # spell "dead": only the dead form ends this way.)
+    return representation.endswith('; dead>')
 
 
 def explicit_new(owner, callback):
@@ -27,7 +34,7 @@ def saved_owner(method_name, construct=weakref.ref):
     if method_name == '__call__':
         assert method() is owner
     else:
-        assert 'dead' not in method()
+        assert not is_dead(method())
     assert events == []
     del owner
     gc.collect()
@@ -35,7 +42,7 @@ def saved_owner(method_name, construct=weakref.ref):
     if method_name == '__call__':
         assert method() is None
     else:
-        assert 'dead' in method()
+        assert is_dead(method())
     assert method.__self__.__callback__ is None
     del method
     gc.collect()
@@ -63,7 +70,7 @@ for _ in range(20):
 del owner
 gc.collect()
 assert reference() is call() is None
-assert representation() == repr(reference) and 'dead' in representation()
+assert representation() == repr(reference) and is_dead(representation())
 assert hash(reference) == original_hash
 del reference, call, representation
 gc.collect()
@@ -124,14 +131,14 @@ def worker(alive):
         assert call.__self__ is representation.__self__
         if alive:
             assert call() is owner
-            assert 'dead' not in representation()
+            assert not is_dead(representation())
         else:
             assert call() is None
-            assert 'dead' in representation()
+            assert is_dead(representation())
         for name in ('__call__', '__repr__'):
             saved_owner(name)
     except BaseException as error:
-        errors.append(error)
+        errors.append(''.join(traceback.format_exception(error)))
 
 
 thread = threading.Thread(target=worker, args=(True,))

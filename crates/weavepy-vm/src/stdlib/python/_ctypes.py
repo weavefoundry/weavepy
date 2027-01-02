@@ -137,15 +137,25 @@ if _sys.platform == "win32":
         CPython's ``format_error`` (callproc.c)."""
         return _nat.format_error(code)
 
+    class COMError(Exception):
+        """Raised when a COM method call failed."""
+
+        def __init__(self, hresult, text, details, /):
+            self.args = (text, details)
+            self.hresult = hresult
+            self.text = text
+            self.details = details
+
+    COMError.__module__ = "_ctypes"
+
     def _check_HRESULT(result):
         # CPython's check_hresult (callproc.c) raises via
         # PyErr_SetFromWindowsErr when FAILED(hr) — i.e. the HRESULT is
         # negative as a signed 32-bit int — and returns the value
         # otherwise. We raise the same WinError-shaped OSError (winerror
-        # carries the HRESULT). Divergence note: ctypes' *COMError* (an
-        # HRESULT failure returned by a COM method call through a
-        # FUNCFLAG_HRESULT prototype) does not exist in WeavePy; OleDLL
-        # results route through this checker and get OSError instead.
+        # carries the HRESULT). A `COMError` (an HRESULT failure of a COM
+        # method called through a FUNCFLAG_HRESULT prototype) isn't raised:
+        # WeavePy has no COM object model.
         if result < 0:
             raise OSError(None, FormatError(result).strip(), None, result)
         return result
@@ -158,11 +168,8 @@ if _sys.platform == "win32":
             "COM pointers are not supported by WeavePy")
 
     def LoadLibrary(name, load_flags=0):
-        """CPython's ``load_library`` (``LoadLibraryExW``-based,
-        callproc.c). ``load_flags`` is ctypes' ``winmode``; the native
-        loader currently applies plain ``LoadLibraryW`` default search
-        semantics and ignores the flag bits (RFC 0063 documents the
-        divergence)."""
+        """CPython's ``load_library`` (``LoadLibraryExW``, callproc.c).
+        ``load_flags`` is ctypes' ``winmode``."""
         return _nat.dlopen(name, load_flags)
 
     def FreeLibrary(handle):
@@ -189,6 +196,7 @@ class _StgInfo:
         "format",       # PEP 3118 format string, or None (=> "B")
         "pointer_type", # cached POINTER(cls) (3.14 `__pointer_type__`)
         "ffi_descr",    # cached by-value aggregate descriptor for the bridge
+        "kind",         # the native functions' `code` and what the type is
     )
 
     def __init__(self):
@@ -204,6 +212,17 @@ class _StgInfo:
         self.format = None
         self.pointer_type = None
         self.ffi_descr = None
+        self.kind = 0
+
+
+# `_StgInfo.kind` (ctypes_native/fast.rs): a code in the low byte, and these.
+_K_SWAPPED = 1 << 8
+_K_SUBCLASS = 1 << 9
+_K_ARRAY = 1 << 10
+_K_POINTER = 1 << 11
+_K_FUNC = 1 << 12
+_K_STRUCT = 1 << 13
+_K_SIMPLE = 1 << 14
 
 
 _PEP_STD_SIZE = {"b": 1, "B": 1, "h": 2, "H": 2, "i": 4, "I": 4,
@@ -227,11 +246,11 @@ _MISSING = object()  # getattr sentinel: "attribute absent" vs. a None value
 
 
 def _tp_full_name(tp):
-    """CPython's %T: the fully qualified type name ("ctypes.c_char_p",
-    "int" for builtins)."""
+    """CPython's %T: the qualified name of a type, after its module unless
+    that is `builtins` or `__main__`."""
     mod = getattr(tp, "__module__", None)
     qn = getattr(tp, "__qualname__", tp.__name__)
-    if mod is None or mod == "builtins":
+    if mod in (None, "builtins", "__main__"):
         return qn
     return "%s.%s" % (mod, qn)
 
@@ -282,6 +301,13 @@ _INT_CODES = {
     "Q": (_nat.sizeof_code("q"), False),
     "v": (_nat.sizeof_code("h"), True),
 }
+
+
+def _index_or(value, message):
+    """An index, or a `TypeError` with `message` for what can't be one."""
+    if not hasattr(type(value), "__index__"):
+        raise TypeError(message)
+    return _index(value)
 
 
 def _index(value):
@@ -360,11 +386,12 @@ def _simple_get(code, obj, off=0, swap=False):
         v = int.from_bytes(_read_at(obj, off, _PTR), _BO)
         if not v:
             raise ValueError("PyObject is NULL")
-        mask = (1 << (8 * _PTR)) - 1
         root = obj
         while root._b_base_ is not None:
             root = root._b_base_
-        found = _find_kept_by_id(root._objects, v, mask)
+        if v == _marker_of(None):
+            return None
+        found = _find_kept_by_id(root._objects, v)
         if found is not _SENTINEL:
             return found
         raise ValueError("PyObject is NULL")
@@ -374,17 +401,22 @@ def _simple_get(code, obj, off=0, swap=False):
 _SENTINEL = object()
 
 
-def _find_kept_by_id(objs, marker, mask):
+def _marker_of(value):
+    # (An id can be 0, which in the buffer means no object.)
+    mask = (1 << (8 * _PTR)) - 1
+    return id(value) & mask or mask
+
+
+def _find_kept_by_id(objs, marker):
     if objs is None:
         return _SENTINEL
+    if _marker_of(objs) == marker:
+        return objs
     if isinstance(objs, dict):
         for kept in objs.values():
-            found = _find_kept_by_id(kept, marker, mask)
+            found = _find_kept_by_id(kept, marker)
             if found is not _SENTINEL:
                 return found
-        return _SENTINEL
-    if id(objs) & mask == marker:
-        return objs
     return _SENTINEL
 
 
@@ -428,9 +460,8 @@ def _simple_set(code, obj, value, off=0, swap=False):
 
     Returns ``(keep, shadow)``: the object to record on the keepalive list
     (CPython setfuncs return the kept object or None) plus an optional
-    private NUL-terminated backing buffer that must live exactly as long
-    as the kept object (WeavePy bytes objects are not NUL-terminated in
-    memory, so ``z``/``Z`` pointers aim at a shadow copy).
+    private backing buffer that must live exactly as long as the kept
+    object (a ``Z`` pointer aims at a wide copy of the string).
     """
     bo = _BO_SWAP if swap else _BO
     fp = _FP_SWAP if swap else _FP
@@ -446,7 +477,13 @@ def _simple_set(code, obj, value, off=0, swap=False):
         return None, None
     if code == "f":
         import struct as _struct
-        _write_at(obj, off, _struct.pack(fp + "f", _as_float(value)))
+        value = _as_float(value)
+        try:
+            data = _struct.pack(fp + "f", value)
+        except OverflowError:
+            # (C's conversion, which `struct` checks and ctypes doesn't.)
+            data = _struct.pack(fp + "f", float("inf" if value > 0 else "-inf"))
+        _write_at(obj, off, data)
         return None, None
     if code in ("d", "g"):
         import struct as _struct
@@ -509,11 +546,10 @@ def _simple_set(code, obj, value, off=0, swap=False):
             _write_at(obj, off, iv.to_bytes(_PTR, _BO))
             return None, None
         if isinstance(value, bytes):
-            shadow = bytearray(value)
-            shadow.append(0)
-            iv = _nat.addressof_buffer(shadow)
+            # The bytes' own memory, which a zero follows, as in CPython.
+            iv = _nat.addressof_buffer(value)
             _write_at(obj, off, iv.to_bytes(_PTR, _BO))
-            return value, shadow
+            return value, None
         raise TypeError(
             "bytes or integer address expected instead of %s instance"
             % type(value).__name__
@@ -536,8 +572,7 @@ def _simple_set(code, obj, value, off=0, swap=False):
             % type(value).__name__
         )
     if code == "O":
-        marker = id(value) & ((1 << (8 * _PTR)) - 1)
-        _write_at(obj, off, marker.to_bytes(_PTR, _BO))
+        _write_at(obj, off, _marker_of(value).to_bytes(_PTR, _BO))
         return value, None
     raise TypeError("unknown type code %r" % code)
 
@@ -858,7 +893,8 @@ class CField:
             if len(data) < finfo.size:
                 data += b"\x00"
             elif len(data) > finfo.size:
-                raise ValueError("byte string too long")
+                raise ValueError("bytes too long (%d, maximum length %d)"
+                                 % (len(data), finfo.size))
             _write_at(obj, self.byte_offset, data)
             return
         if akind == "u":
@@ -867,12 +903,12 @@ class CField:
                     "unicode string expected instead of %s instance"
                     % (_builtins.type(value).__name__,))
             nchars = finfo.size // _WCHAR
-            nul = value.find("\x00")
-            data = value if nul < 0 else value[:nul]
-            if len(data) > nchars:
-                raise ValueError("string too long")
-            raw = b"".join(ord(c).to_bytes(_WCHAR, _BO) for c in data)
-            if len(data) < nchars:
+            # (U_set: the whole string, nulls and all, unlike `s_set`.)
+            if len(value) > nchars:
+                raise ValueError("string too long (%d, maximum length %d)"
+                                 % (len(value), nchars))
+            raw = b"".join(ord(c).to_bytes(_WCHAR, _BO) for c in value)
+            if len(value) < nchars:
                 raw += (0).to_bytes(_WCHAR, _BO)
             _write_at(obj, self.byte_offset, raw)
             return
@@ -898,6 +934,10 @@ class CField:
         return v
 
     def _set_bits(self, obj, value):
+        if isinstance(value, _CData) and not isinstance(value, self.type):
+            raise TypeError(
+                "incompatible types, %s instance instead of %s instance"
+                % (type(value).__name__, self.type.__name__))
         value = _index(value)
         v, size, _signed, bo = self._unit(obj)
         mask = (1 << self._bitfield_size) - 1
@@ -992,7 +1032,8 @@ class _CDataMeta(type):
     def from_address(cls, address):
         _info_req(cls)
         inst = _blank(cls)
-        object.__setattr__(inst, "_b_addr", _index(address))
+        object.__setattr__(inst, "_b_addr",
+                           _index_or(address, "integer expected"))
         return inst
 
     def from_buffer(cls, source, offset=0):
@@ -1020,9 +1061,12 @@ class _CDataMeta(type):
 
     def from_buffer_copy(cls, source, offset=0):
         info = _info_req(cls)
-        if isinstance(source, str):
-            raise TypeError(
-                "a bytes-like object is required, not 'str'")
+        if not isinstance(source, (bytes, bytearray, memoryview)):
+            try:
+                source = memoryview(source)
+            except TypeError:
+                raise TypeError("a bytes-like object is required, not '%s'"
+                                % type(source).__name__) from None
         # Release the temporary view eagerly: CPython's refcounting drops
         # its export the moment the C call returns, and test_frombuffer
         # asserts the source is resizable again right after the copy.
@@ -1042,10 +1086,8 @@ class _CDataMeta(type):
     def in_dll(cls, dll, name):
         try:
             addr = _nat.dlsym(dll._handle, name)
-        except OSError:
-            addr = 0
-        if not addr:
-            raise ValueError("%s: symbol not found" % name)
+        except OSError as exc:
+            raise ValueError(str(exc)) from None
         return cls.from_address(addr)
 
     def from_param(cls, value):
@@ -1103,6 +1145,9 @@ class PyCSimpleType(_CDataMeta):
         info.size = _nat.sizeof_code(code)
         info.align = _nat.alignment_code(code)
         info.swapped = bool(namespace.get("_swapped_"))
+        info.kind = (_K_SIMPLE | ord(code)
+                     | (_K_SWAPPED if info.swapped else 0)
+                     | (0 if _is_direct_simple(cls) else _K_SUBCLASS))
         info.format = ((">" if _BO == "little" else "<")
                        if info.swapped else _FP) \
             + _pep_simple_char(code, info.size)
@@ -1155,18 +1200,17 @@ def _points_at_code(value, code):
 
 
 def _simple_param(cls, code, value):
-    # A bytes/str argument marshals to a pointer that CPython aims *into
-    # the object's own buffer* — valid for the object's lifetime, and
-    # callees legally stash it past the call (lxml compares a capsule
-    # context set by an earlier PyCapsule_SetContext(cap, b"...")).
-    # `intern_buffer` returns a process-lifetime deduplicated copy, so
-    # the pointer never dangles (RFC 0076 WS3).
+    # A bytes argument marshals to a pointer into the object's own memory,
+    # valid for the object's lifetime: callees may stash it past the call
+    # (lxml compares a capsule context set by an earlier
+    # PyCapsule_SetContext(cap, b"...")). A str's wide copy lives as long
+    # as the parameter, which is to say for the call.
     if code == "z":
         if value is None:
             return None
         if isinstance(value, bytes):
             parg = _new_parg("z", value, value)
-            parg._value = _nat.intern_buffer(value + b"\0")
+            parg._value = _nat.addressof_buffer(value)
             return parg
         if isinstance(value, _SimpleCData) and \
                 _info_req(type(value)).code in ("z", "P"):
@@ -1181,7 +1225,7 @@ def _simple_param(cls, code, value):
             return None
         if isinstance(value, str):
             parg = _new_parg("Z", value, value)
-            parg._value = _nat.intern_buffer(bytes(_wchar_buffer(value)))
+            parg._shadow = _wchar_buffer(value)
             return parg
         if isinstance(value, _SimpleCData) and \
                 _info_req(type(value)).code in ("Z", "P"):
@@ -1198,11 +1242,11 @@ def _simple_param(cls, code, value):
             return _new_parg("P", value, value)
         if isinstance(value, bytes):
             parg = _new_parg("z", value, value)
-            parg._value = _nat.intern_buffer(value + b"\0")
+            parg._value = _nat.addressof_buffer(value)
             return parg
         if isinstance(value, str):
             parg = _new_parg("Z", value, value)
-            parg._value = _nat.intern_buffer(bytes(_wchar_buffer(value)))
+            parg._shadow = _wchar_buffer(value)
             return parg
         if isinstance(value, _CArgObject):
             return value
@@ -1289,6 +1333,7 @@ class PyCArrayType(_CDataMeta):
         info.align = einfo.align
         info.length = length
         info.proto = etype
+        info.kind = _K_ARRAY | ord(_char_array_kind(cls) or "\0")
         # PEP 3118 (PyCArrayType_init): `format` is the innermost element's
         # format; the dims live in `shape` and are prefixed as one
         # parenthesised group ("(2,3)<f" for c_float*3*2) by consumers.
@@ -1321,6 +1366,7 @@ class PyCPointerType(_CDataMeta):
         info.size = _PTR
         info.align = _PTR
         info.length = 2
+        info.kind = _K_POINTER
         _set_info(cls, info)
         # PyCPointerType_init reads `_type_` from the class body only: a
         # subclass of POINTER(T) without its own `_type_` stays incomplete.
@@ -1401,6 +1447,7 @@ class PyCFuncPtrType(_CDataMeta):
         info.size = _PTR
         info.align = _PTR
         info.length = 1
+        info.kind = _K_FUNC
         info.format = "X{}"  # PEP 3118: function signatures unimplemented
         _set_info(cls, info)
 
@@ -1421,6 +1468,7 @@ def _aggregate_init(cls, bases, namespace, union):
     if "_abstract_" in namespace:
         return  # kept for bw compatibility: no StgInfo => "abstract class"
     info = _StgInfo()
+    info.kind = _K_STRUCT
     binfo = _info(base) if isinstance(base, type) else None
     if binfo is not None:
         binfo.final = True  # subclassing finalizes the base (test_4)
@@ -1600,8 +1648,11 @@ def _view(parent, ftype, field_offset, index):
     return inst
 
 
-def _cdata_set(dst, ftype, offset, index, value):
-    """Generic aggregate/pointer field assignment (CPython _PyCData_set)."""
+def _cdata_set(dst, ftype, offset, index, value, owner=None):
+    """Generic aggregate/pointer field assignment (CPython _PyCData_set).
+    ``owner`` keeps what the value needs, ``dst`` unless given."""
+    if owner is None:
+        owner = dst
     finfo = _info_req(ftype)
     if value is None and issubclass(ftype, _Pointer):
         _write_at(dst, offset, (0).to_bytes(_PTR, _BO))
@@ -1610,11 +1661,11 @@ def _cdata_set(dst, ftype, offset, index, value):
         # A plain Python value assigned to a simple-type slot (including
         # subclasses of the simple types) goes through the type's setfunc.
         keep, shadow = _simple_set(finfo.code, dst, value, offset, finfo.swapped)
-        _keep_ref(dst, index, keep, shadow)
+        _keep_ref(owner, index, keep, shadow)
         return
     if isinstance(value, ftype):
         _write_at(dst, offset, value._read(0, finfo.size))
-        _keep_ref(dst, index, _get_keeped(value))
+        _keep_ref(owner, index, _get_keeped(value))
         return
     if issubclass(ftype, _Pointer) and isinstance(value, Array):
         vinfo = _info_req(type(value))
@@ -1623,14 +1674,14 @@ def _cdata_set(dst, ftype, offset, index, value):
                 "incompatible types, %s instance instead of %s instance"
                 % (type(value).__name__, ftype.__name__))
         _write_at(dst, offset, addressof(value).to_bytes(_PTR, _BO))
-        _keep_ref(dst, index, value)
+        _keep_ref(owner, index, value)
         return
     if issubclass(ftype, CFuncPtr) and callable(value):
         tmp = ftype(value)
         _write_at(dst, offset, tmp._read(0, finfo.size))
-        _keep_ref(dst, index, tmp)
+        _keep_ref(owner, index, tmp)
         return
-    if isinstance(value, tuple) and not issubclass(ftype, _Pointer):
+    if isinstance(value, tuple):
         # _PyCData_set: a tuple is passed to the type; a failure there is
         # re-raised as RuntimeError via _ctypes_extend_error.
         try:
@@ -1639,7 +1690,7 @@ def _cdata_set(dst, ftype, offset, index, value):
             raise RuntimeError(
                 "(%s) %s: %s" % (ftype.__name__, type(exc).__name__, exc))
         _write_at(dst, offset, tmp._read(0, finfo.size))
-        _keep_ref(dst, index, _get_keeped(tmp))
+        _keep_ref(owner, index, _get_keeped(tmp))
         return
     if not isinstance(value, _CData):
         raise TypeError(
@@ -1697,18 +1748,15 @@ class _CData(metaclass=type):
 
     def __buffer__(self, flags):
         # PEP 688 export of the object's live memory (CPython's
-        # `PyCData_NewGetBuffer`). Only objects backed by an owned/shared
-        # buffer can export; `from_address` objects wrap raw foreign
-        # memory that a Python-level memoryview cannot alias.
+        # `PyCData_NewGetBuffer`).
         buf = self._b_buffer
-        if buf is None:
-            raise TypeError(
-                "cannot create memoryview of a ctypes object backed by "
-                "foreign memory"
-            )
         start = self._b_offset
         end = start + self._b_size
-        if isinstance(buf, memoryview):
+        if buf is None:
+            # (`from_address`, or what a pointer points to: as in CPython,
+            # the memory is the caller's to keep.)
+            mv = _nat.memoryview_at(addressof(self), self._b_size, False)
+        elif isinstance(buf, memoryview):
             mv = buf[start:end]
         else:
             mv = memoryview(buf)[start:end]
@@ -1765,12 +1813,14 @@ class _SimpleCData(_CData, metaclass=PyCSimpleType):
     __slots__ = ()
     _b_root_ = True
 
-    def __init__(self, *args):
+    def __init__(self, *args, **kw):
+        # Simple_init, which takes no notice of keywords, nor of a
+        # subclass's own `value`.
         if len(args) > 1:
-            raise TypeError("call takes at most 1 argument (%d given)"
+            raise TypeError("__init__ expected at most 1 argument, got %d"
                             % (len(args),))
         if args:
-            self.value = args[0]
+            _SimpleCData.value.fset(self, args[0])
 
     @property
     def value(self):
@@ -1875,7 +1925,10 @@ def _create_array_type(element_type, length):
         return cached
     name = "%s_Array_%d" % (element_type.__name__, length)
     arr = PyCArrayType(name, (Array,),
-                       {"_type_": element_type, "_length_": length})
+                       {"_type_": element_type, "_length_": length,
+                        # That of the code with the multiplication.
+                        "__module__": _sys._getframemodulename(2)
+                        or __name__})
     _array_cache[key] = arr
     return arr
 
@@ -1890,13 +1943,10 @@ class Array(_CData, metaclass=PyCArrayType):
 
         return types.GenericAlias(cls, item)
 
-    def __init__(self, *args):
-        if args:
-            info = _info_req(type(self))
-            if len(args) > info.length:
-                raise IndexError("invalid index")
-            for i, val in enumerate(args):
-                self[i] = val
+    def __init__(self, *args, **kw):
+        # (One too many is an index out of range, once the others are set.)
+        for i, val in enumerate(args):
+            self[i] = val
 
     def __len__(self):
         return type(self)._length_
@@ -1908,6 +1958,9 @@ class Array(_CData, metaclass=PyCArrayType):
         if not (0 <= index < n):
             raise IndexError("invalid index")
         return index
+
+    def __delitem__(self, index):
+        raise TypeError("Array does not support item deletion")
 
     def __getitem__(self, index):
         info = _info_req(type(self))
@@ -1923,7 +1976,8 @@ class Array(_CData, metaclass=PyCArrayType):
                     _simple_get("u", self, i * esize, einfo.swapped)
                     for i in rng)
             return [self[i] for i in rng]
-        index = self._check_index(_index(index))
+        index = self._check_index(
+            _index_or(index, "indices must be integers"))
         if einfo.code is not None and _is_direct_simple(etype):
             return _simple_get(einfo.code, self, index * esize,
                                einfo.swapped)
@@ -1936,14 +1990,17 @@ class Array(_CData, metaclass=PyCArrayType):
         esize = einfo.size
         if isinstance(index, slice):
             rng = range(*index.indices(info.length))
-            if len(value) != len(rng):
+            if not hasattr(type(value), "__len__") or len(value) != len(rng):
                 raise ValueError(
                     "Can only assign sequence of same size")
             for i, v in zip(rng, value):
                 self[i] = v
             return
-        index = self._check_index(_index(index))
-        if einfo.code is not None and _is_direct_simple(etype):
+        index = self._check_index(
+            _index_or(index, "indices must be integer"))
+        if (einfo.code is not None and _is_direct_simple(etype)
+                and (isinstance(value, etype)
+                     or not isinstance(value, _CData))):
             # An instance of the element type is copied bitwise (CPython's
             # PyCData_set memcpy branch) — test_numeric_arrays stores
             # c_int() objects into a c_int array.
@@ -1961,10 +2018,6 @@ class Array(_CData, metaclass=PyCArrayType):
         raise TypeError(
             "%s object doesn't support item deletion"
             % (type(self).__name__,))
-
-    def __iter__(self):
-        for i in range(len(self)):
-            yield self[i]
 
     @property
     def value(self):
@@ -2052,9 +2105,10 @@ class _Pointer(_CData, metaclass=PyCPointerType):
             raise TypeError("Cannot create instance: has no _type_")
         return _CData.__new__(cls, *args, **kw)
 
-    def __init__(self, *args):
+    def __init__(self, *args, **kw):
         if len(args) > 1:
-            raise TypeError("POINTER takes at most 1 argument")
+            raise TypeError("POINTER expected at most 1 argument, got %d"
+                            % (len(args),))
         if args and args[0] is not None:
             self.contents = args[0]
 
@@ -2081,10 +2135,8 @@ class _Pointer(_CData, metaclass=PyCPointerType):
                 "expected %s instead of %s"
                 % (tgt.__name__ if tgt else "ctypes instance",
                    type(value).__name__))
-        if tgt is not None and not isinstance(value, tgt):
-            raise TypeError(
-                "expected %s instead of %s"
-                % (tgt.__name__, type(value).__name__))
+        # (Any ctypes object will do, as in CPython: an array for a pointer
+        # to its elements, say.)
         self._write(0, addressof(value).to_bytes(_PTR, _BO))
         # CPython Pointer_set_contents: keep the object itself under
         # index 1, then whatever it keeps alive under index 0.
@@ -2124,7 +2176,7 @@ class _Pointer(_CData, metaclass=PyCPointerType):
             if einfo.code == "u" and _is_direct_simple(tgt):
                 return "".join(self[i] for i in rng)
             return [self[i] for i in rng]
-        index = _index(index)
+        index = _index_or(index, "Pointer indices must be integer")
         if einfo.code is not None and _is_direct_simple(tgt):
             tmp = tgt.from_address(base + index * esize)
             return _simple_get(einfo.code, tmp, 0, einfo.swapped)
@@ -2147,17 +2199,7 @@ class _Pointer(_CData, metaclass=PyCPointerType):
             raise TypeError("sequence index must be integer, not 'slice'")
         index = _index(index)
         dst = tgt.from_address(base + index * esize)
-        if einfo.code is not None and _is_direct_simple(tgt):
-            keep, shadow = _simple_set(einfo.code, dst, value, 0,
-                                       einfo.swapped)
-            _keep_ref(self, index, keep, shadow)
-        elif isinstance(value, _CData):
-            _write_at(dst, 0, value._read(0, esize))
-            _keep_ref(self, index, _get_keeped(value))
-        else:
-            tmp = tgt(value)
-            _write_at(dst, 0, tmp._read(0, esize))
-            _keep_ref(self, index, _get_keeped(tmp))
+        _cdata_set(dst, tgt, 0, index, value, self)
 
     def __bool__(self):
         return self._target_addr() != 0
@@ -2168,7 +2210,8 @@ class _Pointer(_CData, metaclass=PyCPointerType):
 
 class CFuncPtr(_CData, metaclass=PyCFuncPtrType):
     __slots__ = ("_handle_addr", "_callable", "_com_name", "_paramflags",
-                 "_i_restype", "_i_argtypes", "_i_errcheck", "_b_thunk")
+                 "_i_restype", "_i_argtypes", "_i_errcheck", "_b_thunk",
+                 "_b_plan")  # the native call's reading of all of these
     _b_root_ = True
     _argtypes_ = None
     _restype_ = None
@@ -2190,10 +2233,12 @@ class CFuncPtr(_CData, metaclass=PyCFuncPtrType):
                 and not callable(value):
             raise TypeError("restype must be a type, a callable, or None")
         self._i_restype = value
+        self._b_plan = None
 
     @restype.deleter
     def restype(self):
         try:
+            self._b_plan = None
             del self._i_restype
         except AttributeError:
             pass
@@ -2207,6 +2252,7 @@ class CFuncPtr(_CData, metaclass=PyCFuncPtrType):
 
     @argtypes.setter
     def argtypes(self, value):
+        self._b_plan = None
         if value is None:
             self._i_argtypes = None
             return
@@ -2229,6 +2275,7 @@ class CFuncPtr(_CData, metaclass=PyCFuncPtrType):
     @argtypes.deleter
     def argtypes(self):
         try:
+            self._b_plan = None
             del self._i_argtypes
         except AttributeError:
             pass
@@ -2245,10 +2292,12 @@ class CFuncPtr(_CData, metaclass=PyCFuncPtrType):
         if value is not None and not callable(value):
             raise TypeError("the errcheck attribute must be callable")
         self._i_errcheck = value
+        self._b_plan = None
 
     @errcheck.deleter
     def errcheck(self):
         try:
+            self._b_plan = None
             del self._i_errcheck
         except AttributeError:
             pass
@@ -2280,6 +2329,7 @@ class CFuncPtr(_CData, metaclass=PyCFuncPtrType):
             _validate_paramflags(paramflags, type(self)._argtypes_)
             self._set_address(addr)
             object.__setattr__(self, "_paramflags", paramflags)
+            object.__setattr__(self, "_b_plan", None)
             if not isinstance(name_or_ord, int):
                 object.__setattr__(self, "_com_name", name_or_ord)
         elif callable(arg):
@@ -2306,6 +2356,7 @@ class CFuncPtr(_CData, metaclass=PyCFuncPtrType):
 
     def _set_address(self, addr):
         object.__setattr__(self, "_handle_addr", int(addr))
+        object.__setattr__(self, "_b_plan", None)
         self._write(0, (int(addr) & ((1 << (8 * _PTR)) - 1))
                     .to_bytes(_PTR, _BO))
 
@@ -2336,6 +2387,13 @@ class CFuncPtr(_CData, metaclass=PyCFuncPtrType):
             # conversion so e.g. cast()'s `py_object` args stay unwrapped.
             # PyCFuncPtr_call audits every foreign call (audit-tests
             # test_ctypes_call_function).
+            for i, (t, arg) in enumerate(zip(argtypes or (), args), 1):
+                if _info_req(t).code != "O":
+                    try:
+                        t.from_param(arg)
+                    except Exception as exc:
+                        raise ArgumentError("argument %d: %s: %s" % (
+                            i, type(exc).__name__, exc)) from None
             _sys.audit("ctypes.call_function", handle, args)
             return thunk(*args)
         _callable = getattr(self, "_callable", None)
@@ -2510,7 +2568,7 @@ class _CArgObject:
     __slots__ = ("tag", "_obj", "_value", "_shadow", "_offset")
 
     def __init__(self, *args, **kwargs):
-        raise TypeError("cannot create '_CArgObject' instances")
+        raise TypeError("cannot create '_ctypes.CArgObject' instances")
 
     def _address(self):
         if isinstance(self._obj, _CData):
@@ -2543,6 +2601,9 @@ class _CArgObject:
         return "<cparam '%s' at 0x%012x>" % (tag, id(self))
 
 
+_CArgObject.__name__ = _CArgObject.__qualname__ = "CArgObject"
+
+
 def _new_parg(tag, obj, value, offset=0):
     parg = object.__new__(_CArgObject)
     object.__setattr__(parg, "tag", tag)
@@ -2555,9 +2616,9 @@ def _new_parg(tag, obj, value, offset=0):
 
 def byref(obj, offset=0):
     if not isinstance(obj, _CData):
-        raise TypeError("byref() argument must be a ctypes instance, not '%s'"
+        raise TypeError("byref() argument 1 must be _ctypes._CData, not %s"
                         % type(obj).__name__)
-    return _new_parg("P", obj, None, offset)
+    return _new_parg("P", obj, None, _index(offset))
 
 
 def _shape_prefix(shape):
@@ -2606,13 +2667,15 @@ def alignment(type_or_obj):
 
 def addressof(obj):
     if not isinstance(obj, _CData):
-        raise TypeError("invalid type")
+        raise TypeError("addressof() argument must be _ctypes._CData, not %s"
+                        % type(obj).__name__)
     return obj._addr()
 
 
 def resize(obj, size):
     if not isinstance(obj, _CData):
-        raise TypeError("expected ctypes instance")
+        raise TypeError("resize() argument 1 must be _ctypes._CData, not %s"
+                        % type(obj).__name__)
     min_size = _info_req(type(obj)).size
     if size < min_size:
         raise ValueError("minimum size is %d" % min_size)
@@ -2699,14 +2762,6 @@ def _parg_addr(x):
 _ABSURD_SIZE = 1 << 47
 
 
-def _thunk_memmove(dst, src, count):
-    return _nat.memmove(_parg_addr(dst), _parg_addr(src), _parg_int(count))
-
-
-def _thunk_memset(dst, c, count):
-    return _nat.memset(_parg_addr(dst), _parg_int(c), _parg_int(count))
-
-
 def _thunk_string_at(ptr, size=-1):
     size = _parg_int(size)
     addr = _parg_addr(ptr)
@@ -2754,8 +2809,7 @@ def _thunk_cast(ptr, obj, typ):
                  or (issubclass(typ, _SimpleCData)
                      and _info_req(typ).code in ("P", "z", "Z", "O")))):
         raise TypeError(
-            "cast() argument 2 must be a pointer type, not %s"
-            % getattr(typ, "__name__", type(typ).__name__))
+            "cast() argument 2 must be a pointer type")
     addr = _parg_addr(ptr)
     if issubclass(typ, CFuncPtr):
         result = typ(int(addr))
@@ -2770,9 +2824,7 @@ def _thunk_cast(ptr, obj, typ):
         if isinstance(result._objects, dict):
             result._objects[id(obj)] = obj
     elif isinstance(obj, (bytes, bytearray)):
-        shadow = bytearray(obj)
-        shadow.append(0)
-        _keep_ref(result, 0, obj, shadow)
+        _keep_ref(result, 0, obj)
     return result
 
 
@@ -2806,8 +2858,9 @@ def call_function(func, arguments):
 call_cdeclfunction = call_function
 
 
-_memmove_addr = _register_thunk(_thunk_memmove)
-_memset_addr = _register_thunk(_thunk_memset)
+# (The C functions themselves, as in CPython.)
+_memmove_addr = _nat.memmove_address
+_memset_addr = _nat.memset_address
 _string_at_addr = _register_thunk(_thunk_string_at)
 _wstring_at_addr = _register_thunk(_thunk_wstring_at)
 _cast_addr = _register_thunk(_thunk_cast)
@@ -2903,9 +2956,9 @@ def _arg_to_ffi(value, index=1):
     if isinstance(value, bool):
         return ("i", int(value))
     if isinstance(value, int):
+        if not -(1 << 63) <= value < 1 << 64:
+            raise OverflowError("int too long to convert")
         return ("q", value)
-    if isinstance(value, float):
-        return ("d", value)
     if isinstance(value, bytes):
         return ("z", value)
     if isinstance(value, str):
@@ -2930,7 +2983,7 @@ def _convert_args(argtypes, args):
     for i, (at, val) in enumerate(zip(argtypes, args)):
         try:
             conv.append(at.from_param(val))
-        except (TypeError, ValueError) as exc:
+        except Exception as exc:
             raise ArgumentError(
                 "argument %d: %s: %s" % (i + 1, type(exc).__name__, exc))
     conv.extend(args[len(argtypes):])
@@ -2954,7 +3007,7 @@ def _ffi_invoke(addr, restype, argtypes, flags, args):
             # the converted value alone decides the FFI type (ConvParam).
             try:
                 code, payload = _arg_to_ffi(val, i + 1)
-            except (TypeError, ValueError) as exc:
+            except Exception as exc:
                 raise ArgumentError(
                     "argument %d: %s: %s" % (i + 1, type(exc).__name__, exc))
         codes.append(code)
@@ -3005,6 +3058,12 @@ def _coerce_payload(code, value):
         value = value._value
         if isinstance(value, _CData):
             return value
+    if not isinstance(value, (_CData, int, float, str, bytes, bytearray,
+                              type(None))):
+        # (What a `from_param` returned may pass for something else.)
+        param = getattr(value, "_as_parameter_", _MISSING)
+        if param is not _MISSING:
+            return _coerce_payload(code, param)
     if code in ("P", "z", "Z"):
         if isinstance(value, _CData):
             # Aggregates pass their own address; pointer-like scalars pass
@@ -3161,6 +3220,20 @@ class CThunkObject:
             _nat.free_closure(closure)
 
 
+def _callback_failed(exc, callable_, converting):
+    """Report an exception that a callback raised, or that converting its
+    result did."""
+    what = "converting result of" if converting else "calling"
+    _nat.unraisable(
+        exc, "Exception ignored while %s ctypes callback function %r"
+        % (what, callable_))
+    return 0
+
+
+# Native: `_callback(thunk, argtypes, restype)`, what a closure calls.
+_callback = None
+
+
 def _make_closure(functype, callable_):
     # A real C-callable closure is created by the native bridge. The native
     # trampoline can only marshal primitives, so wrap the user callable so it
@@ -3182,6 +3255,15 @@ def _make_closure(functype, callable_):
     object.__setattr__(thunk, "_callable", callable_)
     object.__setattr__(thunk, "_closure", 0)
     owner = _weakref.ref(thunk)
+
+    if _callback is not None:
+        entry = _callback(thunk, argtypes, restype)
+        try:
+            closure = _nat.create_closure(entry, rcode, argcodes)
+        except NotImplementedError:
+            closure = 0
+        object.__setattr__(thunk, "_closure", closure)
+        return thunk
 
     def _closure_entry(*raw):
         th = owner()
@@ -3215,3 +3297,78 @@ def _make_closure(functype, callable_):
         closure = 0
     object.__setattr__(thunk, "_closure", closure)
     return thunk
+
+
+# ---------------------------------------------------------------------------
+# Native forms (ctypes_native/fast.rs)
+# ---------------------------------------------------------------------------
+
+
+def _accelerate():
+    """Put native functions in the places of the ones programs repeat. Each
+    calls the function here that it replaces for what it doesn't serve."""
+    owners = {
+        "_CData": _CData, "_SimpleCData": _SimpleCData,
+        "Structure": Structure, "Union": Union, "Array": Array,
+        "_Pointer": _Pointer, "CFuncPtr": CFuncPtr, "CField": CField,
+        "_CDataMeta": _CDataMeta, "_CArgObject": _CArgObject,
+        "_StgInfo": _StgInfo,
+    }
+    methods = {
+        "_CData": ("__new__",),
+        "_Pointer": ("__new__", "__init__", "__getitem__", "__setitem__",
+                     "__bool__"),
+        "CField": ("__get__", "__set__"),
+        "_SimpleCData": ("__init__",),
+        "Structure": ("__init__",),
+        "Union": ("__init__",),
+        "Array": ("__init__", "__len__", "__getitem__", "__setitem__"),
+        "_CDataMeta": ("from_buffer_copy", "from_address", "__mul__",
+                       "__rmul__"),
+        "CFuncPtr": ("__call__",),
+    }
+    attributes = {
+        "_SimpleCData": ("value",),
+        "Array": ("value", "raw"),
+        "_Pointer": ("contents",),
+        "_CDataMeta": ("__pointer_type__",),
+    }
+    functions = ("byref", "addressof", "sizeof", "alignment")
+    names = dict(owners)
+    names["_string_at_addr"] = _string_at_addr
+    names["_cast_addr"] = _cast_addr
+    names["_from_closure_arg"] = _from_closure_arg
+    names["_to_closure_result"] = _to_closure_result
+    names["_callback_failed"] = _callback_failed
+    names["_CData.__buffer__"] = _CData.__dict__["__buffer__"]
+    for owner, group in methods.items():
+        for name in group:
+            f = owners[owner].__dict__[name]
+            names["%s.%s" % (owner, name)] = getattr(f, "__func__", f)
+    for owner, group in attributes.items():
+        for name in group:
+            p = owners[owner].__dict__[name]
+            names["%s.%s.get" % (owner, name)] = p.fget
+            names["%s.%s.set" % (owner, name)] = p.fset
+    for name in functions:
+        names[name] = globals()[name]
+    fast = _nat.accelerate(names)
+    if not fast:
+        return
+    for owner, group in methods.items():
+        for name in group:
+            type.__setattr__(owners[owner], name,
+                             fast["%s.%s" % (owner, name)])
+    for owner, group in attributes.items():
+        for name in group:
+            p = owners[owner].__dict__[name]
+            type.__setattr__(owners[owner], name, property(
+                fast["%s.%s.get" % (owner, name)],
+                fast.get("%s.%s.set" % (owner, name), p.fset),
+                p.fdel, p.__doc__))
+    for name in functions + ("_callback",):
+        globals()[name] = fast[name]
+
+
+_accelerate()
+del _accelerate
